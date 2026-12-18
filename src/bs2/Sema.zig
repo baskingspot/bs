@@ -21,6 +21,7 @@ const names = @import("names");
 const Location = @import("source").Location;
 const subscript = @import("subscript");
 const switch_cases = @import("switch_cases");
+const syscall_asm = @import("syscall_asm");
 const Int = @import("types").Int;
 const Layout = @import("types").Layout;
 
@@ -5363,57 +5364,30 @@ fn minMax(s: *Sema, refs: []const Inst.Ref, depth: u32, minimum: bool) !Operand 
     return Operand.typed(to, try s.intCast(Operand.typed(ty, best), to, true));
 }
 
-fn asmSlot(options: []const []const u8, name: []const u8) !usize {
-    for (options, 0..) |option, slot| if (std.mem.eql(u8, option, name)) return slot;
-    return error.UnsupportedAssembly;
-}
-
 fn syscall(s: *Sema, i: Inst.Index, depth: u32) !Operand {
     const p = &s.file.program;
     const ext = p.data(i).extended;
     const flags: Inst.Asm.Small = @bitCast(ext.small);
     const extra = p.zir.extraData(Inst.Asm, ext.operand);
-    // Match the entire literal: ZIR's NUL-terminated names can hide a suffix.
     const tree = p.tree;
     const node = tree.fullAsm(extra.data.src_node.toAbsolute(s.baseline)) orelse return error.UnsupportedAssembly;
-    const registers = [_][]const u8{ "\"{rax}\"", "\"{rdi}\"", "\"{rsi}\"", "\"{rdx}\"" };
-    if (!flags.is_volatile or flags.outputs_len != 1 or extra.data.output_type_bits != 1 or
-        flags.inputs_len == 0 or flags.inputs_len > registers.len or
-        !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node.ast.template)), "\"syscall\"")) return error.UnsupportedAssembly;
+    const slots = try syscall_asm.decode(tree, node);
+    if (extra.data.output_type_bits != 1) return error.UnsupportedAssembly;
     const output = p.zir.extraData(Inst.Asm.Output, extra.end);
-    if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node.outputs[0]) + 2), "\"={rax}\"") or
-        output.data.operand != .u64_type) return error.UnsupportedAssembly;
-
-    // Only accept the literal clobber set. Never discard an expression that
-    // would require comptime evaluation of std.lang.assembly.Clobbers.
-    var buf: [2]Ast.Node.Index = undefined;
-    const clobbers = tree.fullStructInit(&buf, node.ast.clobbers.unwrap() orelse return error.UnsupportedAssembly) orelse return error.UnsupportedAssembly;
-    const required = [_][]const u8{ "rcx", "r11", "memory" };
-    if (clobbers.ast.type_expr != .none or clobbers.ast.fields.len != required.len) return error.UnsupportedAssembly;
-    var seen: [required.len]bool = @splat(false);
-    for (clobbers.ast.fields) |field| {
-        const token = tree.nodeMainToken(field);
-        if (tree.nodeTag(field) != .identifier or !std.mem.eql(u8, tree.tokenSlice(token), "true")) return error.UnsupportedAssembly;
-        const slot = try asmSlot(&required, tree.tokenSlice(token - 2));
-        if (seen[slot]) return error.UnsupportedAssembly;
-        seen[slot] = true;
-    }
+    if (output.data.operand != .u64_type) return error.UnsupportedAssembly;
 
     // Evaluate in source order, then publish a contiguous register tuple.
-    var inputs: [registers.len]?ir.Ref = @splat(null);
+    var inputs: [syscall_asm.max_inputs]ir.Ref = undefined;
     var cursor = output.end;
-    for (node.inputs) |item| {
+    for (slots[0..flags.inputs_len]) |slot| {
         const input = p.zir.extraData(Inst.Asm.Input, cursor);
         cursor = input.end;
-        const constraint = tree.tokenSlice(tree.nodeMainToken(item) + 2);
-        const slot = try asmSlot(registers[0..flags.inputs_len], constraint);
-        if (inputs[slot] != null) return error.UnsupportedAssembly;
         const operand = try s.expression(input.data.operand, depth + 1, null);
         if (operand == .value and operand.value.ty.bits() != 64) return error.UnsupportedAssembly;
         inputs[slot] = if (operand == .value) operand.value.ref else try s.coerce(operand, usize_type);
     }
     const start = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
-    for (inputs[0..flags.inputs_len]) |input| try s.arguments.append(s.arena, input.?);
+    try s.arguments.appendSlice(s.arena, inputs[0..flags.inputs_len]);
     return Operand.typed(ir.Width.qword.integer(), try s.add(.{ .width = .qword, .kind = .{ .syscall = .{ .start = start, .len = flags.inputs_len } } }));
 }
 

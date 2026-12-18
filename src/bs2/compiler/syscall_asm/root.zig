@@ -1,0 +1,65 @@
+//! Decode the literal x86_64 Linux syscall constraints in successful AstGen
+//! input. The caller checks operand types and evaluates inputs in source order.
+
+const std = @import("std");
+
+const Ast = @import("frontend").Ast;
+
+const registers = [_][]const u8{ "\"{rax}\"", "\"{rdi}\"", "\"{rsi}\"", "\"{rdx}\"", "\"{r10}\"" };
+pub const max_inputs = registers.len;
+
+fn slot(options: []const []const u8, name: []const u8) !usize {
+    for (options, 0..) |option, index| if (std.mem.eql(u8, option, name)) return index;
+    return error.UnsupportedAssembly;
+}
+
+/// Return the register slot for each input. Only the first inputs.len
+/// entries are defined. Match whole tokens: ZIR strings can hide a NUL suffix.
+pub fn decode(tree: Ast, node: Ast.full.Asm) ![max_inputs]usize {
+    if (node.volatile_token == null or node.outputs.len != 1 or
+        node.inputs.len == 0 or node.inputs.len > max_inputs or
+        !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node.ast.template)), "\"syscall\"") or
+        !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node.outputs[0]) + 2), "\"={rax}\"")) return error.UnsupportedAssembly;
+
+    // Only accept the literal clobber set. Never discard an expression that
+    // would require comptime evaluation of std.lang.assembly.Clobbers.
+    var buf: [2]Ast.Node.Index = undefined;
+    const clobbers = tree.fullStructInit(&buf, node.ast.clobbers.unwrap() orelse return error.UnsupportedAssembly) orelse return error.UnsupportedAssembly;
+    const required = [_][]const u8{ "rcx", "r11", "memory" };
+    if (clobbers.ast.type_expr != .none or clobbers.ast.fields.len != required.len) return error.UnsupportedAssembly;
+    var seen: [required.len]bool = @splat(false);
+    for (clobbers.ast.fields) |field| {
+        const token = tree.nodeMainToken(field);
+        if (tree.nodeTag(field) != .identifier or !std.mem.eql(u8, tree.tokenSlice(token), "true")) return error.UnsupportedAssembly;
+        const index = try slot(&required, tree.tokenSlice(token - 2));
+        if (seen[index]) return error.UnsupportedAssembly;
+        seen[index] = true;
+    }
+
+    var slots: [max_inputs]usize = undefined;
+    for (node.inputs, 0..) |item, index| {
+        const constraint = tree.tokenSlice(tree.nodeMainToken(item) + 2);
+        const reg = try slot(registers[0..node.inputs.len], constraint);
+        if (std.mem.findScalar(usize, slots[0..index], reg) != null) return error.UnsupportedAssembly;
+        slots[index] = reg;
+    }
+    return slots;
+}
+
+test "fourth argument is r10, not the SysV rcx or another argument" {
+    const testing = std.testing;
+    inline for (.{ "r10", "rcx", "rdx", "r8", "r10}\\x00{" }, 0..) |reg, i| {
+        const source = "fn f() u64 { return asm volatile (\"syscall\" : [o] \"={rax}\" (-> u64) : " ++
+            "[a] \"{" ++ reg ++ "}\" (1), [b] \"{rdx}\" (2), [c] \"{rax}\" (3), [d] \"{rdi}\" (4), [e] \"{rsi}\" (5)" ++
+            " : .{ .memory = true, .r11 = true, .rcx = true }); }";
+        var tree = try Ast.parse(testing.allocator, source, .{ .language = .zig_0_17 });
+        defer tree.deinit(testing.allocator);
+        try testing.expectEqual(0, tree.errors.len);
+        const node = for (0..tree.nodes.len) |n| {
+            if (tree.fullAsm(@fromBackingInt(@intCast(n)))) |node| break node;
+        } else return error.MissingAssembly;
+        if (i == 0) {
+            try testing.expectEqual([_]usize{ 4, 3, 0, 1, 2 }, try decode(tree, node));
+        } else try testing.expectError(error.UnsupportedAssembly, decode(tree, node));
+    }
+}

@@ -782,11 +782,11 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 },
                 .syscall => |args| {
                     const operands = input.arguments[args.start..][0..args.len];
-                    // The first three Linux argument registers match SysV.
+                    // Linux uses R10 for arg4: syscall overwrites SysV's RCX.
                     // Load the number last since each transfer uses RAX.
                     for (operands[1..], 0..) |ref, arg| {
                         try e.load(ref);
-                        try e.put(.{ .mov_arg_rax = @intCast(arg) });
+                        try e.put(if (arg == 3) .mov_r10_rax else .{ .mov_arg_rax = @intCast(arg) });
                     }
                     try e.load(operands[0]);
                     try e.put(.syscall);

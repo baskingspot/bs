@@ -173,7 +173,7 @@ pub fn build(b: *std.Build) void {
     const names = domains.add("compiler/names");
     names.addImport(frontend.name, frontend.module);
     bs2.addImport("names", names);
-    inline for (.{ "aggregate", "iteration", "subscript", "switch_cases", "error_flow", "generic", "local_namespace", "backend", "comptime_call", "enum_decl" }) |name| {
+    inline for (.{ "aggregate", "iteration", "subscript", "switch_cases", "error_flow", "generic", "local_namespace", "backend", "comptime_call", "enum_decl", "syscall_asm" }) |name| {
         const module = domains.add("compiler/" ++ name);
         module.addImport(frontend.name, frontend.module);
         if (comptime std.mem.eql(u8, name, "backend")) module.addImport("names", names);
