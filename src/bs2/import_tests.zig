@@ -9,6 +9,70 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "ZON local records take their declared type through @as" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\fn check(v: anytype) u8 {
+        \\    if (v.@"0" != 1.5 or v.foo != 2 or v.z != 123.4) return 0;
+        \\    return 42;
+        \\}
+        \\export fn main() u8 {
+        \\    const Vec = struct { @"0": f32, foo: f32, z: f32 = 123.4 };
+        \\    return check(@as(Vec, @import("data.zon")));
+        \\}
+    };
+    try helpers.checkFiles(&s, &.{ root, .{ .path = "data.zon", .bytes = ".{ .@\"foo\" = 2, .@\"0\" = 1.5 }" } }, "main", 42);
+}
+
+test "ZON defaults and inline enum order replay independently of the input" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn read() u8 {
+        \\    const b: T = @import("data.zon");
+        \\    return b.n + @intFromEnum(b.x);
+        \\}
+        \\export fn main() u8 { return read(); }
+    ;
+    const first = "const T = struct { x: enum { x, y, z }, n: u8 = 40 };\n" ++ body;
+    const second = "const T = struct { x: enum { x, y, z }, n: u8 = 17 };\n" ++ body;
+    const third = "const T = struct { x: enum { z, y, x }, n: u8 = 17 };\n" ++ body;
+    const data = ".{ .x = .z }";
+    const override = ".{ .n = 8, .x = .y }";
+    for ([_]struct { [:0]const u8, [:0]const u8, u8, usize }{
+        .{ first, data, 42, 0 }, .{ first, data, 42, 2 },    .{ second, data, 19, 1 },
+        .{ third, data, 17, 1 }, .{ third, override, 9, 1 }, .{ third, override, 9, 2 },
+    }) |edit| {
+        try helpers.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = edit[0] }, .{ .path = "data.zon", .bytes = edit[1] } }, "main", edit[2]);
+        try testing.expectEqual(edit[3], s.committed.?.reused);
+    }
+    for ([_]struct { [:0]const u8, anyerror }{
+        .{ ".{}", error.MissingMember },
+        .{ ".{ .x = .z, .other = 4 }", error.MissingMember },
+        .{ ".{ .x = .z, .@\"x\" = .y }", error.Lowering },
+    }) |bad| try testing.expectError(bad[1], s.compileFiles(&.{ .{ .path = "root.zig", .bytes = third }, .{ .path = "data.zon", .bytes = bad[0] } }, "main"));
+}
+
+test "ZON tuples check explicit comptime fields and fill only fixed trailing slots" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\export fn main() u8 {
+        \\    const T = struct { u8, comptime []const u8 = "hi", comptime u8 = 7 };
+        \\    const t: T = @import("data.zon");
+        \\    return t[0] + t[1][1] + t[2];
+        \\}
+    };
+    for ([_][:0]const u8{ ".{ 3 }", ".{ 3, \"hi\", 7 }" }) |data|
+        try helpers.checkFiles(&s, &.{ root, .{ .path = "data.zon", .bytes = data } }, "main", 115);
+    for ([_]struct { [:0]const u8, anyerror }{
+        .{ ".{}", error.ArrayLengthMismatch },
+        .{ ".{ 3, \"ha\" }", error.TypeMismatch },
+        .{ ".{ 3, \"hi\", 8 }", error.TypeMismatch },
+    }) |bad| try testing.expectError(bad[1], s.compileFiles(&.{ root, .{ .path = "data.zon", .bytes = bad[0] } }, "main"));
+}
+
 test "ZON records observe nested arrays, enum tags and omitted defaults across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -465,6 +465,7 @@ fn autoField(p: *const Program, f: aggregate.Field, container: Inst.Index, prefi
     if (f.type_body.len != 2 or f.type_body[0].toRef() != f.ty) return error.UnsupportedSignature;
     const inst = f.type_body[0];
     if (p.tag(inst) == .extended) switch (p.data(inst).extended.opcode) {
+        .enum_decl => return p.enumField("", inst),
         .struct_decl => return .{ .record = try p.namedRecord("", inst) orelse return error.UnsupportedSignature },
         .closure_get => return .{ .record = try p.capturedRecord(container, f.ty) orelse return error.UnsupportedSignature },
         .tuple_decl => return .{ .record = try p.tupleRecord(inst, p.zir.getStructDecl(container).fields_baseline_src_node) },
@@ -700,6 +701,8 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         }
         // Unlike scalar defaults, nested literals have no separate replay read.
         if (ty == .record and f.default_body != null and f.default_body.?.len > 2) observe_source = true;
+        // An inline enum has no declaration of its own to observe on replay.
+        if (ty == .tag and ty.tag.name.len == 0) observe_source = true;
         if (context != null and f.default_body != null and ty != .scalar and ty != .array and ty != .optional_many and ty != .record) return null;
         field.* = .{ .name = f.name, .ty = ty, .offset = undefined, .default_body = f.default_body };
         layout.* = switch (ty) {
@@ -2220,11 +2223,28 @@ pub const Option = struct {
 // discarded IR, so fixed values must not contain instruction references.
 pub const TupleField = struct {
     ty: TypeValue,
-    fixed: ?Int.Literal = null,
+    fixed: ?Constant = null,
+
+    pub const Constant = union(enum) {
+        bits: Int.Literal,
+        bytes: []const u8,
+
+        pub fn eql(a: Constant, b: Constant) bool {
+            return switch (a) {
+                .bits => |bits| b == .bits and bits == b.bits,
+                .bytes => |bytes| b == .bytes and std.mem.eql(u8, bytes, b.bytes),
+            };
+        }
+    };
+
+    fn sameDefault(a: TupleField, b: TupleField) bool {
+        const fixed = a.fixed orelse return b.fixed == null;
+        return fixed.eql(b.fixed orelse return false);
+    }
 
     pub fn same(a: []const TupleField, b: []const TupleField) bool {
         if (a.len != b.len) return false;
-        for (a, b) |lhs, rhs| if (!std.meta.eql(lhs, rhs)) return false;
+        for (a, b) |lhs, rhs| if (!std.meta.eql(lhs.ty, rhs.ty) or !lhs.sameDefault(rhs)) return false;
         return true;
     }
 
@@ -2293,7 +2313,7 @@ pub const AggregatePeer = union(enum) {
         const fields = try scratch.dupe(TupleField, a.tuple);
         for (fields, b.tuple) |*field, other| {
             if (!std.meta.eql(field.ty, other.ty)) return error.UnsupportedSignature;
-            if (field.fixed != other.fixed) field.fixed = null;
+            if (!field.sameDefault(other)) field.fixed = null;
         }
         return .{ .tuple = fields };
     }

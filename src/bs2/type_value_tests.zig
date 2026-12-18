@@ -2033,8 +2033,8 @@ test "aggregate peers keep only shared sentinels and fixed fields" {
     const Peer = Program.AggregatePeer;
     const array: Peer = .{ .array = .{ .ty = .{ .len = 2, .elem = .boolean }, .sentinel = 1 } };
     const plain: Peer = .{ .array = .{ .ty = .{ .len = 2, .elem = .boolean }, .sentinel = null } };
-    const yes: Program.TupleField = .{ .ty = .{ .ref = .bool_type }, .fixed = 1 };
-    const no: Program.TupleField = .{ .ty = .{ .ref = .bool_type }, .fixed = 0 };
+    const yes: Program.TupleField = .{ .ty = .{ .ref = .bool_type }, .fixed = .{ .bits = 1 } };
+    const no: Program.TupleField = .{ .ty = .{ .ref = .bool_type }, .fixed = .{ .bits = 0 } };
     const runtime: Program.TupleField = .{ .ty = .{ .ref = .bool_type } };
     const tuple: Peer = .{ .tuple = &.{ yes, no } };
     const short: Peer = .{ .tuple = &.{yes} };

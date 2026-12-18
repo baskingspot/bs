@@ -5462,9 +5462,14 @@ fn zonValue(s: *Sema, i: Inst.Index, ty: Inst.Ref) !?Local {
     }
     if (target == null) return error.UnsupportedZonValue;
     if (try s.tupleType(ref)) |fields| {
-        const items = try zonItems(root, fields.len);
+        const items = try zonList(root);
+        if (items.len > fields.len) return error.ArrayLengthMismatch;
         const values = try s.arena.alloc(Local, fields.len);
         for (fields, values, 0..) |field, *value, n| {
+            if (n >= items.len) {
+                value.* = try s.tupleDefault(field);
+                continue;
+            }
             const node = items.at(@intCast(n)).get(z);
             if (field.ty == .pointer) {
                 value.* = try s.zonSlice(z, node, field.ty.pointer);
@@ -5515,10 +5520,18 @@ fn zonBytes(s: *Sema, z: *const Zoir, node: Zoir.Node) !Local {
     return s.inlineString(.{ .literal = bytes });
 }
 
+fn zonList(node: Zoir.Node) !Zoir.Node.Index.Range {
+    return switch (node) {
+        .empty_literal => .{ .start = .root, .len = 0 },
+        .array_literal => |items| items,
+        else => error.ArrayLengthMismatch,
+    };
+}
+
 fn zonItems(node: Zoir.Node, len: u64) !Zoir.Node.Index.Range {
-    if (node == .empty_literal and len == 0) return .{ .start = .root, .len = 0 };
-    if (node != .array_literal or node.array_literal.len != len) return error.ArrayLengthMismatch;
-    return node.array_literal;
+    const items = try zonList(node);
+    if (items.len != len) return error.ArrayLengthMismatch;
+    return items;
 }
 
 fn zonBits(s: *Sema, node: Zoir.Node, ty: Program.Scalar) !ir.Ref {
@@ -10194,6 +10207,9 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (try s.unionTarget(cast.dest_type, .cast)) |ty| return s.convertUnion(ty, cast.operand, depth + 1, .implicit);
             if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .declaration)
                 return s.infer(cast.operand, depth + 1, expected);
+            if (cast.operand.toIndex()) |op| if (p.tag(op) == .import and !s.locals.contains(cast.operand)) {
+                if (try s.zonValue(op, cast.dest_type)) |value| return value;
+            };
             // An anytype parameter supplies no result type to a float operation.
             const outer = p.floatOperandType(cast.dest_type);
             if (expected == null and outer != cast.dest_type) {
@@ -14460,7 +14476,12 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
 }
 
 fn fieldEnum(s: *Sema, record: *const Program.Record, ty: Program.Record.FieldType) !*const Enum {
-    return s.observedEnum(s.files.by_path.get(record.file).?, ty.tag.inst, ty.tag.name);
+    const file = s.files.by_path.get(record.file).?;
+    if (ty.tag.name.len == 0) {
+        _ = try s.observeRecord(record);
+        return s.fileEnum(file, ty.tag.inst, null);
+    }
+    return s.observedEnum(file, ty.tag.inst, ty.tag.name);
 }
 
 // Tag edits can preserve both the method text and the carrier. A receiver
@@ -22613,12 +22634,13 @@ fn storeFields(s: *Sema, fields: []const TupleField, values: []const Local, orde
 
 // A comptime_int keeps its mathematical value; other constants keep the
 // carrier bits of the coerced field (including the sign of floating zero).
-fn tupleConstant(s: *Sema, value: Local) !?Literal {
-    if (value == .void_value) return 0;
-    if (value == .integer and value.integer == .literal) return value.integer.literal;
+fn tupleConstant(s: *Sema, value: Local) !?TupleField.Constant {
+    if (value == .void_value) return .{ .bits = 0 };
+    if (value == .sequence) return .{ .bytes = try s.knownBytes(value.sequence) };
+    if (value == .integer and value.integer == .literal) return .{ .bits = value.integer.literal };
     _, const ref = try s.localWord(value);
     const kind = s.values.items[ref].kind;
-    return if (kind == .constant) @as(Literal, kind.constant) else null;
+    return if (kind == .constant) .{ .bits = kind.constant } else null;
 }
 
 fn tupleOperand(s: *Sema, ty: Program.TypeValue, ref: Inst.Ref, depth: u32) !Local {
@@ -22653,8 +22675,17 @@ fn tupleCoercion(s: *Sema, ty: Program.TypeValue, value: Local) !Local {
 fn checkTupleField(s: *Sema, field: TupleField, value: Local) !void {
     if (field.fixed) |expected| {
         const got = try s.tupleConstant(value) orelse return error.RuntimeArgument;
-        if (got != expected) return error.TypeMismatch;
+        if (!got.eql(expected)) return error.TypeMismatch;
     }
+}
+
+fn tupleDefault(s: *Sema, field: TupleField) !Local {
+    const fixed = field.fixed orelse return error.ArrayLengthMismatch;
+    if (fixed == .bytes) return s.comptimeBytes(fixed.bytes);
+    if (field.ty.is(.void_type)) return .void_value;
+    if (field.ty.is(.comptime_int_type)) return .{ .integer = .{ .literal = fixed.bits } };
+    const scalar = try field.ty.scalar();
+    return .typed(scalar, try s.add(.{ .width = scalar.storage(), .kind = .{ .constant = @intCast(fixed.bits) } }));
 }
 
 const TupleInit = union(enum) { positional: []const Inst.Ref, named: []const aggregate.InitField };
@@ -22679,15 +22710,7 @@ fn initFields(s: *Sema, fields: []const TupleField, anon: ?Program.Anonymous, li
     }
     for (fields, values, seen) |field, *value, present| {
         if (present) continue;
-        const fixed = field.fixed orelse return error.ArrayLengthMismatch;
-        if (field.ty.is(.void_type)) {
-            value.* = .void_value;
-        } else if (field.ty.is(.comptime_int_type)) {
-            value.* = .{ .integer = .{ .literal = fixed } };
-        } else {
-            const scalar = try field.ty.scalar();
-            value.* = .typed(scalar, try s.add(.{ .width = scalar.storage(), .kind = .{ .constant = @intCast(fixed) } }));
-        }
+        value.* = try s.tupleDefault(field);
     }
     return values;
 }
