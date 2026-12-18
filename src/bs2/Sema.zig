@@ -25490,7 +25490,10 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Ins
         const ty = target.ty.record;
         const f = ty.fields[try ty.fieldIndex(name)];
         if (f.fixed) return error.UnsupportedBody;
-        if (s.locals.get(target.base).? != .record and f.ty != .scalar and f.ty != .many) return error.UnsupportedUnionType;
+        const root = s.locals.get(target.base).?;
+        if (root != .record and f.ty != .scalar and f.ty != .many) {
+            if (root != .incomplete_pointer or (f.ty != .slice and f.ty != .record)) return error.UnsupportedUnionType;
+        }
         return .{ .base = target.base, .ptr = target.ptr, .offset = target.offset + f.offset, .record = ty, .ty = try s.fieldValueType(ty, f.ty) };
     };
     if (obj == .union_slot or obj == .union_value) {
@@ -25512,6 +25515,12 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Ins
         if (intermediate and f.value == .record) {
             return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = f.value };
         }
+        // Projecting existing storage does not evaluate the parent's defaults.
+        if (intermediate) if (f.nested) |ns| {
+            const layout = try PointerLayout.resolve(s, ns, 0);
+            const record = try layout.materialize(s, ns, .value);
+            return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = .{ .record = record } };
+        };
         return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = try f.valueType() };
     }
     if (TupleStorage.get(obj)) |t| {
@@ -25743,6 +25752,12 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             }
             return;
         }
+        if (field.ty == .record and s.locals.get(field.base).? == .incomplete_pointer) {
+            const src = try s.recordOperand(store.rhs, field.ty.record, 0);
+            if (src.borrows_local) return error.UnsupportedBody;
+            if (src.ty.hasBorrow(.any)) s.retention.stores_descriptor = true;
+            return s.copyRecordFields(try s.fieldPtr(field.ptr, field.offset), src);
+        }
         if (field.ty == .slice) {
             const local = if (field.pointer_only) blk: {
                 const slice = field.ty.slice;
@@ -25751,7 +25766,13 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
                 _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = field.ptr, .offset = field.offset, .value = ptr.ptr } } });
                 break :blk ptr.local_storage;
             } else try s.storeSliceField(field.ptr, field.offset, field.ty, store.rhs, 0);
-            const owner = &s.locals.getPtr(field.base).?.record;
+            const root = s.locals.getPtr(field.base).?;
+            if (root.* == .incomplete_pointer) {
+                if (local) return error.UnsupportedBody;
+                s.retention.stores_descriptor = true;
+                return;
+            }
+            const owner = &root.record;
             if (field.ty.slice.elem == .slice) owner.owns_table = false;
             if (local) try owner.borrowLocal(s.in_loop);
             if (owner.borrow != .none) s.retention.stores_descriptor = true;

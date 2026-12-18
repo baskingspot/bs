@@ -1724,6 +1724,96 @@ test "a value receiver borrows an imported pointer before projecting its embedde
     try testing.expectEqual(22, try mem.load(target + 8, 8));
 }
 
+test "a borrowed writer stores both slice words in its embedded interface" {
+    const head =
+        \\const Ops = struct { edit: *const fn (Handle, []u8) void = edit };
+        \\export fn start() u8 { const o = Ops{}; _ = o; return 0; }
+        \\const Handle = struct { writer: *
+    ;
+    const body =
+        \\@import("writer.zig") };
+        \\fn edit(h: Handle, bytes: []u8) void {
+        \\    const w = h.writer;
+    ;
+    const store = "w.interface.buffer = bytes; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ body ++ store },
+        .{ .path = "writer.zig", .bytes = "stamp: u64 = 1, interface: @import(\"interface.zig\")," },
+        .{ .path = "interface.zig", .bytes = "tag: u64, buffer: []u8, end: usize = 0," },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.beginFiles(&files, "start");
+    const unit = s.state.building.units.get("root.zig:edit").?;
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const handle = try mem.alloc(8, 8);
+    const writer = try mem.alloc(40, 8);
+    try mem.store(handle, 8, writer);
+    try mem.store(writer + 8, 8, 91);
+    try mem.store(writer + 32, 8, 13);
+    var scratch: [64]u64 = undefined;
+    _ = try unit.state.ready.executeMemory(&.{ handle, 101, 7 }, &.{}, &scratch, 32, &mem, &.{});
+    try testing.expect(unit.retention.stores_descriptor);
+    try testing.expectEqual(91, try mem.load(writer + 8, 8));
+    try testing.expectEqual(101, try mem.load(writer + 16, 8));
+    try testing.expectEqual(7, try mem.load(writer + 24, 8));
+    try testing.expectEqual(13, try mem.load(writer + 32, 8));
+    s.cancel();
+    files[0].bytes = head ++ "const " ++ body ++ store;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[0].bytes = head ++ body ++ "var tmp = [_]u8{bytes[0]}; w.interface.buffer = &tmp; }";
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+}
+
+test "a borrowed owner copies a record through a defaulted embedded writer" {
+    const head =
+        \\const Io = @import("io.zig");
+        \\const Owner = @import("owner.zig");
+        \\const Ops = struct { edit: *const fn (*
+    ;
+    const body =
+        \\Owner, Io) void = edit };
+        \\export fn start() u8 { const o = Ops{}; _ = o; return 0; }
+        \\fn edit(t: *
+    ;
+    const store = "Owner, io: Io) void { t.writer.io = io; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ body ++ store },
+        .{ .path = "owner.zig", .bytes = "id: u64 = 1, writer: @import(\"writer.zig\")," },
+        .{ .path = "writer.zig", .bytes = "stamp: u64 = 2, io: @import(\"io.zig\")," },
+        .{ .path = "io.zig", .bytes = "bytes: []u8," },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.beginFiles(&files, "start");
+    const unit = s.state.building.units.get("root.zig:edit").?;
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const owner = try mem.alloc(32, 8);
+    const io = try mem.alloc(16, 8);
+    try mem.store(owner + 8, 8, 91);
+    try mem.store(io, 8, 27);
+    try mem.store(io + 8, 8, 49);
+    var scratch: [64]u64 = undefined;
+    _ = try unit.state.ready.executeMemory(&.{ owner, io }, &.{}, &scratch, 32, &mem, &.{});
+    try testing.expect(unit.retention.stores_descriptor);
+    try testing.expectEqual(91, try mem.load(owner + 8, 8));
+    try testing.expectEqual(27, try mem.load(owner + 16, 8));
+    try testing.expectEqual(49, try mem.load(owner + 24, 8));
+    s.cancel();
+    files[0].bytes = head ++ "const " ++ body ++ "const " ++ store;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[0].bytes = head ++ body ++
+        \\Owner, io: Io) void {
+        \\    var tmp = [_]u8{io.bytes[0]};
+        \\    const local = Io{ .bytes = &tmp };
+        \\    t.writer.io = local;
+        \\}
+    ;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+}
+
 test "generic qualified pointers follow the declaring alias and borrow the argument" {
     const caller =
         \\pub const R = struct { n: u8 };
