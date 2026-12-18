@@ -4908,30 +4908,17 @@ fn overflowPair(s: *Sema, i: Inst.Index, depth: u32) anyerror!?Local {
     const lhs = try s.expression(bin.lhs, depth + 1, null);
     const rhs = try s.expression(bin.rhs, depth + 1, null);
     const ty = try commonType(lhs, rhs) orelse return error.TypeMismatch;
-    var args: [2]Operand = undefined;
+    var args: [2]ir.Ref = undefined;
     for ([_]Operand{ lhs, rhs }, 0..) |operand, index| {
-        const ref = s.coerce(operand, ty) catch |err| {
+        args[index] = s.coerce(operand, ty) catch |err| {
             var buf: [2]Ast.Node.Index = undefined;
             const params = p.tree.builtinCallParams(&buf, bin.node.toAbsolute(s.baseline)).?;
             s.conversionFailure(s.file, params[index]);
             return err;
         };
-        args[index] = .typed(ty, ref);
     }
-    if (ty.bits() < 8 and ty.signedness() == .unsigned) {
-        // Every u7 product fits in u16. A borrow wraps above every
-        // sub-byte maximum and still has the correct low bits.
-        const wide = ir.Width.word.integer();
-        const result = try s.binary(op, wide, args[0], args[1]);
-        const low = try s.intCast(result, ty, false);
-        const limit = try s.coerce(.{ .literal = ir.lowMask(@intCast(ty.bits())) }, wide);
-        const flag = try s.edgeValue(try s.compare(.gt, result.value.ref, limit, wide));
-        return .{ .overflow = .{ .wrapped = .{ .ty = ty, .ref = low }, .flag = flag } };
-    }
-    // Unsigned masking discards the carrier flags before we can read them.
-    if (ty.signedness() == .unsigned and ty.bits() != @backingInt(Program.storageWidth(ty))) return error.UnsupportedExpression;
     var flag: ir.Ref = undefined;
-    const wrapped = (try s.binaryRefs(op, ty, args[0].value.ref, args[1].value.ref, &flag)).value;
+    const wrapped = (try s.binaryRefs(op, ty, args[0], args[1], &flag)).value;
     return .{ .overflow = .{ .wrapped = wrapped, .flag = flag } };
 }
 
@@ -7610,7 +7597,10 @@ fn binary(s: *Sema, operation: ir.Op, ty: Int, lhs: Operand, rhs: Operand) !Oper
 
 fn binaryRefs(s: *Sema, operation: ir.Op, ty: Int, lhs: ir.Ref, rhs: ir.Ref, flag: ?*ir.Ref) !Operand {
     if (ty == Program.zero_bit) switch (operation) {
-        .add_wrap, .sub_wrap, .mul_wrap => return .typed(ty, lhs),
+        .add_wrap, .sub_wrap, .mul_wrap => {
+            if (flag) |out| out.* = lhs;
+            return .typed(ty, lhs);
+        },
         else => return error.UnsupportedExpression,
     };
     const width = Program.storageWidth(ty);
@@ -7622,7 +7612,7 @@ fn binaryRefs(s: *Sema, operation: ir.Op, ty: Int, lhs: ir.Ref, rhs: ir.Ref, fla
         .div_trunc_signed, .div_floor_signed, .div_ceil_signed, .div_exact_signed => bits = @intCast(ty.bits()),
         else => {
             if (!operation.supportsPadding()) return error.UnsupportedExpression;
-            scale = ty.signedness() == .signed;
+            scale = ty.signedness() == .signed or flag != null;
             if (!scale) bits = @intCast(ty.bits());
         },
     };
@@ -7638,8 +7628,8 @@ fn binaryRefs(s: *Sema, operation: ir.Op, ty: Int, lhs: ir.Ref, rhs: ir.Ref, fla
     var l = lhs;
     var r = rhs;
     if (scale) {
-        // Align the logical sign bit with the carrier's so overflow, wrapping
-        // and saturation happen at the same boundary. Scale a product once.
+        // Align the top bit with the carrier's so its overflow or carry flag
+        // describes the logical width. Scale a product only once.
         l = try s.shiftPadding(ty, l, .left);
         if (operation != .mul and operation != .mul_wrap and operation != .mul_sat)
             r = try s.shiftPadding(ty, r, .left);
@@ -7667,7 +7657,7 @@ fn binaryRefs(s: *Sema, operation: ir.Op, ty: Int, lhs: ir.Ref, rhs: ir.Ref, fla
             break :blk try s.add(.{ .width = .byte, .kind = .{ .constant = @intFromBool(bit) } });
         } else try s.add(.{ .width = .byte, .kind = .{ .overflow = ty.signedness() } });
     }
-    return Operand.typed(ty, if (scale) try s.shiftPadding(ty, result, .right_signed) else result);
+    return Operand.typed(ty, if (scale) try s.restorePadding(ty, result, .high) else result);
 }
 
 fn comptimeInteger(s: *const Sema, local: Local) !Literal {

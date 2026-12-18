@@ -8,7 +8,7 @@ const tests = @import("tests.zig");
 const Operation = enum { add, sub, mul };
 
 test "both overflow fields agree with wide arithmetic and native Zig Debug" {
-    inline for (.{ u1, u2, u3, u4, u5, u6, u7, u8, i1, i3, i8, i12, u16, i16, i21, u32, i32, i33, i63, u64, i64 }) |T| {
+    inline for (.{ u1, u2, u3, u4, u5, u6, u7, u8, i1, i3, i8, u9, i12, u16, i16, i21, u24, u32, i32, u33, i33, u63, i63, u64, i64 }) |T| {
         inline for (std.enums.values(Operation)) |op| try checkPairs(T, op);
     }
 }
