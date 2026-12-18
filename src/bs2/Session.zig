@@ -9,6 +9,7 @@ const Atom = @import("atom").Atom;
 const Data = @import("atom").Data;
 const Pointer = @import("atom").Pointer;
 const TextReloc = @import("atom").TextReloc;
+const backend = @import("backend");
 const call_borrow = @import("call_borrow");
 const Diagnostic = @import("diagnostic").Diagnostic;
 const elf = @import("elf");
@@ -75,7 +76,7 @@ pub fn init(gpa: Allocator) Session {
         .gpa = gpa,
         .abi = Files.empty.abi,
         .linux_range = Files.empty.linux_range,
-        .cpu = Files.empty.cpu,
+        .cpu = Files.empty.cpu.model,
         .jobs = .empty,
         .committed = null,
         .state = .idle,
@@ -777,7 +778,7 @@ pub fn request(s: *Session, root: []const u8, entry: ?[]const u8) ![]const u8 {
     if (s.state != .idle) return error.Busy;
     s.clearDiagnostic();
     // Snapshots retain static model identities. Wider CPUs also need AVX layouts.
-    if (s.cpu != &std.Target.x86.cpu.x86_64 and s.cpu != &std.Target.x86.cpu.x86_64_v2) return error.UnsupportedCpu;
+    const cpu = if (s.cpu == backend.baseline.model) &backend.baseline else if (s.cpu == backend.v2.model) &backend.v2 else return error.UnsupportedCpu;
     try Files.checkPath(root);
     s.state = .{ .discovering = .{ .snapshot = .{
         .arena = .init(s.gpa),
@@ -789,7 +790,7 @@ pub fn request(s: *Session, root: []const u8, entry: ?[]const u8) ![]const u8 {
     const d = &s.state.discovering;
     d.snapshot.files.abi = s.abi;
     d.snapshot.files.linux_range = s.linux_range;
-    d.snapshot.files.cpu = s.cpu;
+    d.snapshot.files.cpu = cpu;
     const arena = d.snapshot.arena.allocator();
     if (entry) |name| d.snapshot.entry = try arena.dupe(u8, name);
     const first = try arena.dupe(u8, root);

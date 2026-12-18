@@ -12,9 +12,13 @@ const names = @import("names");
 const arch: std.Target.Cpu.Arch = .x86_64;
 const os: std.Target.Os.Tag = .linux;
 
-pub fn target(abi: std.Target.Abi, model: *const std.Target.Cpu.Model) std.Target {
+// Expand feature dependencies once, not on every builtin.cpu query.
+pub const baseline = std.Target.x86.cpu.x86_64.toCpu(arch);
+pub const v2 = std.Target.x86.cpu.x86_64_v2.toCpu(arch);
+
+pub fn target(abi: std.Target.Abi, cpu: *const std.Target.Cpu) std.Target {
     const system = os.defaultVersionRange(arch, abi);
-    return .{ .cpu = model.toCpu(arch), .os = system, .abi = abi, .ofmt = .default(os, arch) };
+    return .{ .cpu = cpu.*, .os = system, .abi = abi, .ofmt = .default(os, arch) };
 }
 
 pub fn x86Feature(cpu: *const std.Target.Cpu, name: []const u8) !bool {

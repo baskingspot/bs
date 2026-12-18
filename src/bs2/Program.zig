@@ -7417,12 +7417,11 @@ pub const CpuQuery = struct {
         return p.zir.nullTerminatedString(field.field_name_start);
     }
 
-    pub fn resolve(q: CpuQuery, p: *const Program, model: *const std.Target.Cpu.Model) !bool {
+    pub fn resolve(q: CpuQuery, p: *const Program, cpu: *const std.Target.Cpu) !bool {
         var buf: [max_parameters]Inst.Ref = undefined;
         const args = try p.arguments(q.start, 2, &buf);
         if (!std.mem.eql(u8, try literal(p, args[0]), "x86")) return error.UnsupportedExpression;
-        const cpu = model.toCpu(.x86_64);
-        if (q.method == .has) return backend.x86Feature(&cpu, try literal(p, args[1]));
+        if (q.method == .has) return backend.x86Feature(cpu, try literal(p, args[1]));
         const list = args[1].toIndex() orelse return error.UnsupportedExpression;
         if (p.tag(list) != .array_init_ref) return error.UnsupportedExpression;
         const array = try aggregate.arrayInit(&p.zir, list);
@@ -7431,7 +7430,7 @@ pub const CpuQuery = struct {
         const all = q.method == .hasAll;
         var present = all;
         for (array.operands) |item| {
-            const enabled = try backend.x86Feature(&cpu, try literal(p, item));
+            const enabled = try backend.x86Feature(cpu, try literal(p, item));
             if (enabled != all) present = !all;
         }
         return present;
