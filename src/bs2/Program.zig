@@ -49,14 +49,12 @@ checks: []const Inst.Index,
 
 const LocalRecords = struct {
     arena: Allocator,
-    // Field signatures can capture error sets before borrow returns Program by value.
-    zir: Zir,
     // A failed revision can retry a lookup against the same file arena.
     // Cache unsupported layouts too, so each literal allocates only once.
     types: std.AutoHashMapUnmanaged(Inst.Index, ?*const Record) = .empty,
     tagged: std.AutoHashMapUnmanaged(Inst.Index, *const Record.Tagged) = .empty,
     nested: std.StringHashMapUnmanaged(*const Record) = .empty,
-    sets: std.AutoHashMapUnmanaged(u32, ErrorSet) = .empty,
+    sets: std.AutoHashMapUnmanaged(Inst.Index, ErrorSet) = .empty,
     callbacks: std.AutoHashMapUnmanaged(Inst.Index, *const Signature) = .empty,
 };
 
@@ -118,7 +116,7 @@ pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *
         .imports = &.{},
         .checks = &.{},
     };
-    p.local_records.* = .{ .arena = arena, .zir = zir };
+    p.local_records.* = .{ .arena = arena };
     const index = zir.extra[@backingInt(Zir.ExtraIndex.imports)];
     if (index != 0) {
         const header = zir.extraData(Inst.Imports, index);
@@ -332,6 +330,8 @@ fn autoField(p: *const Program, f: aggregate.Field, container: Inst.Index, prefi
     // the alias follows the container in source order.
     if (prefix.len != 0 and f.default_body == null and try p.isThisBody(body))
         return .{ .record = try p.namedRecord("", .main_struct_inst) orelse return error.UnsupportedSignature };
+    if (f.default_body == null and body.len == 2 and p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .struct_decl)
+        return .{ .record = try p.pointedRecord(f.ty) };
     if (f.default_body == null) if (try p.sliceField(body, try p.result(body))) |slice| return slice;
     if (body.len == 1) return .{ .scalar = try Scalar.fromRef(try p.result(body)) };
     if (f.default_body == null and body.len == 2 and try p.result(body) == body[0].toRef() and p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .union_decl)
@@ -382,7 +382,7 @@ fn taggedField(p: *const Program, name: []const u8, inst: Inst.Index) !*const Re
 
 fn enumField(p: *const Program, name: []const u8, inst: Inst.Index) !Record.FieldType {
     const e = try enum_decl.read(&p.zir, inst);
-    const backing = if (e.tag) |ref| try intType(ref) else try Int.init(.unsigned, std.math.log2_int_ceil(u32, @intCast(e.fields.names.len)));
+    const backing = if (e.tag_body) |body| try intType(try enum_decl.result(&p.zir, body)) else try Int.init(.unsigned, std.math.log2_int_ceil(u32, @intCast(e.fields.names.len)));
     if (backing.bits() == 0) return error.UnsupportedSignature;
     return .{ .tag = .{ .name = name, .ty = backing, .inst = inst } };
 }
@@ -744,7 +744,8 @@ pub const Element = union(enum) {
     record: *const Record,
     // Only for single-pointer parameters. The container instruction is
     // unique within a live file revision, even without a record layout.
-    incomplete: *const Inst.Data,
+    // anyopaque has no container identity.
+    incomplete: ?*const Inst.Data,
     slice: Slice,
     type_value,
 
@@ -935,23 +936,25 @@ pub const Parameter = struct {
     }
 };
 
-// Borrow the declaring file's ZIR. Indices are local to one revision, so
-// compare names when checking calls and replaying cached signatures.
+// Names borrow their own file's ZIR. Only file-local sets use slot reads;
+// qualified sets replay the original path in Sema instead.
 pub const ErrorSet = struct {
-    zir: *const Zir,
-    members: []const u32,
+    members: []const []const u8,
     owners: []const u32,
 
-    fn fields(zir: *const Zir, index: Inst.Index) []const u32 {
-        const inst = zir.instructions.items(.data)[@backingInt(index)];
-        const decl = zir.extraData(Inst.ErrorSetDecl, inst.pl_node.payload_index);
-        return zir.extra[decl.end..][0..decl.data.fields_len];
+    fn literal(p: *const Program, index: Inst.Index) !ErrorSet {
+        const cache = p.local_records;
+        if (cache.sets.get(index)) |set| return set;
+        const decl = p.zir.extraData(Inst.ErrorSetDecl, p.data(index).pl_node.payload_index);
+        const members = try cache.arena.alloc([]const u8, decl.data.fields_len);
+        for (members, p.zir.extra[decl.end..][0..members.len]) |*name, field| name.* = p.zir.nullTerminatedString(@fromBackingInt(field));
+        const set: ErrorSet = .{ .members = members, .owners = &.{} };
+        try cache.sets.put(cache.arena, index, set);
+        return set;
     }
 
     pub fn contains(set: ErrorSet, name: []const u8) bool {
-        for (set.members) |field| {
-            if (std.mem.eql(u8, name, set.zir.nullTerminatedString(@fromBackingInt(field)))) return true;
-        }
+        for (set.members) |other| if (std.mem.eql(u8, name, other)) return true;
         return false;
     }
 
@@ -960,8 +963,7 @@ pub const ErrorSet = struct {
     pub fn status(set: ErrorSet, name: []const u8) !u8 {
         if (std.mem.eql(u8, name, "SkipZigTest")) return 2;
         var rank: usize = 1;
-        for (set.members) |field| {
-            const other = set.zir.nullTerminatedString(@fromBackingInt(field));
+        for (set.members) |other| {
             if (!std.mem.eql(u8, other, "SkipZigTest") and std.mem.lessThan(u8, other, name)) rank += 1;
         }
         return std.math.cast(u8, if (rank == 1) rank else rank + 1) orelse error.UnsupportedSignature;
@@ -969,10 +971,9 @@ pub const ErrorSet = struct {
 
     pub fn missing(dest: ErrorSet, src: ErrorSet) ?[]const u8 {
         if (dest.members.ptr == src.members.ptr and dest.members.len == src.members.len) return null;
-        for (src.members, 0..) |field, i| {
-            const name = src.zir.nullTerminatedString(@fromBackingInt(field));
+        for (src.members, 0..) |name, i| {
             // Replaying an unchanged declaration in new ZIR stays linear.
-            if (i < dest.members.len and std.mem.eql(u8, name, dest.zir.nullTerminatedString(@fromBackingInt(dest.members[i])))) continue;
+            if (i < dest.members.len and std.mem.eql(u8, name, dest.members[i])) continue;
             if (!dest.contains(name)) return name;
         }
         return null;
@@ -1020,77 +1021,119 @@ pub const ErrorSet = struct {
 };
 
 // Visit each declaration once, even when aliases form a diamond. Only the
-// active path is cyclic. AstGen interns field names within this file.
-const SetBuilder = struct {
-    owners: [64]u32 = undefined,
-    count: usize = 0,
-    active: std.bit_set.Static(64) = .empty,
-    literal: ?[]const u32 = null,
-    members: error_flow.Members = .empty,
+// active path is cyclic. A declaration body identifies both file and slot.
+pub const SetBuilder = struct {
+    seen: [64][*]const Inst.Index,
+    owners: [64]u32,
+    count: usize,
+    active: std.bit_set.Static(64),
+    literal: ?[]const []const u8,
+    members: error_flow.Members,
 
-    // A single literal already has unique names and can stay in ZIR,
-    // including sets larger than the temporary merge buffer.
-    fn add(b: *SetBuilder, fields: []const u32) !void {
+    pub const empty: SetBuilder = .{
+        .seen = undefined,
+        .owners = undefined,
+        .count = 0,
+        .active = .empty,
+        .literal = null,
+        .members = .empty,
+    };
+
+    // A single literal already has unique names. Borrow its cached slice
+    // even when it would not fit in the temporary merge buffer.
+    fn add(b: *SetBuilder, fields: []const []const u8) !void {
         if (fields.len == 0) return;
         if (b.literal) |first| {
-            try b.members.merge(first);
+            for (first) |name| try b.members.add(name);
             b.literal = null;
         } else if (b.members.len == 0) {
             b.literal = fields;
             return;
         }
-        try b.members.merge(fields);
+        for (fields) |name| try b.members.add(name);
     }
 
-    fn visit(b: *SetBuilder, p: *const Program, slot: u32) error{ UnsupportedSignature, UnsupportedDeclaration }!void {
-        if (std.mem.findScalar(u32, b.owners[0..b.count], slot)) |i| {
+    fn operand(p: *const Program, ref: Inst.Ref) !void {
+        switch (p.tag(ref.toIndex() orelse return error.UnsupportedSignature)) {
+            .error_set_decl, .decl_val, .field_ptr_load, .merge_error_sets => {},
+            else => return error.UnsupportedSignature,
+        }
+    }
+
+    pub fn visit(b: *SetBuilder, p: *const Program, decl: Decl, scope: ?Inst.Index, resolver: anytype) anyerror!void {
+        try p.checkDecl(decl);
+        if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.UnsupportedSignature;
+        const body = decl.value_body orelse return error.UnsupportedSignature;
+        if (std.mem.findScalar([*]const Inst.Index, b.seen[0..b.count], body.ptr)) |i| {
             if (b.active.isSet(i)) return error.UnsupportedSignature;
             return;
         }
         const n = b.count;
         if (n == b.owners.len) return error.UnsupportedSignature;
-        b.owners[n] = slot;
+        b.seen[n] = body.ptr;
+        if (@TypeOf(resolver) == @TypeOf(null)) b.owners[n] = @intCast(p.decls.getIndex(p.zir.nullTerminatedString(decl.name)).?);
         b.count += 1;
         b.active.set(n);
         defer b.active.unset(n);
-        const decl = p.decls.values()[slot];
-        try p.checkDecl(decl);
-        if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.UnsupportedSignature;
-        const body = decl.value_body orelse return error.UnsupportedSignature;
         if (body.len < 2 or (p.result(body) catch return error.UnsupportedSignature) != body[body.len - 2].toRef()) return error.UnsupportedSignature;
-        // The only accepted operations are leaves and binary unions. Every
-        // leaf contributes, so no intermediate set needs to be materialized.
+        // Path setup instructions cannot themselves be sets. Check the root
+        // and both operands so a bare import never becomes an empty set.
+        try operand(p, body[body.len - 2].toRef());
         for (body[0 .. body.len - 1]) |i| switch (p.tag(i)) {
-            .error_set_decl => try b.add(ErrorSet.fields(&p.zir, i)),
+            .error_set_decl => try b.add((try ErrorSet.literal(p, i)).members),
             .decl_val => {
                 const name = p.data(i).str_tok.get(p.zir);
-                try b.visit(p, @intCast(p.decls.getIndex(name) orelse return error.UnsupportedSignature));
+                if (scope) |owner| if (try p.findMember(.local, p.zir.typeDecls(owner), name)) |member| {
+                    try b.visit(p, p.zir.getDeclaration(member), owner, resolver);
+                    continue;
+                };
+                try b.visit(p, p.decls.get(name) orelse return error.UnsupportedSignature, null, resolver);
+            },
+            .decl_ref, .field_ptr, .import, .ref => {},
+            .field_ptr_load => {
+                if (@TypeOf(resolver) == @TypeOf(null)) return error.QualifiedSet;
+                var fields: [names.max_fields][]const u8 = undefined;
+                try resolver.visit(b, p, try names.read(&p.zir, i.toRef(), null, &fields));
             },
             .merge_error_sets => {
                 const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
-                if (bin.lhs.toIndex() == null or bin.rhs.toIndex() == null) return error.UnsupportedSignature;
+                try operand(p, bin.lhs);
+                try operand(p, bin.rhs);
             },
             else => return error.UnsupportedSignature,
         };
     }
+
+    pub fn finish(b: *SetBuilder, arena: Allocator) !ErrorSet {
+        return .{ .members = b.literal orelse try arena.dupe([]const u8, b.members.items()), .owners = &.{} };
+    }
 };
 
-fn errorSet(p: *const Program, ref: Inst.Ref) !?ErrorSet {
+fn errorSet(p: *const Program, ref: Inst.Ref, resolver: anytype) !?ErrorSet {
     if (ref == .none or ref == .anyerror_type) return null;
     const index = ref.toIndex() orelse return error.UnsupportedSignature;
-    if (p.tag(index) == .error_set_decl) return .{ .zir = &p.local_records.zir, .members = ErrorSet.fields(&p.zir, index), .owners = &.{} };
+    if (p.tag(index) == .error_set_decl) {
+        const set = try ErrorSet.literal(p, index);
+        return set;
+    }
+    if (p.tag(index) == .field_ptr_load and @TypeOf(resolver) != @TypeOf(null)) {
+        const set = try resolver.resolveSet(ref);
+        return set;
+    }
     if (p.tag(index) != .decl_val) return error.UnsupportedSignature;
-    const slot: u32 = @intCast(p.decls.getIndex(try p.declName(ref)) orelse return error.UnsupportedSignature);
+    const decl = p.decls.get(try p.declName(ref)) orelse return error.UnsupportedSignature;
+    const body = decl.value_body orelse return error.UnsupportedSignature;
+    const key = body[body.len - 1];
     const cache = p.local_records;
-    if (cache.sets.get(slot)) |set| return set;
-    var b: SetBuilder = .{};
-    try b.visit(p, slot);
-    const set: ErrorSet = .{
-        .zir = &cache.zir,
-        .members = b.literal orelse try cache.arena.dupe(u32, b.members.items()),
-        .owners = try cache.arena.dupe(u32, b.owners[0..b.count]),
+    if (cache.sets.get(key)) |set| return set;
+    var b: SetBuilder = .empty;
+    b.visit(p, decl, null, null) catch |err| switch (err) {
+        error.QualifiedSet => return if (@TypeOf(resolver) == @TypeOf(null)) error.UnsupportedSignature else try resolver.resolveSet(ref),
+        else => return err,
     };
-    try cache.sets.put(cache.arena, slot, set);
+    var set = try b.finish(cache.arena);
+    set.owners = try cache.arena.dupe(u32, b.owners[0..b.count]);
+    try cache.sets.put(cache.arena, key, set);
     return set;
 }
 
@@ -1104,6 +1147,7 @@ pub const Result = union(enum) {
     array: FixedArray,
     slice: Slice,
     optional_slice: Slice,
+    optional_many: pointer.Passing,
     plain_void,
     error_void: ?ErrorSet,
     error_scalar: struct { payload: Scalar, errors: ?ErrorSet },
@@ -1161,6 +1205,7 @@ pub const Result = union(enum) {
         if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
         if (a == .scalar) return std.meta.eql(a.scalar, b.scalar);
         if (a == .array) return std.meta.eql(a.array, b.array);
+        if (a == .optional_many) return a.optional_many == b.optional_many;
         if (a.recordPayload()) |record| if (!record.same(b.recordPayload().?)) return false;
         if (a.slicePayload()) |x| {
             const y = b.slicePayload().?;
@@ -1205,7 +1250,7 @@ pub const Result = union(enum) {
             .scalar => |ty| ty.storage(),
             // Records and arrays return the caller's address, slices the borrowed pointer.
             // An absent optional returns zero without initializing the payload.
-            .uint128, .record, .optional_record, .array, .slice, .optional_slice => .qword,
+            .uint128, .record, .optional_record, .array, .slice, .optional_slice, .optional_many => .qword,
             // Only narrow payloads fit above the low status byte.
             .error_scalar => if (r.indirectLayout() != null) .byte else .qword,
         };
@@ -1922,12 +1967,13 @@ pub const Signature = struct {
     // Every cached call retains this column. Fixed arrays have scalar
     // elements, so their extent can occupy the record pointer's slot.
     const Named = struct { file: []const u8, ref: Inst.Ref };
-    aggregate_info: [ir.max_arguments]extern union { record: ?*const Record, incomplete: *const Inst.Data, array_len: u32, callback: *const Signature, named: *const Named },
+    aggregate_info: [ir.max_arguments]extern union { record: ?*const Record, incomplete: ?*const Inst.Data, array_len: u32, callback: *const Signature, named: *const Named },
     incomplete: std.bit_set.Static(ir.max_arguments),
     named_params: std.bit_set.Static(ir.max_arguments),
     callbacks: std.bit_set.Static(ir.max_arguments),
     scalars: [ir.max_arguments]Scalar,
     passing: [ir.max_arguments]pointer.Passing,
+    alignments: [ir.max_arguments]?std.mem.Alignment,
     void_params: std.bit_set.Static(ir.max_arguments),
     error_params: std.bit_set.Static(ir.max_arguments),
     discarded: std.bit_set.Static(ir.max_arguments),
@@ -1947,6 +1993,7 @@ pub const Signature = struct {
             .callbacks = .empty,
             .scalars = undefined,
             .passing = undefined,
+            .alignments = @splat(null),
             .void_params = .empty,
             .error_params = .empty,
             .discarded = .empty,
@@ -2175,6 +2222,7 @@ pub const Signature = struct {
         if (arg == .inferred_pointer) {
             if (param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
             sig.passing[index] = arg.inferred_pointer.passing();
+            sig.alignments[index] = arg.inferred_pointer.attrs.alignment;
             sig.scalars[index] = .{ .integer = arg.inferred_pointer.child };
             return;
         }
@@ -2286,7 +2334,7 @@ pub const Signature = struct {
             sig.result = try resolver.computedResult(decl, call, sig.instance);
             return;
         }
-        const set = try p.errorSet(spec.error_set);
+        const set = try p.errorSet(spec.error_set, resolver);
         if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.enumOf(spec.result)) |e| {
             if (spec.wrapper != .plain) return error.UnsupportedSignature;
             resolver.result = e;
@@ -2396,13 +2444,15 @@ pub const Signature = struct {
         return .{
             .elem = if (sig.incomplete.isSet(index)) .{ .incomplete = info.incomplete } else if (info.record) |r| .{ .record = r } else .{ .scalar = sig.scalars[index] },
             .passing = sig.passing[index],
-            .alignment = if (sig.instance.len != 0 and sig.instance[index] == .inferred_pointer) sig.instance[index].inferred_pointer.attrs.alignment else null,
+            .alignment = sig.alignments[index],
             .array_len = 0,
         };
     }
 
     pub fn acceptsCallback(expected: *const Signature, actual: *const Signature) !bool {
         if (!expected.sameParameters(actual, .callback)) return false;
+        if (expected.result == .optional_many and actual.result == .optional_many)
+            return !expected.result.optional_many.isMutableMany() or actual.result.optional_many.isMutableMany();
         // Zig permits representation-identical integers such as u64 and
         // usize here. Keep their identities distinct for dependency replay.
         var adjusted = actual.result;
@@ -2423,8 +2473,7 @@ pub const Signature = struct {
         }
         if (!expected.result.same(adjusted)) return false;
         // A bare function address cannot carry a status translation table.
-        for (src.members) |field| {
-            const name = src.zir.nullTerminatedString(@fromBackingInt(field));
+        for (src.members) |name| {
             if (try src.status(name) != try dest.status(name)) return error.UnsupportedSignature;
         }
         return true;
@@ -2684,12 +2733,20 @@ fn namedResult(p: *const Program, ref: Inst.Ref, optional: bool, resolver: anyty
     return resolved;
 }
 
-pub fn optionalSlice(p: *const Program, ref: Inst.Ref) !?Result.Slice {
+fn optionalPointer(p: *const Program, ref: Inst.Ref) !?Result {
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) != .optional_type) return null;
     const ptr = try pointer.decode(&p.zir, p.data(i).un_node.operand) orelse return null;
-    if (!ptr.passing.isSlice() or ptr.elem != .u8_type) return error.UnsupportedSignature;
-    return .{ .elem = .{ .scalar = .{ .integer = ir.Width.byte.integer() } }, .passing = ptr.passing };
+    if (ptr.elem != .u8_type) return error.UnsupportedSignature;
+    if (ptr.passing == .many or ptr.passing == .mutable_many) return .{ .optional_many = ptr.passing };
+    if (!ptr.passing.isSlice()) return error.UnsupportedSignature;
+    return .{ .optional_slice = .{ .elem = .{ .scalar = .{ .integer = ir.Width.byte.integer() } }, .passing = ptr.passing } };
+}
+
+pub fn optionalSlice(p: *const Program, ref: Inst.Ref) !?Result.Slice {
+    const ty = try p.optionalPointer(ref) orelse return null;
+    if (ty != .optional_slice) return error.UnsupportedSignature;
+    return ty.optional_slice;
 }
 
 fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver: anytype, context: ?Context) !Result {
@@ -2722,10 +2779,10 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             return .fromSlice(try ptr.resolve(try pointer.byteAlignment(try p.integer(ptr.alignment))));
         }
         if (p.tag(last) == .optional_type and try p.result(body) == last.toRef()) {
-            if (try p.optionalSlice(last.toRef())) |slice| {
+            if (try p.optionalPointer(last.toRef())) |result_type| {
                 if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
                 if (body.len == 3 and p.data(last).un_node.operand != body[0].toRef()) return error.UnsupportedSignature;
-                return .{ .optional_slice = slice };
+                return result_type;
             }
         }
     }
@@ -2753,7 +2810,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         break :blk .{ .slice = .{ .elem = try p.element(ptr.elem), .passing = ptr.passing } };
     } else if (try error_flow.returnType(p.zir, info)) |ty| blk: {
         if (decl.linkage != .normal) return error.UnsupportedSignature;
-        const set = try p.errorSet(ty.error_set);
+        const set = try p.errorSet(ty.error_set, resolver);
         if (ty.payload == .void_type) break :blk .{ .error_void = set };
         if (try p.taggedResult(ty.payload, set)) |tagged| break :blk tagged;
         if (try p.optionalSlice(ty.payload)) |slice| break :blk .{ .error_slice = .{ .payload = slice, .errors = set, .optional = true } };
@@ -2777,6 +2834,7 @@ fn callbackScalar(p: *const Program, ref: Inst.Ref) !Scalar {
 }
 
 fn pointerElement(p: *const Program, ref: Inst.Ref) !Element {
+    if (ref == .anyopaque_type) return .{ .incomplete = null };
     if (ref.toIndex()) |i| {
         if (p.tag(i) != .decl_val) return error.UnsupportedSignature;
         return .{ .record = try p.pointedRecord(ref) };
@@ -2786,9 +2844,10 @@ fn pointerElement(p: *const Program, ref: Inst.Ref) !Element {
 
 fn callbackResult(p: *const Program, ref: Inst.Ref) !Result {
     if (ref == .void_type) return .plain_void;
+    if (try p.optionalPointer(ref)) |ty| return if (ty == .optional_many) ty else error.UnsupportedSignature;
     if (ref.toIndex()) |i| if (p.tag(i) == .error_union_type) {
         const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
-        const set = try p.errorSet(bin.lhs) orelse return error.UnsupportedSignature;
+        const set = try p.errorSet(bin.lhs, null) orelse return error.UnsupportedSignature;
         if (bin.rhs == .void_type) return .{ .error_void = set };
         return Result.errorScalar(try p.callbackScalar(bin.rhs), set);
     };
@@ -2887,6 +2946,17 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
             continue;
         };
         var passing: pointer.Passing = .value;
+        if (!external and (param_body.len == 2 or param_body.len == 3)) {
+            const last = param_body[param_body.len - 2];
+            if (p.tag(last) == .ptr_type and p.data(last).ptr_type.flags.has_align and ref == last.toRef()) {
+                const ptr = try pointer.aligned(&p.zir, p.data(last).ptr_type);
+                if (ptr.size != .many or (param_body.len == 3 and ptr.alignment != param_body[0].toRef())) return error.UnsupportedSignature;
+                const aligned = try ptr.resolve(try pointer.byteAlignment(try p.integer(ptr.alignment)));
+                sig.alignments[index] = aligned.attrs.alignment;
+                passing = aligned.passing();
+                ref = try intRef(aligned.child);
+            }
+        }
         if (try pointer.decodeParameter(&p.zir, ref, external)) |ptr| {
             passing = ptr.passing;
             ref = ptr.elem;

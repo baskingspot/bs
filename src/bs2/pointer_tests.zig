@@ -8,6 +8,119 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "opaque contexts borrow the caller's record across direct and indirect calls" {
+    const source =
+        \\const R = struct { n: usize };
+        \\fn bump(ctx: *anyopaque) void {
+        \\    const r: *R = @ptrCast(@alignCast(ctx));
+        \\    r.n += 7;
+        \\}
+        \\fn read(ctx: *const anyopaque) u8 {
+        \\    const r: *const R = @ptrCast(@alignCast(ctx));
+        \\    return @intCast(r.n);
+        \\}
+        \\fn apply(ctx: *anyopaque, f: *const fn (*anyopaque) void, g: *const fn (*const anyopaque) u8) u8 {
+        \\    f(ctx);
+        \\    return g(ctx);
+        \\}
+        \\export fn start() u8 {
+        \\    var r = R{ .n = 3 };
+        \\    bump(&r);
+        \\    const a = read(&r);
+        \\    const b = apply(&r, bump, read);
+        \\    return a + b + @as(u8, @intCast(r.n));
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 44);
+}
+
+test "opaque context cast observes the file record layout through a self alias" {
+    const root =
+        \\const State = @import("state.zig");
+        \\export fn start() usize {
+        \\    var bytes = [_]u8{ 1, 2, 3 };
+        \\    var s = State{ .end = 9, .buffer = &bytes };
+        \\    State.resize(&s);
+        \\    return s.end;
+        \\}
+    ;
+    const body =
+        \\const State = @This();
+        \\pub fn resize(ctx: *anyopaque) void {
+        \\    const self: *State = @ptrCast(@alignCast(ctx));
+        \\    advance(self, self.buffer.len);
+        \\}
+        \\fn advance(self: *State, n: usize) void { self.end += n; }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "state.zig", .bytes = "end: usize, buffer: []u8, " ++ body },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 12);
+    files[1].bytes = "buffer: []u8, end: usize, " ++ body;
+    try tests.checkFiles(&s, &files, "start", 12);
+}
+
+test "opaque context casts check alignment even before a field load" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    // The model places the first byte-aligned allocation at address 1.
+    const source =
+        \\const R = struct { n: usize };
+        \\const Byte = struct { n: u8 };
+        \\fn check(ctx: *const anyopaque) u8 {
+        \\    const r: *const R = @ptrCast(@alignCast(ctx));
+        \\    _ = r;
+        \\    return 8;
+        \\}
+        \\export fn start() u8 { const x = Byte{ .n = 4 }; return check(&x); }
+    ;
+    try tests.checkSource(&s, source, "start", error.ReachedUnreachable);
+}
+
+test "opaque contexts preserve access and the lifetime of slice fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const R = struct { n: usize }; export fn start() u8 { const r = R{ .n = 4 }; f(&r); return 0; }";
+    inline for (.{
+        "fn f(ctx: *anyopaque) void { _ = ctx; }",
+        "fn f(ctx: *const anyopaque) void { const x: *R = @ptrCast(@alignCast(ctx)); x.n = 8; }",
+        "fn f(ctx: *const anyopaque) void { const x: *const R = @ptrCast(@alignCast(ctx)); x.n = 8; }",
+        "fn f(ctx: *const anyopaque) void { g(ctx); } fn g(ctx: *anyopaque) void { _ = ctx; }",
+        "fn f(ctx: *const anyopaque) void { g(ctx, h); } fn g(ctx: *const anyopaque, cb: *const fn (*const anyopaque) void) void { cb(ctx); } fn h(ctx: *anyopaque) void { _ = ctx; }",
+    }) |body| try testing.expectError(error.TypeMismatch, s.begin(head ++ body, "start"));
+    try testing.expectError(error.UnsupportedExpression, s.begin(head ++ "fn f(ctx: *const anyopaque) void { const x: *const R = @ptrCast(ctx); _ = x; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\const R = struct { buf: ?[]u8 };
+        \\fn save(ctx: *anyopaque, buf: []u8) void {
+        \\    const r: *R = @ptrCast(@alignCast(ctx));
+        \\    r.buf = buf;
+        \\}
+        \\fn forward(ctx: *anyopaque) void {
+        \\    var buf = [_]u8{42};
+        \\    save(ctx, &buf);
+        \\}
+        \\export fn start() u8 { var r = R{ .buf = null }; forward(&r); return 0; }
+    , "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\const R = struct { buf: []u8 };
+        \\fn view(ctx: *const anyopaque) []u8 {
+        \\    const r: *const R = @ptrCast(@alignCast(ctx));
+        \\    return r.buf;
+        \\}
+        \\fn escape() []u8 {
+        \\    var buf = [_]u8{42};
+        \\    const r = R{ .buf = &buf };
+        \\    return view(&r);
+        \\}
+        \\export fn start() u8 { return escape()[0]; }
+    , "start"));
+}
+
 test "dispatch pointers bind imported records independently of layout availability" {
     const root =
         \\const Reader = @import("Reader.zig");
@@ -40,6 +153,15 @@ test "dispatch pointers bind imported records independently of layout availabili
     files[0].bytes = writable;
     files[1].bytes = "pub fn send(x: *const @import(\"Reader.zig\")) u8 { _ = x; return 1; }";
     try tests.checkFiles(&s, &files, "start", 37);
+    files[1].bytes = "pub fn send(x: *const @import(\"Reader.zig\")) u8 { return x.read(3); }";
+    const reader = incomplete ++ "const R = @This(); pub fn unused() void { @compileError(\"unused\"); }";
+    files[3].bytes = reader ++ "pub fn read(_: *const R, n: u8) u8 { return n; }";
+    try tests.checkFiles(&s, &files, "start", 37);
+    files[3].bytes = reader ++ "pub fn read(_: *R, n: u8) u8 { return n; }";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[3].bytes = reader ++ "fn read(_: *const R, n: u8) u8 { return n; }";
+    try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
+    files[3].bytes = incomplete;
     files[1].bytes = "pub fn send(x: *@import(\"Reader.zig\")) u8 { return x.n; }";
     try testing.expectError(error.UnsupportedExpression, s.beginFiles(&files, "start"));
     files[3].bytes = "n: u8,";
@@ -820,6 +942,28 @@ test "a projected constant pointer can be returned again but not written or repl
     , "start"));
 }
 
+test "many pointer parameter alignment reaches generic reflection without strengthening a borrow" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn describe(p: anytype) usize {
+        \\    const info = @typeInfo(@TypeOf(p));
+        \\    if (info != .pointer or info.pointer.size != .many or info.pointer.attrs.@"const") return 99;
+        \\    const a = info.pointer.attrs.@"align" orelse @alignOf(info.pointer.child);
+        \\    return 10 * @sizeOf(info.pointer.child) + a;
+        \\}
+        \\fn weak(p: [*]align(1) u32) usize { return describe(p); }
+        \\fn probe(p: [*]u32) usize { return describe(p) + weak(p); }
+        \\export fn start() usize { var a = [_]u32{1}; return probe(&a); }
+    ;
+    try tests.checkSource(&s, source, "start", 85);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn strong(p: [*]align(8) u32) usize { return @intFromPtr(p); }
+        \\export fn probe(p: [*]u32) usize { return strong(p); }
+        \\export fn start() usize { return 0; }
+    , "start"));
+}
+
 test "integer slice byte casts alias the selected words without changing their extent" {
     const source =
         \\fn bytes(xs: []u16) []align(2) u8 { return @ptrCast(xs); }
@@ -1224,6 +1368,101 @@ test "borrowing an indexed typed local keeps its address and checks mutability" 
     try tests.checkSource(&s, "const R=struct{x:u8}; fn set(p:*R) void { p.x=4; } export fn start() u8 { var r:R=.{.x=2}; set(&r); return r.x; }", "start", 4);
 }
 
+test "field parent pointers update the original record and follow layout edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "const Child = struct { n: u8 }; const Parent = struct { total: u64, ";
+    const body =
+        \\tail: u8 };
+        \\fn add(c: *Child) void {
+        \\    const p: *Parent = @alignCast(@fieldParentPtr("child", c));
+        \\    p.tail += c.n;
+        \\}
+        \\export fn start() u8 {
+        \\    var p = Parent{ .total = 100, .pad = 7, .child = .{ .n = 13 }, .tail = 26 };
+        \\    add(&p.child);
+        \\    return p.tail + @offsetOf(Parent, "child");
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "pad: u8, child: Child, " ++ body, "start", 48);
+    try tests.checkSource(&s, prefix ++ "child: Child, pad: u8, " ++ body, "start", 47);
+}
+
+test "field pointers retain sibling slice borrows through calls and later writes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const C = struct { n: usize };
+        \\const P = struct { buf: []const u8, c: C };
+        \\fn view(c: *const C) []const u8 {
+        \\    const p: *const P = @fieldParentPtr("c", c);
+        \\    return p.buf;
+        \\}
+        \\export fn start() u8 { return bad()[0]; }
+        \\fn bad() []const u8 {
+        \\    var a = [_]u8{ 11, 13 };
+    ;
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++
+        \\    const x = P{ .buf = &a, .c = .{ .n = 3 } };
+        \\    return view(&x.c);
+        \\}
+    , "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++
+        \\    var x = P{ .buf = "ok", .c = .{ .n = 3 } };
+        \\    const p: *const P = @fieldParentPtr("c", &x.c);
+        \\    x.buf = &a;
+        \\    return p.buf;
+        \\}
+    , "start"));
+}
+
+test "field parent alignment is checked after subtracting the offset" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const C = struct { n: u8 };
+        \\const P = struct { wide: u64, a: C, b: C };
+        \\fn read(c: *const C) u8 {
+        \\    const p: *const P =
+    ;
+    const body =
+        \\    return p.a.n;
+        \\}
+        \\export fn start() u8 {
+        \\    const p = P{ .wide = 0, .a = .{ .n = 3 }, .b = .{ .n = 17 } };
+        \\    return read(&p.a);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "@alignCast(@fieldParentPtr(\"b\", c));" ++ body, "start", error.ReachedUnreachable);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "@fieldParentPtr(\"a\", c);" ++ body, "start"));
+}
+
+test "field parent pointers check field identity and cannot gain write access" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const C = struct { n: u8 };
+        \\const Other = struct { n: u8 };
+        \\const P = struct { tag: u8, child: C, other: Other };
+        \\fn get(p: *const P) u8 { return p.tag; }
+        \\fn read(c: *const C) u8 {
+        \\    const p:
+    ;
+    const body =
+        \\    return get(p);
+        \\}
+        \\export fn start() u8 {
+        \\    const p = P{ .tag = 31, .child = .{ .n = 3 }, .other = .{ .n = 17 } };
+        \\    return read(&p.child);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "*const P = @fieldParentPtr(\"child\", c);" ++ body, "start", 31);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "*P = @fieldParentPtr(\"child\", c);" ++ body, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "*const P = @fieldParentPtr(\"other\", c);" ++ body, "start"));
+    try testing.expectError(error.MissingMember, s.begin(prefix ++ "*const P = @fieldParentPtr(\"absent\", c);" ++ body, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "*const P = @fieldParentPtr(\"child\", c); p.tag = 1;" ++ body, "start"));
+}
+
 test "named record borrows follow layout edits through generic methods and free calls" {
     const prefix = "const W = struct { ";
     const body =
@@ -1246,6 +1485,60 @@ test "named record borrows follow layout edits through generic methods and free 
     defer s.deinit();
     try tests.checkSource(&s, prefix ++ "x: u8, y: u8," ++ body, "start", 64);
     try tests.checkSource(&s, prefix ++ "y: u8, x: u8," ++ body, "start", 64);
+}
+
+test "record field arguments alias their owner across layout edits" {
+    const prefix =
+        \\const W = @import("W.zig");
+        \\fn touch(view: *const W, dst: *W) u8 { dst.x += 3; return view.x; }
+    ;
+    const root = prefix ++
+        \\export fn start() u8 {
+        \\    var d: W.D = .init();
+        \\    const n = touch(&d.w, &d.w);
+        \\    return n + d.w.x + d.pad;
+        \\}
+    ;
+    const head = "const W = @This(); x: u8, pub const D = struct { ";
+    const tail = "pub fn init() D { return .{ .pad = 5, .w = .{ .x = 17 } }; } };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "W.zig", .bytes = head ++ "pad: u8, w: W, " ++ tail },
+        .{ .path = "Other.zig", .bytes = "x: u8," },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 45);
+    files[1].bytes = head ++ "w: W, pad: u8, " ++ tail;
+    try tests.checkFiles(&s, &files, "start", 45);
+    files[0].bytes = prefix ++
+        \\fn bad(d: *const W.D) u8 { return touch(&d.w, &d.w); }
+        \\export fn start() u8 { const d: W.D = .init(); return bad(&d); }
+    ;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[0].bytes = prefix ++
+        \\fn read(w: *const @import("Other.zig")) u8 { return w.x; }
+        \\export fn start() u8 { const d: W.D = .init(); return read(&d.w); }
+    ;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[1].bytes =
+        \\const W = @This();
+        \\path: ?[]u8 = null,
+        \\pub const D = struct { w: W, pub fn init() D { return .{ .w = .{} }; } };
+    ;
+    files[0].bytes =
+        \\const W = @import("W.zig");
+        \\fn set(w: *W, x: []u8) void { w.path = x; }
+        \\fn get(w: *const W) ?[]u8 { return w.path; }
+        \\fn leak() ?[]u8 {
+        \\    var buf = [_]u8{ 2, 3 };
+        \\    var d: W.D = .init();
+        \\    set(&d.w, &buf);
+        \\    return get(&d.w);
+        \\}
+        \\export fn start() u8 { return leak().?[0]; }
+    ;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
 }
 
 test "record pointer calls check identity, write access and retained slices" {

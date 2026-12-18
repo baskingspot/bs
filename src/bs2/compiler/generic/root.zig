@@ -7,6 +7,7 @@ const testing = std.testing;
 const frontend = @import("frontend");
 const Zir = frontend.Zir;
 const Inst = Zir.Inst;
+const names = @import("names");
 
 pub const Callback = @import("Callback.zig");
 
@@ -223,12 +224,7 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
             .optional_payload = false,
         };
         const bin = zir.extraData(Inst.Bin, inst.data.pl_node.payload_index).data;
-        if (bin.lhs != .anyerror_type) {
-            if (payload.len == 0 or bin.lhs != payload[0].toRef()) return error.UnsupportedSignature;
-            const tag = tags[@backingInt(payload[0])];
-            if (tag != .decl_val and tag != .error_set_decl) return error.UnsupportedSignature;
-            payload = payload[1..];
-        }
+        payload = try names.setPrefix(&zir, payload, bin.lhs);
         return fallibleResult(zir, payload, bin.rhs, bin.lhs, params, buf[0..params.len]);
     }
     const result: Type = result: {

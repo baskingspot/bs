@@ -77,7 +77,7 @@ fn checkType(zir: Zir, body: []const Inst.Index, ref: Inst.Ref) !void {
     }
     if (body[body.len - 1].toRef() != ref) return error.UnsupportedSignature;
     for (body) |i| switch (zir.instructions.items(.tag)[@backingInt(i)]) {
-        .import, .ref, .decl_val, .decl_ref, .field_ptr, .field_ptr_load, .ptr_type, .int_type, .error_union_type, .error_set_decl => {},
+        .import, .ref, .decl_val, .decl_ref, .field_ptr, .field_ptr_load, .ptr_type, .int_type, .optional_type, .error_union_type, .error_set_decl => {},
         else => return error.UnsupportedSignature,
     };
 }

@@ -444,6 +444,47 @@ test "imported target switches replay only the selected scalar" {
     }
 }
 
+test "target-selected namespace aliases replay equal-width integer types" {
+    const prefix =
+        \\const b = @import("builtin");
+        \\const os = b.os.tag;
+        \\const choose = b.link_libc or switch (os) {
+        \\    .windows,
+    ;
+    const suffix =
+        \\ => true, else => false };
+        \\const api = if (choose) @import("unsigned.zig") else switch (os) {
+        \\    .linux => @import("signed.zig"), else => @compileError("unused"),
+        \\};
+        \\const Handle = api.Handle;
+        \\fn check(x: Handle) u8 { return if (x < 0) 42 else 17; }
+        \\export fn start() u8 { return check(@bitCast(@as(u32, 0xffffffff))); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = undefined },
+        .{ .path = "signed.zig", .bytes = "pub const Handle = i32;" },
+        .{ .path = "unsigned.zig", .bytes = "pub const Handle = u32;" },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ ".wasi", ".linux", ".wasi", ".wasi" }, .{ 42, 17, 42, 42 }) |tag, expected| {
+        files[0].bytes = prefix ++ tag ++ suffix;
+        try tests.checkFiles(&s, &files, "start", expected);
+    }
+    try testing.expectEqual(s.committed.?.units.count(), s.committed.?.reused);
+}
+
+test "namespace conditions skip undemanded boolean operands" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const api = if (true or @compileError("unused")) A else @import("std").missing;
+        \\const A = struct { pub const T = u8; };
+        \\fn identity(x: api.T) u8 { return x; }
+        \\export fn start() u8 { return identity(42); }
+    , "start", 42);
+}
+
 test "target switches require a builtin binding, valid labels and a valid selected result" {
     const binding = "const builtin = @import(\"builtin\");";
     const start = "const n: u8 = switch (builtin.os.tag) { .linux => 7, ";

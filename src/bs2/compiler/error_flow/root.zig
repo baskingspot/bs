@@ -10,6 +10,7 @@ const frontend = @import("frontend");
 const Ast = frontend.Ast;
 const Zir = frontend.Zir;
 const Inst = Zir.Inst;
+const names = @import("names");
 
 /// Private calls pass the address of one byte per distinct error. Own
 /// the decoded name for replay and let each link assign fresh addresses.
@@ -64,43 +65,44 @@ test "a full capture keeps every old code and reserves zero for success" {
     for (codes, 0..) |code, i| try testing.expectEqual(code, try set.code(a, try a.print("E{d}", .{i})));
 }
 
-/// File-local interned identifiers in first occurrence order. Discard the
+/// Borrow decoded names in first occurrence order. Discard the
 /// builder on overflow; a partial set must never reach a signature.
 pub const Members = struct {
-    ids: [256]u32,
+    names: [256][]const u8,
     len: usize,
 
-    pub const empty: Members = .{ .ids = undefined, .len = 0 };
+    pub const empty: Members = .{ .names = undefined, .len = 0 };
 
-    pub fn items(m: *const Members) []const u32 {
-        return m.ids[0..m.len];
+    pub fn items(m: *const Members) []const []const u8 {
+        return m.names[0..m.len];
     }
 
-    pub fn merge(m: *Members, fields: []const u32) error{UnsupportedSignature}!void {
-        for (fields) |field| {
-            if (std.mem.findScalar(u32, m.items(), field) != null) continue;
-            if (m.len == m.ids.len) return error.UnsupportedSignature;
-            m.ids[m.len] = field;
-            m.len += 1;
-        }
+    pub fn add(m: *Members, name: []const u8) error{UnsupportedSignature}!void {
+        for (m.items()) |other| if (std.mem.eql(u8, name, other)) return;
+        if (m.len == m.names.len) return error.UnsupportedSignature;
+        m.names[m.len] = name;
+        m.len += 1;
     }
 };
 
-test "merging interned names agrees with bitwise union and never truncates" {
+test "merging names agrees with bitwise union and never truncates" {
+    var bytes: [256]u8 = undefined;
+    for (&bytes, 0..) |*v, i| v.* = @intCast(i);
     for (0..16) |a| for (0..16) |b| {
         var m: Members = .empty;
         for ([_]usize{ a, b }) |mask| for (0..4) |i| {
-            if (mask & (@as(usize, 1) << @intCast(i)) != 0) try m.merge(&.{@intCast(100 + i)});
+            if (mask & (@as(usize, 1) << @intCast(i)) != 0) try m.add(bytes[i..][0..1]);
         };
         var seen: usize = 0;
-        for (m.items()) |id| seen |= @as(usize, 1) << @intCast(id - 100);
+        for (m.items()) |name| seen |= @as(usize, 1) << @intCast(name[0]);
         try testing.expectEqual(a | b, seen);
         try testing.expectEqual(@popCount(seen), m.len);
     };
     var full: Members = .empty;
-    for (0..256) |i| try full.merge(&.{@intCast(i)});
-    try full.merge(&.{ 255, 0 });
-    try testing.expectError(error.UnsupportedSignature, full.merge(&.{256}));
+    for (0..256) |i| try full.add(bytes[i..][0..1]);
+    try full.add(&.{255});
+    try full.add(&.{0});
+    try testing.expectError(error.UnsupportedSignature, full.add("extra"));
 }
 
 pub const ReturnType = struct {
@@ -117,8 +119,7 @@ pub fn returnType(zir: Zir, info: Zir.FnInfo) error{UnsupportedSignature}!?Retur
     if (info.inferred_error_set and body.len == 0) return .{ .error_set = .none, .payload = info.ret_ty_ref };
     if (body.len == 0) return null;
 
-    // An optional slice adds an optional_type after the payload pointer.
-    if (body.len < 2 or body.len > 5) return error.UnsupportedSignature;
+    if (body.len < 2) return error.UnsupportedSignature;
     const ty = body[body.len - 2];
     const end = zir.instructions.get(@backingInt(body[body.len - 1]));
     if (end.tag != .break_inline or end.data.@"break".operand != ty.toRef()) return error.UnsupportedSignature;
@@ -130,13 +131,7 @@ pub fn returnType(zir: Zir, info: Zir.FnInfo) error{UnsupportedSignature}!?Retur
     if (union_type.tag != .error_union_type) return error.UnsupportedSignature;
     const bin = zir.extraData(Inst.Bin, union_type.data.pl_node.payload_index).data;
     const prefix = try beforePayload(zir, body[0 .. body.len - 2], bin.rhs);
-    if (prefix.len == 0) {
-        if (bin.lhs != .anyerror_type) return error.UnsupportedSignature;
-    } else {
-        if (prefix.len != 1) return error.UnsupportedSignature;
-        const set = zir.instructions.items(.tag)[@backingInt(body[0])];
-        if (bin.lhs != body[0].toRef() or (set != .decl_val and set != .error_set_decl)) return error.UnsupportedSignature;
-    }
+    if ((try names.setPrefix(&zir, prefix, bin.lhs)).len != 0) return error.UnsupportedSignature;
     return .{ .error_set = bin.lhs, .payload = bin.rhs };
 }
 

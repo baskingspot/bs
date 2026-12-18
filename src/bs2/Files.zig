@@ -288,10 +288,27 @@ pub fn platformComparison(files: *const Files, p: *const Program, i: Inst.Index,
     return comparison;
 }
 
-fn condition(files: *const Files, p: *const Program, operand: Inst.Ref) !bool {
+fn condition(files: *const Files, p: *const Program, operand: Inst.Ref, budget: *usize) !bool {
+    // Bound total work even when both operands refer back to earlier aliases.
+    if (budget.* == 0) return error.NameTooDeep;
+    budget.* -= 1;
     const ref = try p.unalias(operand, null);
     if (ref == .bool_true or ref == .bool_false) return ref == .bool_true;
     const i = ref.toIndex() orelse return error.UnsupportedExpression;
+    switch (p.tag(i)) {
+        .bool_br_and, .bool_br_or => |tag| {
+            const branch = p.zir.extraData(Inst.BoolBr, p.data(i).pl_node.payload_index);
+            const lhs = try files.condition(p, branch.data.lhs, budget);
+            if (lhs != (tag == .bool_br_and)) return lhs;
+            const rhs = p.zir.bodySlice(branch.end, branch.data.body_len);
+            return files.condition(p, try p.scalarBody(rhs), budget);
+        },
+        .switch_block => {
+            const arm = try p.targetArm(files.abi, i);
+            return files.condition(p, try p.scalarBody(arm), budget);
+        },
+        else => {},
+    }
     const cmp = files.platformComparison(p, i, null) orelse return error.UnsupportedExpression;
     return (try cmp.resolve(.builtin)).?;
 }
@@ -311,8 +328,9 @@ pub fn selectedBody(files: *const Files, p: *const Program, init_body: []const I
             body = try p.targetArm(files.abi, i);
         } else {
             const branch = try p.conditional(i);
-            try p.checkSelector(p.blockBody(i), i);
-            body = if (try files.condition(p, branch.condition)) branch.yes else branch.no;
+            try p.checkSelector(p.blockBody(i), branch.condition.toIndex() orelse i);
+            var budget: usize = Program.alias_limit;
+            body = if (try files.condition(p, branch.condition, &budget)) branch.yes else branch.no;
         }
     }
     return error.NameTooDeep;

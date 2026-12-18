@@ -30,6 +30,26 @@ pub const Path = struct {
 
 pub const max_fields = 32;
 
+/// Consume exactly the explicit set before an error union's payload. Leave
+/// computed types to a resolver that can evaluate their effects.
+pub fn setPrefix(zir: *const Zir, body: []const Inst.Index, ref: Inst.Ref) error{UnsupportedSignature}![]const Inst.Index {
+    if (ref == .anyerror_type) return body;
+    const index = ref.toIndex() orelse return error.UnsupportedSignature;
+    const tags = zir.instructions.items(.tag);
+    for (body, 0..) |i, pos| {
+        if (i == index) return switch (tags[@backingInt(i)]) {
+            .decl_val, .error_set_decl => if (pos == 0) body[1..] else error.UnsupportedSignature,
+            .field_ptr_load => body[pos + 1 ..],
+            else => error.UnsupportedSignature,
+        };
+        switch (tags[@backingInt(i)]) {
+            .import, .ref, .decl_ref, .field_ptr => {},
+            else => return error.UnsupportedSignature,
+        }
+    }
+    return error.UnsupportedSignature;
+}
+
 /// Pass a field_call's obj_ptr and decoded field_name, or a name ref
 /// and null. Fields borrow the tail of scratch in source order. Strings
 /// borrow the ZIR and the supplied field_name.

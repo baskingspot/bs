@@ -103,6 +103,20 @@ test "overflow observations share a single ordered pair of calls" {
     if (tests.native) try tests.execute(image, .{ .exited = 6 });
 }
 
+test "mutable overflow fields retain independent wrapped and flag values" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn mask(x: u8) u8 {
+        \\    var pair = @addWithOverflow(x, 15);
+        \\    if (pair[1] != 0) pair[0] &= 0xf8;
+        \\    pair[1] ^= 1;
+        \\    return pair[0] + pair[1];
+        \\}
+        \\export fn start() u8 { return mask(252) + mask(18); }
+    , "start", 42);
+}
+
 test "direct overflow projections, coercions, folded results and invalid indices" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -9,6 +9,98 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional byte pointers return the address or null through typed callbacks" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ "", "const " }) |qual| {
+        const slice = "[]" ++ qual ++ "u8";
+        const result = "?[*]" ++ qual ++ "u8";
+        const source = "fn alloc(buf: " ++ slice ++ ", offset: usize) " ++ result ++
+            \\ {
+            \\    if (offset > buf.len) return null;
+            \\    return buf.ptr + offset;
+            \\}
+        ++ "fn remap(cb: *const fn (" ++ slice ++ ", usize) " ++ result ++ ", buf: " ++ slice ++ ", n: usize) " ++ result ++
+            \\ { return cb(buf, n); }
+            \\export fn start() u8 {
+            \\    var buf = [_]u8{ 3, 19, 37 };
+            \\    buf[2] = 42;
+            \\    if (remap(alloc, &buf, 4) != null) return 1;
+            \\    if (remap(alloc, &.{}, 0) == null) return 5;
+            \\    const end = remap(alloc, buf[3..], 0) orelse return 2;
+            \\    const p = remap(alloc, &buf, 1) orelse return 3;
+            \\    if (p + 2 != end) return 4;
+            \\    return p[1];
+            \\}
+        ;
+        try tests.checkSource(&s, source, "start", 42);
+    }
+}
+
+test "optional byte pointers preserve writability and null on direct returns" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const main =
+        \\export fn start() u8 {
+        \\    var buf = [_]u8{ 2, 3 };
+        \\    const p = get(&buf) orelse return 7;
+        \\    p[1] = 42;
+        \\    return buf[1];
+        \\}
+    ;
+    try tests.checkSource(&s, main ++ "fn get(xs: []u8) ?[*]u8 { return if (xs.len == 0) null else xs.ptr; }", "start", 42);
+    try tests.checkSource(&s, main ++ "fn get(_: []u8) ?[*]u8 { return null; }", "start", 7);
+    try tests.checkSource(&s, "fn get() ?[*]const u8 { return null; } export fn start() u8 { return get().?[0]; }", "start", error.ReachedUnreachable);
+    try testing.expectError(error.UnsupportedBody, s.begin(main ++ "fn get(xs: []u8) ?[*]const u8 { return xs.ptr; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(main ++ "fn get(xs: []const u8) ?[*]u8 { return xs.ptr; }", "start"));
+}
+
+test "optional pointer captures fall through only on success and retain writability" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const main =
+        \\export fn start() u8 {
+        \\    var buf = [_]u8{ 2, 3 };
+        \\    if (get(&buf)) |p| {
+        \\        if (p[0] != 2) return 1;
+        \\        p[1] = 42;
+        \\    } else return 7;
+        \\    return buf[1];
+        \\}
+    ;
+    try tests.checkSource(&s, main ++ "fn get(xs: []u8) ?[*]u8 { return xs.ptr; }", "start", 42);
+    try tests.checkSource(&s, main ++ "fn get(_: []u8) ?[*]u8 { return null; }", "start", 7);
+    try testing.expectError(error.UnsupportedBody, s.begin(main ++ "fn get(xs: []u8) ?[*]const u8 { return xs.ptr; }", "start"));
+}
+
+test "optional byte pointers cannot escape local slice storage or discard callback const" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const id = "fn id(xs: []u8) ?[*]u8 { return xs.ptr; }";
+    try tests.checkSource(&s, id ++
+        \\fn read(cb: *const fn ([]u8) ?[*]const u8) u8 {
+        \\    var buf = [_]u8{ 3, 17 };
+        \\    return cb(&buf).?[1];
+        \\}
+        \\export fn start() u8 { return read(id); }
+    , "start", 17);
+    const main = "export fn start() u8 { return leak(id).?[0]; }";
+    const leak = "fn leak(cb: *const fn ([]u8) ?[*]u8) ?[*]u8 { var a = [_]u8{ 1, 2 }; ";
+    const capture = "if (cb(xs)) |p| return p + 1; return null;";
+    try tests.checkSource(&s, id ++
+        \\export fn start() u8 { var a = [_]u8{ 1, 2 }; return forward(id, &a).?[0]; }
+        \\fn forward(cb: *const fn ([]u8) ?[*]u8, xs: []u8) ?[*]u8 {
+    ++ capture ++ " }", "start", 2);
+    inline for (.{ "return cb(&a);", "const p = cb(&a) orelse return null; return p + 1;", "const xs: []u8 = &a; " ++ capture }) |body| {
+        try testing.expectError(error.UnsupportedBody, s.begin(main ++ id ++ leak ++ body ++ " }", "start"));
+    }
+    try testing.expectError(error.TypeMismatch, s.begin(main ++ "fn id(xs: []u8) ?[*]const u8 { return xs.ptr; }" ++ leak ++ "return cb(&a); }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(id ++
+        \\fn get() ?[*]const u8 { var a = [_]u8{ 1, 2 }; return id(&a); }
+        \\export fn start() u8 { return get().?[0]; }
+    , "start"));
+}
+
 test "optional record slices snapshot both words across writes and layout edits" {
     var s = Session.init(gpa);
     defer s.deinit();

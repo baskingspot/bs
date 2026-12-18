@@ -6,6 +6,48 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "computed enum backing types follow imported aliases through runtime methods" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const alias = "pub const Selected = @import(\"kind.zig\").Kind; pub const Bits = ";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const K = @import("config.zig").Selected;
+        \\fn run(n: u8) u8 {
+        \\    const k: K = .make(n);
+        \\    if (@TypeOf(k) != @import("kind.zig").Kind) return 0;
+        \\    return k.add(2);
+        \\}
+        \\export fn start() u8 { return run(40); }
+        },
+        .{ .path = "kind.zig", .bytes =
+        \\const config = @import("config.zig");
+        \\fn Tag(comptime T: type) type { return T; }
+        \\pub const Kind = enum(Tag(config.Bits)) {
+        \\    first, _,
+        \\    pub fn make(n: u8) Kind { return @fromBackingInt(@intCast(n)); }
+        \\    pub fn add(k: Kind, n: u8) u8 { return @backingInt(k) + n; }
+        \\};
+        },
+        .{ .path = "config.zig", .bytes = alias ++ "u6;" },
+    };
+    const original = files[2].bytes;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[2].bytes = alias ++ "u5;";
+    try tests.checkFiles(&s, &files, "start", error.OutOfRange);
+    files[2].bytes =
+        \\pub const Bits = u6;
+        \\pub const Selected = enum(u6) {
+        \\    first, _,
+        \\    pub fn make(n: u8) Selected { return @fromBackingInt(@intCast(n)); }
+        \\    pub fn add(k: Selected, n: u8) u8 { return @backingInt(k) + n; }
+        \\};
+    ;
+    try tests.checkFiles(&s, &files, "start", 0);
+    files[2].bytes = original;
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "an explicit comptime call sees the same qualified tag as a runtime call" {
     var s = Session.init(gpa);
     defer s.deinit();

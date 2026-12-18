@@ -11,6 +11,35 @@ const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
+test "type comparisons follow imported aliases through edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const Api = @import("api.zig");
+        \\const distinct = i32 != Api.Item;
+        \\export fn start() u8 {
+        \\    if (Api.Item == void) return 11;
+        \\    return if (distinct) 22 else 33;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = "pub const Item = @import(\"leaf.zig\").Value;" },
+        .{ .path = "leaf.zig", .bytes = "pub const Value = i32;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 33);
+    files[2].bytes = "pub const Value = c_int;";
+    try tests.checkFiles(&s, &files, "start", 22);
+    files[2].bytes = "pub const Value = void;";
+    try tests.checkFiles(&s, &files, "start", 11);
+    files[2].bytes = "pub const Value = 0;";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[2].bytes = "const Value = void;";
+    try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
+    files[2].bytes = "pub const Value = i32;";
+    try tests.checkFiles(&s, &files, "start", 33);
+}
+
 const lang_import = "pub const lang = @import(\"lang.zig\");";
 const lang_source =
     \\pub const Type = union(enum) {

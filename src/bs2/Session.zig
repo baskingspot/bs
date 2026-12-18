@@ -282,7 +282,7 @@ const Snapshot = struct {
         queue.main = try root.program.mainParameter(main.decl);
         const result = if (queue.main) |m| m.result else (try root.program.function(main.decl, &.{})).signature.result;
         switch (result) {
-            .uint128, .record, .optional_record, .array, .slice, .optional_slice, .error_slice, .error_record, .error_tagged => return error.UnsupportedEntry,
+            .uint128, .record, .optional_record, .array, .slice, .optional_slice, .optional_many, .error_slice, .error_record, .error_tagged => return error.UnsupportedEntry,
             .plain_void => {}, // Sema returns zero for void.
             .error_void => s.startup.result = .error_void,
             .scalar, .error_scalar => {
@@ -388,7 +388,7 @@ const Snapshot = struct {
                 read.* = imp.read;
                 read.target = try imp.read.target.clone(a);
                 read.query = switch (imp.read.query) {
-                    .bind, .layout, .enum_constant => imp.read.query,
+                    .bind, .layout, .enum_constant, .error_set => imp.read.query,
                     .has_decl => |name| .{ .has_decl = try a.dupe(u8, name) },
                     .equal => |other| .{ .equal = try other.clone(a) },
                 };

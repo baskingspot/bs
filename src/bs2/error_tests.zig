@@ -718,6 +718,46 @@ test "captured error aliases compare by name even through anyerror" {
     try testing.expectError(error.TypeMismatch, s.begin("export fn main() u8 { _ = error.Bad; return 0; }", "main"));
 }
 
+test "void error calls run once and only the selected exit writes" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn write(n: *u8, fail: bool) error{WriteFailed}!void {
+        \\    n.* += 1;
+        \\    defer n.* += 2;
+        \\    if (fail) return error.WriteFailed;
+        \\}
+        \\fn caught(n: *u8, fail: bool) u8 {
+        \\    defer n.* += 4;
+        \\    write(n, fail) catch {
+        \\        n.* += 8;
+        \\        return 0;
+        \\    };
+        \\    return n.*;
+        \\}
+        \\fn captured(n: *u8, fail: bool) u8 {
+        \\    defer n.* += 16;
+        \\    if (write(n, fail)) |_| {
+        \\        n.* += 5;
+        \\        return 1;
+        \\    } else |_| {
+        \\        n.* += 9;
+        \\        return 0;
+        \\    }
+        \\}
+        \\export fn main() u8 {
+        \\    var n: u8 = 0;
+        \\    if (caught(&n, false) != 3 or n != 7) return 1;
+        \\    if (caught(&n, true) != 0 or n != 22) return 2;
+        \\    if (captured(&n, false) != 1 or n != 46) return 3;
+        \\    if (captured(&n, true) != 0 or n != 74) return 4;
+        \\    return n;
+        \\}
+    , "main", 74);
+}
+
 test "statement catch checks the error and the call's writes across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -963,8 +1003,7 @@ test "a void catch remaps or forwards before unwinding in reverse order" {
 test "fallible tagged returns separate status from the active field" {
     var s = Session.init(gpa);
     defer s.deinit();
-    const source =
-        \\const U = union(enum) { none, number: usize, named: []const u8 };
+    const functions =
         \\fn choose(n: u8, text: []const u8) !U {
         \\    if (n == 0) return error.Bad;
         \\    if (n == 1) return .{ .number = 513 };
@@ -980,7 +1019,11 @@ test "fallible tagged returns separate status from the active field" {
         \\    return v.number;
         \\}
     ;
-    try tests.checkSource(&s, source ++ "export fn main() usize { return probe(0) + probe(1) + probe(2) + probe(3); }", "main", 631);
+    const source = "const U = union(enum) { none, number: usize, named: []const u8 };" ++ functions;
+    const reordered = "const U = union(enum) { named: []const u8, number: usize, none };" ++ functions;
+    const main = "export fn main() usize { return probe(0) + probe(1) + probe(2) + probe(3); }";
+    try tests.checkSource(&s, source ++ main, "main", 631);
+    try tests.checkSource(&s, reordered ++ main, "main", 631);
     try tests.checkSource(&s, source ++ "export fn main() usize { return probe(4); }", "main", error.ReachedUnreachable);
     const bad = source ++ "export fn main() usize { const v = bad() catch return 0; return v.number; }";
     try testing.expectError(error.TypeMismatch, s.begin(bad ++ "fn bad() error{Other}!U { return decode(1, \"a\"); }", "main"));
@@ -2028,6 +2071,40 @@ test "private merged errors recheck both an imported signature and its unchanged
     files[1].bytes = lib ++ "\nconst Base = error{B,A,C};";
     try tests.checkFiles(&s, &files, "main", 0x10ffff);
     try testing.expectEqual(2, s.committed.?.reused);
+}
+
+test "imported error sets replay the whole merge by name" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const W = @import("api.zig").Writer;
+        \\fn write() W.Error!usize { return error.B; }
+        \\fn checked() error{A,B,C}!usize { return write(); }
+        \\export fn main() usize { return checked() catch 42; }
+    ;
+    const api = "pub const Writer = @import(\"writer.zig\");";
+    const writer = "const File = @import(\"file.zig\"); pub const Error = File.Errors || error{A,C};";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = api },
+        .{ .path = "writer.zig", .bytes = writer },
+        .{ .path = "file.zig", .bytes = "pub const Errors = error{B,A};" },
+    };
+    try tests.checkFiles(&s, &files, "main", 42);
+    files[3].bytes = "pub const Errors = error{A};";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "main"));
+    try testing.expectEqualStrings("'error.B' not a member of destination error set", s.diagnostic.?.reason.lowering);
+    files[3].bytes = "pub const Errors = error{B,D};";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "main"));
+    try testing.expectEqualStrings("'error.D' not a member of destination error set", s.diagnostic.?.reason.lowering);
+    files[3].bytes = "const Errors = error{B};";
+    try testing.expectError(error.PrivateFunction, s.compileFiles(&files, "main"));
+    files[3].bytes = "pub const Errors = @import(\"writer.zig\").Error;";
+    try testing.expectError(error.UnsupportedSignature, s.compileFiles(&files, "main"));
+    // The spelling of A now comes only from writer.zig. No status changed.
+    files[3].bytes = "const padding = 1; pub const Errors = error{B};";
+    try tests.checkFiles(&s, &files, "main", 42);
+    try testing.expectEqual(3, s.committed.?.reused);
 }
 
 test "anonymous error sets check direct returns and forwarding before packing status" {

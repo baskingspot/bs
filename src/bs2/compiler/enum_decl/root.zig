@@ -11,7 +11,7 @@ const Inst = Zir.Inst;
 pub const Declaration = struct {
     node: frontend.Ast.Node.Index,
     nonexhaustive: bool,
-    tag: ?Inst.Ref,
+    tag_body: ?[]const Inst.Index,
     fields: Zir.UnwrappedEnumDecl.FieldIterator,
 
     pub fn fieldSpan(decl: Declaration, tree: *const frontend.Ast, index: usize) frontend.Ast.Span {
@@ -37,7 +37,7 @@ pub fn read(zir: *const Zir, owner: Inst.Index) !Declaration {
     return .{
         .node = decl.src_node,
         .nonexhaustive = decl.nonexhaustive,
-        .tag = if (decl.tag_type_body) |body| try result(zir, body) else null,
+        .tag_body = decl.tag_type_body,
         .fields = decl.iterateFields(),
     };
 }
@@ -63,7 +63,7 @@ test "explicit and implicit fields stay in source order" {
     const body = zir.getDeclaration(zir.getStructDecl(.main_struct_inst).decls[0]).value_body.?;
     const owner = zir.instructions.get(@backingInt(body[body.len - 1])).data.@"break".operand.toIndex().?;
     var decl = try read(&zir, owner);
-    try testing.expectEqual(.i8_type, decl.tag.?);
+    try testing.expectEqual(.i8_type, try result(&zir, decl.tag_body.?));
     for ([_]?Inst.Ref{ .negative_one, null, .one }) |expected| {
         const field = decl.fields.next().?;
         try testing.expectEqual(expected, if (field.value_body) |b| try result(&zir, b) else null);
