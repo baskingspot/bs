@@ -164,9 +164,10 @@ const Frame = struct {
                         try f.use(r.src, false);
                         try f.reserve(r.dst);
                     },
-                    inline .store, .atomic_store, .atomic_rmw => |s| {
+                    inline .store, .atomic_store, .atomic_rmw, .cmpxchg => |s, tag| {
                         try f.use(s.value, false);
                         try f.reserve(s.ptr);
+                        if (tag == .cmpxchg) try f.use(s.expected, true);
                     },
                     .bounds => |b| {
                         try f.use(b.index, false);
@@ -1332,6 +1333,18 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.storeScalar(v.width, offset);
                     // Aligned MOV suffices on TSO except for StoreLoad ordering.
                     if (tag == .atomic_store and s.seq_cst) try e.put(.mfence);
+                },
+                .cmpxchg => |a| {
+                    try e.load(a.value);
+                    try e.put(.{ .mov_arg_rax = 2 }); // RDX
+                    try e.load(a.expected);
+                    try e.loadRcx(a.ptr);
+                    try e.put(switch (v.width) {
+                        .byte => .lock_cmpxchg_dl_rcx,
+                        .word => .lock_cmpxchg_dx_rcx,
+                        .dword => .lock_cmpxchg_edx_rcx,
+                        .qword => .lock_cmpxchg_rdx_rcx,
+                    });
                 },
                 .atomic_rmw => |a| {
                     try e.load(a.value);

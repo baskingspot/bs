@@ -501,6 +501,7 @@ pub const Value = struct {
         atomic_load: Ref,
         atomic_store: struct { ptr: Ref, value: Ref, seq_cst: bool },
         atomic_rmw: struct { ptr: Ref, value: Ref, op: AtomicRmw },
+        cmpxchg: struct { ptr: Ref, expected: Ref, value: Ref },
         /// Charge an expanded call or unrolled repeat on the executed path.
         comptime_branch,
         /// Raise the shared quota only if execution reaches this directive.
@@ -864,9 +865,10 @@ pub const Function = struct {
                     if (tag == .store and try f.widthOf(chain, index, i, access.value) != v.width) return error.WidthMismatch;
                 },
                 .atomic_load => |ptr| if (try f.widthOf(chain, index, i, ptr) != .qword) return error.WidthMismatch,
-                inline .atomic_store, .atomic_rmw => |a| {
+                inline .atomic_store, .atomic_rmw, .cmpxchg => |a, tag| {
                     if (try f.widthOf(chain, index, i, a.ptr) != .qword or
                         try f.widthOf(chain, index, i, a.value) != v.width) return error.WidthMismatch;
+                    if (tag == .cmpxchg and try f.widthOf(chain, index, i, a.expected) != v.width) return error.WidthMismatch;
                 },
                 .poison => |r| {
                     if (v.width != .qword or try f.widthOf(chain, index, i, r.dst) != .qword or
@@ -1159,6 +1161,12 @@ pub const Function = struct {
                     .atomic_store => |a| blk: {
                         try mem.store(scratch[a.ptr], @backingInt(v.width) / 8, scratch[a.value]);
                         break :blk scratch[a.value];
+                    },
+                    .cmpxchg => |a| blk: {
+                        const bytes = @backingInt(v.width) / 8;
+                        const old = try mem.load(scratch[a.ptr], bytes);
+                        if (old == scratch[a.expected]) try mem.store(scratch[a.ptr], bytes, scratch[a.value]);
+                        break :blk old;
                     },
                     .atomic_rmw => |a| blk: {
                         // Replay owns Memory exclusively. No suspension between read and commit.

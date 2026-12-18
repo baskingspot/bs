@@ -8,6 +8,52 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "cmpxchg distinguishes present zero from success and commits discarded exchanges" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var x: i32 = 0;
+        \\    const old = @cmpxchgWeak(i32, &x, 7, 21, .acquire, .monotonic);
+        \\    if (old.? != 0 or x != 0) return 1;
+        \\    if (@cmpxchgStrong(i32, &x, 0, -1, .acq_rel, .acquire) != null) return 2;
+        \\    _ = @cmpxchgStrong(i32, &x, -1, 42, .release, .monotonic);
+        \\    return @intCast(x);
+        \\}
+    , "start", 42);
+}
+
+test "cmpxchg compares addresses and writes back the replacement pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var a: u8 = 7;
+        \\    var b: u8 = 7;
+        \\    var p: *u8 = &a;
+        \\    if (@cmpxchgWeak(*u8, &p, &b, &b, .seq_cst, .seq_cst).? != &a) return 1;
+        \\    if (@cmpxchgStrong(*u8, &p, &a, &b, .seq_cst, .seq_cst) != null) return 2;
+        \\    p.* = 35;
+        \\    if (a != 7) return 3;
+        \\    return b;
+        \\}
+    , "start", 35);
+}
+
+test "discarded cmpxchg observes the current global initializer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\export fn start() u32 {
+        \\    _ = @cmpxchgStrong(u32, &x, 1234, 42, .acquire, .monotonic);
+        \\    return x;
+        \\}
+        \\var x = @as(u32,
+    ;
+    try tests.checkSource(&s, source ++ "1234);", "start", 42);
+    try tests.checkSource(&s, source ++ "1235);", "start", 1235);
+}
+
 test "atomic effects alias ordinary accesses and return the old value at runtime and comptime" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -41,6 +87,11 @@ test "atomic order restrictions and pointer identity" {
         .{ "@atomicStore(u32, &x, 1, .", "acquire" },
         .{ "@atomicStore(u32, &x, 1, .", "acq_rel" },
         .{ "_ = @atomicRmw(u32, &x, .Add, 1, .", "unordered" },
+        .{ "_ = @cmpxchgStrong(u32, &x, 0, 1, .", "unordered, .monotonic" },
+        .{ "_ = @cmpxchgWeak(u32, &x, 0, 1, .monotonic, .", "unordered" },
+        .{ "_ = @cmpxchgStrong(u32, &x, 0, 1, .monotonic, .", "acquire" },
+        .{ "_ = @cmpxchgWeak(u32, &x, 0, 1, .seq_cst, .", "release" },
+        .{ "_ = @cmpxchgStrong(u32, &x, 0, 1, .seq_cst, .", "acq_rel" },
     }) |bad| {
         const prefix = "export fn start() u32 { var x: u32 = 0; " ++ bad[0];
         try testing.expectError(error.TypeMismatch, s.begin(prefix ++ bad[1] ++ "); return x; }", "start"));
@@ -52,6 +103,8 @@ test "atomic order restrictions and pointer identity" {
         "_ = @atomicRmw(i32, &x, .Sub, 1, .monotonic);",
         "@atomicStore(u32, &y, 1, .seq_cst);",
         "_ = @atomicRmw(u32, &y, .Xchg, 1, .seq_cst);",
+        "_ = @cmpxchgStrong(u32, &y, 2, 3, .seq_cst, .seq_cst);",
+        "_ = @cmpxchgWeak(i32, &x, 1, 3, .seq_cst, .seq_cst);",
     }) |bad| {
         const src = "export fn start() u32 { var x: u32 = 0; x += 1; const y: u32 = 2; " ++ bad ++ " return x + y; }";
         try testing.expectError(error.TypeMismatch, s.begin(src, "start"));
@@ -67,12 +120,14 @@ test "sequential stores fence later loads and discarded fetches stay locked" {
         \\    @atomicStore(u32, &x, 3, .release);
         \\    @atomicStore(u32, &x, 5, .seq_cst);
         \\    _ = @atomicRmw(u32, &x, .Add, 7, .monotonic);
+        \\    _ = @cmpxchgStrong(u32, &x, 12, 13, .monotonic, .monotonic);
         \\    return @atomicLoad(u32, &x, .seq_cst);
         \\}
     , "start");
     defer gpa.free(image);
     try testing.expectEqual(1, std.mem.count(u8, image, "\x89\x01\x0f\xae\xf0")); // mov [rcx], eax; mfence
     try testing.expectEqual(1, std.mem.count(u8, image, "\xf0\x0f\xc1\x01")); // lock xadd [rcx], eax
+    try testing.expectEqual(1, std.mem.count(u8, image, "\xf0\x0f\xb1\x11")); // lock cmpxchg [rcx], edx
 }
 
 test "mixed atomic histories agree with Zig Debug and leave neighbors intact" {
@@ -86,12 +141,13 @@ fn history(comptime T: type) !void {
     defer s.deinit();
     _ = try s.request("root.zig", null);
     try testing.expectEqual(null, try s.supply(
-        "export fn step(p: *" ++ ty ++ ", v: " ++ ty ++ ", op: u8) " ++ ty ++ " {" ++
+        "export fn step(p: *" ++ ty ++ ", v: " ++ ty ++ ", op: u8, want: " ++ ty ++ ") " ++ ty ++ " {" ++
             "if (op == 0) return @atomicLoad(" ++ ty ++ ", p, .unordered);" ++
             "if (op == 1) { @atomicStore(" ++ ty ++ ", p, v, .release); return p.*; }" ++
             "if (op == 2) return @atomicRmw(" ++ ty ++ ", p, .Xchg, v, .seq_cst);" ++
             "if (op == 3) return @atomicRmw(" ++ ty ++ ", p, .Add, v, .monotonic);" ++
-            "return @atomicRmw(" ++ ty ++ ", p, .Sub, v, .acquire); }",
+            "if (op == 4) return @atomicRmw(" ++ ty ++ ", p, .Sub, v, .acquire);" ++
+            "return @cmpxchgStrong(" ++ ty ++ ", p, want, v, .acq_rel, .acquire) orelse v; }",
     ));
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -103,24 +159,26 @@ fn history(comptime T: type) !void {
     var cells: [@sizeOf(T)]memory.Cell = undefined;
     var mem = memory.Memory.init(&cells);
     const ptr = try mem.alloc(cells.len, cells.len);
-    try testing.expectError(error.Uninitialized, replay.executeMemory(&.{ ptr, 42, 3 }, &.{}, scratch, 16, &mem, &.{}));
+    for ([_]u8{ 3, 5 }) |op| try testing.expectError(error.Uninitialized, replay.executeMemory(&.{ ptr, 42, op, 0 }, &.{}, scratch, 16, &mem, &.{}));
     try testing.expectError(error.Uninitialized, mem.load(ptr, cells.len));
     // Unlike an RMW, a store can initialize an unobserved cell.
-    try testing.expectEqual(0, try replay.executeMemory(&.{ ptr, 0, 1 }, &.{}, scratch, 16, &mem, &.{}));
+    try testing.expectEqual(0, try replay.executeMemory(&.{ ptr, 0, 1, 0 }, &.{}, scratch, 16, &mem, &.{}));
     var model: T = 0;
     var oracle: T = 0;
     var actual = [_]T{ 17, 0, 29 };
     var random = std.Random.DefaultPrng.init(0xb52);
     for (0..512) |i| {
-        const op: u8 = if (i == 0) 4 else random.random().uintLessThan(u8, 5);
+        const op: u8 = if (i == 0) 4 else random.random().uintLessThan(u8, 6);
         const bits: U = if (i == 0) 1 << (@bitSizeOf(T) - 1) else random.random().int(U);
         const v: T = @bitCast(bits);
-        const expected = if (op == 1) v else model;
+        const want = if (i % 2 == 0) model else ~model;
+        const expected = if (op == 1 or (op == 5 and model == want)) v else model;
         model = switch (op) {
             0 => model,
             1, 2 => v,
             3 => model +% v,
-            else => model -% v,
+            4 => model -% v,
+            else => if (model == want) v else model,
         };
         const observed = switch (op) {
             0 => @atomicLoad(T, &oracle, .unordered),
@@ -130,16 +188,17 @@ fn history(comptime T: type) !void {
             },
             2 => @atomicRmw(T, &oracle, .Xchg, v, .seq_cst),
             3 => @atomicRmw(T, &oracle, .Add, v, .monotonic),
-            else => @atomicRmw(T, &oracle, .Sub, v, .acquire),
+            4 => @atomicRmw(T, &oracle, .Sub, v, .acquire),
+            else => @cmpxchgStrong(T, &oracle, want, v, .acq_rel, .acquire) orelse v,
         };
         try testing.expectEqual(expected, observed);
         try testing.expectEqual(model, oracle);
-        const old = try replay.executeMemory(&.{ ptr, bits, op }, &.{}, scratch, 16, &mem, &.{});
+        const old = try replay.executeMemory(&.{ ptr, bits, op, @as(U, @bitCast(want)) }, &.{}, scratch, 16, &mem, &.{});
         try testing.expectEqual(@as(U, @bitCast(expected)), old);
         try testing.expectEqual(@as(U, @bitCast(model)), try mem.load(ptr, cells.len));
         if (tests.native) {
-            const step: *const fn (*T, T, u8) callconv(.c) T = @ptrCast(page.ptr);
-            try testing.expectEqual(expected, step(&actual[1], v, op));
+            const step: *const fn (*T, T, u8, T) callconv(.c) T = @ptrCast(page.ptr);
+            try testing.expectEqual(expected, step(&actual[1], v, op, want));
             try testing.expectEqualSlices(T, &.{ 17, model, 29 }, &actual);
         }
     }

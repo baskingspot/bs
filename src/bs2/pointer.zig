@@ -140,6 +140,12 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
             .atomic_load => &.{zir.extraData(Inst.AtomicLoad, data[i].pl_node.payload_index).data.ptr},
             .atomic_store => &.{zir.extraData(Inst.AtomicStore, data[i].pl_node.payload_index).data.ptr},
             .atomic_rmw => &.{zir.extraData(Inst.AtomicRmw, data[i].pl_node.payload_index).data.ptr},
+            .extended => blk: {
+                const ext = data[i].extended;
+                if (ext.opcode != .cmpxchg) continue;
+                const a = zir.extraData(Inst.Cmpxchg, ext.operand).data;
+                break :blk &.{ a.ptr, a.expected_value, a.new_value };
+            },
             .switch_block_ref => {
                 const block = zir.getSwitchBlock(@fromBackingInt(@intCast(i)));
                 try result.put(arena, block.main_operand, {});

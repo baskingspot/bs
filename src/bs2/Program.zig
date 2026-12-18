@@ -1276,6 +1276,14 @@ pub fn staticPointer(p: *const Program, decl: Decl) !?StaticPointer {
     return .{ .access = .{ .writable = ptr.passing == .writable, .optional = optional }, .child = elem, .address = address };
 }
 
+fn integerGlobal(p: *const Program, body: []const Inst.Index, declared: Inst.Ref, operand: Inst.Ref) !Global {
+    for (body) |i| switch (p.tag(i)) {
+        .int, .negate => {},
+        else => return error.UnsupportedExpression,
+    };
+    return .{ .ty = .{ .scalar = .{ .integer = try intType(declared) } }, .operand = operand };
+}
+
 pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index) !Global {
     try p.checkDecl(decl);
     if (decl.is_pub or decl.is_threadlocal or decl.linkage != .normal) return error.UnsupportedDeclaration;
@@ -1283,16 +1291,15 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index) !Global {
     const operand = try p.result(body);
     const ty = if (decl.type_body) |annotation| blk: {
         const declared = try p.result(annotation);
-        if (annotation.len == 1) {
-            for (body[0 .. body.len - 1]) |i| switch (p.tag(i)) {
-                .int, .negate => {},
-                else => return error.UnsupportedExpression,
-            };
-            return .{ .ty = .{ .scalar = .{ .integer = try intType(declared) } }, .operand = operand };
-        }
+        if (annotation.len == 1) return p.integerGlobal(body[0 .. body.len - 1], declared, operand);
         if (annotation.len != 2 or annotation[0].toRef() != declared) return error.UnsupportedDeclaration;
         break :blk declared;
     } else blk: {
+        if (operand.toIndex()) |i| if (p.tag(i) == .as_node and body.len >= 2 and body[body.len - 2] == i) {
+            const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+            if (cast.dest_type.toIndex() != null) return error.UnsupportedDeclaration;
+            return p.integerGlobal(body[0 .. body.len - 2], cast.dest_type, cast.operand);
+        };
         // T{ ... } starts with the type name. recordFields checks the
         // initializer's actual container against this type when encoding.
         if (p.tag(body[0]) != .decl_val) return error.UnsupportedDeclaration;
