@@ -122,7 +122,18 @@ pub const Shift = enum {
     }
 };
 
-pub const FloatOp = enum { add, sub, mul, div };
+pub const FloatOp = enum { add, sub, mul, div, min, max };
+
+// Folding also accepts half precision. Runtime float instructions still
+// require dword or qword operands in Function.validate.
+pub fn FloatType(comptime w: Width) type {
+    return switch (w) {
+        .word => f16,
+        .dword => f32,
+        .qword => f64,
+        .byte => unreachable,
+    };
+}
 
 pub const FloatUnary = enum {
     sqrt,
@@ -141,11 +152,11 @@ pub const FloatUnary = enum {
         };
     }
 
-    pub fn bits(op: FloatUnary, width: Width, input: u64, comptime folded: bool) u64 {
+    pub fn bits(op: FloatUnary, width: Width, input: u64, folded: bool) u64 {
         switch (width) {
-            inline .dword, .qword => |w| {
-                const U = if (w == .dword) u32 else u64;
-                const F = if (w == .dword) f32 else f64;
+            inline .word, .dword, .qword => |w| {
+                const U = @Int(.unsigned, @backingInt(w));
+                const F = FloatType(w);
                 const x: F = @bitCast(@as(U, @truncate(input)));
                 // Zig folds rounding operations without quieting signaling NaNs.
                 // SSE rounds quiet them; Debug @round passes them through.
@@ -161,8 +172,12 @@ pub const FloatUnary = enum {
 };
 
 pub fn floatValue(width: Width, bits: u64) f64 {
-    if (width == .dword) return @as(f32, @bitCast(@as(u32, @truncate(bits))));
-    return @bitCast(bits);
+    return switch (width) {
+        .word => @as(f16, @bitCast(@as(u16, @truncate(bits)))),
+        .dword => @as(f32, @bitCast(@as(u32, @truncate(bits)))),
+        .qword => @bitCast(bits),
+        .byte => unreachable,
+    };
 }
 
 pub fn intFromFloat(width: Width, sign: std.lang.Signedness, input: anytype) error{OutOfRange}!u64 {
@@ -174,11 +189,11 @@ pub fn intFromFloat(width: Width, sign: std.lang.Signedness, input: anytype) err
     return @as(u64, @bitCast(@as(i64, @intFromFloat(n)))) & width.mask();
 }
 
-pub fn evalFloat(width: Width, op: anytype, left: u64, right: u64) u64 {
+pub fn evalFloat(width: Width, op: anytype, left: u64, right: u64, folded: bool) u64 {
     switch (width) {
-        inline .dword, .qword => |w| {
-            const U = if (w == .dword) u32 else u64;
-            const F = if (w == .dword) f32 else f64;
+        inline .word, .dword, .qword => |w| {
+            const U = @Int(.unsigned, @backingInt(w));
+            const F = FloatType(w);
             const lhs: F = @bitCast(@as(U, @truncate(left)));
             const rhs: F = @bitCast(@as(U, @truncate(right)));
             if (@TypeOf(op) == std.math.CompareOperator) return @intFromBool(std.math.compare(lhs, op, rhs));
@@ -187,6 +202,13 @@ pub fn evalFloat(width: Width, op: anytype, left: u64, right: u64) u64 {
                 .sub => lhs - rhs,
                 .mul => lhs * rhs,
                 .div => lhs / rhs,
+                .min, .max => {
+                    // Debug x86 keeps lhs on ties; Zig's constant folder keeps rhs.
+                    if (std.math.isNan(lhs)) return right;
+                    if (std.math.isNan(rhs)) return left;
+                    if (lhs == rhs) return if (folded) right else left;
+                    return if ((lhs < rhs) == (op == .min)) left else right;
+                },
             };
             return @as(U, @bitCast(result));
         },
@@ -405,6 +427,8 @@ pub const Value = struct {
         snapshot_bytes: struct { src: Ref, dst: Ref, mask_width: Width },
         store_widened_bytes: struct { src: Ref, dst: Ref },
         and_bytes: struct { lhs: ByteVector, rhs: ByteVector, dst: Ref, mask_width: Width },
+        /// Replace a private 128-bit chunk with unsigned lane magnitudes and return its address.
+        abs_vector: struct { ptr: Ref, lane: Width },
         /// Bit i records equality at lane i at this point, independent of later writes.
         eq_bytes: struct { lhs: ByteVector, rhs: ByteVector },
         reduce_mask: struct { mask: Ref, op: Reduce },
@@ -752,6 +776,11 @@ pub const Function = struct {
                     try f.vectorAddress(chain, index, i, r.dst, r.mask_width);
                     if (f.values[r.dst].kind != .alloc) return error.InvalidRef;
                 },
+                .abs_vector => |r| {
+                    if (v.width != .qword) return error.WidthMismatch;
+                    try f.vectorAddress(chain, index, i, r.ptr, .word);
+                    if (f.values[r.ptr].kind != .alloc) return error.InvalidRef;
+                },
                 inline .eq_bytes, .and_bytes => |r, tag| {
                     const width = if (tag == .eq_bytes) v.width else r.mask_width;
                     if (width != .byte and width != .word) return error.WidthMismatch;
@@ -909,7 +938,7 @@ pub const Function = struct {
             var budget: Budget = .{ .blocks = fuel };
             var remaining = calls;
             while (true) {
-                if (try f.runUntilCall(&frame, parameters, scratch, &budget, mem, data)) |result| {
+                if (try f.runUntilCall(&frame, parameters, scratch, &budget, mem, data, false)) |result| {
                     if (remaining.len != 0) return error.CallMismatch;
                     return result;
                 }
@@ -952,7 +981,7 @@ pub const Function = struct {
     }
 
     /// Null suspends at a call. Write its result to next - 1 before resuming.
-    fn runUntilCall(f: *const Function, frame: *Frame, parameters: []const u64, scratch: []u64, budget: *Budget, mem: *memory.Memory, data: []const u64) !?u64 {
+    fn runUntilCall(f: *const Function, frame: *Frame, parameters: []const u64, scratch: []u64, budget: *Budget, mem: *memory.Memory, data: []const u64, folded: bool) !?u64 {
         var index = frame.block;
         // Merges and loop parameters always precede the first possible call.
         var incoming: [max_join_values]u64 = undefined;
@@ -1007,6 +1036,16 @@ pub const Function = struct {
                         },
                         else => unreachable,
                     },
+                    .abs_vector => |r| blk: {
+                        const ptr = scratch[r.ptr];
+                        const size = @backingInt(r.lane) / 8;
+                        var offset: usize = 0;
+                        while (offset < 16) : (offset += size) {
+                            const bits = try mem.load(ptr + offset, size);
+                            try mem.store(ptr + offset, size, @abs(r.lane.signedValue(bits)));
+                        }
+                        break :blk ptr;
+                    },
                     .eq_bytes => |r| switch (v.width) {
                         inline .byte, .word => |width| blk: {
                             const len = @backingInt(width);
@@ -1036,8 +1075,8 @@ pub const Function = struct {
                         frame.next = @intCast(i + 1);
                         return null;
                     },
-                    .float_unary => |u| u.op.bits(v.width, scratch[u.operand], false),
-                    inline .float_binary, .float_compare => |b| evalFloat(f.values[b.lhs].width, b.op, scratch[b.lhs], scratch[b.rhs]),
+                    .float_unary => |u| u.op.bits(v.width, scratch[u.operand], folded),
+                    inline .float_binary, .float_compare => |b| evalFloat(f.values[b.lhs].width, b.op, scratch[b.lhs], scratch[b.rhs], folded),
                     .float_from_int => |c| blk: {
                         const bits = scratch[c.operand];
                         const n: i128 = if (c.sign == .signed) f.values[c.operand].width.signedValue(bits) else bits;
@@ -1178,6 +1217,7 @@ fn validateCall(caller: Function, site: Ref, callee: Function) !void {
 /// parameters, disjoint workspaces and memory through the entire evaluation.
 /// Discard after failure or completion. Memory effects and quota charges survive.
 pub const Machine = struct {
+    folded: bool,
     parameters: []const u64,
     frames: []Frame,
     scratch: []u64,
@@ -1208,6 +1248,7 @@ pub const Machine = struct {
         try body.checkArity(parameters.len);
         if (frames.len == 0) return error.DepthExceeded;
         var m: Machine = .{
+            .folded = false,
             .parameters = parameters,
             .frames = frames,
             .scratch = scratch,
@@ -1249,7 +1290,7 @@ pub const Machine = struct {
             const f = &frame.body;
             const slots = m.scratch[m.used - f.values.len .. m.used];
             const args = if (m.depth == 1) m.parameters else slots;
-            if (try f.runUntilCall(frame, args, slots, &m.budget, m.mem, frame.data)) |result| {
+            if (try f.runUntilCall(frame, args, slots, &m.budget, m.mem, frame.data, m.folded)) |result| {
                 if (m.depth == 1) return .{ .done = result };
                 m.depth -= 1;
                 m.used -= slots.len;

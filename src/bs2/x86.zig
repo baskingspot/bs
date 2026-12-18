@@ -127,6 +127,7 @@ const Frame = struct {
                         f.args_intact = false; // REP STOSB advances RDI.
                     },
                     .comptime_call, .comptime_move, .comptime_snapshot => return error.UnsupportedExecution,
+                    .abs_vector => |r| try f.use(r.ptr, false),
                     inline .snapshot_bytes, .store_widened_bytes => |r| {
                         try f.use(r.src, false);
                         try f.reserve(r.dst);
@@ -880,6 +881,32 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.load(r.dst);
                     try e.put(if (r.mask_width == .byte) .movq_m64_rax_xmm0 else .movdqu_m128_rax_xmm0);
                 },
+                .abs_vector => |r| {
+                    try e.load(r.ptr);
+                    try e.loadVector(.word, .xmm0);
+                    // SSE2: (x ^ sign) - sign wraps independently in each lane.
+                    if (r.lane == .qword) {
+                        // Duplicate each high dword before broadcasting its sign.
+                        try e.put(.{ .pshufd_xmm1_xmm0 = 0xf5 });
+                        try e.put(.{ .psrad_xmm1 = 31 });
+                    } else {
+                        try e.put(.pxor_xmm1_xmm1);
+                        try e.put(switch (r.lane) {
+                            .byte => .pcmpgtb_xmm1_xmm0,
+                            .word => .pcmpgtw_xmm1_xmm0,
+                            .dword => .pcmpgtd_xmm1_xmm0,
+                            .qword => unreachable,
+                        });
+                    }
+                    try e.put(.pxor_xmm0_xmm1);
+                    try e.put(switch (r.lane) {
+                        .byte => .psubb_xmm0_xmm1,
+                        .word => .psubw_xmm0_xmm1,
+                        .dword => .psubd_xmm0_xmm1,
+                        .qword => .psubq_xmm0_xmm1,
+                    });
+                    try e.put(.movdqu_m128_rax_xmm0);
+                },
                 inline .eq_bytes, .and_bytes => |r, tag| {
                     const width = if (tag == .eq_bytes) v.width else r.mask_width;
                     for ([_]ir.ByteVector{ r.lhs, r.rhs }, [_]x86.Xmm{ .xmm0, .xmm1 }) |vec, reg| {
@@ -1007,14 +1034,28 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 },
                 .float_unary => |u| try e.floatUnary(v.width, u.op, u.operand),
                 .float_binary => |b| {
-                    const size = try e.floatOperands(b.lhs, b.rhs, false);
+                    // MIN/MAX choose their source on ties and unordered pairs.
+                    // Put lhs there, restoring rhs from RAX only if lhs is NaN.
+                    const extrema = b.op == .min or b.op == .max;
+                    const size = try e.floatOperands(b.lhs, b.rhs, extrema);
+                    const restore = extrema and switch (input.values[b.lhs].kind) {
+                        .constant => |bits| std.math.isNan(ir.floatValue(v.width, bits)),
+                        else => true,
+                    };
+                    if (restore) {
+                        try e.put(.mov_rcx_rax);
+                        try e.put(.{ .ucomi_xmm1_xmm1 = size });
+                    }
                     try e.put(.{ .scalar_xmm0_xmm1 = .{ .size = size, .op = switch (b.op) {
                         .add => .add,
                         .sub => .sub,
                         .mul => .mul,
                         .div => .div,
+                        .min => .min,
+                        .max => .max,
                     } } });
                     try e.fromXmm(v.width, .xmm0);
+                    if (restore) try e.put(.cmovp_rax_rcx);
                 },
                 .float_compare => |b| {
                     // Swap rather than negate: unordered operands satisfy neither < nor >=.
@@ -1261,11 +1302,11 @@ test "scalar floats replay and run natively like Debug Zig, including unordered 
         const U = if (F == f32) u32 else u64;
         const edges = [_]F{ 0, -0.0, 1, -1, 3, -5, std.math.floatMax(F), -std.math.floatMax(F), std.math.inf(F), -std.math.inf(F), std.math.nan(F), std.math.snan(F), std.math.floatTrueMin(F), std.math.floatMin(F) } ++
             (if (F == f64) [_]F{ 0x1.000001p0, 0x1.000003p0, -0x1p-150, 0x1.0000000000001p-150, 0x1.ffffffp127 } else [_]F{});
-        const Op = enum { add, sub, mul, div, eq, neq, lt, lte, gt, gte, cast, from_signed, from_unsigned, sqrt, floor, ceil, trunc, round };
+        const Op = enum { add, sub, mul, div, min, max, eq, neq, lt, lte, gt, gte, cast, from_signed, from_unsigned, sqrt, floor, ceil, trunc, round };
         for (std.enums.values(Op)) |op| {
             const result: ir.Value = switch (op) {
                 inline .sqrt, .floor, .ceil, .trunc, .round => |tag| .{ .width = width, .kind = .{ .float_unary = .{ .op = @field(ir.FloatUnary, @tagName(tag)), .operand = 0 } } },
-                inline .add, .sub, .mul, .div => |tag| .{ .width = width, .kind = .{ .float_binary = .{ .op = @field(ir.FloatOp, @tagName(tag)), .lhs = 0, .rhs = 2 } } },
+                inline .add, .sub, .mul, .div, .min, .max => |tag| .{ .width = width, .kind = .{ .float_binary = .{ .op = @field(ir.FloatOp, @tagName(tag)), .lhs = 0, .rhs = 2 } } },
                 .cast => .{ .width = if (F == f32) .qword else .dword, .kind = .{ .float_cast = 0 } },
                 .from_signed, .from_unsigned => .{ .width = width, .kind = .{ .float_from_int = .{ .operand = 0, .sign = if (op == .from_signed) .signed else .unsigned } } },
                 inline else => |tag| .{ .width = .byte, .kind = .{ .float_compare = .{ .op = @field(std.math.CompareOperator, @tagName(tag)), .lhs = 0, .rhs = 2 } } },
@@ -1325,6 +1366,8 @@ test "scalar floats replay and run natively like Debug Zig, including unordered 
                     .sub => @as(U, @bitCast(a - b)),
                     .mul => @as(U, @bitCast(a * b)),
                     .div => @as(U, @bitCast(a / b)),
+                    .min => @as(U, @bitCast(@min(a, b))),
+                    .max => @as(U, @bitCast(@max(a, b))),
                     .eq => @intFromBool(a == b),
                     .neq => @intFromBool(a != b),
                     .lt => @intFromBool(a < b),
@@ -1340,7 +1383,7 @@ test "scalar floats replay and run natively like Debug Zig, including unordered 
                     try testing.expectEqual(folded, result.kind.float_unary.op.bits(width, args[0], true));
                 }
                 for ([_]u64{ try replay.execute(&args, &.{}, &scratch, 2), run(args[0], args[1]) }) |actual| {
-                    if (unary) {
+                    if (unary or op == .min or op == .max) {
                         try testing.expectEqual(expected, actual);
                     } else if (result.width == .qword and std.math.isNan(@as(f64, @bitCast(expected)))) {
                         try testing.expect(std.math.isNan(@as(f64, @bitCast(actual))));

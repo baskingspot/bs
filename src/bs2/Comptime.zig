@@ -23,7 +23,8 @@ pub const max_values = 65536;
 // Folded literals can exceed a machine word. Only the wrapper's status
 // travels through the interpreter in that case.
 pub const OptionalInt = struct { ty: Int, bits: ?u64 };
-pub const Result = union(enum) { word: Program.Result, enumeration: struct { ty: *const Sema.Enum, optional: bool }, literal: Literal, float_literal: f128, null_value, optional_literal: ?Literal, optional_int: OptionalInt, type_value: Program.TypeValue, field_names: Program.StructFields, array: struct { lane: Int, bytes: []const u8 }, record: *RecordOutput };
+pub const Result = union(enum) { word: Program.Result, enumeration: struct { ty: *const Sema.Enum, optional: bool }, literal: Literal, float_literal: f128, null_value, optional_literal: ?Literal, optional_int: OptionalInt, type_value: Program.TypeValue, field_names: Program.StructFields, array: struct { lane: Int, bytes: []const u8 }, vector: Vector, record: *RecordOutput };
+pub const Vector = struct { lane: Int, values: []const Literal };
 pub const Value = struct { result: Result, bits: u64 };
 
 gpa: Allocator,
@@ -159,6 +160,7 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
     const frames = try a.alloc(ir.Frame, 4);
     const scratch = try a.alloc(u64, @min(max_values, @max(64, wrapper.body.values.len + ir.max_arguments)));
     var machine = try ir.Machine.init(0, wrapper.body, wrapper.data, &.{}, frames, scratch, .{ .blocks = 8192, .branches_left = &ctx.branches_left }, &graph.mem);
+    machine.folded = true;
     const bits = while (true) switch (machine.step() catch |err| {
         const frame = machine.frames[machine.depth - 1];
         const slots = machine.scratch[machine.used - frame.body.values.len .. machine.used];

@@ -2573,13 +2573,41 @@ test "wide error payloads survive forwarding and inline try without reading fail
     }
 }
 
+test "fallible floats preserve payload bits through try and catch" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn leaf(comptime T: type, x: T, fail: bool) error{Bad}!T {
+        \\    if (fail) return error.Bad;
+        \\    return x;
+        \\}
+        \\inline fn pass(comptime T: type, x: T, fail: bool) !T {
+        \\    const v = try leaf(T, x, fail);
+        \\    return v;
+        \\}
+        \\fn narrow(bits: u32, fail: bool) u32 {
+        \\    const v = pass(f32, @bitCast(bits), fail) catch return 17;
+        \\    return @bitCast(v);
+        \\}
+        \\fn wide(bits: u64, fail: bool) u64 {
+        \\    const v = pass(f64, @bitCast(bits), fail) catch return 19;
+        \\    return @bitCast(v);
+        \\}
+        \\export fn start() u8 {
+        \\    if (narrow(0xffc01234, false) != 0xffc01234) return 1;
+        \\    if (wide(0xfff8000000001234, false) != 0xfff8000000001234) return 2;
+        \\    if (narrow(0, true) != 17) return 3;
+        \\    if (wide(0, true) != 19) return 4;
+        \\    return 83;
+        \\}
+    , "start", 83);
+}
+
 test "private payloads reject unsupported signatures and dropped results" {
     var s = Session.init(gpa);
     defer s.deinit();
     const caller = "test { const n = try get(); _ = n; }";
-    inline for (.{ "!f32", "!f64" }) |ty| {
-        try testing.expectError(error.UnsupportedSignature, compile(&s, "fn get() " ++ ty ++ " { return 1; }" ++ caller));
-    }
+    try testing.expectError(error.UnsupportedSignature, compile(&s, "fn get() !?u8 { return 1; }" ++ caller));
     try testing.expectError(error.UnsupportedSignature, compile(&s, "const E = u8; fn get() E!u8 { return 1; }" ++ caller));
     try testing.expectError(error.UnsupportedSignature, s.compile("export fn start() !u8 { return 1; }", "start"));
     const helper = "fn get() !u8 { return 1; }";
@@ -2588,7 +2616,6 @@ test "private payloads reject unsupported signatures and dropped results" {
     }
     try testing.expectError(error.TypeMismatch, compile(&s, helper ++ "fn bad() !i8 { return get(); } test { _ = try bad(); }"));
     try testing.expectError(error.TypeMismatch, compile(&s, helper ++ "fn bad() u8 { return try get(); } test { _ = bad(); }"));
-    try testing.expectError(error.UnsupportedSignature, compile(&s, "inline fn wide(comptime T: type) !T { return 3; } test { _ = try wide(f64); }"));
     try testing.expectError(error.UnsupportedBody, compile(&s, helper ++ "test { const x: u16 = try get(); _ = x; }"));
 }
 

@@ -8,6 +8,311 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "shuffle snapshots array bytes and signed widening owns its lanes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn probe(x: i8) u8 {
+        \\    var buf = [_]i8{ x, 1, -128 };
+        \\    const samples: @Vector(3, i8) = buf;
+        \\    buf[0] = 0;
+        \\    const fill: @Vector(8, i8) = @splat(-17);
+        \\    const routed = @shuffle(i8, samples, fill, @Vector(3, i32){ 2, -8, 0 });
+        \\    var wide: @Vector(3, i16) = routed;
+        \\    wide[1] = 42;
+        \\    if (wide[0] != -128 or wide[2] != -31 or routed[1] != -17) return 1;
+        \\    return @intCast(wide[1]);
+        \\}
+        \\export fn main() u8 { return probe(-31); }
+    , "main", 42);
+}
+
+test "mutable byte masks stay packed across a live store" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn probe(x: u8) u8 {
+        \\    var v: @Vector(8, u8) = @splat(x);
+        \\    v[7] = 0;
+        \\    const masked = v & @as(@Vector(8, u8), @splat(15));
+        \\    v[7] = x;
+        \\    return @bitCast(masked == @as(@Vector(8, u8), @splat(15)));
+        \\}
+        \\export fn main() u8 { return probe(255); }
+    ;
+    var run = Session.init(testing.allocator);
+    defer run.deinit();
+    try tests.checkSource(&run, source, "main", 127);
+    try s.begin(source, "main");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    while (try s.next(arena.allocator())) |job| {
+        if (!std.mem.eql(u8, s.state.building.units.keys()[job.ticket.index], "root.zig:probe")) continue;
+        var snapshots: usize = 0;
+        for (job.input.values) |v| switch (v.kind) {
+            .snapshot_bytes => snapshots += 1,
+            .load => return error.ScalarizedVector,
+            else => {},
+        };
+        return testing.expectEqual(1, snapshots);
+    }
+    return error.MissingProbe;
+}
+
+test "integer vector literals preserve lane order and signed widening" {
+    inline for (0..8) |i| try checkLane(i);
+}
+
+fn checkLane(comptime i: usize) !void {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\fn probe(x: i16) i64 {
+        \\    const V = @Vector(8, i16);
+        \\    var v: V = .{ -32768, 3, x, -257, 256, -1, 32767, 19 };
+        \\    _ = &v;
+    ++ std.fmt.comptimePrint("return v[{d}]; }}", .{i}) ++
+        \\export fn main() i64 { return probe(42); }
+    , "main");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    while (try s.next(arena.allocator())) |job| {
+        if (!std.mem.eql(u8, s.state.building.units.keys()[job.ticket.index], "root.zig:probe")) continue;
+        const f = job.input;
+        const scratch = try arena.allocator().alloc(u64, f.values.len);
+        const replay = try f.prepareReplay();
+        const page = if (tests.native) try mapLeaf(job) else undefined;
+        defer if (tests.native) std.posix.munmap(page);
+        for ([_]i16{ -32768, -2, 0, 42, 32767 }) |x| {
+            const lanes = [_]i64{ -32768, 3, x, -257, 256, -1, 32767, 19 };
+            var cells: [16]memory.Cell = undefined;
+            var mem = memory.Memory.init(&cells);
+            const actual = try replay.executeMemory(&.{@as(u16, @bitCast(x))}, &.{}, scratch, 16, &mem, &.{});
+            try testing.expectEqual(lanes[i], @as(i64, @bitCast(actual)));
+            if (tests.native) {
+                const run: *const fn (i16) callconv(.c) i64 = @ptrCast(page.ptr);
+                try testing.expectEqual(lanes[i], run(x));
+            }
+        }
+        return;
+    }
+    return error.MissingProbe;
+}
+
+test "vector indices must be constant and in range; literals check every operand" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "export fn main() u8 { const v = @Vector(2, u8)";
+    try testing.expectError(error.IndexOutOfBounds, s.begin(prefix ++ "{1, 2}; return v[2]; }", "main"));
+    try testing.expectError(error.ArrayLengthMismatch, s.begin(prefix ++ "{1}; return v[0]; }", "main"));
+    try testing.expectError(error.OutOfRange, s.begin(prefix ++ "{1, 256}; return v[0]; }", "main"));
+    try testing.expectError(error.RuntimeArgument, s.begin("fn pick(i: usize) u8 { const v = @Vector(2, u8){1, 2}; return v[i]; } export fn main() u8 { return pick(1); }", "main"));
+    try testing.expectError(error.UnsupportedVectorValue, s.begin("export fn main() u64 { const v: @Vector(257, u64) = @splat(1); return v[0]; }", "main"));
+    try testing.expectError(error.UnsupportedVectorValue, s.begin("export fn main() u8 { var a = [_]u8{1, 2, 3}; const v: @Vector(3, u8) = &a; return v[0]; }", "main"));
+}
+
+test "raising the branch quota cannot raise the vector scratch limit" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn gen(comptime len: usize) @Vector(len, u8) {
+        \\    comptime {
+        \\        @setEvalBranchQuota(4096);
+        \\        var a: [4096]u8 = undefined;
+        \\        _ = &a;
+        \\        return @as(@Vector(len, u8), a);
+        \\    }
+        \\}
+        \\export fn main() u8 { const v = comptime gen(3); return v[2]; }
+    , "main"));
+}
+
+test "packed integer abs preserves lane order, minima and partial chunks" {
+    inline for (.{ i8, i16, i32, i64 }) |T| try checkAbs(T);
+}
+
+fn checkAbs(comptime T: type) !void {
+    const U = @Int(.unsigned, @bitSizeOf(T));
+    const source = std.fmt.comptimePrint(
+        \\fn probe(x: {0s}, y: {0s}, z: {0s}, i: u8) u64 {{
+        \\    var a: @Vector(3, {0s}) = .{{ x, y, z }};
+        \\    _ = &a;
+        \\    const b = @abs(a);
+        \\    if (@TypeOf(b) != @Vector(3, {1s})) return 99;
+        \\    if (i == 0) return b[0];
+        \\    if (i == 1) return b[1];
+        \\    return b[2];
+        \\}}
+        \\export fn main() u64 {{ return probe(-1, 2, -3, 0); }}
+    , .{ @typeName(T), @typeName(U) });
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(source, "main");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    while (try s.next(arena.allocator())) |job| {
+        if (!std.mem.eql(u8, s.state.building.units.keys()[job.ticket.index], "root.zig:probe")) continue;
+        const f = job.input;
+        var chunks: usize = 0;
+        for (f.values) |v| if (v.kind == .abs_vector) {
+            chunks += 1;
+        };
+        try testing.expectEqual(if (T == i64) 2 else 1, chunks);
+        const scratch = try arena.allocator().alloc(u64, f.values.len);
+        const replay = try f.prepareReplay();
+        const page = if (tests.native) try mapLeaf(job) else undefined;
+        defer if (tests.native) std.posix.munmap(page);
+        var rng = std.Random.DefaultPrng.init(0xab52);
+        for (0..1024) |n| {
+            const x: T = switch (n) {
+                0 => std.math.minInt(T),
+                1 => std.math.maxInt(T),
+                2 => 0,
+                else => if (T == i8) @bitCast(@as(u8, @truncate(n))) else rng.random().int(T),
+            };
+            const y = rng.random().int(T);
+            const z = rng.random().int(T);
+            for ([_]T{ x, y, z }, 0..) |lane, i| {
+                const wide: i128 = lane;
+                const expected: u64 = @intCast(if (wide < 0) -wide else wide);
+                var cells: [64]memory.Cell = undefined;
+                var mem = memory.Memory.init(&cells);
+                const args = [_]u64{ @as(U, @bitCast(x)), @as(U, @bitCast(y)), @as(U, @bitCast(z)), i };
+                try testing.expectEqual(expected, try replay.executeMemory(&args, &.{}, scratch, 16, &mem, &.{}));
+                if (tests.native) {
+                    const run: *const fn (T, T, T, u8) callconv(.c) u64 = @ptrCast(page.ptr);
+                    try testing.expectEqual(expected, run(x, y, z, @intCast(i)));
+                }
+            }
+        }
+        return;
+    }
+    return error.MissingProbe;
+}
+
+test "a folded shuffle resolves the result lane from its anytype argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Lane(comptime T: type) type { return @typeInfo(T).vector.child; }
+        \\fn pick(comptime n: usize, v: anytype) @Vector(n, Lane(@TypeOf(v))) {
+        \\    const T = Lane(@TypeOf(v));
+        \\    return @shuffle(T, v, @Vector(2, i16){ 51, 42 }, @Vector(3, i32){ 1, -2, 0 });
+        \\}
+        \\export fn main() u8 {
+        \\    const x = comptime pick(3, @Vector(2, i16){ -32768, 412 });
+        \\    if (x[0] != 412 or x[2] != -32768) return 1;
+        \\    return @intCast(x[1]);
+        \\}
+    , "main", 42);
+}
+
+test "a comptime vector result can use a scalar runtime parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(comptime n: usize, v: anytype, x: u8) @Vector(n, u8) {
+        \\    return @Vector(2, u8){ v[1], x };
+        \\}
+        \\export fn main() u8 {
+        \\    const v = comptime pick(2, @Vector(2, u8){ 3, 31 }, 11);
+        \\    return v[0] + v[1];
+        \\}
+    , "main", 42);
+}
+
+test "ordinary anytype vector lanes remain runtime arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.ComptimeError, s.begin(
+        \\fn pick(v: anytype) u8 {
+        \\    if (v[0] == 42) return 42;
+        \\    @compileError("runtime argument");
+        \\}
+        \\export fn main() u8 { return pick(@Vector(2, u8){ 42, 7 }); }
+    , "main"));
+}
+
+test "mutable splats and unsigned abs preserve the last lane across chunks" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn probe(x: i64) u8 {
+        \\    var a: @Vector(17, i64) = @splat(x);
+        \\    _ = &a;
+        \\    const b = @abs(a);
+        \\    if (@abs(b)[16] != 9223372036854775808) return 1;
+        \\    var c: @Vector(8, i8) = @splat(-128);
+        \\    _ = &c;
+        \\    if (@abs(c)[7] != 128) return 2;
+        \\    return 42;
+        \\}
+        \\export fn main() u8 { return probe(-9223372036854775808); }
+    , "main", 42);
+}
+
+test "array coercions own their lanes across vector stores" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn probe(x: i32) u8 {
+        \\    var a: @Vector(3, i32) = .{ x, 0, 2147483647 };
+        \\    var before: [3]i32 = a;
+        \\    before[1] = 9;
+        \\    const mags = @as([3]u32, @abs(a));
+        \\    a[0] = -42;
+        \\    if (a[0] != -42 or before[0] != -2147483648) return 1;
+        \\    if (a[1] != 0 or before[1] != 9) return 4;
+        \\    if (mags[0] != 2147483648 or mags[1] != 0 or mags[2] != 2147483647) return 2;
+        \\    var b: @Vector(17, u64) = @splat(18446744073709551615);
+        \\    const saved = @as([17]u64, @abs(b));
+        \\    b = @splat(42);
+        \\    if (saved[16] != 18446744073709551615) return 3;
+        \\    return @intCast(b[16]);
+        \\}
+        \\export fn main() u8 { return probe(-2147483648); }
+    , "main", 42);
+}
+
+test "integer vectors preserve type and width across splats, aliases and snapshots" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const V = @Vector(2, u64);
+        \\fn probe(x: i32, bytes: []const u8) u8 {
+        \\    const a = V{ 0xffffffffffffffff, 42 };
+        \\    const b: @Vector(4, i32) = @splat(x);
+        \\    const c: @Vector(8, i8) = @splat(-128);
+        \\    const d = @as(@Vector(8, u8), bytes[0..8].*);
+        \\    if (@TypeOf(a) != V or @TypeOf(b) != @Vector(4, i32)) return 1;
+        \\    if (a[0] != 0xffffffffffffffff or b[3] != -2147483648) return 2;
+        \\    if (c[7] != -128 or d[5] != 'f') return 3;
+        \\    return @intCast(a[1]);
+        \\}
+        \\export fn main() u8 { return probe(-2147483648, "abcdefgh"); }
+    , "main", 42);
+}
+
+test "explicit and contextual integer literals feed one packed byte comparison" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn probe(x: i8) u8 {
+        \\    var a = @Vector(8, i8){ x, -128, 0, -1, 127, 4, 2, 1 };
+        \\    _ = &a;
+        \\    const b: @Vector(8, i8) = .{ -3, 0, 0, -1, 1, 4, 3, 1 };
+        \\    return @bitCast(a == b);
+        \\}
+        \\export fn main() u8 { return probe(-3); }
+    ;
+    const image = try s.compile(source, "main");
+    defer testing.allocator.free(image);
+    try tests.checkImage(&.{.{ .path = "root.zig", .bytes = source }}, "main", 0xad, image);
+    // pcmpeqb xmm0, xmm1; pmovmskb eax, xmm0
+    try testing.expectEqual(1, std.mem.count(u8, image, "\x66\x0f\x74\xc1\x66\x0f\xd7\xc0"));
+    if (tests.native) try tests.execute(image, .{ .exited = 0xad });
+}
+
 test "anytype masks preserve endpoints and counts for every 16-lane comparison" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

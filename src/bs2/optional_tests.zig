@@ -36,6 +36,77 @@ test "embedded optional integers copy Zig payloads without reading nulls or padd
     }
 }
 
+test "optional floats preserve every payload bit and distinguish zero from null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{
+        .{ "f32", "u32", "0x80000000", "0xffc12345", "0x7f800000", "0xff800000", "0xfe123457" },
+        .{ "f64", "u64", "0x8000000000000000", "0xfff8123456789abc", "0x7ff0000000000000", "0xfff0000000000000", "0xfe123456789abcdf" },
+    }) |case| {
+        const float, const uint, const negative_zero, const nan, const inf, const negative_inf, const finite = case;
+        const head =
+            \\fn get(comptime T: type, x: T, present: bool) ?T {
+            \\    if (!present) return null;
+            \\    return x;
+            \\}
+        ++ "fn relay(bits: " ++ uint ++ ", present: bool) ?" ++ float ++ " {" ++
+            "return get(" ++ float ++ ", @as(" ++ float ++ ", @bitCast(bits)), present); }" ++
+            "fn same(bits: " ++ uint ++ ") bool {" ++
+            \\    const x = relay(bits, true) orelse return false;
+        ++ "return @as(" ++ uint ++ ", @bitCast(x)) == bits; }" ++
+            \\export fn start() u8 {
+        ;
+        inline for (.{
+            "if (relay(0, false) != null) return 1;" ++
+                "if (!same(0) or !same(" ++ negative_zero ++ ") or !same(" ++ nan ++ ")) return 2;" ++
+                "if (relay(0, true) != relay(" ++ negative_zero ++ ", true)) return 3;",
+            "if (!same(" ++ inf ++ ") or !same(" ++ negative_inf ++ ") or !same(" ++ finite ++ ")) return 4;" ++
+                "if (relay(" ++ nan ++ ", true) == relay(" ++ nan ++ ", true)) return 5;",
+        }) |body| {
+            const source = head ++ body ++ "return 42; }";
+            const image = try s.compile(source, "start");
+            defer gpa.free(image);
+            try tests.checkImage(&.{.{ .path = "root.zig", .bytes = source }}, "start", 42, image);
+            if (tests.native) try tests.execute(image, .{ .exited = 42 });
+        }
+    }
+}
+
+test "optional factory results resolve field helpers and methods in the defining file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const Item = @import("types.zig").Item;
+        \\fn get(comptime T: type, x: u16) ?Item(T) {
+        \\    if (x == 0) return null;
+        \\    return .{ .value = x, .marked = true };
+        \\}
+        \\fn read(x: u16) u16 {
+        \\    const item = get(f32, x) orelse return 7;
+        \\    if (!item.marked) return 1;
+        \\    return item.read();
+        \\}
+        \\export fn start() u16 { return read(513) + read(0); }
+    ;
+    const types =
+        \\pub fn Item(comptime T: type) type {
+        \\    return struct {
+        \\        value: Storage(T),
+        \\        marked: bool,
+        \\        pub fn read(self: @This()) u16 { return @intCast(self.value); }
+        \\    };
+        \\}
+        \\fn Storage(comptime T: type) type { return switch (T) { f32, f64 =>
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "types.zig", .bytes = types ++ " u64, else => unreachable }; }" },
+    };
+    try tests.checkFiles(&s, &files, "start", 520);
+    files[1].bytes = types ++ " u32, else => unreachable }; }";
+    try tests.checkFiles(&s, &files, "start", 520);
+}
+
 test "optional byte pointers return the address or null through typed callbacks" {
     var s = Session.init(gpa);
     defer s.deinit();

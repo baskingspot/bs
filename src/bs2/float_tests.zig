@@ -13,6 +13,75 @@ const from_bits =
     \\}
 ;
 
+test "half type and typed value specializations stay distinct across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn width(comptime F: type) u16 {
+        \\    if (@sizeOf(F) != @alignOf(F)) unreachable;
+        \\    if (@bitSizeOf(F) != @sizeOf(F) * 8) unreachable;
+        \\    return @typeInfo(F).float.bits;
+        \\}
+        \\fn identity(comptime x: anytype) u16 {
+        \\    return width(@TypeOf(x));
+        \\}
+        \\export fn start() u16 {
+        \\    if (@TypeOf(@as(f16, 0), @as(f32, 0)) != f32) unreachable;
+        \\    return identity(@as(T, 0)) + identity(@as(f16, 0)) + width(f32);
+        \\}
+    ;
+    try tests.checkSource(&s, "const T = f16;\n" ++ source, "start", 64);
+    try tests.checkSource(&s, "const T = f32;\n" ++ source, "start", 80);
+    try testing.expectEqual(3, s.committed.?.reused);
+    try tests.checkSource(&s, "const T = f16;\n" ++ source, "start", 64);
+    try testing.expectEqual(3, s.committed.?.reused);
+}
+
+test "inferred comptime float arguments share the caller's quota" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn count(n: u16) f32 {
+        \\    if (!@inComptime()) unreachable;
+        \\    var i: u16 = 0;
+        \\    while (i < n) : (i += 1) {}
+        \\    return @floatFromInt(i);
+        \\}
+        \\fn bits(comptime x: anytype) u32 { return @bitCast(x); }
+        \\export fn start() u32 { return bits(comptime @max(count(998), count(
+    ;
+    try tests.checkSource(&s, source ++ "0))); }", "start", @as(u32, @bitCast(@as(f32, 998))));
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(source ++ "1))); }", "start"));
+}
+
+test "half literals and casts round once at normal and subnormal ties" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const above: f16 = 0x1.00200000000000000001p0;
+        \\const sub: f16 = @floatCast(@as(f64, 0x1.0000000000001p-25));
+        \\fn convert(comptime T: type, x: f64) T { return @floatCast(x); }
+        \\export fn start() u8 {
+        \\    if (@as(u16, @bitCast(above)) != 0x3c01) return 1;
+        \\    if (@as(u16, @bitCast(sub)) != 1) return 2;
+        \\    if (@as(u16, @bitCast(@as(f16, 0x1.002p0))) != 0x3c00) return 3;
+        \\    if (@as(u16, @bitCast(@as(f16, 0x1.006p0))) != 0x3c02) return 4;
+        \\    if (@as(u16, @bitCast(@as(f16, -0x1p-25))) != 0x8000) return 5;
+        \\    if (@as(u16, @bitCast(@as(f16, 0x1.ffcp-15))) != 0x400) return 6;
+        \\    if (@as(u16, @bitCast(@as(f16, @floatFromInt(65520)))) != 0x7c00) return 7;
+        \\    const x: f16 = @floatCast(@as(f32, 0x1.8p-24));
+        \\    if (@as(u16, @bitCast(x)) != 2 or @as(f32, x) != 0x1p-23) return 8;
+        \\    if (@as(f16, 1) + 0x1p-11 != 1) return 9;
+        \\    if (@round(@as(f16, -2.5)) != -3) return 10;
+        \\    const nan: f16 = @bitCast(@as(u16, 0xfd23));
+        \\    if (@as(u16, @bitCast(@abs(nan))) != 0x7d23) return 11;
+        \\    const y = comptime convert(f16, 0x1.0020000000001p0);
+        \\    if (@as(u16, @bitCast(y)) != 0x3c01) return 12;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "float abs clears only the sign across scalar replay, comptime and runtime" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -192,13 +261,13 @@ test "inline comptime integer helpers check the float tag before selecting a wid
         \\pub inline fn exponent(comptime T: type) comptime_int {
         \\    comptime check(@typeInfo(T) == .float);
         \\    return switch (@typeInfo(T).float.bits) {
-        \\        32 => 8, 64 => 11, else => @compileError("bad width"),
+        \\        16 => 5, 32 => 8, 64 => 11, else => @compileError("bad width"),
         \\    };
         \\}
         \\pub inline fn mantissa(comptime T: type) comptime_int {
         \\    const fields = @typeInfo(T).float;
         \\    return switch (fields.bits) {
-        \\        32 => 23, 64 => 52, else => @compileError("bad width"),
+        \\        16 => 10, 32 => 23, 64 => 52, else => @compileError("bad width"),
         \\    };
         \\}
     };
@@ -208,7 +277,7 @@ test "inline comptime integer helpers check the float tag before selecting a wid
             \\export fn answer() u16 {{ return lib.exponent({s}) * 100 + lib.mantissa({s}); }}
         , .{ @typeName(T), @typeName(T) }) };
         const files = [_]Session.Source{ root, lib };
-        if (T == f32 or T == f64) {
+        if (T == f16 or T == f32 or T == f64) {
             try tests.checkFiles(&s, &files, "answer", std.math.floatExponentBits(T) * 100 + std.math.floatMantissaBits(T));
         } else {
             try testing.expectError(if (T == u32) error.ReachedUnreachable else error.UnsupportedSignature, s.beginFiles(&files, "answer"));
@@ -609,6 +678,12 @@ test "unsupported float signatures and implicit reinterpretation stay rejected" 
     try testing.expectError(error.UnsupportedEntry, s.begin("export fn start() f64 { return 1.0; }", "start"));
     try testing.expectError(error.UnsupportedSignature, s.begin("export fn f() callconv(.naked) f64 { return 1.0; }" ++ start, "start"));
     try testing.expectError(error.UnsupportedSignature, s.begin("export fn f(x: f16) u16 { return @bitCast(x); }" ++ start, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("export fn f() f16 { return 1.0; }" ++ start, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("fn f(x: anytype) u16 { return @bitCast(x); } export fn start() u16 { return f(@as(f16, 1)); }", "start"));
+    try testing.expectError(error.UnsupportedExpression, s.begin("export fn f(x: u16) u16 { const y: f16 = @bitCast(x); return @bitCast(y + 1); }" ++ start, "start"));
+    inline for (.{ "2049", "65536", "@as(f32, 0x1.002p0)" }) |value| {
+        try testing.expectError(error.TypeMismatch, s.begin("export fn start() u16 { const x: f16 = " ++ value ++ "; return @bitCast(x); }", "start"));
+    }
     try testing.expectError(error.UnsupportedSignature, s.begin("export fn f() f80 { return 1.0; }" ++ start, "start"));
     try testing.expectError(error.UnsupportedSignature, s.begin("extern fn f(f32, ...) f64; export fn g() f64 { return f(1.0); }" ++ start, "start"));
     const prefix = "export fn start() u8 { const x: f32 = ";

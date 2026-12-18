@@ -263,8 +263,19 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
                 try operand(zir, func, body[2]) == body[1].toRef())
                 break :result .{ .slice = .{ .parameter = null, .elem = .slice_const_u8_sentinel_0_type, .writable = false } };
         }
-        if (body.len == 2 and (captureSlot(zir, body[0]) != null or tags[@backingInt(body[0])] == .vector_type) and
+        if (body.len == 2 and captureSlot(zir, body[0]) != null and
             try operand(zir, func, body[1]) == body[0].toRef()) break :result .{ .ref = body[0].toRef() };
+        if (body.len >= 2 and tags[@backingInt(body[body.len - 2])] == .vector_type) {
+            const vector = body[body.len - 2];
+            if (try operand(zir, func, body[body.len - 1]) != vector.toRef()) return error.UnsupportedSignature;
+            const args = zir.extraData(Inst.Bin, zir.instructions.items(.data)[@backingInt(vector)].pl_node.payload_index).data;
+            for (body[0 .. body.len - 2]) |i| switch (tags[@backingInt(i)]) {
+                .decl_ref, .decl_val, .field_ptr, .dbg_stmt, .int, .int_type => {},
+                .call, .field_call => if (i.toRef() != args.rhs) return error.UnsupportedSignature,
+                else => return error.UnsupportedSignature,
+            };
+            break :result .{ .ref = vector.toRef() };
+        }
         break :result try typeBody(zir, func, body, params);
     };
     if (result == .pointer or (result == .array and result.array.mode != .value)) return error.UnsupportedSignature;

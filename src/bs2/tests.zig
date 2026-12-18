@@ -185,7 +185,7 @@ pub fn checkImage(files: []const Session.Source, entry: []const u8, expected: Ou
     try fresh.beginFiles(files, entry);
     var frames: [8]ir.Frame = undefined;
     var scratch: [256]u64 = undefined;
-    var cells: [256]memory.Cell = undefined;
+    var cells: [512]memory.Cell = undefined;
     var mem = memory.Memory.init(&cells);
     const graph = try prepareGraph(&fresh, entry, &mem);
     const actual = graph.execute(&.{}, &frames, &scratch, .{ .blocks = 128 }, &mem);

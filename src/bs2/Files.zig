@@ -158,8 +158,8 @@ pub const Decl = struct {
             .shared_table => try name.writer.writeByte('S'),
             .target_cpu => try name.writer.writeByte('P'),
             .void_value => try name.writer.writeByte('z'),
-            .inline_tuple, .inline_struct, .inline_mask => unreachable,
             .null_enum => try name.writer.writeByte('N'),
+            .inline_tuple, .inline_struct, .inline_mask, .inline_vector => unreachable,
             .enum_arg => |member| try name.writer.print("e{d}:{s}", .{ member.len, member }),
             .function => |key| {
                 if (key.local) |e| try name.writer.print("L{d}:{s}", .{ e.prefix.len, e.prefix });
@@ -179,6 +179,14 @@ pub const Decl = struct {
             .type_arg => |ty| try writeType(&name.writer, ty),
             .literal => |n| try name.writer.print("l{d}", .{n}),
             .wide_int => |v| try name.writer.print("w{d}:{d}", .{ @backingInt(v.ty), v.number }),
+            .vector_arg => |v| {
+                try name.writer.writeByte('[');
+                for (v.lanes) |lane| switch (lane) {
+                    .small => |n| try name.writer.print("{d};", .{n}),
+                    .spill => |n| try n.writeKey(&name.writer),
+                };
+                try name.writer.writeByte(']');
+            },
             .spill => |v| {
                 if (v.ty) |ty| try name.writer.print("W{d}:", .{@backingInt(ty)}) else try name.writer.writeByte('L');
                 try v.number.writeKey(&name.writer);

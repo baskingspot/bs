@@ -95,16 +95,17 @@ pub fn decode(tree: Ast, zir: Zir, expr: Ast.Node.Index, result: Inst.Index) err
     };
 }
 
-/// Scalar operands form one expression tree. Reject statement effects
+/// Scalar operands and shuffle masks form one expression tree. Reject statement effects
 /// that walking the result alone would leave unevaluated.
 pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index) error{UnsupportedBody}!?Inst.Index {
     const inst = zir.instructions.get(@backingInt(block));
     const extra = zir.extraData(Inst.BlockComptime, inst.data.pl_node.payload_index);
     const body = zir.bodySlice(extra.end, extra.data.body_len);
-    if (extra.data.reason != .comptime_keyword or body.len < 2) return null;
+    const mask = extra.data.reason == .operand_shuffle_mask;
+    if ((!mask and extra.data.reason != .comptime_keyword) or body.len < 2) return null;
     const root = body[body.len - 2];
     const tags = zir.instructions.items(.tag);
-    switch (tags[@backingInt(root)]) {
+    if (!mask) switch (tags[@backingInt(root)]) {
         .block => {
             if (tree.nodeTag(node) != .@"comptime") return null;
             const inner = tree.nodeData(node).node;
@@ -118,22 +119,25 @@ pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.I
         .switch_block, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
         .abs, .negate, .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .min, .max, .sqrt, .floor, .ceil, .trunc, .round => {},
         .extended => switch (zir.instructions.items(.data)[@backingInt(root)].extended.opcode) {
-            .round_op, .ret_addr => {},
+            .round_op, .ret_addr, .min_multi, .max_multi => {},
             else => return null,
         },
         else => return null,
-    }
+    };
     const end = zir.instructions.get(@backingInt(body[body.len - 1]));
     if (end.tag != .break_inline or end.data.@"break".operand != root.toRef() or
         zir.extraData(Inst.Break, end.data.@"break".payload_index).data.block_inst != block) return error.UnsupportedBody;
-    for (body[0 .. body.len - 2]) |i| switch (tags[@backingInt(i)]) {
+    // Scalar roots were checked above. A shuffle mask still needs its root checked.
+    const operands = if (mask) body[0 .. body.len - 1] else body[0 .. body.len - 2];
+    for (operands) |i| switch (tags[@backingInt(i)]) {
+        .vector_type, .validate_array_init_ty, .array_init_elem_type, .array_init, .splat_op_result_ty, .splat, .int_cast => if (!mask) return error.UnsupportedBody,
         .dbg_stmt, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
         .enum_literal, .error_value, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
         .int, .int_big, .float, .float128, .abs, .negate, .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .min, .max => {},
         .int_type, .as_node, .bitcast, .float_cast, .float_from_int => {},
         .sqrt, .floor, .ceil, .trunc, .round => {},
         .extended => switch (zir.instructions.items(.data)[@backingInt(i)].extended.opcode) {
-            .float_op_result_ty, .round_op_ty, .round_op, .ret_addr => {},
+            .float_op_result_ty, .round_op_ty, .round_op, .ret_addr, .min_multi, .max_multi => {},
             else => return error.UnsupportedBody,
         },
         inline .call, .field_call => |tag| {

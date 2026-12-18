@@ -4,6 +4,12 @@ const std = @import("std");
 const testing = std.testing;
 const builtin = @import("builtin");
 
+pub const Extrema = @import("Extrema.zig");
+
+test {
+    _ = Extrema;
+}
+
 pub const Layout = struct {
     size: u32,
     alignment: u32,

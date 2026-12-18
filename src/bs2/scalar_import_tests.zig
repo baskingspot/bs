@@ -936,6 +936,8 @@ test "unsupported scalar declarations point to the rejected part across moves an
         try tests.checkFiles(&s, &.{ root, good }, "main", 42);
         const call: Session.Source = .{ .path = "lib.zig", .bytes = prefix ++ "const n: u8 = get(43); fn get(x: u8) u8 { return x; }" };
         try tests.checkFiles(&s, &.{ root, call }, "main", 43);
+        const minimum: Session.Source = .{ .path = "lib.zig", .bytes = prefix ++ "const n: u8 = @min(45, 44);" };
+        try tests.checkFiles(&s, &.{ root, minimum }, "main", 44);
         try tests.checkFiles(&s, &.{ root, good }, "main", 42);
         inline for (.{
             .{ "const n: ?[3][]const u8 = undefined;", "?[3][]const u8", 10 },

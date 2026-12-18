@@ -415,7 +415,44 @@ test "array length specializes dependent returns while the alphabet stays runtim
     try testing.expectEqual(1, s.committed.?.reused);
 }
 
-test "discarded undefined scalars preserve stack arguments at the source parameter limit" {
+test "source parameters and runtime words have independent limits" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const prefix =
+        \\noinline fn last(comptime T: type, comptime a: T, comptime b: T, comptime c: T,
+        \\    _: T, _: T, _: T, _: T, _: T, _: T, _: T, _: T,
+        \\    _: T, _: T, _: T, _: T, _: T, _: T, _: T,
+    ;
+    const body =
+        \\ x: T) T { return a + b + c + d + x; }
+        \\export fn start() u8 {
+        \\    return last(u8, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ;
+    const end = " 4, 32); }";
+    try tests.checkSource(&s, prefix ++ "comptime d: T," ++ body ++ end, "start", 42);
+    try testing.expectError(error.UnsupportedSignature, s.compile(prefix ++ "d: T," ++ body ++ end, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.compile(prefix ++ "comptime _: T, comptime d: T," ++ body ++ " 0," ++ end, "start"));
+    const records =
+        \\fn last(_: anytype, _: anytype, _: anytype, _: anytype,
+        \\        _: anytype, _: anytype, _: anytype, _: anytype,
+        \\        _: anytype, _: anytype, _: anytype, _: anytype,
+        \\        _: anytype, _: anytype, _: anytype,
+    ;
+    const caller =
+        \\ x: anytype) u8 { return x.n; }
+        \\fn run(comptime T: type) T {
+        \\    const R = struct { n: T };
+        \\    const r = R{ .n = 42 };
+        \\    return last(r, r, r, r, r, r, r, r, r, r, r, r, r, r, r,
+    ;
+    const finish = " r); } export fn start() u8 { return run(u8); }";
+    try tests.checkSource(&s, records ++ caller ++ finish, "start", 42);
+    try testing.expectError(error.UnsupportedSignature, s.compile(records ++ "_: anytype," ++ caller ++ " r," ++ finish, "start"));
+}
+
+test "discarded undefined scalars preserve stack arguments across edits" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
     var s = Session.init(heap.allocator());
@@ -1374,13 +1411,10 @@ test "generic floats preserve precision and signed zero across specializations" 
         \\    return width(f32) + width(f64);
         \\}
     , "start", 96);
-    inline for (.{ "?T", "!T" }, .{ "orelse", "catch" }) |result, fallback| {
-        try testing.expectError(error.UnsupportedSignature, s.begin(
-            "fn wrap(comptime T: type, x: T) " ++ result ++ " { return x; }" ++
-                "export fn start() u8 { return @intFromFloat(wrap(f32, 1) " ++ fallback ++ " 0); }",
-            "start",
-        ));
-    }
+    try tests.checkSource(&s,
+        \\fn wrap(comptime T: type, x: T) ?T { return x; }
+        \\export fn start() u8 { return @intFromFloat(wrap(f32, 1) orelse 0); }
+    , "start", 1);
 }
 
 test "array borrows replay with resolved options and signed float keys" {
@@ -2168,6 +2202,45 @@ test "inline tuples preserve scalar types and static indices across forwarding" 
     try testing.expectEqual(8, try job.input.execute(&.{44}, &.{}, scratch, 16));
 }
 
+test "a vector forcing expansion preserves earlier tuple slots and the trailing scalar" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn mix(t: anytype, comptime bias: u8, v: anytype, x: u8) u8 {
+        \\    return @max(t[0], v[1]) + x + bias;
+        \\}
+        \\export fn start() u8 { return mix(.{ @as(u8, 7) }, 2, @Vector(2, u8){ 3, 31 }, 9); }
+    , "start", 42);
+    try tests.checkSource(&s,
+        \\fn mix(t: anytype, v: anytype, x: u8) u8 {
+        \\    const p = t[0];
+        \\    p[1] = v[0];
+        \\    return t[1] + x;
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [_]u8{ 0, 1 };
+        \\    const n = mix(.{ &a, @as(u8, 7) }, @Vector(2, u8){ 26, 31 }, 9);
+        \\    return n + a[1];
+        \\}
+    , "start", 42);
+}
+
+test "computed optional scalar results preserve runtime and comptime arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Identity(comptime T: type) type { return T; }
+        \\noinline fn pick(comptime T: type, x: T, comptime low: T) ?Identity(T) {
+        \\    if (x < low) return null;
+        \\    return @max(x, low);
+        \\}
+        \\export fn start() u8 {
+        \\    if (pick(u8, 4, 5) != null) return 2;
+        \\    return pick(u8, 42, 5) orelse 1;
+        \\}
+    , "start", 42);
+}
+
 test "nested comptime tuples keep mixed fields and row boundaries across edits" {
     const prefix =
         \\fn select(rows: anytype, key: u8) u8 {
@@ -2813,6 +2886,45 @@ test "comptime values follow constant edits and parameter type changes" {
         .{ wide ++ "const k = 4;\n" ++ calls, 49, 5, 0 },
         .{ wide ++ "const k = 5;\n" ++ calls, 50, 4, 3 },
     });
+}
+
+test "noinline dependent vectors specialize by type and lane values across edits" {
+    const prefix =
+        \\noinline fn rank(comptime T: type, comptime a: T, comptime b: T) u8 {
+        \\    if (@inComptime()) return 100;
+        \\    return if (a[0] == b[1]) 1 else 3;
+        \\}
+        \\noinline fn forward(comptime T: type, comptime a: T) u8 { return rank(T, a, a); }
+        \\export fn start() u8 {
+        \\    return forward(@Vector(2, i1), .{ -1, 0 }) +
+        \\        forward(@Vector(2, i257), .{ -0x10000000000000000000000000000000000, 0 }) +
+        \\        rank(@Vector(2, i1), .{ -1, 0 }, .{ -1, 0 }) +
+        \\        rank(@Vector(2, bool), .{ true, false }, .{ true, false }) +
+        \\        rank(@Vector(2, i1), .{ -1, 0 }, .{ -1,
+    ;
+    const same = prefix ++ " 0 }); }";
+    const changed = prefix ++ " -1 }); }";
+    try checkRevisions(&.{
+        .{ same, 15, 6, 0 },
+        .{ "const cold = 0;\n" ++ same, 15, 6, 6 },
+        .{ changed, 13, 7, 5 },
+        .{ same, 15, 6, 5 },
+    });
+}
+
+test "dependent vector arguments check length, lane range and comptime availability" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const prefix = "noinline fn pick(comptime T: type, comptime a: T) u8 { return a[0]; } export fn start() u8 { return pick(@Vector(2, u3), ";
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ ".{ 1 }); }", "start"));
+    try testing.expectError(error.ArgumentOutOfRange, s.compile(prefix ++ ".{ 1, 8 }); }", "start"));
+    try testing.expectError(error.RuntimeArgument, s.compile(
+        \\noinline fn pick(comptime T: type, comptime a: T) u8 { return a[0]; }
+        \\fn run(x: u8) u8 { return pick(@Vector(2, u8), .{ 1, x }); }
+        \\export fn start() u8 { return run(2); }
+    , "start"));
 }
 
 test "dependent comptime integers specialize by type and both values across edits" {
@@ -3804,7 +3916,7 @@ test "forwarded type arguments and unsupported generic work" {
         \\fn bits(comptime T: type) u16 { return @bitSizeOf(T); }
         \\export fn start() u8 { return @intCast(bits(i5) + bits(u65) + bits(u128)); }
     , "start", 198);
-    inline for (.{ "f16", "f80", "f128" }) |ty| {
+    inline for (.{ "f80", "f128" }) |ty| {
         try testing.expectError(error.UnsupportedSignature, session.compile(
             "fn ignore(comptime _: type) u8 { return 1; } export fn start() u8 { return ignore(" ++ ty ++ "); }",
             "start",

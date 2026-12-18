@@ -138,7 +138,7 @@ test "wrapped vector types reflect the actual child and never lower as arrays" {
         \\    return switch (@typeInfo(V)) { .vector => |v| v.len + @sizeOf(v.child), else => 0 };
         \\}
     , 18);
-    try testing.expectError(error.UnsupportedVectorValue, s.compile("export fn start() u8 { const v = @Vector(2, u8){1, 2}; return v[0]; }", "start"));
+    try check(&s, "export fn start() u8 { const v = @Vector(2, u8){1, 2}; return v[0]; }", 1);
     try testing.expectError(error.UnsupportedSignature, s.compile("export fn start() usize { return @sizeOf(@Vector(2, void)); }", "start"));
     try testing.expectError(error.Overflow, s.compile("export fn start() usize { return @sizeOf(@Vector(4294967296, bool)); }", "start"));
 }
