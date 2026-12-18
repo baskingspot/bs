@@ -9,6 +9,83 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested optional record field owns its payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const Child = struct { y: u8 };
+        \\    const Parent = struct { x: ?Child };
+        \\    var p = Parent{ .x = Child{ .y = 127 } };
+        \\    _ = &p;
+        \\    return p.x.?.y;
+        \\}
+    , "start", 127);
+}
+
+test "optional record copies preserve independent tags and payloads" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Child = struct { n: u16 };
+        \\const Parent = struct { left: ?Child = null, right: ?Child, guard: u8 };
+    ;
+    try tests.checkSource(&s, source ++
+        \\fn check() u8 {
+        \\    var c = Child{ .n = 513 };
+        \\    var p = Parent{ .right = c, .guard = 93 };
+        \\    c.n = 77;
+        \\    if (p.left != null or p.right.?.n != 513) unreachable;
+        \\    const old = p.right;
+        \\    const prev = p;
+        \\    p.left = p.right;
+        \\    if (p.right) |*v| v.n = 19;
+        \\    if (p.right.?.n != 19 or p.left.?.n != 513) unreachable;
+        \\    p.right = null;
+        \\    if (p.right != null or old.?.n != 513) unreachable;
+        \\    if (prev.left != null or prev.right.?.n != 513) unreachable;
+        \\    p.left = p.right;
+        \\    if (p.left != null) unreachable;
+        \\    p.right = .{ .n = 0 };
+        \\    if (p.right.?.n != 0) unreachable;
+        \\    return p.guard;
+        \\}
+        \\export fn start() u8 {
+        \\    if (@sizeOf(Parent) != 10 or @alignOf(Parent) != 2) unreachable;
+        \\    if (comptime check() != 93) unreachable;
+        \\    return check();
+        \\}
+    , "start", 93);
+    try tests.checkSource(&s, source ++
+        \\export fn start() u8 {
+        \\    var p = Parent{ .right = .{ .n = 73 }, .guard = 19 };
+        \\    p.right = null;
+        \\    return @intCast(p.right.?.n);
+        \\}
+    , "start", error.ReachedUnreachable);
+}
+
+test "checked nested optional addresses only modify payload bytes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Leaf = struct { n: u8 };
+        \\const Inner = struct { x: ?Leaf };
+        \\const Outer = struct { a: ?Inner };
+        \\export fn start() u8 {
+        \\    var t = Outer{ .a = .{ .x = .{ .n = 11 } } };
+        \\    const old = t;
+        \\    const addr = &t.a.?.x.?;
+        \\    t.a.?.x.?.n = 8;
+        \\    if (addr.n != 8) unreachable;
+        \\    t.a.?.x = null;
+        \\    addr.n = 77;
+        \\    if (t.a == null or t.a.?.x != null) unreachable;
+        \\    return old.a.?.x.?.n;
+        \\}
+    , "start", 11);
+}
+
 test "optional empty record capture follows the presence byte" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -515,10 +515,21 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
     if (steps.len >= 2 and steps[steps.len - 1].toRef() == f.ty and p.tag(steps[steps.len - 1]) == .optional_type) {
         const child = steps[steps.len - 2];
         if (p.data(steps[steps.len - 1]).un_node.operand != child.toRef()) return error.UnsupportedSignature;
-        if (steps.len == 2) if (try p.capturedRecord(container, child.toRef(), parent)) |r| {
-            if (r.layout.size != 0) return error.UnsupportedSignature;
-            return .{ .optional_empty_record = r };
-        };
+        if (steps.len == 2) {
+            const record = if (p.tag(child) == .decl_val) blk: {
+                const name = try p.declName(child.toRef());
+                const decl = p.decls.get(name) orelse break :blk null;
+                const inst = p.recordDecl(decl) catch break :blk null;
+                break :blk try p.namedRecord(name, inst);
+            } else if (p.tag(child) == .extended and p.data(child).extended.opcode == .struct_decl)
+                try p.namedRecord("", child)
+            else
+                try p.capturedRecord(container, child.toRef(), parent);
+            if (record) |r| {
+                if (r.hasBorrow(.any)) return error.UnsupportedSignature;
+                return .{ .optional_record = r };
+            }
+        }
         if (f.default_body) |body| if (body.len != 1 or try p.result(body) != .null_value) return error.UnsupportedSignature;
         if (p.tag(child) == .error_set_decl or p.tag(child) == .decl_val or p.tag(child) == .field_ptr_load) {
             _ = try names.setPrefix(&p.zir, steps, child.toRef());
@@ -965,6 +976,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         }
         // Unlike scalar defaults, nested literals have no separate replay read.
         if (ty == .record and f.default_body != null and f.default_body.?.len > 2) observe_source = true;
+        if (ty == .optional_record and f.default_body != null) observe_source = true;
         // Inline enums and unions have no declaration of their own to observe on replay.
         if (ty == .tag and ty.tag.name.len == 0) observe_source = true;
         if (ty == .tagged and ty.tagged.name.len == 0) observe_source = true;
@@ -982,7 +994,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             .vector => |v| try v.layout(),
             .array => |a| try a.elem.layout().array(try Array.storageCount(a.len, a.sentinel)),
             .optional => |payload| try payload.optionalLayout(),
-            .optional_empty_record => .{ .size = 1, .alignment = 1 },
+            .optional_record => |r| .{ .size = try std.math.add(u32, r.layout.size, r.layout.alignment), .alignment = r.layout.alignment },
             .optional_error => ErrorSet.layout,
             .error_union => |eu| eu.layout,
             .tag => |backing| (Scalar{ .integer = backing.ty }).layout(),
@@ -1194,7 +1206,11 @@ pub const Record = struct {
     reified: ?*const StructFields.Reified = null,
 
     pub fn fieldPointer(r: *const Record, base: ?std.mem.Alignment, field: Field) ?std.mem.Alignment {
-        const natural = if (field.ty == .array) field.ty.array.elem.layout().alignment else field.ty.addressElement().?.layout().alignment;
+        const natural = switch (field.ty) {
+            .array => |a| a.elem.layout().alignment,
+            .optional_record => |r_child| r_child.layout.alignment,
+            else => field.ty.addressElement().?.layout().alignment,
+        };
         return r.layout.fieldPointer(r.kind, base, field.offset, natural, field.alignment);
     }
 
@@ -1292,7 +1308,7 @@ pub const Record = struct {
         vector: Vector,
         array: FieldArray,
         optional: Payload,
-        optional_empty_record: *const Record,
+        optional_record: *const Record,
         optional_many,
         many_z, // [*:0]const u8
         optional_error: *error_flow.Capture,
@@ -1323,7 +1339,7 @@ pub const Record = struct {
                 return true;
             }
             if (a == .record) return b == .record and a.record.same(b.record);
-            if (a == .optional_empty_record) return b == .optional_empty_record and a.optional_empty_record.same(b.optional_empty_record);
+            if (a == .optional_record) return b == .optional_record and a.optional_record.same(b.optional_record);
             if (a == .array) return b == .array and a.array.len == b.array.len and a.array.sentinel == b.array.sentinel and a.array.elem.same(b.array.elem);
             if (a == .slice) return b == .slice and a.slice.writable == b.slice.writable and a.slice.optional == b.slice.optional and a.slice.elem.same(b.slice.elem);
             if (a == .error_union) {
@@ -1373,9 +1389,8 @@ pub const Record = struct {
                 .scalar => |scalar| scalar.storage(),
                 .record_pointer, .context, .optional_context, .optional_many, .many_z => .qword,
                 .optional_error => .word,
-                .optional_empty_record => .byte,
                 .tag => |backing| storageWidth(backing.ty),
-                .wide, .optional, .tagged, .record, .vector, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .error_union, .layout_only => error.UnsupportedBody,
+                .wide, .optional, .optional_record, .tagged, .record, .vector, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .error_union, .layout_only => error.UnsupportedBody,
             };
         }
     };
