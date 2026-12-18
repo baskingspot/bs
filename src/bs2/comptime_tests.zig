@@ -11,6 +11,38 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime array arguments retain distinct contents across calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn last(a: [2]u16) u16 { return a[1]; }
+        \\fn pair(a: [2]u16, b: [2]u16) u16 { return last(a) + last(b) * 10; }
+        \\export fn start() u16 {
+        \\    const a = [_]u16{ 3, 513 };
+        \\    const b: [2]u16 = [2]u16{ 3, 7 };
+        \\    const x = comptime pair(a, b);
+        \\    const z = comptime last(a);
+        \\    return x + z;
+        \\}
+    , "start", 1096);
+}
+
+test "comptime knows the array extent without knowing its storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn assert(ok: bool) void { if (!ok) unreachable; }
+        \\fn first(a: [3]u8) u8 { return a[0]; }
+        \\export fn start() u8 {
+        \\    var a = [_]u8{ 4, 5, 6 };
+        \\    const ptr = &a;
+        \\    comptime assert(a.len == 3);
+        \\    comptime assert(ptr.len == 3);
+    ;
+    try tests.checkSource(&s, head ++ " return ptr[1]; }", "start", 5);
+    try testing.expectError(error.RuntimeArgument, s.begin(head ++ " const n = comptime first(a); return n; }", "start"));
+}
+
 test "comptime expression: integer cast keeps the destination type" {
     var s = Session.init(gpa);
     defer s.deinit();

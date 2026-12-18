@@ -128,6 +128,9 @@ const Sequence = struct {
     len: ir.Ref,
     array: bool,
     array_ptr: bool = false,
+    // Keep runtime storage local. Only an immutable array value can use
+    // its initializer to supply bytes to a nested comptime evaluation.
+    initializer: ?Inst.Index = null,
     sentinel: ?u64 = null,
     // Coercion can erase a sentinel type without removing the backing element.
     has_endpoint: bool = false,
@@ -2309,6 +2312,33 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
         ptr.ptr = try s.add(.{ .width = .qword, .kind = .{ .parameter = 0 } });
         ptr.extent = null;
         return .{ .slice_ptr = ptr };
+    }
+    if (s.query_depth == 0 and local.arrayValue() and local.sequence.writer == .none) {
+        const seq = local.sequence;
+        if (seq.initializer) |initializer| {
+            var captured = seq;
+            captured.ptr = s.captured_literals.get(seq.ptr) orelse blk: {
+                const p = &outer.file.program;
+                const operands = (try p.arrayInit(initializer)).operands;
+                if (operands.len > Comptime.max_values) return error.NoSpaceLeft;
+                for (operands) |operand| if (operand == .undef) return error.RuntimeArgument;
+                const data = constant_data.encode(s.arena, s.arena, p, "", .rodata, .literal(seq.elem, operands, seq.sentinel)) catch |err| switch (err) {
+                    error.UnsupportedExpression, error.TypeMismatch => return error.RuntimeArgument,
+                    else => return err,
+                };
+                const address = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{
+                    .bytes = data.bytes,
+                    .alignment = @intCast(data.alignment),
+                    .slots = &.{},
+                } }));
+                try s.captured_literals.put(s.arena, seq.ptr, address);
+                break :blk address;
+            };
+            captured.len = try s.captureWord(outer.values.items[seq.len]);
+            captured.initializer = null;
+            captured.local_storage = false;
+            return .{ .sequence = captured };
+        }
     }
     // Rebase every view of one immutable literal onto the same interpreter address.
     if ((local == .sequence and local.sequence.writer == .none) or (local == .slice_ptr and !local.slice_ptr.writable) or (local == .pointer and !local.pointer.writable and local.pointer.record_writer == null)) {
@@ -16503,7 +16533,10 @@ fn aggregateInit(s: *Sema, i: Inst.Index, depth: u32, declared: ?Inst.Ref) anyer
     if (declared == null) if (try s.functionArray(literal)) |functions| return functions;
     const array = try query.array(literal, declared);
     if (array.elem == .address) return s.immutableArray(array, depth);
-    return s.initArray(array, null, depth);
+    var value = try s.initArray(array, null, depth);
+    if (array.elem == .scalar and (array.elem.scalar == .integer or array.elem.scalar == .boolean) and array.elem.layout().size != 0 and array.elem.layout().size <= 8)
+        value.sequence.initializer = i;
+    return value;
 }
 
 fn declaredFunctions(s: *Sema, index: usize) !?Local {
@@ -31370,6 +31403,10 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
     // A fixed field belongs to the type. Do not capture the outer frame's storage.
     if (s.outer) |outer| if (outer.file == s.file) if (outer.localProjection(i.toRef())) |projection| {
+        if (projection.obj == .sequence and std.mem.eql(u8, projection.name, "len")) {
+            const seq = projection.obj.sequence;
+            if (seq.array or seq.array_ptr) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(try seq.fixedLen(outer), usize_type)));
+        }
         if (projection.obj == .record) {
             const record = projection.obj.record.ty;
             const member = record.fields[try record.fieldIndex(projection.name)];
