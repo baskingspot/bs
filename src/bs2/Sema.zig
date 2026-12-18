@@ -78,6 +78,13 @@ const RecordValue = struct {
         return if (r.writer == null and r.borrow == .none) r.context_owner else null;
     }
 
+    fn constAddress(r: RecordValue) Local {
+        var address = r;
+        address.borrow = .read_only;
+        address.local_projection = true;
+        return .{ .record = address };
+    }
+
     fn borrowLocal(r: *RecordValue, in_loop: bool) !void {
         // On a back edge even earlier reads can observe this descriptor.
         if (r.borrow != .none or (in_loop and !r.borrows_local)) return error.UnsupportedBody;
@@ -10953,12 +10960,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 if (base == .sequence and !base.sequence.array_ptr and p.tag(i) == .ref) return .{ .slice_address = .{ .base = p.data(i).un_tok.operand, .writable = false } };
                 if (base == .type_list and base.type_list.kind == .array) return .{ .type_list = .{ .values = base.type_list.values, .kind = .pointer } };
                 if (base == .tuple and base.tuple.values.len == 0) return s.emptyTuplePointer();
-                if (base == .record and base.record.borrow == .none) {
-                    var address = base.record;
-                    address.borrow = .read_only;
-                    address.local_projection = true;
-                    return .{ .record = address };
-                }
+                if (base == .record and base.record.borrow == .none) return base.record.constAddress();
             }
             return .{ .pointer = try s.pointerValue(ref, depth) };
         },
@@ -11215,6 +11217,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             return arrayAddress(value.sequence);
         },
         .struct_init_empty_result => return s.emptyAggregate(p.data(i).un_node.operand, null, depth),
+        .struct_init_ref => return s.literalAddress(i, null, depth),
         .struct_init, .array_init, .struct_init_empty, .union_init => return s.aggregateInit(i, depth, null),
         .block => return s.conditionalValue(i, depth, expected, null),
         .loop => return s.loopValue(i, depth, expected),
@@ -11468,6 +11471,11 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     return .{ .array_snapshot = .{ .cell = cell, .slice = true } };
                 };
                 return .{ .sequence = try s.sequenceAs(cast.operand, dst, depth + 1) };
+            }
+            if (literalAddressIndex(p, cast.operand)) |initializer| {
+                const dest = try s.addressType(cast.dest_type) orelse return error.TypeMismatch;
+                if (dest.writable or dest.elem != .record) return error.TypeMismatch;
+                return s.literalAddress(initializer, dest.elem.record, depth);
             }
             if (cast.operand.toIndex()) |op| if (try aggregate.referenceOperands(&p.zir, op)) |items| {
                 if (try types.singlePointer(cast.dest_type, depth)) |one| if (try s.tupleType(one.child)) |fields| {
@@ -12898,9 +12906,12 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
         },
         .abs, .array_cat, .array_init_anon, .as_node, .block, .optional_payload_safe, .optional_payload_unsafe, .optional_payload_safe_ptr => try s.infer(base, depth + 1, null),
         .struct_init, .struct_init_ref => blk: {
-            const n = p.zir.extraData(Inst.StructInit, p.data(inst).pl_node.payload_index).data.fields_len;
-            const literal = try aggregate.structInitOrRef(&p.zir, inst, try s.arena.alloc(aggregate.InitField, n));
-            const record = try s.localPackedType(literal.ty) orelse return null;
+            const literal = try s.readStructOrRef(p, inst);
+            const record = try s.localPackedType(literal.ty) orelse {
+                if (p.tag(inst) != .struct_init_ref) return null;
+                const value = try s.recordInit(try s.recordElement(literal.ty), literal.fields, null, depth + 1);
+                break :blk value.record.constAddress();
+            };
             var walk: ScalarWalk = .{};
             break :blk try s.packedLocal(record, literal.fields, null, &walk, depth + 1);
         },
@@ -15709,8 +15720,12 @@ fn functionArray(s: *Sema, literal: aggregate.ArrayInit) anyerror!?Local {
 fn readStruct(s: *Sema, p: *const Program, i: Inst.Index) !aggregate.StructInit {
     if (p.tag(i) == .struct_init_empty or p.tag(i) == .struct_init_empty_result) return .{ .ty = p.data(i).un_node.operand, .fields = &.{} };
     if (p.tag(i) != .struct_init) return error.UnsupportedExpression;
+    return s.readStructOrRef(p, i);
+}
+
+fn readStructOrRef(s: *Sema, p: *const Program, i: Inst.Index) !aggregate.StructInit {
     const n = p.zir.extraData(Inst.StructInit, p.data(i).pl_node.payload_index).data.fields_len;
-    return aggregate.structInit(&p.zir, i, try s.arena.alloc(aggregate.InitField, n));
+    return aggregate.structInitOrRef(&p.zir, i, try s.arena.alloc(aggregate.InitField, n));
 }
 
 fn structLiteral(s: *Sema, literal: aggregate.StructInit, declared: ?Inst.Ref, stores: ?*aggregate.Stores, depth: u32) !Local {
@@ -26916,6 +26931,34 @@ fn fieldParentPtr(s: *Sema, i: Inst.Index, depth: u32) !Local {
     return address.value();
 }
 
+// A pointer result location wraps an explicitly typed literal in a coercion.
+fn literalAddressIndex(p: *const Program, ref: Inst.Ref) ?Inst.Index {
+    const i = ref.toIndex() orelse return null;
+    if (p.tag(i) == .struct_init_ref) return i;
+    if (p.tag(i) != .ref) return null;
+    const cast = p.data(i).un_tok.operand.toIndex() orelse return null;
+    if (p.tag(cast) != .coerce_ptr_elem_ty) return null;
+    const rhs = p.zir.extraData(Inst.Bin, p.data(cast).pl_node.payload_index).data.rhs.toIndex() orelse return null;
+    return if (p.tag(rhs) == .struct_init) rhs else null;
+}
+
+fn literalAddress(s: *Sema, i: Inst.Index, expected: ?*const Program.Record, depth: u32) !Local {
+    const p = &s.file.program;
+    if (try s.findLocal(i.toRef())) |value| {
+        if (value != .record) return error.TypeMismatch;
+        if (expected) |ty| if (!ty.sameType(value.record.ty)) return error.TypeMismatch;
+        return if (value.record.borrow == .none) value.record.constAddress() else value;
+    }
+    const literal = try s.readStructOrRef(p, i);
+    const elem: Program.Element = if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) == .elem_type)
+        .{ .record = expected orelse return error.TypeMismatch }
+    else
+        try s.recordElement(literal.ty);
+    if (expected) |ty| if (elem != .record or !ty.sameType(elem.record)) return error.TypeMismatch;
+    const value = try s.recordInit(elem, literal.fields, null, depth + 1);
+    return value.record.constAddress();
+}
+
 const RecordAddress = struct { ptr: ir.Ref, base: ?Inst.Ref = null, local: bool = false };
 
 fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool, optional: bool, depth: u32) !RecordAddress {
@@ -26929,6 +26972,11 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
     }
     if (elem == .incomplete and elem.incomplete == null and !writable and p.tag(address) == .struct_init_empty_ref_result)
         return .{ .ptr = (try s.emptyTuplePointer()).empty_tuple_ptr };
+    if (elem == .record) if (literalAddressIndex(p, arg)) |initializer| {
+        if (writable) return error.TypeMismatch;
+        const value = try s.literalAddress(initializer, elem.record, depth);
+        return .{ .ptr = value.record.ptr, .local = true };
+    };
     if (elem == .record and (p.tag(address) == .decl_ref or p.tag(address) == .field_ptr or p.tag(address) == .as_node or p.tag(address) == .extended)) {
         const obj = try s.infer(arg, depth + 1, null);
         if (obj != .record or obj.record.borrow == .none or !obj.record.ty.sameType(elem.record)) return error.TypeMismatch;
@@ -28889,7 +28937,7 @@ fn extendedAlloc(p: *const Program, i: Inst.Index) bool {
 fn isAddress(p: *const Program, i: Inst.Index) bool {
     return switch (p.tag(i)) {
         .extended => extendedAlloc(p, i),
-        .ref, .decl_ref, .field_ptr, .make_ptr_const, .alloc_mut, .alloc_comptime_mut, .resolve_inferred_alloc, .array_init_ref, .struct_init_empty_ref_result => true,
+        .ref, .decl_ref, .field_ptr, .make_ptr_const, .alloc_mut, .alloc_comptime_mut, .resolve_inferred_alloc, .array_init_ref, .struct_init_ref, .struct_init_empty_ref_result => true,
         else => false,
     };
 }
@@ -29441,7 +29489,16 @@ fn reflectionBinding(s: *Sema, target: Inst.Ref) !Local {
         }
     };
     if (ref.toIndex()) |i| if (p.tag(i) == .ptr_type) return .{ .pointer_info = try s.pointerReflection(p.data(i).ptr_type) };
-    return s.typeBinding(target);
+    const binding = try s.typeBinding(target);
+    if (binding == .nominal_type and binding.nominal_type.file == s.file) {
+        const ty = binding.nominal_type;
+        if (ty.pointer_mutable) |mutable| return .{ .pointer_info = .{
+            .child = .{ .ref = ty.index.toRef() },
+            .size = .one,
+            .attrs = .{ .is_const = !mutable, .is_volatile = false, .allow_zero = false },
+        } };
+    }
+    return binding;
 }
 
 fn pointerReflection(s: *Sema, ptr: @FieldType(Inst.Data, "ptr_type")) !pointer.Reflection {

@@ -3484,6 +3484,36 @@ test "field parent pointers check field identity and cannot gain write access" {
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "*const P = @fieldParentPtr(\"child\", c); p.tag = 1;" ++ body, "start"));
 }
 
+test "record literal addresses keep independent read-only snapshots" {
+    const head =
+        \\const S = struct { x: u8 };
+        \\fn read(p: *const S) u8 { return p.x; }
+        \\fn write(p: *S) void { p.x = 1; }
+        \\export fn start() u8 {
+        \\    var n: u8 = 7;
+        \\    const p = &S{ .x = n };
+        \\    n += 3;
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++
+        \\    if (!@typeInfo(@TypeOf(p)).pointer.attrs.@"const") return 0;
+        \\    const copy = p.*;
+        \\    const q: *const S = &.{ .x = n };
+        \\    return copy.x + read(p) + read(&S{ .x = n }) + q.x + (&S{ .x = 2 }).x;
+        \\}
+    , "start", 36);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "p.x = n; return p.x; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "write(p); return p.x; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "write(&.{ .x = n }); return p.x; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const T = struct { x: u8 }; return p.x + read(&T{ .x = n }); }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\const S = struct { x: u8 };
+        \\fn leak(n: u8) *const u8 { const p = &S{ .x = n }; return &p.x; }
+        \\export fn start() u8 { return leak(4).*; }
+    , "start"));
+}
+
 test "named record borrows follow layout edits through generic methods and free calls" {
     const prefix = "const W = struct { ";
     const body =
