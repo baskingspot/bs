@@ -1011,6 +1011,64 @@ test "const switch evaluates the operand once before the selected call and reuse
     if (tests.native) try tests.execute(image, .{ .exited = 54 });
 }
 
+test "undefined peers keep calls on their own edges and preserve signed values" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn note(calls: *u8, tag: u8, x: i32) i32 { calls.* = calls.* * 10 + tag; return x; }
+        \\fn run(k: u8, x: i32) u8 {
+        \\    var calls: u8 = 0;
+        \\    const a = if (k == 0) note(&calls, 1, x) else undefined;
+        \\    const b = if (k == 0) undefined else note(&calls, 2, x + 1);
+        \\    const c = switch (k) { 0 => note(&calls, 3, x + 2), else => undefined };
+        \\    const d = switch (k) { 0 => undefined, else => note(&calls, 4, x + 3) };
+        \\    if (k == 0) {
+        \\        if (a != x or c != x + 2) return 100;
+        \\    } else {
+        \\        if (b != x + 1 or d != x + 3) return 101;
+        \\    }
+        \\    return calls;
+        \\}
+        \\export fn answer() u8 {
+        \\    if (run(0, -1234) != 13) return 1;
+        \\    return run(1, 5678);
+        \\}
+    ;
+    const image = try s.compile(source, "answer");
+    defer testing.allocator.free(image);
+    try tests.checkImage(&.{.{ .path = "root.zig", .bytes = source }}, "answer", 24, image);
+    if (tests.native) try tests.execute(image, .{ .exited = 24 });
+}
+
+test "undefined peers take the scalar width from a later switch arm" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn run(k: u8, x: f64, ok: bool) u8 {
+        \\    const a = switch (k) { 0 => undefined, 1 => x, else => undefined };
+        \\    const b = switch (k) { 0 => undefined, else => x };
+        \\    const c = if (k == 0) undefined else ok;
+        \\    if (a != -1.25 or b != -1.25) return 1;
+        \\    if (!c) return 2;
+        \\    return 42;
+        \\}
+        \\export fn answer() u8 { return run(1, -1.25, true); }
+    , "answer", 42);
+}
+
+test "undefined peers cannot turn a runtime join into a constant" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{
+        "if (k == 0) @as(u16, 7) else undefined",
+        "if (k == 0) undefined else @as(u16, 7)",
+        "switch (k) { 0 => @as(u16, 7), else => undefined }",
+        "switch (k) { 0 => undefined, else => @as(u16, 7) }",
+    }) |expr| {
+        try testing.expectError(error.NarrowingReturn, s.begin("fn run(k: u8) u8 { const v = " ++ expr ++ "; return v; } export fn answer() u8 { return run(0); }", "answer"));
+    }
+}
+
 test "wide switches preserve signed peers, typed locals and constant selection" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

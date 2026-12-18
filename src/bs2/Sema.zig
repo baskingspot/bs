@@ -23377,12 +23377,19 @@ const ArmContext = union(enum) {
     }
 };
 
+// Poison belongs to the undefined edge. Only the merge, never the defined
+// peer's possibly constant bits, represents the runtime result.
+fn undefinedWord(ty: Program.Scalar) ir.Value {
+    const width = ty.storage();
+    return .{ .width = width, .kind = .{ .constant = 0xaaaa_aaaa_aaaa_aaaa & width.mask() } };
+}
+
 fn switchArms(s: *Sema, key: Operand, sw: switch_cases.Switch, depth: u32, context: ArmContext) anyerror!Local {
     defer s.endSwitchCapture(sw);
     const arg_type = if (context == .scalar) context.scalar else null;
     // As for an if expression, reserve literal definitions in their own arms.
     // Any prong (including else) may supply the first concrete peer type.
-    const Arm = struct { split: ir.Ref, yes: ir.Ref, integer: ?Operand };
+    const Arm = struct { split: ir.Ref, yes: ir.Ref, integer: ?Operand = null, undef: bool = false };
     const arms = try s.arena.alloc(Arm, sw.cases.len);
     var peer: Operand = .{ .literal = 0 };
     var word: ?Program.Scalar = null;
@@ -23391,12 +23398,13 @@ fn switchArms(s: *Sema, key: Operand, sw: switch_cases.Switch, depth: u32, conte
     for (sw.cases, arms) |case, *arm| {
         const split = try s.switchBranch(key.value, case.ranges);
         try s.bindSwitchCapture(key, sw, case.arm);
-        // A bare null can precede its typed peer. All packed optionals
-        // encode absence as the same word, regardless of payload width.
-        if (case.arm.result == .null_value) {
-            has_null = true;
-            const absent = try s.coerce(.{ .literal = 1 }, ir.Width.qword.integer());
-            arm.* = .{ .split = split, .yes = try s.endArm(absent), .integer = null };
+        // Packed null always has the same encoding. Poison needs the
+        // final width, so reserve its definition here like a literal.
+        if (case.arm.result == .undef or case.arm.result == .null_value) {
+            const undef = case.arm.result == .undef;
+            has_null = has_null or !undef;
+            const ref = if (undef) try s.add(undefined) else try s.coerce(.{ .literal = 1 }, ir.Width.qword.integer());
+            arm.* = .{ .split = split, .yes = try s.endArm(ref), .undef = undef };
             try s.beginElse(split);
             continue;
         }
@@ -23407,8 +23415,8 @@ fn switchArms(s: *Sema, key: Operand, sw: switch_cases.Switch, depth: u32, conte
                 enumeration = e.ty;
                 break :blk e.ref;
             },
-            .boolean, .optional => blk: {
-                const ty, const ref = try value.scalarArgument();
+            .boolean, .optional, .float => blk: {
+                const ty, const ref = try s.localWord(value);
                 if (word) |prev| if (!std.meta.eql(prev, ty)) return error.TypeMismatch;
                 word = ty;
                 break :blk ref;
@@ -23427,6 +23435,17 @@ fn switchArms(s: *Sema, key: Operand, sw: switch_cases.Switch, depth: u32, conte
     if (enumeration != null and word != null) return error.TypeMismatch;
     try s.bindSwitchCapture(key, sw, sw.fallback);
     const result, var ref = fallback: {
+        if (sw.fallback.result == .undef) {
+            const ty: Program.Scalar = if (enumeration) |e|
+                .{ .optional = .{ .integer = e.tag } }
+            else if (word) |t|
+                t
+            else if (peer == .value)
+                .{ .integer = peer.value.ty }
+            else
+                return error.UnsupportedExpression;
+            break :fallback .{ ty, try s.add(undefinedWord(ty)) };
+        }
         if (word) |ty| if (ty == .optional) break :fallback .{ ty, try s.scalarValue(ty, sw.fallback.result, depth + 1) };
         if (enumeration) |e| if (sw.fallback.result == .null_value)
             break :fallback .{ Program.Scalar{ .optional = .{ .integer = e.tag } }, try s.coerce(.{ .literal = 1 }, usize_type) };
@@ -23437,7 +23456,7 @@ fn switchArms(s: *Sema, key: Operand, sw: switch_cases.Switch, depth: u32, conte
             break :fallback .{ Program.Scalar{ .optional = .{ .integer = enumeration.?.tag } }, other.optional_enum.ref };
         }
         if (enumeration != null) return error.TypeMismatch;
-        if (other == .boolean or other == .optional) break :fallback try other.scalarArgument();
+        if (other == .boolean or other == .optional or other == .float) break :fallback try s.localWord(other);
         if (other != .integer) return error.UnsupportedExpression;
         const ty = try commonType(peer, other.integer) orelse if (arg_type != null and arg_type.? == .integer) arg_type.?.integer else return error.UnsupportedExpression;
         break :fallback .{ Program.Scalar{ .integer = ty }, try s.coerce(other.integer, ty) };
@@ -23446,9 +23465,11 @@ fn switchArms(s: *Sema, key: Operand, sw: switch_cases.Switch, depth: u32, conte
     if (word) |ty| if (!std.meta.eql(ty, result)) return error.TypeMismatch;
     var it = std.mem.reverseIterator(arms);
     while (it.next()) |arm| {
-        if (arm.integer) |value| {
+        const jump = &s.blocks.items[arm.yes].exit.jump;
+        if (arm.undef) {
+            s.values.items[jump.value] = undefinedWord(result);
+        } else if (arm.integer) |value| {
             if (result != .integer) return error.TypeMismatch;
-            const jump = &s.blocks.items[arm.yes].exit.jump;
             switch (value) {
                 .literal => |n| s.values.items[jump.value] = try s.constant(n, result.integer),
                 .value => |v| jump.sign_extend = Program.storageWidth(v.ty) != result.storage() and v.ty.signedness() == .signed,
@@ -23633,13 +23654,20 @@ fn joinValues(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: Inst.Ref, else
     var then_ref = then_value;
     var else_ref = else_value;
     // Lower the typed peer first so a literal can take its optional type.
-    if (then_ref == .null_value or ((then_ref == .bool_true or then_ref == .bool_false) and else_ref.toIndex() != null) or
+    if (then_ref == .undef or then_ref == .null_value or ((then_ref == .bool_true or then_ref == .bool_false) and else_ref.toIndex() != null) or
         (s.optionalPeer(else_ref) and !s.optionalPeer(then_ref)))
     {
         s.invertBranch(split);
         std.mem.swap(Inst.Ref, &then_ref, &else_ref);
     }
     var arm_value = try s.conditionalOperand(then_ref, depth + 1, arg_type, slice);
+    if (else_ref == .undef) {
+        const ty, const ref = try s.localWord(arm_value);
+        const yes = try s.endArm(ref);
+        try s.beginElse(split);
+        const no = try s.endArm(try s.add(undefinedWord(ty)));
+        return .typed(ty, try s.merge(split, yes, no, ty.storage()));
+    }
     if (arm_value == .captured_error) {
         const left = arm_value.captured_error;
         const yes = try s.endArm(left.ref);
