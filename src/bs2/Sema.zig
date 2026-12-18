@@ -6424,7 +6424,7 @@ const LayoutQuery = struct {
                         if (try ty.file.program.recordType(ty.index)) |r| return q.recordLayout(r);
                         if (ty.file == q.file) if (try q.containerShape(ty.index, depth, shapes)) |info| return info;
                         if (namespace.structIndex(&ty.file.program.zir, ty.index.toRef()) != null) {
-                            if (ty.file.program.zir.getStructDecl(ty.index).field_default_body_lens != null)
+                            if (ty.file != q.file or ty.file.program.zir.getStructDecl(ty.index).field_default_body_lens != null)
                                 if (try q.sema.tryImportRecord(ref)) |r| return q.recordLayout(r);
                         }
                     }
@@ -24771,13 +24771,9 @@ const PointerLayout = struct {
             }
         } else s.files.bind(.alias, s.arena, file, path, reached, &origin) catch |err| switch (err) {
             error.ExpectedNamespace => null,
-            error.UnsupportedExpression => {
-                if (child != ref) return err;
-                const def = try s.typeDefinition(file, path, reached);
-                const i = def.extended() orelse return err;
-                const e = try s.fileEnum(def.file, i, def.enum_name orelse return err);
-                return integerLayout(s, e.tag);
-            },
+            // A selector that needs Sema still needs the same field metadata
+            // as a directly named type, including the enum for its default.
+            error.UnsupportedExpression => if (child == ref) null else return err,
             else => return err,
         };
         if (ns) |n| return payloadLayout(try recordStorage(s, n, if (child == ref) field else null, depth, reached), child != ref);

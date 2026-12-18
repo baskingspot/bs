@@ -78,6 +78,36 @@ test "callback and implementation share the enum selected by a null optional typ
     try testing.expectError(error.UnsupportedExpression, s.beginFiles(&files, "start"));
 }
 
+test "by-value callback records follow selected enum layout and scalar defaults across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const R = @import("record.zig").R;
+        \\const Ops = struct { check: *const fn (R) u8 };
+        \\fn check(r: R) u8 {
+        \\    if (!r.enabled) return 1;
+        \\    return @as(u8, @intCast(@backingInt(r.mode))) + @sizeOf(R) + @offsetOf(R, "enabled");
+        \\}
+        \\export fn start() u8 { const ops: Ops = .{ .check = check }; return ops.check(.{}); }
+        },
+        .{ .path = "record.zig", .bytes =
+        \\const Mode = @import("mode.zig").Mode;
+        \\pub const R = struct { enabled: bool = true, mode: Mode = .on };
+        },
+        .{ .path = "mode.zig", .bytes =
+        \\const Config = @import("config.zig");
+        \\pub const Mode = Config.Mode orelse enum(Config.Bits) { on = 30, _ };
+        },
+        .{ .path = "config.zig", .bytes = "pub const Mode: ?type = null; pub const Bits = u32;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[3].bytes = "pub const Mode: ?type = null; pub const Bits = u16;";
+    try tests.checkFiles(&s, &files, "start", 36);
+    files[1].bytes = "pub const R = struct { enabled: bool = false, mode: @import(\"mode.zig\").Mode = .on };";
+    try tests.checkFiles(&s, &files, "start", 1);
+}
+
 test "anonymous enum parameters keep their declaration identity across calls" {
     var s = Session.init(gpa);
     defer s.deinit();
