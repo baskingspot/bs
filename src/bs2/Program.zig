@@ -1494,6 +1494,8 @@ pub const Global = struct {
     read_only: bool,
     // Resolved in the enum's namespace, in declaration order among tag fields.
     tags: []const u64,
+    // Snapshot-owned when a field was evaluated outside the initializer's ZIR.
+    evaluated: ?[]const aggregate.InitField = null,
 
     pub fn scalar(g: Global) !Scalar {
         return if (g.indirect == null and g.ty == .scalar) g.ty.scalar else error.TypeMismatch;
@@ -1587,13 +1589,14 @@ fn checkGlobalBreak(p: *const Program, body: []const Inst.Index, target: Inst.In
 
 // AstGen refers directly to a const's initializer at each use. Check the
 // entire executed body first, including instructions no field refers to.
-pub fn globalInit(p: *const Program, body: []const Inst.Index) !Inst.Ref {
+pub fn globalInit(p: *const Program, body: []const Inst.Index, resolver: anytype, record: *const Record) !struct { operand: Inst.Ref, evaluated: ?[]const aggregate.InitField } {
     const result_ref = try p.result(body);
     const block = if (body.len == 2 and body[0].toRef() == result_ref and p.tag(body[0]) == .block) body[0] else null;
     const init = if (block) |i| p.blockBody(i) else body;
     if (block) |i| try p.checkGlobalBreak(init, i);
     const value = try p.result(init);
-    for (init[0 .. init.len - 1]) |i| switch (p.tag(i)) {
+    var evaluated: ?[]aggregate.InitField = null;
+    for (init[0 .. init.len - 1], 0..) |i, n| switch (p.tag(i)) {
         .decl_literal_no_coerce, .dbg_stmt => {},
         .call => {
             // Only field constructors are evaluated by the data writer. Do
@@ -1615,13 +1618,124 @@ pub fn globalInit(p: *const Program, body: []const Inst.Index) !Inst.Ref {
         .enum_literal, .decl_literal, .field_ptr, .field_ptr_load, .error_value => {},
         .decl_ref, .validate_ref_ty, .decl_val, .int, .negate, .validate_struct_init_result_ty, .validate_struct_init_ty, .struct_init_field_type, .struct_init, .struct_init_empty_result, .struct_init_empty => {},
         .validate_const, .save_err_ret_index => if (block == null) return error.UnsupportedExpression,
+        .ref => {
+            // AstGen takes a const's address at its binding, before the
+            // method call. It is not a relocatable global address.
+            if (block == null or p.tag(init[n + 1]) != .validate_const or p.data(init[n + 1]).un_node.operand != p.data(i).un_tok.operand) return error.UnsupportedExpression;
+            for (init[n + 1 ..]) |use| {
+                if (p.tag(use) == .field_call and p.zir.extraData(Inst.FieldCall, p.data(use).pl_node.payload_index).data.obj_ptr == i.toRef()) break;
+            } else return error.UnsupportedExpression;
+        },
+        .field_call => {
+            if (@TypeOf(resolver) == @TypeOf(null) or block == null) return error.UnsupportedExpression;
+            if (evaluated == null) evaluated = try resolver.globalFields(record, value);
+            for (evaluated.?) |*item| {
+                if (item.operand != i.toRef()) continue;
+                item.operand = if (try resolver.globalPredicate(i)) .bool_true else .bool_false;
+                break;
+            } else return error.UnsupportedExpression;
+        },
         .block, .as_node => {
             if (block == null) return error.UnsupportedExpression;
             _ = try p.globalOperand(i.toRef());
         },
         else => return error.UnsupportedExpression,
     };
-    return value;
+    return .{ .operand = value, .evaluated = evaluated };
+}
+
+fn receiverType(p: *const Program, owner: Inst.Index, body: []const Inst.Index) !void {
+    if (body.len != 2 or p.tag(body[0]) != .decl_val or try p.result(body) != body[0].toRef()) return error.TypeMismatch;
+    const name = try p.declName(body[0].toRef());
+    if (try names.findMember(&p.zir, .checked, p.zir.typeDecls(owner), name) != null) return error.UnsupportedSignature;
+    if (try p.recordDecl(p.decls.get(name) orelse return error.TypeMismatch) != owner) return error.TypeMismatch;
+}
+
+fn sliceLength(p: *const Program, field: aggregate.Field, operand: Inst.Index) !usize {
+    if (field.default_body != null or field.align_body != null) return error.UnsupportedSignature;
+    for (field.type_body) |i| switch (p.tag(i)) {
+        .ptr_type, .optional_type, .as_node, .break_inline => {},
+        else => return error.UnsupportedSignature,
+    };
+    const slice = try pointer.decode(&p.zir, field.ty) orelse return error.TypeMismatch;
+    if (slice.passing != .slice and slice.passing != .slice_z) return error.TypeMismatch;
+    if (slice.elem.toIndex()) |el| {
+        if (p.tag(el) != .optional_type) return error.UnsupportedSignature;
+        const child = try pointer.decode(&p.zir, p.data(el).un_node.operand) orelse return error.UnsupportedSignature;
+        _ = try intType(child.elem);
+    } else _ = try intType(slice.elem);
+    return switch (p.tag(operand)) {
+        .struct_init_empty_ref_result => 0,
+        .str => if (slice.elem == .u8_type) p.data(operand).str.get(p.zir).len else return error.TypeMismatch,
+        else => error.UnsupportedExpression,
+    };
+}
+
+// Check the whole constant before projecting a length, without inventing
+// a pointer for the backing array (even an empty sentinel slice has one).
+pub fn slicePredicate(p: *const Program, arena: Allocator, owner: Inst.Index, value: Decl, method: Decl) !bool {
+    try p.receiverType(owner, value.type_body orelse return error.TypeMismatch);
+    const n = p.zir.getStructDecl(owner).field_names.len;
+    const fields = try aggregate.fields(&p.zir, owner, try arena.alloc(aggregate.Field, n));
+    const body = value.value_body orelse return error.UnsupportedDeclaration;
+    for (body) |i| switch (p.tag(i)) {
+        .validate_struct_init_result_ty, .struct_init_field_type, .validate_ref_ty, .struct_init_empty_ref_result, .str, .struct_init, .break_inline => {},
+        else => return error.UnsupportedExpression,
+    };
+    const init = try aggregate.structInit(&p.zir, (try p.result(body)).toIndex() orelse return error.TypeMismatch, try arena.alloc(aggregate.InitField, n));
+    if (init.fields.len != n) return error.MissingMember;
+    var lengths: std.StringHashMapUnmanaged(usize) = .empty;
+    for (fields) |field| {
+        const entry = try lengths.getOrPut(arena, field.name);
+        if (entry.found_existing) return error.DuplicateName;
+        for (init.fields) |item| {
+            if (!std.mem.eql(u8, item.name, field.name)) continue;
+            entry.value_ptr.* = try p.sliceLength(field, item.operand.toIndex() orelse return error.TypeMismatch);
+            break;
+        } else return error.MissingMember;
+    }
+
+    const decl = method.value_body orelse return error.UnsupportedDeclaration;
+    if (decl.len != 3 or p.tag(decl[0]) != .param or p.tag(decl[1]) != .func or try p.result(decl) != decl[1].toRef()) return error.UnsupportedSignature;
+    const param = p.zir.extraData(Inst.Param, p.data(decl[0]).pl_tok.payload_index);
+    try p.receiverType(owner, p.zir.bodySlice(param.end, param.data.type.body_len));
+    const info = p.zir.getFnInfo(decl[1]);
+    if (info.ret_ty_ref != .bool_type or info.inferred_error_set) return error.TypeMismatch;
+    var receiver: Inst.Ref = .none;
+    var projection: Inst.Ref = .none;
+    var length: Inst.Ref = .none;
+    var len: i128 = undefined;
+    var result_ref: Inst.Ref = .none;
+    var answer: bool = undefined;
+    for (info.body) |step| switch (p.tag(step)) {
+        .dbg_stmt, .restore_err_ret_index_unconditional, .int => {},
+        .ref => {
+            if (p.data(step).un_tok.operand != decl[0].toRef()) return error.UnsupportedExpression;
+            receiver = step.toRef();
+        },
+        .field_ptr => {
+            const field = p.zir.extraData(Inst.Field, p.data(step).pl_node.payload_index).data;
+            if (field.lhs != receiver or projection != .none) return error.UnsupportedExpression;
+            len = lengths.get(p.zir.nullTerminatedString(field.field_name_start)) orelse return error.MissingMember;
+            projection = step.toRef();
+        },
+        .field_ptr_load => {
+            const field = p.zir.extraData(Inst.Field, p.data(step).pl_node.payload_index).data;
+            if (field.lhs != projection or !std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "len")) return error.UnsupportedExpression;
+            length = step.toRef();
+        },
+        .ret_node => return if (result_ref != .none and p.data(step).un_node.operand == result_ref) answer else error.UnsupportedExpression,
+        else => |operation| {
+            const op = comparisonOp(operation) orelse return error.UnsupportedExpression;
+            const bin = p.zir.extraData(Inst.Bin, p.data(step).pl_node.payload_index).data;
+            if (bin.lhs != length and bin.rhs != length) return error.UnsupportedExpression;
+            const lhs = if (bin.lhs == length) len else try p.integer(bin.lhs);
+            const rhs = if (bin.rhs == length) len else try p.integer(bin.rhs);
+            answer = std.math.compare(lhs, op, rhs);
+            result_ref = step.toRef();
+        },
+    };
+    return error.UnsupportedExpression;
 }
 
 pub fn globalOperand(p: *const Program, operand: Inst.Ref) !Inst.Ref {
@@ -1708,7 +1822,7 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         if (!try p.fileType(annotation[0].toRef())) return error.TypeMismatch;
         break :blk source.value_body orelse return error.UnsupportedDeclaration;
     } else body;
-    const value = try p.globalInit(init);
+    const value = try p.globalInit(init, resolver, record);
     var tag_count: usize = 0;
     for (record.fields) |field| {
         if (@TypeOf(resolver) != @TypeOf(null) and field.ty == .tag) {
@@ -1727,8 +1841,8 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         if (field.ty == .record_pointer or field.ty == .context or field.ty == .optional_context or field.ty == .optional_error) continue;
         if (field.ty != .scalar or (field.ty.scalar != .integer and field.ty.scalar != .boolean)) return error.UnsupportedSignature;
     }
-    const tags = if (@TypeOf(resolver) != @TypeOf(null) and tag_count != 0) try resolver.globalTags(record, value, tag_count) else &.{};
-    return .{ .ty = .{ .record = record }, .indirect = null, .operand = value, .owner = owner, .alignment = null, .read_only = decl.kind == .@"const", .tags = tags };
+    const tags = if (@TypeOf(resolver) != @TypeOf(null) and tag_count != 0) try resolver.globalTags(record, value.operand, tag_count) else &.{};
+    return .{ .ty = .{ .record = record }, .indirect = null, .operand = value.operand, .owner = owner, .alignment = null, .read_only = decl.kind == .@"const", .tags = tags, .evaluated = value.evaluated };
 }
 
 fn fileType(p: *const Program, ty: Inst.Ref) !bool {

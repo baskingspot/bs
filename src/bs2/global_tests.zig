@@ -1247,6 +1247,61 @@ test "singleton block bindings follow the defining file across edits and failed 
     try testing.expectEqual(2, s.committed.?.reused);
 }
 
+test "singleton predicates project a selected const in its own namespace across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const Self = @This();
+        \\const api = @import("api.zig");
+        \\ready: bool,
+        \\const initial: Self = init: {
+        \\    const view: api.View = if (choose) .other else .first;
+        \\    break :init .{ .ready = view.clear() };
+        \\};
+        \\var state: Self = .initial;
+        \\var other: Self = .initial;
+        \\export fn start() usize {
+        \\    if (state.ready) {
+        \\        state.ready = false;
+        \\        if (other.ready) return 42;
+        \\        return 1;
+        \\    }
+        \\    return 9;
+        \\}
+    ;
+    const prefix =
+        \\const Other = struct { data: []const u8, spare: []const u8 };
+        \\pub const View = struct {
+        \\    data: []const u8,
+        \\    spare: []const u8,
+        \\    pub const first: View = .{ .data = &.{}, .spare = "xyz" };
+        \\    pub const other: View = .{ .spare = &.{}, .data = "abc" };
+    ;
+    const predicate = "pub fn clear(self: View) bool { return self.data.len == 0; } };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "const choose = false;" },
+        .{ .path = "api.zig", .bytes = "pub const View = struct { data: [:null]const ?[*:0]const u8, pub const first: View = .{ .data = &.{} };" ++ predicate },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = prefix ++ "pub fn clear(self: Other) bool { return self.data.len == 0; } };";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[1].bytes = prefix ++ "pub fn clear(self: View) bool { stop(); return self.data.len == 0; } }; fn stop() void { @compileError(\"stop\"); }";
+    try testing.expectError(error.UnsupportedExpression, s.beginFiles(&files, "start"));
+    files[1].bytes = prefix ++ "fn clear(self: View) bool { return self.data.len == 0; } };";
+    try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
+    files[1].bytes = prefix ++ "pub fn clear(self: View) bool { return self.missing.len == 0; } };";
+    try testing.expectError(error.MissingMember, s.beginFiles(&files, "start"));
+    files[1].bytes = "pub const View = struct { data: []const u8, pub var first: View = .{ .data = &.{} };" ++ predicate;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[1].bytes = prefix ++ predicate;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = root ++ "const choose = true;";
+    try tests.checkFiles(&s, &files, "start", 9);
+    files[1].bytes = prefix ++ "pub fn clear(self: View) bool { return 2 < self.data.len; } };";
+    try tests.checkFiles(&s, &files, "start", 42);
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
 test "global record edges follow edits independently of text reuse" {
     // Zig's own layout is the oracle. The initializer reverses both pointers,
     // and the backing cell is reachable only by following a relocation.

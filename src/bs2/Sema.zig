@@ -4565,6 +4565,40 @@ const LayoutQuery = struct {
     const Shape = struct { layout: Layout, bits: ?u64, has_null_niche: bool = false };
     const error_shape: Shape = .{ .layout = Program.ErrorSet.layout, .bits = Program.ErrorSet.layout.size * 8, .has_null_niche = true };
 
+    pub fn globalFields(q: LayoutQuery, record: *const Program.Record, value: Inst.Ref) ![]aggregate.InitField {
+        const fields = try q.sema.evaluation.symbols.alloc(aggregate.InitField, record.fields.len);
+        const items = try q.file.program.recordFields(.{ .record = record }, value, fields);
+        return fields[0..items.len];
+    }
+
+    pub fn globalPredicate(q: LayoutQuery, i: Inst.Index) !bool {
+        const s = q.sema;
+        const p = &q.file.program;
+        const call = p.zir.extraData(Inst.FieldCall, p.data(i).pl_node.payload_index).data;
+        const address = call.obj_ptr.toIndex() orelse return error.UnsupportedExpression;
+        if (call.flags.args_len != 0 or call.flags.packed_modifier != 0 or call.flags.ensure_result_used or p.tag(address) != .ref) return error.UnsupportedExpression;
+        const receiver = try p.globalOperand(p.data(address).un_tok.operand);
+        const v = receiver.toIndex() orelse return error.TypeMismatch;
+        if (p.tag(v) != .decl_literal) return error.UnsupportedExpression;
+        const literal = p.zir.extraData(Inst.Field, p.data(v).pl_node.payload_index).data;
+        var fields: [names.max_fields][]const u8 = undefined;
+        const path = try names.read(&p.zir, literal.lhs, null, &fields);
+        var origin: Files.Origin = .empty;
+        const ns = try s.files.bind(.alias, s.arena, q.file, path, &q.scalar.?.walk.reached, &origin) orelse return error.TypeMismatch;
+        const file = s.files.by_path.values()[ns.file];
+        const t = &file.program;
+        if (namespace.structIndex(&t.zir, ns.container.toRef()) == null) return error.TypeMismatch;
+        var members: [2]Program.Decl = undefined;
+        for ([_]frontend.Zir.NullTerminatedString{ literal.field_name_start, call.field_name_start }, &members) |name, *member| {
+            const index = try names.findMember(&t.zir, .checked, t.zir.typeDecls(ns.container), p.zir.nullTerminatedString(name)) orelse return error.MissingMember;
+            member.* = t.zir.getDeclaration(index);
+            if (!member.is_pub and file != q.file) return error.PrivateFunction;
+            try t.checkDecl(member.*);
+            if (member.kind != .@"const" or member.linkage != .normal) return error.TypeMismatch;
+        }
+        return t.slicePredicate(s.arena, ns.container, members[0], members[1]);
+    }
+
     pub fn globalTags(q: LayoutQuery, record: *const Program.Record, value: Inst.Ref, count: usize) ![]const u64 {
         const s = q.sema;
         const p = &q.file.program;

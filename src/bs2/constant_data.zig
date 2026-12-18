@@ -146,8 +146,7 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, kind
     const bytes = try arena.alloc(u8, layout.size);
     @memset(bytes, 0);
     const record = global.ty.record;
-    const fields = try scratch.alloc(aggregate.InitField, record.fields.len);
-    const init = try p.recordFields(global.ty, global.operand, fields);
+    const init = global.evaluated orelse try p.recordFields(global.ty, global.operand, try scratch.alloc(aggregate.InitField, record.fields.len));
     try writeRecord(scratch, p, p, bytes, record, init, .{ .files = files, .file = cell.decl.file, .addresses = addresses, .tags = global.tags });
     return .initialized(symbol, kind, bytes, layout.alignment, &.{});
 }
@@ -272,7 +271,7 @@ const GlobalWriter = struct {
             const ty = decl.type_body orelse return error.UnsupportedDeclaration;
             try w.checkType(scratch, owner, .{ .owner = child.inst, .scope = .file }, try defaults.scalarBody(ty), child);
             source = defaults;
-            value = try source.globalInit(decl.value_body orelse return error.UnsupportedDeclaration);
+            value = (try source.globalInit(decl.value_body orelse return error.UnsupportedDeclaration, null, child)).operand;
         }
         const fields = try scratch.alloc(aggregate.InitField, child.fields.len);
         const items = try source.recordFields(.{ .record = child }, value, fields);
@@ -376,7 +375,8 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
         }
         if (field.ty == .record and field.default_body != null and global != null) {
             const child = field.ty.record;
-            try global.?.nested(scratch, row[field.offset..][0..child.layout.size], child, try defaults.globalInit(field.default_body.?));
+            const initial = try defaults.globalInit(field.default_body.?, null, child);
+            try global.?.nested(scratch, row[field.offset..][0..child.layout.size], child, initial.operand);
             continue;
         }
         if (field.ty != .scalar and (global == null or field.default_body != null)) return error.UnsupportedSignature;
