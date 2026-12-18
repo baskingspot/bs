@@ -87,8 +87,8 @@ pub const File = struct {
         const a = file.arena.allocator();
         file.path = try a.dupe(u8, path);
         file.program = switch (input) {
-            .bytes => |source| try Program.parse(gpa, a, path, try a.dupeSentinel(u8, source, 0), failure),
-            .syntax => |parsed| try Program.borrow(gpa, a, path, parsed, failure),
+            .bytes => |source| try Program.parse(gpa, a, file.path, try a.dupeSentinel(u8, source, 0), failure),
+            .syntax => |parsed| try Program.borrow(gpa, a, file.path, parsed, failure),
         };
         errdefer file.program.deinit(gpa);
         file.imports = .empty;

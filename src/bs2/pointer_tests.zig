@@ -410,6 +410,60 @@ test "translated C pointer edits recheck the borrowed typedef and const access" 
     }
 }
 
+test "translated record edits rebind defaults, layout and pointer access" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const caller =
+        \\const api = @import("api.zig");
+        \\export fn wrap() c_ushort {
+        \\    const row = api.Row{ .tag = 171, .delta = -123456 };
+        \\    api.check(&row);
+        \\    return row.count;
+        \\}
+    ;
+    const A = extern struct { tag: u8, delta: c_int, count: c_ushort };
+    const B = extern struct { count: c_ushort, delta: c_int, tag: u8 };
+    const first = "pub const struct_Row = extern struct { tag: u8 = 0, delta: c_int = 0, count: c_ushort = 0 };";
+    const moved = "pub const struct_Row = extern struct { count: c_ushort = 0, delta: c_int = 0, tag: u8 = 0 };";
+    const changed = "pub const struct_Row = extern struct { count: c_ushort = 1234, delta: c_int = 0, tag: u8 = 0 };";
+    const api = "pub const Row = struct_Row; pub extern fn check(r: [*c]const Row) void;";
+    inline for ([_]struct { [:0]const u8, type, u16, ?bool }{
+        .{ first ++ api, A, 0, false },
+        .{ moved ++ api, B, 0, false },
+        .{ changed ++ api, B, 1234, false },
+        .{ changed ++ "pub const Row = struct_Row; pub extern fn check(r: [*c]Row) void;", B, 0, null },
+        .{ "const extra = 2;" ++ changed ++ api, B, 1234, true },
+        // The signature is unchanged. Only the caller's alias now denotes a different tag.
+        .{ changed ++ "pub const Row = extern struct { count: c_ushort = 1234, delta: c_int = 0, tag: u8 = 0 }; pub extern fn check(r: [*c]const struct_Row) void;", B, 0, null },
+    }) |case| {
+        const header, const T, const count, const reuse = case;
+        _ = try s.request("root.zig", null);
+        try testing.expectEqualStrings("api.zig", (try s.supply(caller)).?);
+        if (reuse == null) {
+            try testing.expectError(error.TypeMismatch, s.supply(header));
+            continue;
+        }
+        try testing.expectEqual(null, try s.supply(header));
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const job = try s.next(arena.allocator());
+        try testing.expectEqual(reuse.?, job == null);
+        if (job) |work| {
+            var cells: [@sizeOf(T)]memory.Cell = undefined;
+            var mem = memory.Memory.init(&cells);
+            const scratch = try arena.allocator().alloc(u64, work.input.values.len);
+            const calls = [_]ir.Call{.{ .arguments = &.{@alignOf(T)}, .result = 0 }};
+            try testing.expectEqual(count, try work.input.executeMemory(&.{}, &calls, scratch, 1, &mem, &.{}));
+            try testing.expectEqual(@sizeOf(T), mem.used);
+            try testing.expectEqual(171, try mem.load(mem.base + @offsetOf(T, "tag"), 1));
+            try testing.expectEqual(@as(u32, @bitCast(@as(i32, -123456))), try mem.load(mem.base + @offsetOf(T, "delta"), 4));
+            try testing.expectEqual(count, try mem.load(mem.base + @offsetOf(T, "count"), 2));
+            try testing.expect(try s.accept(try work.run()));
+        }
+        testing.allocator.free(try s.finish());
+    }
+}
+
 test "extern signature edits recheck pointer access and identity at equal ABI width" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -426,12 +480,16 @@ test "extern signature edits recheck pointer access and identity at equal ABI wi
     try testing.expectError(error.UnsupportedExpression, s.supply("extern fn f(u64) u64;" ++ caller));
 }
 
-test "C signatures reject pointer results, non-integer borrows and aggregate conventions" {
+test "C signatures reject pointer results, non-ABI borrows and aggregate conventions" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const start = "export fn start() u8 { return 0; }";
     const record = "const R = extern struct { x: u8 };";
-    inline for (.{ "[]const u8", "R", "*R", "*bool", "**u8", "[*]u8", "[*c]volatile u8", "[*c]R", "*volatile u8", "*allowzero u8", "*align(1) u32" }) |ty| {
+    inline for (.{ "*R", "[*c]R" }) |ty| {
+        try testing.expectError(error.UnsupportedSignature, s.begin(record ++ "export fn f(_: " ++ ty ++ ") u8 { return 0; }" ++ start, "start"));
+        try testing.expectError(error.UnsupportedSignature, s.begin("const R = struct { x: u8 }; extern fn f(" ++ ty ++ ") u8; export fn start() u8 { return f(); }", "start"));
+    }
+    inline for (.{ "[]const u8", "R", "*bool", "**u8", "[*]u8", "[*c]volatile u8", "*volatile u8", "*allowzero u8", "*align(1) u32" }) |ty| {
         try testing.expectError(error.UnsupportedSignature, s.begin(record ++ "export fn f(_: " ++ ty ++ ") u8 { return 0; }" ++ start, "start"));
         try testing.expectError(error.UnsupportedSignature, s.begin(record ++ "extern fn f(" ++ ty ++ ") u8; export fn start() u8 { return f(); }", "start"));
     }

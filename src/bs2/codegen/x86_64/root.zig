@@ -12,7 +12,7 @@ test {
 
 pub const Condition = enum { eq, ne, below, above, below_equal, above_equal, less, greater, less_equal, greater_equal };
 pub const Scalar = enum(u8) { single = 0xf3, double = 0xf2 };
-pub const Xmm = enum { xmm0, xmm1 };
+pub const Xmm = enum(u8) { xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7 };
 
 /// Argument indices 0 through 5 select RDI, RSI, RDX, RCX, R8 and R9 in SysV order,
 /// or their low 32 bits for dword instructions.
@@ -60,8 +60,8 @@ pub const Instruction = union(enum) {
     setne_al,
     movd_xmm_eax: Xmm,
     movq_xmm_rax: Xmm,
-    movd_eax_xmm0,
-    movq_rax_xmm0,
+    movd_eax_xmm: Xmm,
+    movq_rax_xmm: Xmm,
     cvtss2sd_xmm0_xmm0,
     cvtsd2ss_xmm0_xmm0,
     ucomisd_xmm0_xmm1,
@@ -308,17 +308,17 @@ pub fn encode(out: []u8, inst: Instruction) error{ NoSpace, ImmediateOutOfRange 
         .popcnt_rax_rax => put(out, "\xf3\x48\x0f\xb8\xc0"),
         .mov_ecx_eax => put(out, "\x89\xc1"),
         .shr_ecx => |n| if (n == 1) put(out, "\xd1\xe9") else immediate(out, "\xc1\xe9", n),
-        .movdqu_xmm_m128_rax => |reg| put(out, &.{ 0xf3, 0x0f, 0x6f, if (reg == .xmm0) 0x00 else 0x08 }),
+        .movdqu_xmm_m128_rax => |reg| put(out, &.{ 0xf3, 0x0f, 0x6f, @backingInt(reg) << 3 }),
         .movdqu_m128_rax_xmm0 => put(out, "\xf3\x0f\x7f\x00"),
         .pcmpeqb_xmm0_xmm1 => put(out, "\x66\x0f\x74\xc1"),
         .pmovmskb_eax_xmm0 => put(out, "\x66\x0f\xd7\xc0"),
         .test_eax_eax => put(out, "\x85\xc0"),
         .sete_al => put(out, "\x0f\x94\xc0"),
         .setne_al => put(out, "\x0f\x95\xc0"),
-        .movd_xmm_eax => |reg| put(out, &.{ 0x66, 0x0f, 0x6e, if (reg == .xmm0) 0xc0 else 0xc8 }),
-        .movq_xmm_rax => |reg| put(out, &.{ 0x66, 0x48, 0x0f, 0x6e, if (reg == .xmm0) 0xc0 else 0xc8 }),
-        .movd_eax_xmm0 => put(out, "\x66\x0f\x7e\xc0"),
-        .movq_rax_xmm0 => put(out, "\x66\x48\x0f\x7e\xc0"),
+        .movd_xmm_eax => |reg| put(out, &.{ 0x66, 0x0f, 0x6e, 0xc0 | (@backingInt(reg) << 3) }),
+        .movq_xmm_rax => |reg| put(out, &.{ 0x66, 0x48, 0x0f, 0x6e, 0xc0 | (@backingInt(reg) << 3) }),
+        .movd_eax_xmm => |reg| put(out, &.{ 0x66, 0x0f, 0x7e, 0xc0 | (@backingInt(reg) << 3) }),
+        .movq_rax_xmm => |reg| put(out, &.{ 0x66, 0x48, 0x0f, 0x7e, 0xc0 | (@backingInt(reg) << 3) }),
         .cvtss2sd_xmm0_xmm0 => put(out, "\xf3\x0f\x5a\xc0"),
         .cvtsd2ss_xmm0_xmm0 => put(out, "\xf2\x0f\x5a\xc0"),
         .ucomisd_xmm0_xmm1 => put(out, "\x66\x0f\x2e\xc1"),
@@ -428,8 +428,10 @@ test "GNU as --64 encodings and exact buffer bounds" {
         .{ .setne_al, "\x0f\x95\xc0" },
         .{ .{ .movd_xmm_eax = .xmm1 }, "\x66\x0f\x6e\xc8" },
         .{ .{ .movq_xmm_rax = .xmm0 }, "\x66\x48\x0f\x6e\xc0" },
-        .{ .movd_eax_xmm0, "\x66\x0f\x7e\xc0" },
-        .{ .movq_rax_xmm0, "\x66\x48\x0f\x7e\xc0" },
+        .{ .{ .movd_eax_xmm = .xmm0 }, "\x66\x0f\x7e\xc0" },
+        .{ .{ .movq_rax_xmm = .xmm0 }, "\x66\x48\x0f\x7e\xc0" },
+        .{ .{ .movd_eax_xmm = .xmm7 }, "\x66\x0f\x7e\xf8" },
+        .{ .{ .movq_xmm_rax = .xmm6 }, "\x66\x48\x0f\x6e\xf0" },
         .{ .cvtss2sd_xmm0_xmm0, "\xf3\x0f\x5a\xc0" },
         .{ .cvtsd2ss_xmm0_xmm0, "\xf2\x0f\x5a\xc0" },
         .{ .ucomisd_xmm0_xmm1, "\x66\x0f\x2e\xc1" },

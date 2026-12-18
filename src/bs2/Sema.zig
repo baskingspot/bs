@@ -277,7 +277,7 @@ pub const ImportRead = struct {
     query: Query,
     result: bool,
 
-    const Query = union(enum) { bind, has_decl: []const u8, equal: names.Path };
+    const Query = union(enum) { bind, has_decl: []const u8, equal: names.Path, layout: u32 };
 };
 const ImportObservation = struct { read: ImportRead, reached: Target };
 
@@ -904,8 +904,19 @@ fn replayNamespaces(s: *Sema, body: []const Inst.Index, depth: u32) !void {
 
 pub fn replay(s: *Sema, bindings: []const Dependency, queries: []const Dependency, scalars: []const ScalarRead, imports: []const ImportRead, reads: []const Program.Read) !bool {
     try s.reads.appendSlice(s.arena, reads);
-    for (s.reads.items) |*read| if (!try read.rebind(&s.file.program, s.caller.decl)) return false;
+    for (s.reads.items) |*read| {
+        // Imported layouts rebind through their original alias paths below.
+        if (read.fact == .record and !std.mem.eql(u8, read.fact.record.file, s.file.path)) continue;
+        if (!try read.rebind(&s.file.program, s.caller.decl)) return false;
+    }
     for (imports) |old| {
+        if (old.query == .layout) {
+            _ = s.importRecord(old.target, old.order, old.query.layout) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return false,
+            };
+            continue;
+        }
         var origin: Files.Origin = .empty;
         const result = s.observeImport(old.target, old.order, old.query, &origin) catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -1081,7 +1092,9 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     }
     try s.bindInstance(info.params, &info.signature, &tuples);
     try s.borrowParameters(info.params);
-    return s.functionBody(info.body, result);
+    var input = try s.functionBody(info.body, result);
+    if (s.caller.decl.linkage == .@"export") input.floats = info.signature.floats;
+    return input;
 }
 
 fn functionBody(s: *Sema, body: []const Inst.Index, result: Program.Result) !ir.Function {
@@ -1684,6 +1697,9 @@ const LayoutQuery = struct {
                 const child = try q.shape(ty.elem_type, depth + 1, shapes);
                 return .{ .layout = try child.layout.array(len), .bits = if (child.bits) |bits| bits * len else null };
             },
+            .field_ptr_load => if (q.scalar == null) {
+                if (try q.sema.tryImportRecord(ref)) |record| return .{ .layout = record.layout, .bits = null };
+            },
             .decl_val, .extended => if (try p.recordType(i)) |record| {
                 if (q.scalar == null) try q.sema.observeElement(.{ .record = record });
                 return .{ .layout = record.layout, .bits = null };
@@ -1714,7 +1730,7 @@ const LayoutQuery = struct {
         const p = &q.file.program;
         if (p.tag(i) == .offset_of) {
             const bin = p.storeOperands(i);
-            const elem = try p.element(bin.lhs);
+            const elem = if (q.scalar == null) try q.sema.recordElement(bin.lhs) else try p.element(bin.lhs);
             const field = bin.rhs.toIndex() orelse return error.ExpectedName;
             if (elem != .record or p.tag(field) != .str) return error.UnsupportedExpression;
             const index = try elem.record.fieldIndex(p.data(field).str.get(p.zir));
@@ -1922,7 +1938,8 @@ fn observe(s: *Sema, target: names.Path, order: u32, expr: ?Ast.Node.Index) !Obs
 fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
     const record = s.reads.items[read.layout].fact.record;
     const field = record.fields[read.index];
-    const p = &s.file.program;
+    const file = s.files.by_path.get(record.file).?;
+    const p = &file.program;
     // AstGen's final break has no operand location for a field default.
     errdefer if (s.error_file == null) {
         var buf: [2]Ast.Node.Index = undefined;
@@ -1931,7 +1948,7 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
         for (container.ast.members) |node| {
             const member = p.tree.fullContainerField(node) orelse continue;
             if (index == read.index) {
-                s.conversionFailure(s.file, member.ast.value_expr.unwrap().?);
+                s.conversionFailure(file, member.ast.value_expr.unwrap().?);
                 break;
             }
             index += 1;
@@ -1940,7 +1957,7 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
     const initializer = try p.scalarBody(field.default_body.?);
     var walk: ScalarWalk = .{};
     // Zig checks the default even when an explicit value replaces it.
-    const raw = try s.scalarExpr(s.file, initializer, &walk, 0, record.baseline);
+    const raw = try s.scalarExpr(file, initializer, &walk, 0, record.baseline);
     const value = try s.coerceScalar(raw, field.ty);
     return .{ .read = .{ .target = .decl(record.name), .default_field = read, .value = value, .order = order }, .reached = walk.reached.items };
 }
@@ -1976,6 +1993,7 @@ fn observeImport(s: *Sema, target: names.Path, order: u32, query: ImportRead.Que
     var reached: std.ArrayList(Files.Namespace) = .empty;
     const ns = try s.files.bind(.alias, s.arena, s.file, target, &reached, origin);
     const result = switch (query) {
+        .layout => unreachable,
         .bind => false,
         .has_decl => |member| try (ns orelse return error.ExpectedNamespace).hasDecl(s.files, member),
         .equal => |other| blk: {
@@ -3107,6 +3125,45 @@ fn bindMutableArray(s: *Sema, ref: Inst.Ref, initial: Local) !void {
     try s.locals.put(s.arena, ref, value);
 }
 
+fn importRecord(s: *Sema, target: names.Path, order: u32, previous: ?u32) !*const Program.Record {
+    var reached: std.ArrayList(Files.Namespace) = .empty;
+    var origin: Files.Origin = .empty;
+    const ns = try s.files.bind(.alias, s.arena, s.file, target, &reached, &origin) orelse return error.UnsupportedSignature;
+    const file = s.files.by_path.values()[ns.file];
+    const record = try file.program.externRecord(ns.name orelse return error.UnsupportedSignature);
+    const index = if (previous) |index| blk: {
+        const read = &s.reads.items[index];
+        if (!read.fact.record.same(record)) return error.TypeMismatch;
+        read.* = .layout(record, s.caller.decl);
+        break :blk index;
+    } else try s.observeRecord(record);
+    try s.imports.append(s.arena, .{
+        .read = .{ .target = target, .order = order, .query = .{ .layout = index }, .result = true },
+        .reached = reached.items,
+    });
+    return record;
+}
+
+fn tryImportRecord(s: *Sema, ref: Inst.Ref) !?*const Program.Record {
+    const target = try s.importPath(ref) orelse return null;
+    const record = s.importRecord(target, s.next_order, null) catch |err| switch (err) {
+        // A field may instead name a scalar type, such as @typeInfo(V).vector.child.
+        error.ExpectedNamespace, error.UnsupportedSignature => return null,
+        else => return err,
+    };
+    s.next_order += 1;
+    return record;
+}
+
+fn recordElement(s: *Sema, ty: Inst.Ref) !Program.Element {
+    const p = &s.file.program;
+    const ref = try p.typeOperand(ty);
+    if (ref.toIndex()) |i| if (p.tag(i) == .field_ptr_load) {
+        return .{ .record = try s.tryImportRecord(ref) orelse return error.UnsupportedSignature };
+    };
+    return p.element(ref);
+}
+
 fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stores) !?Local {
     const p = &s.file.program;
     const i = rhs.toIndex() orelse return null;
@@ -3167,12 +3224,11 @@ fn readStruct(s: *Sema, p: *const Program, i: Inst.Index) !aggregate.StructInit 
 }
 
 fn structLiteral(s: *Sema, literal: aggregate.StructInit, declared: ?Inst.Ref, depth: u32) !Local {
-    const p = &s.file.program;
     if (s.localUnion(literal.ty)) |ty| {
         if (declared) |dest| if (s.localUnion(dest) != ty) return error.TypeMismatch;
         return s.unionInit(ty, literal.fields, depth);
     }
-    const elem = p.element(literal.ty) catch |err| switch (err) {
+    const elem = s.recordElement(literal.ty) catch |err| switch (err) {
         error.ExpectedName, error.UnsupportedSignature => {
             var walk: ScalarWalk = .{};
             const def = try s.packedDefinition(s.file, literal.ty, &walk);
@@ -3181,7 +3237,7 @@ fn structLiteral(s: *Sema, literal: aggregate.StructInit, declared: ?Inst.Ref, d
         },
         else => return err,
     };
-    if (declared) |ty| if (!std.meta.eql(try p.element(ty), elem)) return error.TypeMismatch;
+    if (declared) |ty| if (!std.meta.eql(try s.recordElement(ty), elem)) return error.TypeMismatch;
     return s.recordInit(elem, literal.fields, depth);
 }
 
@@ -5994,7 +6050,18 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, forward_payload: ?ir.Ref) any
             continue;
         }
         const ty = sig.parameter(index);
-        if (ty.passing == .writable or ty.passing == .read_only) {
+        if (ty.elem == .record and (ty.passing == .writable or ty.passing == .read_only)) {
+            const address = arg.toIndex() orelse return error.TypeMismatch;
+            const base = switch (p.tag(address)) {
+                .alloc_mut, .resolve_inferred_alloc => arg,
+                .make_ptr_const => if (ty.passing == .read_only) arg else return error.TypeMismatch,
+                .ref => if (ty.passing == .read_only) p.data(address).un_tok.operand else return error.TypeMismatch,
+                else => return error.TypeMismatch,
+            };
+            const obj = s.locals.get(base) orelse return error.TypeMismatch;
+            if (obj != .record or obj.record.ty != ty.elem.record) return error.TypeMismatch;
+            inputs[slots] = obj.record.ptr;
+        } else if (ty.passing == .writable or ty.passing == .read_only) {
             const ptr = try s.pointerValue(arg, depth);
             inputs[slots] = (try ptr.coerceTo(ty.elem.scalar.integer, ty.passing == .writable)).ptr;
         } else if (ty.passing.isMany()) {
@@ -6084,7 +6151,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, forward_payload: ?ir.Ref) any
     const start = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
     try s.arguments.appendSlice(s.arena, inputs[0..slots]);
     const width = sig.result.storage();
-    const value = try s.add(.{ .width = width, .kind = .{ .call = .{ .start = start, .len = slots, .signed = signed } } });
+    const value = try s.add(.{ .width = width, .kind = .{ .call = .{ .start = start, .len = slots, .signed = signed, .floats = sig.floats } } });
     return .{ .emitted = .{ .ty = sig.result, .value = value, .result_ptr = result_ptr, .borrows_local = borrows_local } };
 }
 

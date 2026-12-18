@@ -285,6 +285,20 @@ pub const Op = enum {
 pub const Ref = u32;
 /// Scalar slots after lowering (a private slice consumes two).
 pub const max_arguments = 16;
+
+/// Width alone cannot distinguish a C float from its integer bit carrier.
+/// Private calls use integer carriers throughout.
+pub const FloatAbi = struct {
+    args: std.bit_set.Static(max_arguments),
+    result: bool,
+
+    pub const empty: FloatAbi = .{ .args = .empty, .result = false };
+
+    fn validate(abi: FloatAbi, len: u8, result: Width) !void {
+        if (abi.args.findLastSet()) |last| if (last >= len) return error.InvalidRef;
+        if (abi.result and result != .dword and result != .qword) return error.WidthMismatch;
+    }
+};
 pub const max_join_values = 16;
 pub const max_loop_values = max_join_values;
 
@@ -305,7 +319,7 @@ pub const Value = struct {
         /// is the final comparison block, the header itself for a simple guard.
         loop_param: struct { entry: Ref, guard: Ref, back: Ref },
         // Signedness belongs to the argument slot, not its source bits.
-        call: struct { start: Ref, len: u8, signed: std.bit_set.Static(max_arguments) = .empty },
+        call: struct { start: Ref, len: u8, signed: std.bit_set.Static(max_arguments) = .empty, floats: FloatAbi = .empty },
         /// Volatile Linux syscall: RAX in/out, then RDI, RSI, RDX, R10, R8, R9 in order.
         /// Clobbers RCX, R11 and memory. No symbol binding or relocation.
         syscall: struct { start: Ref, len: u8 },
@@ -399,6 +413,8 @@ pub const Function = struct {
     result: Width,
     /// Only exported integer results need ABI extension beyond their logical width.
     result_extension: ?std.lang.Signedness = null,
+    /// Only exported functions receive arguments in the SysV float registers.
+    floats: ?FloatAbi = null,
 
     fn start(f: *const Function, block: usize) Ref {
         return if (block == 0) 0 else f.blocks[block - 1].end;
@@ -581,11 +597,13 @@ pub const Function = struct {
     fn validateValues(f: Function, index: usize, chain: Chain) !void {
         var parameters: u8 = 0;
         var merged: usize = 0;
+        const floats = f.floats orelse FloatAbi.empty;
         for (f.start(index)..f.blocks[index].end) |i| {
             const v = f.values[i];
             switch (v.kind) {
                 .parameter => |slot| {
                     if (index != 0 or slot != i or slot != parameters or slot >= max_arguments) return error.InvalidRef;
+                    if (floats.args.isSet(slot) and v.width != .dword and v.width != .qword) return error.WidthMismatch;
                     parameters += 1;
                 },
                 .constant => |n| if (n > v.width.mask()) return error.OutOfRange,
@@ -638,7 +656,11 @@ pub const Function = struct {
                 },
                 .call => |call| {
                     if (call.len > max_arguments or call.start > f.arguments.len or call.len > f.arguments.len - call.start) return error.InvalidRef;
-                    for (f.arguments[call.start..][0..call.len]) |ref| _ = try f.widthOf(chain, index, i, ref);
+                    try call.floats.validate(call.len, v.width);
+                    for (f.arguments[call.start..][0..call.len], 0..) |ref, slot| {
+                        const width = try f.widthOf(chain, index, i, ref);
+                        if (call.floats.args.isSet(slot) and width != .dword and width != .qword) return error.WidthMismatch;
+                    }
                 },
                 .syscall => |args| {
                     if (args.len == 0 or args.len > 7 or args.start > f.arguments.len or args.len > f.arguments.len - args.start) return error.InvalidRef;
@@ -705,6 +727,7 @@ pub const Function = struct {
                 },
             }
         }
+        if (index == 0) try floats.validate(parameters, f.result);
     }
 
     /// Scalar replay has no storage or data bindings.
@@ -950,6 +973,8 @@ fn validateCall(caller: Function, site: Ref, callee: Function) !void {
     const v = caller.values[site];
     const call = v.kind.call;
     try callee.checkArity(call.len);
+    const floats = callee.floats orelse FloatAbi.empty;
+    if (call.floats.result != floats.result or !call.floats.args.eql(floats.args)) return error.CallMismatch;
     if (callee.result != v.width) return error.WidthMismatch;
     for (caller.arguments[call.start..][0..call.len], 0..) |ref, slot| {
         if (caller.values[ref].width != callee.values[slot].width) return error.WidthMismatch;
@@ -1397,6 +1422,15 @@ test "suspended calls stage ordered arguments and check each frame before execut
     const inner = (try m.step()).call;
     try testing.expectEqual(9, inner.caller);
     try testing.expectEqualSlices(u64, &args, inner.arguments);
+    // Equal-width words can still arrive in different register banks.
+    var other = leaf;
+    other.floats = .{ .args = .empty, .result = true };
+    var rejected = m;
+    try testing.expectError(error.CallMismatch, rejected.enter(11, other, &.{24}));
+    other.floats.?.result = false;
+    other.floats.?.args.set(1);
+    rejected = m;
+    try testing.expectError(error.CallMismatch, rejected.enter(11, other, &.{24}));
     try m.enter(11, leaf, &.{24});
     try testing.expectEqual(42, (try m.step()).done);
 

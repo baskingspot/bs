@@ -401,12 +401,36 @@ test "bit casts preserve signed float bits and require the logical width of over
     }
 }
 
-test "local float carriers do not enable an integer ABI or implicit reinterpretation" {
+test "C float arguments follow their declared slots across a reordered call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\extern fn leaf(u32, f64, f32) callconv(.c) f32;
+        \\export fn relay(a: f32, b: u32, c: f64) callconv(.c) f64 { return @as(f64, leaf(b, c, a)) + c; }
+    ));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const f = (try s.next(arena.allocator())).?.input;
+    try testing.expect(f.floats.?.result);
+    try testing.expectEqual(0b101, f.floats.?.args.mask);
+    for (f.values) |v| if (v.kind == .call) {
+        try testing.expect(v.kind.call.floats.result);
+        try testing.expectEqual(0b110, v.kind.call.floats.args.mask);
+        return;
+    };
+    return error.MissingCall;
+}
+
+test "unsupported float signatures and implicit reinterpretation stay rejected" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const start = "export fn start() u8 { return 0; }";
-    try testing.expectError(error.UnsupportedSignature, s.begin("export fn f(x: f32) u32 { return @bitCast(x); }" ++ start, "start"));
-    try testing.expectError(error.UnsupportedSignature, s.begin("export fn f() f64 { return 1.0; }" ++ start, "start"));
+    try testing.expectError(error.UnsupportedEntry, s.begin("export fn start() f64 { return 1.0; }", "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("export fn f() callconv(.naked) f64 { return 1.0; }" ++ start, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("export fn f(x: f16) u16 { return @bitCast(x); }" ++ start, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("export fn f() f80 { return 1.0; }" ++ start, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("extern fn f(f32, ...) f64; export fn g() f64 { return f(1.0); }" ++ start, "start"));
     const prefix = "export fn start() u8 { const x: f32 = ";
     const suffix = "; return @intFromBool(x == 0); }";
     try testing.expectError(error.InvalidBitCast, s.begin(prefix ++ "@bitCast(@as(u64, 0))" ++ suffix, "start"));

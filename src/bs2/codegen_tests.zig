@@ -1,6 +1,7 @@
 const testing = @import("std").testing;
 
 pub const aarch64 = @import("codegen/aarch64/root.zig");
+pub const sysv_amd64 = @import("codegen/sysv_amd64/root.zig");
 pub const x86_64 = @import("codegen/x86_64/root.zig");
 pub const cc = @import("interop/cc/root.zig");
 pub const dwarf = @import("link/dwarf/root.zig");

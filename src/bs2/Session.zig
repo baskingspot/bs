@@ -246,7 +246,7 @@ const Snapshot = struct {
             const exported = if (s.entry) |name| queue.work.get(name) else null;
             if (exported) |entry| {
                 const signature = (try entry.function.file.program.function(entry.function.decl, &.{})).signature;
-                if (signature.count != 0 or signature.result != .scalar or signature.result.scalar == .boolean) return error.UnsupportedEntry;
+                if (signature.count != 0 or signature.result != .scalar or signature.result.scalar != .integer) return error.UnsupportedEntry;
             } else switch (s.output) {
                 .explicit => return error.MissingEntry,
                 .implicit => if (!try s.demandMain(&queue)) return error.MissingEntry,
@@ -375,7 +375,7 @@ const Snapshot = struct {
                 read.* = imp.read;
                 read.target = try imp.read.target.clone(a);
                 read.query = switch (imp.read.query) {
-                    .bind => .bind,
+                    .bind, .layout => imp.read.query,
                     .has_decl => |name| .{ .has_decl = try a.dupe(u8, name) },
                     .equal => |other| .{ .equal = try other.clone(a) },
                 };
@@ -685,6 +685,7 @@ fn copyInput(arena: Allocator, input: ir.Function) !ir.Function {
         .blocks = try arena.dupe(ir.Block, input.blocks),
         .result = input.result,
         .result_extension = input.result_extension,
+        .floats = input.floats,
     };
 }
 

@@ -5,9 +5,8 @@ const builtin = @import("builtin");
 
 const Row = @import("atom").Atom.Row;
 const ir = @import("ir");
+const sysv = @import("sysv_amd64");
 const x86 = @import("x86_64");
-
-const register_args = 6;
 
 pub const Code = struct {
     bytes: []const u8,
@@ -22,8 +21,9 @@ fn isMultiply(op: ir.Op) bool {
 
 // Calls, arithmetic and widening replace RAX. Constants can be rematerialized
 // and incoming parameters stay in their registers until the first call,
-// except RDX and RCX which arithmetic and comparisons can overwrite.
+// except RDX, RCX and XMM0/1 which arithmetic and comparisons can overwrite.
 const Frame = struct {
+    incoming: [ir.max_arguments]sysv.Location = undefined,
     values: []const ir.Value,
     slots: []i32,
     size: u32 = 0,
@@ -41,7 +41,11 @@ const Frame = struct {
     fn use(f: *Frame, ref: ir.Ref, arg: bool) !void {
         switch (f.values[ref].kind) {
             .constant => return,
-            .parameter => |index| if (!arg and f.args_intact and index != 2 and index != 3) return,
+            .parameter => |index| if (!arg and f.args_intact) switch (f.incoming[index]) {
+                .gp => |reg| if (reg != 2 and reg != 3) return,
+                .xmm => |reg| if (reg >= 2) return,
+                .stack => return,
+            },
             else => if (!arg and f.rax == ref) return,
         }
         try f.reserve(ref);
@@ -66,6 +70,8 @@ const Frame = struct {
     fn plan(f: *Frame, input: ir.Function) !void {
         @memset(f.slots, 0);
         var outgoing: u32 = 0;
+        var incoming: sysv.Arguments = .empty;
+        const floats_in = input.floats orelse ir.FloatAbi.empty;
         var start: usize = 0;
         for (input.blocks) |block| {
             // Only trust RAX within a block. A use in a successor will
@@ -76,7 +82,9 @@ const Frame = struct {
                     .constant => continue,
                     .parameter => |index| {
                         // Stack arguments already have stable homes above saved RBP and RIP.
-                        if (index >= register_args) f.slots[i] = 16 + 8 * @as(i32, index - register_args);
+                        const loc = incoming.next(floats_in.args.isSet(index));
+                        f.incoming[index] = loc;
+                        if (loc == .stack) f.slots[i] = 16 + 8 * @as(i32, loc.stack);
                         continue;
                     },
                     .merge => |m| if (input.blocks[m.yes].exit.jump.len > 1) {
@@ -121,7 +129,8 @@ const Frame = struct {
                     },
                     inline .call, .syscall => |args, tag| {
                         if (tag == .call) {
-                            outgoing = @max(outgoing, args.len -| register_args);
+                            const floats: u8 = @intCast(args.floats.args.count());
+                            outgoing = @max(outgoing, sysv.stackSlots(args.len, floats));
                             f.relocations += 1;
                         }
                         for (input.arguments[args.start..][0..args.len]) |ref| try f.use(ref, true);
@@ -277,7 +286,11 @@ const Emitter = struct {
                 .dword => .{ .mov_eax = @intCast(n) },
                 .qword => .{ .mov_rax = n },
             }),
-            .parameter => |index| try e.put(if (v.width == .qword) .{ .mov_rax_arg = index } else .{ .mov_eax_arg = index }),
+            .parameter => |index| switch (e.frame.incoming[index]) {
+                .gp => |reg| try e.put(if (v.width == .qword) .{ .mov_rax_arg = reg } else .{ .mov_eax_arg = reg }),
+                .xmm => |reg| try e.fromXmm(v.width, @fromBackingInt(reg)),
+                .stack => unreachable,
+            },
             else => {}, // Still in RAX.
         }
     }
@@ -519,14 +532,22 @@ const Emitter = struct {
         }
     }
 
+    fn fromXmm(e: *Emitter, width: ir.Width, reg: x86.Xmm) !void {
+        try e.put(if (width == .qword) .{ .movq_rax_xmm = reg } else .{ .movd_eax_xmm = reg });
+    }
+
+    fn toXmm(e: *Emitter, width: ir.Width, reg: x86.Xmm) !void {
+        try e.put(if (width == .qword) .{ .movq_xmm_rax = reg } else .{ .movd_xmm_eax = reg });
+    }
+
     fn floatOperands(e: *Emitter, lhs: ir.Ref, rhs: ir.Ref, swap: bool) !x86.Scalar {
         const wide = e.frame.values[lhs].width == .qword;
         const first: x86.Xmm = if (swap) .xmm1 else .xmm0;
         const second: x86.Xmm = if (swap) .xmm0 else .xmm1;
         try e.load(lhs);
-        try e.put(if (wide) .{ .movq_xmm_rax = first } else .{ .movd_xmm_eax = first });
+        try e.toXmm(e.frame.values[lhs].width, first);
         try e.load(rhs);
-        try e.put(if (wide) .{ .movq_xmm_rax = second } else .{ .movd_xmm_eax = second });
+        try e.toXmm(e.frame.values[rhs].width, second);
         return if (wide) .double else .single;
     }
 
@@ -820,10 +841,24 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 },
                 .call => |args| {
                     const operands = input.arguments[args.start..][0..args.len];
-                    const split = @min(args.len, register_args);
-                    for (operands[0..split], 0..) |ref, arg| {
-                        const reg: u8 = @intCast(arg);
+                    var outgoing: sysv.Arguments = .empty;
+                    for (operands, 0..) |ref, arg| {
                         const value = input.values[ref];
+                        const reg = switch (outgoing.next(args.floats.args.isSet(arg))) {
+                            .gp => |reg| reg,
+                            .xmm => |xmm| {
+                                try e.load(ref);
+                                try e.toXmm(value.width, @fromBackingInt(xmm));
+                                continue;
+                            },
+                            .stack => |stack_index| {
+                                try e.load(ref);
+                                try e.extendAbi(value.width, args.signed.isSet(arg));
+                                const offset: i32 = @intCast(e.frame.size - @as(u32, stack_index) * 8);
+                                try e.put(.{ .store_rax_rbp = -offset });
+                                continue;
+                            },
+                        };
                         const displacement = e.frame.slots[ref];
                         switch (value.kind) {
                             .constant => |n| if (n <= std.math.maxInt(u32)) {
@@ -844,15 +879,10 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                             },
                         }
                     }
-                    for (operands[split..], 0..) |ref, arg| {
-                        try e.load(ref);
-                        try e.extendAbi(input.values[ref].width, args.signed.isSet(split + arg));
-                        const offset: i32 = @intCast(e.frame.size - arg * 8);
-                        try e.put(.{ .store_rax_rbp = -offset });
-                    }
                     try e.put(.{ .call_rel32 = 0 });
                     rel32[relocation] = e.bytes.items.len - 4;
                     relocation += 1;
+                    if (args.floats.result) try e.fromXmm(v.width, .xmm0);
                 },
                 .float_binary => |b| {
                     const size = try e.floatOperands(b.lhs, b.rhs, false);
@@ -862,7 +892,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         .mul => .mul,
                         .div => .div,
                     } } });
-                    try e.put(if (size == .double) .movq_rax_xmm0 else .movd_eax_xmm0);
+                    try e.fromXmm(v.width, .xmm0);
                 },
                 .float_compare => |b| {
                     // Swap rather than negate: unordered operands satisfy neither < nor >=.
@@ -873,7 +903,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         .lt, .gt => .lt,
                         .lte, .gte => .lte,
                     } } });
-                    try e.put(.movd_eax_xmm0);
+                    try e.fromXmm(.dword, .xmm0);
                     try e.put(.{ .shr_eax = 31 });
                 },
                 .int_from_float => |c| try e.intFromFloat(c.operand, v.width, c.sign, c.reject_nan),
@@ -899,18 +929,18 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         try e.put(.{ .add_scalar_xmm0_xmm0 = size });
                         try e.bind(done, e.bytes.items.len);
                     }
-                    try e.put(if (size == .double) .movq_rax_xmm0 else .movd_eax_xmm0);
+                    try e.fromXmm(v.width, .xmm0);
                 },
                 .float_cast => |ref| {
                     try e.load(ref);
                     if (v.width == .dword) {
                         try e.put(.{ .movq_xmm_rax = .xmm0 });
                         try e.put(.cvtsd2ss_xmm0_xmm0);
-                        try e.put(.movd_eax_xmm0);
+                        try e.fromXmm(.dword, .xmm0);
                     } else {
                         try e.put(.{ .movd_xmm_eax = .xmm0 });
                         try e.put(.cvtss2sd_xmm0_xmm0);
-                        try e.put(.movq_rax_xmm0);
+                        try e.fromXmm(.qword, .xmm0);
                     }
                 },
                 .unary => |u| try e.unary(v.width, u.op, u.operand),
@@ -997,6 +1027,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
             .ret => |ref| {
                 try e.load(ref);
                 if (input.result_extension) |sign| try e.extendAbi(input.result, sign == .signed);
+                if (input.floats) |abi| if (abi.result) try e.toXmm(input.result, .xmm0);
                 if (e.frame.size != 0) try e.put(.{ .add_rsp = e.frame.size });
                 try e.put(.pop_rbp);
                 try e.put(.ret);

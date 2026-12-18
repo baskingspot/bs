@@ -26,6 +26,7 @@ pub const generic = @import("generic");
 
 const Program = @This();
 
+file_path: []const u8,
 tree: Ast,
 lines: LineIndex,
 zir: Zir,
@@ -88,6 +89,7 @@ pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *
         return if (syntax) error.Syntax else error.Lowering;
     }
     var p: Program = .{
+        .file_path = file_path,
         .tree = tree,
         .lines = lines,
         .zir = zir,
@@ -160,7 +162,8 @@ fn indexDecl(p: *Program, arena: Allocator, name: []const u8, decl: Decl) !?Inst
     const value = (p.result(body) catch return null).toIndex() orelse return null;
     // AstGen anchors functions at their prototypes. Compare the entire
     // definition when deciding whether an old body is still valid.
-    if (generic.isRegular(p.zir, value) or generic.isInline(p.zir, value)) slot.value_ptr.src_node = p.data(value).pl_node.src_node.toAbsolute(decl.src_node);
+    if (generic.isRegular(p.zir, value) or generic.isInline(p.zir, value) or (decl.linkage == .@"export" and p.tag(value) == .func_fancy))
+        slot.value_ptr.src_node = p.data(value).pl_node.src_node.toAbsolute(decl.src_node);
     return value;
 }
 
@@ -182,6 +185,7 @@ fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst
     for (fields, offsets[0..count]) |*field, offset| field.offset = offset;
     const record = try arena.create(Record);
     record.* = .{
+        .file = p.file_path,
         .name = name,
         .inst = value,
         .literal = if (name.len == 0) p.tree.getNodeSource(container.src_node) else "",
@@ -312,6 +316,7 @@ pub const Scalar = union(enum) {
 };
 
 pub const Record = struct {
+    file: []const u8,
     name: []const u8,
     inst: Inst.Index,
     literal: []const u8,
@@ -334,8 +339,9 @@ pub const Record = struct {
 
     // Adding a default introduces a new scalar read. Edits to existing
     // defaults are checked by replay, never by comparing ZIR references.
-    fn same(a: *const Record, b: *const Record) bool {
+    pub fn same(a: *const Record, b: *const Record) bool {
         if (a == b) return true;
+        if (!std.mem.eql(u8, a.file, b.file)) return false;
         if (!std.mem.eql(u8, a.literal, b.literal)) return false;
         if (!std.mem.eql(u8, a.name, b.name) or !std.meta.eql(a.layout, b.layout) or a.fields.len != b.fields.len) return false;
         for (a.fields, b.fields) |x, y| {
@@ -866,6 +872,7 @@ pub const Signature = struct {
     passing: [ir.max_arguments]pointer.Passing,
     void_params: std.bit_set.Static(ir.max_arguments),
     type_slices: std.bit_set.Static(ir.max_arguments),
+    floats: ir.FloatAbi,
     count: u8,
     result: Result,
     instance: []const Argument,
@@ -877,6 +884,7 @@ pub const Signature = struct {
             .passing = undefined,
             .void_params = .empty,
             .type_slices = .empty,
+            .floats = .empty,
             .count = @intCast(count),
             .result = result_type,
             .instance = instance,
@@ -1134,6 +1142,7 @@ pub const Signature = struct {
     pub fn eql(a: *const Signature, b: *const Signature) bool {
         if (a.count != b.count or a.instance.len != b.instance.len or !a.result.same(b.result)) return false;
         if (!a.void_params.eql(b.void_params)) return false;
+        if (a.floats.result != b.floats.result or !a.floats.args.eql(b.floats.args)) return false;
         for (0..a.count) |index| {
             if (a.void_params.isSet(index)) continue;
             if (!a.runtime(index) or !b.runtime(index)) {
@@ -1161,17 +1170,21 @@ pub const Signature = struct {
     }
 };
 
-// AstGen puts an extern prototype in a type block rather than a value body.
-fn externPrototype(p: *const Program, decl: Decl) !Inst.Index {
+fn checkCPrototype(p: *const Program, decl: Decl, i: Inst.Index) !void {
     var buf: [1]Ast.Node.Index = undefined;
     const proto = p.tree.fullFnProto(&buf, decl.src_node).?;
     if (proto.ast.callconv_expr.unwrap()) |cc| {
         if (p.tree.nodeTag(cc) != .enum_literal or !std.mem.eql(u8, p.tree.tokenSlice(p.tree.nodeMainToken(cc)), "c")) return error.UnsupportedSignature;
     }
-    const block = (try p.result(decl.type_body.?)).toIndex().?;
-    const i = (try p.result(p.blockBody(block))).toIndex().?;
     const flags = p.zir.extraData(Inst.FuncFancy, p.data(i).pl_node.payload_index).data.bits;
     if (flags.is_var_args or flags.has_any_noalias) return error.UnsupportedSignature;
+}
+
+// AstGen puts an extern prototype in a type block rather than a value body.
+fn externPrototype(p: *const Program, decl: Decl) !Inst.Index {
+    const block = (try p.result(decl.type_body.?)).toIndex().?;
+    const i = (try p.result(p.blockBody(block))).toIndex().?;
+    try p.checkCPrototype(decl, i);
     return i;
 }
 
@@ -1218,24 +1231,35 @@ pub fn function(p: *const Program, decl: Decl, instance: []const Argument) !Func
     return p.resolveFunction(decl, instance, null, null);
 }
 
-// translate-c emits each typedef as a file-local const. Follow only bare
-// aliases, on both first analysis and replay, so the signature owns no ZIR.
-fn externType(p: *const Program, operand: Inst.Ref) !Inst.Ref {
+pub fn externRecord(p: *const Program, name: []const u8) !*const Record {
+    const record = p.records.get(name) orelse return error.UnsupportedSignature;
+    if (p.zir.getStructDecl(record.inst).layout != .@"extern") return error.UnsupportedSignature;
+    for (record.fields) |field| if (field.ty != .integer) return error.UnsupportedSignature;
+    return record;
+}
+
+// Follow translate-c's bare typedef aliases up to a primitive or a named tag.
+fn externType(p: *const Program, operand: Inst.Ref, passing: pointer.Passing) !Element {
     var ref = operand;
     var remaining = p.decls.count();
     while (ref.toIndex()) |i| {
         if (p.tag(i) != .decl_val) break;
         if (remaining == 0) return error.UnsupportedSignature;
         remaining -= 1;
-        const decl = p.decls.get(try p.declName(ref)) orelse return error.UnsupportedSignature;
+        const name = try p.declName(ref);
+        const decl = p.decls.get(name) orelse return error.UnsupportedSignature;
         try p.checkDecl(decl);
         if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.UnsupportedSignature;
+        if (p.records.contains(name)) {
+            if (passing != .read_only and passing != .writable) return error.UnsupportedSignature;
+            return .{ .record = try p.externRecord(name) };
+        }
         const body = decl.value_body orelse return error.UnsupportedSignature;
         ref = try p.result(body);
         if (body.len != 1 and !(body.len == 2 and ref == body[0].toRef())) return error.UnsupportedSignature;
     }
-    if (ref != operand) _ = try intType(ref);
-    return ref;
+    if (passing == .value) if (floatWidth(ref)) |width| return .{ .scalar = .{ .float = width } };
+    return .{ .scalar = .{ .integer = try intType(ref) } };
 }
 
 pub fn resolveFunction(p: *const Program, decl: Decl, instance: []const Argument, expansion: ?Zir.FnInfo, resolver: anytype) !Function {
@@ -1244,7 +1268,11 @@ pub fn resolveFunction(p: *const Program, decl: Decl, instance: []const Argument
     const info = expansion orelse if (external) p.zir.getFnInfo(try p.externPrototype(decl)) else blk: {
         if (p.tree.nodeTag(decl.src_node) != .fn_decl) return error.ExpectedFunction;
         const func = (try p.result(decl.value_body.?)).toIndex() orelse return error.ExpectedFunction;
-        if (!generic.isRegular(p.zir, func)) return error.UnsupportedSignature;
+        if (!generic.isRegular(p.zir, func)) {
+            if (decl.linkage != .@"export" or p.tag(func) != .func_fancy) return error.UnsupportedSignature;
+            try p.checkCPrototype(decl, func);
+            break :blk p.zir.getFnInfo(func);
+        }
         const info = p.zir.getFnInfo(func);
         if (instance.len == 0 and p.tag(func) == .func_fancy) {
             if (!generic.isNoInline(p.zir, func)) return error.UnsupportedSignature;
@@ -1297,9 +1325,13 @@ fn functionResult(p: *const Program, decl: Decl, info: Zir.FnInfo) !Result {
     // AstGen emits a type instruction and a break for ?T and non-builtin integers.
     const body = info.ret_ty_body;
     const result_ref = if (body.len == 2 and try p.result(body) == body[0].toRef()) body[0].toRef() else info.ret_ty_ref;
+    if (decl.linkage == .@"extern") {
+        if (result_ref == .void_type) return .plain_void;
+        return .{ .scalar = (try p.externType(result_ref, .value)).scalar };
+    }
     const plain = if (info.inferred_error_set) null else try p.privateResult(result_ref);
     return if (plain) |scalar| blk: {
-        if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
+        if ((decl.linkage != .normal and scalar != .float) or info.ret_ty_is_generic) return error.UnsupportedSignature;
         break :blk .{ .scalar = scalar };
     } else if (body.len == 2 and result_ref == body[0].toRef() and p.tag(body[0]) == .decl_val) blk: {
         if (decl.linkage != .normal or info.inferred_error_set or info.ret_ty_is_generic) return error.UnsupportedSignature;
@@ -1318,7 +1350,7 @@ fn functionResult(p: *const Program, decl: Decl, info: Zir.FnInfo) !Result {
         break :blk try Result.errorScalar(try p.typeValue(ty.payload).scalar(), set);
     } else switch (info.ret_ty_ref) {
         .void_type => .plain_void,
-        else => |ref| .{ .scalar = try Scalar.fromRef(if (decl.linkage == .@"extern") try p.externType(ref) else ref) },
+        else => |ref| .{ .scalar = try Scalar.fromRef(ref) },
     };
 }
 
@@ -1327,7 +1359,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
     var noalias_bits = bits;
     const params = info.param_body[0..info.total_params_len];
     var sig: Signature = .init(info.total_params_len, try p.functionResult(decl, info), &.{});
-    if (external and sig.result == .scalar and sig.result.scalar != .integer) return error.UnsupportedSignature;
+    sig.floats.result = decl.linkage != .normal and sig.result == .scalar and sig.result.scalar == .float;
     var slots: usize = 0;
     for (params, 0..) |param, index| {
         if (p.tag(param) != .param) return error.UnsupportedSignature;
@@ -1350,13 +1382,15 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
             if (passing.isSlice()) slots += 1;
             ref = ptr.elem;
         }
-        if (external) ref = try p.externType(ref);
         slots += 1;
         if (slots > ir.max_arguments) return error.UnsupportedSignature;
-        const elem: Element = if (passing == .read_only or passing == .writable or passing.isMutableSlice())
+        if (decl.linkage != .normal and (passing.isSlice() or passing.isMany())) return error.UnsupportedSignature;
+        const elem: Element = if (external)
+            try p.externType(ref, passing)
+        else if (passing == .read_only or passing == .writable or passing.isMutableSlice())
             .{ .scalar = .{ .integer = try intType(ref) } }
         else if (try p.privateScalar(ref)) |scalar| blk: {
-            if (passing != .value or decl.linkage != .normal) return error.UnsupportedSignature;
+            if (passing != .value or (decl.linkage != .normal and scalar != .float)) return error.UnsupportedSignature;
             break :blk .{ .scalar = scalar };
         } else p.element(ref) catch |err| blk: {
             if (@TypeOf(resolver) == @TypeOf(null) or passing != .value or decl.linkage != .normal) return err;
@@ -1364,8 +1398,8 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
             if (p.tag(i) != .decl_val and p.tag(i) != .field_ptr_load) return err;
             break :blk .{ .scalar = .{ .integer = try resolver.resolve(index, ref) } };
         };
-        if (decl.linkage != .normal and (passing.isSlice() or passing.isMany() or elem == .record)) return error.UnsupportedSignature;
-        if (external and elem.scalar != .integer) return error.UnsupportedSignature;
+        if (decl.linkage == .@"export" and elem == .record) return error.UnsupportedSignature;
+        if (decl.linkage != .normal and elem == .scalar and elem.scalar == .float) sig.floats.args.set(index);
         sig.passing[index] = passing;
         sig.aggregate_info[index] = .{ .record = if (elem == .record) elem.record else null };
         if (elem == .scalar) sig.scalars[index] = elem.scalar;

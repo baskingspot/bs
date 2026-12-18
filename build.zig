@@ -189,6 +189,7 @@ pub fn build(b: *std.Build) void {
     bs2.addImport("memory", memory);
     bs2.addImport("ir", ir);
     _ = domains.add("codegen/aarch64");
+    bs2.addImport("sysv_amd64", domains.add("codegen/sysv_amd64"));
     bs2.addImport("x86_64", domains.add("codegen/x86_64"));
     bs2.addImport("scheduler", domains.add("session/scheduler"));
 
@@ -321,14 +322,25 @@ pub fn build(b: *std.Build) void {
             build_test.dependOn(&bad.step);
         }
         _ = project.add("caller.zig",
+            \\const api = @import("api");
             \\extern fn offset() u8;
+            \\export fn scale(x: f64, n: u32, y: f32) f64 { return x * @as(f64, @floatFromInt(n)) + y; }
             \\export fn main() u8 {
+            \\    var row = api.Row{ .tag = 171, .delta = -123456 };
+            \\    if (api.update(&row, 1.5, @sizeOf(api.Row), @alignOf(api.Row), -0.25, @offsetOf(api.Row, "count")) != 4.25) return 1;
+            \\    if (row.count != 45678) return 2;
             \\    var x: u8 = 1;
-            \\    const seen = @import("api").base(offset(), &x, &x);
+            \\    const seen = api.base(offset(), &x, &x);
             \\    return if (x == 3) seen else 0;
             \\}
         );
-        _ = project.add("api.h", "typedef unsigned char Byte; Byte base(Byte delta, const Byte *src, Byte *dst);\n");
+        _ = project.add("api.h",
+            \\typedef unsigned char Byte;
+            \\Byte base(Byte delta, const Byte *src, Byte *dst);
+            \\typedef struct Row { unsigned char tag; int delta; unsigned short count; } Row;
+            \\typedef double Amount;
+            \\Amount update(Row *, float, unsigned long, unsigned long, Amount, unsigned long);
+        );
         _ = project.add("delta.h", "#define BASE 31\n");
         _ = project.add("include/base.h", "#error expected the object's header first\n");
         _ = project.add("base.c",
@@ -338,6 +350,13 @@ pub fn build(b: *std.Build) void {
             \\#error wrong flags for base.c
             \\#endif
             \\unsigned char adjust(void);
+            \\double scale(double, unsigned, float);
+            \\Amount update(Row *r, float x, unsigned long size, unsigned long alignment, Amount y, unsigned long count) {
+            \\    if (sizeof(Row) != size || _Alignof(Row) != alignment || __builtin_offsetof(Row, count) != count) return 0;
+            \\    if (r->tag != 171 || r->delta != -123456 || r->count != 0) return 0;
+            \\    r->count = 45678;
+            \\    return scale(x, 3, y);
+            \\}
             \\Byte base(Byte delta, const Byte *src, Byte *dst) {
             \\    *dst = delta;
             \\    return BASE + EXTRA + adjust() + *src;
