@@ -117,24 +117,19 @@ pub fn returnType(zir: Zir, info: Zir.FnInfo) error{UnsupportedSignature}!?Retur
     if (info.inferred_error_set and body.len == 0) return .{ .error_set = .none, .payload = info.ret_ty_ref };
     if (body.len == 0) return null;
 
-    // [decl_val or error_set_decl], [int_type, ptr_type or decl_val], [error_union_type], break_inline.
-    if (body.len < 2 or body.len > 4) return error.UnsupportedSignature;
+    // An optional slice adds an optional_type after the payload pointer.
+    if (body.len < 2 or body.len > 5) return error.UnsupportedSignature;
     const ty = body[body.len - 2];
     const end = zir.instructions.get(@backingInt(body[body.len - 1]));
     if (end.tag != .break_inline or end.data.@"break".operand != ty.toRef()) return error.UnsupportedSignature;
     const union_type = zir.instructions.get(@backingInt(ty));
     if (info.inferred_error_set) {
-        if (body.len != 2 or (union_type.tag != .int_type and union_type.tag != .ptr_type and union_type.tag != .decl_val)) return error.UnsupportedSignature;
+        if ((try beforePayload(zir, body[0 .. body.len - 1], ty.toRef())).len != 0) return error.UnsupportedSignature;
         return .{ .error_set = .none, .payload = ty.toRef() };
     }
     if (union_type.tag != .error_union_type) return error.UnsupportedSignature;
     const bin = zir.extraData(Inst.Bin, union_type.data.pl_node.payload_index).data;
-    var prefix = body[0 .. body.len - 2];
-    if (bin.rhs.toIndex()) |payload| {
-        const tag = zir.instructions.items(.tag)[@backingInt(payload)];
-        if (prefix.len == 0 or prefix[prefix.len - 1] != payload or (tag != .int_type and tag != .ptr_type and tag != .decl_val)) return error.UnsupportedSignature;
-        prefix = prefix[0 .. prefix.len - 1];
-    }
+    const prefix = try beforePayload(zir, body[0 .. body.len - 2], bin.rhs);
     if (prefix.len == 0) {
         if (bin.lhs != .anyerror_type) return error.UnsupportedSignature;
     } else {
@@ -143,6 +138,23 @@ pub fn returnType(zir: Zir, info: Zir.FnInfo) error{UnsupportedSignature}!?Retur
         if (bin.lhs != body[0].toRef() or (set != .decl_val and set != .error_set_decl)) return error.UnsupportedSignature;
     }
     return .{ .error_set = bin.lhs, .payload = bin.rhs };
+}
+
+fn beforePayload(zir: Zir, body: []const Inst.Index, ref: Inst.Ref) error{UnsupportedSignature}![]const Inst.Index {
+    const payload = ref.toIndex() orelse return body;
+    if (body.len == 0 or body[body.len - 1] != payload) return error.UnsupportedSignature;
+    const ty = zir.instructions.get(@backingInt(payload));
+    const prefix = body[0 .. body.len - 1];
+    switch (ty.tag) {
+        .int_type, .ptr_type, .decl_val => return prefix,
+        .optional_type => {
+            if (prefix.len == 0) return error.UnsupportedSignature;
+            const ptr = prefix[prefix.len - 1];
+            if (ty.data.un_node.operand != ptr.toRef() or zir.instructions.items(.tag)[@backingInt(ptr)] != .ptr_type) return error.UnsupportedSignature;
+            return prefix[0 .. prefix.len - 1];
+        },
+        else => return error.UnsupportedSignature,
+    }
 }
 
 /// A stored call result can have the same ZIR ref as the original call.

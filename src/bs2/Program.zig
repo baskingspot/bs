@@ -874,7 +874,7 @@ pub const Result = union(enum) {
     plain_void,
     error_void: ?ErrorSet,
     error_scalar: struct { payload: Scalar, errors: ?ErrorSet },
-    error_slice: struct { payload: Slice, errors: ?ErrorSet },
+    error_slice: struct { payload: Slice, errors: ?ErrorSet, optional: bool = false },
     error_record: struct { payload: *const Record, errors: ?ErrorSet },
 
     pub const Slice = struct { elem: Element, passing: pointer.Passing, alignment: ?std.mem.Alignment = null };
@@ -890,6 +890,10 @@ pub const Result = union(enum) {
             .error_record => |ty| ty.payload,
             else => null,
         };
+    }
+
+    pub fn hasOptionalSlice(r: Result) bool {
+        return r == .optional_slice or (r == .error_slice and r.error_slice.optional);
     }
 
     pub fn slicePayload(r: Result) ?Slice {
@@ -925,6 +929,7 @@ pub const Result = union(enum) {
         if (a.recordPayload()) |record| if (!record.same(b.recordPayload().?)) return false;
         if (a.slicePayload()) |x| {
             const y = b.slicePayload().?;
+            if (a.hasOptionalSlice() != b.hasOptionalSlice()) return false;
             if (x.passing != y.passing or x.alignment != y.alignment or !x.elem.same(y.elem)) return false;
         }
         if (a == .error_scalar and !std.meta.eql(a.error_scalar.payload, b.error_scalar.payload)) return false;
@@ -1902,7 +1907,7 @@ pub const Signature = struct {
             sig.result = switch (spec.wrapper) {
                 .plain => .{ .slice = slice },
                 .optional => if (spec.result.slice.parameter == null) .{ .optional_slice = slice } else return error.UnsupportedSignature,
-                .fallible => return error.UnsupportedSignature,
+                .fallible => .{ .error_slice = .{ .payload = slice, .errors = set, .optional = spec.optional_payload } },
             };
             return;
         }
@@ -2206,17 +2211,17 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         const array = try generic.fixedArray(p.zir, body[0 .. body.len - 1], try p.result(body), &.{}) orelse return error.UnsupportedSignature;
         return .{ .array = try Signature.fixedArray(&.{}, p, array) };
     }
-    if (body.len == 2 or body.len == 3) {
+    if (!info.inferred_error_set and (body.len == 2 or body.len == 3)) {
         const last = body[body.len - 2];
         if (p.tag(last) == .ptr_type and p.data(last).ptr_type.flags.has_align and try p.result(body) == last.toRef()) {
-            if (decl.linkage != .normal or info.inferred_error_set or info.ret_ty_is_generic) return error.UnsupportedSignature;
+            if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
             const ptr = try pointer.aligned(&p.zir, p.data(last).ptr_type);
             if (ptr.size != .slice or (body.len == 3 and ptr.alignment != body[0].toRef())) return error.UnsupportedSignature;
             return .fromSlice(try ptr.resolve(try pointer.byteAlignment(try p.integer(ptr.alignment))));
         }
         if (p.tag(last) == .optional_type and try p.result(body) == last.toRef()) {
             if (try p.optionalSlice(last.toRef())) |slice| {
-                if (decl.linkage != .normal or info.inferred_error_set or info.ret_ty_is_generic) return error.UnsupportedSignature;
+                if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
                 if (body.len == 3 and p.data(last).un_node.operand != body[0].toRef()) return error.UnsupportedSignature;
                 return .{ .optional_slice = slice };
             }
@@ -2248,6 +2253,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if (decl.linkage != .normal) return error.UnsupportedSignature;
         const set = try p.errorSet(ty.error_set);
         if (ty.payload == .void_type) break :blk .{ .error_void = set };
+        if (try p.optionalSlice(ty.payload)) |slice| break :blk .{ .error_slice = .{ .payload = slice, .errors = set, .optional = true } };
         if (try p.resultRecord(ty.payload, resolver, context)) |record| break :blk .{ .error_record = .{ .payload = record, .errors = set } };
         if (try pointer.decode(&p.zir, ty.payload)) |ptr| {
             if (!ptr.passing.isSlice()) return error.UnsupportedSignature;
@@ -2718,6 +2724,7 @@ pub const LoopUpdates = struct {
     condition_ref: Inst.Ref,
     produces_value: bool,
     fallback: ?Inst.Ref,
+    poll: ?iteration.ErrorLoop = null,
 };
 
 pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, baseline: Ast.Node.Index, produces_value: bool) !LoopUpdates {
@@ -2733,11 +2740,14 @@ pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, basel
     const stmts = p.tree.blockStatements(&buf, expr) orelse &.{expr};
     const body = p.blockBody(i);
     if (body.len != 2 or p.tag(body[0]) != block_tag or p.tag(body[1]) != repeat_tag) return error.UnsupportedBody;
-    const cond = try p.conditional(body[0]);
-    if (loop.payload_token != null and p.tag(cond.condition.toIndex() orelse return error.UnsupportedBody) != .is_non_null) return error.UnsupportedBody;
+    var cond = try p.conditional(body[0]);
+    const poll = if (loop.error_token != null) try iteration.errorLoop(p.tree, p.zir, loop, cond.condition, &cond.yes, cond.no) else null;
+    if (poll == null and loop.payload_token != null and p.tag(cond.condition.toIndex() orelse return error.UnsupportedBody) != .is_non_null) return error.UnsupportedBody;
     if (p.tag(cond.yes[0]) != block_tag or try p.exitTarget(cond.no[cond.no.len - 1], exit_tag) != i) return error.UnsupportedBody;
-    const fallback = if (loop.ast.else_expr != .none) try p.result(cond.no) else null;
-    if (produces_value) {
+    const fallback = if (poll == null and loop.ast.else_expr != .none) try p.result(cond.no) else null;
+    if (poll != null) {
+        if (produces_value) return error.UnsupportedBody;
+    } else if (produces_value) {
         // With an explicit result type AstGen can coerce even the implicit
         // void on this unreachable edge. Only the breaks supply values.
         if (fallback == null and cond.condition != .bool_true) return error.UnsupportedBody;
@@ -2758,7 +2768,7 @@ pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, basel
     const scope: iteration.Scope = if (unroll) .inline_body else .{ .runtime_body = baseline };
     try iteration.validateStatements(p.tree, p.zir, parts[0], stmts[0 .. stmts.len - @intFromBool(terminal)], scope);
     try iteration.validateStatements(p.tree, p.zir, parts[1], if (cont) |step| &.{step} else &.{}, .step);
-    return .{ .block = i, .condition_ref = cond.condition, .parts = parts, .continue_block = cond.yes[0], .ends_break = ends_break, .produces_value = produces_value, .fallback = fallback };
+    return .{ .block = i, .condition_ref = cond.condition, .parts = parts, .continue_block = cond.yes[0], .ends_break = ends_break, .produces_value = produces_value, .fallback = fallback, .poll = poll };
 }
 
 pub fn conditional(p: *const Program, i: Inst.Index) !struct { condition: Inst.Ref, yes: []const Inst.Index, no: []const Inst.Index } {

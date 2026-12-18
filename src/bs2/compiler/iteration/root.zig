@@ -140,6 +140,32 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
 
 pub const Scope = union(enum) { runtime_body: Node, inline_body, step };
 
+pub const ErrorLoop = struct {
+    call: Inst.Index,
+    payload: Inst.Ref,
+    code: Inst.Ref,
+    handler: []const Inst.Index,
+};
+
+/// Both projections must belong to the same poll. Leave the ordinary
+/// continue block and step for the shared while decoder.
+pub fn errorLoop(tree: Ast, zir: Zir, loop: Ast.full.While, condition: Inst.Ref, yes: *[]const Inst.Index, no: []const Inst.Index) !ErrorLoop {
+    const z: Reader = .{ .zir = zir };
+    const check = condition.toIndex() orelse return error.UnsupportedBody;
+    if (z.tag(check) != .is_non_err or yes.len < 2 or no.len < 2) return error.UnsupportedBody;
+    const source = z.data(check).un_node.operand;
+    const payload = yes.*[0];
+    const code = no[0];
+    if (z.tag(payload) != .err_union_payload_unsafe or z.data(payload).un_node.operand != source or
+        z.tag(code) != .err_union_code or z.data(code).un_node.operand != source) return error.UnsupportedBody;
+    const name = loop.payload_token orelse return error.UnsupportedBody;
+    const start = if (std.mem.eql(u8, tree.tokenSlice(name), "_")) 1 else try z.afterCapture(yes.*, 1, payload.toRef());
+    const handler = if (std.mem.eql(u8, tree.tokenSlice(loop.error_token.?), "_")) 1 else try z.afterCapture(no, 1, code.toRef());
+    if (start == yes.len or handler == no.len) return error.UnsupportedBody;
+    yes.* = yes.*[start..];
+    return .{ .call = source.toIndex() orelse return error.UnsupportedBody, .payload = payload.toRef(), .code = code.toRef(), .handler = no[handler..] };
+}
+
 pub fn isCounter(zir: Zir, store: Inst.Bin) bool {
     const z: Reader = .{ .zir = zir };
     const alloc = store.lhs.toIndex() orelse return false;

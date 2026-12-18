@@ -84,6 +84,7 @@ pub const Signature = struct {
     result: Type,
     wrapper: enum { plain, fallible, optional },
     error_set: Inst.Ref,
+    optional_payload: bool,
 };
 
 pub const Error = error{UnsupportedSignature};
@@ -192,11 +193,12 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
     errdefer site.* = .result;
     const body = info.ret_ty_body;
     // Account for all work before the wrapper, including @TypeOf's block.
-    if (!info.inferred_error_set and body.len >= 2) wrapped: {
+    if (body.len >= 2) wrapped: {
         const index = body[body.len - 2];
         const inst = zir.instructions.get(@backingInt(index));
         if (inst.tag != .optional_type and inst.tag != .error_union_type) break :wrapped;
         if (try operand(zir, func, body[body.len - 1]) != index.toRef()) return error.UnsupportedSignature;
+        if (info.inferred_error_set) return fallibleResult(zir, body[0 .. body.len - 1], index.toRef(), .none, params, buf[0..params.len]);
         var payload = body[0 .. body.len - 2];
         if (inst.tag == .optional_type) return .{
             .params = buf[0..params.len],
@@ -206,6 +208,7 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
                 try typeExpr(zir, payload, inst.data.un_node.operand, params),
             .wrapper = .optional,
             .error_set = .none,
+            .optional_payload = false,
         };
         const bin = zir.extraData(Inst.Bin, inst.data.pl_node.payload_index).data;
         if (bin.lhs != .anyerror_type) {
@@ -214,12 +217,7 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
             if (tag != .decl_val and tag != .error_set_decl) return error.UnsupportedSignature;
             payload = payload[1..];
         }
-        return .{
-            .params = buf[0..params.len],
-            .result = try typeExpr(zir, payload, bin.rhs, params),
-            .wrapper = .fallible,
-            .error_set = bin.lhs,
-        };
+        return fallibleResult(zir, payload, bin.rhs, bin.lhs, params, buf[0..params.len]);
     }
     const result: Type = result: {
         if (body.len == 0) break :result try direct(info.ret_ty_ref, params);
@@ -235,7 +233,21 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
         .result = result,
         .wrapper = if (info.inferred_error_set) .fallible else .plain,
         .error_set = .none,
+        .optional_payload = false,
     };
+}
+
+fn fallibleResult(zir: Zir, body: []const Inst.Index, ref: Inst.Ref, set: Inst.Ref, params: []const Inst.Index, args: []const Parameter) Error!Signature {
+    const optional = body.len != 0 and zir.instructions.items(.tag)[@backingInt(body[body.len - 1])] == .optional_type;
+    const result = if (optional) blk: {
+        const last = body[body.len - 1];
+        if (ref != last.toRef()) return error.UnsupportedSignature;
+        const child = zir.instructions.items(.data)[@backingInt(last)].un_node.operand;
+        const ty = try typeExpr(zir, body[0 .. body.len - 1], child, params);
+        if (ty != .slice) return error.UnsupportedSignature;
+        break :blk ty;
+    } else try typeExpr(zir, body, ref, params);
+    return .{ .params = args, .result = result, .wrapper = .fallible, .error_set = set, .optional_payload = optional };
 }
 
 pub const Call = struct {

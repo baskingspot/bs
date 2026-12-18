@@ -187,7 +187,7 @@ pub fn directExit(zir: Zir, body: []const Inst.Index, tag: Inst.Tag) ?Inst.Index
     return last;
 }
 
-pub const Mode = enum { expression, literal_expression, returns, statement };
+pub const Mode = enum { expression, literal_expression, returns, statement, catch_return };
 
 pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, labels: anytype, mode: Mode) !Switch {
     const named = @TypeOf(labels) != @TypeOf(null) and @TypeOf(labels).named;
@@ -199,30 +199,31 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
     if (count > max_items) return error.ExpressionTooDeep;
     if (named and block.anyRanges()) return error.UnsupportedExpression;
     var reader: Reader = .{ .zir = zir, .target = i, .offset = block.end, .mode = mode };
+    const catching = tag == .switch_block_err_union;
+    const residual = catching and block.else_case != null and block.else_case.?.capture == .by_val;
     const other: ?Arm = if (block.else_case) |fallback| blk: {
-        if (fallback.capture != .none and !(mode == .literal_expression and fallback.capture == .by_val)) return error.UnsupportedExpression;
+        if (!residual and fallback.capture != .none and !(mode == .literal_expression and fallback.capture == .by_val)) return error.UnsupportedExpression;
         if (fallback.is_inline or fallback.has_tag_capture) return error.UnsupportedExpression;
+        if (residual) break :blk try reader.forward(fallback.body, .@"else", block);
         if (!named and mode == .expression) if (errorFallback(zir, block)) |ret| break :blk .{ .body = fallback.body, .result = ret.toRef(), .index = .@"else" };
         break :blk try reader.arm(fallback.body, .@"else");
     } else if (named) null else return error.UnsupportedExpression;
-    const cases = try arena.alloc(Case, block.prong_infos.len);
-    const ranges = try arena.alloc(Range, count);
+    // Only forwarded groups need one exit per name. A residual capture
+    // additionally needs space for every unmentioned member of a closed set.
+    const capacity = if (named and residual) @max(count, labels.count() orelse return error.UnsupportedExpression) else count;
+    if (capacity > max_items) return error.ExpressionTooDeep;
+    const storage = try arena.alloc(Case, if (catching) capacity else block.prong_infos.len);
+    const ranges = try arena.alloc(Range, capacity);
+    var n_cases: usize = 0;
     var used: usize = 0;
     var it = block.iterateCases();
-    for (cases) |*case| {
-        const c = it.next().?;
+    while (it.next()) |c| {
         const info = c.prong_info;
-        const capture = mode == .returns and tag == .switch_block_err_union and info.capture == .by_val;
+        const capture = catching and info.capture == .by_val;
         if (info.capture != .none and !capture and !(mode == .literal_expression and info.capture == .by_val)) return error.UnsupportedExpression;
         if (info.is_inline or info.has_tag_capture) return error.UnsupportedExpression;
-        var arm = try reader.arm(reader.take(info.body_len), c.index);
-        if (capture) {
-            if (c.item_infos.len != 1 or arm.result != (block.payload_capture_placeholder.unwrap() orelse i).toRef()) return error.UnsupportedExpression;
-            arm.forwarded_error = switch (c.item_infos[0].unwrap()) {
-                .error_value => |name| zir.nullTerminatedString(name),
-                else => return error.UnsupportedExpression,
-            };
-        }
+        const raw = reader.take(info.body_len);
+        const arm = if (capture) try reader.forward(raw, c.index, block) else try reader.arm(raw, c.index);
         const items = ranges[used..][0 .. c.item_infos.len + c.range_infos.len];
         // The payload follows the arm with all singletons, then endpoint pairs.
         for (c.item_infos, 0..) |item, n| {
@@ -251,20 +252,45 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
             }
             used += 1;
         }
-        case.* = .{ .ranges = items, .arm = arm };
+        if (named and capture) {
+            for (items, 0..) |item, n| {
+                storage[n_cases] = .{ .ranges = items[n..][0..1], .arm = arm };
+                storage[n_cases].arm.forwarded_error = labels.errorNames()[@intCast(item.first - 1)];
+                n_cases += 1;
+            }
+        } else {
+            storage[n_cases] = .{ .ranges = items, .arm = arm };
+            n_cases += 1;
+        }
     }
     if (named) {
-        // All labels are distinct members. Only after proving coverage can
-        // the final arm serve as the default without a redundant comparison.
         if (used == labels.count()) {
-            if (other != null) return error.UnreachableElse;
-            if (cases.len == 0) return error.UnsupportedExpression;
-            const last = cases.len - 1;
-            return .{ .operand = block.main_operand, .cases = cases[0..last], .fallback = cases[last].arm, .ranges = ranges };
+            // Zig permits a simple noreturn else on an exhausted error set.
+            if (other != null and !(catching and block.else_case.?.is_simple_noreturn)) return error.UnreachableElse;
+        } else if (other == null) {
+            return error.MissingSwitchCase;
+        } else if (residual) {
+            // Codes start at one and are private to the expanded call.
+            // Return names, never these codes, to the enclosing catch.
+            var seen: std.bit_set.Static(256) = .empty;
+            for (ranges[0..used]) |range| seen.set(@intCast(range.first));
+            for (labels.errorNames(), 1..) |name, code| {
+                if (seen.isSet(code)) continue;
+                ranges[used] = .{ .first = code, .last = code };
+                storage[n_cases] = .{ .ranges = ranges[used..][0..1], .arm = other.? };
+                storage[n_cases].arm.forwarded_error = name;
+                used += 1;
+                n_cases += 1;
+            }
         }
-        if (other == null) return error.MissingSwitchCase;
+        // Only after proving coverage can the last arm serve as the default.
+        if (used == labels.count()) {
+            if (n_cases == 0) return error.UnsupportedExpression;
+            const last = n_cases - 1;
+            return .{ .operand = block.main_operand, .cases = storage[0..last], .fallback = storage[last].arm, .ranges = ranges };
+        }
     }
-    return .{ .operand = block.main_operand, .cases = cases, .fallback = other.?, .ranges = ranges };
+    return .{ .operand = block.main_operand, .cases = storage[0..n_cases], .fallback = other.?, .ranges = ranges };
 }
 
 const Reader = struct {
@@ -286,6 +312,12 @@ const Reader = struct {
         const br = end.data.@"break";
         if (r.zir.extraData(Inst.Break, br.payload_index).data.block_inst != r.target) return error.UnsupportedExpression;
         return br.operand;
+    }
+
+    fn forward(r: Reader, body: []const Inst.Index, index: Zir.UnwrappedSwitchBlock.Case.Index, block: Zir.UnwrappedSwitchBlock) !Arm {
+        const a = try r.arm(body, index);
+        if (a.result != (block.payload_capture_placeholder.unwrap() orelse r.target).toRef()) return error.UnsupportedExpression;
+        return a;
     }
 
     fn arm(r: Reader, raw: []const Inst.Index, index: Zir.UnwrappedSwitchBlock.Case.Index) !Arm {
@@ -317,9 +349,19 @@ const Reader = struct {
             if (r.zir.instructions.items(.tag)[@backingInt(last)] == .compile_error)
                 return .{ .body = body, .result = last.toRef(), .index = index };
         }
-        const value = if (r.mode == .returns) blk: {
+        const exits = r.mode == .returns or r.mode == .catch_return;
+        const catching = r.zir.instructions.items(.tag)[@backingInt(r.target)] == .switch_block_err_union;
+        const value = if (exits) blk: {
             if (body.len == 0) return error.UnsupportedBody;
             const end = r.zir.instructions.get(@backingInt(body[body.len - 1]));
+            if (end.tag == .@"break" and r.mode == .catch_return) break :blk try r.result(body, .@"break");
+            if (end.tag == .condbr and catching) {
+                const test_ref = r.zir.extraData(Inst.CondBr, end.data.pl_node.payload_index).data.condition;
+                if (body.len < 2 or test_ref != body[body.len - 2].toRef()) return error.UnsupportedBody;
+                const test_inst = r.zir.instructions.get(@backingInt(body[body.len - 2]));
+                if (test_inst.tag != .ret_is_non_err) return error.UnsupportedBody;
+                break :blk test_inst.data.un_node.operand;
+            }
             if (end.tag == .@"break" and try r.result(body, .@"break") == .void_value)
                 return .{ .body = body, .result = .void_value, .index = index };
             if (end.tag == .ret_err_value) break :blk body[body.len - 1].toRef();
@@ -330,7 +372,8 @@ const Reader = struct {
         // Sema follows the result ref. Never let it skip an independent
         // statement, a nested block or a store through a result pointer.
         for (body[0 .. body.len - 1], 1..) |i, next| switch (r.zir.instructions.items(.tag)[@backingInt(i)]) {
-            .save_err_ret_index, .restore_err_ret_index_unconditional, .restore_err_ret_index_fn_entry => if (r.mode != .returns) return error.UnsupportedExpression,
+            .save_err_ret_index, .restore_err_ret_index_unconditional, .restore_err_ret_index_fn_entry => if (!exits) return error.UnsupportedExpression,
+            .@"defer", .ret_is_non_err => if (!catching or !exits) return error.UnsupportedExpression,
             .call => {
                 const payload = r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index;
                 if (r.zir.extraData(Inst.Call, payload).data.flags.ensure_result_used) return error.UnsupportedExpression;
@@ -452,7 +495,7 @@ const Fixture = struct {
         const zir = try frontend.AstGen.generate(arena, tree);
         try testing.expect(!zir.hasCompileErrors());
         for (zir.instructions.items(.tag), 0..) |tag, n| {
-            if (tag == .switch_block or tag == .switch_block_ref) return .{ .zir = zir, .index = @fromBackingInt(@intCast(n)) };
+            if (tag == .switch_block or tag == .switch_block_ref or tag == .switch_block_err_union) return .{ .zir = zir, .index = @fromBackingInt(@intCast(n)) };
         }
         return error.MissingSwitch;
     }
@@ -473,6 +516,55 @@ const Fixture = struct {
         return inst.data;
     }
 };
+
+test "catch switch partitions private codes before choosing a default" {
+    const Labels = struct {
+        const Self = @This();
+        const named = true;
+        names: []const []const u8,
+
+        fn count(l: Self) ?usize {
+            return l.names.len;
+        }
+        fn errorNames(l: Self) []const []const u8 {
+            return l.names;
+        }
+        fn errorValue(l: Self, name: []const u8) !i128 {
+            for (l.names, 1..) |key, code| if (std.mem.eql(u8, key, name)) return code;
+            return error.TypeMismatch;
+        }
+        fn member(_: Self, _: []const u8) !i128 {
+            return error.TypeMismatch;
+        }
+        fn qualified(_: Self, _: Inst.Ref) !i128 {
+            return error.TypeMismatch;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const head = "fn get() !u8 { return 0; } fn f() !u8 { return get() catch |e| switch (e) { error.A => 7, ";
+    const tail = " }; }";
+    const labels: Labels = .{ .names = &.{ "C", "A", "B" } };
+    const f = try Fixture.init(a, head ++ "else => |x| return x" ++ tail);
+    const sw = try decodeCases(a, f.zir, f.index, 3, labels, .catch_return);
+    try testing.expectEqual(2, sw.cases.len);
+    try testing.expectEqual(2, sw.cases[0].ranges[0].first);
+    try testing.expectEqual(null, sw.cases[0].arm.forwarded_error);
+    try testing.expectEqual(1, sw.cases[1].ranges[0].first);
+    try testing.expectEqualStrings("C", sw.cases[1].arm.forwarded_error.?);
+    try testing.expectEqualStrings("B", sw.fallback.forwarded_error.?);
+    try testing.expectError(error.ExpressionTooDeep, decodeCases(a, f.zir, f.index, 2, labels, .catch_return));
+    const single: Labels = .{ .names = &.{"A"} };
+    const exhausted = try decodeCases(a, f.zir, f.index, 3, single, .catch_return);
+    try testing.expectEqual(null, exhausted.fallback.forwarded_error);
+    const redundant = try Fixture.init(a, head ++ "else => 8" ++ tail);
+    try testing.expectError(error.UnreachableElse, decodeCases(a, redundant.zir, redundant.index, 3, single, .catch_return));
+    const missing = try Fixture.init(a, head ++ tail);
+    try testing.expectError(error.MissingSwitchCase, decodeCases(a, missing.zir, missing.index, 3, labels, .catch_return));
+    const duplicate = try Fixture.init(a, head ++ "error.A => 8, else => |x| return x" ++ tail);
+    try testing.expectError(error.DuplicateSwitchValue, decodeCases(a, duplicate.zir, duplicate.index, 3, labels, .catch_return));
+}
 
 test "type switch checks duplicate and computed labels after a match" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

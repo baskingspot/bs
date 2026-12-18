@@ -4,9 +4,55 @@ const testing = std.testing;
 const gpa = testing.allocator;
 
 const ir = @import("ir");
+const memory = @import("memory");
 
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
+
+test "error while polls once per step and only handles exhaustion" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try s.begin(
+        \\var calls: u8 = 0;
+        \\fn next(limit: u8, kind: u8) error{Done, Short}!u8 {
+        \\    const i = calls;
+        \\    calls += 1;
+        \\    if (i < limit) return i;
+        \\    if (kind == 0) return error.Done;
+        \\    return error.Short;
+        \\}
+        \\export fn probe(limit: u8, stop: u8, kind: u8) u16 {
+        \\    calls = 0;
+        \\    var sum: u16 = 0;
+        \\    while (next(limit, kind)) |v| : (sum += 10) {
+        \\        if (v == stop) break;
+        \\        if (v == 2) continue;
+        \\        sum += v;
+        \\    } else |err| switch (err) {
+        \\        error.Done => sum += 100,
+        \\        error.Short => sum += 200,
+        \\    }
+        \\    return sum + calls;
+        \\}
+        \\export fn start() u8 { return @truncate(probe(4, 5, 0)); }
+    , "start");
+    var frames: [2]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    var cells: [32]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "probe", &mem);
+    for (0..7) |limit| for (0..8) |stop| for (0..2) |kind| {
+        const steps = @min(limit, stop);
+        var expected = 11 * steps + 1;
+        for (0..steps) |i| if (i != 2) {
+            expected += i;
+        };
+        if (limit <= stop) expected += 100 * (kind + 1);
+        try testing.expectEqual(expected, try graph.execute(&.{ limit, stop, kind }, &frames, &scratch, .{ .blocks = 256 }, &mem));
+    };
+}
 
 test "unbraced try guards preserve C integer types and propagate only taken errors" {
     var s = Session.init(gpa);
@@ -418,6 +464,60 @@ test "catch unreachable traps only on a demanded error and retains the payload w
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "export fn main() u8 { read(1) catch unreachable; return 0; }", "main"));
 }
 
+test "statement catch returns after polling generic optional slices and unwinding" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\var calls: u8 = 0;
+        \\var cleaned: u8 = 0;
+        \\fn finish() void { cleaned += 1; }
+        \\fn read(comptime T: type, b: []T) error{Done, Bad}![]T {
+        \\    calls += 1;
+        \\    if (calls == 3) return error.Done;
+        \\    if (b.len == 0) return error.Bad;
+        \\    return b[1..];
+        \\}
+        \\fn next(comptime T: type, b: []T)
+    ;
+    const body =
+        \\!?[]T {
+        \\    const part = try read(T, b);
+        \\    if (calls == 1) return null;
+        \\    return part;
+        \\}
+        \\fn drain(b: []u8) error{Failed, Bad}!void {
+        \\    defer finish();
+        \\    var bad: u8 = 0;
+        \\    while (next(u8, b)) |opt| {
+        \\        if (opt) |v| v[0] += 5;
+        \\    } else |e| switch (e) {
+        \\        error.Done => {},
+        \\        error.Bad => bad = 1,
+        \\    }
+        \\    if (bad != 0) return error.Bad;
+        \\}
+        \\fn run(b: []u8) error{Failed, Empty}!void {
+        \\    calls = 0;
+        \\    drain(b) catch |e| switch (e) {
+        \\        error.Bad => return error.Empty,
+        \\        else => |x| return x,
+        \\    };
+        \\}
+        \\fn probe(b: []u8) u8 {
+        \\    run(b) catch return 1;
+        \\    return b[1] + calls;
+        \\}
+        \\export fn start() u8 {
+        \\    var b = [_]u8{1, 7};
+        \\    const a = probe(&b);
+        \\    const c = probe(b[2..]);
+        \\    return a + 2 * c + 10 * cleaned;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "error{Done, Bad}" ++ body, "start", 37);
+    try tests.checkSource(&s, head ++ body, "start", 37);
+}
+
 test "catch unreachable checks void and discarded calls exactly once" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -429,6 +529,8 @@ test "catch unreachable checks void and discarded calls exactly once" {
     try tests.checkSource(&s, source ++ "_ = read(true) catch unreachable; return n; }", "main", 2);
     try tests.checkSource(&s, source ++ "_ = read(false) catch unreachable; return n; }", "main", error.ReachedUnreachable);
     try tests.checkSource(&s, source ++ "bump(&n) catch unreachable; return n; }", "main", error.ReachedUnreachable);
+    try tests.checkSource(&s, source ++ "_ = read(false) catch return n; return 0; }", "main", 2);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "read(true) catch return 1; return n; }", "main"));
 }
 
 test "caught error switches dispatch by name and cover the declared set" {
@@ -573,6 +675,67 @@ test "a returned catch switch remaps one error and forwards another by name" {
     , "start", 125);
 }
 
+test "a returned catch recovers one error and preserves both imported residual names" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const leaf =
+        \\pub fn read(n: u8) error{Cold, Empty, Hot}!u8 {
+        \\    if (n == 0) return error.Empty;
+        \\    if (n == 1) return error.Hot;
+        \\    if (n == 2) return error.Cold;
+        \\    return n;
+        \\}
+    ;
+    const root =
+        \\const lib = @import("lib.zig");
+        \\fn parse(n: u8) error{Cold, Hot}!u8 {
+        \\    return lib.read(n) catch |e| switch (e) {
+        \\        error.Empty => 7,
+        \\        else => |x| return x,
+        \\    };
+        \\}
+        \\fn probe(n: u8) u8 {
+        \\    return parse(n) catch |e| switch (e) {
+        \\        error.Cold => 11,
+        \\        error.Hot => 13,
+        \\    };
+        \\}
+        \\export fn start() u8 { return probe(0) + probe(1) * 2 + probe(2) * 4 + probe(3) * 8; }
+    ;
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "lib.zig", .bytes = leaf } }, "start", 101);
+}
+
+test "a void catch remaps or forwards before unwinding in reverse order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var trace: u8 = 0;
+        \\fn mark(n: u8) void { trace = trace * 10 + n; }
+        \\fn read(n: u8) error{A, B}!void {
+        \\    if (n == 0) return error.A;
+        \\    if (n == 1) return error.B;
+        \\}
+        \\fn parse(n: u8) error{B, C}!void {
+        \\    defer mark(1);
+        \\    errdefer mark(2);
+        \\    read(n) catch |e| switch (e) {
+        \\        error.A => return error.C,
+        \\        else => |x| return x,
+        \\    };
+        \\    mark(3);
+        \\}
+        \\fn probe(n: u8) u8 {
+        \\    trace = 0;
+        \\    parse(n) catch |e| switch (e) {
+        \\        error.C => return trace + 1,
+        \\        error.B => return trace + 2,
+        \\    };
+        \\    return trace;
+        \\}
+        \\export fn start() u8 { return probe(0) + probe(1) * 2 + probe(2) * 4; }
+    , "start", 192);
+}
+
 test "fallible records borrow caller bytes across try, forwarding and edits" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -685,6 +848,107 @@ test "fallible slice calls evaluate once and keep the caller's mutable borrow" {
     try tests.checkSource(&s, source, "main", 702);
 }
 
+test "generic fallible slices preserve caller storage and replay private error sets" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn get(b: []u8, comptime _: []const u8, _: anytype) E![]u8 {
+        \\    if (b.len == 0) return error.Bad;
+        \\    return b[1..];
+        \\}
+        \\fn forward(b: []u8) error{Bad}![]u8 { return get(b, "x", .{@as(i64, 2)}); }
+        \\fn view(comptime T: type, b: []T) ![]const T { return b; }
+        \\fn probe(b: []u8) usize {
+        \\    const part = forward(b) catch return 7;
+        \\    part[0] = 40;
+        \\    const v = view(u8, part) catch return 0;
+        \\    return b[1] + v.len;
+        \\}
+        \\export fn main() usize {
+        \\    var b = [_]u8{1, 2, 3};
+        \\    var words = [_]u16{501};
+        \\    const v = view(u16, &words) catch return 0;
+        \\    return probe(&b) + probe(b[3..]) + v[0];
+        \\}
+    ;
+    const good = "const E = error{Bad};\n" ++ body;
+    try tests.checkSource(&s, good, "main", 550);
+    try testing.expectError(error.TypeMismatch, s.begin("const E = error{Bad, Other};\n" ++ body, "main"));
+    try testing.expectEqualStrings("'error.Other' not a member of destination error set", s.diagnostic.?.reason.lowering);
+    try tests.checkSource(&s, good, "main", 550);
+    try testing.expectEqual(6, s.committed.?.reused);
+}
+
+test "fallible optional slices distinguish failure, null, empty and caller storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const E = error{Bad};
+        \\fn get(xs: []u8, mode: u8) E!?[]u8 {
+        \\    if (mode == 0) return error.Bad;
+        \\    if (mode == 1) return null;
+        \\    if (mode == 2) return &.{};
+        \\    return xs[1..];
+        \\}
+        \\fn forward(xs: []u8, mode: u8) error{Bad, Other}!?[]u8 { return get(xs, mode); }
+        \\fn view(xs: []u8, mode: u8) !?[]const u8 {
+        \\    const opt = try forward(xs, mode);
+        \\    if (opt) |part| {
+        \\        if (part.len != 0) part[0] = 42;
+        \\    }
+        \\    return opt;
+        \\}
+        \\export fn main() usize {
+        \\    var xs = [_]u8{8, 9, 10};
+        \\    const opt = view(&xs,
+    ;
+    const end =
+        \\    ) catch return 11;
+        \\    if (opt) |part| {
+        \\        if (part.len == 0) return 17;
+        \\        return xs[1] + part.len + part[1];
+        \\    }
+        \\    return 13;
+        \\}
+    ;
+    var bytes = [_]u8{ 8, 9, 10 };
+    const model = [_]error{Bad}!?[]u8{ error.Bad, null, &.{}, bytes[1..] };
+    inline for (model, 0..) |outcome, mode| {
+        const expected: usize = if (outcome) |maybe| blk: {
+            const part = maybe orelse break :blk 13;
+            if (part.len == 0) break :blk 17;
+            part[0] = 42;
+            break :blk bytes[1] + part.len + part[1];
+        } else |_| 11;
+        try tests.checkSource(&s, source ++ std.fmt.comptimePrint("{d}", .{mode}) ++ end, "main", expected);
+        if (mode != 0) try testing.expectEqual(3, s.committed.?.reused);
+    }
+}
+
+test "fallible optional slice edits preserve escape and forwarding checks" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const main = "export fn main() usize { const opt = get() catch return 11; if (opt) |v| return v.len; return 13; }";
+    const head = "fn get() error{Bad}!?[]const u8 { ";
+    const empty = head ++ "return &.{}; }" ++ main;
+    try tests.checkSource(&s, empty, "main", 0);
+    try tests.checkSource(&s, head ++ "return null; }" ++ main, "main", 13);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try testing.expectError(error.TypeMismatch, s.begin("fn get() error{Bad}![]const u8 { return \"a\"; }" ++ main, "main"));
+    const id = "fn id(xs: []const u8) error{Bad}!?[]const u8 { return xs; }";
+    inline for (.{ "&xs", "id(&xs)", "try id(&xs)" }) |expr| {
+        try testing.expectError(error.UnsupportedBody, s.begin(id ++ head ++ "const xs = [_]u8{1,2}; return " ++ expr ++ "; }" ++ main, "main"));
+    }
+    const plain = "export fn main() usize { const v = get() catch return 0; return v.len; }";
+    try testing.expectError(error.TypeMismatch, s.begin(id ++ "fn get() error{Bad}![]const u8 { return id(\"a\"); }" ++ plain, "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(id ++ "fn get() error{Bad}!?[]u8 { return id(\"a\"); }" ++ main, "main"));
+    const read = "fn read() error{Bad}![]const u8 { return \"a\"; }";
+    try testing.expectError(error.TypeMismatch, s.begin(read ++ head ++ "return read(); }" ++ main, "main"));
+    try tests.checkSource(&s, read ++ head ++ "return try read(); }" ++ main, "main", 1);
+    try tests.checkSource(&s, "fn part() ?[]const u8 { return \"ab\"; }" ++ head ++ "return part(); }" ++ main, "main", 2);
+    try tests.checkSource(&s, empty, "main", 0);
+}
+
 test "fallible slice replay checks both the payload and the declared errors" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -732,6 +996,8 @@ test "fallible slices reject escaping local views, incompatible payloads and for
     const id = "inline fn id(xs: []const u8) ![]const u8 { return xs; }";
     const local = "fn get() ![]const u8 { const xs = [_]u8{3, 4}; ";
     try testing.expectError(error.UnsupportedBody, s.begin(id ++ local ++ "return id(&xs); }" ++ main, "main"));
+    const generic = "fn view(comptime T: type, xs: []const T) error{Bad}![]const T { return xs; }";
+    try testing.expectError(error.UnsupportedBody, s.begin(generic ++ local ++ "return view(u8, &xs); }" ++ main, "main"));
     try testing.expectError(error.UnsupportedBody, s.begin(id ++ local ++ "const v = try id(&xs); return v; }" ++ main, "main"));
     try testing.expectError(error.UnsupportedBody, s.begin(id ++ local ++ "const v = id(&xs) catch return error.Bad; return v; }" ++ main, "main"));
     try testing.expectError(error.TypeMismatch, s.begin(id ++ "fn get() ![]u8 { return id(\"ab\"); }" ++ main, "main"));
@@ -1497,7 +1763,6 @@ test "anonymous error sets check direct returns and forwarding before packing st
 }
 
 test "wide error payloads survive forwarding and inline try without reading failed slots" {
-    const memory = @import("memory");
     inline for (.{ "u64", "usize", "i64" }) |name| {
         var s = Session.init(gpa);
         defer s.deinit();
