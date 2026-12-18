@@ -1,5 +1,7 @@
 const testing = @import("std").testing;
 
+const atom = @import("atom");
+
 pub const diagnostic = @import("common/diagnostic/root.zig");
 pub const ir = @import("compiler/ir/root.zig");
 pub const cli = @import("driver/cli/root.zig");
@@ -9,4 +11,26 @@ pub const objects = @import("link/objects/root.zig");
 
 comptime {
     testing.refAllDecls(@This());
+}
+
+test "object reader recovers a function entry and an interior data address" {
+    const gpa = testing.allocator;
+    const image = try elf_relocatable.link(gpa, &.{.{ .name = "entry", .file = "a.zig", .line = 9, .code = "\xc3", .calls = &.{} }}, &.{
+        .rodata("prefix", "x", 1),
+        .initialized("table", .data, "................", 8, &.{
+            .{ .offset = 0, .target = "entry", .target_offset = 0 },
+            .{ .offset = 8, .target = "a:bytes", .target_offset = 2 },
+        }),
+        .rodata("a:bytes", "abc", 16),
+    });
+    defer gpa.free(image);
+    var result = try objects.resolve(gpa, &.{}, &.{.{ .name = "a.o", .bytes = image }}, &.{}, "entry");
+    defer result.deinit();
+    try testing.expectEqual(2, result.data.len);
+    const ro = result.data[0];
+    try testing.expect(ro.kind == .rodata and ro.alignment == 16 and ro.bytes[18] == 'c');
+    try testing.expectEqualDeep(@as([]const atom.Pointer, &.{
+        .{ .offset = 0, .target = "entry", .target_offset = 0 },
+        .{ .offset = 8, .target = ro.name, .target_offset = 18 },
+    }), result.data[1].pointers);
 }

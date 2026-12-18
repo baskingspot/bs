@@ -13,7 +13,8 @@ const atom = @import("atom");
 const Dwarf = @import("dwarf").Dwarf;
 
 const names = "\x00.text\x00.rodata\x00.rela.text\x00.symtab\x00.strtab\x00.note.GNU-stack\x00" ++
-    ".data\x00.bss\x00.debug_abbrev\x00.debug_info\x00.debug_line\x00.rela.debug_info\x00.rela.debug_line\x00";
+    ".data\x00.bss\x00.debug_abbrev\x00.debug_info\x00.debug_line\x00.rela.debug_info\x00.rela.debug_line\x00" ++
+    ".rela.rodata\x00.rela.data\x00";
 const text = 1;
 const rodata = 2;
 const rela = 3;
@@ -29,6 +30,7 @@ const rela_info = 12;
 const rela_line = 13;
 
 const data_sections = std.enums.EnumArray(atom.Data.Kind, u16).init(.{ .rodata = rodata, .data = rw, .bss = bss });
+const initialized = [_]atom.Data.Kind{ .rodata, .data };
 
 // The first three local symbols after STN_UNDEF identify the sections
 // referenced by DWARF, independent of which exported symbols win at link time.
@@ -78,7 +80,7 @@ fn local(name: []const u8) bool {
 const Layout = struct {
     symbols: std.array_hash_map.String(Symbol) = .empty,
     dwarf: Dwarf = .empty,
-    sections: [rela_line + 1]Elf.Shdr = @splat(std.mem.zeroes(Elf.Shdr)),
+    sections: [rela_line + 1 + initialized.len]Elf.Shdr = @splat(std.mem.zeroes(Elf.Shdr)),
     shnum: u16 = bss + 1,
     size: usize = 0,
     strings: usize = names.len,
@@ -133,7 +135,7 @@ const Layout = struct {
     fn plan(l: *Layout, gpa: Allocator, atoms: []const atom.Atom, data: []const atom.Data) !void {
         if (atoms.len != 0) {
             l.first_global += targets.len;
-            l.shnum = l.sections.len;
+            l.shnum = rela_line + 1;
         }
         // Bound each payload to 32 bits before doing layout arithmetic in usize.
         var code: usize = 0;
@@ -146,11 +148,10 @@ const Layout = struct {
             code += a.code.len;
             refs += a.calls.len; // Each field occupies four disjoint bytes.
         }
-        const Part = struct { size: usize = 0, alignment: usize = 1 };
+        const Part = struct { size: usize = 0, alignment: usize = 1, pointers: usize = 0 };
         var parts: std.enums.EnumArray(atom.Data.Kind, Part) = .initFill(.{});
         for (data) |d| {
             try d.validate();
-            if (d.pointers.len != 0) return error.UnsupportedRelocation;
             if (d.alignment > std.math.maxInt(u32)) return error.ImageTooLarge;
             const part = parts.getPtr(d.kind);
             part.alignment = @max(part.alignment, d.alignment);
@@ -158,7 +159,15 @@ const Layout = struct {
             if (start > std.math.maxInt(u32) or d.size() > std.math.maxInt(u32) - start) return error.ImageTooLarge;
             try l.add(gpa, d.name, data_sections.get(d.kind), start, d.size());
             part.size = start + d.size();
+            part.pointers += d.pointers.len;
         }
+        // Pointers have no external symbol kind. Resolve them against definitions
+        // before adding undefined functions for external calls.
+        for (data) |d| for (d.pointers) |p| {
+            const target = l.symbols.get(p.target) orelse return error.MissingSymbol;
+            if (p.target_offset >= target.entry.size) return error.InvalidAtom;
+            if (target.entry.info.type == .FUNC and p.target_offset != 0) return error.UnsupportedRelocation;
+        };
         for (atoms) |a| for (a.calls) |ref| {
             if (l.symbols.get(ref.target)) |s| {
                 if ((s.entry.info.type == .OBJECT) != (ref.kind == .data)) return error.WrongSymbolKind;
@@ -178,6 +187,10 @@ const Layout = struct {
         }
 
         const sh = &l.sections;
+        var next = l.shnum;
+        for (initialized) |kind| {
+            if (parts.get(kind).pointers != 0) l.shnum += 1;
+        }
         l.size = @sizeOf(Elf.Ehdr) + l.shnum * @sizeOf(Elf.Shdr);
         try l.place(text, ".text", 1, code);
         sh[text].flags.shf = .{ .ALLOC = true, .EXECINSTR = true };
@@ -188,6 +201,13 @@ const Layout = struct {
             sh[index].flags.shf = .{ .ALLOC = true, .WRITE = kind != .rodata };
         }
         try l.placeRela(rela, ".rela.text", text, refs);
+        inline for (initialized) |kind| {
+            const count = parts.get(kind).pointers;
+            if (count != 0) {
+                try l.placeRela(next, ".rela." ++ @tagName(kind), data_sections.get(kind), count);
+                next += 1;
+            }
+        }
         try l.place(symtab, ".symtab", 8, @as(usize, global) * @sizeOf(Elf.Sym));
         sh[symtab].type = .SYMTAB;
         sh[symtab].link = strtab;
@@ -239,14 +259,23 @@ const Layout = struct {
                 }, .little);
             }
         }
-        for ([_]atom.Data.Kind{ .rodata, .data }) |kind| for (data) |d| {
+        assert(relocations.end == sh[rela].size);
+        for (initialized) |kind| for (data) |d| {
             if (d.kind != kind) continue;
-            const at = sh[data_sections.get(kind)].offset + l.symbols.get(d.name).?.entry.value;
+            const base = l.symbols.get(d.name).?.entry.value;
+            const at = sh[data_sections.get(kind)].offset + base;
             try w.splatByteAll(0, at - w.end);
             try w.writeAll(d.bytes);
+            for (d.pointers) |p| {
+                try relocations.writeStruct(Elf.Rela{
+                    .offset = base + p.offset,
+                    .info = .{ .type = @backingInt(std.elf.R_X86_64.@"64"), .sym = l.symbols.get(p.target).?.index },
+                    .addend = p.target_offset,
+                }, .little);
+            }
         };
         try w.splatByteAll(0, sh[rela].offset - w.end);
-        assert(relocations.end == sh[rela].size);
+        assert(relocations.end == sh[symtab].offset - sh[rela].offset);
         w.end = sh[symtab].offset;
         try w.splatByteAll(0, @sizeOf(Elf.Sym));
         if (atoms.len != 0) for (targets) |section| {
@@ -384,6 +413,66 @@ test "interleaved data has independent section offsets and writable PC32 targets
     return error.MissingTextRelocations;
 }
 
+test "absolute pointers use source section offsets and symbol-relative addends" {
+    const image = try link(testing.allocator, &.{.{ .name = "a:f", .file = "a.zig", .line = 7, .code = "\xc3", .calls = &.{} }}, &.{
+        .rodata("prefix", "x", 1),
+        .initialized("table", .data, "................", 8, &.{
+            .{ .offset = 0, .target = "a:f", .target_offset = 0 },
+            .{ .offset = 8, .target = "a:slot", .target_offset = 8 },
+        }),
+        .initialized("a:slot", .rodata, "x........", 32, &.{.{ .offset = 1, .target = "zero", .target_offset = 0xffff_fffe }}),
+        .bss("zero", 0xffff_ffff, 64),
+    });
+    defer testing.allocator.free(image);
+    const h = std.mem.bytesAsValue(Elf.Ehdr, image[0..@sizeOf(Elf.Ehdr)]);
+    const sh = std.mem.bytesAsSlice(Elf.Shdr, image[h.shoff..][0 .. @as(usize, h.shnum) * h.shentsize]);
+    const strings = image[sh[h.shstrndx].offset..];
+    var count: usize = 0;
+    for (sh) |s| {
+        if (s.type != .RELA or s.size == 0) continue;
+        const name = std.mem.sliceTo(strings[s.name..], 0);
+        if (std.mem.startsWith(u8, name, ".rela.debug")) continue;
+        const ro = std.mem.eql(u8, name, ".rela.rodata");
+        if (!ro) try testing.expectEqualStrings(".rela.data", name);
+        const source = sh[s.info];
+        try testing.expectEqualStrings(name[5..], std.mem.sliceTo(strings[source.name..], 0));
+        try testing.expect(source.flags.shf.WRITE != ro and source.addralign == @as(u64, if (ro) 32 else 8));
+        try testing.expect(s.flags.shf.INFO_LINK and s.entsize == 24 and s.addralign == 8);
+        const table = sh[s.link];
+        const syms = std.mem.bytesAsSlice(Elf.Sym, image[table.offset..][0..table.size]);
+        const rels = std.mem.bytesAsSlice(Elf.Rela, image[s.offset..][0..s.size]);
+        try testing.expectEqual(@as(usize, if (ro) 1 else 2), rels.len);
+        for (rels, 0..) |r, i| {
+            const sym = syms[r.info.sym];
+            try testing.expectEqualStrings(if (ro) "zero" else if (i == 0) "a:f" else "a:slot", std.mem.sliceTo(strings[sym.name..], 0));
+            try testing.expect((sym.info.bind == .GLOBAL) == ro and (r.info.sym >= table.info) == ro);
+            try testing.expectEqual(1, r.info.type);
+            try testing.expectEqual(if (ro) 33 else i * 8, r.offset);
+            try testing.expectEqual(@as(i64, if (ro) 0xffff_fffe else @intCast(i * 8)), r.addend);
+            count += 1;
+        }
+    }
+    try testing.expectEqual(3, count);
+}
+
+test "pointer targets must exist and fit their own atom" {
+    var p: atom.Pointer = .{ .offset = 0, .target = "missing", .target_offset = 0 };
+    const d: atom.Data = .initialized("p", .data, "........", 8, (&p)[0..1]);
+    const gpa = testing.allocator;
+    try testing.expectError(error.MissingSymbol, link(gpa, &.{}, &.{d}));
+    const f: atom.Atom = .{ .name = "f", .file = "a", .line = 1, .code = "\xe8....", .calls = &.{.call("missing", 1)} };
+    try testing.expectError(error.MissingSymbol, link(gpa, &.{f}, &.{d}));
+    p.target = "f";
+    p.target_offset = 1;
+    try testing.expectError(error.UnsupportedRelocation, link(gpa, &.{f}, &.{d}));
+    p.target = "p";
+    p.target_offset = 8;
+    try testing.expectError(error.InvalidAtom, link(gpa, &.{}, &.{ d, .initialized("next", .data, "x", 1, &.{}) }));
+    p.target_offset = 0;
+    p.offset = 1;
+    try testing.expectError(error.InvalidAtom, link(gpa, &.{}, &.{d}));
+}
+
 test "DWARF relocates both section offsets and the full text range" {
     const image = try link(testing.allocator, &.{
         .{ .name = "f", .file = "a.zig", .line = 8, .code = "abc", .calls = &.{} },
@@ -417,6 +506,20 @@ test "DWARF relocates both section offsets and the full text range" {
         }
     }
     try testing.expectEqual(5, count);
+}
+
+test "data-only self reference needs one relocation section and no DWARF" {
+    const image = try link(testing.allocator, &.{}, &.{
+        .initialized("p", .data, "........", 8, &.{.{ .offset = 0, .target = "p", .target_offset = 7 }}),
+    });
+    defer testing.allocator.free(image);
+    const h = std.mem.bytesAsValue(Elf.Ehdr, image[0..@sizeOf(Elf.Ehdr)]);
+    const sh = std.mem.bytesAsSlice(Elf.Shdr, image[h.shoff..][0 .. @as(usize, h.shnum) * h.shentsize]);
+    try testing.expectEqual(10, sh.len);
+    const s = sh[9];
+    try testing.expect(s.type == .RELA and s.info == rw and s.size == 24);
+    const r = std.mem.bytesAsValue(Elf.Rela, image[s.offset..][0..@sizeOf(Elf.Rela)]);
+    try testing.expect(r.info.sym == 1 and r.offset == 0 and r.addend == 7);
 }
 
 test "data alone needs no compilation unit or section symbols" {
