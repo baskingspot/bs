@@ -6220,7 +6220,16 @@ const LayoutQuery = struct {
         if (def.union_name == null) return null;
         const owner = def.extended().?;
         if (def.file.program.zir.getUnionDecl(owner).kind != .tagged_enum) return null;
-        const ty = try s.namedUnion(def.file, owner);
+        const ty = s.namedUnion(def.file, owner) catch |err| switch (err) {
+            // A payload alias can name an imported record that has no
+            // value representation in this union's ZIR.
+            error.UnsupportedUnionType => {
+                const layout = try PointerLayout.taggedStorage(s, def.file, owner, def.union_name.?, null, depth, &walk.reached);
+                try s.visit(walk.reached.items);
+                return .{ .layout = layout, .bits = null };
+            },
+            else => return err,
+        };
         // Payload refs and the shape cache are local to the defining ZIR.
         const nested: LayoutQuery = .{ .sema = s, .file = def.file, .scalar = .{ .walk = &walk, .baseline = def.baseline } };
         var shapes: Shapes = .empty;
@@ -24677,6 +24686,8 @@ const PointerLayout = struct {
                     if (field) |f| f.enumeration = e;
                     return integerLayout(s, e.tag);
                 },
+                // A sibling has no file-level name for tagged value lookup.
+                .union_decl => return taggedStorage(s, member.file, index, member.prefix orelse return error.UnsupportedSignature, null, depth, reached),
                 else => return error.UnsupportedSignature,
             }
         } else s.files.bind(.alias, s.arena, file, path, reached, &origin) catch |err| switch (err) {
@@ -24810,7 +24821,14 @@ const PointerLayout = struct {
             };
             if (variants) |items| items[seen.count() - 1] = .{ .name = variant.name, .ty = ref };
             if (ref == .void_type or ref == .noreturn_type) continue;
-            const layout = if (ref.toIndex() != null and p.tag(ref.toIndex().?) == .field_ptr_load) blk: {
+            const layout = if (namespace.structIndex(&p.zir, ref)) |inst| blk: {
+                variants = null;
+                const ns: Files.Namespace = .{ .file = s.files.by_path.getIndex(file.path).?, .container = inst, .name = null };
+                break :blk try recordStorage(s, ns, null, depth, reached);
+            } else if (try pointer.decode(&p.zir, ref)) |ptr| blk: {
+                variants = null;
+                break :blk (try LayoutQuery.pointerShape(ptr.passing.isSlice(), ptr.passing.acceptsZero())).layout;
+            } else if (ref.toIndex() != null and p.tag(ref.toIndex().?) == .field_ptr_load) blk: {
                 var fields: [names.max_fields][]const u8 = undefined;
                 const path = try names.read(&p.zir, ref, null, &fields);
                 var origin: Files.Origin = .empty;

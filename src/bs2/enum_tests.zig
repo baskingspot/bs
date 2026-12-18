@@ -1535,6 +1535,57 @@ test "record layout includes a sibling scalar alias and a tagged union of record
     try tests.checkSource(&s, "const Long = struct { bytes: [4]u8, port: u32 };" ++ body, "start", 20);
 }
 
+test "sibling union storage follows imported fields of an inline record payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const Dir = @import("dir.zig");
+        \\const Options = struct {
+        \\    exe: Exe = .detect,
+        \\    flag: bool,
+        \\    const Exe = union(enum) {
+        \\        detect,
+        \\        explicit: struct { dir: Dir, path: []const u8 },
+        \\    };
+        \\};
+        \\fn identity(n: u8) u8 { return n; }
+        \\export fn start() u8 { return identity(@sizeOf(Options)) + @offsetOf(Options, "flag"); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "dir.zig", .bytes = "handle: i32," },
+    };
+    try tests.checkFiles(&s, &files, "start", 72);
+    files[1].bytes = "handle: [3]u64,";
+    try tests.checkFiles(&s, &files, "start", 104);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try tests.checkFiles(&s, &files, "start", 104);
+    try testing.expectEqual(2, s.committed.?.reused);
+}
+
+test "imported sibling union layout accepts record aliases and slice variants" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const Target = @import("api.zig").Options.Target;
+        \\export fn start() u8 { return @sizeOf(Target) + @alignOf(Target); }
+    ;
+    const api =
+        \\const Dir = @import("os.zig").Dir;
+        \\pub const Options = struct {
+        \\    pub const Target = union(enum) { inherit, dir: Dir, path: []const u8 };
+        \\};
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = api },
+        .{ .path = "os.zig", .bytes = "pub const Dir = struct { fd: i32 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 32);
+    files[2].bytes = "pub const Dir = struct { handles: [3]u64 };";
+    try tests.checkFiles(&s, &files, "start", 40);
+}
+
 test "layout-only enum reads follow alias retargeting and tag width changes" {
     var s = Session.init(gpa);
     defer s.deinit();
