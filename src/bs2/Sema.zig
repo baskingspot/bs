@@ -29776,7 +29776,7 @@ fn returnBareCall(s: *Sema, call: Emitted, result: Program.Result, node: Ast.Nod
     const status = if (call.ty == .bare_status) call.value else blk: {
         if (call.ty.bare_error == null) return error.TypeMismatch;
         try s.checkPropagation(result, call, node);
-        const code = try s.intCast(.typed(usize_type, call.value), byte, false);
+        const code = try s.errorStatus(call);
         break :blk try s.translateErrors(call.ty, code, .byte, .{ .names = s.error_names, .dest = result.errors() });
     };
     try s.endExit(try s.coerce(.typed(byte, status), result.storage().integer()), s.error_defers orelse s.exit_defers);
@@ -35605,7 +35605,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     // call needs the specialized body before we can interpret its status.
     const fallible = if (spec) |g| g.wrapper == .fallible else sig.result.fallible();
     // An open union carries a caller-local status, never a truncated address.
-    const forward_error = call_context.forward_error and spec == null and sig.result == .bare_error;
+    const forward_error = call_context.forward_error and spec == null and sig.result == .bare_error and sig.result.bare_error == null;
     const codes = if (fallible or forward_error) call_context.names else null;
     const ordinary = s.evaluation.depth == 0 and !forced and expansion == null;
     const returns_names = if (spec) |g| g.wrapper == .plain and g.result == .slice and g.result.slice.elem == .slice_const_u8_sentinel_0_type else false;
