@@ -421,7 +421,7 @@ const Snapshot = struct {
                             slot.value_ptr.* = if (kind == .global)
                                 try constant_data.mutable(a, program, symbol, kind.global)
                             else
-                                try constant_data.encode(a, scratch, program, symbol, kind.data);
+                                try constant_data.encode(a, scratch, program, symbol, if (binding.decl.decl.kind == .@"var") .data else .rodata, kind.data);
                         }
                     },
                 }

@@ -459,7 +459,7 @@ pub fn constantString(p: *const Program, decl: Decl) !?StringInit {
 }
 
 pub fn constantArray(p: *const Program, decl: Decl) !?aggregate.ArrayInit {
-    if (decl.kind != .@"const") return null;
+    if (decl.kind != .@"const" and decl.kind != .@"var") return null;
     const i = (try p.result(decl.value_body orelse return null)).toIndex() orelse return null;
     switch (p.tag(i)) {
         .array_init, .struct_init_empty, .struct_init_empty_result => {},

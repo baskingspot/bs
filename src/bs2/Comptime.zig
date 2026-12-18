@@ -177,7 +177,7 @@ const Graph = struct {
                 data[cursor] = switch (kind) {
                     .call, .global => unreachable,
                     .data => |array| blk: {
-                        const input = try constant_data.encode(a, a, &decl.file.program, decl.symbol, array);
+                        const input = try constant_data.encode(a, a, &decl.file.program, decl.symbol, .rodata, array);
                         break :blk try g.mem.input(input.bytes, input.alignment);
                     },
                     .string => |str| blk: {

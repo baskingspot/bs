@@ -5,6 +5,60 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "local static borrows share writes only within their namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn put(dst: []u32) void { dst[1] += 5; }
+        \\export fn start() u32 {
+        \\    const A = struct {
+        \\        var a = [_]u32{ 11, 17 };
+        \\        const view: []const u32 = &a;
+        \\    };
+        \\    const B = struct { var a: [2]u32 = .{ 21, 22 }; };
+    ;
+    try tests.checkSource(&s, prefix ++
+        \\    const ptr = &A.a;
+        \\    @memcpy(ptr, &B.a);
+        \\    put(&A.a);
+        \\    B.a[1] = 1;
+        \\    return A.view[1] * 10 + B.a[1];
+        \\}
+    , "start", 271);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "put(A.view); return B.a[0]; }", "start"));
+}
+
+test "local static arrays share storage across calls and rebind after edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn bump() u16 {
+        \\    const S = struct {
+        \\        var a: [2]u16 = .{ 7,
+    ;
+    const middle =
+        \\ };
+        \\        var b: [2]u16 = .{ 8, 50 };
+        \\        const view: []u16 = &
+    ;
+    const suffix =
+        \\;
+        \\    };
+        \\    const Alias = S;
+        \\    @memmove(Alias.view, &[2]u16{ 4, S.a[1] + 1 });
+        \\    return S.a[1] + S.b[1];
+        \\}
+        \\export fn start() u16 { return bump() + bump(); }
+    ;
+    try tests.checkSource(&s, prefix ++ "10" ++ middle ++ "a" ++ suffix, "start", 61 + 62);
+    try tests.checkSource(&s, "const unused = 42;" ++ prefix ++ "10" ++ middle ++ "a" ++ suffix, "start", 61 + 62);
+    try testing.expectEqual(2, s.committed.?.reused);
+    try tests.checkSource(&s, prefix ++ "300" ++ middle ++ "a" ++ suffix, "start", 351 + 352);
+    try testing.expectError(error.OutOfRange, s.begin(prefix ++ "65536" ++ middle ++ "b" ++ suffix, "start"));
+    try tests.checkSource(&s, prefix ++ "300" ++ middle ++ "b" ++ suffix, "start", 601 + 601);
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
 fn build(s: *Session, source: [:0]const u8, filters: []const []const u8) ![]u8 {
     _ = try s.requestTests("root.zig", filters);
     try testing.expectEqual(null, try s.supply(source));

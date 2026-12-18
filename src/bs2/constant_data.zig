@@ -1,4 +1,4 @@
-//! Encode globals and arrays into the snapshot arena. Names borrow the file;
+//! Encode globals and arrays into the snapshot arena. Names borrow the caller's symbol;
 //! only the field scratch is temporary. Never copy host struct padding.
 
 const std = @import("std");
@@ -19,7 +19,7 @@ pub fn mutable(arena: Allocator, p: *const Program, symbol: []const u8, global: 
     return .initialized(symbol, .data, bytes, size, &.{});
 }
 
-pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: []const u8, array: Program.Array) !Data {
+pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: []const u8, kind: Data.Kind, array: Program.Array) !Data {
     const elem = array.elem;
     const stride = elem.layout();
     const layout = try array.layout();
@@ -43,7 +43,7 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
         }
     }
     if (array.sentinel) |bits| writeBits(bytes[layout.size - stride.size ..], bits);
-    return .rodata(symbol, bytes, layout.alignment);
+    return .initialized(symbol, kind, bytes, layout.alignment, &.{});
 }
 
 fn write(p: *const Program, dest: []u8, ty: Program.Scalar, operand: Ref) !void {
@@ -92,7 +92,7 @@ test "constant data matches little-endian fields, row stride and zero padding wi
     for (cases) |case| {
         const array = (try p.constantArray(p.decls.get(case[0]).?)).?;
         const ty = try p.arrayType(array.ty);
-        const data = try encode(a, a, &p, case[0], .{ .elem = try p.element(ty.elem_type), .operands = array.operands, .sentinel = null });
+        const data = try encode(a, a, &p, case[0], .rodata, .{ .elem = try p.element(ty.elem_type), .operands = array.operands, .sentinel = null });
         try testing.expectEqual(case[1], data.alignment);
         try testing.expectEqualSlices(u8, case[2], data.bytes);
     }
