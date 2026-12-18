@@ -3254,6 +3254,16 @@ pub const AggregatePeer = union(enum) {
 pub const Anonymous = struct {
     labels: []const []const u8,
     fields: ?[]const TupleField = null,
+    site: ?StructFields.Declaration = null,
+
+    pub fn sameType(a: Anonymous, b: Anonymous) !bool {
+        // The initializer fixes the names and order, but each evaluation
+        // can infer different field types and comptime values.
+        const lhs = a.site orelse return error.UnsupportedExpression;
+        const rhs = b.site orelse return error.UnsupportedExpression;
+        if (!std.meta.eql(lhs, rhs)) return false;
+        return TupleField.same(a.fields orelse return error.UnsupportedExpression, b.fields orelse return error.UnsupportedExpression);
+    }
 
     pub fn index(a: Anonymous, name: []const u8) !usize {
         for (a.labels, 0..) |label, i| if (std.mem.eql(u8, label, name)) return i;
@@ -3899,6 +3909,8 @@ pub const Factory = struct {
 
     fn fieldType(f: *Factory, p: *const Program, arena: Allocator, field: aggregate.Field, resolver: anytype) !Record.FieldType {
         const body = field.type_body;
+        if (@TypeOf(resolver) != @TypeOf(null) and field.ty.toIndex() != null and p.tag(field.ty.toIndex().?) == .reify_int)
+            return .{ .scalar = try resolver.factoryScalar(f, try p.scalarBody(body)) };
         if (body.len == 6 and p.tag(body[4]) == .optional_type and field.ty == body[4].toRef() and p.data(body[4]).un_node.operand == body[3].toRef()) {
             const ptr = try pointer.decode(&p.zir, body[3].toRef()) orelse return error.UnsupportedSignature;
             if ((ptr.passing != .read_only and ptr.passing != .writable) or !try f.recursiveCall(p, body[0..3], ptr.elem)) return error.UnsupportedSignature;

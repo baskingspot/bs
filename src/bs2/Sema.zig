@@ -9493,6 +9493,14 @@ const NamedParams = struct {
         return factory.layout(arena, p);
     }
 
+    pub fn factoryScalar(params: *NamedParams, f: *const Program.Factory, ref: Inst.Ref) anyerror!Program.Scalar {
+        var walk: ScalarWalk = undefined;
+        const query: LayoutQuery = .specialization(params.sema, params.file, f, &walk);
+        const ty = try query.resolveType(ref, 0);
+        try params.sema.visit(walk.reached.items);
+        return ty.scalar();
+    }
+
     pub fn factoryPacked(params: *NamedParams, f: *const Program.Factory, field: aggregate.Field) anyerror!Program.Record.FieldType {
         if (field.default_body != null) return error.UnsupportedSignature;
         const s = params.sema;
@@ -30027,6 +30035,10 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             const b = right.struct_type.tuple.fields orelse return error.UnsupportedExpression;
             return .{ .known = TupleField.same(a, b) == (op == .eq) };
         }
+        if (left == .struct_type and right == .struct_type and left.struct_type == .anonymous and right.struct_type == .anonymous) {
+            const equal = try left.struct_type.anonymous.sameType(right.struct_type.anonymous);
+            return .{ .known = equal == (op == .eq) };
+        }
         if (s.generatedType(left)) |a| if (s.generatedType(right)) |b| {
             const equal = a.file == b.file and try a.factory.sameType(b.factory, &a.file.program);
             return .{ .known = equal == (op == .eq) };
@@ -30998,6 +31010,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             const ptr_ref = p.data(load).un_node.operand;
             const binding = s.locals.get(ptr_ref) orelse if (s.outer) |outer| outer.locals.get(ptr_ref) else null;
             if (binding) |local| switch (local) {
+                .record => |r| if (args.len == 1 and r.borrow == .none) return (try s.localShape(local)).?,
                 .anonymous_storage => if (args.len == 1) return .{ .struct_type = .{ .anonymous = local.anonymous_storage.ty } },
                 .extended_slot => |slot| {
                     extended = extendedPeer(extended, slot.ty);
@@ -31936,7 +31949,7 @@ fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) any
     if (result == .inline_packed) return result.inline_packed;
     if (result == .comptime_record) return result.comptime_record;
     if (result == .inline_tuple) return .{ .tuple = result.inline_tuple };
-    if (result == .tuple_type) return .{ .struct_type = result.tuple_type };
+    if (result == .struct_type) return .{ .struct_type = result.struct_type };
     if (result == .inline_vector) return result.inline_vector;
     if (result == .inline_optional) return result.inline_optional;
     if (result == .vector) return s.constantVector(result.vector);
@@ -31945,7 +31958,6 @@ fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) any
     if (result == .optional_scalar) return s.optionalScalarConstant(result.optional_scalar.ty, result.optional_scalar.bits);
     if (result == .function) return .{ .function = .{ .returned = result.function } };
     if (result == .type_value) return .{ .type_value = result.type_value };
-    if (result == .reified_struct) return .{ .struct_type = .{ .reified = result.reified_struct } };
     if (result == .enum_type) return .{ .enum_type = result.enum_type };
     if (result == .union_type) return .{ .union_type = result.union_type };
     if (result == .factory) return .{ .factory = result.factory };
@@ -32324,7 +32336,8 @@ fn anonymousInit(s: *Sema, i: Inst.Index, depth: u32) !Local {
         value.* = try s.bindingValue(field.operand, depth + 1);
         label.* = field.name;
     }
-    return .{ .anonymous = .{ .ty = .{ .labels = labels, .fields = try s.inferredTupleFields(values) }, .values = values, .inferred = true } };
+    const ty: Program.Anonymous = .{ .labels = labels, .fields = try s.inferredTupleFields(values), .site = .{ .file = s.file, .inst = i } };
+    return .{ .anonymous = .{ .ty = ty, .values = values, .inferred = true } };
 }
 
 fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
@@ -32656,7 +32669,6 @@ const CallResult = union(enum) {
     packed_value: @FieldType(Local, "packed_value"),
     union_value: UnionValue,
     union_type: *const UnionType,
-    reified_struct: *const Reified,
     enum_type: *const Enum,
     aggregate: Comptime.Aggregate,
     field_names: Program.StructFields,
@@ -32675,7 +32687,7 @@ const CallResult = union(enum) {
     inline_packed: Local,
     comptime_record: Local,
     inline_tuple: TupleValue,
-    tuple_type: Program.StructFields,
+    struct_type: Program.StructFields,
     inline_vector: Local,
     inline_optional: Local,
     widened_bytes: ir.Ref,
@@ -34768,12 +34780,6 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     try s.discardComptimeArgument(start);
                     break :blk .{ .extended_float = value.extended_float };
                 }
-                if (param.is_comptime and value == .float) {
-                    const input = s.values.items[value.float];
-                    if (input.kind != .constant) return error.RuntimeArgument;
-                    try s.discardComptimeArgument(start);
-                    break :blk .{ .value_arg = .{ .ty = .{ .float = input.width }, .value = .{ .bits = input.kind.constant } } };
-                }
                 if (value == .function) break :blk .{ .function = try s.callbackKey(value.function) };
                 if (literalNumber(value)) |n| break :blk switch (n) {
                     .small => |x| .{ .literal = x },
@@ -34787,7 +34793,14 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     inline_only = true;
                     break :blk .{ .inline_vector = .{ .empty = value.empty_vector } };
                 }
-                if (param.is_comptime and value != .tuple) return error.UnsupportedSignature;
+                if (param.is_comptime and value != .tuple) {
+                    const ty, const ref = try s.localWord(value);
+                    if (ty == .optional) return error.UnsupportedSignature;
+                    const input = s.values.items[ref];
+                    if (input.kind != .constant) return error.RuntimeArgument;
+                    try s.discardComptimeArgument(start);
+                    break :blk .{ .value_arg = .{ .ty = ty, .value = .{ .bits = input.kind.constant } } };
+                }
                 if (value == .function_pointer) {
                     sig.callbacks.set(index);
                     sig.aggregate_info[index] = .{ .callback = value.function_pointer.signature };
@@ -35783,8 +35796,10 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
                 break :blk .{ .factory = e };
             };
             const local = try child.typeBinding(operand);
-            if (local == .struct_type and local.struct_type == .reified) break :blk .{ .reified_struct = local.struct_type.reified };
-            if (local == .struct_type and local.struct_type == .tuple) break :blk .{ .tuple_type = local.struct_type };
+            if (local == .struct_type) switch (local.struct_type) {
+                .tuple, .anonymous, .reified => break :blk .{ .struct_type = local.struct_type },
+                else => {},
+            };
             if (local == .enum_type) break :blk .{ .enum_type = local.enum_type };
             if (local == .union_type and local.union_type.file == s.file and local.union_type.reified()) break :blk .{ .union_type = local.union_type };
             if (local == .factory) break :blk .{ .factory = local.factory };

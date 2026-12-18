@@ -210,6 +210,53 @@ test "returned types compare by declaration and captures across alias edits" {
     try tests.checkSource(&s, "const Selected = A;\n" ++ body, "start", 42);
 }
 
+test "instantiated records compare by captured values across width edits" {
+    const body =
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        fn Wrap(comptime I: type) type {
+        \\            const bits = @typeInfo(I).int.bits;
+        \\            return struct { x: @Int(.unsigned, bits) };
+        \\        }
+        \\        fn Tagged(comptime tag: u8) type {
+        \\            return struct { x: u8, const id = tag; };
+        \\        }
+        \\    };
+        \\    const a: S.Wrap(u8) = .{ .x = 10 };
+        \\    const b: S.Wrap(Selected) = .{ .x = 10 };
+        \\    comptime { if (@TypeOf(a) != S.Wrap(i8)) @compileError("wrong wrapper"); }
+        \\    if (S.Wrap(u8) == S.Wrap(u16) or a.x != b.x) return 1;
+        \\    if (S.Tagged(1) == S.Tagged(2)) return 2;
+        \\    return if (@TypeOf(a) == @TypeOf(b)) 42 else 17;
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, "const Selected = i8;\n" ++ body, "start", 42);
+    try tests.checkSource(&s, "const Selected = i16;\n" ++ body, "start", 17);
+    try tests.checkSource(&s, "const Selected = i8;\n" ++ body, "start", 42);
+}
+
+test "anonymous struct identity includes the site and comptime values across edits" {
+    const body =
+        \\fn Anon(comptime x: anytype) type {
+        \\    const val = .{ .a = "hello", .b = x };
+        \\    return @TypeOf(val);
+        \\}
+        \\export fn start() u8 {
+        \\    const A = Anon(123);
+        \\    if (A == Anon(456) or A == Anon(@as(u8, 123))) return 1;
+        \\    if (A == @TypeOf(.{ .a = "hello", .b = 123 })) return 2;
+        \\    return if (A == Anon(selected)) 42 else 17;
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, "const selected = 123;\n" ++ body, "start", 42);
+    try tests.checkSource(&s, "const selected = 456;\n" ++ body, "start", 17);
+    try tests.checkSource(&s, "const selected = 123;\n" ++ body, "start", 42);
+}
+
 test "identical factory files own distinct declarations" {
     const factory = "pub fn Box(comptime T: type) type { return struct { value: T }; }";
     var s = Session.init(gpa);
