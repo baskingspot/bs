@@ -2101,7 +2101,9 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
             const record = s.bindings.items[scope.producer].dependency.kind.call.result.recordPayload() orelse return error.UnknownNamespace;
             break :blk try s.factoryScope(s.files.by_path.get(record.file).?, (record.factory orelse return error.UnknownNamespace).*);
         };
-        if (e.factory == null) return error.UnknownNamespace;
+        // A local type passed as a generic argument carries its own scope
+        // even when the declaration captured no values.
+        if (e.factory == null and scope == .producer) return error.UnknownNamespace;
         const file = e.factory_file orelse constructor.file;
         const owner = &file.program;
         const index = try names.findMember(&owner.zir, e.container().scope, owner.zir.typeDecls(e.owner), target.start.decl) orelse return error.UnknownFunction;
@@ -6678,9 +6680,22 @@ const NamedParams = struct {
         return result;
     }
 
+    fn inferredType(arg: Program.Argument) !Local {
+        return switch (arg) {
+            .inferred_pointer => |ptr| .{ .type_value = .{ .pointer = ptr } },
+            .inferred => |scalar| .{ .type_value = try scalarTypeValue(scalar) },
+            .inferred_record => |record| .{ .record_type = record },
+            else => error.UnsupportedSignature,
+        };
+    }
+
     fn bindTypeArguments(child: *Sema, call: Program.generic.Call, instance: []const Program.Argument, depth: usize) anyerror!void {
         if (depth >= 16 or call.count > Program.max_parameters) return error.UnsupportedSignature;
         const p = &child.file.program;
+        if (call.receiver_type_of) |slot| {
+            const field = p.zir.extraData(Inst.FieldCall, p.data(call.inst).pl_node.payload_index).data;
+            try child.locals.put(child.arena, field.obj_ptr, try inferredType(instance[slot]));
+        }
         for (0..call.count) |i| {
             const body = call.argument(p.zir, i);
             if (body.len < 2) continue;
@@ -6694,12 +6709,7 @@ const NamedParams = struct {
                 .typeof_builtin => {
                     const ty = try call.typeArgument(p.zir, i);
                     if (ty != .type_of) return error.UnsupportedSignature;
-                    const value: Local = switch (instance[ty.type_of]) {
-                        .inferred_pointer => |ptr| .{ .type_value = .{ .pointer = ptr } },
-                        .inferred => |scalar| .{ .type_value = try scalarTypeValue(scalar) },
-                        else => return error.UnsupportedSignature,
-                    };
-                    try child.locals.put(child.arena, last.toRef(), value);
+                    try child.locals.put(child.arena, last.toRef(), try inferredType(instance[ty.type_of]));
                 },
                 else => {},
             }
@@ -6716,10 +6726,10 @@ const NamedParams = struct {
         return pointer.byteAlignment(value.bits);
     }
 
-    pub fn computedInteger(params: *NamedParams, decl: Program.Decl, call: Program.generic.Call, instance: []const Program.Argument) !Int {
+    pub fn computedParameter(params: *NamedParams, decl: Program.Decl, call: Program.generic.Call, instance: []const Program.Argument) !Program.TypeValue {
         const result = try params.computedType(decl, call, instance);
         if (result != .type_value) return error.TypeMismatch;
-        return result.type_value.integer();
+        return result.type_value;
     }
 
     pub fn fieldScalar(params: *NamedParams, call: Program.generic.Call) !Program.Scalar {
@@ -18901,7 +18911,12 @@ fn recordTypeArgument(s: *Sema, record: *const Program.Record) !Program.Argument
     const symbol = if (record.factory) |f| identity: {
         if (f.parent != null) return error.UnsupportedSignature;
         break :identity if (f.origin == .local) f.origin.local.prefix else (try s.factoryScope(file, f.*)).prefix;
-    } else (try file.recordTypeArgument(record.name) orelse return error.UnsupportedSignature).symbol;
+    } else if (record.fileOwned())
+        (try file.recordTypeArgument(record.name) orelse return error.UnsupportedSignature).symbol
+    else identity: {
+        if (file != s.file) return error.UnsupportedSignature;
+        break :identity (try s.localScope(try s.localOrdinal(record.inst))).prefix;
+    };
     return .{ .record = record, .symbol = symbol };
 }
 
@@ -20377,7 +20392,7 @@ const CallOperand = struct {
     tuple_nodes: []const Ast.Node.Index = &.{},
     enum_type: ?*const Enum = null,
     // Inferring an anytype can already have executed the expression.
-    inferred: union(enum) { none, word: ir.Ref, record: RecordValue, sequence: Sequence, many: Many } = .none,
+    inferred: union(enum) { none, word: ir.Ref, wide: Wide, record: RecordValue, sequence: Sequence, many: Many } = .none,
 
     fn node(op: *const CallOperand, s: *const Sema) Ast.Node.Index {
         const p = &s.file.program;
@@ -20510,7 +20525,7 @@ const CallArguments = struct {
         const record_borrow = ty.passing.isC() and ty.elem == .record and
             if (arg.toIndex()) |i| isAddress(&s.file.program, i) or (s.locals.get(arg) orelse .void_value) == .record else false;
         if (ty.wideInteger()) |int| {
-            const value = if (op.value) |v| try s.wideOperand(v.*, int) else try s.wideValue(arg, depth + 1, int);
+            const value = if (op.inferred == .wide) op.inferred.wide else if (op.value) |v| try s.wideOperand(v.*, int) else try s.wideValue(arg, depth + 1, int);
             a.inputs[slot..][0..2].* = .{ value.lo, value.hi };
         } else if (sig.error_params.isSet(index)) {
             a.inputs[slot] = if (sig.aggregate_info[index].error_type) |dest| blk: {
@@ -20748,6 +20763,26 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             target = .decl(member);
         } else if (try s.localAt(call.data.obj_ptr, depth + 1) orelse try s.namedTable(call.data.obj_ptr, member)) |local| {
             const obj = if (local == .process and local.process.field == .args) try s.processReceiver(local) else local;
+            if (obj == .record_type) {
+                const record = obj.record_type.record;
+                if (record.fileOwned()) {
+                    scope = .{ .file_record = try s.observeRecord(record) };
+                } else {
+                    if (record.factory != null) return error.UnsupportedSignature;
+                    const file = s.files.by_path.get(record.file).?;
+                    const e = try s.symbols.create(Program.Enclosing);
+                    e.* = .{
+                        .source = file.program.tree.getNodeSource(file.program.zir.getStructDecl(record.inst).src_node),
+                        .prefix = obj.record_type.symbol,
+                        .owner = record.inst,
+                        .factory = null,
+                        .factory_file = file,
+                    };
+                    scope = .{ .factory = e };
+                }
+                target = .decl(member);
+                break :field try p.arguments(call.end, call.data.flags.args_len, &buf);
+            }
             if (obj == .factory) {
                 scope = .{ .factory = obj.factory };
                 target = .decl(member);
@@ -21177,6 +21212,11 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                         frame.inputs[slot] = ref;
                     }
                     break :blk .{ .tuple = shape };
+                }
+                if (value == .wide or (value == .wide_int and value.wide_int.ty.isWordPair())) {
+                    const wide = if (value == .wide) value.wide else try s.wideOperand(value, value.wide_int.ty);
+                    op.inferred = .{ .wide = wide };
+                    break :blk .{ .inferred = .{ .integer = wide.ty } };
                 }
                 const ty, const ref = try s.localWord(value);
                 op.inferred = .{ .word = ref };

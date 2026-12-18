@@ -187,12 +187,23 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
                     const last = expr[expr.len - 1];
                     const result = try operand(zir, param, body[body.len - 1]);
                     if (tags[@backingInt(last)] == .field_call and result == last.toRef() and tags[@backingInt(expr[expr.len - 2])] == .dbg_stmt) {
-                        for (expr[0 .. expr.len - 2]) |step| switch (tags[@backingInt(step)]) {
+                        const call = zir.extraData(Inst.FieldCall, zir.instructions.items(.data)[@backingInt(last)].pl_node.payload_index);
+                        const receiver = expr[0 .. expr.len - 2];
+                        var query: ?usize = null;
+                        const addr = receiver[receiver.len - 1];
+                        if (tags[@backingInt(addr)] == .ref) {
+                            if (call.data.obj_ptr != addr.toRef()) return error.UnsupportedSignature;
+                            const ref = zir.instructions.items(.data)[@backingInt(addr)].un_tok.operand;
+                            switch (try typeExpr(zir, receiver[0 .. receiver.len - 1], ref, params[0..i])) {
+                                .parameter => {}, // T is already bound in the callee.
+                                .type_of => |slot| query = slot,
+                                else => return error.UnsupportedSignature,
+                            }
+                        } else for (receiver) |step| switch (tags[@backingInt(step)]) {
                             .decl_ref, .field_ptr => {},
                             else => return error.UnsupportedSignature,
                         };
-                        const call = zir.extraData(Inst.FieldCall, zir.instructions.items(.data)[@backingInt(last)].pl_node.payload_index);
-                        break :blk .{ .type_call = .{ .name = zir.nullTerminatedString(call.data.field_name_start), .inst = last, .start = call.end, .count = call.data.flags.args_len, .params = params[0..i] } };
+                        break :blk .{ .type_call = .{ .name = zir.nullTerminatedString(call.data.field_name_start), .inst = last, .start = call.end, .count = call.data.flags.args_len, .params = params[0..i], .receiver_type_of = query } };
                     }
                 }
                 if (inst.tag == .param_comptime and body.len == 2 and tags[@backingInt(body[0])] == .extended and
@@ -350,6 +361,7 @@ pub const Call = struct {
     start: usize,
     count: usize,
     params: []const Inst.Index,
+    receiver_type_of: ?usize = null,
 
     pub fn argument(call: Call, zir: Zir, i: usize) []const Inst.Index {
         const begin = if (i == 0) call.count else zir.extra[call.start + i - 1];

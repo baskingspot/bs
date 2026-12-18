@@ -2237,7 +2237,7 @@ pub const Argument = union(enum) {
         const copy = try arena.dupe(Argument, args);
         for (copy) |*arg| {
             if (arg.* == .record_type and !arg.record_type.record.fileOwned()) return error.UnsupportedSignature;
-            if (arg.* == .inferred_record and arg.inferred_record.record.factory != null) return error.UnsupportedSignature;
+            if (arg.* == .inferred_record and !arg.inferred_record.record.fileOwned()) return error.UnsupportedSignature;
             if (arg.* == .spill) arg.spill.number = try arg.spill.number.clone(arena);
             if (arg.* == .vector_arg) {
                 const lanes = try arena.dupe(wide_literal.Number, arg.vector_arg.lanes);
@@ -3433,9 +3433,10 @@ pub const Signature = struct {
             if (arg != .fixed) return error.UnsupportedSignature;
             if (p.zir.extraData(Inst.Param, p.data(param.inst).pl_tok.payload_index).data.name == .empty) sig.discarded.set(index);
         }
-        sig.scalars[index] = if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .type_call)
-            .{ .integer = try resolver.computedInteger(decl, param.ty.type_call, sig.instance[0..index]) }
-        else if (param.is_comptime) blk: {
+        sig.scalars[index] = if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .type_call) blk: {
+            const ty = try resolver.computedParameter(decl, param.ty.type_call, sig.instance[0..index]);
+            break :blk if (param.is_comptime) try ty.scalar() else try ty.valueScalar();
+        } else if (param.is_comptime) blk: {
             if (param.ty == .any_type) break :blk arg.value_arg.ty;
             break :blk try p.resolveType(param.ty, sig);
         } else if (param.ty == .any_type) arg.inferred else blk: {

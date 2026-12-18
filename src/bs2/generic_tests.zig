@@ -8,6 +8,49 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "dependent field calls select the inferred argument's namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn width(x: anytype, y: @TypeOf(x).Inner()) u8 { return @bitSizeOf(@TypeOf(y)); }
+        \\export fn start() u8 {
+        \\    const A = struct { fn Inner() type { return u9; } };
+    ;
+    const suffix =
+        \\    return width(A{}, 300) + width(B{}, 300);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "const B = struct { fn Inner() type { return u32; } };" ++ suffix, "start", 41);
+    try tests.checkSource(&s, prefix ++ "const B = struct { fn Inner() type { return u16; } };" ++ suffix, "start", 25);
+}
+
+test "a type parameter's field call supplies the next argument's scalar type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Flag = struct { fn Item() type { return bool; } };
+        \\fn flag(comptime T: type, x: T.Item()) @TypeOf(x) { return x; }
+        \\export fn start() u8 { return @intFromBool(flag(Flag, true)); }
+    ;
+    try tests.checkSource(&s, source, "start", 1);
+}
+
+test "dependent field calls pass inferred wide types to the type function" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Math = struct {
+        \\    fn Shift(comptime T: type) type {
+        \\        const bits: u16 = @typeInfo(T).int.bits;
+        \\        const count = 16 - @clz(bits - 1);
+        \\        return @Int(.unsigned, count);
+        \\    }
+        \\};
+        \\fn shift(x: anytype, y: Math.Shift(@TypeOf(x))) @TypeOf(x) { return x <<| y; }
+        \\export fn start() u8 { return @truncate(shift(@as(u128, 3), 127)); }
+    , "start", 255);
+}
+
 test "implicit type arguments specialize fallible calls without a runtime slot" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
