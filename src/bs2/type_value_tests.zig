@@ -772,6 +772,37 @@ test "a generic sentinel view borrows the many pointer's storage" {
     , "start"));
 }
 
+test "integer slice and many pointer peers retain only a common sentinel" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = reflectionFiles(
+        \\fn end(x: anytype) u16 {
+        \\    return @typeInfo(@TypeOf(x)).pointer.sentinel().?;
+        \\}
+        \\export fn start() u16 {
+        \\    const a: [:999]const u16 = &.{1};
+        \\    const b: [:743]const u16 = &.{2};
+        \\    const last = blk: {
+        \\        switch (@typeInfo(@TypeOf(a))) {
+        \\            .pointer => { break :blk a[a.len]; },
+        \\            else => {},
+        \\        }
+        \\    };
+        \\    if (last != 999) return 7;
+        \\    if (@TypeOf(a) != [:999]const u16) return 1;
+        \\    if (@TypeOf(a) == @TypeOf(b)) return 2;
+        \\    if (@TypeOf(a, a) != [:999]const u16) return 3;
+        \\    if (@TypeOf(a, b) != []const u16) return 4;
+        \\    if (@TypeOf(a.ptr, a.ptr) != [*:999]const u16) return 5;
+        \\    if (@TypeOf(b.ptr, a.ptr) != [*]const u16) return 6;
+        \\    var view = a;
+        \\    view = &.{3, 4};
+        \\    return end(a) + end(b) + end(view.ptr);
+        \\}
+    );
+    try tests.checkFiles(&s, &files, "start", 2741);
+}
+
 test "a reflected optional child supplies a generic slice sentinel" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -201,14 +201,15 @@ const Sequence = struct {
         };
     }
 
-    fn sliceInfo(seq: Sequence) !pointer.Info {
+    fn sliceInfo(seq: Sequence, s: *Sema) !pointer.Info {
         if (seq.array or seq.array_ptr or seq.elem != .scalar or seq.elem.scalar != .integer) return error.UnsupportedSignature;
-        return pointer.Info.fromPassing(seq.elem.scalar.integer, try seq.slicePassing(), seq.alignment);
+        return pointer.Info.init(seq.elem.scalar.integer, .slice, .{ .is_const = seq.writer == .none, .is_volatile = false, .allow_zero = seq.allow_zero, .alignment = seq.alignment }, seq.exactSentinel(s));
     }
 
-    fn slicePassing(seq: Sequence) !pointer.Passing {
-        if ((seq.sentinel orelse 0) != 0) return error.UnsupportedSignature;
-        return pointer.Passing.forSlice(seq.writer == .none, seq.sentinel == 0).qualified(seq.allow_zero);
+    fn sliceType(seq: Sequence, s: *Sema) !Program.Result.Slice {
+        const bits = seq.exactSentinel(s);
+        const passing = try pointer.Passing.forSlice(seq.writer == .none, bits != null).qualified(seq.allow_zero);
+        return .{ .elem = seq.elem, .passing = passing, .alignment = seq.alignment, .sentinel_bits = bits };
     }
 };
 // Only the address crosses a call. Stack borrows cannot leave their frame.
@@ -279,10 +280,7 @@ const Many = struct {
 
     fn info(ptr: Many) !pointer.Info {
         if (ptr.elem != .scalar or ptr.elem.scalar != .integer) return error.UnsupportedSignature;
-        var ty = try pointer.Info.init(ptr.elem.scalar.integer, if (ptr.is_c) .c else .many, .{ .is_const = !ptr.writable, .is_volatile = false, .allow_zero = ptr.allow_zero, .alignment = ptr.alignment });
-        if ((ptr.sentinel orelse 0) != 0) return error.UnsupportedSignature;
-        ty.terminated = ptr.sentinel == 0;
-        return ty;
+        return pointer.Info.init(ptr.elem.scalar.integer, if (ptr.is_c) .c else .many, .{ .is_const = !ptr.writable, .is_volatile = false, .allow_zero = ptr.allow_zero, .alignment = ptr.alignment }, ptr.sentinel);
     }
 };
 // Branch scopes share the slot and its conservative escape fact. A load
@@ -294,9 +292,13 @@ const Cursor = struct {
     passing: pointer.Passing,
     optional: bool,
     array_len: u32 = 0,
-    array_sentinel: ?u64 = null,
+    sentinel_bits: ?u64 = null,
     field_alignment: ?std.mem.Alignment = null,
     local_storage: bool = false,
+
+    fn sequenceType(cursor: Cursor) Program.Result.Slice {
+        return .{ .elem = cursor.elem, .passing = cursor.passing, .alignment = cursor.field_alignment, .sentinel_bits = cursor.sentinel_bits };
+    }
 
     fn element(slot: ir.Ref, ty: Program.Element.Address, local: bool) Cursor {
         return .{ .slot = slot, .elem = .{ .scalar = .{ .integer = ty.child } }, .passing = ty.passing, .optional = false, .local_storage = local };
@@ -819,7 +821,7 @@ const Local = union(enum) {
     fn borrowed(ty: Program.Parameter, param: Inst.Index, ptr: ir.Ref) Local {
         if (ty.elem == .incomplete) return .{ .incomplete_pointer = .{ .ptr = ptr, .identity = ty.elem.incomplete, .writable = ty.passing == .writable } };
         if (ty.passing == .many_string) return .{ .many_string = ptr };
-        if (ty.passing.isMany()) return .{ .slice_ptr = .{ .elem = ty.elem, .ptr = ptr, .writable = ty.passing.isMutableMany(), .is_c = ty.passing.isC(), .allow_zero = ty.passing.allowZero(), .sentinel = if (ty.passing.terminated()) 0 else null, .alignment = ty.alignment } };
+        if (ty.passing.isMany()) return .{ .slice_ptr = .{ .elem = ty.elem, .ptr = ptr, .writable = ty.passing.isMutableMany(), .is_c = ty.passing.isC(), .allow_zero = ty.passing.allowZero(), .sentinel = ty.sequenceType().sentinel(), .alignment = ty.alignment } };
         if (ty.elem == .record) return .{ .record = .{
             .ty = ty.elem.record,
             .ptr = ptr,
@@ -6085,7 +6087,7 @@ fn zonValue(s: *Sema, i: Inst.Index, ty: Inst.Ref) !?Local {
 fn zonSlice(s: *Sema, z: *const Zoir, node: Zoir.Node, ptr: pointer.Info) !Local {
     if (ptr.size != .slice or !ptr.attrs.is_const or ptr.child != byte) return error.TypeMismatch;
     const str = try s.zonBytes(z, node);
-    return .{ .sequence = try s.coerceSequence(.none, str.sequence, .{ .elem = str.sequence.elem, .passing = ptr.passing(), .alignment = ptr.attrs.alignment }) };
+    return .{ .sequence = try s.coerceSequence(.none, str.sequence, Program.Result.fromSlice(ptr).slice) };
 }
 
 fn zonBytes(s: *Sema, z: *const Zoir, node: Zoir.Node) !Local {
@@ -11306,7 +11308,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 }
                 if (flags.volatile_cast) return error.UnsupportedExpression;
                 if (value != .sequence) return error.TypeMismatch;
-                _ = try value.sequence.sliceInfo();
+                _ = try value.sequence.sliceInfo(s);
                 value.sequence.writer = ref;
                 return value;
             }
@@ -11545,7 +11547,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (target == .pointer) {
                 const info = target.pointer;
                 const elem: Program.Element = .{ .scalar = .{ .integer = info.child } };
-                const dest: Program.Result.Slice = .{ .elem = elem, .passing = info.passing(), .alignment = info.attrs.alignment };
+                const dest: Program.Result.Slice = .{ .elem = elem, .passing = info.passing(), .alignment = info.attrs.alignment, .sentinel_bits = info.sentinel };
                 if (info.size != .slice) return s.manyArgument(cast.operand, dest, depth + 1);
                 return .{ .sequence = try s.sequenceAs(cast.operand, dest, depth + 1) };
             }
@@ -12524,8 +12526,9 @@ fn typeSpelling(s: *Sema, ty: Program.TypeValue) anyerror![]const u8 {
             if (ptr.attrs.alignment != null) return error.UnsupportedExpression;
             const prefix: []const u8 = switch (ptr.size) {
                 .one => unreachable,
-                .slice => if (ptr.terminated) "[:0]" else "[]",
-                .many => if (ptr.terminated) "[*:0]" else "[*]",
+                .slice, .many => if (ptr.sentinel) |bits|
+                    try s.arena.print("[{s}:{d}]", .{ if (ptr.size == .many) "*" else "", decode(ptr.child, bits) })
+                else if (ptr.size == .many) "[*]" else "[]",
                 .c => "[*c]",
             };
             return s.arena.print("{s}{s}{s}", .{ prefix, if (ptr.attrs.is_const) "const " else "", try s.typeSpelling(try scalarTypeValue(.{ .integer = ptr.child })) });
@@ -13503,7 +13506,7 @@ fn inferVariable(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref) !?Variable {
         const cursor = try s.newCursor(seq.elem, if (seq.writer == .none) .const_array else .mutable_array, false);
         cursor.field_alignment = seq.alignment;
         cursor.array_len = try seq.fixedLen(s);
-        cursor.array_sentinel = seq.exactSentinel(s);
+        cursor.sentinel_bits = seq.exactSentinel(s);
         try s.storeCursorAddress(cursor, seq.ptr, seq.local_storage);
         try s.locals.put(s.arena, dest, .{ .cursor = cursor });
         return null;
@@ -13757,7 +13760,7 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
                 if (array.elem != .scalar) return error.UnsupportedSignature;
                 const slot = try s.newCursor(array.elem, if (ptr.passing == .writable) .mutable_array else .const_array, false);
                 slot.array_len = std.math.cast(u32, array.len) orelse return error.Overflow;
-                slot.array_sentinel = array.sentinel;
+                slot.sentinel_bits = array.sentinel;
                 try s.storePointer(slot, store.rhs, 0);
                 try s.locals.put(s.arena, store.lhs, .{ .cursor = slot });
                 return null;
@@ -13835,6 +13838,7 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
         const info = bound.pointer;
         const slot = try s.newCursor(.{ .scalar = .{ .integer = info.child } }, info.passing(), false);
         slot.field_alignment = info.attrs.alignment;
+        slot.sentinel_bits = info.sentinel;
         break :blk slot;
     };
     try s.storePointer(cursor, store.rhs, 0);
@@ -13850,25 +13854,25 @@ fn storePointer(s: *Sema, cursor: *Cursor, rhs: Inst.Ref, depth: u32) !void {
             const view = try cast.single(s, rhs, try cast.operand(s, depth), .{ .array_pointer = .{
                 .ty = .{ .elem = cursor.elem.scalar, .len = cursor.array_len },
                 .mode = if (cursor.passing == .mutable_array) .writable else .read_only,
-                .sentinel = cursor.array_sentinel,
+                .sentinel = cursor.sentinel_bits,
                 .allow_zero = false,
                 .alignment = cursor.field_alignment,
             } });
             return s.storeCursorAddress(cursor, view.sequence.ptr, view.sequence.local_storage);
         }
-        const seq = try s.sequenceAs(rhs, .{ .elem = cursor.elem, .passing = cursor.passing, .sentinel_bits = cursor.array_sentinel, .alignment = cursor.field_alignment }, 0);
+        const seq = try s.sequenceAs(rhs, cursor.sequenceType(), 0);
         if (try seq.fixedLen(s) != cursor.array_len) return error.ArrayLengthMismatch;
         return s.storeCursorAddress(cursor, seq.ptr, seq.local_storage);
     }
     if (cursor.passing.isSlice()) {
         const seq = if (cursor.optional)
-            try s.optionalSliceValue(.{ .elem = cursor.elem, .passing = cursor.passing, .alignment = cursor.field_alignment }, rhs, depth)
+            try s.optionalSliceValue(cursor.sequenceType(), rhs, depth)
         else
-            try s.sequenceAs(rhs, .{ .elem = cursor.elem, .passing = cursor.passing, .alignment = cursor.field_alignment }, depth);
+            try s.sequenceAs(rhs, cursor.sequenceType(), depth);
         return s.storeCursor(cursor, seq);
     }
     if (cursor.passing.isMany()) {
-        const ptr = (try s.manyArgument(rhs, .{ .elem = cursor.elem, .passing = cursor.passing, .alignment = cursor.field_alignment }, depth)).slice_ptr;
+        const ptr = (try s.manyArgument(rhs, cursor.sequenceType(), depth)).slice_ptr;
         return s.storeCursorAddress(cursor, ptr.ptr, ptr.local_storage);
     }
     if (cursor.elem == .record and s.locals.contains(rhs)) {
@@ -13905,7 +13909,7 @@ const SliceAddress = struct {
                 .elem = cursor.elem,
                 .ptr = word,
                 .writable = cursor.passing.isMutableSlice(),
-                .sentinel = if (cursor.passing.terminated()) 0 else null,
+                .sentinel = cursor.sequenceType().sentinel(),
                 .local_storage = cursor.local_storage,
             } };
         };
@@ -13922,7 +13926,7 @@ const SliceAddress = struct {
         const value = try a.load(s);
         return .{ .type_value = .{ .single_pointer = .{
             .child = switch (a.part) {
-                .whole => .{ .pointer = try value.sequence.sliceInfo() },
+                .whole => .{ .pointer = try value.sequence.sliceInfo(s) },
                 .ptr => .{ .pointer = try value.slice_ptr.info() },
                 .len => .{ .scalar = .{ .integer = usize_type } },
             },
@@ -13941,7 +13945,7 @@ const SliceAddress = struct {
                 .len => return s.storeScalar(cursor.slot, 8, .{ .integer = usize_type }, rhs, 0),
                 .ptr => {
                     const passing = pointer.Passing.forMany(!cursor.passing.isMutableSlice(), cursor.passing.terminated());
-                    const ptr = (try s.manyArgument(rhs, .{ .elem = cursor.elem, .passing = passing }, 0)).slice_ptr;
+                    const ptr = (try s.manyArgument(rhs, .{ .elem = cursor.elem, .passing = passing, .sentinel_bits = cursor.sentinel_bits }, 0)).slice_ptr;
                     if (s.in_loop and ptr.local_storage and !cursor.local_storage) return error.UnsupportedBody;
                     return s.storeCursorAddress(cursor, ptr.ptr, ptr.local_storage);
                 },
@@ -13951,11 +13955,11 @@ const SliceAddress = struct {
         if (s.query_depth != 0 or cell.runtime_depth != s.runtime_depth) return error.RuntimeArgument;
         var seq = cell.value.*;
         switch (a.part) {
-            .whole => seq = try s.sequenceArgument(rhs, seq.elem, try seq.slicePassing(), 0),
+            .whole => seq = try s.sequenceAs(rhs, try seq.sliceType(s), 0),
             .len => seq.len = try s.scalarValue(.{ .integer = usize_type }, rhs, 0),
             .ptr => {
-                const passing = pointer.Passing.forMany(seq.writer == .none, seq.sentinel == 0);
-                const ptr = (try s.manyArgument(rhs, .{ .elem = seq.elem, .passing = passing }, 0)).slice_ptr;
+                const passing = pointer.Passing.forMany(seq.writer == .none, seq.sentinel != null);
+                const ptr = (try s.manyArgument(rhs, .{ .elem = seq.elem, .passing = passing, .sentinel_bits = seq.exactSentinel(s) }, 0)).slice_ptr;
                 seq.ptr = ptr.ptr;
                 seq.local_storage = ptr.local_storage;
                 seq.table = null;
@@ -14011,7 +14015,9 @@ fn newCursor(s: *Sema, elem: Program.Element, passing: pointer.Passing, optional
 }
 
 fn bindCursor(s: *Sema, ref: Inst.Ref, seq: Sequence, optional: bool) !void {
-    const cursor = try s.newCursor(seq.elem, try seq.slicePassing(), optional);
+    const ty = try seq.sliceType(s);
+    const cursor = try s.newCursor(seq.elem, ty.passing, optional);
+    cursor.sentinel_bits = ty.sentinel_bits;
     cursor.field_alignment = seq.alignment;
     try s.storeCursor(cursor, seq);
     try s.locals.put(s.arena, ref, .{ .cursor = cursor });
@@ -14050,7 +14056,7 @@ fn loadCursor(s: *Sema, ref: Inst.Ref, cursor: *const Cursor) !Local {
         .is_c = cursor.passing.isC(),
         .allow_zero = cursor.passing.allowZero(),
         .alignment = cursor.field_alignment,
-        .sentinel = if (cursor.passing.terminated()) 0 else null,
+        .sentinel = cursor.sequenceType().sentinel(),
         .writable = cursor.passing.isMutableMany(),
         .local_storage = cursor.local_storage,
     } };
@@ -14062,7 +14068,7 @@ fn loadCursor(s: *Sema, ref: Inst.Ref, cursor: *const Cursor) !Local {
         .array = false,
         .array_ptr = fixed,
         .alignment = cursor.field_alignment,
-        .sentinel = if (fixed) cursor.array_sentinel else if (cursor.passing.terminated()) 0 else null,
+        .sentinel = cursor.sequenceType().sentinel(),
         .writer = if (cursor.passing.isWritableSequence()) ref else .none,
         .allow_zero = cursor.passing.allowZero(),
         .local_storage = cursor.local_storage,
@@ -14684,7 +14690,7 @@ const PointerCast = struct {
 };
 
 fn pointerCast(s: *Sema, owner: Inst.Ref, target: pointer.Info, source: Local, flags: Inst.FullPtrCastFlags) !Local {
-    if (target.terminated) return error.UnsupportedExpression;
+    if (target.sentinel != null) return error.UnsupportedExpression;
     var view: Many = switch (source) {
         .record => |r| blk: {
             if (r.borrow == .none or r.ty.hasBorrow(.any)) return error.TypeMismatch;
@@ -20741,7 +20747,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
                 if (conditional != null or cell.runtime_depth != s.runtime_depth) return error.RuntimeArgument;
                 // Replace the descriptor only after reading the old slice. Aliases keep their copy.
                 const seq = cell.value.*;
-                cell.value.* = if (s.evaluation.depth == 0) try s.knownSlice(store.rhs, seq.elem) else try s.sequenceArgument(store.rhs, seq.elem, try seq.slicePassing(), 0);
+                cell.value.* = if (s.evaluation.depth == 0) try s.knownSlice(store.rhs, seq.elem) else try s.sequenceAs(store.rhs, try seq.sliceType(s), 0);
                 return;
             },
             .comptime_integer => |cell| {
@@ -23757,7 +23763,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                         if (src.passing.allowZero() and !dest.passing.allowZero() and !dest.passing.isC()) return error.TypeMismatch;
                         try checkAlignment(dest.elem, src.alignment, dest.alignment);
                         try checkSlice(src.elem, src.passing.isMutableSlice() or src.passing.isMutableMany(), dest.elem, dest.passing.isMutableSlice() or dest.passing.isMutableMany());
-                        if (dest.passing.terminated() and !src.passing.terminated()) return error.TypeMismatch;
+                        if (dest.sentinel() != null and src.sentinel() != dest.sentinel()) return error.TypeMismatch;
                         if (call.borrows_local) return error.UnsupportedBody;
                     } else if (result == .error_wide) {
                         if (call.ty.error_wide.payload != result.error_wide.payload) return error.TypeMismatch;
@@ -25327,14 +25333,13 @@ const PointerPeer = struct {
             .sentinel = peer.sentinel,
             .alignment = peer.alignment,
         } };
-        if (peer.elem.scalar != .integer or (peer.sentinel orelse 0) != 0) return error.UnsupportedSignature;
-        var info = try pointer.Info.init(peer.elem.scalar.integer, peer.size(), .{
+        if (peer.elem.scalar != .integer) return error.UnsupportedSignature;
+        const info = try pointer.Info.init(peer.elem.scalar.integer, peer.size(), .{
             .is_const = !peer.writable,
             .is_volatile = false,
             .allow_zero = peer.allow_zero,
             .alignment = peer.alignment,
-        });
-        info.terminated = peer.sentinel == 0;
+        }, peer.sentinel);
         return .{ .pointer = info };
     }
 };
@@ -26461,8 +26466,7 @@ fn tupleOperand(s: *Sema, ty: Program.TypeValue, ref: Inst.Ref, depth: u32) !Loc
     }
     if (ty == .pointer and ty.pointer.size == .slice) {
         const ptr = ty.pointer;
-        const elem: Program.Element = .{ .scalar = .{ .integer = ptr.child } };
-        return .{ .sequence = try s.sequenceAs(ref, .{ .elem = elem, .passing = ptr.passing(), .alignment = ptr.attrs.alignment }, depth + 1) };
+        return .{ .sequence = try s.sequenceAs(ref, Program.Result.fromSlice(ptr).slice, depth + 1) };
     }
     if (ty.is(.void_type) or ty.is(.comptime_int_type)) return s.tupleCoercion(ty, try s.infer(ref, depth + 1, null));
     const scalar = try ty.scalar();
@@ -26577,7 +26581,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
         if (element.* == .sequence) {
             const seq = element.sequence;
             if (seq.array_ptr and seq.elem.same(.{ .scalar = .{ .integer = byte } })) continue;
-            if ((try seq.sliceInfo()).child == byte) continue;
+            if ((try seq.sliceInfo(s)).child == byte) continue;
         }
         switch (element.*) {
             .integer, .wide_int, .spill, .boolean, .float, .float_literal, .type_value, .enum_value, .tuple, .void_value => {},
@@ -28543,7 +28547,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     const seq = value.sequence;
                     op.inferred = .{ .sequence = seq };
                     if (seq.array or seq.array_ptr) break :blk .{ .inferred_array = try seq.arrayInfo(s) };
-                    break :blk .{ .inferred_pointer = try seq.sliceInfo() };
+                    break :blk .{ .inferred_pointer = try seq.sliceInfo(s) };
                 }
                 if (value == .empty_tuple_ptr) {
                     inline_only = true;
@@ -28573,7 +28577,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                                 continue;
                             }
                             const slot = (try frame.layout.field(.slice)).start;
-                            field.* = .{ .slice = try seq.sliceInfo() };
+                            field.* = .{ .slice = try seq.sliceInfo(s) };
                             frame.inputs[slot..][0..2].* = .{ seq.ptr, seq.len };
                             continue;
                         }
@@ -30137,7 +30141,7 @@ fn infoPayload(binding: Local) !Local {
                 .attrs = .{ .is_const = !ptr.writable, .is_volatile = ptr.is_volatile, .allow_zero = ptr.allow_zero, .alignment = ptr.alignment },
             } };
         },
-        .pointer => |ptr| .{ .pointer_info = .{ .child = (try integerTypeValue(ptr.child)).type_value, .size = ptr.size, .attrs = ptr.attrs, .sentinel = if (ptr.terminated) 0 else null } },
+        .pointer => |ptr| .{ .pointer_info = .{ .child = (try integerTypeValue(ptr.child)).type_value, .size = ptr.size, .attrs = ptr.attrs, .sentinel = ptr.sentinel } },
         .array_pointer => |a| .{ .pointer_info = .{
             .child = .{ .array = .{ .ty = a.ty, .sentinel = a.sentinel } },
             .size = .one,
@@ -33252,6 +33256,10 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
         }
         if (stmts.len == 1 and p.tree.fullSwitch(stmts[0]) != null) {
             for (body) |inst| if (p.tag(inst) == .switch_block and p.data(inst).pl_node.src_node.toAbsolute(s.baseline) == stmts[0]) {
+                if (try s.typeSwitch(inst)) |sel| {
+                    defer s.endSelection(inst, sel);
+                    return s.conditionalOperand(try sel.breakValue(p.zir, inst, i), depth + 1, arg_type, slice);
+                }
                 const key, const sw = try s.decodeSwitch(inst, depth, .{ .break_value = i });
                 return s.switchValue(key, sw, depth, .{ .scalar = arg_type });
             };

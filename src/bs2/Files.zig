@@ -345,7 +345,10 @@ pub const Decl = struct {
                     .type_value => try writer.writeAll("type"),
                 }
             },
-            .pointer => |ptr| try writer.print("P{d}:{d}:{d}", .{ @backingInt(ptr.passing()), if (ptr.attrs.alignment) |a| a.toByteUnits() else 0, @backingInt(ptr.child) }),
+            .pointer => |ptr| {
+                try writer.print("P{d}:{d}:{d}", .{ @backingInt(ptr.passing()), if (ptr.attrs.alignment) |a| a.toByteUnits() else 0, @backingInt(ptr.child) });
+                if (ptr.sentinel) |bits| try writer.print(":{d}", .{bits});
+            },
             .optional => |payload| try writeScalar(writer, .{ .optional = payload }),
             .optional_comptime_int => try writer.writeByte('?'),
             .vector => unreachable,

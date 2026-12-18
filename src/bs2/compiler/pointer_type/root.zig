@@ -146,27 +146,26 @@ pub const Info = struct {
     child: Int,
     size: Size,
     attrs: Attributes,
-    terminated: bool,
+    sentinel: ?u64,
 
-    pub fn init(child: Int, size: Size, attrs: Attributes) !Info {
+    pub fn init(child: Int, size: Size, attrs: Attributes, sentinel: ?u64) !Info {
         if (size == .one or attrs.is_volatile) return error.UnsupportedSignature;
+        if (sentinel != null and (size == .c or attrs.allow_zero)) return error.UnsupportedSignature;
         if (child.bits() != 8 and child.bits() != 16 and child.bits() != 32 and child.bits() != 64) return error.UnsupportedSignature;
         var resolved = attrs;
         resolved.allow_zero = attrs.allow_zero or size == .c;
-        return .{ .child = child, .size = size, .attrs = resolved, .terminated = false };
+        return .{ .child = child, .size = size, .attrs = resolved, .sentinel = sentinel };
     }
 
     pub fn fromPassing(child: Int, mode: Passing, explicit: ?std.mem.Alignment) !Info {
         if (mode == .slice_string or (!mode.isSlice() and !mode.isMany())) return error.UnsupportedSignature;
         const size: Size = if (mode.isSlice()) .slice else if (mode.isC()) .c else .many;
-        var info = try init(child, size, .{ .is_const = !mode.isMutableSlice() and !mode.isMutableMany(), .is_volatile = false, .allow_zero = mode.allowZero(), .alignment = explicit });
-        info.terminated = mode.terminated();
-        return info;
+        return init(child, size, .{ .is_const = !mode.isMutableSlice() and !mode.isMutableMany(), .is_volatile = false, .allow_zero = mode.allowZero(), .alignment = explicit }, if (mode.terminated()) 0 else null);
     }
 
     pub fn passing(info: Info) Passing {
         if (info.size == .c) return if (info.attrs.is_const) .c else .mutable_c;
-        const mode = if (info.size == .slice) Passing.forSlice(info.attrs.is_const, info.terminated) else Passing.forMany(info.attrs.is_const, info.terminated);
+        const mode = if (info.size == .slice) Passing.forSlice(info.attrs.is_const, info.sentinel != null) else Passing.forMany(info.attrs.is_const, info.sentinel != null);
         return mode.qualified(info.attrs.allow_zero) catch unreachable;
     }
 
@@ -236,8 +235,7 @@ test "integer pointer passing preserves Zig type information and word count" {
             const ptr = @typeInfo(P).pointer;
             const child = try Int.init(.unsigned, 32);
             const align_attr: ?std.mem.Alignment = if (ptr.attrs.@"align") |a| .fromByteUnits(a) else null;
-            var info = try Info.init(child, ptr.size, .{ .is_const = ptr.attrs.@"const", .is_volatile = ptr.attrs.@"volatile", .allow_zero = ptr.attrs.@"allowzero", .alignment = align_attr });
-            info.terminated = ptr.sentinel() != null;
+            const info = try Info.init(child, ptr.size, .{ .is_const = ptr.attrs.@"const", .is_volatile = ptr.attrs.@"volatile", .allow_zero = ptr.attrs.@"allowzero", .alignment = align_attr }, if (ptr.sentinel()) |bits| bits else null);
             const mode = info.passing();
             try testing.expectEqual(expected, mode);
             try testing.expectEqual(@sizeOf(P) / @sizeOf(usize), mode.words());
@@ -260,6 +258,6 @@ test "ordinary pointers exclude other passing modes, sizes and padded integers" 
     for ([_]Passing{ .value, .minimal, .many_string, .slice_string, .const_array, .mutable_array, .array_value, .read_only, .writable }) |mode| {
         try testing.expectError(error.UnsupportedSignature, Info.fromPassing(child, mode, null));
     }
-    try testing.expectError(error.UnsupportedSignature, Info.init(child, .one, .{ .is_const = true, .is_volatile = false, .allow_zero = false }));
-    try testing.expectError(error.UnsupportedSignature, Info.init(try Int.init(.unsigned, 24), .slice, .{ .is_const = false, .is_volatile = false, .allow_zero = false }));
+    try testing.expectError(error.UnsupportedSignature, Info.init(child, .one, .{ .is_const = true, .is_volatile = false, .allow_zero = false }, null));
+    try testing.expectError(error.UnsupportedSignature, Info.init(try Int.init(.unsigned, 24), .slice, .{ .is_const = false, .is_volatile = false, .allow_zero = false }, null));
 }

@@ -86,6 +86,11 @@ pub const Selection = struct {
         const reader: Reader = .{ .zir = zir, .target = target, .offset = 0 };
         return (try reader.arm(sel.body, sel.index, false)).result;
     }
+
+    pub fn breakValue(sel: Selection, zir: Zir, sw: Inst.Index, block: Inst.Index) !Inst.Ref {
+        const reader: Reader = .{ .zir = zir, .target = sw, .offset = 0, .mode = .{ .break_value = block } };
+        return (try reader.arm(sel.body, sel.index, false)).result;
+    }
 };
 
 /// AstGen numbers single and grouped cases independently in source order.

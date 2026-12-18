@@ -1328,7 +1328,7 @@ pub const Element = union(enum) {
         }
 
         pub fn fromInfo(ptr: pointer.Info) !Slice {
-            if (ptr.size != .slice or ptr.terminated or ptr.attrs.allow_zero or ptr.attrs.alignment != null) return error.UnsupportedSignature;
+            if (ptr.size != .slice or ptr.sentinel != null or ptr.attrs.allow_zero or ptr.attrs.alignment != null) return error.UnsupportedSignature;
             return .{ .elem = ptr.child, .writable = !ptr.attrs.is_const, .nested = false };
         }
     };
@@ -2418,7 +2418,7 @@ pub const Result = union(enum) {
 
     pub fn fromSlice(ptr: pointer.Info) Result {
         assert(ptr.size == .slice);
-        return .{ .slice = .{ .elem = .{ .scalar = .{ .integer = ptr.child } }, .passing = ptr.passing(), .alignment = ptr.attrs.alignment } };
+        return .{ .slice = .{ .elem = .{ .scalar = .{ .integer = ptr.child } }, .passing = ptr.passing(), .alignment = ptr.attrs.alignment, .sentinel_bits = ptr.sentinel } };
     }
 
     pub fn recordPayload(r: Result) ?*const Record {
@@ -4109,7 +4109,7 @@ pub const Signature = struct {
             };
             if (slice) |expected| {
                 const got = actual.parameter(i);
-                if (expected.size != .slice or got.passing != expected.passing() or got.alignment != expected.attrs.alignment or
+                if (expected.size != .slice or got.passing != expected.passing() or got.alignment != expected.attrs.alignment or got.sequenceType().sentinel() != expected.sentinel or
                     !got.elem.same(.{ .scalar = .{ .integer = expected.child } })) return error.TypeMismatch;
                 continue;
             }
@@ -4427,9 +4427,7 @@ pub const Signature = struct {
         }
         if (arg == .inferred_pointer) {
             if (param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
-            sig.passing[index] = arg.inferred_pointer.passing();
-            sig.alignments[index] = arg.inferred_pointer.attrs.alignment;
-            sig.scalars[index] = .{ .integer = arg.inferred_pointer.child };
+            sig.pointerParameter(index, arg.inferred_pointer);
             return;
         }
         if (param.ty == .slice) {
@@ -4569,9 +4567,8 @@ pub const Signature = struct {
                     break :blk try sig.vectorParameter(index, param.ty.parameter, ty.type_arg.vector);
                 }
                 if (ty == .type_arg and ty.type_arg == .pointer) {
-                    const slice = try Element.Slice.fromInfo(ty.type_arg.pointer);
-                    sig.passing[index] = ty.type_arg.pointer.passing();
-                    break :blk .{ .integer = slice.elem };
+                    sig.pointerParameter(index, ty.type_arg.pointer);
+                    return;
                 }
             }
             if (param.ty == .ref) if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .vector_type) {
@@ -4609,6 +4606,16 @@ pub const Signature = struct {
 
     pub fn typeArgument(sig: *const Signature, param: generic.Parameter) bool {
         return param.isTypeArgument() or (param.ty == .parameter and sig.boundToType(param.ty.parameter));
+    }
+
+    fn pointerParameter(sig: *Signature, index: usize, ptr: pointer.Info) void {
+        sig.alignments[index] = ptr.attrs.alignment;
+        sig.passing[index] = ptr.passing();
+        sig.scalars[index] = .{ .integer = ptr.child };
+        if (ptr.sentinel) |bits| {
+            sig.sentinel_slices.set(index);
+            sig.aggregate_info[index] = .{ .sentinel = bits };
+        }
     }
 
     fn resolveSlice(sig: *const Signature, slice: generic.Slice) !Result.Slice {
@@ -4702,7 +4709,7 @@ pub const Signature = struct {
             if (spec.result.slice.aligned) |index| {
                 if (@TypeOf(resolver) == @TypeOf(null) or slice.elem.scalar != .integer) return error.UnsupportedSignature;
                 const alignment = try resolver.resultAlignment(decl, index, sig.instance);
-                const info = try pointer.Info.init(slice.elem.scalar.integer, p.data(index).ptr_type.size, .{ .is_const = !spec.result.slice.writable, .is_volatile = false, .allow_zero = false, .alignment = alignment });
+                const info = try pointer.Info.init(slice.elem.scalar.integer, p.data(index).ptr_type.size, .{ .is_const = !spec.result.slice.writable, .is_volatile = false, .allow_zero = false, .alignment = alignment }, slice.sentinel());
                 slice.passing = info.passing();
                 slice.alignment = info.attrs.alignment;
             }
@@ -4864,6 +4871,7 @@ pub const Signature = struct {
             .tagged_optional = false,
             .array_len = 0,
             .sentinel_bits = info.sentinel,
+            .alignment = sig.alignments[index],
         };
         if (sig.passing[index].isArray()) return .{
             .elem = .{ .scalar = sig.scalars[index] },
@@ -5683,9 +5691,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
                 sig.setElement(index, .{ .record = arg.record_type.record });
             } else if (arg == .inferred_pointer or (arg == .type_arg and arg.type_arg == .pointer)) {
                 const ptr = if (arg == .inferred_pointer) arg.inferred_pointer else arg.type_arg.pointer;
-                sig.alignments[index] = ptr.attrs.alignment;
-                sig.passing[index] = ptr.passing();
-                sig.scalars[index] = .{ .integer = ptr.child };
+                sig.pointerParameter(index, ptr);
             } else {
                 sig.passing[index] = .value;
                 sig.scalars[index] = if (arg == .inferred) arg.inferred else try arg.type_arg.scalar();

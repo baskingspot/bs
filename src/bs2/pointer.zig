@@ -60,11 +60,8 @@ pub const Reflection = struct {
                 .alignment = ptr.attrs.alignment,
             } };
         }
-        if (ptr.sentinel) |end| if (end != 0 or ptr.attrs.allow_zero) return null;
         const int = ptr.child.integer() catch return null;
-        var info = Info.init(int, ptr.size, ptr.attrs) catch return null;
-        info.terminated = ptr.sentinel != null;
-        return .{ .pointer = info };
+        return .{ .pointer = Info.init(int, ptr.size, ptr.attrs, ptr.sentinel) catch return null };
     }
 };
 
@@ -94,7 +91,7 @@ pub const Aligned = struct {
     }
 
     pub fn resolve(ty: Aligned, child: Int, alignment: std.mem.Alignment) !Info {
-        return Info.init(child, ty.size, .{ .is_const = ty.is_const, .is_volatile = false, .allow_zero = ty.allow_zero, .alignment = alignment });
+        return Info.init(child, ty.size, .{ .is_const = ty.is_const, .is_volatile = false, .allow_zero = ty.allow_zero, .alignment = alignment }, null);
     }
 };
 
