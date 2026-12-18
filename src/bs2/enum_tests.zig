@@ -6,6 +6,45 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "@tagName of a literal or a known tag points to a sentinel array" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(i16) { first = 501, @"two words" = -9 };
+        \\export fn start() u8 {
+        \\    const a = @tagName(.@"a b");
+        \\    const b = @tagName(E.@"two words");
+        \\    if (@TypeOf(a) != *const [3:0]u8) return 1;
+        \\    if (@TypeOf(b) != *const [9:0]u8) return 2;
+        \\    return a[1] + b[3] + a[3] + b[9];
+        \\}
+    , "start", 64);
+}
+
+test "@tagName selects a terminated slice by signed tag across edits and replay" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const original = "const E = enum(i16) { x = 501, bravo = -9, end = 0 };";
+    const edited = "const E = enum(i16) { x = 501, charlie = -9, end = 0 };";
+    const body =
+        \\fn name(tag: i16) [:0]const u8 {
+        \\    const e: E = @fromBackingInt(tag);
+        \\    return @tagName(e);
+        \\}
+        \\export fn start() u8 {
+        \\    const n = name(-9);
+        \\    if (name(501).len != 1 or name(0)[2] != 'd') return 1;
+        \\    if (n[n.len] != 0) return 2;
+        \\    return n[0] + @as(u8, @intCast(n.len));
+        \\}
+    ;
+    const moved = "const unused = 5;" ++ edited;
+    inline for (.{ original, edited, moved, edited, original }, .{ 103, 106, 106, 106, 103 }, .{ 0, 1, 2, 2, 1 }) |source, expected, reused| {
+        try tests.checkSource(&s, source ++ body, "start", expected);
+        try testing.expectEqual(reused, s.committed.?.reused);
+    }
+}
+
 test "pointer alignment passes through an optional enum constructor to a comptime parameter" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -274,6 +313,32 @@ test "a switch with a local label returns an enum into a mutable binding" {
         \\    return 42;
         \\}
     , "start", 42);
+}
+
+test "typed enum variables retain declaration identity across edits and stores" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const types =
+        \\const A = enum(u8) { first = 7, last = 35 };
+        \\const B = enum(u8) { first = 7, last = 35 };
+        \\const Alias = A;
+    ;
+    const body =
+        \\export fn start() u8 {
+        \\    var item: Alias = .first;
+        \\    const before = @backingInt(item);
+        \\    item = .last;
+        \\    return before + @backingInt(item);
+        \\}
+    ;
+    try tests.checkSource(&s, types ++ body, "start", 42);
+    try tests.checkSource(&s, "const A = enum(u8) { first = 2, last = 17 }; const Alias = A;" ++ body, "start", 19);
+    const start = types ++ "export fn start() u8 { var item: Alias = ";
+    const end = "; return @backingInt(item); }";
+    try testing.expectError(error.TypeMismatch, s.compile(start ++ "B.first; item = .last" ++ end, "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(start ++ "A.first; item = B.last" ++ end, "start"));
+    try tests.checkSource(&s, start ++ "undefined; item = A.last" ++ end, "start", 35);
+    try tests.checkSource(&s, start ++ "@fromBackingInt(35); item = undefined; item = @fromBackingInt(7)" ++ end, "start", 7);
 }
 
 test "integer switch rechecks translated enumerators used only as labels" {

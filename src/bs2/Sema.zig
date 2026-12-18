@@ -223,6 +223,10 @@ const Variable = struct {
     enum_type: ?*const Enum = null,
     packed_type: ?PackedType = null,
 
+    fn fromEnum(ty: *const Enum, ref: ?ir.Ref) !Variable {
+        return .{ .ty = .{ .integer = try ty.runtimeTag() }, .ref = ref, .enum_type = ty };
+    }
+
     fn operand(v: Variable, s: *Sema, rhs: Inst.Ref) !ir.Ref {
         if (v.packed_type) |ty| return s.packedRecordOperand(ty, rhs);
         if (v.enum_type) |ty| return s.enumFieldValue(ty, rhs, 0);
@@ -2980,7 +2984,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 .alloc_mut => blk: {
                     if (init_store.lhs != ref) return unsupported;
                     const type_ref = p.data(ptr).un_node.operand;
-                    const bound = (s.bindTypedPointer(type_ref, init_store) catch |err| return s.localTypeFailure(local, err)) orelse continue;
+                    const bound = (s.bindTypedLocal(type_ref, init_store) catch |err| return s.localTypeFailure(local, err)) orelse continue;
                     if (bound == .layout_int and bound.layout_int.isWideUnsigned()) {
                         try s.bindWide(ref, try s.wideOperand(try s.infer(init_store.rhs, 0, null), bound.layout_int));
                         continue;
@@ -5634,6 +5638,10 @@ fn enumTarget(s: *Sema, target: Inst.Ref) !?*const Enum {
     const ref = Program.generic.castTarget(p.zir, target) catch return null;
     if (s.argument_enum) |arg| if (ref == arg.call) return arg.ty;
     if (ref.toIndex()) |i| if (p.tag(i) == .ret_type) return s.return_enum;
+    if (ref.toIndex()) |i| if (p.tag(i) == .elem_type) {
+        const ptr = s.resultLocationPtr(i) catch return null;
+        if (s.variables.get(ptr)) |v| return v.enum_type;
+    };
     if (ref.toIndex()) |i| if (isTypeQuery(p, i)) try s.bindLocal(ref);
     if (try s.findLocal(ref)) |local| return if (local == .enum_type) local.enum_type else null;
     if (ref.toIndex()) |i| if (p.tag(i) == .field_ptr_load)
@@ -6176,6 +6184,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             const ty = opt.ty.scalar();
             return .typed(ty, if (opt.status != null) opt.ref else try s.unpackPayload(opt.ref, ty.storage()));
         },
+        .tag_name => return s.tagName(i, depth),
         .str, .embed_file => return s.stringLocal(i),
         .array_cat => return s.arrayCat(p.storeOperands(i), depth + 1),
         .decl_val => {
@@ -6735,6 +6744,34 @@ fn reduceVector(s: *Sema, i: Inst.Index, depth: u32) !Local {
     return .{ .boolean = try s.add(.{ .width = .byte, .kind = .{ .reduce_mask = .{ .mask = matches.bool_vector, .op = op } } }) };
 }
 
+fn tagName(s: *Sema, i: Inst.Index, depth: u32) !Local {
+    const value = try s.infer(s.file.program.data(i).un_node.operand, depth + 1, null);
+    if (value == .enum_literal) return s.inlineString(.{ .literal = value.enum_literal });
+    if (value != .enum_value) return error.TypeMismatch;
+    const e = value.enum_value;
+    if (e.ty.nonexhaustive) return error.UnsupportedEnum;
+    const fields = e.ty.fields;
+    const tag = e.ty.tag;
+    if (s.knownInt(.typed(tag, e.ref))) |n| {
+        const index = std.mem.findScalar(i128, fields.values(), @intCast(n)) orelse return error.InvalidEnumTag;
+        return s.inlineString(.{ .literal = fields.keys()[index] });
+    }
+
+    // Only runtime names are slices. Exhaustiveness leaves the first field
+    // as the only possible match when all other comparisons fail.
+    var result = (try s.inlineString(.{ .literal = fields.keys()[0] })).sequence;
+    result.array_ptr = false;
+    for (fields.keys()[1..], fields.values()[1..]) |name, n| {
+        const split = (try s.runtimeCompare(.eq, e.ref, try s.coerce(.{ .literal = n }, tag), tag)).runtime;
+        const item = (try s.inlineString(.{ .literal = name })).sequence;
+        const yes = try s.endArm(item.ptr);
+        try s.beginElse(split);
+        const no = try s.endArm(result.ptr);
+        result.ptr, result.len = try s.mergePair(split, yes, no, .{ item.ptr, item.len }, .{ result.ptr, result.len });
+    }
+    return .{ .sequence = result };
+}
+
 fn stringLocal(s: *Sema, i: Inst.Index) !Local {
     const p = &s.file.program;
     if (p.tag(i) == .str) return s.inlineString(.{ .literal = p.data(i).str.get(p.zir) });
@@ -7039,6 +7076,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             if (obj != .process) return null;
             break :blk try processField(obj, name);
         },
+        .tag_name => try s.tagName(inst, depth),
         .str, .embed_file => try s.stringLocal(inst),
         .decl_val, .decl_ref => try s.dataLocal(try s.bindData(.decl(try p.declName(base)), s.next_order) orelse return null),
         .elem_ptr_node, .elem_ptr_load, .slice_start, .slice_end, .slice_sentinel, .slice_length => try s.lowerSubscript(inst, depth),
@@ -7137,7 +7175,8 @@ fn inferVariable(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref) !?Variable {
     }
     if (value == .enum_value) {
         const e = value.enum_value;
-        return .{ .ty = .{ .integer = try e.ty.runtimeTag() }, .ref = e.ref, .enum_type = e.ty };
+        const variable = try Variable.fromEnum(e.ty, e.ref);
+        return variable;
     }
     const ty, const ref = s.localWord(value) catch return error.UnsupportedBody;
     return .{ .ty = ty, .ref = ref };
@@ -7203,8 +7242,8 @@ fn bindWideOptional(s: *Sema, ref: Inst.Ref, opt: Local.Optional) !void {
     try s.locals.put(s.arena, ref, .{ .wide_slot = .{ .ptr = ptr, .ty = opt.ty.integer } });
 }
 
-// Return the resolved type to the scalar path only when no pointer was bound.
-fn bindTypedPointer(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeValue {
+// Return the resolved type to the scalar path only when no local was bound.
+fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeValue {
     const p = &s.file.program;
     const operand = try p.typeOperand(target);
     if (try p.optionalPointer(operand)) |opt| {
@@ -7224,7 +7263,16 @@ fn bindTypedPointer(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeV
         if (child != .ref) return error.UnsupportedSignature;
         break :blk try s.newCursor(.{ .scalar = .{ .integer = try child.integer() } }, ptr.passing, false);
     } else blk: {
-        const bound = try s.boundType(target);
+        const local = try s.typeBinding(target);
+        if (local == .enum_type) {
+            if (p.addresses.contains(store.lhs)) return error.UnsupportedBody;
+            // A cast in the initializer queries its result location's enum.
+            try s.variables.put(s.arena, store.lhs, try Variable.fromEnum(local.enum_type, null));
+            try s.assign(store, null);
+            return null;
+        }
+        if (local != .type_value) return error.TypeMismatch;
+        const bound = local.type_value;
         if (bound != .pointer) return bound;
         const info = bound.pointer;
         if (info.attrs.alignment != null) return error.UnsupportedSignature;
@@ -10429,7 +10477,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
         }
         return;
     };
-    const updated = if (conditional == null and current.enum_type == null and current.packed_type == null)
+    const updated = if (conditional == null and (current.enum_type == null or store.rhs == .undef) and current.packed_type == null)
         try s.initialScalar(current.ty, store.rhs) orelse {
             if (current.comptime_depth) |depth| if (depth != s.runtime_depth) return error.UnsupportedBody;
             // A loop back edge holds pointers into the live SSA definitions.
@@ -11483,7 +11531,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                         continue;
                     }
                     const bound = if (p.tag(alloc) == .alloc_mut)
-                        try s.bindTypedPointer(target, store) orelse continue
+                        try s.bindTypedLocal(target, store) orelse continue
                     else
                         try s.boundType(target);
                     if (bound == .layout_int and bound.layout_int.isWideUnsigned() and p.tag(alloc) == .alloc_mut) {
