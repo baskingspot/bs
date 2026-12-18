@@ -29155,7 +29155,7 @@ fn statementArm(s: *Sema, block: Inst.Index, node: Ast.Node.Index, body: []const
 const ArmSource = union(enum) {
     node: Ast.Node.Index,
     statements: []const Ast.Node.Index,
-    dispatch: struct { node: Ast.Node.Index, key: Operand, cases: switch_cases.Switch },
+    dispatch: StatementSwitch,
 };
 
 // Lower in source order: each store is visible to the rest of this arm,
@@ -29173,7 +29173,7 @@ fn lowerArm(s: *Sema, block: Inst.Index, source: ArmSource, body: []const Inst.I
     const terminated = switch (source) {
         .node => |node| try s.selectedStatements(block, node, body, result, depth),
         .statements => |stmts| try s.lowerStatements(stmts, body, result, depth + 1),
-        .dispatch => |d| try s.statementSwitch(block, d.node, d.key, d.cases, result, depth),
+        .dispatch => |d| try s.dispatchStatements(block, d, result, depth),
     };
     if (!terminated) if (tail) |ret| try s.lowerReturn(ret, result);
     if (terminated or tail != null) {
@@ -29296,16 +29296,30 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
         const sw = p.zir.getSwitchBlock(block);
         const success = sw.non_err_case.?;
         if (sw.catch_or_if_src_node_offset.unwrap().?.toAbsolute(s.baseline) != stmt or
-            !error_flow.callSyntax(p.tree, branch_ast.ast.cond_expr) or success.operand_is_ref or success.capture != .none) return unsupported;
+            !error_flow.callSyntax(p.tree, branch_ast.ast.cond_expr) or success.operand_is_ref) return unsupported;
         const call, const codes = try s.callWithErrorNames(sw.main_operand.toIndex() orelse return unsupported, depth);
         var body = success.body;
         if (p.tag(body[0]) == .ensure_err_union_payload_void) {
             if (call.ty != .error_void) return error.TypeMismatch;
             body = body[1..];
         }
+        if (success.capture == .by_val) body = body[switch_cases.capturePrefix(p.zir, body, block.toRef())..];
         const labels: SwitchLabels = .{ .sema = s, .owner = block, .ty = .{ .errors = codes } };
         const cases = try decodeLabels(labels, depth, .error_statement);
-        return s.statementSwitch(block, stmt, .typed(byte, try s.errorStatus(call)), try cases.withSuccess(s.arena, body), result orelse return unsupported, depth);
+        const key: Operand = .typed(byte, try s.errorStatus(call));
+        const ty = result orelse return unsupported;
+        defer _ = s.locals.swapRemove(block.toRef());
+        if (call.ty == .error_never) {
+            try s.locals.put(s.arena, block.toRef(), .{ .captured_error = .{ .names = codes, .ref = key.value.ref } });
+            return s.statementSwitch(block, branch_ast.ast.else_expr.unwrap().?, key, cases, ty, depth);
+        }
+        return s.dispatchStatements(block, .{
+            .node = stmt,
+            .key = key,
+            .cases = try cases.withSuccess(s.arena, body),
+            .errors = codes,
+            .payload = if (success.capture == .by_val) &call else null,
+        }, ty, depth);
     }
     if (p.tag(block) != .block) return unsupported;
     var cond = try p.conditional(block);
@@ -41963,6 +41977,30 @@ fn switchStatementArm(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, arm: sw
 }
 
 fn statementSwitch(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, operand_key: Operand, sw: switch_cases.Switch, result: Program.Result, depth: u32) anyerror!bool {
+    return s.dispatchStatements(block, .{ .node = stmt, .key = operand_key, .cases = sw }, result, depth);
+}
+
+const StatementSwitch = struct {
+    node: Ast.Node.Index,
+    key: Operand,
+    cases: switch_cases.Switch,
+    errors: ?*ErrorNames = null,
+    payload: ?*const Emitted = null,
+
+    // AstGen shares the switch ref between the success payload and the error.
+    // Bind it after branching: result storage is undefined on the error edges.
+    fn bind(d: StatementSwitch, s: *Sema, block: Inst.Index, arm: switch_cases.Arm) !void {
+        const codes = d.errors orelse return s.bindSwitchCapture(d.key, d.cases, arm);
+        if (arm.index == null) {
+            if (d.payload) |call| try s.bindPayload(block.toRef(), call.*);
+        } else try s.locals.put(s.arena, block.toRef(), .{ .captured_error = .{ .names = codes, .ref = d.key.value.ref } });
+    }
+};
+
+fn dispatchStatements(s: *Sema, block: Inst.Index, dispatch: StatementSwitch, result: Program.Result, depth: u32) anyerror!bool {
+    const stmt = dispatch.node;
+    const operand_key = dispatch.key;
+    const sw = dispatch.cases;
     // Explicit returns coerce to the function result independently. Only
     // arms breaking to this switch can contribute to an assignment join.
     if (sw.fallback.result != .void_value) {
@@ -41975,7 +42013,7 @@ fn statementSwitch(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, operand_ke
     }
     defer s.endSwitchCapture(sw);
     if (sw.select(s.knownInt(operand_key))) |arm| {
-        try s.bindSwitchCapture(operand_key, sw, arm);
+        try dispatch.bind(s, block, arm);
         if (arm.forwarded_error != null or (s.switch_loop != null and s.switch_loop.?.owner == block))
             return try s.switchStatementArm(block, stmt, arm, result, depth) == null;
         const node = try switch_cases.statement(arm.index, s.file.program.tree, stmt);
@@ -42003,7 +42041,7 @@ fn statementSwitch(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, operand_ke
     for (sw.cases, 0..) |case, i| {
         if (i == postponed) continue;
         const split = try s.switchBranch(key, case.ranges);
-        try s.bindSwitchCapture(operand_key, sw, case.arm);
+        try dispatch.bind(s, block, case.arm);
         const vars = try s.switchStatementArm(block, stmt, case.arm, result, depth) orelse {
             try s.afterGuard(split);
             continue;
@@ -42017,12 +42055,12 @@ fn statementSwitch(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, operand_ke
         const case = sw.cases[i];
         const split = try s.switchBranch(key, case.ranges);
         s.invertBranch(split);
-        try s.bindSwitchCapture(operand_key, sw, final);
+        try dispatch.bind(s, block, final);
         if (try s.switchStatementArm(block, stmt, final, result, depth) != null) return error.UnsupportedBody;
         try s.afterGuard(split);
         final = case.arm;
     }
-    try s.bindSwitchCapture(operand_key, sw, final);
+    try dispatch.bind(s, block, final);
     var right = try s.switchStatementArm(block, stmt, final, result, depth) orelse {
         if (n != 0) return error.UnsupportedBody;
         // The final arm has no split of its own. Its stores supply the

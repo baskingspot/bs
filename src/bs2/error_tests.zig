@@ -1462,6 +1462,33 @@ test "error type reads reuse reordered imports but invalidate changed membership
     }
 }
 
+test "error switch statements bind the call payload only on success" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct { a: u32, b: u32 };
+        \\fn read(n: u8) error{ Empty, Bad }!Pair {
+        \\    if (n == 0) return error.Empty;
+        \\    if (n == 1) return error.Bad;
+        \\    return .{ .a = n, .b = 30 };
+        \\}
+        \\fn probe(n: u8) u32 {
+        \\    if (read(n)) |pair| {
+        \\        return pair.a + pair.b;
+        \\    } else |err| switch (err) {
+        \\        error.Empty => {},
+        \\        else => return if (err == error.Bad) 7 else 99,
+        \\    }
+        \\    return 3;
+        \\}
+        \\export fn start() u32 {
+        \\    if (probe(0) != 3) return 1;
+        \\    if (probe(1) != 7) return 2;
+        \\    return probe(12);
+        \\}
+    , "start", 42);
+}
+
 test "void success and exhaustive failure arms of a merged error set" {
     var s = Session.init(gpa);
     defer s.deinit();

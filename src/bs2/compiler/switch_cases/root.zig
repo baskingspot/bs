@@ -654,6 +654,14 @@ pub fn wideDispatch(arena: Allocator, zir: Zir, i: Inst.Index, limit: usize, mod
     return cases;
 }
 
+pub fn capturePrefix(zir: Zir, raw: []const Inst.Index, capture: Inst.Ref) usize {
+    // A field access can take the capture's address before its debug binding.
+    const first = zir.instructions.get(@backingInt(raw[0]));
+    const offset: usize = @intFromBool(first.tag == .ref and first.data.un_tok.operand == capture and raw.len > 1);
+    const binding = zir.instructions.get(@backingInt(raw[offset]));
+    return if (binding.tag == .dbg_var_val and binding.data.str_op.operand == capture) offset + 1 else 0;
+}
+
 const Reader = struct {
     zir: Zir,
     target: Inst.Index,
@@ -758,10 +766,7 @@ const Reader = struct {
         if (raw.len == 0) return error.UnsupportedExpression;
         const first = r.zir.instructions.get(@backingInt(raw[0]));
         const capture = (r.zir.getSwitchBlock(r.target).payload_capture_placeholder.unwrap() orelse r.target).toRef();
-        // A field access can take the capture's address before its debug binding.
-        const offset: usize = @intFromBool(first.tag == .ref and first.data.un_tok.operand == capture and raw.len > 1);
-        const binding = r.zir.instructions.get(@backingInt(raw[offset]));
-        const skip = if (binding.tag == .dbg_var_val and binding.data.str_op.operand == capture) offset + 1 else 0;
+        const skip = capturePrefix(r.zir, raw, capture);
         if (raw.len == skip) return error.UnsupportedBody;
         if (r.mode == .known_statement or r.mode == .dispatch) return .init(raw[skip..], .void_value, index);
         // AstGen saves the error trace at entry to each catch switch prong.
