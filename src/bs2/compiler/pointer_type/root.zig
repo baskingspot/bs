@@ -180,6 +180,35 @@ pub const Info = struct {
     }
 };
 
+/// Divide first for exact casts: after cancellation the denominator must
+/// divide the count, and no intermediate byte count can overflow.
+pub const Stride = struct {
+    mul: u32,
+    div: u32,
+
+    pub fn cast(from: u32, to: u32, same: bool) !Stride {
+        if (same) return .{ .mul = 1, .div = 1 };
+        if (to == 0) return error.TypeMismatch;
+        if (from == 0) return .{ .mul = 0, .div = 1 };
+        const common = std.math.gcd(from, to);
+        return .{ .mul = from / common, .div = to / common };
+    }
+};
+
+test "cast strides preserve every byte and reject partial elements" {
+    for (0..17) |from| for (1..17) |to| {
+        const scale = try Stride.cast(@intCast(from), @intCast(to), false);
+        for (0..33) |n| {
+            const bytes = n * from;
+            try testing.expectEqual(bytes % to == 0, n % scale.div == 0);
+            if (bytes % to == 0) try testing.expectEqual(bytes / to, n / scale.div * scale.mul);
+        }
+    };
+    try testing.expectEqualDeep(Stride{ .mul = 1, .div = 1 }, try Stride.cast(0, 0, true));
+    try testing.expectError(error.TypeMismatch, Stride.cast(0, 0, false));
+    try testing.expectError(error.TypeMismatch, Stride.cast(1, 0, false));
+}
+
 /// A runtime index proves only the stride. A known positive offset also
 /// rules out address zero for valid, non-wrapping pointer arithmetic.
 pub const Offset = struct {

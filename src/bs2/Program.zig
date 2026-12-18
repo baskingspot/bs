@@ -4525,6 +4525,10 @@ pub const Signature = struct {
             }
             if (param.ty.slice.parameter) |i| {
                 const ty = sig.instance[i];
+                if (ty == .record_type and param.ty.slice.sentinel == null) {
+                    sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
+                    return sig.setElement(index, .{ .record = ty.record_type.record });
+                }
                 if (ty == .type_arg and ty.type_arg == .pointer and param.ty.slice.sentinel == null) {
                     sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
                     return sig.nestedSlice(index, try Element.Slice.fromInfo(ty.type_arg.pointer));
@@ -4601,7 +4605,12 @@ pub const Signature = struct {
             }
             const child = if (ptr.child == .ref) ptr.child.ref else blk: {
                 const arg_type = sig.instance[ptr.child.parameter];
+                if (arg_type == .record_type and ptr.many_sentinel == null) return sig.setElement(index, .{ .record = arg_type.record_type.record });
                 if (arg_type != .type_arg) return error.UnsupportedSignature;
+                if (arg_type.type_arg.is(.void_type) and ptr.many_sentinel == null) {
+                    sig.scalars[index] = .void_value;
+                    return;
+                }
                 if (arg_type.type_arg == .pointer and ptr.many_sentinel == null)
                     return sig.nestedSlice(index, try Element.Slice.fromInfo(arg_type.type_arg.pointer));
                 if (arg_type.type_arg != .ref) return error.UnsupportedSignature;
@@ -4707,6 +4716,7 @@ pub const Signature = struct {
         const child = if (slice.parameter) |i| blk: {
             const elem = sig.instance[i];
             if (elem != .type_arg or (elem.type_arg != .ref and elem.type_arg != .small)) return error.UnsupportedSignature;
+            if (elem.type_arg.is(.void_type)) break :blk Scalar.void_value;
             break :blk try elem.type_arg.scalar();
         } else try Scalar.fromElementRef(slice.elem);
         const bits = if (slice.sentinel) |i| blk: {
@@ -5825,6 +5835,8 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
                 if (decl.linkage != .normal) return error.UnsupportedSignature;
                 sig.passing[index] = .value;
                 sig.setElement(index, .{ .record = arg.record_type.record });
+            } else if (arg == .type_arg and arg.type_arg == .array and arg.type_arg.array.sentinel == null) {
+                sig.arrayParameter(index, arg.type_arg.array.ty, .value);
             } else if (arg == .inferred_pointer or (arg == .type_arg and arg.type_arg == .pointer)) {
                 const ptr = if (arg == .inferred_pointer) arg.inferred_pointer else arg.type_arg.pointer;
                 sig.pointerParameter(index, ptr);

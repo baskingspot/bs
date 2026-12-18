@@ -2885,6 +2885,51 @@ test "composed casts scale returned slices and preserve their storage and bounds
     , "main"));
 }
 
+test "slice casts group bytes even when neither stride divides the other" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\export fn main() usize {
+        \\    var bytes = [_]u8{ 1, 2, 3, 4, 5, 6 };
+        \\    const pairs: [][2]u8 = @ptrCast(&bytes);
+    ;
+    try tests.checkSource(&s, head ++
+        \\    const triples: [][3]u8 = @ptrCast(pairs);
+        \\    const again: [][2]u8 = @ptrCast(triples);
+        \\    return triples.len * 10 + again.len;
+        \\}
+    , "main", 23);
+    const tail = " = pairs[0..2]; const out: [][3]u8 = @ptrCast(part); return out.len; }";
+    try testing.expectError(error.UnexpectedRemainder, s.begin(head ++ "const part: *[2][2]u8" ++ tail, "main"));
+    try tests.checkSource(&s, head ++ "const part: [][2]u8" ++ tail, "main", error.UnexpectedRemainder);
+}
+
+test "zero-sized casts distinguish identity from an unknown destination count" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "export fn main() usize { const xs: []const void = &.{ {}, {}, {} }; const dst: []const ";
+    const tail = " = @ptrCast(xs); return dst.len; }";
+    try tests.checkSource(&s, head ++ "void" ++ tail, "main", 3);
+    try tests.checkSource(&s, head ++ "u8" ++ tail, "main", 0);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "u0" ++ tail, "main"));
+}
+
+test "a single pointer contributes one element even when it contributes no bytes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn measure(comptime T: type, ptr: *const T) usize {
+        \\    const items: []const T = @ptrCast(ptr);
+        \\    const bytes: []const u8 = @ptrCast(ptr);
+        \\    if (&items[0] != ptr) return 0;
+        \\    return items.len * 10 + bytes.len;
+        \\}
+        \\export fn main() usize {
+        \\    return measure(void, &{}) + measure(u16, &123) + measure(struct { x: u32 }, &.{ .x = 42 });
+        \\}
+    , "main", 36);
+}
+
 test "slice casts require whole elements and check alignment only on nonempty views" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

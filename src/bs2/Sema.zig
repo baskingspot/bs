@@ -31,6 +31,7 @@ const PackedInitialization = @import("packed_value").Initialization;
 const PackedLayout = @import("packed_value").Layout;
 const PackedPieces = @import("packed_value").Pieces;
 const PackedValue = @import("packed_value").Value;
+const Stride = @import("pointer_type").Stride;
 const Location = @import("source").Location;
 const subscript = @import("subscript");
 const switch_cases = @import("switch_cases");
@@ -5123,6 +5124,11 @@ const LayoutQuery = struct {
             return Program.Element.sliceElement(p, ptr);
         }
         if (ref.toIndex()) |i| {
+            if (q.scalar == null and q.file == q.sema.file and p.tag(i) == .param_comptime) {
+                const local = try q.sema.typeBinding(ref);
+                if (local == .record_type) return .{ .record = local.record_type.record };
+                if (local == .type_value and local.type_value.is(.void_type)) return .{ .scalar = .void_value };
+            }
             if (q.scalar == null and q.file == q.sema.file and namespace.structIndex(&p.zir, ref) != null)
                 return q.sema.recordElement(ref);
             if (p.tag(i) == .array_type or p.tag(i) == .vector_type or p.tag(i) == .param_comptime or Program.generic.captureSlot(p.zir, i) != null or
@@ -11500,6 +11506,12 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             }
             if (p.tag(i) == .ref) {
                 const operand = p.data(i).un_tok.operand;
+                if (pointerInitializer(p, operand) == .void_value) return .{ .field_address = .{
+                    .elem = .{ .scalar = .void_value },
+                    .ptr = try s.stackScalar(.void_value, null, 1),
+                    .writable = false,
+                    .local = true,
+                } };
                 const owner = if (s.locals.contains(operand)) s else s.outer orelse s;
                 if (owner.locals.get(operand)) |local| if (local == .undef_integer) {
                     const v = local.undef_integer;
@@ -11532,7 +11544,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             .function => |value| .{ .function = value },
             .integer => |ptr| .{ .pointer = ptr },
             .slice => |slot| .{ .descriptor = slot },
-            .field => |address| .{ .field_address = address },
+            .field => |address| address.value(),
             .scalar => |ptr| .{ .scalar_ptr = ptr },
             .record, .tuple_slice, .vector, .address => error.TypeMismatch,
         },
@@ -11997,16 +12009,6 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 const source = try ptr.operand(s, depth);
                 if (ptr.flags.volatile_cast and source != .pointer) return error.UnsupportedExpression;
                 if (try ptr.bytePointer(p, source)) |value| return value;
-                if (source == .scalar_ptr) {
-                    const addr = source.scalar_ptr;
-                    const target = try pointer.decode(&p.zir, ptr.dest) orelse return error.UnsupportedSignature;
-                    if (target.passing != .many and target.passing != .mutable_many) return error.UnsupportedSignature;
-                    const elem = try p.element(target.elem);
-                    if (elem != .scalar or !std.meta.eql(elem.scalar, addr.ty)) return error.TypeMismatch;
-                    if (target.passing.isMutableMany() and !addr.writable and !ptr.flags.const_cast) return error.TypeMismatch;
-                    try checkAlignment(elem, addr.alignment, null);
-                    return .{ .slice_ptr = .{ .ptr = addr.ptr, .elem = elem, .writable = target.passing.isMutableMany(), .local_storage = true } };
-                }
                 if (source == .incomplete_pointer) {
                     if (!ptr.flags.align_cast or ptr.flags.const_cast) return error.UnsupportedExpression;
                     return s.contextCast(i, ptr.dest, source);
@@ -12017,9 +12019,13 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     if (try ptr.record(types, one, source)) |view| return .{ .cast_record = view };
                     return ptr.single(s, ref, source, try types.singlePointerType(one, depth));
                 }
+                if (pointer.decode(&p.zir, ptr.dest) catch null) |ty| {
+                    if (ty.passing.isSlice() or ty.passing.isMany()) return s.pointerCast(ref, .{ .elem = try types.element(ty.elem), .passing = ty.passing }, source, ptr.flags);
+                }
                 const dest = try s.boundType(ptr.dest);
                 if (dest != .pointer) return error.UnsupportedExpression;
-                return s.pointerCast(ref, dest.pointer, source, ptr.flags);
+                const info = dest.pointer;
+                return s.pointerCast(ref, .{ .elem = .{ .scalar = .{ .integer = info.child } }, .passing = info.passing(), .alignment = info.attrs.alignment }, source, ptr.flags);
             }
             if (cast.operand.toIndex()) |op| if (p.tag(op) == .bitcast or p.tag(op) == .from_backing_int) {
                 if (try s.localPackedType(cast.dest_type)) |record| {
@@ -12243,7 +12249,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     const array = try p.arrayType(ty.elem);
                     const query: LayoutQuery = .{ .sema = s, .file = s.file };
                     const len = try query.length(array.len, depth + 1);
-                    const elem = try p.element(array.elem_type);
+                    const elem = try query.element(array.elem_type);
                     const sentinel = try query.sentinel(array, depth + 1);
                     const dst: Program.Result.Slice = .{ .elem = elem, .passing = if (ty.passing == .writable) .mutable_array else .const_array, .sentinel_bits = sentinel };
                     const source = try s.arrayPointerSource(cast.operand, dst, depth + 1);
@@ -13796,10 +13802,12 @@ fn wrappedField(s: *Sema, field: Inst.Field, depth: u32) !?Local {
 
 fn referenceBase(p: *const Program, ref: Inst.Ref) Inst.Ref {
     const i = ref.toIndex() orelse return ref;
-    const base = if (p.tag(i) == .ref) p.data(i).un_tok.operand else ref;
-    if (base.toIndex()) |operand| if (p.tag(operand) == .coerce_ptr_elem_ty)
-        return p.zir.extraData(Inst.Bin, p.data(operand).pl_node.payload_index).data.rhs;
-    return base;
+    return pointerInitializer(p, if (p.tag(i) == .ref) p.data(i).un_tok.operand else ref);
+}
+
+fn pointerInitializer(p: *const Program, ref: Inst.Ref) Inst.Ref {
+    const i = ref.toIndex() orelse return ref;
+    return if (p.tag(i) == .coerce_ptr_elem_ty) p.storeOperands(i).rhs else ref;
 }
 
 fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
@@ -15161,8 +15169,16 @@ fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !Elem
         return .{ .address = .element(try s.elementPtr(seq, index), seq.elem.address, seq.local_storage) };
     }
     if (seq.elem == .record) {
-        if (!writableElement(seq, target.lhs) or underaligned(seq.elem, seq.alignment)) return error.TypeMismatch;
+        if (underaligned(seq.elem, seq.alignment)) return error.TypeMismatch;
         if (!seq.local_storage and seq.elem.record.hasBorrow(.any)) return error.UnsupportedBody;
+        if (use == .borrow) return .{ .field = .{
+            .elem = seq.elem,
+            .ptr = try s.elementPtr(seq, index),
+            .writable = writableElement(seq, target.lhs),
+            .local = seq.local_storage,
+            .borrows_local = seq.local_storage,
+        } };
+        if (!writableElement(seq, target.lhs)) return error.TypeMismatch;
         return .{ .record = .{ .ptr = try s.elementPtr(seq, index), .ty = seq.elem.record } };
     }
     if (seq.elem == .slice) {
@@ -15202,13 +15218,12 @@ fn cSingle(s: *Sema, ptr: Many, allow_zero: bool) !Pointer {
 fn singleArgument(s: *Sema, ref: Inst.Ref, depth: u32, dest: Program.Result.Single) !Pointer {
     const prog = &s.file.program;
     if (ref.toIndex()) |i| if (prog.tag(i) == .ref) {
-        var operand = prog.data(i).un_tok.operand;
-        if (operand.toIndex()) |op| if (prog.tag(op) == .coerce_ptr_elem_ty) {
-            operand = prog.storeOperands(op).rhs;
-        };
-        if (operand == .undef) {
+        const operand = pointerInitializer(prog, prog.data(i).un_tok.operand);
+        const literal = prog.integer(operand) catch null;
+        if (operand == .undef or literal != null) {
             const ty = dest.child;
-            const ptr = try s.stackScalar(ty, null, ty.layout().alignment);
+            const initial = if (literal) |n| try s.coerce(.{ .literal = n }, ty.integer) else null;
+            const ptr = try s.stackScalar(ty, initial, ty.layout().alignment);
             return (Pointer{ .ptr = ptr, .ty = dest.child.integer, .writable = false, .local_storage = true }).coerceTo(dest);
         }
     };
@@ -15500,7 +15515,7 @@ const PointerCast = struct {
         if (s.evaluation.depth != 0 and source != .packed_ptr and (source != .pointer or !source.pointer.is_volatile)) {
             if (source == .pointer and source.pointer.ty.bits() != source.pointer.element().layout().size * 8) return error.UnsupportedExpression;
             if (child.integer.bits() != child.layout().size * 8) return error.TypeMismatch;
-            const info = try pointer.Info.fromPassing(child.integer, .forMany(!writable, false), alignment);
+            const info: Program.Result.Slice = .{ .elem = .{ .scalar = child }, .passing = .forMany(!writable, false), .alignment = alignment };
             const view = (try s.pointerCast(owner, info, source, cast.flags)).slice_ptr;
             if (target == .array_pointer) {
                 var seq = view.view(owner, try s.coerce(.{ .literal = target.array_pointer.ty.len }, usize_type));
@@ -15583,35 +15598,41 @@ const PointerCast = struct {
             .elem_type => if (s.evaluation.depth == 0) return error.UnsupportedExpression,
             else => return error.UnsupportedExpression,
         }
-        if (elem != .scalar or elem.scalar != .integer) return error.UnsupportedExpression;
-        const target = try pointer.Info.fromPassing(elem.scalar.integer, passing, alignment);
+        const target: Program.Result.Slice = .{ .elem = elem, .passing = passing, .alignment = alignment };
         return s.pointerCast(arg, target, try cast.operand(s, depth), cast.flags);
     }
 };
 
-fn pointerCast(s: *Sema, owner: Inst.Ref, target: pointer.Info, source: Local, flags: Inst.FullPtrCastFlags) !Local {
-    if (target.sentinel != null) return error.UnsupportedExpression;
+fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, source: Local, flags: Inst.FullPtrCastFlags) !Local {
+    const mode = target.passing;
+    if (mode.terminated() or mode == .slice_string or (!mode.isSlice() and !mode.isMany())) return error.UnsupportedExpression;
+    const elem = target.elem;
+    if (elem != .scalar and elem != .row and elem != .record) return error.UnsupportedExpression;
+    if (elem == .record and elem.record.hasBorrow(.any)) return error.TypeMismatch;
     var view: Many = switch (source) {
-        .record => |r| blk: {
-            if (r.borrow == .none or r.ty.hasBorrow(.any)) return error.TypeMismatch;
-            if (target.child != byte and (s.evaluation.depth == 0 or r.ty.kind != .@"extern")) return error.TypeMismatch;
+        .record, .pointer, .field_address, .scalar_ptr => blk: {
+            const addr = try FieldAddress.fromLocal(source);
+            if (addr.is_volatile and !flags.volatile_cast) return error.TypeMismatch;
+            if (addr.elem == .record and addr.elem.record.hasBorrow(.any)) return error.TypeMismatch;
+            if (addr.elem != .record and addr.elem != .scalar) return error.UnsupportedExpression;
             break :blk .{
-                .elem = .byte,
-                .ptr = r.ptr,
-                .extent = try s.coerce(.{ .literal = r.ty.layout.size }, usize_type),
-                .alignment = r.field_alignment orelse .fromByteUnits(r.ty.layout.alignment),
-                .writable = r.borrow == .writable,
-                .local_storage = r.local_projection,
+                .elem = addr.elem,
+                .ptr = addr.ptr,
+                // A single pointer may point into an array. Only a slice
+                // infers a length of one from the same child type.
+                .extent = if (mode.isMany() and addr.matches(elem)) null else try s.coerce(.{ .literal = 1 }, usize_type),
+                .alignment = addr.alignment,
+                .writable = addr.writable,
+                .allow_zero = addr.allow_zero,
+                .local_storage = addr.local,
             };
         },
         .descriptor => |slot| blk: {
-            if (target.size != .slice) return error.TypeMismatch;
-            const elem: Program.Element = .{ .slice = slot.child };
+            if (!mode.isSlice()) return error.TypeMismatch;
             break :blk .{
-                .elem = .{ .scalar = .{ .integer = byte } },
+                .elem = .{ .slice = slot.child },
                 .ptr = slot.ptr,
-                .extent = try s.coerce(.{ .literal = elem.layout().size }, usize_type),
-                .alignment = .fromByteUnits(elem.layout().alignment),
+                .extent = try s.coerce(.{ .literal = 1 }, usize_type),
                 .writable = slot.writable,
                 .local_storage = true,
             };
@@ -15623,68 +15644,49 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: pointer.Info, source: Local, f
             break :blk ptr;
         },
         .optional_slice => |seq| blk: {
-            if (!target.attrs.allow_zero or target.size == .slice) return error.TypeMismatch;
+            if (!mode.acceptsZero() or mode.isSlice()) return error.TypeMismatch;
             break :blk seq.many(s);
         },
-        .pointer => |ptr| if (!ptr.is_volatile or flags.volatile_cast) .{
-            .elem = ptr.element(),
-            .allow_zero = ptr.allow_zero,
-            .ptr = ptr.ptr,
-            .extent = try s.coerce(.{ .literal = 1 }, usize_type),
-            .writable = ptr.writable,
-            .alignment = ptr.field_alignment,
-            .local_storage = ptr.local_storage,
-        } else return error.TypeMismatch,
-        .slice_ptr => |ptr| if (target.size != .slice) ptr else return error.TypeMismatch,
+        .slice_ptr => |ptr| if (!mode.isSlice()) ptr else return error.TypeMismatch,
         else => return error.TypeMismatch,
     };
-    const from = try view.info();
-    if (!target.attrs.is_const and from.attrs.is_const and !flags.const_cast) return error.TypeMismatch;
-    const between_slices = target.size == .slice and source == .sequence and !source.sequence.array_ptr;
-    if (target.alignment() > from.alignment()) {
+    const writable = mode.isMutableSlice() or mode.isMutableMany();
+    if (writable and !view.writable and !flags.const_cast) return error.TypeMismatch;
+    const between_slices = mode.isSlice() and source == .sequence and !source.sequence.array_ptr;
+    const alignment = alignmentBytes(elem, target.alignment);
+    if (alignment > alignmentBytes(view.elem, view.alignment)) {
         if (!flags.align_cast) return error.TypeMismatch;
-        try s.requireCastAlignment(view.ptr, if (between_slices) source.sequence.len else null, target.alignment());
+        try s.requireCastAlignment(view.ptr, if (between_slices) source.sequence.len else null, alignment);
     }
-    const elem: Program.Element = .{ .scalar = .{ .integer = target.child } };
     // A comptime pointer can walk back from a subobject. The interpreter
     // checks the backing allocation on access, not the cast's source type.
-    if (s.evaluation.depth != 0 and (target.size == .many or target.size == .c)) view.extent = null;
+    if (mode.isMany() and (s.evaluation.depth != 0 or elem.layout().size == 0)) view.extent = null;
     // Only a slice promises that its elements cover every source byte.
     if (view.extent) |n| {
-        const old = view.elem.layout().size;
-        const new = elem.layout().size;
-        if (old != new and (old == 0 or new == 0)) return error.UnsupportedExpression;
-        if (old > new) view.extent = (try s.binary(.mul, usize_type, .typed(usize_type, n), .{ .literal = old / new })).value.ref;
-        if (old < new) {
-            const op: ir.Op = if (target.size == .slice) .div_exact else .div;
+        const same = if (view.elem == .record and elem == .record) view.elem.record.sameType(elem.record) else view.elem.same(elem);
+        const scale = try Stride.cast(view.elem.layout().size, elem.layout().size, same);
+        var count = n;
+        if (mode.isSlice() and scale.div != 1) {
             // A fixed-length subslice still has a runtime address. An invalid
             // size traps only when the cast runs, unlike a pointer to [N]T.
-            const count = if (between_slices and s.values.items[n].kind == .constant and
-                s.values.items[n].kind.constant % (new / old) != 0 and try s.staticAddress(view.ptr) == null)
-                try s.runtimeValue(n)
-            else
-                n;
-            view.extent = (try s.binary(op, usize_type, .typed(usize_type, count), .{ .literal = new / old })).value.ref;
+            if (between_slices and s.values.items[n].kind == .constant and
+                s.values.items[n].kind.constant % scale.div != 0 and try s.staticAddress(view.ptr) == null)
+                count = try s.runtimeValue(n);
+            count = (try s.binary(.div_exact, usize_type, .typed(usize_type, count), .{ .literal = scale.div })).value.ref;
         }
+        if (scale.mul != 1) count = (try s.binary(.mul, usize_type, .typed(usize_type, count), .{ .literal = scale.mul })).value.ref;
+        if (!mode.isSlice() and scale.div != 1) count = (try s.binary(.div, usize_type, .typed(usize_type, count), .{ .literal = scale.div })).value.ref;
+        view.extent = count;
     }
     view.elem = elem;
     view.sentinel = null;
-    view.alignment = target.attrs.alignment;
-    view.writable = !target.attrs.is_const;
-    if (from.attrs.allow_zero and !target.attrs.allow_zero) try s.rejectAddress(.eq, view.ptr);
-    view.is_c = target.size == .c;
-    view.allow_zero = target.attrs.allow_zero and !view.is_c;
-    if (target.size != .slice) return .{ .slice_ptr = view };
-    return .{ .sequence = .{
-        .elem = elem,
-        .ptr = view.ptr,
-        .len = view.extent.?,
-        .array = false,
-        .alignment = view.alignment,
-        .allow_zero = view.allow_zero,
-        .writer = if (view.writable) owner else .none,
-        .local_storage = view.local_storage,
-    } };
+    view.alignment = target.alignment;
+    view.writable = writable;
+    if ((view.allow_zero or view.is_c) and !mode.acceptsZero()) try s.rejectAddress(.eq, view.ptr);
+    view.is_c = mode.isC();
+    view.allow_zero = mode.allowZero();
+    if (!mode.isSlice()) return .{ .slice_ptr = view };
+    return .{ .sequence = view.view(owner, view.extent.?) };
 }
 
 const AlignedLocal = struct { ty: ?Inst.Ref, alignment: std.mem.Alignment, is_const: bool };
@@ -27167,11 +27169,15 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
     };
     if (namespace.structIndex(&p.zir, ref)) |owner| {
         const ordinal = s.localOrdinal(owner) catch {
+            // An anonymous argument has no binding ordinal. Keep it out of
+            // the namespace list so later bindings replay at the same slots.
             const decl = p.zir.getStructDecl(owner);
-            if (decl.field_names.len != 0 or decl.captures.len != 0 or decl.decls.len != 0) return error.UnsupportedSignature;
-            const record = try p.recordType(owner) orelse return error.UnsupportedSignature;
-            const symbol = try s.symbols.print(":anonymous:{d}:{s}:{d}", .{ s.caller.symbol.len, s.caller.symbol, @as(i64, @backingInt(decl.src_node)) - @backingInt(s.baseline) });
-            return .{ .record_type = .{ .record = record, .symbol = symbol } };
+            if (decl.captures.len != 0 or decl.decls.len != 0) return error.UnsupportedSignature;
+            const offset = s.baseline.toOffset(decl.src_node);
+            return .{ .record_type = .{
+                .record = try p.recordType(owner) orelse return error.UnsupportedSignature,
+                .symbol = try s.symbols.print(":anonymous:{d}:{s}:{d}", .{ s.caller.symbol.len, s.caller.symbol, @backingInt(offset) }),
+            } };
         };
         const scope = try s.localScope(ordinal);
         const record = if (scope.factory != null)
@@ -29313,7 +29319,7 @@ const CallArguments = struct {
                     if (child == .void_value) {
                         const addr = try FieldAddress.fromLocal(try s.infer(arg, depth + 1, null));
                         if (!addr.matches(ty.elem) or (writable and !addr.writable)) return error.TypeMismatch;
-                        if (sig.result.borrowsScalar()) a.local.data = a.local.data or addr.local;
+                        a.local_scalar = a.local_scalar or addr.local;
                         a.inputs[slot] = addr.ptr;
                         return null;
                     }
@@ -30577,6 +30583,7 @@ fn freezeCaptures(s: *Sema, factory: *Program.Factory) !void {
         if (item != .instruction) continue;
         if (std.mem.findScalar(Inst.Index, params, item.instruction) != null) continue;
         keys[count] = item.instruction;
+        if (p.tag(item.instruction) == .array_type) try s.bindLocal(item.instruction.toRef());
         args[count] = s.frozenCapture(item.instruction);
         count += 1;
     }
@@ -30588,6 +30595,7 @@ fn freezeCaptures(s: *Sema, factory: *Program.Factory) !void {
 fn frozenCapture(s: *Sema, i: Inst.Index) Program.Argument {
     const value = s.locals.get(i.toRef()) orelse return .fixed;
     if (value == .integer and value.integer == .literal) return .{ .literal = value.integer.literal };
+    if (value == .type_value and value.type_value == .array) return .{ .type_arg = value.type_value };
     if (value == .type_value and value.type_value == .ref and value.type_value.ref.toIndex() == null) return .{ .type_arg = value.type_value };
     const ty, const ref = value.scalarArgument() catch return .fixed;
     const word = s.values.items[ref];
