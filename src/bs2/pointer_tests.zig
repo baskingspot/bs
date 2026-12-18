@@ -33,6 +33,37 @@ test "many pointer parameters follow imported record aliases across edits" {
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "an incomplete pointer stores a selected tagged union field" {
+    const source =
+        \\const Mode = union(enum) { off, on, unavailable: noreturn };
+        \\const State = struct { pad: i96, mode: Mode, saved: Mode };
+        \\fn edit(p: *State) void {
+        \\    p.mode = .off;
+        \\    const old = p.mode;
+        \\    p.mode = .on;
+        \\    p.saved = old;
+        \\}
+        \\const Ops = struct { f: *const fn (*State) void };
+        \\export fn start() u8 { const o = Ops{ .f = edit }; _ = o; return 0; }
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(source, "start");
+    const Mode = union(enum) { off, on, unavailable: noreturn };
+    const State = struct { pad: i96, mode: Mode, saved: Mode };
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "root.zig:edit", &mem);
+    const ptr = try mem.alloc(@sizeOf(State), @alignOf(State));
+    try mem.store(ptr, 8, 29);
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [64]u64 = undefined;
+    _ = try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 16 }, &mem);
+    try testing.expectEqual(@backingInt(@as(Mode, .on)), try mem.load(ptr + @offsetOf(State, "mode"), 1));
+    try testing.expectEqual(@backingInt(@as(Mode, .off)), try mem.load(ptr + @offsetOf(State, "saved"), 1));
+    try testing.expectEqual(29, try mem.load(ptr, 8));
+}
+
 test "type queries on an aligned array do not read undefined slice bounds" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

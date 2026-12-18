@@ -16486,7 +16486,10 @@ fn staticUnionSlot(s: *Sema, elem: Program.Element, ptr: ir.Ref) !UnionSlot {
 fn globalLocal(s: *Sema, binding: Binding, ref: Inst.Ref) !?Local {
     const g = binding.dependency.kind.global;
     const tag = s.file.program.tag(ref.toIndex().?);
-    if (tag == .decl_val or tag == .field_ptr_load or g.storage == .pointer) return try s.globalValue(binding, ref);
+    if (tag == .decl_val or tag == .field_ptr_load or g.storage == .pointer) {
+        const value = try s.globalValue(binding, ref);
+        return value;
+    }
     if (g.storage == .optional_record) return .{ .optional_record_storage = .global(g, try s.dataAddress(binding)) };
     if (g.ty == .union_storage) return .{ .union_slot = try s.staticUnionSlot(g.ty, try s.dataAddress(binding)) };
     if (g.ty != .record) return null;
@@ -24828,7 +24831,8 @@ const PointerLayout = struct {
             // Layout resolved the field in its declaring container, not at file scope.
             if (f.nested) |ns| {
                 var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
-                return try params.incompleteType(ns);
+                const elem = try params.incompleteType(ns);
+                return elem;
             }
             return .{ .record = if (f.value == .record) f.value.record else f.factory orelse return null };
         }
@@ -24977,7 +24981,8 @@ const PointerLayout = struct {
             const owner = scope.?.owner;
             if (namespace.declaringName(zir, zir.typeDecls(owner), index)) |name| {
                 const parent = fileContainerName(file, owner) catch return null;
-                return try s.evaluation.symbols.print("{s}:{s}", .{ parent, zir.nullTerminatedString(name) });
+                const qualified = try s.evaluation.symbols.print("{s}:{s}", .{ parent, zir.nullTerminatedString(name) });
+                return qualified;
             }
         }
         return fileContainerName(member.file, index) catch null;
@@ -25665,7 +25670,7 @@ const PointerField = struct {
     }
 
     fn valueType(f: PointerField) !Program.Record.FieldType {
-        if (f.value == .optional_error) return f.value;
+        if (f.value == .optional_error or f.value == .tagged) return f.value;
         const optional = if (f.value == .optional) f.value.optional else try f.file.program.optionalPayload(f.ty);
         if (optional) |payload| {
             if (payload != .integer and !payload.scalar().zeroBit()) return error.UnsupportedSignature;
@@ -26196,6 +26201,10 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             if (addr.local) try dest.borrowLocal(s.in_loop);
             if (dest.borrow != .none) s.retention.stores_descriptor = true;
             _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = field.ptr, .offset = field.offset, .value = addr.ptr } } });
+            return;
+        }
+        if (field.ty == .tagged and field.record == null) {
+            if (try s.initVariant(field.ptr, field.offset, field.ty.tagged, store.rhs, null, 0)) return error.UnsupportedBody;
             return;
         }
         if ((field.ty == .record_pointer or field.ty == .optional_single) and store.rhs != .null_value) {
@@ -39461,6 +39470,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         }
         if (f.enumeration) |e| return s.loadTag(ptr.ptr, f.offset, e);
         const field_type = try f.valueType();
+        if (field_type == .tagged) return s.snapshotVariant(ptr.ptr, f.offset, field_type.tagged, ptr.local);
         if (field_type == .optional_error) return s.loadOptionalError(ptr.ptr, f.offset, field_type.optional_error);
         if (field_type == .optional) return s.loadOptional(ptr.ptr, f.offset, field_type.optional);
         const scalar = field_type.scalar;
@@ -39527,6 +39537,12 @@ fn recordMember(s: *Sema, record: RecordValue, name: []const u8, base: Inst.Ref,
 fn fieldPtr(s: *Sema, ptr: ir.Ref, offset: u32) !ir.Ref {
     if (offset == 0) return ptr;
     return (try s.binary(.add, usize_type, .typed(usize_type, ptr), .{ .literal = offset })).value.ref;
+}
+
+fn snapshotVariant(s: *Sema, base: ir.Ref, offset: u32, ty: *const Program.Record.Tagged, local: bool) !Local {
+    const ptr = try s.stackSpace(ty.layout);
+    try s.copyVariant(ptr, try s.fieldPtr(base, offset), ty.layout);
+    return .{ .tagged_field = .{ .ptr = ptr, .ty = ty, .borrows_local = ty.has_slice and local } };
 }
 
 fn taggedField(record: RecordValue, member: Program.Record.Field) Local {
@@ -39706,9 +39722,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             // A value read must outlive subsequent writes through the record
             // or another alias. Copy the descriptor, not its slice storage.
             if (record.writer == null and record.borrow == .none) break :blk taggedField(record, f);
-            const ptr = try s.stackSpace(ty.layout);
-            try s.copyVariant(ptr, try s.fieldPtr(record.ptr, f.offset), ty.layout);
-            break :blk .{ .tagged_field = .{ .ptr = ptr, .ty = ty, .borrows_local = ty.has_slice and record.borrows_local } };
+            break :blk try s.snapshotVariant(record.ptr, f.offset, ty, record.borrows_local);
         },
         .context, .optional_context => |writable| .{ .incomplete_pointer = .{
             .optional = f.ty == .optional_context,
