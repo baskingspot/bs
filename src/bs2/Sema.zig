@@ -28689,6 +28689,10 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         const x = if (left == .extended_float) left.extended_float else right.extended_float;
         const other = if (left == .extended_float) right else left;
         const pred = if (left == .extended_float) op else op.reverse();
+        if (other == .float and s.values.items[other.float].kind != .constant) {
+            const bits = try s.extendedOperand(x.ref(), other);
+            return s.compareExtended(pred, .{ .extended_float = x }, pairLocal(x.ref(), bits.ty, bits.lo, bits.hi));
+        }
         // Float literals take the peer's precision. Zig compares integers
         // directly, even when coercion to the float type would lose bits.
         const y: f128 = switch (other) {

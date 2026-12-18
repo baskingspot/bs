@@ -707,6 +707,26 @@ test "binary128 constants round explicit conversions but reject lossy coercion" 
     , "main"));
 }
 
+test "binary16 widens for mixed comparisons at runtime and comptime" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check() u8 {
+        \\    var x: f16 = 1234.0;
+        \\    _ = &x;
+        \\    if (@as(f32, 1234.0) != x) return 1;
+        \\    if (@as(f64, 1234.0) != x) return 2;
+        \\    if (@as(f128, 1234.0) != x) return 3;
+        \\    if (x >= @as(f128, 1234.0 + 0x1p-90)) return 4;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 {
+        \\    if (comptime check() != 42) return 5;
+        \\    return check();
+        \\}
+    , "start", 42);
+}
+
 test "binary16 keeps its identity and rounds at each operation" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
