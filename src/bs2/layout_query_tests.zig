@@ -326,6 +326,88 @@ test "copying a nested unaligned field preserves bytes without strengthening its
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "return read(&t.b.c); }", "start"));
 }
 
+test "record parameters weaken field borrows without changing the returned value layout" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const R = extern struct { x: u32 };
+        \\fn natural(p: *R) R { return p.*; }
+        \\fn read(p: *align(1) R) R {
+    ;
+    const suffix =
+        \\}
+        \\export fn start() u8 {
+        \\    var buf: [5]u8 align(4) = .{ 9, 42, 3, 4, 5 };
+        \\    const r = read(@ptrCast(buf[1..]));
+        \\    if (@alignOf(R) != 4 or r.x != 0x0504032a) return 1;
+        \\    return @truncate(r.x);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "if (@TypeOf(&p.x) != *align(1) u32) unreachable; return p.*;" ++ suffix, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "return natural(p);" ++ suffix, "start"));
+}
+
+test "record parameter alignment strengthens only fields at compatible offsets" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const R = extern struct { a: u32, b: u32 };
+        \\fn read(p: *align(16) R) u32 {
+        \\    if (@TypeOf(&p.a) != *align(16) u32 or @TypeOf(&p.b) != *align(4) u32) unreachable;
+        \\    return p.b;
+        \\}
+        \\export fn start() u32 { var r: R
+    ;
+    const tail = " = .{ .a = 1, .b = 42 }; return read(&r); }";
+    try tests.checkSource(&s, head ++ " align(16)" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " align(8)" ++ tail, "start"));
+}
+
+test "an extern field override places the full payload at a weaker offset" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const U = extern union { low: u16, word: u64 };
+        \\    const R = extern struct { x: u32, data: U align(4) };
+        \\    var n: u64 = 0x2a00000000000003;
+        \\    _ = &n;
+        \\    const r = &R{ .x = 7, .data = .{ .word = n } };
+        \\    const bytes = @as(*const [12]u8, @ptrCast(r));
+        \\    if (@alignOf(R) != 4 or @sizeOf(R) != 12 or bytes[4] != 3) return 1;
+        \\    return bytes[11];
+        \\}
+    , "start", 42);
+}
+
+test "overaligned rows need only the captured layout, not a materialized payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() usize {
+        \\    const A = struct { rows: [1][]u8, err: ?anyerror };
+        \\    const B = union(enum) {
+        \\        x: struct { list: []const []u8, item: Item },
+        \\        y: u8,
+        \\        const Item = union { none: void, value: anyerror!usize };
+        \\    };
+        \\    const Header = extern struct { n: u32 };
+        \\    const R = extern struct {
+        \\        n: u32,
+        \\        a: [2][@sizeOf(A)]u8 align(@alignOf(A)),
+        \\        b: [2][@sizeOf(B)]u8 align(@alignOf(B)),
+        \\        fn header(r: *@This()) *Header { r.n = 42; return @ptrCast(r); }
+        \\    };
+        \\    var r: R = undefined;
+        \\    const h = r.header();
+        \\    if (@intFromPtr(&r.a) - @intFromPtr(&r.n) != 8) return 1;
+        \\    if (@intFromPtr(&r.b) - @intFromPtr(&r.n) != 56) return 2;
+        \\    if (@sizeOf(R) != 152) return 3;
+        \\    return h.n;
+        \\}
+    , "start", 42);
+}
+
 test "a local record field evaluates its enclosing namespace's alignment function" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
