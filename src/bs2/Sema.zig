@@ -4160,7 +4160,7 @@ const LayoutQuery = struct {
         for (record.fields) |field| if (field.ty == .record) {
             const child = field.ty.record;
             const file = q.sema.files.by_path.get(child.file).?;
-            if (try file.program.recordType(child.inst) != child) return error.UnsupportedSignature;
+            if (try file.program.recordType(child.inst) != child and child.kind != .@"extern") return error.UnsupportedSignature;
         };
         return record;
     }
@@ -4550,6 +4550,11 @@ const LayoutQuery = struct {
                 const layouts = try arena.alloc(Layout, decl.field_names.len);
                 while (fields.next()) |field| {
                     const ty = try p.scalarBody(field.type_body);
+                    // An imported factory's arguments see the field's siblings,
+                    // not the namespace of the function asking for the size.
+                    if (q.scalar == null and p.tag(i) == .decl_val and ty.toIndex() != null and p.tag(ty.toIndex().?) == .field_call) {
+                        if (try q.sema.tryImportRecord(i.toRef())) |record| break :blk try q.recordLayout(record);
+                    }
                     layouts[field.idx] = (try q.shape(ty, depth + 1, shapes)).layout;
                 }
                 const offsets = try arena.alloc(u32, layouts.len);
@@ -16218,11 +16223,14 @@ const PointerLayout = struct {
         const file = s.files.by_path.values()[ns.file];
         const p = &file.program;
         const decl = p.zir.getStructDecl(ns.container);
-        if (decl.layout != .auto or decl.field_names.len == 0 or decl.field_default_body_lens != null) return null;
+        if (decl.layout == .@"packed" or decl.field_names.len == 0 or decl.field_default_body_lens != null) return null;
         const layout = try PointerLayout.resolve(s, ns, 0);
         if (reached) |path| try path.appendSlice(s.arena, layout.reached);
         if (layout.record) |record| return record;
-        const fields = try s.symbols.alloc(Program.Record.Field, layout.fields.len);
+        // Extern fallback fields contain only scalars and opaque storage. A
+        // global may keep their offsets after the lowering frame is gone.
+        const arena = if (decl.layout == .@"extern") s.evaluation.symbols else s.symbols;
+        const fields = try arena.alloc(Program.Record.Field, layout.fields.len);
         for (layout.fields, fields, 0..) |f, *field, i| {
             field.* = .{
                 .name = f.name,
@@ -16231,17 +16239,17 @@ const PointerLayout = struct {
                 .ty = f.value,
             };
         }
-        const record = try s.symbols.create(Program.Record);
+        const record = try arena.create(Program.Record);
         record.* = .{
             .file = file.path,
-            .name = ns.name orelse "",
+            .name = try arena.dupe(u8, ns.name orelse ""),
             .inst = ns.container,
             .factory = null,
             .literal = "",
             .fields = fields,
             .layout = layout.layout,
             .baseline = decl.fields_baseline_src_node,
-            .kind = .auto,
+            .kind = if (decl.layout == .@"extern") .@"extern" else .auto,
         };
         const key = &p.zir.instructions.items(.data)[@backingInt(ns.container)];
         s.pointer_layouts.getPtr(key).?.*.?.record = record;
@@ -16413,6 +16421,52 @@ const PointerLayout = struct {
         return error.ExpressionTooDeep;
     }
 
+    // Only the carrier crosses files here. Never expose a lexical enum as
+    // an integer field or interpret a caller instruction in the factory.
+    fn factoryStorage(s: *Sema, file: *const Files.File, owner: Inst.Index, field: aggregate.Field, reached: *std.ArrayList(Files.Namespace)) !Layout {
+        const p = &file.program;
+        const i = field.ty.toIndex().?;
+        if ((try names.setPrefix(&p.zir, field.type_body, field.ty)).len != 1) return error.UnsupportedSignature;
+        const call = try names.setCall(&p.zir, i);
+        var fields: [names.max_fields][]const u8 = undefined;
+        const path = try names.read(&p.zir, call.callee, call.field, &fields);
+        const scope: names.Container = .{ .owner = owner, .scope = .file };
+        if (path.start == .decl and try names.lookup(&p.zir, &p.decls, scope, path.start.decl) != .file) return error.UnsupportedSignature;
+        var origin: Files.Origin = .empty;
+        const target = try s.files.bind(.factory, s.arena, file, path, reached, &origin);
+        const callee = &target.file.program;
+        var params: [Program.max_parameters]Program.generic.Parameter = undefined;
+        var site: Program.generic.Site = .declaration;
+        const sig = try callee.genericSignature(callee.decls.values()[target.index], &params, null, null, &site) orelse return error.UnsupportedSignature;
+        if (sig.params.len != 1 or !sig.params[0].is_comptime or !sig.params[0].isTypeArgument()) return error.UnsupportedSignature;
+
+        const body = call.argument;
+        var ref = try Program.generic.operand(p.zir, i, body[body.len - 1]);
+        if (body.len == 2 and body[0].toRef() == ref and p.tag(body[0]) == .decl_val) {
+            const actual = try s.files.memberType(s.arena, file, scope, .decl(try p.declName(ref)), reached, &origin);
+            ref = actual.ref;
+            if (ref.toIndex()) |idx| {
+                const source = &actual.file.program;
+                if (source.tag(idx) != .extended or source.data(idx).extended.opcode != .enum_decl) return error.UnsupportedSignature;
+                _ = try s.fileEnum(actual.file, idx, null);
+                ref = try enum_decl.result(&source.zir, source.zir.getEnumDecl(idx).tag_type_body orelse return error.UnsupportedEnum);
+            }
+        } else if (body.len != 1) return error.UnsupportedSignature;
+        if (ref.toIndex() != null) return error.UnsupportedSignature;
+        try checkExternField(p, ref);
+        _ = try p.typeValue(ref).scalar();
+        var factory = try callee.returnedStruct(target.index, &.{.{ .type_arg = .{ .ref = ref } }}) orelse return error.UnsupportedSignature;
+        const decl = callee.zir.getStructDecl(factory.owner);
+        if (decl.layout != .@"extern") return error.UnsupportedSignature;
+        for (decl.decls) |member| {
+            const d = callee.zir.getDeclaration(member);
+            if (d.kind == .@"comptime" or d.linkage == .@"export") return error.UnsupportedDeclaration;
+        }
+        const record = try factory.layout(s.arena, callee);
+        for (record.fields) |f| if (f.ty != .scalar) return error.UnsupportedSignature;
+        return record.layout;
+    }
+
     fn resolve(s: *Sema, ns: Files.Namespace, depth: u32) !PointerLayout {
         if (depth >= 64) return error.ExpressionTooDeep;
         const file = s.files.by_path.values()[ns.file];
@@ -16422,7 +16476,11 @@ const PointerLayout = struct {
         if (s.pointer_layouts.get(key)) |cached| return cached orelse error.ExpressionTooDeep;
         try s.pointer_layouts.put(s.arena, key, null);
         const decl = p.zir.getStructDecl(ns.container);
-        if (decl.layout != .auto) return error.UnsupportedDeclaration;
+        const order: Layout.Order = switch (decl.layout) {
+            .auto => .auto,
+            .@"extern" => .@"extern",
+            .@"packed" => return error.UnsupportedDeclaration,
+        };
         const count = decl.field_names.len;
         const raw = try aggregate.fields(&p.zir, ns.container, try s.arena.alloc(aggregate.Field, count));
         const fields = try s.arena.alloc(Field, count);
@@ -16430,7 +16488,15 @@ const PointerLayout = struct {
         var reached: std.ArrayList(Files.Namespace) = .empty;
         for (raw, fields, layouts) |f, *field, *layout| {
             field.* = .{ .name = f.name, .ty = f.ty };
-            layout.* = try storage(s, file, field, depth, &reached);
+            if (f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .field_call) {
+                layout.* = try factoryStorage(s, file, ns.container, f, &reached);
+            } else {
+                if (order == .@"extern") {
+                    if (f.type_body.len != 1) return error.UnsupportedDeclaration;
+                    try checkExternField(p, f.ty);
+                }
+                layout.* = try storage(s, file, field, depth, &reached);
+            }
             if (f.align_body) |body| {
                 const alignment = (try p.fieldAlignment(ns.container, body)).toByteUnits();
                 field.underaligned = alignment < layout.alignment;
@@ -16444,8 +16510,8 @@ const PointerLayout = struct {
                 }
             }
         }
-        const offsets = try s.arena.alloc(u32, Layout.storageLen(.auto, @intCast(count)));
-        const result: PointerLayout = .{ .fields = fields, .offsets = offsets, .layout = try Layout.structure(.auto, layouts, offsets), .reached = reached.items };
+        const offsets = try s.arena.alloc(u32, Layout.storageLen(order, @intCast(count)));
+        const result: PointerLayout = .{ .fields = fields, .offsets = offsets, .layout = try Layout.structure(order, layouts, offsets), .reached = reached.items };
         s.pointer_layouts.getPtr(key).?.* = result;
         return result;
     }

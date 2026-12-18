@@ -2735,7 +2735,7 @@ pub const Factory = struct {
                 const arg = try f.capture(p, slot);
                 if (arg == .record_type and field.ty == body[0].toRef()) return .{ .record = arg.record_type.record };
             }
-            if (try f.capturedType(p, body)) |ref| return .{ .scalar = try Scalar.fromRef(ref) };
+            if (try f.capturedType(p, body)) |ref| return .{ .scalar = try Scalar.fromElementRef(ref) };
             if (p.tag(body[0]) == .optional_type) return p.autoField(field, f.owner, "", null);
             if (@TypeOf(resolver) != @TypeOf(null) and p.tag(body[0]) == .decl_val and field.ty == body[0].toRef()) {
                 const name = try p.declName(field.ty);

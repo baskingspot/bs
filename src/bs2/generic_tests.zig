@@ -8,6 +8,47 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "imported extern factories lay out lexical types again after edits on either side" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const packet =
+        \\const types = @import("types.zig");
+        \\pub const Packet = extern struct {
+        \\    first: u8, cell: types.Wrap(Code), tail: u8,
+        \\    const Code =
+    ;
+    const wrap = "pub fn Wrap(comptime T: type) type { return extern struct { payload: T";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 {
+        \\    return @sizeOf(lib.Packet) + @alignOf(lib.Packet) +
+        \\        @offsetOf(lib.Packet, "cell") + @offsetOf(lib.Packet, "tail");
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes = packet ++ " enum(u32) { a, b }; };" },
+        .{ .path = "types.zig", .bytes = wrap ++ " }; }" },
+    };
+    try tests.checkFiles(&s, &files, "start", 12 + 4 + 4 + 8);
+    files[1].bytes = packet ++ " enum(u16) { a, b }; };";
+    try tests.checkFiles(&s, &files, "start", 6 + 2 + 2 + 4);
+    files[2].bytes = wrap ++ ", extra: u8 }; }";
+    try tests.checkFiles(&s, &files, "start", 8 + 2 + 2 + 6);
+    files[2].bytes = "fn Wrap(comptime T: type) type { return extern struct { payload: T, extra: u8 }; }";
+    try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
+    files[2].bytes = wrap ++ ", extra: u8 }; }";
+    files[1].bytes = packet ++ " enum { a, b }; };";
+    try testing.expectError(error.UnsupportedEnum, s.beginFiles(&files, "start"));
+    files[1].bytes = packet ++ " enum(u32) { a = 1, b = 1 }; };";
+    try testing.expectError(error.DuplicateEnumTag, s.beginFiles(&files, "start"));
+    files[1].bytes = packet ++ " f32; };";
+    try tests.checkFiles(&s, &files, "start", 16 + 4 + 4 + 12);
+    files[1].bytes = "const types = @import(\"types.zig\"); pub const Packet = extern struct { first: u8, cell: types.Wrap(u64), tail: u8 };";
+    try tests.checkFiles(&s, &files, "start", 32 + 8 + 8 + 24);
+    files[0].bytes = packet ++ " enum(u16) { a, b }; }; export fn start() u8 { return @sizeOf(Packet); }";
+    try tests.checkFiles(&s, &files, "start", 8);
+}
+
 test "dependent field calls select the inferred argument's namespace" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
