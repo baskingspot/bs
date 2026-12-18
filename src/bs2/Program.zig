@@ -1124,6 +1124,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             .array => |a| try a.elem.layout().array(try Array.storageCount(a.len, a.sentinel)),
             .optional => |payload| try payload.optionalLayout(),
             .optional_record => |r| .{ .size = try std.math.add(u32, r.layout.size, r.layout.alignment), .alignment = r.layout.alignment },
+            .optional_storage => |storage| storage.layout,
             .optional_error => ErrorSet.layout,
             .error_union => |eu| eu.layout,
             .tag => |backing| (Scalar{ .integer = backing.ty }).layout(),
@@ -1450,6 +1451,8 @@ pub const Record = struct {
         optional: Payload,
         optional_record: *const Record,
         optional_single: Result.OptionalSingle,
+        // Copy and null initialization only. A null offset means the pointer itself encodes null.
+        optional_storage: struct { layout: Layout, presence: ?u32 },
         optional_many,
         many: Element.Address,
         optional_error: *error_flow.Capture,
@@ -1539,6 +1542,7 @@ pub const Record = struct {
                 .record_pointer, .context, .optional_context, .optional_single, .optional_many, .many => .qword,
                 .optional_error => .word,
                 .tag => |backing| storageWidth(backing.ty),
+                .optional_storage => error.UnsupportedBody,
                 .wide, .optional, .optional_record, .tagged, .record, .vector, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .error_union, .layout_only => error.UnsupportedBody,
             };
         }

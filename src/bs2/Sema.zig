@@ -6402,8 +6402,11 @@ const LayoutQuery = struct {
                         const ty = local.nominal_type;
                         if (try ty.file.program.recordType(ty.index)) |r| return q.recordLayout(r);
                         if (ty.file == q.file) if (try q.containerShape(ty.index, depth, shapes)) |info| return info;
-                        if (ty.file != q.file and namespace.structIndex(&ty.file.program.zir, ty.index.toRef()) != null)
-                            if (try q.conditionalShape(ref, depth)) |info| return info;
+                        if (namespace.structIndex(&ty.file.program.zir, ty.index.toRef()) != null) {
+                            if (ty.file != q.file) if (try q.conditionalShape(ref, depth)) |info| return info;
+                            if (ty.file.program.zir.getStructDecl(ty.index).field_default_body_lens != null)
+                                if (try q.sema.tryImportRecord(ref)) |r| return q.recordLayout(r);
+                        }
                     }
                 }
             },
@@ -7601,7 +7604,7 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
             break :blk .{ .integer = .{ .number = index, .ty = byte } };
         },
         .wide, .vector, .record, .optional_record, .packed_record, .error_union, .optional_single, .optional_many, .many => return error.UnsupportedBody,
-        .record_pointer, .context, .optional_context, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .callback, .optional_error, .layout_only => unreachable,
+        .record_pointer, .context, .optional_context, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .callback, .optional_error, .optional_storage, .layout_only => unreachable,
     };
     return .{ .read = .{ .target = .decl(record.name), .source = .{ .default_field = read }, .value = value, .order = order }, .reached = walk.reached.items };
 }
@@ -21539,6 +21542,12 @@ fn storeField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record
             const value = try s.coerce(.{ .literal = 0 }, usize_type);
             _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = value } } });
         },
+        .optional_storage => |storage| {
+            if (operand != .null_value) return error.UnsupportedBody;
+            const width: ir.Width = if (storage.presence == null) .qword else .byte;
+            const value = try s.coerce(.{ .literal = 0 }, width.integer());
+            _ = try s.add(.{ .width = width, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + (storage.presence orelse 0), .value = value } } });
+        },
         .optional_error => |codes| {
             const bits = if (operand == .null_value) try s.coerce(.{ .literal = 0 }, ir.Width.word.integer()) else blk: {
                 const value = try s.infer(operand, depth + 1, null);
@@ -21955,7 +21964,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 try s.copyRecordFields(try s.fieldPtr(ptr, offset + field.offset), value);
             },
             .optional_record => |child| try s.storeOptionalRecordValue(try s.fieldPtr(ptr, offset + field.offset), child, init_field.operand, stores),
-            .scalar, .wide, .optional, .optional_many, .many, .optional_error, .tag, .slice_string, .callback => try s.storeField(ptr, offset + field.offset, record, field.ty, init_field.operand, depth),
+            .scalar, .wide, .optional, .optional_many, .many, .optional_error, .optional_storage, .tag, .slice_string, .callback => try s.storeField(ptr, offset + field.offset, record, field.ty, init_field.operand, depth),
             .vector => |v| {
                 const p = &s.file.program;
                 if (init_field.operand.toIndex()) |rhs| if (p.tag(rhs) == .validate_ptr_array_init) {
@@ -22242,7 +22251,7 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             continue;
         }
         // Field decoding checks that these defaults are null.
-        if (field.ty == .slice or field.ty == .optional_error or field.ty == .optional_many or field.ty == .record_pointer or field.ty == .optional_single) {
+        if (field.ty == .slice or field.ty == .optional_error or field.ty == .optional_storage or field.ty == .optional_many or field.ty == .record_pointer or field.ty == .optional_single) {
             if (!overridden) {
                 if (field.ty == .slice) {
                     _ = try s.storeSliceField(ptr, offset + field.offset, field.ty, .null_value, depth);
@@ -24318,6 +24327,10 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
     // Padding is not initialized. Copy only the declared fields.
     for (record.ty.fields) |field| {
         if (field.fixed) continue;
+        if (field.ty == .optional_storage) {
+            try s.copyVariant(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), field.ty.optional_storage.layout);
+            continue;
+        }
         if (field.ty == .tagged) {
             try s.copyVariant(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), field.ty.tagged.layout);
             continue;
@@ -24459,7 +24472,7 @@ const PointerLayout = struct {
         for (layout.fields) |field| {
             if (field.raw.default_body) |body| {
                 if (field.value == .tag or field.value == .tagged or field.value == .scalar) continue;
-                if (field.value != .optional_error or body.len != 1 or try p.result(body) != .null_value) return null;
+                if ((field.value != .optional_error and field.value != .optional_storage) or body.len != 1 or try p.result(body) != .null_value) return null;
             }
         }
         if (reached) |path| try path.appendSlice(s.arena, layout.reached);
@@ -24504,7 +24517,7 @@ const PointerLayout = struct {
             var ty = f.value;
             if (mode == .global) {
                 if (f.raw.align_body != null) return error.UnsupportedSignature;
-                if (ty == .optional_error) if (f.raw.default_body) |body| {
+                if (ty == .optional_error or ty == .optional_storage) if (f.raw.default_body) |body| {
                     if (body.len != 1 or try p.result(body) != .null_value) return error.UnsupportedSignature;
                 };
                 if (f.nested) |child| {
@@ -24600,6 +24613,26 @@ const PointerLayout = struct {
         return layout;
     }
 
+    // A union's inferred tag depends on its field count, not the payload layouts.
+    fn reflectedTag(s: *Sema, bound: Files.ScalarDecl) !?Layout {
+        const owner = bound.owner orelse return null;
+        const p = &bound.file.program;
+        if (p.data(owner).extended.opcode != .union_decl) return null;
+        const decl = bound.decl;
+        if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
+        const body = decl.value_body orelse return null;
+        if (body.len != 7 or p.tag(body[5]) != .optional_payload_safe or try p.result(body) != body[5].toRef()) return null;
+        if (p.data(body[5]).un_node.operand != body[4].toRef()) return null;
+        const target = Program.generic.typeInfoMember(p.zir, body[4], "union", "tag_type") orelse return null;
+        if (target != body[0].toRef() or p.tag(body[0]) != .decl_val) return null;
+        const name = try p.declName(target);
+        if (try names.findMember(&p.zir, .file, p.zir.typeDecls(owner), name) != null) return null;
+        if (namespace.container(&p.zir, p.decls.get(name) orelse return null) != owner) return null;
+        if ((try union_decl.read(&p.zir, owner)).tag != .inferred) return null;
+        const count = p.zir.getUnionDecl(owner).field_names.len;
+        return integerLayout(s, enum_tags.Assignment.init(null, @intCast(count)).tag);
+    }
+
     // A payload needs the layout but no field access metadata or error codes.
     fn storage(s: *Sema, file: *const Files.File, scope: ?names.Container, ref: Inst.Ref, field: ?*Field, depth: u32, reached: *std.ArrayList(Files.Namespace)) anyerror!Layout {
         const p = &file.program;
@@ -24649,6 +24682,8 @@ const PointerLayout = struct {
         if (passing) |mode| {
             const word = (Program.Scalar{ .integer = usize_type }).layout();
             const layout = if (mode.isSlice()) try word.array(2) else word;
+            if (field != null and child != ref and mode.isSingle() and !mode.acceptsZero())
+                field.?.value = .{ .optional_storage = .{ .layout = word, .presence = null } };
             return payloadLayout(layout, child != ref and mode.acceptsZero());
         }
         const ty = p.typeValue(child);
@@ -24703,6 +24738,14 @@ const PointerLayout = struct {
         };
         if (ns) |n| return payloadLayout(try recordStorage(s, n, if (child == ref) field else null, depth, reached), child != ref);
         if (child != ref) {
+            if (path.fields.len != 0 and try siblingDecl(p, scope, path) == null) {
+                const bound = try s.files.bind(.scalar, s.arena, file, path, reached, &origin);
+                if (try reflectedTag(s, bound)) |tag| {
+                    const layout = try payloadLayout(tag, true);
+                    if (field) |f| f.value = .{ .optional_storage = .{ .layout = layout, .presence = tag.size } };
+                    return layout;
+                }
+            }
             // Only proven error sets use the reserved zero error code for null.
             const set = fieldErrors(s, p, scope, path, reached) catch |err| {
                 if (err != error.UnsupportedSignature) return err;
@@ -38886,7 +38929,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
         else => {},
     };
     return switch (f.ty) {
-        .layout_only, .record_slice, .sentinel_slice, .error_union => error.UnsupportedBody,
+        .layout_only, .optional_storage, .record_slice, .sentinel_slice, .error_union => error.UnsupportedBody,
         .vector => |v| s.loadLanes(try s.fieldPtr(record.ptr, f.offset), try v.storageLane(), v.len, false),
         .packed_record => |r| .{ .packed_value = .{
             .ty = try s.packedChild(record.ty, r.inst),

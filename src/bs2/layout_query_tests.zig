@@ -5,6 +5,36 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "by-value records follow an imported union tag across the zero-bit boundary" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const R = @import("options.zig").Options;
+        \\fn read(r: R) usize { return r.port; }
+        \\export fn start() usize {
+        \\    const r: R = .{ .port = 37, .end = 9 };
+        \\    return @sizeOf(R) * 1000000 + @alignOf(R) * 100000 + @offsetOf(R, "port") * 10000 +
+        \\        @offsetOf(R, "buf") * 1000 + @offsetOf(R, "kind") * 100 + @offsetOf(R, "end") + read(r);
+        \\}
+        },
+        .{ .path = "options.zig", .bytes =
+        \\const Address = @import("address.zig").Address;
+        \\const capacity = 254;
+        \\pub const Options = struct { port: u16, buf: ?*[capacity]u8 = null, kind: ?Address.Kind = null, end: u8 };
+        },
+        .{ .path = "address.zig", .bytes = undefined },
+    };
+    inline for (.{ true, false, true }) |two| {
+        files[2].bytes = "pub const Address = union(enum) { a: u64, " ++ (if (two) "b: u32," else "") ++
+            "pub const Kind = @typeInfo(Address).@\"union\".tag_type.?; };";
+        const Kind = if (two) enum { a, b } else enum { a };
+        const R = struct { port: u16, buf: ?*[254]u8, kind: ?Kind, end: u8 };
+        try tests.checkFiles(&s, &files, "start", @sizeOf(R) * 1000000 + @alignOf(R) * 100000 + @offsetOf(R, "port") * 10000 +
+            @offsetOf(R, "buf") * 1000 + @offsetOf(R, "kind") * 100 + @offsetOf(R, "end") + 37);
+    }
+}
+
 test "field layout follows the type of a selected typed null" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
