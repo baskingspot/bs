@@ -11,7 +11,7 @@ const Elf = elf.Elf64;
 const mem = std.mem;
 const testing = std.testing;
 
-pub const Function = struct { name: []const u8, code: []const u8, calls: Calls, private: bool, section: u16 };
+pub const Function = struct { name: []const u8, code: []const u8, calls: Calls, private: bool, section: u16, comdat: bool };
 pub const Call = struct {
     target: []const u8,
     /// First byte of the rel32 displacement, relative to Function.code.
@@ -97,6 +97,7 @@ pub const Reader = struct {
     strings: []const u8,
     remaining: []align(1) const Elf.Sym,
     helpers: ?[]align(1) const Elf.Sym,
+    signature: ?usize,
     split: bool,
     adjacent_relas: bool,
     relocated: u32,
@@ -119,11 +120,29 @@ pub const Reader = struct {
         const sections = mem.bytesAsSlice(Elf.Shdr, try range(bytes, h.shoff, @as(usize, h.shnum) * @sizeOf(Elf.Shdr)));
         if (sections[0].type != .NULL) return error.InvalidObject;
         var table: ?usize = null;
+        var group: ?Elf.Shdr = null;
+        var member: ?usize = null;
         var text_count: usize = 0;
         var rela_count: usize = 0;
         var adjacent_relas = true;
         for (sections, 0..) |s, i| {
             if (s.type != .NOBITS) _ = try range(bytes, s.offset, s.size);
+            // One COMDAT containing just its signature's text. The group
+            // precedes its member, and neither carries a relocation table.
+            if (s.type == .GROUP) {
+                if (group != null or @as(u64, @bitCast(s.flags)) != 0 or s.size != 8 or s.entsize != 4)
+                    return error.UnsupportedObject;
+                const words = mem.bytesAsSlice(u32, bytes[s.offset..][0..8]);
+                if (words[0] != elf.GRP_COMDAT or words[1] <= i or words[1] >= sections.len) return error.UnsupportedObject;
+                group = s;
+                member = words[1];
+            }
+            if (s.flags.shf.GROUP or i == member) {
+                if (i != member or s.type != .PROGBITS or s.size == 0 or
+                    @as(u64, @bitCast(s.flags)) != elf.SHF_ALLOC | elf.SHF_EXECINSTR | elf.SHF_GROUP) return error.UnsupportedObject;
+                text_count += 1;
+                continue;
+            }
             if (s.size != 0 and s.flags.shf.ALLOC) {
                 const flags: u64 = @bitCast(s.flags);
                 if (try isData(bytes, sections, h.shstrndx, s)) {
@@ -147,9 +166,10 @@ pub const Reader = struct {
                     if (s.size == 0) continue;
                     if (s.info == 0) return error.UnsupportedRelocation;
                     const dest = sections[s.info];
+                    if (dest.type == .GROUP or dest.flags.shf.GROUP) return error.UnsupportedRelocation;
                     const data = try isData(bytes, sections, h.shstrndx, dest);
                     if (!data and !dest.flags.shf.EXECINSTR) continue;
-                    if (s.type != .RELA or s.flags.shf.COMPRESSED or s.flags.shf.GROUP or
+                    if (s.type != .RELA or s.flags.shf.COMPRESSED or
                         s.entsize != @sizeOf(Elf.Rela) or s.size % @sizeOf(Elf.Rela) != 0)
                         return error.UnsupportedRelocation;
                     if (data) {
@@ -174,6 +194,12 @@ pub const Reader = struct {
         const strings = try range(bytes, str.offset, str.size);
         if (strings.len == 0 or strings[0] != 0 or strings[strings.len - 1] != 0) return error.InvalidObject;
         const symbols = mem.bytesAsSlice(Elf.Sym, try range(bytes, sym.offset, sym.size));
+        if (group) |g| {
+            if (g.link != index or g.info == 0 or g.info >= symbols.len) return error.UnsupportedObject;
+            const signature = symbols[g.info];
+            if (signature.shndx != member or signature.info.type != .FUNC or signature.info.bind != .WEAK or
+                @as(u8, @bitCast(signature.other)) != 0) return error.UnsupportedObject;
+        }
         var reader: Reader = .{
             .bytes = bytes,
             .sections = sections,
@@ -181,7 +207,8 @@ pub const Reader = struct {
             .remaining = symbols,
             .helpers = null,
             .strings = strings,
-            .split = text_count > 1,
+            .signature = if (group) |g| g.info else null,
+            .split = text_count > 1 or group != null,
             .adjacent_relas = adjacent_relas,
             .relocated = 0,
             .relas = &.{},
@@ -271,6 +298,7 @@ pub const Reader = struct {
             r.helpers = null;
         }
         while (r.remaining.len != 0) {
+            const index = r.symbols.len - r.remaining.len;
             const sym = r.remaining[0];
             r.remaining = r.remaining[1..];
             if (sym.shndx == elf.SHN_COMMON) return error.UnsupportedObject;
@@ -281,7 +309,7 @@ pub const Reader = struct {
                 // travel with the preceding entry, even across padding.
                 if (sym.value != 0 or r.helpers.?.len != r.remaining.len + 1) continue;
                 r.helpers = r.remaining;
-            } else if (!private and sym.info.bind != .GLOBAL) {
+            } else if (!private and sym.info.bind != .GLOBAL and index != r.signature) {
                 if (r.split or r.helpers != null) return error.UnsupportedObject;
                 continue;
             }
@@ -318,7 +346,7 @@ pub const Reader = struct {
                 .base = sym.value,
                 .code = code,
             };
-            return .{ .name = name, .code = code, .calls = calls, .private = private, .section = sym.shndx };
+            return .{ .name = name, .code = code, .calls = calls, .private = private, .section = sym.shndx, .comdat = s.flags.shf.GROUP };
         }
         if (r.helpers) |locals| if (locals.len != 0) return error.UnsupportedObject;
         if (r.relas.len != 0) return error.UnsupportedRelocation;
@@ -449,7 +477,7 @@ pub const Reader = struct {
                 }
                 if (kind != .PC32 or target.info.type != .FUNC or target.shndx != sym.shndx or
                     std.math.cast(i32, @as(i128, target.value) - end) == null) return error.UnsupportedRelocation;
-            } else if (target.info.bind != .GLOBAL) return error.UnsupportedRelocation;
+            } else if (target.info.bind != .GLOBAL and rel.info.sym != r.signature) return error.UnsupportedRelocation;
             switch (target.info.type) {
                 .FUNC => {},
                 .NOTYPE => if (target.shndx != elf.SHN_UNDEF) return error.UnsupportedRelocation,
@@ -538,8 +566,8 @@ test "borrow exact symbol extents, excluding padding and non-definitions" {
     const first = (try r.next()).?;
     const second = (try r.next()).?;
     try testing.expectEqual(null, try r.next());
-    try testing.expectEqualDeep(Function{ .name = "one", .code = "\x90\xc3", .calls = .empty, .private = false, .section = 1 }, first);
-    try testing.expectEqualDeep(Function{ .name = "two", .code = "\x31\xc0\xc3", .calls = .empty, .private = false, .section = 1 }, second);
+    try testing.expectEqualDeep(Function{ .name = "one", .code = "\x90\xc3", .calls = .empty, .private = false, .section = 1, .comdat = false }, first);
+    try testing.expectEqualDeep(Function{ .name = "two", .code = "\x31\xc0\xc3", .calls = .empty, .private = false, .section = 1, .comdat = false }, second);
     try testing.expect(second.code.ptr == b[67..].ptr);
     try testing.expect(first.name.ptr == b[71..].ptr);
 }

@@ -31,13 +31,13 @@ pub const Error = elf_object.Error || Allocator.Error || error{
     WrongSymbolKind,
 };
 
-/// Include initial atoms and direct objects unconditionally. Resolve entry,
-/// then undefined references in output order. Each selects the first provider
-/// in archive order, even if a later member was pulled for another symbol.
+/// Include initial atoms and direct objects unconditionally. Extract members
+/// in archive order for outstanding references, following backward references
+/// immediately. Resolve the entry last, as LLD does.
 /// Initial atoms' data references stay for linkWithData.
 /// Reader errors propagate for every inspected member, even a non-match;
-/// unvisited archive tails are not validated. Duplicate selected definitions
-/// and missing symbols fail. Failure frees all storage and changes no input.
+/// unvisited archive tails are not validated. Only duplicate COMDAT functions
+/// coalesce, keeping the first selected copy. Failure frees all storage.
 /// Until Result.deinit keep input bytes, names and initial atoms' referenced
 /// slices intact. The three outer input arrays may be discarded on return.
 pub fn resolve(gpa: Allocator, initial: []const atom.Atom, objects: []const Input, archives: []const Input, entry: []const u8) Error!Result {
@@ -46,18 +46,20 @@ pub fn resolve(gpa: Allocator, initial: []const atom.Atom, objects: []const Inpu
     var r: Resolver = .{ .gpa = gpa, .out = arena.allocator(), .archives = archives };
     defer r.symbols.deinit(gpa);
     defer r.pending.deinit(gpa);
-    for (initial) |a| try r.define(a.name, .code, null);
+    for (initial) |a| try r.define(a.name, .code);
     try r.atoms.appendSlice(r.out, initial);
-    for (objects) |obj| try r.include(obj);
-    if (try r.require(entry) != .code) return error.WrongSymbolKind;
+    for (objects) |obj| try r.include(obj, null);
     for (initial) |a| for (a.calls) |call| {
-        if (call.kind == .call and try r.require(call.target) != .code) return error.WrongSymbolKind;
+        if (call.kind == .call) try r.demand(call.target);
     };
-    // Including a member can grow the queue, but never moves a reference.
-    var i: usize = 0;
-    while (i < r.pending.items.len) : (i += 1) {
-        const pending = r.pending.items[i];
-        const sym = try r.require(pending.target.*);
+    for (r.pending.items) |p| try r.demand(p.target.*);
+    try r.extract(entry);
+    if (try r.lookup(entry) != .code) return error.WrongSymbolKind;
+    for (initial) |a| for (a.calls) |call| {
+        if (call.kind == .call and try r.lookup(call.target) != .code) return error.WrongSymbolKind;
+    };
+    for (r.pending.items) |pending| {
+        const sym = try r.lookup(pending.target.*);
         if (sym == .code) {
             if (pending.kind == .data) return error.WrongSymbolKind;
             if (pending.delta != 0) return error.UnsupportedRelocation;
@@ -76,8 +78,9 @@ pub fn resolve(gpa: Allocator, initial: []const atom.Atom, objects: []const Inpu
 const Resolver = struct {
     const Symbol = union(enum) {
         provider: Input,
-        shadowed,
+        needed,
         code,
+        comdat,
         data: struct { index: usize, offset: u64 },
     };
     const Sections = std.AutoHashMapUnmanaged(u16, usize);
@@ -87,26 +90,24 @@ const Resolver = struct {
     archives: []const Input,
     current: ?archive.Reader = null,
     symbols: std.StringHashMapUnmanaged(Symbol) = .empty,
+    needed: usize = 0,
     pending: std.ArrayList(struct {
         target: *[]const u8,
         offset: *u32,
         delta: i64,
+        symbol: u32,
         kind: enum { code, data, either },
     }) = .empty,
     atoms: std.ArrayList(atom.Atom) = .empty,
     data: std.ArrayList(atom.Data) = .empty,
 
-    fn define(r: *Resolver, name: []const u8, symbol: Symbol, source: ?[*]const u8) Error!void {
+    fn define(r: *Resolver, name: []const u8, symbol: Symbol) Error!void {
         const slot = try r.symbols.getOrPut(r.gpa, name);
-        if (slot.found_existing) {
-            if (slot.value_ptr.* != .provider) return error.DuplicateSymbol;
-            // An external demand would also select the earlier member, but
-            // references within this member alone do not cause a conflict.
-            if (slot.value_ptr.provider.bytes.ptr != source) {
-                slot.value_ptr.* = .shadowed;
-                return;
-            }
-        }
+        if (slot.found_existing) switch (slot.value_ptr.*) {
+            .needed => r.needed -= 1,
+            .provider => {},
+            .code, .comdat, .data => return error.DuplicateSymbol,
+        };
         slot.value_ptr.* = symbol;
     }
 
@@ -132,20 +133,25 @@ const Resolver = struct {
         return r.out.print(":text:{d}:{d}", .{ first, section });
     }
 
-    fn include(r: *Resolver, input: Input) Error!void {
+    fn include(r: *Resolver, input: Input, work: ?*std.ArrayList([]const u8)) Error!void {
+        const start = r.pending.items.len;
         var reader = try elf_object.Reader.init(input.bytes);
         var sections: Sections = .empty;
         defer sections.deinit(r.gpa);
         for (reader.symbols) |sym| {
             const d = try reader.dataSymbol(sym) orelse continue;
             const index = try r.sectionIndex(&reader, &sections, d.section);
-            try r.define(d.name, .{ .data = .{ .index = index, .offset = d.offset } }, input.bytes.ptr);
+            try r.define(d.name, .{ .data = .{ .index = index, .offset = d.offset } });
         }
         // Append in reader order without inserting atoms between text spans:
         // assembler-resolved calls can cross their boundaries in either direction.
         const first = r.atoms.items.len;
         while (try reader.next()) |f| {
-            if (!f.private) try r.define(f.name, .code, input.bytes.ptr);
+            if (f.comdat) {
+                // A lazy provider has not contributed its group yet.
+                if (r.symbols.get(f.name)) |sym| if (sym == .comdat) continue;
+                try r.define(f.name, .comdat);
+            } else if (!f.private) try r.define(f.name, .code);
             var relaxed: ?[]u8 = null;
             var calls = f.calls;
             const refs = try r.out.alloc(atom.Rel32, calls.entries.len);
@@ -183,6 +189,7 @@ const Resolver = struct {
                     ref.target_offset = @intCast(call.target_offset);
                 } else if (sym.shndx == std.elf.SHN_UNDEF) {
                     try r.pending.append(r.gpa, .{
+                        .symbol = rel.info.sym,
                         .target = &ref.target,
                         .offset = &ref.target_offset,
                         .delta = call.target_offset,
@@ -223,6 +230,7 @@ const Resolver = struct {
                     ref.* = .{ .offset = rel.offset, .target = std.mem.sliceTo(reader.strings[sym.name..], 0), .target_offset = 0 };
                     if (sym.shndx != std.elf.SHN_UNDEF) continue;
                     try r.pending.append(r.gpa, .{
+                        .symbol = rel.info.sym,
                         .target = &ref.target,
                         .offset = &ref.target_offset,
                         .delta = rel.addend,
@@ -236,23 +244,73 @@ const Resolver = struct {
                 }
             }
         }
+        const stack = work orelse return;
+        const refs = r.pending.items[start..];
+        if (refs.len < 2) {
+            if (refs.len == 1) try stack.append(r.gpa, refs[0].target.*);
+            return;
+        }
+        // LLD follows references depth first in symbol order, not relocation
+        // order. Push each referenced symbol once, in reverse, without recursion.
+        var used = try std.bit_set.Dynamic.initEmpty(r.gpa, reader.symbols.len);
+        defer used.deinit(r.gpa);
+        for (refs) |ref| used.set(ref.symbol);
+        var it = used.iterator(.{ .direction = .reverse });
+        while (it.next()) |i| try stack.append(r.gpa, std.mem.sliceTo(reader.strings[reader.symbols[i].name..], 0));
     }
 
-    fn remember(r: *Resolver, name: []const u8, member: Input) Error!void {
+    fn demand(r: *Resolver, name: []const u8) Error!void {
+        const slot = try r.symbols.getOrPut(r.gpa, name);
+        if (slot.found_existing) return;
+        slot.value_ptr.* = .needed;
+        r.needed += 1;
+    }
+
+    fn lookup(r: *Resolver, name: []const u8) Error!Symbol {
+        const sym = r.symbols.get(name) orelse return error.MissingSymbol;
+        if (sym == .needed or sym == .provider) return error.MissingSymbol;
+        if (sym == .comdat) return .code;
+        return sym;
+    }
+
+    fn extract(r: *Resolver, entry: []const u8) Error!void {
+        var work: std.ArrayList([]const u8) = .empty;
+        defer work.deinit(r.gpa);
+        var entry_phase = false;
+        while (true) {
+            var provider: ?Input = null;
+            if (work.pop()) |name| {
+                if (r.symbols.get(name)) |sym| {
+                    if (sym != .provider) continue;
+                    provider = sym.provider;
+                } else {
+                    try r.demand(name);
+                    // Entry extraction logically runs after all archives. Look
+                    // up one name at a time so unused tails stay uninspected.
+                    if (!entry_phase) continue;
+                }
+            } else if (r.needed == 0) {
+                if (entry_phase) return;
+                if (r.symbols.get(entry)) |sym| if (sym != .provider) return;
+                entry_phase = true;
+                try work.append(r.gpa, entry);
+                continue;
+            }
+            const input = provider orelse try r.scan() orelse return;
+            try r.include(input, &work);
+        }
+    }
+
+    fn remember(r: *Resolver, name: []const u8, member: Input) Error!bool {
         const slot = try r.symbols.getOrPut(r.gpa, name);
         if (!slot.found_existing) slot.value_ptr.* = .{ .provider = member };
+        return slot.value_ptr.* == .needed;
     }
 
-    fn require(r: *Resolver, name: []const u8) Error!Symbol {
+    fn scan(r: *Resolver) Error!?Input {
         while (true) {
-            if (r.symbols.get(name)) |sym| {
-                if (sym == .shadowed) return error.DuplicateSymbol;
-                if (sym != .provider) return sym;
-                try r.include(sym.provider);
-                return r.symbols.get(name).?;
-            }
             if (r.current == null) {
-                if (r.archives.len == 0) return error.MissingSymbol;
+                if (r.archives.len == 0) return null;
                 r.current = try archive.Reader.init(r.archives[0].bytes);
                 r.archives = r.archives[1..];
             }
@@ -263,11 +321,11 @@ const Resolver = struct {
             var reader = try elf_object.Reader.init(member.bytes);
             const input: Input = .{ .name = member.name, .bytes = member.bytes };
             while (try reader.next()) |f| {
-                if (!f.private) try r.remember(f.name, input);
+                if (!f.private and try r.remember(f.name, input)) return input;
             }
             for (reader.symbols) |sym| {
                 const d = try reader.dataSymbol(sym) orelse continue;
-                try r.remember(d.name, input);
+                if (try r.remember(d.name, input)) return input;
             }
         }
     }
@@ -319,6 +377,58 @@ fn fixture(first: u8, second: u8, target: u8) [520]u8 {
 
 fn header(comptime name: []const u8) *const [60]u8 {
     return std.fmt.comptimePrint("{s: <48}{s: <10}`\n", .{ name, "520" });
+}
+
+test "both callers bind to the first selected weak COMDAT function" {
+    var a = fixture('t', 'a', 't') ++ @as([136]u8, @splat(0));
+    a[60] = 7;
+    a[108] = 0x22; // Weak signature in section 6.
+    a[110] = 6;
+    a[136] = 0;
+    a[176] = 2;
+    a[188] = 1;
+    a[288] = 65;
+    a[296] = 7;
+    a[524] = 17; // SHT_GROUP linked to the symbol table.
+    std.mem.writeInt(u64, a[544..552], 648, .little);
+    a[552] = 8;
+    a[560] = 3;
+    a[564] = 1;
+    a[576] = 4;
+    @memcpy(a[584..648], a[264..328]);
+    a[593] = 2; // SHF_GROUP
+    a[608] = 64;
+    a[616] = 1;
+    a[648] = 1;
+    a[652] = 6;
+    var b = a;
+    b[75] = 'b';
+    b[64] = 0xcc;
+    // A direct call pulls b before the entry pulls a, earlier in the archive.
+    const hdr = std.fmt.comptimePrint("{s: <48}{s: <10}`\n", .{ "t.o/", "656" });
+    const lib = std.elf.ARMAG ++ hdr ++ a ++ hdr ++ b;
+    const direct = fixture('x', 'y', 'b');
+    var result = try resolve(testing.allocator, &.{}, &.{.{ .name = "xy.o", .bytes = &direct }}, &.{.{ .name = "lib.a", .bytes = lib }}, "a");
+    defer result.deinit();
+    try testing.expectEqual(5, result.atoms.len);
+    try testing.expectEqualSlices(u8, "\xcc", result.atoms[2].code);
+    for (result.atoms[3..]) |caller| try testing.expectEqualDeep(atom.Rel32.call("t", 2), caller.calls[0]);
+
+    const strong = fixture('t', 's', 'a');
+    const s: Input = .{ .name = "strong.o", .bytes = &strong };
+    const weak: Input = .{ .name = "a.o", .bytes = &a };
+    try testing.expectError(error.DuplicateSymbol, resolve(testing.allocator, &.{}, &.{ s, weak }, &.{}, "a"));
+    try testing.expectError(error.DuplicateSymbol, resolve(testing.allocator, &.{}, &.{ weak, s }, &.{}, "a"));
+    for ([_]u8{ 5, 6 }) |section| {
+        var bad = a;
+        bad[500] = section;
+        try testing.expectError(error.UnsupportedRelocation, elf_object.Reader.init(&bad));
+    }
+    for ([_]usize{ 108, 564, 593, 648, 652 }) |at| {
+        var bad = a;
+        bad[at] = 0;
+        try testing.expectError(error.UnsupportedObject, elf_object.Reader.init(&bad));
+    }
 }
 
 test "split text relocations call a private section which calls a global" {
@@ -379,9 +489,9 @@ test "PC32 calls stay within their object on either side of a private helper" {
     var result = try resolve(testing.allocator, &.{main}, &.{}, &archives, "m");
     defer result.deinit();
     try testing.expectEqual(4, result.atoms.len);
-    try testing.expectEqualStrings("\xc3", result.atoms[1].code);
-    try testing.expectEqualStrings("\x90\xe8\xf9\xff\xff\xff\xc3", result.atoms[2].code);
-    try testing.expectEqualStrings("\x90\xe8\x01\x00\x00\x00\xc3\xc3", result.atoms[3].code);
+    try testing.expectEqualStrings("\x90\xe8\x01\x00\x00\x00\xc3\xc3", result.atoms[1].code);
+    try testing.expectEqualStrings("\xc3", result.atoms[2].code);
+    try testing.expectEqualStrings("\x90\xe8\xf9\xff\xff\xff\xc3", result.atoms[3].code);
     for (result.atoms[1..]) |f| try testing.expectEqual(0, f.calls.len);
 }
 
@@ -429,7 +539,7 @@ test "whole members, backward dependencies, first provider, cycles and allocatio
     try testing.checkAllAllocationFailures(testing.allocator, checkResolution, .{});
 }
 
-test "pulling a later member does not replace the first provider for external references" {
+test "a direct reference selects the earlier provider before entry extraction" {
     const early = std.elf.ARMAG ++ header("early.o/") ++ fixture('x', 'u', 'y');
     var late = fixture('x', 'y', 'z');
     late[188] = 1; // y calls its own x, not an undefined symbol.
@@ -441,6 +551,40 @@ test "pulling a later member does not replace the first provider for external re
 
     const direct = fixture('a', 'b', 'x');
     try testing.expectError(error.DuplicateSymbol, resolve(testing.allocator, &.{}, &.{.{ .name = "direct.o", .bytes = &direct }}, &archives, "y"));
+}
+
+test "an extracted definition satisfies later demands but cannot undo an earlier extraction" {
+    const main: atom.Atom = .{ .name = "m", .file = "m.zig", .line = 1, .code = "\xe8....\xe8....", .calls = &.{ .call("b", 1), .call("c", 6) } };
+    const a: Input = .{ .name = "a.a", .bytes = std.elf.ARMAG ++ header("a.o/") ++ fixture('a', 'u', 'm') };
+    const ab: Input = .{ .name = "ab.a", .bytes = std.elf.ARMAG ++ header("ab.o/") ++ fixture('a', 'b', 'm') };
+    const c: Input = .{ .name = "c.a", .bytes = std.elf.ARMAG ++ header("c.o/") ++ fixture('v', 'c', 'a') };
+    var result = try resolve(testing.allocator, &.{main}, &.{}, &.{ a, ab, c }, "m");
+    defer result.deinit();
+    try testing.expectEqual(5, result.atoms.len);
+    try testing.expectEqualStrings("ab.o", result.atoms[1].file);
+    try testing.expectError(error.DuplicateSymbol, resolve(testing.allocator, &.{main}, &.{}, &.{ c, a, ab }, "m"));
+    try testing.expectError(error.DuplicateSymbol, resolve(testing.allocator, &.{main}, &.{}, &.{ a, c, ab }, "m"));
+}
+
+test "backward references select lazy members in symbol order, not relocation order" {
+    var load = externalLoad();
+    load[77] = 'p';
+    const direct = [_]Input{.{ .name = "load.o", .bytes = &load }};
+    var p = pointers();
+    p[628] = 2; // first slot points to d, second to c
+    p[652] = 1;
+    @memset(p[632..640], 0);
+    @memset(p[656..664], 0);
+    const prefix = std.elf.ARMAG ++ header("c.o/") ++ fixture('c', 'u', 'b') ++ header("cd.o/") ++ fixture('c', 'd', 'b') ++
+        std.fmt.comptimePrint("{s: <48}{s: <10}`\n", .{ "p.o/", "664" });
+    const conflict = prefix ++ p;
+    try testing.expectError(error.DuplicateSymbol, resolve(testing.allocator, &.{}, &direct, &.{.{ .name = "lib.a", .bytes = conflict }}, "b"));
+    p[104] = 3; // d now precedes c in the symbol table
+    p[128] = 1;
+    const lib = prefix ++ p;
+    var result = try resolve(testing.allocator, &.{}, &direct, &.{.{ .name = "lib.a", .bytes = lib }}, "b");
+    defer result.deinit();
+    try testing.expectEqualStrings("cd.o", result.atoms[2].file);
 }
 
 test "entry can pull a member and call back into initial code; data stays symbolic" {
