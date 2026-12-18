@@ -1,4 +1,5 @@
 const std = @import("std");
+const print = std.debug.print;
 const testing = std.testing;
 
 const ir = @import("ir");
@@ -49,6 +50,71 @@ test "vector bitcasts concatenate logical bits without scalar slot padding" {
         \\export fn main() u8 { return probe(0x95b65); }
     , "main", 0);
     try testing.expectError(error.InvalidBitCast, s.begin("export fn main() u16 { const v: @Vector(3, u5) = @splat(1); return @bitCast(v); }", "main"));
+}
+
+test "vector bitcasts match a bit-at-a-time oracle" {
+    try checkCastBits(i15, i20, "v");
+    // Both the fourth input and the third output straddle bit 64.
+    try checkCastBits(i21, i28, "@as(i84, @bitCast(v))");
+    try checkCastBits(f16, f32, "v");
+    try checkCastBits(f32, f64, "v");
+    try checkCastBits(i16, f32, "v");
+}
+
+fn castLaneOracle(comptime To: type, comptime in: usize, inputs: []const u64, lane: usize) u64 {
+    const out = @bitSizeOf(To);
+    const Bits = @Int(.unsigned, out);
+    var raw: Bits = 0;
+    for (0..out) |bit| {
+        const pos = lane * out + bit;
+        const one: u1 = @truncate(inputs[pos / in] >> @intCast(pos % in));
+        raw |= @as(Bits, one) << @intCast(bit);
+    }
+    if (@typeInfo(To) == .float) return raw;
+    const signed: To = @bitCast(raw);
+    return @bitCast(@as(i64, signed));
+}
+
+fn checkCastBits(comptime From: type, comptime To: type, comptime input: []const u8) !void {
+    const in = @bitSizeOf(From);
+    const out = @bitSizeOf(To);
+    const count = 4 * in / out;
+    const U = @Int(.unsigned, in);
+    const pick = if (count == 3) "if (i == 1) w[1] else w[2]" else "w[1]";
+    const result = if (@typeInfo(To) == .float) std.fmt.comptimePrint("@as(u{d}, @bitCast(x))", .{out}) else "@bitCast(@as(i64, x))";
+    const source = std.fmt.comptimePrint(
+        \\fn probe(a: u{0d}, b: u{0d}, c: u{0d}, d: u{0d}, i: u8) u64 {{
+        \\    const v: @Vector(4, {1s}) = .{{ @bitCast(a), @bitCast(b), @bitCast(c), @bitCast(d) }};
+        \\    const w: @Vector({2d}, {3s}) = @bitCast({4s});
+        \\    const x = if (i == 0) w[0] else {5s};
+        \\    return {6s};
+        \\}}
+        \\export fn main() u64 {{ return probe(0, 1, 2, 3, 0); }}
+    , .{ in, @typeName(From), count, @typeName(To), input, pick, result });
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(source, "main");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    while (try s.next(arena.allocator())) |job| {
+        if (!std.mem.eql(u8, s.state.building.units.keys()[job.ticket.index], "root.zig:probe")) continue;
+        const replay = try job.input.prepareReplay();
+        const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+        var rng = std.Random.DefaultPrng.init(0xca57);
+        for (0..64) |sample| {
+            var args: [5]u64 = undefined;
+            for (args[0..4]) |*x| x.* = rng.random().int(U);
+            if (From == f32 and sample == 0) args = .{ 0x7fc12345, 0x80000000, 1, 0xfff80000, 0 };
+            for (0..count) |lane| {
+                args[4] = lane;
+                const expected = castLaneOracle(To, in, args[0..4], lane);
+                errdefer print("{s} to {s}, sample {d}, lane {d}, inputs {any}\n", .{ @typeName(From), @typeName(To), sample, lane, args[0..4].* });
+                try testing.expectEqual(expected, try replay.execute(&args, &.{}, scratch, 16));
+            }
+        }
+        return;
+    }
+    return error.MissingProbe;
 }
 
 test "indexing vector arithmetic evaluates both operands once without creating a writable lane" {

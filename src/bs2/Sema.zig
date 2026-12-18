@@ -24778,7 +24778,7 @@ fn floatType(s: *Sema, target: Inst.Ref, expected: ?Program.Scalar) !?ir.Width {
         .extended => if (s.file.program.data(dest).extended.opcode != .inplace_arith_result_ty) return null,
         else => return null,
     }
-    const ty = try s.resultLocationType(dest, null);
+    const ty = try s.resultLocationType(dest, expected);
     return if (ty == .float) ty.float else null;
 }
 
@@ -24817,7 +24817,7 @@ fn resultField(s: *Sema, ptr: Inst.Ref) !?struct { record: *const Program.Record
     return .{ .record = record, .ty = record.fields[index].ty };
 }
 
-fn resultLocationType(s: *Sema, dest: Inst.Index, array_elem: ?Int) !Program.Scalar {
+fn resultLocationType(s: *Sema, dest: Inst.Index, array_elem: ?Program.Scalar) !Program.Scalar {
     const p = &s.file.program;
     const ptr = try s.resultLocationPtr(dest);
     if (s.sliceDestination(ptr)) |addr| if (addr.part == .len or (addr.part == .ptr and p.tag(dest) == .extended)) return .{ .integer = usize_type };
@@ -24847,7 +24847,7 @@ fn resultLocationType(s: *Sema, dest: Inst.Index, array_elem: ?Int) !Program.Sca
     if (s.variables.get(ptr)) |value| return value.ty;
     if (try s.globalBinding(ptr)) |binding| return binding.dependency.kind.global.scalar();
     const alloc = ptr.toIndex() orelse return error.UnsupportedExpression;
-    if (p.tag(alloc) == .array_init_elem_ptr) return .{ .integer = array_elem orelse return error.UnsupportedExpression };
+    if (p.tag(alloc) == .array_init_elem_ptr) return array_elem orelse error.UnsupportedExpression;
     if (p.tag(alloc) != .alloc_mut and p.tag(alloc) != .alloc) return error.UnsupportedExpression;
     return s.variableType(try s.boundType(p.data(alloc).un_node.operand));
 }
@@ -24875,7 +24875,7 @@ fn castType(s: *Sema, target: Program.TypeValue, arg_type: ?Int) !Int {
         },
         .call, .field_call, .typeof_log2_int_type, .ret_type, .splat_op_result_ty, .array_init_elem_type, .struct_init_field_type, .slice_sentinel_ty => return arg_type orelse error.UnsupportedExpression,
         .elem_type, .typeof, .extended => {
-            const ty = try s.resultLocationType(dest, arg_type);
+            const ty = try s.resultLocationType(dest, if (arg_type) |int| .{ .integer = int } else null);
             return if (ty == .integer) ty.integer else error.TypeMismatch;
         },
         else => return error.UnsupportedExpression,
