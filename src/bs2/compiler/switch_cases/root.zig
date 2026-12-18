@@ -14,6 +14,15 @@ pub const Switch = struct {
     cases: []const Case,
     fallback: Arm,
     ranges: []const Range,
+
+    // AstGen fuses `if (call()) ... else |e| switch (e)` into one
+    // dispatch. Only attach status zero after checking error coverage.
+    pub fn withSuccess(sw: Switch, arena: Allocator, body: []const Inst.Index) !Switch {
+        const cases = try arena.alloc(Case, sw.cases.len + 1);
+        cases[0] = .{ .ranges = &.{.{ .first = 0, .last = 0 }}, .arm = .init(body, .void_value, null) };
+        @memcpy(cases[1..], sw.cases);
+        return .{ .operand = sw.operand, .cases = cases, .fallback = sw.fallback, .ranges = sw.ranges };
+    }
 };
 
 pub const Case = struct {
@@ -29,11 +38,11 @@ pub const Arm = struct {
     /// so keep unreachable and compile_error as their own results.
     body: []const Inst.Index,
     result: Inst.Ref,
-    index: Zir.UnwrappedSwitchBlock.Case.Index,
+    index: ?Zir.UnwrappedSwitchBlock.Case.Index,
     terminal_statements: bool,
     forwarded_error: ?[]const u8,
 
-    pub fn init(body: []const Inst.Index, result: Inst.Ref, index: Zir.UnwrappedSwitchBlock.Case.Index) Arm {
+    pub fn init(body: []const Inst.Index, result: Inst.Ref, index: ?Zir.UnwrappedSwitchBlock.Case.Index) Arm {
         return .{ .body = body, .result = result, .index = index, .terminal_statements = false, .forwarded_error = null };
     }
 };
@@ -51,8 +60,13 @@ pub const Selection = struct {
 };
 
 /// AstGen numbers single and grouped cases independently in source order.
-pub fn statement(index: Zir.UnwrappedSwitchBlock.Case.Index, tree: frontend.Ast, node: frontend.Ast.Node.Index) !frontend.Ast.Node.Index {
-    const sw = tree.fullSwitch(node) orelse return error.UnsupportedBody;
+pub fn statement(prong: ?Zir.UnwrappedSwitchBlock.Case.Index, tree: frontend.Ast, node: frontend.Ast.Node.Index) !frontend.Ast.Node.Index {
+    const target = if (tree.fullIf(node)) |branch| blk: {
+        if (prong == null) return branch.ast.then_expr;
+        break :blk branch.ast.else_expr.unwrap() orelse return error.UnsupportedBody;
+    } else node;
+    const index = prong orelse return error.UnsupportedBody;
+    const sw = tree.fullSwitch(target) orelse return error.UnsupportedBody;
     var ordinal: usize = 0;
     for (sw.ast.cases) |case| {
         const c = tree.fullSwitchCase(case).?.ast;
@@ -401,7 +415,7 @@ const Reader = struct {
             const end = r.zir.instructions.get(@backingInt(body[body.len - 1]));
             // Only forwarding needs the return operand for error remapping.
             // Other exits must visit every statement before the return.
-            if (!forwarding and (end.tag == .ret_node or end.tag == .ret_err_value or end.tag == .@"unreachable" or (catching and end.tag == .condbr)))
+            if (!forwarding and (end.tag == .ret_node or end.tag == .ret_err_value or end.tag == .@"unreachable" or end.tag == .panic or (catching and end.tag == .condbr)))
                 return .{ .body = body, .result = body[body.len - 1].toRef(), .index = index, .terminal_statements = true, .forwarded_error = null };
             if (end.tag == .@"break" and r.mode == .catch_return) break :blk try r.result(body, .@"break");
             if (end.tag == .condbr and catching) {

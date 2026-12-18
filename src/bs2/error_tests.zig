@@ -9,6 +9,84 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "error set types compare by membership and fields retain the declaring set" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Left = error{ A, B };
+        \\const Right = error{ B, C };
+        \\const All = Left || Right;
+        \\export fn start() u8 {
+        \\    const a = error{ B, A };
+        \\    const b = a || error{ B, C };
+        \\    if (a != Left or b != All) return 1;
+        \\    if (b == a or a == Right) return 2;
+        \\    if ((error{} || a) != a or (b || anyerror) != anyerror) return 3;
+        \\    if (@TypeOf(b) != type or @TypeOf(b.A) != b) return 4;
+        \\    if (b.A != Left.A or b.B == error.C) return 5;
+        \\    if (@TypeOf(@field(anyerror, "B")) != error{B}) return 6;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.MissingMember, s.begin("export fn start() u8 { const E = error{A}; if (E.B == error.B) return 1; return 0; }", "start"));
+}
+
+test "error coercions check the source set, even for a known member" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = error{ A, B };
+        \\const Alias: type = E;
+        \\const Open = E || anyerror;
+        \\export fn start() u8 {
+        \\    const a: Alias = error.A;
+        \\    const b: anyerror = a;
+        \\    if (@TypeOf(a) != E or @TypeOf(b) != Open) return 1;
+        \\    if (@TypeOf(error.A, error.B) != Alias) return 2;
+        \\    if (@TypeOf(@field(Alias, "A")) != Alias or @typeInfo(E) != .error_set) return 3;
+        \\    const x: E = undefined;
+        \\    const y: error{C} = undefined;
+        \\    if (@TypeOf(x, y) != error{C, B, A} or @TypeOf(y, b) != anyerror) return 4;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin("const E = error{A,B}; export fn start() u8 { const a: error{A} = E.A; if (a == error.A) return 1; return 0; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("const E = error{A,B}; fn f() error{A}!void { return E.A; } export fn start() u8 { f() catch return 1; return 0; }", "start"));
+    try testing.expectError(error.Uninitialized, s.begin("export fn start() u8 { const x: anyerror = undefined; if (x == error.A) return 1; return 0; }", "start"));
+}
+
+test "error type reads reuse reordered imports but invalidate changed membership" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root = "const E = @import(\"dep.zig\").E; export fn start() u8 { if (E == error{A,B}) return 42; return 7; }";
+    for ([_][:0]const u8{ "pub const E = error{A,B};", "pub const E = error{B,A};", "pub const E = error{A,C};" }, 0..) |dep, i| {
+        try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "dep.zig", .bytes = dep } }, "start", if (i == 2) 7 else 42);
+        try testing.expectEqual(@as(usize, @intFromBool(i == 1)), s.committed.?.reused);
+    }
+}
+
+test "void success and exhaustive failure arms of a merged error set" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = error{ A, B } || error{ B, C };
+        \\fn run(ok: bool) E!void { if (!ok) return E.C; }
+        \\export fn start() u8 {
+        \\    if (run(true)) {} else |_| @panic("failed");
+        \\    if (run(true)) {} else |e| switch (e) {
+        \\        error.A, error.B, error.C => @panic("failed"),
+        \\    }
+        \\    if (run(false)) { @panic("succeeded"); } else |e| switch (e) {
+        \\        E.A, E.B => @panic("wrong error"),
+        \\        E.C => {},
+        \\    }
+        \\    return 42;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin("fn f() error{X}!u8 { return 1; } export fn start() u8 { if (f()) {} else |_| {} return 0; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("const E = error{A,B}; fn f() error{A}!void { return error.A; } export fn start() u8 { if (f()) {} else |e| switch (e) { E.A => {}, } return 0; }", "start"));
+}
+
 test "a catch exit runs the error cleanup only on failure and skips its continuation" {
     var s = Session.init(gpa);
     defer s.deinit();

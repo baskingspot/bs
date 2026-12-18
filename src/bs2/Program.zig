@@ -1190,9 +1190,12 @@ pub const ErrorSet = struct {
         return set;
     }
 
+    pub fn explicit(set: ErrorSet) error_flow.Set {
+        return .{ .members = set.members };
+    }
+
     pub fn contains(set: ErrorSet, name: []const u8) bool {
-        for (set.members) |other| if (std.mem.eql(u8, name, other)) return true;
-        return false;
+        return set.explicit().contains(name);
     }
 
     // Private function pointers can cross files with different declaration
@@ -1207,13 +1210,7 @@ pub const ErrorSet = struct {
     }
 
     pub fn missing(dest: ErrorSet, src: ErrorSet) ?[]const u8 {
-        if (dest.members.ptr == src.members.ptr and dest.members.len == src.members.len) return null;
-        for (src.members, 0..) |name, i| {
-            // Replaying an unchanged declaration in new ZIR stays linear.
-            if (i < dest.members.len and std.mem.eql(u8, name, dest.members[i])) continue;
-            if (!dest.contains(name)) return name;
-        }
-        return null;
+        return dest.explicit().missing(src.members);
     }
 
     pub fn missingInferred(dest: ErrorSet, p: *const Program, decl: Decl) !?[]const u8 {
@@ -1266,6 +1263,7 @@ pub const SetBuilder = struct {
     active: std.bit_set.Static(64),
     literal: ?[]const []const u8,
     members: error_flow.Members,
+    open: bool,
 
     pub const empty: SetBuilder = .{
         .seen = undefined,
@@ -1274,6 +1272,7 @@ pub const SetBuilder = struct {
         .active = .empty,
         .literal = null,
         .members = .empty,
+        .open = false,
     };
 
     // A single literal already has unique names. Borrow its cached slice
@@ -1290,7 +1289,11 @@ pub const SetBuilder = struct {
         for (fields) |name| try b.members.add(name);
     }
 
-    fn operand(p: *const Program, ref: Inst.Ref) !void {
+    fn operand(b: *SetBuilder, p: *const Program, ref: Inst.Ref) !void {
+        if (ref == .anyerror_type) {
+            b.open = true;
+            return;
+        }
         switch (p.tag(ref.toIndex() orelse return error.UnsupportedSignature)) {
             .error_set_decl, .decl_val, .field_ptr_load, .merge_error_sets => {},
             else => return error.UnsupportedSignature,
@@ -1299,7 +1302,8 @@ pub const SetBuilder = struct {
 
     pub fn visit(b: *SetBuilder, p: *const Program, decl: Decl, scope: ?Inst.Index, resolver: anytype) anyerror!void {
         try p.checkDecl(decl);
-        if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.UnsupportedSignature;
+        if (decl.kind != .@"const" or decl.linkage != .normal) return error.UnsupportedSignature;
+        if (decl.type_body) |ty| if (ty.len != 1 or try p.result(ty) != .type_type) return error.UnsupportedSignature;
         const body = decl.value_body orelse return error.UnsupportedSignature;
         if (std.mem.findScalar([*]const Inst.Index, b.seen[0..b.count], body.ptr)) |i| {
             if (b.active.isSet(i)) return error.UnsupportedSignature;
@@ -1312,10 +1316,17 @@ pub const SetBuilder = struct {
         b.count += 1;
         b.active.set(n);
         defer b.active.unset(n);
-        if (body.len < 2 or (p.result(body) catch return error.UnsupportedSignature) != body[body.len - 2].toRef()) return error.UnsupportedSignature;
+        if (body.len == 0) return error.UnsupportedSignature;
+        const root = p.result(body) catch return error.UnsupportedSignature;
+        if (body.len == 1) {
+            if (root != .anyerror_type) return error.UnsupportedSignature;
+            b.open = true;
+            return;
+        }
+        if (root != body[body.len - 2].toRef()) return error.UnsupportedSignature;
         // Path setup instructions cannot themselves be sets. Check the root
         // and both operands so a bare import never becomes an empty set.
-        try operand(p, body[body.len - 2].toRef());
+        try b.operand(p, root);
         for (body[0 .. body.len - 1]) |i| switch (p.tag(i)) {
             .error_set_decl => try b.add((try ErrorSet.literal(p, i)).members),
             .decl_val => {
@@ -1335,14 +1346,15 @@ pub const SetBuilder = struct {
             },
             .merge_error_sets => {
                 const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
-                try operand(p, bin.lhs);
-                try operand(p, bin.rhs);
+                try b.operand(p, bin.lhs);
+                try b.operand(p, bin.rhs);
             },
             else => return error.UnsupportedSignature,
         };
     }
 
     pub fn finish(b: *SetBuilder, arena: Allocator) !ErrorSet {
+        if (b.open) return error.UnsupportedSignature;
         return .{ .members = b.literal orelse try arena.dupe([]const u8, b.members.items()), .owners = &.{} };
     }
 };

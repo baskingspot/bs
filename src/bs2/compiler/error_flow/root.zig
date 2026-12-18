@@ -42,6 +42,10 @@ pub const Capture = struct {
     pub fn count(set: *const Capture) ?usize {
         return if (set.open) null else set.names.count();
     }
+
+    pub fn accepts(set: *const Capture, value: Value) bool {
+        return set.open or value.fits(.{ .members = set.names.keys() });
+    }
 };
 
 test "a full capture keeps every old code and reserves zero for success" {
@@ -64,6 +68,73 @@ test "a full capture keeps every old code and reserves zero for success" {
     try testing.expectEqual(null, set.count());
     for (codes, 0..) |code, i| try testing.expectEqual(code, try set.code(a, try a.print("E{d}", .{i})));
 }
+
+/// An explicit type borrows unique, decoded names. Null is anyerror, not
+/// error{} or an inferred set (whose identity belongs to its function).
+pub const Set = struct {
+    members: ?[]const []const u8,
+
+    pub const all: Set = .{ .members = null };
+
+    pub fn contains(set: Set, name: []const u8) bool {
+        for (set.members orelse return true) |other| if (std.mem.eql(u8, name, other)) return true;
+        return false;
+    }
+
+    pub fn missing(dest: Set, src: []const []const u8) ?[]const u8 {
+        const fields = dest.members orelse return null;
+        if (fields.ptr == src.ptr and fields.len == src.len) return null;
+        for (src, 0..) |name, i| {
+            // Replaying an unchanged declaration in new ZIR stays linear.
+            if (i < fields.len and std.mem.eql(u8, name, fields[i])) continue;
+            if (!dest.contains(name)) return name;
+        }
+        return null;
+    }
+
+    pub fn subsetOf(src: Set, dest: Set) bool {
+        if (dest.members == null) return true;
+        return dest.missing(src.members orelse return false) == null;
+    }
+
+    pub fn eql(a: Set, b: Set) bool {
+        const left = a.members orelse return b.members == null;
+        const right = b.members orelse return false;
+        return left.len == right.len and a.missing(right) == null;
+    }
+
+    pub fn merge(a: Set, b: Set, arena: Allocator) !Set {
+        const left = a.members orelse return .all;
+        const right = b.members orelse return .all;
+        if (left.len == 0) return b;
+        if (right.len == 0) return a;
+        var merged: Members = .empty;
+        for (left) |name| try merged.add(name);
+        for (right) |name| try merged.add(name);
+        return .{ .members = try arena.dupe([]const u8, merged.items()) };
+    }
+};
+
+/// A bare error or a field of anyerror has a singleton type. Delay
+/// allocating that list until a type query actually needs it.
+pub const Value = struct {
+    name: []const u8,
+    ty: ?Set = null,
+
+    pub fn field(set: Set, name: []const u8) !Value {
+        if (!set.contains(name)) return error.MissingMember;
+        return .{ .name = name, .ty = if (set.members == null) null else set };
+    }
+
+    pub fn typeOf(v: Value, arena: Allocator) !Set {
+        return v.ty orelse .{ .members = try arena.dupe([]const u8, &.{v.name}) };
+    }
+
+    pub fn fits(v: Value, dest: Set) bool {
+        const src = v.ty orelse return dest.contains(v.name);
+        return src.subsetOf(dest);
+    }
+};
 
 /// Borrow decoded names in first occurrence order. Discard the
 /// builder on overflow; a partial set must never reach a signature.
@@ -89,14 +160,37 @@ test "merging names agrees with bitwise union and never truncates" {
     var bytes: [256]u8 = undefined;
     for (&bytes, 0..) |*v, i| v.* = @intCast(i);
     for (0..16) |a| for (0..16) |b| {
-        var m: Members = .empty;
-        for ([_]usize{ a, b }) |mask| for (0..4) |i| {
-            if (mask & (@as(usize, 1) << @intCast(i)) != 0) try m.add(bytes[i..][0..1]);
-        };
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var lists: [2][4][]const u8 = undefined;
+        var sets: [2]Set = undefined;
+        for ([_]usize{ a, b }, &lists, &sets, 0..) |mask, *list, *set, side| {
+            var len: usize = 0;
+            for (0..4) |j| {
+                const i = if (side == 0) j else 3 - j;
+                if (mask & (@as(usize, 1) << @intCast(i)) == 0) continue;
+                list[len] = bytes[i..][0..1];
+                len += 1;
+            }
+            set.* = .{ .members = list[0..len] };
+        }
+        try testing.expectEqual(a == b, sets[0].eql(sets[1]));
+        try testing.expect(!sets[0].eql(.all));
+        try testing.expect((try sets[0].merge(.all, arena.allocator())).eql(.all));
+        for (0..4) |i| {
+            const name = bytes[i..][0..1];
+            if (a & (@as(usize, 1) << @intCast(i)) == 0) {
+                try testing.expectError(error.MissingMember, Value.field(sets[0], name));
+            } else {
+                const v = try Value.field(sets[0], name);
+                try testing.expectEqual(a & ~b == 0, v.fits(sets[1]));
+            }
+        }
+        const merged = try sets[0].merge(sets[1], arena.allocator());
         var seen: usize = 0;
-        for (m.items()) |name| seen |= @as(usize, 1) << @intCast(name[0]);
+        for (merged.members.?) |name| seen |= @as(usize, 1) << @intCast(name[0]);
         try testing.expectEqual(a | b, seen);
-        try testing.expectEqual(@popCount(seen), m.len);
+        try testing.expectEqual(@popCount(seen), merged.members.?.len);
     };
     var full: Members = .empty;
     for (0..256) |i| try full.add(bytes[i..][0..1]);
