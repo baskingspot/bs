@@ -16159,6 +16159,34 @@ fn storeSentinel(s: *Sema, ptr: ir.Ref, elem: Program.Scalar, len: u32, bits: u6
     _ = try s.add(.{ .width = width, .kind = .{ .store = .{ .ptr = ptr, .offset = len * elem.layout().size, .value = value } } });
 }
 
+fn staticInteger(s: *const Sema, operand: Inst.Ref) ?Literal {
+    if (s.locals.get(operand)) |local| return if (local == .integer) s.knownInt(local.integer) else null;
+    return s.file.program.integer(operand) catch null;
+}
+
+fn immutableInteger(s: *Sema, operand: Inst.Ref, ty: Int, depth: u32) !?u64 {
+    if (s.staticInteger(operand)) |n| return (try s.constant(n, ty)).kind.constant;
+    const p = &s.file.program;
+    const i = operand.toIndex() orelse return null;
+    if (s.locals.contains(operand) or (p.tag(i) != .int_cast and p.tag(i) != .truncate)) return null;
+    const cast = p.storeOperands(i);
+    if (p.tag(cast.lhs.toIndex() orelse return null) != .array_init_elem_type) return null;
+    // Only probe pure inputs: a later runtime element can force initArray
+    // to lower the whole initializer again in source order.
+    if (s.staticInteger(cast.rhs) == null) {
+        const input = cast.rhs.toIndex() orelse return null;
+        if (s.locals.contains(cast.rhs) or p.tag(input) != .as_node) return null;
+        const as = p.zir.extraData(Inst.As, p.data(input).pl_node.payload_index).data;
+        _ = Program.intType(as.dest_type) catch return null;
+        if (s.staticInteger(as.operand) == null) return null;
+    }
+    const value = try s.scalarValue(.{ .integer = ty }, operand, depth + 1);
+    return switch (s.values.items[value].kind) {
+        .constant => |bits| bits,
+        else => null,
+    };
+}
+
 // Mutable bindings take a private copy of a static pointer table. Only
 // literal strings can supply relocations without borrowing a stack slot.
 fn immutableArray(s: *Sema, array: Program.Array, depth: u32) !Local {
@@ -16178,11 +16206,7 @@ fn immutableArray(s: *Sema, array: Program.Array, depth: u32) !Local {
             constant_data.write(&s.file.program, bytes[index..], elem.scalar, operand) catch return s.initArray(array, null, depth);
             continue;
         }
-        const n = if (s.locals.get(operand)) |local| blk: {
-            if (local != .integer) return s.initArray(array, null, depth);
-            break :blk s.knownInt(local.integer) orelse return s.initArray(array, null, depth);
-        } else s.file.program.integer(operand) catch return s.initArray(array, null, depth);
-        const bits = (try s.constant(n, elem.scalar.integer)).kind.constant;
+        const bits = try s.immutableInteger(operand, elem.scalar.integer, depth) orelse return s.initArray(array, null, depth);
         constant_data.writeBits(bytes[index * stride ..][0..stride], bits);
     }
     if (array.sentinel) |bits| constant_data.writeBits(bytes[storage.size - stride ..], bits);

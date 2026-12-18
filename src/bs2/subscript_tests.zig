@@ -321,6 +321,37 @@ test "type queries discard their addresses before comptime reads through offset 
     , "main", 7);
 }
 
+test "anonymous array references give casts their element type and retain only constant storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ "[]const u16", "[*]const u16", "*const [2]u16", "[:999]const u16", "[*:999]const u16", "*const [2:999]u16" }) |ty| {
+        try tests.checkSource(&s, "fn check(x: u32, y: u64) u8 { const a: " ++ ty ++
+            \\ = &.{ @intCast(x), @truncate(y) };
+            \\    if (a[0] != 513 or a[1] != 456) return 1;
+            \\    return 42;
+            \\}
+            \\export fn main() u8 { return check(513, 65992); }
+        , "main", 42);
+    }
+    inline for (.{ "[]const u16", "[*]const u16", "*const [2]u16" }) |ty| {
+        try tests.checkSource(&s, "fn get() " ++ ty ++
+            \\ { return &.{ @intCast(513), @truncate(@as(u32, 65992)) }; }
+            \\export fn main() u8 {
+            \\    const a = get();
+            \\    if (a[0] != 513 or a[1] != 456) return 1;
+            \\    return 42;
+            \\}
+        , "main", 42);
+    }
+    try testing.expectError(error.OutOfRange, s.begin(
+        \\export fn main() u16 { const a: []const u16 = &.{ @intCast(65992) }; return a[0]; }
+    , "main"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn get(n: u32) []const u16 { return &.{ @intCast(513), @truncate(n) }; }
+        \\export fn main() u16 { return get(65992)[1]; }
+    , "main"));
+}
+
 test "only literal array storage survives the return, and views keep the same address" {
     var s = Session.init(gpa);
     defer s.deinit();
