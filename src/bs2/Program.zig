@@ -5954,10 +5954,10 @@ fn optionalChild(p: *const Program, ref: Inst.Ref, resolver: anytype) !Element {
 }
 
 pub fn optionalPointer(p: *const Program, ref: Inst.Ref) !?Result {
-    return p.decodeOptionalPointer(ref, null, false, &.{});
+    return p.decodeOptionalPointer(ref, null, null, &.{});
 }
 
-fn decodeOptionalPointer(p: *const Program, ref: Inst.Ref, resolver: anytype, parameter: bool, outer: []const generic.Callback.Binding) !?Result {
+fn decodeOptionalPointer(p: *const Program, ref: Inst.Ref, resolver: anytype, parameter: ?usize, outer: []const generic.Callback.Binding) !?Result {
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) != .optional_type) return null;
     var child = p.data(i).un_node.operand;
@@ -5976,14 +5976,19 @@ fn decodeOptionalPointer(p: *const Program, ref: Inst.Ref, resolver: anytype, pa
     if (nested and (ptr.passing.isSlice() or ptr.passing.acceptsZero())) return error.UnsupportedSignature;
     if (ptr.passing.isSlice()) {
         // Only the private parameter ABI carries a separate presence word.
-        if (ptr.passing.allowZero() and !parameter) return error.UnsupportedSignature;
+        if (ptr.passing.allowZero() and parameter == null) return error.UnsupportedSignature;
         return .{ .optional_slice = .{ .elem = .{ .scalar = .{ .integer = try intType(ptr.elem) } }, .passing = ptr.passing, .alignment = alignment } };
     }
     if (ptr.passing.isVolatile() or ptr.passing.terminated()) return error.UnsupportedSignature;
     const elem: Element = if (ptr.passing.isMany() or ptr.passing.allowZero() or alignment != null)
         .{ .scalar = .{ .integer = try intType(ptr.elem) } }
-    else
-        try p.optionalChild(try p.typeOperand(generic.Callback.Binding.substitute(outer, ptr.elem)), resolver);
+    else blk: {
+        const pointee = try p.typeOperand(generic.Callback.Binding.substitute(outer, ptr.elem));
+        if (@TypeOf(resolver) != @TypeOf(null) and parameter == 0) {
+            if (try resolver.selfType(pointee, true)) |record| break :blk .{ .record = record };
+        }
+        break :blk try p.optionalChild(pointee, resolver);
+    };
     return .{ .optional_single = .{ .child = elem, .passing = ptr.passing, .alignment = alignment, .nested = nested } };
 }
 
@@ -6013,7 +6018,7 @@ fn optionalError(p: *const Program, i: Inst.Index, resolver: anytype) !?Result {
 
 fn optionalResult(p: *const Program, i: Inst.Index, resolver: anytype, context: ?Context) !Result {
     if (try p.optionalError(i, resolver)) |ty| return ty;
-    if (try p.decodeOptionalPointer(i.toRef(), resolver, false, &.{})) |ty| return ty;
+    if (try p.decodeOptionalPointer(i.toRef(), resolver, null, &.{})) |ty| return ty;
     const child = p.data(i).un_node.operand;
     if (try p.namedResult(child, true, resolver, context)) |ty| return ty;
     return .{ .scalar = .{ .optional = (try p.optionalPayload(i.toRef())).? } };
@@ -6265,7 +6270,7 @@ fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?I
         if (!ptr.passing.isSlice()) return error.UnsupportedSignature;
         return .fromSlice(try pointer.Info.fromPassing(try intType(ptr.elem), ptr.passing, null));
     }
-    if (try p.decodeOptionalPointer(ref, resolver, false, outer)) |ty| return if (ty == .optional_single and !ty.optional_single.tagged()) ty else error.UnsupportedSignature;
+    if (try p.decodeOptionalPointer(ref, resolver, null, outer)) |ty| return if (ty == .optional_single and !ty.optional_single.tagged()) ty else error.UnsupportedSignature;
     if (ref.toIndex()) |i| if (p.tag(i) == .error_union_type) {
         const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
         const payload = generic.Callback.Binding.substitute(outer, bin.rhs);
@@ -6351,7 +6356,7 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
             _ = try sig.place(&layout, i);
             continue;
         };
-        if (try p.decodeOptionalPointer(ref, resolver, true, proto.outer)) |opt| {
+        if (try p.decodeOptionalPointer(ref, resolver, i, proto.outer)) |opt| {
             if (opt != .optional_single or opt.optional_single.tagged()) return error.UnsupportedSignature;
             sig.optional_pointers.set(i);
             sig.passing[i] = opt.optional_single.passing;
@@ -6419,7 +6424,15 @@ fn errorParameterType(p: *const Program, i: Inst.Index, resolver: anytype) !?*co
                     lhs = capture.instruction.toRef();
                 }
             };
-            const set = try p.errorSet(lhs, null) orelse return error.UnsupportedSignature;
+            const errors = try p.errorSet(lhs, null);
+            if (@TypeOf(resolver) != @TypeOf(null)) if (try p.resultRecord(try p.typeOperand(bin.rhs), resolver, null)) |record| {
+                if (record.hasBorrow(.any)) return error.UnsupportedSignature;
+                // The payload can depend on the enclosing factory, unlike a cached scalar.
+                const saved = try resolver.sema.symbols.create(Result);
+                saved.* = .{ .error_record = .{ .payload = record, .errors = errors } };
+                return saved;
+            };
+            const set = errors orelse return error.UnsupportedSignature;
             const payload = try p.typeValue(bin.rhs).scalar();
             if (payload.storage() == .qword) return error.UnsupportedSignature;
             break :blk try Result.errorScalar(payload, set);
@@ -6527,7 +6540,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
                 nested = .{ .record = record };
             }
         };
-        if (decl.linkage == .normal) if (try p.decodeOptionalPointer(ref, resolver, true, &.{})) |opt| {
+        if (decl.linkage == .normal) if (try p.decodeOptionalPointer(ref, resolver, index, &.{})) |opt| {
             sig.optional_pointers.set(index);
             switch (opt) {
                 .optional_single => |single| {

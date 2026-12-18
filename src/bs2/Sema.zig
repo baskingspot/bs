@@ -28010,6 +28010,13 @@ fn captureIdentity(s: *Sema, capture: CapturedError) !ir.Ref {
 }
 
 fn decodeErrorWord(s: *Sema, ty: Program.Result, word: ir.Ref) !Local {
+    // Record arguments only enter this ABI by success coercion. The word
+    // addresses the caller's snapshot, so no status crosses the call.
+    if (ty == .error_record) {
+        const payload = try s.arena.create(Local);
+        payload.* = .{ .record = .{ .ty = ty.error_record.payload, .ptr = word } };
+        return .{ .union_success = payload };
+    }
     if (ty == .bare_error and ty.bare_error == null) return .{ .error_identity = word };
     if (ty == .error_scalar) return .{ .fallible = .{ .ty = ty, .value = word } };
     if (ty == .error_void) return .{ .fallible = .{ .ty = ty, .value = try s.intCast(.typed(usize_type, word), byte, false) } };
@@ -33381,6 +33388,7 @@ const CallArguments = struct {
             } else a.inputs[slot..][0..2].* = .{ value.lo, value.hi };
         } else if (sig.error_params.isSet(index)) {
             a.inputs[slot] = if (sig.aggregate_info[index].error_type) |dest| blk: {
+                if (dest.* == .error_record) break :blk try s.recordArgument(try s.recordOperand(arg, dest.error_record.payload, depth + 1));
                 if (dest.* == .optional_error) break :blk try s.optionalErrorWord(dest.optional_error, try s.infer(arg, depth + 1, null));
                 if (dest.* == .error_scalar) break :blk (try s.convertUnion(.{ .ty = dest.* }, arg, depth + 1, .implicit)).fallible.value;
                 break :blk try s.bareErrorWord(dest.bare_error, try s.infer(arg, depth + 1, null));
@@ -34047,7 +34055,13 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             try sig.specialize(callee, decl.decl, param, 0, &named);
         }
         if (!sig.runtime(0) or sig.callbacks.isSet(0)) return error.TypeMismatch;
-        const first = sig.parameter(0);
+        var first = sig.parameter(0);
+        if (first.tagged_optional) return error.TypeMismatch;
+        if (sig.error_params.isSet(0)) {
+            const dest = sig.aggregate_info[0].error_type orelse return error.TypeMismatch;
+            if (dest.* != .error_record) return error.TypeMismatch;
+            first.elem = .{ .record = dest.error_record.payload };
+        }
         if (first.elem == .incomplete) {
             if (first.passing != .writable and first.passing != .read_only) return error.TypeMismatch;
             const ns = s.incomplete_types.get(first.elem.incomplete orelse return error.TypeMismatch) orelse return error.TypeMismatch;

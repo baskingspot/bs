@@ -86,6 +86,47 @@ test "checked nested optional addresses only modify payload bytes" {
     , "start", 11);
 }
 
+test "wrapped method receivers snapshot values and borrow pointers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        x: u8,
+        \\        fn read(v: ?@This()) u8 { return v.?.x; }
+        \\        fn bump(v: ?*@This()) void { const ptr = v.?; ptr.x += 3; }
+        \\        fn checked(v: anyerror!@This(), alias: *@This()) !u8 {
+        \\            alias.x = 41;
+        \\            return (try v).x;
+        \\        }
+        \\    };
+        \\    var s = S{ .x = 5 };
+        \\    const p = &s;
+        \\    s.bump();
+        \\    p.bump();
+        \\    const before = s.checked(p) catch unreachable;
+        \\    return before + s.read();
+        \\}
+    , "start", 52);
+}
+
+test "wrapped method receivers require matching identity, depth and access" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ "?Other", "?*const Other", "anyerror!Other", "??*const @This()", "?*@This()" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.begin(
+            \\const Other = struct { x: u8 };
+            \\const S = struct {
+            \\    x: u8,
+            \\    fn read(_:
+        ++ " " ++ ty ++
+            \\) u8 { return 3; }
+            \\};
+            \\export fn start() u8 { const s = S{ .x = 7 }; return s.read(); }
+        , "start"));
+    }
+}
+
 test "optional empty record capture follows the presence byte" {
     var s = Session.init(gpa);
     defer s.deinit();
