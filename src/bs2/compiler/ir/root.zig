@@ -373,8 +373,15 @@ pub const Value = struct {
         /// codegen can scan the whole loop for calls, including early edges. Guard
         /// is the final comparison block, the header itself for a simple guard.
         loop_param: struct { entry: Ref, guard: Ref, back: Ref },
-        // Signedness belongs to the argument slot, not its source bits.
-        call: struct { start: Ref, len: u8, signed: std.bit_set.Static(max_arguments) = .empty, floats: FloatAbi = .empty },
+        call: struct {
+            /// Qword callee address, or null for a direct binding by site.
+            target: ?Ref = null,
+            start: Ref,
+            len: u8,
+            // Signedness belongs to the argument slot, not its source bits.
+            signed: std.bit_set.Static(max_arguments) = .empty,
+            floats: FloatAbi = .empty,
+        },
         /// Volatile Linux syscall: RAX in/out, then RDI, RSI, RDX, R10, R8, R9 in order.
         /// Clobbers RCX, R11 and memory. No symbol binding or relocation.
         syscall: struct { start: Ref, len: u8 },
@@ -422,7 +429,7 @@ pub const Value = struct {
 };
 
 /// One observed call for execution without a symbol table.
-pub const Call = struct { arguments: []const u64, result: u64 };
+pub const Call = struct { target: ?u64 = null, arguments: []const u64, result: u64 };
 
 /// Both successors are forward indices in Function.blocks.
 pub const Branch = struct {
@@ -767,6 +774,9 @@ pub const Function = struct {
                     try f.validateArm(chain, exit.branch.no, m.no, index, f.values[i..merged]);
                 },
                 .call => |call| {
+                    if (call.target) |ref| {
+                        if (try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch;
+                    }
                     if (call.len > max_arguments or call.start > f.arguments.len or call.len > f.arguments.len - call.start) return error.InvalidRef;
                     try call.floats.validate(call.len, v.width);
                     for (f.arguments[call.start..][0..call.len], 0..) |ref, slot| {
@@ -885,6 +895,8 @@ pub const Function = struct {
                 const site = frame.next.? - 1;
                 const call = f.values[site].kind.call;
                 if (remaining.len == 0 or remaining[0].arguments.len != call.len) return error.CallMismatch;
+                const target: ?u64 = if (call.target) |ref| scratch[ref] else null;
+                if (target != remaining[0].target) return error.CallMismatch;
                 for (f.arguments[call.start..][0..call.len], remaining[0].arguments) |ref, expected| {
                     if (scratch[ref] != expected) return error.CallMismatch;
                 }
@@ -1140,6 +1152,8 @@ pub const Machine = struct {
         call: struct {
             caller: Ref,
             site: Ref,
+            /// Opaque callee bits for the graph to resolve. Null only for direct calls.
+            target: ?u64,
             /// Actual values in operand order, borrowed until enter.
             arguments: []const u64,
         },
@@ -1212,7 +1226,8 @@ pub const Machine = struct {
             const actual = m.scratch[m.used..][0..call.len];
             for (f.arguments[call.start..][0..call.len], actual) |ref, *arg| arg.* = slots[ref];
             m.state = .suspended;
-            return .{ .call = .{ .caller = frame.function, .site = site, .arguments = actual } };
+            const target: ?u64 = if (call.target) |ref| slots[ref] else null;
+            return .{ .call = .{ .caller = frame.function, .site = site, .target = target, .arguments = actual } };
         }
     }
 };
@@ -1220,9 +1235,14 @@ pub const Machine = struct {
 pub const Program = struct {
     functions: []const Definition,
 
+    /// Replay uses the top 2^32 addresses for function tokens. Keep Memory below them.
+    pub fn functionToken(index: Ref) u64 {
+        return 0xffff_ffff_0000_0000 | @as(u64, index);
+    }
+
     pub const Definition = struct {
         body: Function,
-        /// One binding per static call in definition order, even in skipped arms.
+        /// One binding per direct call in definition order, even in skipped arms.
         calls: []const Target,
         /// Virtual addresses in the Memory supplied to execute, indexed by .data.
         data: []const u64,
@@ -1251,7 +1271,7 @@ pub const Program = struct {
             const f = def.body;
             var targets = def.calls;
             for (f.values, 0..) |v, i| {
-                if (v.kind != .call) continue;
+                if (v.kind != .call or v.kind.call.target != null) continue;
                 if (targets.len == 0 or targets[0].site != i) return error.CallMismatch;
                 if (targets[0].function >= p.functions.len) return error.InvalidRef;
                 try validateCall(f, targets[0].site, p.functions[targets[0].function].body);
@@ -1281,7 +1301,12 @@ pub const Program = struct {
             while (true) switch (try m.step()) {
                 .done => |result| return result,
                 .call => |call| {
-                    const target = try functions[call.caller].target(call.site);
+                    const target = if (call.target) |token| blk: {
+                        const index: Ref = @truncate(token);
+                        if (token != functionToken(index) or index >= functions.len) return error.InvalidRef;
+                        try validateCall(functions[call.caller].body, call.site, functions[index].body);
+                        break :blk index;
+                    } else try functions[call.caller].target(call.site);
                     const def = functions[target];
                     try m.push(target, def.body, def.data);
                 },
@@ -1533,6 +1558,57 @@ test "direct calls bind by site across skipped arms and propagate unused traps" 
     try testing.expectEqual(2, (try m.step()).call.site);
     try testing.expectError(error.WidthMismatch, m.enter(98, fail, &.{}));
     try testing.expectError(error.CallMismatch, m.step());
+}
+
+test "indirect calls resolve only on the taken arm and check the selected signature" {
+    var values = [_]Value{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .byte, .kind = .{ .parameter = 1 } },
+        .{ .width = .byte, .kind = .{ .constant = 0 } },
+        .{ .width = .byte, .kind = .{ .call = .{ .target = 0, .start = 0, .len = 1 } } },
+        .{ .width = .byte, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+    };
+    const choose: Function = .{
+        .values = &values,
+        .arguments = &.{1},
+        .blocks = &.{ branches(3, 1, .neq, 2, 1, 2), returns(4, 3), returns(5, 4) },
+        .result = .byte,
+    };
+    const identity: Function = .{
+        .values = &.{.{ .width = .byte, .kind = .{ .parameter = 0 } }},
+        .arguments = &.{},
+        .blocks = &.{returns(1, 0)},
+        .result = .byte,
+    };
+    const zero: Function = .{ .values = values[2..3], .arguments = &.{}, .blocks = &.{returns(1, 0)}, .result = .byte };
+    const p: Program = .{ .functions = &.{
+        definition(choose, &.{.{ .site = 4, .function = 1 }}),
+        definition(identity, &.{}),
+        definition(zero, &.{}),
+    } };
+    var mem = memory.Memory.init(&.{});
+    var stack: [2]Frame = undefined;
+    var words: [10]u64 = undefined;
+    const limit: Budget = .{ .blocks = 3 };
+    const token = Program.functionToken(1);
+    const replay = try p.prepareReplay(0);
+    try testing.expectEqual(37, try replay.execute(&.{ token, 37 }, &stack, &words, limit, &mem));
+    try testing.expectEqual(0, try replay.execute(&.{ 0, 0 }, &stack, &words, limit, &mem));
+    for ([_]u64{ 0, 1, Program.functionToken(3) }) |bad| {
+        try testing.expectError(error.InvalidRef, replay.execute(&.{ bad, 37 }, &stack, &words, limit, &mem));
+    }
+    try testing.expectError(error.MissingParameter, replay.execute(&.{ Program.functionToken(0), 37 }, &stack, &words, limit, &mem));
+    try testing.expectError(error.ExtraParameter, replay.execute(&.{ Program.functionToken(2), 37 }, &stack, &words, limit, &mem));
+    try testing.expectError(error.CallMismatch, choose.execute(&.{ token, 37 }, &.{.{ .arguments = &.{37}, .result = 9 }}, &words, 2));
+    try testing.expectEqual(9, try choose.execute(&.{ token, 37 }, &.{.{ .target = token, .arguments = &.{37}, .result = 9 }}, &words, 2));
+
+    values[3].kind.call.target = 1;
+    try testing.expectError(error.WidthMismatch, choose.validate());
+    values[3].kind.call.target = 3;
+    try testing.expectError(error.InvalidRef, choose.validate());
+    values[3].kind.call.target = 0;
+    values[4].kind.call.target = 3;
+    try testing.expectError(error.InvalidRef, choose.validate());
 }
 
 test "suspended calls stage ordered arguments and check each frame before execution" {

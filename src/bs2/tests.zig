@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const testing = std.testing;
 const builtin = @import("builtin");
 
+const atoms = @import("atom");
 const elf_relocatable = @import("elf_relocatable");
 const ir = @import("ir");
 const memory = @import("memory");
@@ -71,13 +72,37 @@ pub fn prepareGraph(fresh: *Session, entry: []const u8, mem: *memory.Memory) !ir
     const units = &fresh.state.building.units;
     const data = &fresh.state.building.data;
     const addresses = try arena.alloc(u64, data.count());
+    // Lay out all objects before resolving forward references. Only the
+    // allocation cursor is temporary; input seals the relocated copy.
+    var layout = mem.*;
     for (data.values(), addresses) |atom, *address| {
-        if (atom.pointers.len != 0) return error.UnsupportedData;
+        try atom.validate();
+        address.* = try layout.alloc(atom.size(), atom.alignment);
+    }
+    for (data.values(), addresses) |atom, address| {
+        var bytes = atom.bytes;
+        if (atom.pointers.len != 0) {
+            const copy = try arena.dupe(u8, bytes);
+            for (atom.pointers) |p| {
+                if (p.encoding == .pc32 or p.weak_addend != null) return error.UnsupportedData;
+                const value = if (units.getIndex(p.target)) |index| blk: {
+                    if (p.target_offset != 0) return error.UnsupportedData;
+                    break :blk ir.Program.functionToken(@intCast(index));
+                } else blk: {
+                    const index = data.getIndex(p.target) orelse return error.MissingSymbol;
+                    if (p.encoding == .callback64) return error.WrongSymbolKind;
+                    if (p.target_offset > data.values()[index].size()) return error.InvalidAtom;
+                    break :blk addresses[index] + p.target_offset;
+                };
+                std.mem.writeInt(u64, copy[p.offset..][0..8], value, .little);
+            }
+            bytes = copy;
+        }
         if (atom.kind == .rodata) {
-            address.* = try mem.input(atom.bytes, atom.alignment);
+            _ = try mem.input(bytes, atom.alignment);
         } else {
-            address.* = try mem.alloc(atom.size(), atom.alignment);
-            for (0..atom.size()) |i| try mem.store(address.* + i, 1, if (atom.kind == .bss) 0 else atom.bytes[i]);
+            _ = try mem.alloc(atom.size(), atom.alignment);
+            for (0..atom.size()) |i| try mem.store(address + i, 1, if (atom.kind == .bss) 0 else bytes[i]);
         }
     }
     const defs = try arena.alloc(ir.Program.Definition, units.count());
@@ -85,11 +110,12 @@ pub fn prepareGraph(fresh: *Session, entry: []const u8, mem: *memory.Memory) !ir
         const body = unit.state.ready.*;
         const calls = try arena.alloc(ir.Program.Target, unit.relocations.len);
         // A .data slot counts all preceding relocations, including calls.
-        const slots = try arena.alloc(u64, if (addresses.len == 0) 0 else unit.relocations.len);
+        const slots = try arena.alloc(u64, unit.relocations.len);
         var call_count: usize = 0;
         var n: usize = 0;
         for (body.values, 0..) |v, site| {
             if (v.kind != .call and v.kind != .data) continue;
+            if (v.kind == .call and v.kind.call.target != null) continue;
             if (n == unit.relocations.len) return error.RelocationMismatch;
             const rel = unit.relocations[n];
             switch (rel.kind) {
@@ -98,6 +124,12 @@ pub fn prepareGraph(fresh: *Session, entry: []const u8, mem: *memory.Memory) !ir
                     if (v.kind != .call) return error.CallMismatch;
                     calls[call_count] = .{ .site = @intCast(site), .function = @intCast(units.getIndex(rel.target) orelse return error.MissingCallee) };
                     call_count += 1;
+                },
+                .code_address => {
+                    if (v.kind != .data or v.kind.data != n) return error.DataMismatch;
+                    // Graph-local identities, outside the simulator's low memory.
+                    const index = units.getIndex(rel.target) orelse return error.MissingCallee;
+                    slots[n] = ir.Program.functionToken(@intCast(index));
                 },
                 .data => {
                     if (v.kind != .data or v.kind.data != n) return error.DataMismatch;
@@ -112,6 +144,29 @@ pub fn prepareGraph(fresh: *Session, entry: []const u8, mem: *memory.Memory) !ir
     }
     const graph: ir.Program = .{ .functions = defs };
     return graph.prepareReplay(@intCast(units.getIndex(entry) orelse return error.MissingEntry));
+}
+
+test "graph relocates forward data pointers separately from function tokens" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin("export fn start() u8 { return 0; }", "start");
+    const snap = &s.state.building;
+    const arena = snap.arena.allocator();
+    var refs = [_]atoms.Pointer{
+        .{ .offset = 0, .target = "start", .encoding = .callback64, .target_offset = 0 },
+        .{ .offset = 8, .target = "bytes", .encoding = .abs64, .target_offset = 2 },
+    };
+    try snap.data.put(arena, "ops", .initialized("ops", .rodata, "................", 8, &refs));
+    try snap.data.put(arena, "bytes", .rodata("bytes", "abc", 32));
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    _ = try prepareGraph(&s, "start", &mem);
+    try testing.expectEqual(ir.Program.functionToken(0), try mem.load(mem.base, 8));
+    try testing.expectEqual('c', try mem.load(try mem.load(mem.base + 8, 8), 1));
+    try testing.expectEqualStrings("................", snap.data.values()[0].bytes);
+    mem.reset();
+    refs[0].target = "bytes";
+    try testing.expectError(error.WrongSymbolKind, prepareGraph(&s, "start", &mem));
 }
 
 pub fn checkFiles(s: *Session, files: []const Session.Source, entry: []const u8, expected: Outcome) !void {
@@ -1422,24 +1477,23 @@ test "executable and object rows follow call instructions through line-only edit
 
 test "direct and archived text retain the same line program as in-memory functions" {
     const gpa = testing.allocator;
-    const atom = @import("atom");
     const elf = @import("elf");
-    const functions = [_]atom.Atom{
+    const functions = [_]atoms.Atom{
         .{ .name = "leaf", .file = "src/lib.zig", .line = 140, .code = "abc", .calls = &.{}, .rows = &.{.{ .offset = 2, .line_delta = 3 }} },
         .{ .name = "lib:helper", .file = "other.zig", .line = 7, .code = "de", .calls = &.{} },
         .{ .name = "last", .file = "src/lib.zig", .line = 23, .code = "f", .calls = &.{} },
     };
     // Both optional data relocation sections follow the DWARF sections.
-    const pointers = &[_]atom.Pointer{.{ .offset = 0, .target = "leaf", .encoding = .abs64, .target_offset = 0 }};
-    const data = [_]atom.Data{
+    const pointers = &[_]atoms.Pointer{.{ .offset = 0, .target = "leaf", .encoding = .abs64, .target_offset = 0 }};
+    const data = [_]atoms.Data{
         .initialized("table", .rodata, "........", 8, pointers),
         .initialized("slot", .data, "........", 8, pointers),
     };
     for ([_][]const u8{ "short", "a longer caller" }, 0..) |code, i| {
-        const caller: atom.Atom = .{ .name = "main", .file = "app.zig", .line = 9, .code = code, .calls = &.{.call("leaf", 1)} };
+        const caller: atoms.Atom = .{ .name = "main", .file = "app.zig", .line = 9, .code = code, .calls = &.{.call("leaf", 1)} };
         const expected = try elf.link(gpa, &(.{caller} ++ functions), "main");
         defer gpa.free(expected);
-        for ([_][]const atom.Data{ &.{}, data[0..1], data[1..], &data }) |sections| {
+        for ([_][]const atoms.Data{ &.{}, data[0..1], data[1..], &data }) |sections| {
             const obj = try elf_relocatable.link(gpa, &functions, sections);
             defer gpa.free(obj);
             const lib = if (i == 1) try Session.writeArchive(gpa, obj, &.{}) else null;

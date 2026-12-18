@@ -144,11 +144,12 @@ const Layout = struct {
             part.size = start + d.size();
             part.pointers += d.pointers.len;
         }
-        // Pointers have no external symbol kind. Resolve them against definitions
-        // before adding undefined functions for external calls.
+        // Table entries require definitions. Resolve them before adding
+        // undefined functions for external calls.
         for (data) |d| for (d.pointers) |p| {
             if (p.weak_addend != null or p.encoding == .pc32) return error.UnsupportedRelocation;
             const target = l.symbols.get(p.target) orelse return error.MissingSymbol;
+            if (p.encoding == .callback64 and target.entry.info.type != .FUNC) return error.WrongSymbolKind;
             if (p.target_offset > target.entry.size) return error.InvalidAtom;
             if (target.entry.info.type == .FUNC and p.target_offset != 0) return error.UnsupportedRelocation;
         };
@@ -298,9 +299,10 @@ test "relocations follow local-first symbols and use section-relative offsets" {
             .call("a:g", 1),
             .call("ext", 6),
         } },
-        .{ .name = "a:g", .file = "a", .line = 2, .code = "\xe8....\x8b\x05....\xc3", .calls = &.{
+        .{ .name = "a:g", .file = "a", .line = 2, .code = "\xe8....\x8b\x05....\x48\x8d\x05....\xc3", .calls = &.{
             .call("ext", 1),
             .data("a:d", 7, 2, 0),
+            .{ .kind = .code_address, .target = "ext", .offset = 14, .target_offset = 0, .trailing = 0 },
         } },
     }, &.{
         .rodata("first", "x", 1),
@@ -326,11 +328,11 @@ test "relocations follow local-first symbols and use section-relative offsets" {
     try testing.expect(ro.addralign == 16 and ro.offset % 16 == 0 and !ro.flags.shf.WRITE);
     try testing.expectEqual(16, syms[5].value);
     try testing.expectEqualStrings("x" ++ @as([15]u8, @splat(0)) ++ "abcd", image[ro.offset..][0..ro.size]);
-    try testing.expectEqual(4, rels.len);
-    for (rels, [_]u64{ 1, 6, 12, 18 }, [_]u32{ 4, 8, 8, 5 }) |rel, offset, index| {
+    try testing.expectEqual(5, rels.len);
+    for (rels, [_]u64{ 1, 6, 12, 18, 25 }, [_]u32{ 4, 8, 8, 5, 8 }, [_]u32{ 2, 4, 4, 2, 2 }) |rel, offset, index, kind| {
         try testing.expect(rel.offset == offset and rel.info.sym == index);
         try testing.expectEqual(@as(i64, if (index == 5) -2 else -4), rel.addend);
-        try testing.expectEqual(@as(u32, if (index == 8) 4 else 2), rel.info.type);
+        try testing.expectEqual(kind, rel.info.type);
     }
 }
 

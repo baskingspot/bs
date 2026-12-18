@@ -8,6 +8,628 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "callback enum arguments rebind the prototype, target and value independently" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const api = @import("api.zig");
+        \\const W = struct { n: u8 };
+        \\const Ops = struct { read: *const fn (*W, @import("api.zig").Param) error{Closed, Failed}!usize };
+        \\fn read(w: *W, x: api.Target) error{Failed, Closed}!usize {
+        \\    if (x == .nothing) return error.Closed;
+        \\    return @backingInt(x) +% w.n;
+        \\}
+        \\fn other(w: *W, x: api.Target) error{Closed, Failed}!usize { return (try read(w, x)) +% 1; }
+        \\fn invoke(cb: *const fn (*W, api.Forward) error{Failed, Closed}!usize, w: *W, n: u8) usize {
+        \\    const a = cb(w, @fromBackingInt(@intCast(n))) catch 0;
+        \\    const b = cb(w, api.cap) catch 0;
+        \\    return cb(w, .nothing) catch |e| switch (e) { error.Closed => return a +% b +% 3, error.Failed => return 9 };
+        \\}
+        \\export fn start() u8 {
+        \\    var w = W{ .n = 5 };
+        \\    const ops = get();
+        \\    return @intCast(invoke(ops.read, &w, 30));
+        \\}
+    ;
+    const limit = "pub const Limit = enum(usize) { nothing = 0, unlimited = 18446744073709551615, _ };";
+    const aliases = "const A = @import(\"a.zig\").Limit; const B = @import(\"b.zig\").Limit; ";
+    const param = "pub const Param = A; pub const Forward = Param; ";
+    const target = "pub const Target = A; ";
+    const cap = "pub const cap: A = .unlimited;";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = undefined },
+        .{ .path = "api.zig", .bytes = undefined },
+        .{ .path = "a.zig", .bytes = limit },
+        .{ .path = "b.zig", .bytes = limit },
+    };
+    const read = source ++ "fn get() Ops { return .{ .read = read }; }";
+    const other = source ++ "fn get() Ops { return .{ .read = other }; }";
+    for ([_]struct { [:0]const u8, [:0]const u8, ?u8 }{
+        .{ read, aliases ++ param ++ target ++ cap, 42 },
+        .{ read, aliases ++ param ++ "pub const Target = B; " ++ cap, null },
+        .{ read, aliases ++ param ++ target ++ "pub const cap: B = .unlimited;", null },
+        .{ read, aliases ++ "pub const Param = A; pub const Forward = B; " ++ target ++ cap, null },
+        .{ other, aliases ++ "pub const Param = B; pub const Forward = B; " ++ target ++ cap, null },
+        .{ other, aliases ++ param ++ target ++ cap, 44 },
+        .{ read, aliases ++ "pub const Param = B; pub const Forward = B; pub const Target = B; pub const cap: B = .unlimited;", 42 },
+    }) |edit| {
+        files[0].bytes = edit[0];
+        files[1].bytes = edit[1];
+        if (edit[2]) |expected| {
+            const image = try s.compileFiles(&files, "start");
+            defer testing.allocator.free(image);
+            try tests.checkImage(&files, "start", expected, image);
+            if (tests.native) try tests.execute(image, .{ .exited = expected });
+        } else {
+            var fresh = Session.init(testing.allocator);
+            defer fresh.deinit();
+            try testing.expectError(error.TypeMismatch, fresh.compileFiles(&files, "start"));
+            try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+        }
+    }
+}
+
+test "immutable dispatch table replays fallible methods with nested slices" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Io = struct { ops: *const Ops };
+        \\const Ops = struct { drain: *const fn (*W, []const []const u8, usize) error{Closed, Failed}!usize };
+        \\const W = struct {
+        \\    n: u8,
+        \\    fn write(w: *W, rows: []const []const u8, x: usize) E!usize {
+        \\        w.n += 1;
+        \\        if (x == 0) return fail();
+        \\        if (x == 1) return error.Closed;
+        \\        return 0x100000000 + x + rows[1][1] + rows.len;
+        \\    }
+        \\    fn other(w: *W, rows: []const []const u8, x: usize) E!usize {
+        \\        return w.write(rows, x + 3);
+        \\    }
+        \\};
+        \\fn fail() error{Failed}!usize { return error.Failed; }
+        \\fn run(w: *W, x: usize) error{Busy, Failed, Closed}!usize {
+        \\    const a = io();
+        \\    return a.ops.drain(w, &.{"Z", "AB"}, x);
+        \\}
+        \\fn probe(w: *W, x: usize) u8 {
+        \\    const n = run(w, x) catch |e| switch (e) {
+        \\        error.Closed => return 21,
+        \\        error.Failed => return 12,
+        \\        error.Busy => return 1,
+        \\    };
+        \\    return @intCast(n - 0x100000000);
+        \\}
+        \\export fn start() u8 {
+        \\    var w = W{ .n = 5 };
+        \\    const a = probe(&w, 0);
+        \\    const b = probe(&w, 1);
+        \\    const c = probe(&w, 5);
+        \\    return a * 2 + b +% c +% w.n;
+        \\}
+    ;
+    const write = "fn io() Io { return .{ .ops = &.{ .drain = W.write } }; }";
+    const other = "fn io() Io { return .{ .ops = &.{ .drain = W.other } }; }";
+    const reordered = "const E = error{Closed, Failed};";
+    const edits = [_][:0]const u8{
+        source ++ "const E = error{Failed, Closed};" ++ write,
+        source ++ reordered ++ write,
+        source ++ reordered ++ other,
+        other ++ reordered ++ source,
+    };
+    // The catch expands run in probe, so probe always needs fresh analysis.
+    for (edits, [_]u8{ 126, 126, 42, 42 }, [_]usize{ 0, 3, 3, 5 }) |input, expected, reused| {
+        const image = try s.compile(input, "start");
+        defer testing.allocator.free(image);
+        try tests.checkImage(&.{.{ .path = "root.zig", .bytes = input }}, "start", expected, image);
+        if (tests.native) try tests.execute(image, .{ .exited = expected });
+        try testing.expectEqual(reused, s.committed.?.reused);
+    }
+}
+
+test "file records can point back to themselves and each other across edits" {
+    const reader =
+        \\const Reader = @This();
+        \\const Writer = @import("Writer.zig");
+        \\const VTable = struct { stream: *const fn(*Reader, *Writer) usize };
+        \\vtable: *const VTable,
+        \\next: *const @This(),
+        \\out: *Writer,
+        \\pos: usize,
+        \\pub fn run() usize {
+        \\    var r: Reader = undefined;
+        \\    r.pos = 7;
+        \\    return Writer.send(&r) + @sizeOf(Reader);
+        \\}
+        \\pub fn finish(w: *const Writer) usize { return w.end; }
+    ;
+    const writer =
+        \\in: *const Reader,
+        \\end: usize,
+        \\const Writer = @This();
+        \\const Reader = @import("Reader.zig");
+        \\pub fn send(r: *Reader) usize {
+        \\    var w: Writer = undefined;
+        \\    w.end = r.pos * 3;
+        \\    return Reader.finish(&w) + @sizeOf(Writer);
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "export fn start() usize { return @import(\"Reader.zig\").run(); }" },
+        .{ .path = "Reader.zig", .bytes = reader },
+        .{ .path = "Writer.zig", .bytes = writer },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 69);
+    files[2].bytes = "pad: usize,\n" ++ writer;
+    try tests.checkFiles(&s, &files, "start", 77);
+    try tests.checkFiles(&s, &files, "start", 77);
+    try testing.expectEqual(4, s.committed.?.reused);
+}
+
+test "file records can project a pointer through the declaring file's alias" {
+    const root =
+        \\const Reader = @import("Reader.zig");
+        \\const Buffer = @import("Buffer.zig");
+        \\fn read(b: *const Buffer.State) usize { return b.pos; }
+        \\export fn start() usize { return read(Reader.init().buffer); }
+    ;
+    const reader =
+        \\const Reader = @This();
+        \\buffer: *const Target.State,
+        \\pub fn init() Reader { return .{ .buffer = &.{ .pos = 19 } }; }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "Reader.zig", .bytes = "const Target = @import(\"Buffer.zig\");" ++ reader },
+        .{ .path = "Buffer.zig", .bytes = "pub const State = struct { pos: usize };" },
+        .{ .path = "Other.zig", .bytes = "pub const State = struct { pos: usize };" },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 19);
+    files[1].bytes = "const Target = @import(\"Other.zig\");" ++ reader;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
+test "file records cannot contain a by-value cycle" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.UnsupportedSignature, s.beginFiles(&.{
+        .{ .path = "root.zig", .bytes = "export fn start() usize { return @import(\"Reader.zig\").size(); }" },
+        .{ .path = "Reader.zig", .bytes = "const Reader = @This(); out: @import(\"Writer.zig\"), pub fn size() usize { return @sizeOf(Reader); }" },
+        .{ .path = "Writer.zig", .bytes = "in: @import(\"Reader.zig\")," },
+    }, "start"));
+}
+
+test "constant record pointers relocate projected callbacks on fresh and replay" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const types = "const R = struct { ops: *const T }; const T = struct { call: *const fn(u8) u8 = one };";
+    const caller =
+        \\fn make() R { return .{ .ops = &.{ .call = two } }; }
+        \\fn defaults() R { return .{ .ops = &.{} }; }
+        \\export fn start() u8 {
+        \\    const a = defaults().ops;
+        \\    const b = make();
+        \\    return b.ops.call(a.call(5));
+        \\}
+    ;
+    const one = "fn one(x: u8) u8 { return x + 2; }";
+    const two = "fn two(x: u8) u8 { return x * 3; }";
+    try tests.checkSource(&s, types ++ caller ++ one ++ two, "start", 21);
+    try tests.checkSource(&s, two ++ one ++ caller ++ types, "start", 21);
+    try testing.expectEqual(5, s.committed.?.reused);
+    try testing.expectError(error.Lowering, s.begin(one ++ types ++ caller, "start"));
+    try testing.expectError(error.Lowering, s.begin(two ++ types ++ caller, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(one ++ types ++ caller ++ "fn two(_: i8) u8 { return 1; }", "start"));
+    try tests.checkSource(&s, one ++ types ++ caller ++ "fn two(x: u8) u8 { return x * 4; }", "start", 28);
+    try testing.expectEqual(4, s.committed.?.reused);
+    const changed = "const T = struct { call: *const fn(u8) u8 = two }; const R = struct { ops: *const T };";
+    try tests.checkSource(&s, changed ++ caller ++ two, "start", 45);
+    try testing.expectEqual(4, s.committed.?.units.count());
+    try tests.checkSource(&s, two ++ changed ++ caller, "start", 45);
+    try testing.expectEqual(4, s.committed.?.reused);
+}
+
+test "record callbacks retain their signatures and rebind default targets" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const functions =
+        \\fn add(x: u8) u8 { return x +% 7; }
+        \\fn triple(x: u8) u8 { return x *% 3; }
+        \\fn wrong(x: i8) u8 { return @bitCast(x); }
+    ;
+    const head = functions ++ "\nconst R = struct { n: u8, cb: *const fn (";
+    const body =
+        \\ };
+        \\export fn start() u8 {
+        \\    const a = R{ .n = 11 };
+        \\    const b = R{ .n = 2, .cb = &triple };
+        \\    const op = b.cb;
+        \\    return op(a.cb(a.n)) + b.n;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "u8) u8 = add" ++ body, "start", 56);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "i8) u8 = add" ++ body, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "u8) i8 = add" ++ body, "start"));
+    try tests.checkSource(&s, head ++ "u8) u8 = &triple" ++ body, "start", 101);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "i8) u8 = wrong" ++ body, "start"));
+    const override = " }; export fn start() u8 { const r = R{ .n = 3, .cb = add }; return r.cb(r.n); }";
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "u8) u8 = wrong" ++ override, "start"));
+    try tests.checkSource(&s, head ++ "u8) u8" ++ override, "start", 10);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "i8) u8" ++ override, "start"));
+}
+
+test "record callbacks forward loaded pointers and snapshot before reassignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn add(x: u8) u8 { return x +% 7; }
+        \\fn triple(x: u8) u8 { return x *% 3; }
+        \\fn apply(cb: *const fn (u8) u8, n: u8) u8 { return cb(n); }
+        \\export fn start() u8 {
+        \\    const R = struct { cb: *const fn (u8) u8 = add };
+        \\    var r = R{};
+        \\    const before: *const fn (u8) u8 = r.cb;
+        \\    r.cb = triple;
+        \\    return apply(r.cb, before(5));
+        \\}
+    ;
+    const image = try s.compile(source, "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 36 });
+}
+
+test "fallible writer callbacks preserve receiver, descriptor, trailing count and wide payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const W = struct { n: u8 };
+        \\const E = error{ZeroLength, Closed, WriteFailed};
+        \\fn write(w: *W, data: []const u8, count: usize) Private!usize {
+        \\    w.n += 1;
+        \\    if (count == 0) return error.Closed;
+        \\    if (count > data.len) return error.WriteFailed;
+        \\    return 0x100000000 + count + data[1];
+        \\}
+        \\fn invoke(cb: *const fn (*W, []const u8, usize) E!usize, w: *W, x: usize) E!usize {
+        \\    return cb(w, "AB", x);
+        \\}
+        \\fn probe(w: *W, x: usize) u8 {
+        \\    const n = invoke(write, w, x) catch |e| switch (e) {
+        \\        error.Closed => return 1,
+        \\        error.WriteFailed => return 2,
+        \\        error.ZeroLength => return 3,
+        \\    };
+        \\    return @intCast(n - 0x100000000);
+        \\}
+        \\export fn start() u8 {
+        \\    var w = W{ .n = 4 };
+        \\    const n = probe(&w, 0) * 100 + probe(&w, 3) * 10 + probe(&w, 2);
+        \\    return n + w.n;
+        \\}
+    ;
+    inline for (.{ "WriteFailed, Closed, ZeroLength", "Closed, ZeroLength, WriteFailed", "Closed, WriteFailed" }) |members| {
+        const input = "const Private = error{" ++ members ++ "};\n" ++ source;
+        const image = try s.compile(input, "start");
+        defer testing.allocator.free(image);
+        try tests.checkImage(&.{.{ .path = "root.zig", .bytes = input }}, "start", 195, image);
+        if (tests.native) try tests.execute(image, .{ .exited = 195 });
+    }
+    try testing.expectError(error.UnsupportedSignature, s.begin(
+        \\fn write() error{WriteFailed}!usize { return error.WriteFailed; }
+        \\fn invoke(cb: *const fn () error{Closed, WriteFailed}!usize) usize { return cb() catch 0; }
+        \\export fn start() u8 { return @intCast(invoke(write)); }
+    , "start"));
+}
+
+test "wide callback payload takes the sixteenth word after expanded slices" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const W = struct { n: u8 };
+        \\const E = error{Closed};
+        \\fn write(w: *W, _: []const u8, _: []const u8, _: []const u8, _: []const u8, _: []const u8, b: []const u8, x: usize, y: usize) E!usize {
+        \\    return x + y + b.len + w.n;
+        \\}
+        \\export fn start() u8 { return invoke(write); }
+        \\fn invoke(cb: *const fn (*W, []const u8, []const u8, []const u8, []const u8, []const u8, []const u8, usize, usize
+    ;
+    const input = prefix ++
+        \\) E!usize) u8 {
+        \\    var w = W{ .n = 5 };
+        \\    const n = cb(&w, "", "", "", "", "", "AB", 12, 23) catch 0;
+        \\    return @intCast(n);
+        \\}
+    ;
+    try tests.checkSource(&s, input, "start", 42);
+    const image = try s.compile(input, "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+    try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ ", usize) E!usize) u8 { _ = cb; return 0; }", "start"));
+}
+
+test "callbacks mutate the same receiver, integer and slice as direct calls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const W = struct { n: u8 };
+        \\fn put(w: *W, out: []u8, in: []const u8, n: *u8, extra: u8) u8 {
+        \\    w.n += in[1];
+        \\    out[1] = w.n + extra;
+        \\    n.* += out[0];
+        \\    return in[0];
+        \\}
+        \\export fn start() u8 {
+        \\    var w = W{ .n = 5 };
+        \\    var out = [_]u8{ 2, 3, 4 };
+        \\    var n: u8 = 7;
+        \\    const x =
+    ;
+    const tail = "return x + w.n + out[1] + n; }";
+    try tests.checkSource(&s, prefix ++ "put(&w, &out, \"AB\", &n, 6);" ++ tail, "start", 222);
+    const relay =
+        \\fn relay(cb: *const fn (*W, []u8, []const u8, *u8, u8) u8, w: *W, out: []u8, in: []const u8, n: *u8) u8 {
+        \\    return cb(w, out, in, n, 6);
+        \\}
+    ;
+    const indirect = relay ++ prefix ++ "relay(&put, &w, &out, \"AB\", &n);" ++ tail;
+    try tests.checkSource(&s, indirect, "start", 222);
+    if (tests.native) {
+        const image = try s.compile(indirect, "start");
+        defer testing.allocator.free(image);
+        try tests.execute(image, .{ .exited = 222 });
+    }
+}
+
+test "callback setters cannot retain a stack slice beyond its owner" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const W = struct {
+        \\    path: ?[]u8 = null,
+        \\    fn set(w: *@This(), x: []u8) void { w.path = x[1..]; }
+        \\};
+        \\export fn start() u8 { var buf = [_]u8{ 3, 42 }; return read(&W.set, &buf).?[0]; }
+        \\fn read(cb: *const fn (*W, []u8) void, x: []u8) ?[]u8 {
+        \\    var w = W{};
+    ;
+    try tests.checkSource(&s, prefix ++ "cb(&w, x); return w.path; }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "var a = [_]u8{ x[0], 2 }; cb(&w, &a); return w.path; }", "start"));
+}
+
+test "indirect writes cannot invalidate a by-value array iteration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn set(a: []u8) void { a[1] = 9; }
+        \\export fn start() u8 { return sum(set); }
+        \\fn sum(cb: *const fn ([]u8) void) u8 {
+        \\    var a = [_]u8{ 1, 2 };
+        \\    var n: u8 = 0;
+    ;
+    const tail = ") |b| { n += b; cb(&a); } return n; }";
+    try tests.checkSource(&s, prefix ++ "for (&a" ++ tail, "start", 10);
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "for (a" ++ tail, "start"));
+}
+
+test "callbacks check parameter identity, argument mutability and expanded slot limits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const W = struct { n: u8 };
+        \\const V = struct { n: u8 };
+        \\fn put(_: *W, _: []u8) void {}
+        \\export fn start() u8 { return apply(put); }
+        \\fn apply(cb: *const fn (
+    ;
+    inline for (.{ "*V, []u8", "*const W, []u8", "*W, []const u8", "*W, []i8", "*W, *u8" }) |params| {
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ params ++ ") void) u8 { _ = cb; return 1; }", "start"));
+    }
+    inline for (.{ "*W, [*]u8", "*W, [:0]const u8", "*W, [][][]u8", "*W, []u8, []u8, []u8, []u8, []u8, []u8, []u8, []u8" }) |params| {
+        try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ params ++ ") void) u8 { _ = cb; return 1; }", "start"));
+    }
+    const apply = prefix ++ "*W, []u8) void) u8 { var w = W{ .n = 1 };";
+    try testing.expectError(error.TypeMismatch, s.begin(apply ++ "cb(&w, \"abc\"); return w.n; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(apply ++ "var a = [_]u8{2}; w.n += 1; cb(w, &a); return w.n; }", "start"));
+}
+
+test "fallible callbacks preserve private error names across forwarding and reordered sets" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const E = error{WriteFailed, Closed};
+        \\fn invoke(cb: *const fn (usize) E!usize, x: usize) E!usize { return cb(x); }
+        \\fn relay(cb: *const fn (usize) error{Closed, WriteFailed}!usize, x: usize) E!usize { return try invoke(cb, x); }
+        \\fn probe(x: usize) u8 {
+        \\    const n = relay(&lib.write, x) catch |e| switch (e) {
+        \\        error.WriteFailed => return 1,
+        \\        error.Closed => return 2,
+        \\    };
+        \\    return @intCast(n - 0x100000000);
+        \\}
+        \\export fn start() u8 { return probe(0) * 100 + probe(1) * 10 + probe(7); }
+    ;
+    const lib =
+        \\fn fail() error{WriteFailed}!usize { return error.WriteFailed; }
+        \\pub fn write(x: usize) E!usize {
+        \\    if (x == 0) return fail();
+        \\    if (x == 1) return error.Closed;
+        \\    return x + 0x100000000;
+        \\}
+    ;
+    inline for (.{ "Closed, WriteFailed", "WriteFailed, Closed" }) |members| {
+        const files = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "lib.zig", .bytes = "const E = error{" ++ members ++ "};\n" ++ lib },
+        };
+        const image = try s.compileFiles(&files, "start");
+        defer testing.allocator.free(image);
+        try tests.checkImage(&files, "start", 127, image);
+        if (tests.native) try tests.execute(image, .{ .exited = 127 });
+    }
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = "const E = error{WriteFailed, Closed, Timeout};\n" ++ lib },
+    }, "start"));
+}
+
+test "callback try widens void errors and packed callback success retains its payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const E = error{WriteFailed, Closed};
+        \\fn flush(x: u8) error{WriteFailed}!void { if (x == 0) return error.WriteFailed; }
+        \\fn run(cb: *const fn (u8) error{WriteFailed}!void, x: u8) E!u16 {
+        \\    try cb(x);
+        \\    if (x == 1) return error.Closed;
+        \\    return 0xff07;
+        \\}
+        \\fn write(x: u8) E!u16 { return run(flush, x); }
+        \\fn probe(cb: *const fn (u8) E!u16, x: u8) u8 {
+        \\    const n = cb(x) catch |e| { if (e == error.Closed) return 2; return 1; };
+        \\    return @intCast(n - 0xff00);
+        \\}
+        \\export fn start() u8 { return probe(write, 0) * 100 + probe(write, 1) * 10 + probe(write, 2); }
+    ;
+    try tests.checkSource(&s, source, "start", 127);
+    const image = try s.compile(source, "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 127 });
+}
+
+test "callback results require matching payloads and closed error sets" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const caller =
+        \\fn apply(cb: *const fn (u8) error{WriteFailed}!usize) usize { return cb(1) catch 0; }
+        \\export fn start() u8 { return @intCast(apply(write)); }
+    ;
+    try tests.checkSource(&s, "fn write(x: u8) error{WriteFailed}!u64 { return x; }\n" ++ caller, "start", 1);
+    inline for (.{ "usize", "error{WriteFailed}!i64", "error{WriteFailed}!u32", "error{WriteFailed}!void", "error{Closed}!usize", "error{WriteFailed,Closed}!usize", "anyerror!usize" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.begin("fn write(_: u8) " ++ ty ++ " { unreachable; }\n" ++ caller, "start"));
+    }
+    // Sixteen scalar inputs leave no slot for the wide success result.
+    try testing.expectError(error.UnsupportedSignature, s.begin(
+        "fn apply(cb: *const fn (u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8) error{WriteFailed}!usize) void { _ = cb; }" ++
+            "export fn start() u8 { apply(undefined); return 0; }",
+        "start",
+    ));
+}
+
+test "runtime callbacks forward a word, demand distinct targets and replay edits" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const caller =
+        \\fn apply(cb: *const fn (u8) u8, x: u8) u8 { return cb(x); }
+        \\fn relay(x: u8, cb: *const fn (u8) u8) u8 { return apply(cb, x); }
+        \\export fn start() u8 { return relay(apply(&twice, 19), bump); }
+        \\fn unused() u8 { return 256; }
+    ;
+    const twice = "fn twice(x: u8) u8 { return x *% 2; }\n";
+    for ([_]u8{ 4, 231, 0 }, 0..) |delta, revision| {
+        var buf: [1024]u8 = undefined;
+        const source = try std.mem.printSentinel(&buf, "{s}fn bump(x: u8) u8 {{ return x +% {d}; }}\n{s}", .{ twice, delta, caller }, 0);
+        const expected = @as(u8, @truncate(38 + @as(u16, delta)));
+        try tests.checkSource(&s, source, "start", expected);
+        try testing.expectEqual(5, s.committed.?.units.count());
+        if (revision != 0) try testing.expectEqual(4, s.committed.?.reused);
+    }
+    try testing.expectError(error.TypeMismatch, s.begin(twice ++ "fn bump(_: i8) u8 { return 7; }\n" ++ caller, "start"));
+    try testing.expectError(error.OutOfRange, s.begin(twice ++ "fn bump(_: u8) u8 { return 256; }\n" ++ caller, "start"));
+}
+
+test "callback composition agrees with a two-operation model across target edits" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const Op = enum {
+        local,
+        imported,
+
+        const Self = @This();
+
+        fn eval(op: Self, n: u8) u8 {
+            return switch (op) {
+                .local => n +% 7,
+                .imported => n *% 3,
+            };
+        }
+    };
+    const prefix =
+        \\const lib = @import("lib.zig");
+        \\fn op(x: u8) u8 { return x +% 7; }
+        \\fn compose(a: *const fn (u8) u8, b: *const fn (u8) u8) u8 { return b(a(83)); }
+    ;
+    const names = [_][]const u8{ "op", "&lib.op" };
+    for (std.enums.values(Op), names) |a, first| {
+        for (std.enums.values(Op), names) |b, second| {
+            var buf: [512]u8 = undefined;
+            const root = try std.mem.printSentinel(&buf, "{s}\nexport fn start() u8 {{ return compose({s}, {s}); }}", .{ prefix, first, second }, 0);
+            try tests.checkFiles(&s, &.{
+                .{ .path = "root.zig", .bytes = root },
+                .{ .path = "lib.zig", .bytes = "pub fn op(x: u8) u8 { return 3 *% x; }" },
+            }, "start", b.eval(a.eval(83)));
+            try testing.expectEqual(@as(usize, if (a == b) 3 else 4), s.committed.?.units.count());
+        }
+    }
+}
+
+test "callback signature changes invalidate callers even when the ABI width stays the same" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const caller = "fn id(x: u8) u8 { return x; }\nexport fn start() u8 { return apply(&id); }";
+    const head = "fn apply(cb: *const fn (";
+    const tail = ") u8) u8 { return cb(7); }\n" ++ caller;
+    try tests.checkSource(&s, head ++ "u8" ++ tail, "start", 7);
+    inline for (.{ "i8", "bool", "u8, u8" }) |ty| try testing.expectError(error.TypeMismatch, s.begin(head ++ ty ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "u8) i8) u8 { _ = cb(7); return 7; }\n" ++ caller, "start"));
+    try testing.expectError(error.ArgumentCount, s.begin(head ++ "u8) u8) u8 { return cb(); }\n" ++ caller, "start"));
+    try testing.expectEqual(1, s.diagnostic.?.reason.argument_count.expected);
+    try testing.expectEqual(0, s.diagnostic.?.reason.argument_count.found);
+    try testing.expectError(error.ArgumentOutOfRange, s.begin(head ++ "u8) u8) u8 { return cb(256); }\n" ++ caller, "start"));
+}
+
+test "taking a function address demands its body and rebinds by name after edits" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const caller =
+        \\fn address() usize { return @intFromPtr(&target); }
+        \\export fn start() u8 {
+        \\    const a = address();
+        \\    if (a == 0 or a != @intFromPtr(&target)) return 1;
+        \\    if (a == @intFromPtr(&other) or a == @intFromPtr(&counter)) return 2;
+        \\    return 42;
+        \\}
+        \\const counter = [1]u8{0};
+        \\fn unused() u8 { return 256; }
+    ;
+    const other = "fn other() u8 { return 3; }\n";
+    const first = "fn target() u8 { return 7; }\n" ++ other ++ caller;
+    const edited = other ++ "fn target() u8 { return 11; }\n" ++ caller;
+    try tests.checkSource(&s, first, "start", 42);
+    try tests.checkSource(&s, edited, "start", 42);
+    try testing.expectEqual(4, s.committed.?.units.count());
+    try testing.expectEqual(3, s.committed.?.reused);
+    const invalid = other ++ "fn target() u8 { return 256; }\n";
+    try testing.expectError(error.OutOfRange, s.compile(invalid ++ caller, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.compile(other ++ "fn target(x: anytype) u8 { return x; }\n" ++ caller, "start"));
+    try tests.checkSource(&s, invalid ++ "export fn start() u8 { return 5; }", "start", 5);
+    try testing.expectEqual(1, s.committed.?.units.count());
+}
+
 test "constCast preserves the slice before result coercion and aliases the original storage" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

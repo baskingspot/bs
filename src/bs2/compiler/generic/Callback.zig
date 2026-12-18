@@ -1,0 +1,83 @@
+//! A direct `*const fn` type in successful Zig 0.17.1 AstGen output.
+//! Program resolves the operands in their original file and checks the
+//! signature, including the noalias constraints and any error union.
+
+const Zir = @import("frontend").Zir;
+
+const generic = @import("root.zig");
+
+const Callback = @This();
+const Inst = Zir.Inst;
+
+params: []const Inst.Ref,
+result: Inst.Ref,
+noalias_bits: u32,
+
+/// Pass a parameter or field type body, including its final break. Null
+/// leaves other types to the caller. params borrows buf (unspecified on
+/// error); all refs belong to zir.
+pub fn decode(zir: Zir, body: []const Inst.Index, buf: []Inst.Ref) !?Callback {
+    const tags = zir.instructions.items(.tag);
+    const data = zir.instructions.items(.data);
+    const end = body[body.len - 1];
+    if (tags[@backingInt(end)] != .break_inline) return error.UnsupportedSignature;
+    const index = data[@backingInt(end)].@"break".operand.toIndex() orelse return null;
+    const proto = try decodePointer(zir, index, buf) orelse return null;
+    const ptr = data[@backingInt(index)].ptr_type;
+    const elem = zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type;
+    if (body.len != 3 or body[0].toRef() != elem or body[1] != index) return error.UnsupportedSignature;
+    return proto;
+}
+
+/// Local annotations have a type operand in the surrounding function body.
+pub fn decodePointer(zir: Zir, index: Inst.Index, buf: []Inst.Ref) !?Callback {
+    const tags = zir.instructions.items(.tag);
+    const data = zir.instructions.items(.data);
+    if (tags[@backingInt(index)] != .ptr_type) return null;
+    const ptr = data[@backingInt(index)].ptr_type;
+    const block = zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type.toIndex() orelse return null;
+    if (tags[@backingInt(block)] != .block_inline) return null;
+    const extra = zir.extraData(Inst.Block, data[@backingInt(block)].pl_node.payload_index);
+    const inner = zir.bodySlice(extra.end, extra.data.body_len);
+    const func = (try generic.operand(zir, block, inner[inner.len - 1])).toIndex() orelse return null;
+    switch (tags[@backingInt(func)]) {
+        .func => {},
+        .func_fancy => {
+            const bits = zir.extraData(Inst.FuncFancy, data[@backingInt(func)].pl_node.payload_index).data.bits;
+            if (bits.is_var_args) return error.UnsupportedVarArgs;
+            if (bits.has_cc_body or bits.has_cc_ref) return error.UnsupportedCallConv;
+        },
+        else => return null,
+    }
+    if (ptr.flags.has_align) return error.UnsupportedAlignment;
+    if (ptr.size != .one or @as(u8, @bitCast(ptr.flags)) != 0) return error.UnsupportedSignature;
+
+    // fnProtoExprInner emits the return expression between the parameters
+    // and the function, rather than in a separate declaration return body.
+    const info = zir.getFnInfo(func);
+    const n = info.total_params_len;
+    if (info.param_body_inst != block or info.body.len != 0 or inner[inner.len - 2] != func) return error.UnsupportedSignature;
+    try checkType(zir, inner[n .. inner.len - 2], info.ret_ty_ref);
+    if (n > buf.len) return error.NoSpaceLeft;
+    for (inner[0..n], buf[0..n]) |param, *ref| {
+        if (tags[@backingInt(param)] != .param) return error.UnsupportedSignature;
+        const p = zir.extraData(Inst.Param, data[@backingInt(param)].pl_tok.payload_index);
+        const ty = zir.bodySlice(p.end, p.data.type.body_len);
+        ref.* = try generic.operand(zir, param, ty[ty.len - 1]);
+        try checkType(zir, ty[0 .. ty.len - 1], ref.*);
+    }
+    return .{ .params = buf[0..n], .result = info.ret_ty_ref, .noalias_bits = generic.noaliasBits(zir, func, info) };
+}
+
+// Do not drop comptime work when handing just the final operand to Program.
+fn checkType(zir: Zir, body: []const Inst.Index, ref: Inst.Ref) !void {
+    if (body.len == 0) {
+        if (ref.toIndex() != null) return error.UnsupportedSignature;
+        return;
+    }
+    if (body[body.len - 1].toRef() != ref) return error.UnsupportedSignature;
+    for (body) |i| switch (zir.instructions.items(.tag)[@backingInt(i)]) {
+        .import, .ref, .decl_val, .decl_ref, .field_ptr, .field_ptr_load, .ptr_type, .int_type, .error_union_type, .error_set_decl => {},
+        else => return error.UnsupportedSignature,
+    };
+}

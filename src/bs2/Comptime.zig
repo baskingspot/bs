@@ -108,6 +108,7 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
     }) {
         .done => |value| break value,
         .call => |call| {
+            if (call.target != null) return error.UnsupportedExpression;
             const caller = if (call.caller == 0) wrapper else graph.instances.values()[call.caller - 1];
             const target = try caller.target(call.site);
             const decl = graph.decls.values()[target];
@@ -202,6 +203,7 @@ const Graph = struct {
             if ((v.kind == .alloc or v.kind == .data) and g.mem.cells.len == 0)
                 g.mem = .init(try a.alloc(memory.Cell, 65536));
             if (v.kind != .data and v.kind != .call) continue;
+            if (v.kind == .call and v.kind.call.target != null) continue;
             const binding = sema.bindings.items[cursor];
             const decl = binding.decl;
             const kind = binding.dependency.kind;

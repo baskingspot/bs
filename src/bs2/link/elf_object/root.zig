@@ -597,7 +597,11 @@ pub const Reader = struct {
                 } else if (target.info.type != .FUNC and (at < 0 or at >= (try r.dataSection(target)).size)) return error.UnsupportedRelocation;
                 continue;
             }
-            if (got or absolute(kind) or !directBranch(before) or rel.addend != -4) return error.UnsupportedRelocation;
+            // A private callback's RIP-relative LEA uses the same displacement
+            // as a direct branch. Keep it local even if another object names it.
+            const local_lea = target.info.bind == .LOCAL and target.info.type == .FUNC and kind == .PC32 and
+                gap >= 2 and before[before.len - 2] == 0x8d and before[before.len - 1] & 0xc7 == 0x05;
+            if (got or absolute(kind) or (!directBranch(before) and !local_lea) or rel.addend != -4) return error.UnsupportedRelocation;
             // zig cc emits PLT32 even for calls within the translation unit.
             // init walks every definition, including forward call targets.
             if (target.info.bind == .LOCAL) {

@@ -23,7 +23,7 @@ test "object reader recovers a function entry and an interior data address" {
     const image = try elf_relocatable.link(gpa, &.{.{ .name = "entry", .file = "a.zig", .line = 9, .code = "\xc3", .calls = &.{} }}, &.{
         .rodata("prefix", "x", 1),
         .initialized("table", .data, "................", 8, &.{
-            .{ .offset = 0, .target = "entry", .encoding = .abs64, .target_offset = 0 },
+            .{ .offset = 0, .target = "entry", .encoding = .callback64, .target_offset = 0 },
             .{ .offset = 8, .target = "a:bytes", .encoding = .abs64, .target_offset = 2 },
         }),
         .rodata("a:bytes", "abc", 16),
@@ -38,4 +38,16 @@ test "object reader recovers a function entry and an interior data address" {
         .{ .offset = 0, .target = "entry", .encoding = .abs64, .target_offset = 0 },
         .{ .offset = 8, .target = ro.name, .encoding = .abs64, .target_offset = 18 },
     }), result.data[1].pointers);
+}
+
+test "a typed function pointer cannot name an object or an interior instruction" {
+    const gpa = testing.allocator;
+    const code = [_]atom.Atom{.{ .name = "entry", .file = "a.zig", .line = 1, .code = "\x90\xc3", .calls = &.{} }};
+    var ptr: atom.Pointer = .{ .offset = 0, .target = "bytes", .encoding = .callback64, .target_offset = 0 };
+    const data = [_]atom.Data{ .initialized("ops", .rodata, "........", 8, &.{ptr}), .rodata("bytes", "x", 1) };
+    try testing.expectError(error.WrongSymbolKind, elf.linkWithData(gpa, &code, &data, "entry"));
+    try testing.expectError(error.WrongSymbolKind, elf_relocatable.link(gpa, &code, &data));
+    ptr.target = "entry";
+    ptr.target_offset = 1;
+    try testing.expectError(error.InvalidAtom, atom.Data.initialized("ops", .rodata, "........", 8, &.{ptr}).validate());
 }

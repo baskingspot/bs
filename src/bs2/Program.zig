@@ -48,11 +48,14 @@ checks: []const Inst.Index,
 
 const LocalRecords = struct {
     arena: Allocator,
+    // Field signatures can capture error sets before borrow returns Program by value.
+    zir: Zir,
     // A failed revision can retry a lookup against the same file arena.
     // Cache unsupported layouts too, so each literal allocates only once.
     types: std.AutoHashMapUnmanaged(Inst.Index, ?*const Record) = .empty,
     nested: std.StringHashMapUnmanaged(*const Record) = .empty,
     sets: std.AutoHashMapUnmanaged(u32, ErrorSet) = .empty,
+    callbacks: std.AutoHashMapUnmanaged(Inst.Index, *const Signature) = .empty,
 };
 
 /// Let the frontend free temporary buffers as it goes. The declaration and
@@ -113,7 +116,7 @@ pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *
         .imports = &.{},
         .checks = &.{},
     };
-    p.local_records.* = .{ .arena = arena };
+    p.local_records.* = .{ .arena = arena, .zir = zir };
     const index = zir.extra[@backingInt(Zir.ExtraIndex.imports)];
     if (index != 0) {
         const header = zir.extraData(Inst.Imports, index);
@@ -262,8 +265,7 @@ fn nestedField(p: *const Program, decls: []const Inst.Index, prefix: []const u8,
     return .{ .record = record };
 }
 
-// A pointer field can name a later declaration. Reserve its slot before
-// descending so recursive layouts stay unsupported rather than recursing.
+// Only by-value edges need the child layout during indexing.
 fn namedRecord(p: *const Program, name: []const u8, value: Inst.Index) anyerror!?*const Record {
     const cache = p.local_records;
     if (cache.types.get(value)) |record| return record;
@@ -273,16 +275,37 @@ fn namedRecord(p: *const Program, name: []const u8, value: Inst.Index) anyerror!
     return record;
 }
 
+fn pointedRecord(p: *const Program, ref: Inst.Ref) !*const Record {
+    const name = try p.declName(ref);
+    if (p.records.get(name)) |record| return record;
+    const body = try p.fieldBody(p.decls.get(name) orelse return error.UnsupportedSignature);
+    if (body.len != 2 or try p.result(body) != body[0].toRef() or p.tag(body[0]) != .extended or p.data(body[0]).extended.opcode != .struct_decl) return error.UnsupportedSignature;
+    return try p.namedRecord(name, body[0]) orelse error.UnsupportedSignature;
+}
+
 fn autoField(p: *const Program, f: aggregate.Field, container: Inst.Index, prefix: []const u8) !Record.FieldType {
-    if (f.type_body.len == 3 and f.type_body[1].toRef() == f.ty and f.default_body == null) {
+    if (try p.callbackType(f.type_body[0], f.type_body)) |sig| {
+        const target = if (f.default_body) |body| blk: {
+            const ref = try p.result(body);
+            if (body.len != 2 and !(body.len == 3 and p.tag(body[0]) == .validate_ref_ty)) return error.UnsupportedSignature;
+            if (ref != body[body.len - 2].toRef()) return error.UnsupportedSignature;
+            break :blk try p.declName(ref);
+        } else "";
+        return .{ .callback = .{ .signature = sig, .default_name = target } };
+    }
+    if (f.type_body.len >= 3 and f.type_body[f.type_body.len - 2].toRef() == f.ty and f.default_body == null) {
         if (try pointer.decode(&p.zir, f.ty)) |ptr| {
-            if (ptr.passing != .read_only or ptr.elem != f.type_body[0].toRef()) return error.UnsupportedSignature;
-            const name = try p.declName(ptr.elem);
-            const body = try p.fieldBody(p.decls.get(name) orelse return error.UnsupportedSignature);
-            if (body.len != 2 or try p.result(body) != body[0].toRef() or p.tag(body[0]) != .extended or p.data(body[0]).extended.opcode != .struct_decl) return error.UnsupportedSignature;
-            const child = try p.namedRecord(name, body[0]) orelse return error.UnsupportedSignature;
-            for (child.fields) |field| if (field.ty != .scalar) return error.UnsupportedSignature;
-            return .{ .const_pointer = child };
+            if (ptr.passing != .read_only and ptr.passing != .writable) return error.UnsupportedSignature;
+            const elem = f.type_body[f.type_body.len - 3];
+            if (ptr.elem != elem.toRef()) return error.UnsupportedSignature;
+            const target: ?names.Path = if (p.tag(elem) == .extended and p.data(elem).extended.opcode == .this) null else blk: {
+                var fields: [names.max_fields][]const u8 = undefined;
+                var path = try names.read(&p.zir, ptr.elem, null, &fields);
+                if (path.start == .decl and !p.decls.contains(path.start.decl)) return error.UnsupportedSignature;
+                path.fields = try p.local_records.arena.dupe([]const u8, path.fields);
+                break :blk path;
+            };
+            return .{ .record_pointer = .{ .target = target, .writable = ptr.passing == .writable } };
         }
     }
     if (f.type_body.len == 3 and f.type_body[1].toRef() == f.ty and p.tag(f.type_body[1]) == .optional_type and
@@ -361,7 +384,7 @@ fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst
         field.* = .{ .name = f.name, .ty = ty, .offset = undefined, .default_body = f.default_body };
         layout.* = switch (ty) {
             .record => |r| r.layout,
-            .const_pointer => .{ .size = 8, .alignment = 8 },
+            .record_pointer, .callback => .{ .size = 8, .alignment = 8 },
             .scalar => |scalar| scalar.layout(),
             .array => |a| try a.elem.layout().array(a.len),
             .optional => |int| try (Scalar{ .integer = int }).layout().array(2),
@@ -531,7 +554,9 @@ pub const Record = struct {
 
     pub const FieldType = union(enum) {
         record: *const Record,
-        const_pointer: *const Record,
+        // Resolve in the declaring file only on use. Null denotes @This().
+        record_pointer: struct { target: ?names.Path, writable: bool },
+        callback: struct { signature: *const Signature, default_name: []const u8 },
         scalar: Scalar,
         array: FixedArray,
         optional: Int,
@@ -542,15 +567,28 @@ pub const Record = struct {
 
         fn same(a: FieldType, b: FieldType) bool {
             if (a == .record) return b == .record and a.record.same(b.record);
-            if (a == .const_pointer) return b == .const_pointer and a.const_pointer.same(b.const_pointer);
+            if (a == .record_pointer) {
+                if (b != .record_pointer or a.record_pointer.writable != b.record_pointer.writable) return false;
+                const x = a.record_pointer.target orelse return b.record_pointer.target == null;
+                const y = b.record_pointer.target orelse return false;
+                if (x.fields.len != y.fields.len) return false;
+                for (x.fields, y.fields) |left, right| if (!std.mem.eql(u8, left, right)) return false;
+                return switch (x.start) {
+                    .decl => |name| y.start == .decl and std.mem.eql(u8, name, y.start.decl),
+                    .import => |path| y.start == .import and std.mem.eql(u8, path, y.start.import),
+                };
+            }
+            if (a == .callback) return b == .callback and a.callback.signature.eql(b.callback.signature) and
+                std.mem.eql(u8, a.callback.default_name, b.callback.default_name);
             if (a == .tag) return b == .tag and a.tag.ty == b.tag.ty and std.mem.eql(u8, a.tag.name, b.tag.name);
             return std.meta.eql(a, b);
         }
 
         pub fn storage(ty: FieldType) !ir.Width {
             return switch (ty) {
+                .callback => .qword,
                 .scalar => |scalar| scalar.storage(),
-                .const_pointer => .qword,
+                .record_pointer => .qword,
                 .optional => |int| ir.Width.forBits(int.bits() * 2) orelse .qword,
                 .tag => |backing| storageWidth(backing.ty),
                 .record, .array, .slice, .slice_string, .void_value => error.UnsupportedBody,
@@ -602,8 +640,8 @@ pub const Record = struct {
         return true;
     }
 
-    // Adding a default introduces a new scalar read. Edits to existing
-    // defaults are checked by replay, never by comparing ZIR references.
+    // Scalar defaults replay their reads. Callback defaults also compare
+    // names because replay would otherwise rebind the old target.
     pub fn same(a: *const Record, b: *const Record) bool {
         if (a == b) return true;
         if (!std.mem.eql(u8, a.file, b.file)) return false;
@@ -829,6 +867,18 @@ pub const ErrorSet = struct {
         return false;
     }
 
+    // Private function pointers can cross files with different declaration
+    // orders. Rank by spelling, reserving zero for success and two for skip.
+    pub fn status(set: ErrorSet, name: []const u8) !u8 {
+        if (std.mem.eql(u8, name, "SkipZigTest")) return 2;
+        var rank: usize = 1;
+        for (set.members) |field| {
+            const other = set.zir.nullTerminatedString(@fromBackingInt(field));
+            if (!std.mem.eql(u8, other, "SkipZigTest") and std.mem.lessThan(u8, other, name)) rank += 1;
+        }
+        return std.math.cast(u8, if (rank == 1) rank else rank + 1) orelse error.UnsupportedSignature;
+    }
+
     pub fn missing(dest: ErrorSet, src: ErrorSet) ?[]const u8 {
         if (dest.members.ptr == src.members.ptr and dest.members.len == src.members.len) return null;
         for (src.members, 0..) |field, i| {
@@ -940,7 +990,7 @@ const SetBuilder = struct {
 fn errorSet(p: *const Program, ref: Inst.Ref) !?ErrorSet {
     if (ref == .none or ref == .anyerror_type) return null;
     const index = ref.toIndex() orelse return error.UnsupportedSignature;
-    if (p.tag(index) == .error_set_decl) return .{ .zir = &p.zir, .members = ErrorSet.fields(&p.zir, index), .owners = &.{} };
+    if (p.tag(index) == .error_set_decl) return .{ .zir = &p.local_records.zir, .members = ErrorSet.fields(&p.zir, index), .owners = &.{} };
     if (p.tag(index) != .decl_val) return error.UnsupportedSignature;
     const slot: u32 = @intCast(p.decls.getIndex(try p.declName(ref)) orelse return error.UnsupportedSignature);
     const cache = p.local_records;
@@ -948,7 +998,7 @@ fn errorSet(p: *const Program, ref: Inst.Ref) !?ErrorSet {
     var b: SetBuilder = .{};
     try b.visit(p, slot);
     const set: ErrorSet = .{
-        .zir = &p.zir,
+        .zir = &cache.zir,
         .members = b.literal orelse try cache.arena.dupe(u32, b.members.items()),
         .owners = try cache.arena.dupe(u32, b.owners[0..b.count]),
     };
@@ -1779,7 +1829,10 @@ pub fn indexedField(p: *const Program, i: Inst.Index) !struct { object: Inst.Ref
 pub const Signature = struct {
     // Every cached call retains this column. Fixed arrays have scalar
     // elements, so their extent can occupy the record pointer's slot.
-    aggregate_info: [ir.max_arguments]extern union { record: ?*const Record, array_len: u32 },
+    const Named = struct { file: []const u8, ref: Inst.Ref };
+    aggregate_info: [ir.max_arguments]extern union { record: ?*const Record, array_len: u32, callback: *const Signature, named: *const Named },
+    named_params: std.bit_set.Static(ir.max_arguments),
+    callbacks: std.bit_set.Static(ir.max_arguments),
     scalars: [ir.max_arguments]Scalar,
     passing: [ir.max_arguments]pointer.Passing,
     void_params: std.bit_set.Static(ir.max_arguments),
@@ -1796,6 +1849,8 @@ pub const Signature = struct {
     pub fn init(count: usize, result_type: Result, instance: []const Argument) Signature {
         return .{
             .aggregate_info = undefined,
+            .named_params = .empty,
+            .callbacks = .empty,
             .scalars = undefined,
             .passing = undefined,
             .void_params = .empty,
@@ -1841,6 +1896,7 @@ pub const Signature = struct {
             const ty = try proto.parameter(zir, param);
             if (sig.isVoid(ty) != actual.void_params.isSet(i)) return error.TypeMismatch;
             if (actual.void_params.isSet(i)) continue;
+            if (actual.callbacks.isSet(i)) return error.TypeMismatch;
             if (ty == .parameter) {
                 const arg = sig.instance[ty.parameter];
                 if (arg == .type_arg and arg.type_arg == .pointer and arg.type_arg.pointer.size == .slice) {
@@ -2214,6 +2270,8 @@ pub const Signature = struct {
 
     pub fn parameter(sig: *const Signature, index: usize) Parameter {
         assert(sig.runtime(index) or sig.instance[index] == .value_arg);
+        assert(!sig.callbacks.isSet(index));
+        assert(!sig.named_params.isSet(index));
         if (sig.type_slices.isSet(index)) return .{ .elem = .type_value, .passing = .slice, .array_len = 0 };
         if (sig.nested_slices.isSet(index)) return .{
             .elem = .{ .slice = .{ .elem = sig.scalars[index].integer, .writable = sig.writable_children.isSet(index) } },
@@ -2234,14 +2292,53 @@ pub const Signature = struct {
         };
     }
 
+    pub fn acceptsCallback(expected: *const Signature, actual: *const Signature) !bool {
+        if (!expected.sameParameters(actual)) return false;
+        // Zig permits representation-identical integers such as u64 and
+        // usize here. Keep their identities distinct for dependency replay.
+        var adjusted = actual.result;
+        if (expected.result == .error_scalar and adjusted == .error_scalar) {
+            const a = expected.result.error_scalar.payload;
+            const b = adjusted.error_scalar.payload;
+            if (a == .integer and b == .integer and a.integer.bits() == b.integer.bits() and a.integer.signedness() == b.integer.signedness())
+                adjusted.error_scalar.payload = a;
+        }
+        if (expected.result.same(adjusted)) return true;
+        const dest = expected.result.errors() orelse return false;
+        const src = adjusted.errors() orelse return false;
+        if (dest.missing(src) != null) return false;
+        switch (adjusted) {
+            .error_scalar => |*r| r.errors = dest,
+            .error_void => adjusted.error_void = dest,
+            else => return false,
+        }
+        if (!expected.result.same(adjusted)) return false;
+        // A bare function address cannot carry a status translation table.
+        for (src.members) |field| {
+            const name = src.zir.nullTerminatedString(@fromBackingInt(field));
+            if (try src.status(name) != try dest.status(name)) return error.UnsupportedSignature;
+        }
+        return true;
+    }
+
     pub fn eql(a: *const Signature, b: *const Signature) bool {
-        if (a.count != b.count or a.instance.len != b.instance.len or !a.result.same(b.result)) return false;
+        return a.result.same(b.result) and a.sameParameters(b);
+    }
+
+    fn sameParameters(a: *const Signature, b: *const Signature) bool {
+        if (a.named_params.count() != 0 or b.named_params.count() != 0) return a == b;
+        if (a.count != b.count or a.instance.len != b.instance.len) return false;
         if (!a.void_params.eql(b.void_params)) return false;
         if (!a.error_params.eql(b.error_params)) return false;
+        if (!a.callbacks.eql(b.callbacks)) return false;
         if (!a.discarded.eql(b.discarded)) return false;
         if (a.floats.result != b.floats.result or !a.floats.args.eql(b.floats.args)) return false;
         for (0..a.count) |index| {
             if (a.void_params.isSet(index)) continue;
+            if (a.callbacks.isSet(index)) {
+                if (!a.aggregate_info[index].callback.eql(b.aggregate_info[index].callback)) return false;
+                continue;
+            }
             if (!a.runtime(index) or !b.runtime(index)) {
                 if (a.instance[index] == .function) {
                     if (b.instance[index] != .function or !std.mem.eql(u8, a.instance[index].function.file, b.instance[index].function.file) or
@@ -2450,7 +2547,7 @@ fn resultRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, context: ?C
         else => return null,
     }
     if (@TypeOf(resolver) == @TypeOf(null)) return null;
-    return resolver.fileResult(ref);
+    return resolver.fileRecord(ref, .result);
 }
 
 fn namedResult(p: *const Program, ref: Inst.Ref, optional: bool, resolver: anytype, context: ?Context) !?Result {
@@ -2547,6 +2644,83 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
     };
 }
 
+fn callbackScalar(p: *const Program, ref: Inst.Ref) !Scalar {
+    const scalar = try p.privateScalar(ref) orelse try Scalar.fromRef(ref);
+    if (scalar == .optional) return error.UnsupportedSignature;
+    return scalar;
+}
+
+fn pointerElement(p: *const Program, ref: Inst.Ref) !Element {
+    if (ref.toIndex()) |i| {
+        if (p.tag(i) != .decl_val) return error.UnsupportedSignature;
+        return .{ .record = try p.pointedRecord(ref) };
+    }
+    return .{ .scalar = .{ .integer = try intType(ref) } };
+}
+
+fn callbackResult(p: *const Program, ref: Inst.Ref) !Result {
+    if (ref == .void_type) return .plain_void;
+    if (ref.toIndex()) |i| if (p.tag(i) == .error_union_type) {
+        const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+        const set = try p.errorSet(bin.lhs) orelse return error.UnsupportedSignature;
+        if (bin.rhs == .void_type) return .{ .error_void = set };
+        return Result.errorScalar(try p.callbackScalar(bin.rhs), set);
+    };
+    return .{ .scalar = try p.callbackScalar(ref) };
+}
+
+// Cache the syntax of named arguments, never an imported declaration
+// that can change while this file's ZIR survives.
+pub fn callbackType(p: *const Program, key: Inst.Index, body: ?[]const Inst.Index) !?*const Signature {
+    if (body) |b| if (b.len < 3 or p.tag(b[0]) != .block_inline) return null;
+    const cache = p.local_records;
+    if (cache.callbacks.get(key)) |sig| return sig;
+    var refs: [ir.max_arguments]Inst.Ref = undefined;
+    const decoded = if (body) |b| generic.Callback.decode(p.zir, b, &refs) else generic.Callback.decodePointer(p.zir, key, &refs);
+    const proto = decoded catch |err| switch (err) {
+        error.NoSpaceLeft => return error.UnsupportedSignature,
+        else => return err,
+    } orelse return null;
+    if (proto.noalias_bits != 0) return error.UnsupportedSignature;
+    const result_type = try p.callbackResult(proto.result);
+    var sig: Signature = .init(proto.params.len, result_type, &.{});
+    var slots: u8 = 0;
+    for (proto.params, 0..) |ref, i| {
+        const elem: Element = if (try pointer.decode(&p.zir, ref)) |ptr| blk: {
+            sig.passing[i] = ptr.passing;
+            break :blk switch (ptr.passing) {
+                .read_only, .writable => try p.pointerElement(ptr.elem),
+                .slice, .mutable_slice => if (try pointer.decode(&p.zir, ptr.elem)) |child|
+                    try Element.sliceType(child)
+                else
+                    .{ .scalar = .{ .integer = try intType(ptr.elem) } },
+                else => return error.UnsupportedSignature,
+            };
+        } else blk: {
+            sig.passing[i] = .value;
+            if (ref.toIndex()) |index| if (p.tag(index) == .decl_val or p.tag(index) == .field_ptr_load) {
+                const named = try cache.arena.create(Signature.Named);
+                named.* = .{ .file = p.file_path, .ref = ref };
+                sig.named_params.set(i);
+                sig.aggregate_info[i] = .{ .named = named };
+                slots = try afterWords(slots, 1);
+                continue;
+            };
+            break :blk .{ .scalar = try p.callbackScalar(ref) };
+        };
+        sig.aggregate_info[i] = .{ .record = if (elem == .record) elem.record else null };
+        if (elem == .slice) sig.nestedSlice(i, elem.slice);
+        if (elem == .scalar) sig.scalars[i] = elem.scalar;
+        slots = try afterWords(slots, sig.parameter(i).words());
+    }
+    if (result_type.indirectLayout() != null) _ = try afterWords(slots, 1);
+    try cache.callbacks.ensureUnusedCapacity(cache.arena, 1);
+    const saved = try cache.arena.create(Signature);
+    saved.* = sig;
+    cache.callbacks.putAssumeCapacity(key, saved);
+    return saved;
+}
+
 fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolver: anytype, context: ?Context, site: *generic.Site) !Function {
     const external = decl.linkage == .@"extern";
     var noalias_bits = bits;
@@ -2577,6 +2751,13 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
             sig.void_params.set(index);
             continue;
         }
+        if (decl.linkage == .normal) if (try p.callbackType(param, param_body)) |callback| {
+            sig.callbacks.set(index);
+            sig.aggregate_info[index] = .{ .callback = callback };
+            sig.passing[index] = .value;
+            slots = try afterWords(slots, 1);
+            continue;
+        };
         var passing: pointer.Passing = .value;
         if (try pointer.decodeParameter(&p.zir, ref, external)) |ptr| {
             passing = ptr.passing;
@@ -2612,10 +2793,11 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
         else if (self) |r| blk: {
             if ((index != 0 and passing == .value) or passing.isSlice() or passing.isMany()) return error.UnsupportedSignature;
             break :blk .{ .record = r };
-        } else if ((passing == .read_only or passing == .writable) and ref.toIndex() != null) blk: {
+        } else if (decl.linkage == .normal and (passing == .read_only or passing == .writable)) blk: {
+            if (@TypeOf(resolver) == @TypeOf(null) or ref.toIndex() == null) break :blk try p.pointerElement(ref);
             const i = ref.toIndex().?;
-            if (p.tag(i) != .decl_val) return error.UnsupportedSignature;
-            break :blk .{ .record = try p.recordType(i) orelse return error.UnsupportedSignature };
+            if (p.tag(i) == .decl_val) if (try p.recordType(i)) |record| break :blk .{ .record = record };
+            break :blk .{ .record = try resolver.fileRecord(ref, .parameter) orelse return error.UnsupportedSignature };
         } else if (passing == .read_only or passing == .writable or passing.isMutableSlice() or (decl.linkage == .@"export" and passing.isMany()))
             .{ .scalar = .{ .integer = try intType(ref) } }
         else if (try p.privateScalar(ref)) |scalar| blk: {

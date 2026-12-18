@@ -8,6 +8,8 @@ const frontend = @import("frontend");
 const Zir = frontend.Zir;
 const Inst = Zir.Inst;
 
+pub const Callback = @import("Callback.zig");
+
 /// Indices count source parameters, including comptime arguments.
 pub const Type = union(enum) {
     ref: Inst.Ref,
@@ -509,7 +511,7 @@ pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
     return inner;
 }
 
-fn operand(zir: Zir, owner: Inst.Index, end: Inst.Index) Error!Inst.Ref {
+pub fn operand(zir: Zir, owner: Inst.Index, end: Inst.Index) Error!Inst.Ref {
     const inst = zir.instructions.get(@backingInt(end));
     if (inst.tag != .break_inline) return error.UnsupportedSignature;
     const br = inst.data.@"break";
@@ -530,6 +532,81 @@ fn lower(source: [:0]const u8) !Zir {
 fn decode(zir: Zir, func: Inst.Index, buf: []Parameter) Error!Signature {
     var site: Site = .declaration;
     return decodeAt(zir, func, buf, &site);
+}
+
+test "callback fields preserve the receiver, both slice layers and the explicit error union" {
+    var zir = try lower(
+        \\drain: *const fn (w: *Writer, data: []const []const u8, splat: usize) Error!usize,
+        \\readVec: *const fn (r: *Reader, data: [][]u8) Error!usize = defaultReadVec,
+        \\const Writer = @This(); const Reader = @This(); const Error = error{Failed};
+        \\const defaultReadVec = undefined;
+    );
+    defer zir.deinit(testing.allocator);
+    var fields = zir.getStructDecl(.main_struct_inst).iterateFields();
+    var buf: [3]Inst.Ref = undefined;
+    for ([_][]const u8{ "Writer", "Reader" }, 0..) |name, i| {
+        const body = fields.next().?.type_body;
+        try testing.expectError(error.NoSpaceLeft, Callback.decode(zir, body, buf[0..1]));
+        const cb = (try Callback.decode(zir, body, &buf)).?;
+        try testing.expectEqual(3 - i, cb.params.len);
+        if (i == 0) try testing.expectEqual(.usize_type, cb.params[2]);
+        const data = zir.instructions.items(.data);
+        const receiver = data[@backingInt(cb.params[0].toIndex().?)].ptr_type;
+        const owner = zir.extraData(Inst.PtrType, receiver.payload_index).data.elem_type;
+        try testing.expectEqualStrings(name, data[@backingInt(owner.toIndex().?)].str_tok.get(zir));
+        var elem = cb.params[1];
+        for (0..2) |_| {
+            const ptr = data[@backingInt(elem.toIndex().?)].ptr_type;
+            try testing.expectEqual(.slice, ptr.size);
+            try testing.expectEqual(i == 1, ptr.flags.is_mutable);
+            elem = zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type;
+        }
+        try testing.expectEqual(.u8_type, elem);
+        const result = zir.instructions.get(@backingInt(cb.result.toIndex().?));
+        try testing.expectEqual(.error_union_type, result.tag);
+        const bin = zir.extraData(Inst.Bin, result.data.pl_node.payload_index).data;
+        try testing.expectEqualStrings("Error", data[@backingInt(bin.lhs.toIndex().?)].str_tok.get(zir));
+        try testing.expectEqual(.usize_type, bin.rhs);
+    }
+}
+
+test "callback parameter preserves noalias positions and a direct result" {
+    var zir = try lower("fn use(_: *const fn (u8, noalias *u32) bool) void {}");
+    defer zir.deinit(testing.allocator);
+    const decl = zir.getDeclaration(zir.getStructDecl(.main_struct_inst).decls[0]);
+    const param = decl.value_body.?[0];
+    const p = zir.extraData(Inst.Param, zir.instructions.items(.data)[@backingInt(param)].pl_tok.payload_index);
+    var buf: [2]Inst.Ref = undefined;
+    const cb = (try Callback.decode(zir, zir.bodySlice(p.end, p.data.type.body_len), &buf)).?;
+    try testing.expectEqual(2, cb.noalias_bits);
+    try testing.expectEqual(.u8_type, cb.params[0]);
+    try testing.expectEqual(.bool_type, cb.result);
+}
+
+test "callback decoding distinguishes unsupported features from ordinary fields" {
+    var zir = try lower(
+        \\plain: *const u8,
+        \\empty: *const fn () void,
+        \\variadic: *const fn (u8, ...) callconv(.c) void,
+        \\aligned: *align(8) const fn () void,
+        \\foreign: *const fn () callconv(.c) void,
+        \\mutable: *fn () void,
+        \\generic: *const fn (anytype) void,
+        \\constant: *const fn (comptime u8) void,
+        \\computed: *const fn () make(),
+        \\fn make() type { return void; }
+    );
+    defer zir.deinit(testing.allocator);
+    var fields = zir.getStructDecl(.main_struct_inst).iterateFields();
+    var buf: [1]Inst.Ref = undefined;
+    try testing.expect(try Callback.decode(zir, fields.next().?.type_body, &buf) == null);
+    const empty = (try Callback.decode(zir, fields.next().?.type_body, &buf)).?;
+    try testing.expectEqual(0, empty.params.len);
+    try testing.expectEqual(.void_type, empty.result);
+    try testing.expectError(error.UnsupportedVarArgs, Callback.decode(zir, fields.next().?.type_body, &buf));
+    try testing.expectError(error.UnsupportedAlignment, Callback.decode(zir, fields.next().?.type_body, &buf));
+    try testing.expectError(error.UnsupportedCallConv, Callback.decode(zir, fields.next().?.type_body, &buf));
+    for (0..4) |_| try testing.expectError(error.UnsupportedSignature, Callback.decode(zir, fields.next().?.type_body, &buf));
 }
 
 fn function(zir: Zir) Inst.Index {

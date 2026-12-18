@@ -1,15 +1,42 @@
-//! Encode globals and arrays into the snapshot arena. Names borrow the caller's symbol;
-//! only the field scratch is temporary. Never copy host struct padding.
+//! Encode globals, arrays and tables into the snapshot arena. Names borrow
+//! snapshot symbols; field scratch is temporary. Never copy host struct padding.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const aggregate = @import("aggregate");
 const Data = @import("atom").Data;
+const Pointer = @import("atom").Pointer;
 const Diagnostic = @import("diagnostic").Diagnostic;
 const Ref = @import("frontend").Zir.Inst.Ref;
 
+const Files = @import("Files.zig");
 const Program = @import("Program.zig");
+
+/// Current revision's resolved initializer. Fields can arrive in source
+/// order. Only symbols, never declaration handles, survive in the atom.
+pub const Table = struct {
+    pub const Function = struct { offset: usize, decl: Files.Decl };
+
+    bytes: []const u8,
+    alignment: usize,
+    functions: []const Function,
+
+    pub fn encodeTable(t: Table, arena: Allocator, symbol: []const u8) !Data {
+        const pointers = try arena.alloc(Pointer, t.functions.len);
+        for (pointers, t.functions) |*p, field| {
+            p.* = .{ .offset = field.offset, .target = field.decl.symbol, .target_offset = 0, .encoding = .callback64 };
+        }
+        std.mem.sort(Pointer, pointers, {}, lessThan);
+        const d = Data.initialized(symbol, .rodata, try arena.dupe(u8, t.bytes), t.alignment, pointers);
+        try d.validate();
+        return d;
+    }
+
+    fn lessThan(_: void, lhs: Pointer, rhs: Pointer) bool {
+        return lhs.offset < rhs.offset;
+    }
+};
 
 pub fn mutable(arena: Allocator, p: *const Program, symbol: []const u8, global: Program.Global) !Data {
     const size = @divExact(global.ty.bits(), 8);
@@ -43,7 +70,7 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
     return .initialized(symbol, kind, bytes, layout.alignment, &.{});
 }
 
-pub fn writeRecord(p: *const Program, row: []u8, record: *const Program.Record, init: []const aggregate.InitField) !void {
+fn writeRecord(p: *const Program, row: []u8, record: *const Program.Record, init: []const aggregate.InitField) !void {
     if (init.len != record.fields.len) return error.MissingMember;
     for (init, 0..) |item, j| {
         const field = try record.initField(init, j);
@@ -52,7 +79,7 @@ pub fn writeRecord(p: *const Program, row: []u8, record: *const Program.Record, 
     }
 }
 
-fn write(p: *const Program, dest: []u8, ty: Program.Scalar, operand: Ref) !void {
+pub fn write(p: *const Program, dest: []u8, ty: Program.Scalar, operand: Ref) !void {
     if (ty == .boolean) {
         dest[0] = switch (operand) {
             .bool_true => 1,

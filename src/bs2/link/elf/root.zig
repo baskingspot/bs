@@ -209,13 +209,13 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         try w.writeAll(atom.code);
         for (atom.calls) |ref| {
             const address: i64 = if (offsets.get(ref.target)) |dest| addr: {
-                if (!ref.absolute() and (dest.start >= end) != (ref.kind != .call)) return error.WrongSymbolKind;
+                if (!ref.absolute() and (dest.start >= end) != (ref.kind == .data)) return error.WrongSymbolKind;
                 if (ref.target_offset >= dest.size) return error.InvalidCall;
                 break :addr base + @as(i64, dest.start) + ref.target_offset;
             } else ref.weak_addend orelse return error.MissingSymbol;
             const field = image[at + ref.offset ..];
             switch (ref.kind) {
-                .call, .data => {
+                .call, .code_address, .data => {
                     const next: i64 = @intCast(base + at + ref.offset + 4 + ref.trailing);
                     std.mem.writeInt(i32, field[0..4], std.math.cast(i32, @as(i128, address) - next) orelse return error.ImageTooLarge, .little);
                 },
@@ -242,6 +242,7 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
                 std.mem.writeInt(i32, image[at + p.offset ..][0..4], std.math.cast(i32, delta) orelse return error.InvalidAtom, .little);
                 continue;
             }
+            if (p.encoding == .callback64 and dest.start >= end) return error.WrongSymbolKind;
             if (p.target_offset > dest.size or (p.target_offset == dest.size and dest.start < end)) return error.InvalidAtom;
             const address = base + @as(u64, @intCast(dest.start)) + p.target_offset;
             std.mem.writeInt(u64, image[at + p.offset ..][0..8], address, .little);

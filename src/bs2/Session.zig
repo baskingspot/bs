@@ -220,6 +220,16 @@ const Snapshot = struct {
             if (q.selection != null) try q.functions.append(q.scratch, slot.index);
         }
 
+        // Like an array binding, replay reuses the caller's displacement
+        // but materializes this revision's bytes and targets exactly once.
+        fn table(q: *Queue, s: *Snapshot, symbol: []const u8, init_data: constant_data.Table) !void {
+            const a = s.arena.allocator();
+            const slot = try s.data.getOrPut(a, symbol);
+            if (slot.found_existing) return;
+            slot.value_ptr.* = try init_data.encodeTable(a, symbol);
+            for (init_data.functions) |field| try q.demand(field.decl);
+        }
+
         fn next(q: *Queue, i: usize) ?usize {
             if (q.retry) |index| {
                 q.retry = null;
@@ -405,7 +415,7 @@ const Snapshot = struct {
                 };
                 relocations[index] = .{
                     .target = symbol,
-                    .kind = if (binding.dependency.kind == .call) .call else .data,
+                    .kind = if (binding.dependency.function_address) .code_address else if (binding.dependency.kind == .call) .call else .data,
                     .offset = if (reuse) old.?.relocations[index].offset else undefined,
                     .trailing = 0,
                     .target_offset = 0,
@@ -417,9 +427,13 @@ const Snapshot = struct {
                         if (!slot.found_existing) slot.value_ptr.* = .rodata(symbol, &.{0}, 1);
                     },
                     .literal_record => |literal| {
-                        const bytes = try a.dupe(u8, literal.bytes);
-                        try s.data.putNoClobber(a, symbol, .rodata(symbol, bytes, literal.alignment));
-                        bindings[index].kind.literal_record.bytes = bytes;
+                        const functions = try scratch.alloc(constant_data.Table.Function, literal.slots.len);
+                        for (literal.slots, functions) |slot, *function| {
+                            function.* = .{ .offset = slot.offset, .decl = sema.queries.items[slot.query].decl };
+                        }
+                        try queue.table(s, symbol, .{ .bytes = literal.bytes, .alignment = literal.alignment, .functions = functions });
+                        bindings[index].kind.literal_record.bytes = s.data.get(symbol).?.bytes;
+                        bindings[index].kind.literal_record.slots = try a.dupe(Sema.Dependency.TableSlot, literal.slots);
                     },
                     .string => |str| {
                         // Inline replay borrows the previous snapshot only until
@@ -445,14 +459,17 @@ const Snapshot = struct {
                     },
                 }
             }
-            // Type queries demand callees but contribute neither code references
-            // nor data. Literal bytes therefore have no data slot to own them.
+            // Queries demand callees but contribute no text relocations.
+            // Literals used only in type queries have no data slot to own them.
             for (sema.queries.items, queries) |binding, *query| {
                 query.* = binding.dependency;
                 if (query.target) |target| query.target = try target.clone(a);
                 if (query.kind == .call) try queue.demand(binding.decl);
                 if (query.kind == .error_name) query.kind.error_name = try a.dupe(u8, query.kind.error_name);
-                if (query.kind == .literal_record) query.kind.literal_record.bytes = try a.dupe(u8, query.kind.literal_record.bytes);
+                if (query.kind == .literal_record) {
+                    query.kind.literal_record.bytes = try a.dupe(u8, query.kind.literal_record.bytes);
+                    query.kind.literal_record.slots = &.{};
+                }
                 if (query.kind == .string and query.kind.string == .literal) {
                     const bytes = &query.kind.string.literal;
                     bytes.* = try a.dupe(u8, bytes.*);
@@ -839,4 +856,61 @@ pub fn compileFiles(s: *Session, sources: []const Source, entry: []const u8) ![]
     try s.beginFiles(sources, entry);
     try s.generate();
     return s.finish();
+}
+
+test "immutable table demands private functions and retargets a reused load and indirect call" {
+    const testing = std.testing;
+    const tests = @import("tests.zig");
+    const memory = @import("memory");
+    const gpa = testing.allocator;
+    const left = "fn left() u8 { return 19; }\n";
+    const right = "fn right() u8 { return 83; }\n";
+    const body =
+        \\const T = struct { a: *const fn() u8 = left, b: *const fn() u8, n: u8 };
+        \\const R = struct { ops: *const T };
+        \\fn make() R { return .{ .ops = &T{ .n = 2, .b = &right } }; }
+        \\export fn start() u8 { const p = make().ops; return p.b() - p.a() + p.n; }
+        \\fn unused() u8 { return 256; }
+    ;
+    var incremental = Session.init(gpa);
+    defer incremental.deinit();
+    const revisions = [_]struct { [:0]const u8, u8, usize }{
+        .{ left ++ right ++ body, 66, 0 },
+        .{ right ++ left ++ body, 66, 4 },
+        .{ right ++ "fn left() u8 { return 47; }\n" ++ body, 38, 3 },
+    };
+    for (revisions) |revision| {
+        const source, const expected, const reused = revision;
+        var fresh = Session.init(gpa);
+        defer fresh.deinit();
+        try fresh.begin(source, "start");
+        const snap = &fresh.state.building;
+        try testing.expectEqual(4, snap.units.count());
+        const make = snap.units.get("root.zig:make").?;
+        try testing.expectEqual(1, make.relocations.len);
+        for (make.state.ready.values) |v| try testing.expect(v.kind != .alloc);
+        var cells: [64]memory.Cell = undefined;
+        var mem = memory.Memory.init(&cells);
+        const graph = try tests.prepareGraph(&fresh, "start", &mem);
+        var stack: [2]ir.Frame = undefined;
+        var words: [64]u64 = undefined;
+        try testing.expectEqual(expected, try graph.execute(&.{}, &stack, &words, .{ .blocks = 8 }, &mem));
+        try testing.expectError(error.ReadOnly, mem.store(mem.base + 8, 8, 0));
+        try fresh.generate();
+        const image = try fresh.finish();
+        defer gpa.free(image);
+        if (tests.native) try tests.execute(image, .{ .exited = expected });
+
+        _ = try incremental.request(Files.root, null);
+        try testing.expectEqual(null, try incremental.supply(source));
+        try testing.expectEqual(reused, incremental.state.building.reused);
+        try incremental.generate();
+        const obj = try incremental.finish();
+        defer gpa.free(obj);
+        var resolved = try objects.resolve(gpa, &.{}, &.{.{ .name = "ops.o", .bytes = obj }}, &.{}, "start");
+        defer resolved.deinit();
+        const linked = try elf.linkWithData(gpa, resolved.atoms, resolved.data, "start");
+        defer gpa.free(linked);
+        if (tests.native) try tests.execute(linked, .{ .exited = expected });
+    }
 }

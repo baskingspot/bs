@@ -12,7 +12,7 @@ const x86 = @import("x86_64");
 pub const Code = struct {
     bytes: []const u8,
     rows: []const Row,
-    /// Displacements of calls and RIP-relative data references in definition order.
+    /// Displacements of direct calls and RIP-relative data references in definition order.
     rel32: []const usize,
 };
 
@@ -137,7 +137,9 @@ const Frame = struct {
                         if (tag == .call) {
                             const floats: u8 = @intCast(args.floats.args.count());
                             outgoing = @max(outgoing, sysv.stackSlots(args.len, floats));
-                            f.relocations += 1;
+                            if (args.target) |ref| {
+                                try f.use(ref, true);
+                            } else f.relocations += 1;
                         }
                         for (input.arguments[args.start..][0..args.len]) |ref| try f.use(ref, true);
                         f.args_intact = false;
@@ -974,9 +976,15 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                             },
                         }
                     }
-                    try e.put(.{ .call_rel32 = 0 });
-                    rel32[relocation] = e.bytes.items.len - 4;
-                    relocation += 1;
+                    if (args.target) |ref| {
+                        // Argument transfers use RAX, so load the callee last.
+                        try e.load(ref);
+                        try e.put(.call_rax);
+                    } else {
+                        try e.put(.{ .call_rel32 = 0 });
+                        rel32[relocation] = e.bytes.items.len - 4;
+                        relocation += 1;
+                    }
                     if (args.floats.result) try e.fromXmm(v.width, .xmm0);
                 },
                 .float_unary => |u| try e.floatUnary(v.width, u.op, u.operand),
@@ -1324,6 +1332,47 @@ test "scalar floats replay and run natively like Debug Zig, including unordered 
                 }
             }
         }
+    }
+}
+
+test "native indirect calls preserve register and stack callees and leave the direct relocation alone" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const Callee = struct {
+        fn combine(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64) callconv(.c) u64 {
+            return a +% (b *% 3) +% (c *% 5) +% (d *% 7) +% (e *% 11) +% (f *% 13) +% (g *% 17) +% (h *% 19);
+        }
+        fn invert(n: u64) callconv(.c) u64 {
+            return ~n;
+        }
+        fn double(n: u64) callconv(.c) u64 {
+            return n *% 2;
+        }
+    };
+    const Combine = *const @TypeOf(Callee.combine);
+    const Unary = *const @TypeOf(Callee.invert);
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var values: [13]ir.Value = undefined;
+    for (values[0..10], 0..) |*v, i| v.* = .{ .width = .qword, .kind = .{ .parameter = @intCast(i) } };
+    values[10] = .{ .width = .qword, .kind = .{ .call = .{ .target = 0, .start = 0, .len = 8 } } };
+    values[11] = .{ .width = .qword, .kind = .{ .call = .{ .target = 9, .start = 8, .len = 1 } } };
+    values[12] = .{ .width = .qword, .kind = .{ .call = .{ .start = 9, .len = 1 } } };
+    const input: ir.Function = .{
+        .values = &values,
+        .arguments = &.{ 8, 7, 6, 5, 4, 3, 2, 1, 10, 11 },
+        .blocks = &.{.{ .end = 13, .exit = .{ .ret = 12 } }},
+        .result = .qword,
+    };
+    try input.validate();
+    const code = try emit(arena.allocator(), input);
+    const page = try testWrapper(code, @intFromPtr(&Callee.invert));
+    defer std.posix.munmap(page);
+    const run: *const fn (Combine, u64, u64, u64, u64, u64, u64, u64, u64, Unary) callconv(.c) u64 = @ptrCast(page.ptr);
+    const high = 0xfedc_ba98_7654_3210;
+    for ([_]Unary{ &Callee.invert, &Callee.double }) |unary| {
+        const expected = Callee.invert(unary(Callee.combine(8, 7, 6, 5, 4, 3, 2, high)));
+        try testing.expectEqual(expected, run(&Callee.combine, high, 2, 3, 4, 5, 6, 7, 8, unary));
     }
 }
 

@@ -6,6 +6,19 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an explicit comptime call sees the same qualified tag as a runtime call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const E = enum(u8) { ok = 21, _ };
+        \\const Other = enum(u8) { ok = 21, _ };
+        \\fn read(e: E) u8 { return @backingInt(e); }
+        \\export fn start() u8 { const x = read(E.ok); return x + comptime read(
+    ;
+    try tests.checkSource(&s, prefix ++ "E.ok); }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "Other.ok); }", "start"));
+}
+
 test "nested aliases share computed tags and method scope with the defining enum" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -194,8 +207,16 @@ test "imported enum constants replay both the selected member and its definition
         .{ reordered ++ hot, 0, 0 },
         .{ reordered ++ cold, 1, 0 },
         .{ reordered ++ cold, 1, 1 },
+        .{ "pub const mode: @import(\"a.zig\").Mode = .cold;", 0, 0 },
+        .{ "const Mode = @import(\"a.zig\").Mode; " ++ cold, 0, 1 },
+        .{ "const Mode = @import(\"b.zig\").Mode; " ++ cold, 0, 0 },
     }) |edit| {
-        try tests.checkFiles(&s, &.{ root, .{ .path = "config.zig", .bytes = edit[0] } }, "start", edit[1]);
+        try tests.checkFiles(&s, &.{
+            root,
+            .{ .path = "config.zig", .bytes = edit[0] },
+            .{ .path = "a.zig", .bytes = "pub " ++ first },
+            .{ .path = "b.zig", .bytes = "pub " ++ first },
+        }, "start", edit[1]);
         try testing.expectEqual(edit[2], s.committed.?.reused);
     }
 }
@@ -243,6 +264,37 @@ test "private calls resolve aliases in the declaring file and recheck imported e
     files[0].bytes = "const arch = @import(\"os/linux/x86.zig\"); const SYS = @import(\"os/linux/syscalls.zig\").Other; export fn start() u8 { return @intCast(arch.syscall3(SYS.write, 1, 2, 3)); }";
     try tests.checkFiles(&s, &files, "start", 13);
     files[3].bytes = linux ++ "\npub const SYS = syscalls.X64;";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
+test "runtime enum arguments follow the parameter and constant aliases independently" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const limit = "pub const Limit = enum(usize) { nothing = 0, unlimited = 18446744073709551615, _ };";
+    const alias = "const Limit = @import(\"io.zig\").Limit; ";
+    const other = "const Limit = @import(\"other.zig\").Limit; ";
+    const read = "pub fn read(limit: Limit) usize { return @backingInt(limit); }";
+    const cap = "pub const cap: Limit = .unlimited;";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const reader = @import("reader.zig");
+        \\const config = @import("config.zig");
+        \\fn count(n: u8) usize { return reader.read(@fromBackingInt(@intCast(n))); }
+        \\export fn start() usize { return reader.read(config.cap) -% count(7); }
+        },
+        .{ .path = "reader.zig", .bytes = alias ++ read },
+        .{ .path = "config.zig", .bytes = alias ++ cap },
+        .{ .path = "io.zig", .bytes = limit },
+        .{ .path = "other.zig", .bytes = limit },
+    };
+    try tests.checkFiles(&s, &files, "start", std.math.maxInt(usize) - 7);
+    files[2].bytes = other ++ cap;
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[1].bytes = other ++ read;
+    try tests.checkFiles(&s, &files, "start", std.math.maxInt(usize) - 7);
+    files[4].bytes = "pub const Limit = enum(usize) { nothing = 0, unlimited = 49, _ };";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = alias ++ read;
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
 }
 

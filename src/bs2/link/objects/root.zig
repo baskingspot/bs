@@ -88,7 +88,7 @@ pub fn resolve(gpa: Allocator, initial: []const atom.Atom, objects: []const Inpu
     for (objects, 1..) |obj, i| try r.include(.{ .input = obj, .order = .{ .objects = i, .member = 0 } }, &work);
     for (initial) |a| for (a.calls) |call| {
         if (call.absolute()) return error.UnsupportedRelocation;
-        if (call.kind == .call and call.weak_addend == null) try r.demand(call.target);
+        if (call.targetsCode() and call.weak_addend == null) try r.demand(call.target);
     };
     try r.extract(entry, &work);
     // Zig's second resolution pass ranks only live members. A dormant
@@ -109,7 +109,7 @@ pub fn resolve(gpa: Allocator, initial: []const atom.Atom, objects: []const Inpu
     for (r.local_labels.items) |label| label.target.* = r.atoms.items[label.index].name;
     if (try r.lookup(entry) != .code) return error.WrongSymbolKind;
     for (initial) |a| for (a.calls) |call| {
-        if (call.kind == .call and call.weak_addend == null and try r.lookup(call.target) != .code) return error.WrongSymbolKind;
+        if (call.targetsCode() and call.weak_addend == null and try r.lookup(call.target) != .code) return error.WrongSymbolKind;
     };
     for (r.pending.items) |pending| {
         if (pending.discarded) continue;
@@ -1043,6 +1043,15 @@ test "PC32 calls stay within their object on either side of a private helper" {
     try testing.expectEqualStrings("\xc3", result.atoms[2].code);
     try testing.expectEqualStrings("\x90\xe8\xf9\xff\xff\xff\xc3", result.atoms[3].code);
     for (result.atoms[1..]) |f| try testing.expectEqual(0, f.calls.len);
+
+    // Taking h's address counts from the end of the LEA, just like a call.
+    @memcpy(a[65..72], "\x48\x8d\x05....");
+    a[176] = 4;
+    var address = try resolve(testing.allocator, &.{}, &.{.{ .name = "a.o", .bytes = &a }}, &.{}, "a");
+    defer address.deinit();
+    try testing.expectEqualStrings("\x48\x8d\x05\xf8\xff\xff\xff", address.atoms[1].code);
+    a[66] = 0x8b; // A load through that address is not a callback.
+    try testing.expectError(error.UnsupportedRelocation, elf_object.Reader.init(&a));
 }
 
 test "private helpers do not provide archive symbols but their calls pull members" {

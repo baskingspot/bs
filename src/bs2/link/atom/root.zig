@@ -12,14 +12,19 @@ pub const TextReloc = struct {
     trailing: u3,
     /// Byte within the target data atom. Calls always target the entry.
     target_offset: u32,
-    /// Calls and RIP-relative loads count from the next instruction.
+    /// Calls and RIP-relative addresses count from the next instruction.
+    /// A code address needs the function itself, never its PLT entry.
     /// Only imported text uses absolute addresses.
-    kind: enum { call, data, abs32s, abs64 },
+    kind: enum { call, code_address, data, abs32s, abs64 },
     /// For an undefined weak symbol S = 0. Keep its signed addend for S + A.
     weak_addend: ?i64 = null,
 
     pub fn absolute(ref: TextReloc) bool {
         return ref.kind == .abs32s or ref.kind == .abs64;
+    }
+
+    pub fn targetsCode(ref: TextReloc) bool {
+        return ref.kind == .call or ref.kind == .code_address;
     }
 
     pub fn call(target: []const u8, offset: usize) TextReloc {
@@ -39,7 +44,9 @@ pub const Pointer = struct {
     offset: usize,
     target: []const u8,
     target_offset: u32,
-    encoding: enum { abs64, pc32 },
+    /// Imported absolute references can also name interior code labels.
+    /// A typed callback must resolve to a function entry.
+    encoding: enum { abs64, callback64, pc32 },
     weak_addend: ?i64 = null,
 };
 
@@ -75,6 +82,7 @@ pub const Data = struct {
             !std.math.isPowerOfTwo(d.alignment)) return error.InvalidAtom;
         var end: usize = 0;
         for (d.pointers) |p| {
+            if (p.encoding == .callback64 and (p.target_offset != 0 or p.weak_addend != null)) return error.InvalidAtom;
             const width: usize = if (p.encoding == .pc32) 4 else 8;
             if (p.offset < end or p.offset > d.bytes.len or d.bytes.len - p.offset < width or
                 !validName(p.target)) return error.InvalidAtom;
@@ -119,7 +127,7 @@ pub const Atom = struct {
         }
         var end: usize = 0;
         for (a.calls) |call| {
-            if (call.kind == .call and call.target_offset != 0) return error.InvalidCall;
+            if (call.targetsCode() and call.target_offset != 0) return error.InvalidCall;
             if (call.kind != .data and call.trailing != 0) return error.InvalidCall;
             const width: usize = if (call.kind == .abs64) 8 else 4 + @as(usize, call.trailing);
             if (call.offset < end or call.offset > a.code.len or a.code.len - call.offset < width) return error.InvalidCall;
