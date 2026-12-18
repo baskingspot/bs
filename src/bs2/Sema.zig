@@ -9994,7 +9994,7 @@ fn finishPair(s: *Sema, x: Wide, lost: ir.Ref, negative: ?ir.Ref, tag: Inst.Tag,
         out.* = try s.intCast(.typed(usize_type, try s.nonzeroMask(overflow)), s.file.program.countType(.u1_type).?, false);
         return wrapped;
     }
-    if (tag == .add or tag == .sub or tag == .mul) {
+    if (tag == .add or tag == .sub or tag == .mul or tag == .shl_exact or tag == .shr_exact) {
         if (s.knownInt(.typed(usize_type, overflow))) |bits| {
             if (bits != 0) {
                 s.reason = .{ .overflow = .{ .bits = x.ty.bits(), .signed = x.ty.signedness() == .signed } };
@@ -10104,7 +10104,18 @@ fn maskPair(s: *Sema, ty: Int, lo: ir.Ref, hi: ir.Ref) !Wide {
 fn wideShiftRight(s: *Sema, lhs: Wide, count: ir.Ref) !Wide {
     const signed = lhs.ty.signedness() == .signed;
     const op: ir.Shift = if (signed) .right_signed else .right;
-    const n = s.knownInt(.typed(byte, count)) orelse return error.UnsupportedExpression;
+    const amount: Operand = .typed(byte, count);
+    const n = s.knownInt(amount) orelse {
+        const bits = try s.binary(.bit_and, byte, amount, .{ .literal = 63 });
+        const complement = try s.binary(.xor, byte, bits, .{ .literal = 63 });
+        const carry = try s.shiftWord(try s.shiftWord(lhs.hi, .left, .{ .literal = 1 }), .left, complement);
+        const lower = try s.wordOp(.bit_or, try s.shiftWord(lhs.lo, .right, bits), carry);
+        const upper = try s.shiftWord(lhs.hi, op, bits);
+        const fill = if (signed) try s.shiftWord(lhs.hi, .right_signed, .{ .literal = 63 }) else try s.add(try s.constant(0, usize_type));
+        const index = try s.shiftWord(try s.coerce(amount, usize_type), .right, .{ .literal = 6 });
+        const mask = try s.binary(.sub_wrap, usize_type, .{ .literal = 0 }, .typed(usize_type, index));
+        return .{ .ty = lhs.ty, .lo = try s.selectWord(mask.value.ref, upper, lower), .hi = try s.selectWord(mask.value.ref, fill, upper) };
+    };
     if (n == 0) return lhs;
     if (n >= 64) return .{
         .ty = lhs.ty,
@@ -10399,7 +10410,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (ty.bits() > 128 or multiwordType(value) != null) return s.indirectCast(value, ty, tag == .int_cast);
             return .{ .wide = try s.wideCast(value, ty, tag == .int_cast) };
         },
-        .shl, .shr, .shl_sat => return s.inferShift(i, depth),
+        .shl, .shr, .shl_exact, .shr_exact, .shl_sat => return s.inferShift(i, depth),
         .bit_not, .clz, .ctz, .pop_count => |tag| {
             const arg = p.data(i).un_node.operand;
             const value = try s.unaryInput(arg, depth + 1);
@@ -16953,6 +16964,11 @@ fn overflowPair(s: *Sema, i: Inst.Index, depth: u32) anyerror!?Local {
     }
     var flag: ir.Ref = undefined;
     if (tag == .shl) {
+        if (multiwordType(left)) |ty| {
+            const count: Operand = .typed(ty.shiftCount(), try s.shiftCount(ty, bin.rhs, depth + 1));
+            const wrapped = try s.checkedShiftWords(ty, try s.wordPointer(.{ .integer = ty }, left), count, true, &flag);
+            return .{ .overflow = .{ .wrapped = .{ .words = .{ .ty = ty, .ptr = wrapped.packed_words.ptr } }, .flag = flag } };
+        }
         const ty = switch (left) {
             .wide => |x| x.ty,
             .integer => |n| if (n == .value) n.value.ty else return error.TypeMismatch,
@@ -30069,35 +30085,63 @@ fn shiftWords(s: *Sema, ty: Int, src: ir.Ref, count: Operand, left: bool) !Local
     return indirectLocal(.{ .layout_int = ty }, dst);
 }
 
+// Reversing a shift recovers the input exactly iff no significant bits
+// were lost. shiftWords sign-extends from the declared bit, not the slot.
+fn checkedShiftWords(s: *Sema, ty: Int, src: ir.Ref, count: Operand, left: bool, flag: ?*ir.Ref) !Local {
+    const result = try s.shiftWords(ty, src, count, left);
+    const restored = try s.shiftWords(ty, result.packed_words.ptr, count, !left);
+    const lost = try s.edgeValue(try s.compareWords(.neq, src, restored.packed_words.ptr, ty));
+    if (flag) |out| {
+        out.* = lost;
+    } else {
+        const overflow = try s.coerce(.typed(byte, lost), usize_type);
+        _ = try s.add(.{ .width = .qword, .kind = .{ .check_overflow = overflow } });
+    }
+    return result;
+}
+
 fn inferShift(s: *Sema, i: Inst.Index, depth: u32) !Local {
     const p = &s.file.program;
     const tag = p.tag(i);
     const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
-    const lhs = try s.infer(bin.lhs, depth + 1, null);
+    const lhs = try s.unaryInput(bin.lhs, depth + 1);
+    const left = tag != .shr and tag != .shr_exact;
+    const exact = tag == .shl_exact or tag == .shr_exact;
     if (multiwordType(lhs)) |ty| {
-        if (tag != .shl and tag != .shr) return error.UnsupportedSignature;
+        if (tag == .shl_sat) return error.UnsupportedSignature;
         const count: Operand = .typed(ty.shiftCount(), try s.shiftCount(ty, bin.rhs, depth + 1));
         if (lhs != .packed_words) if (s.knownInt(count)) |n| {
             const x = try s.comptimeInteger(lhs);
-            const result = if (tag == .shl) try x.shiftLeftFixed(s.arena, ty, @intCast(n)) else try x.shiftRight(s.arena, n);
+            const result = if (left) try x.shiftLeftFixed(s.arena, ty, @intCast(n)) else try x.shiftRight(s.arena, n);
+            if (exact) {
+                const restored = if (left) try result.shiftRight(s.arena, n) else try result.shiftLeft(s.arena, n);
+                if (restored.order(x) != .eq) return error.Overflow;
+            }
             return s.integerResult(.{ .layout_int = ty }, null, result);
         };
-        return s.shiftWords(ty, try s.wordPointer(.{ .integer = ty }, lhs), count, tag == .shl);
+        const src = try s.wordPointer(.{ .integer = ty }, lhs);
+        if (exact) return s.checkedShiftWords(ty, src, count, left, null);
+        return s.shiftWords(ty, src, count, left);
     }
     if (lhs == .wide) {
         if (tag == .shl_sat) return .{ .wide = try s.wideShiftSat(lhs.wide, try s.infer(bin.rhs, depth + 1, null)) };
-        if (tag != .shl and tag != .shr) return error.UnsupportedExpression;
         const count = try s.shiftCount(lhs.wide.ty, bin.rhs, depth + 1);
-        if (tag == .shr) return .{ .wide = try s.wideShiftRight(lhs.wide, count) };
-        const result = try s.wideShiftLeft(lhs.wide, count);
+        const result = if (left) try s.wideShiftLeft(lhs.wide, count) else try s.wideShiftRight(lhs.wide, count);
+        if (exact) {
+            const restored = if (left) try s.wideShiftRight(result, count) else try s.wideShiftLeft(result, count);
+            const lost = try s.wordOp(.bit_or, try s.wordOp(.xor, restored.lo, lhs.wide.lo), try s.wordOp(.xor, restored.hi, lhs.wide.hi));
+            return .{ .wide = try s.finishPair(result, lost, null, tag, null) };
+        }
+        if (!left) return .{ .wide = result };
         return .{ .wide = try s.maskPair(result.ty, result.lo, result.hi) };
     }
     if (literalNumber(lhs)) |x| {
-        if (tag != .shl and tag != .shr and tag != .shl_sat) return error.UnsupportedExpression;
         const count = shiftOperand(p, bin.rhs);
         const n = s.knownInt(try s.expression(count, depth + 1, null)) orelse return error.UnsupportedExpression;
-        if (tag != .shr) return numberLocal(try x.shiftLeft(s.arena, n));
-        return numberLocal(try x.shiftRight(s.arena, n));
+        if (left) return numberLocal(try x.shiftLeft(s.arena, n));
+        const result = try x.shiftRight(s.arena, n);
+        if (exact and (try result.shiftLeft(s.arena, n)).order(x) != .eq) return error.Overflow;
+        return numberLocal(result);
     }
     if (lhs != .integer) return error.UnsupportedExpression;
     return .{ .integer = try s.typedShift(tag, lhs.integer.value, bin.rhs, depth) };
@@ -30105,7 +30149,6 @@ fn inferShift(s: *Sema, i: Inst.Index, depth: u32) !Local {
 
 fn typedShift(s: *Sema, tag: Inst.Tag, lhs: Typed, count_ref: Inst.Ref, depth: u32) !Operand {
     const ty = lhs.ty;
-    if (ty == Program.zero_bit) return error.UnsupportedExpression;
     const count = if (tag == .shl_sat) count: {
         // <<| takes any unsigned runtime count, without a result type for @intCast.
         const rhs = try s.expression(count_ref, depth + 1, null);
@@ -30113,6 +30156,7 @@ fn typedShift(s: *Sema, tag: Inst.Tag, lhs: Typed, count_ref: Inst.Ref, depth: u
         if (rhs.value.ty.signedness() == .signed) return error.TypeMismatch;
         break :count rhs.value.ref;
     } else try s.shiftCount(ty, count_ref, depth + 1);
+    if (ty == Program.zero_bit) return .{ .value = lhs };
     return s.shiftRefs(tag, lhs, count);
 }
 
@@ -30121,7 +30165,7 @@ fn shiftRefs(s: *Sema, tag: Inst.Tag, lhs: Typed, count: ir.Ref) !Operand {
     const width = Program.storageWidth(ty);
     const signed = ty.signedness() == .signed;
     const padded = ty.bits() != @backingInt(width);
-    if (padded and !signed and tag != .shl and tag != .shr) return error.UnsupportedExpression;
+    if (padded and !signed and tag == .shl_sat) return error.UnsupportedExpression;
     const op: ir.Shift = switch (tag) {
         .shl => .left,
         .shr => if (signed) .right_signed else .right,
@@ -30133,7 +30177,7 @@ fn shiftRefs(s: *Sema, tag: Inst.Tag, lhs: Typed, count: ir.Ref) !Operand {
     const right = s.values.items[count].kind;
     // Align left shifts with the carrier's sign bit for exactness and
     // saturation. Arithmetic right shifts already see sign extension.
-    const scale = padded and signed and (tag == .shl or tag == .shl_exact or tag == .shl_sat);
+    const scale = padded and (tag == .shl_exact or (signed and (tag == .shl or tag == .shl_sat)));
     const operand = if (scale) try s.shiftPadding(ty, lhs.ref, .left) else lhs.ref;
     const left = s.values.items[operand].kind;
     const shifted = if (left == .constant and right == .constant) folded: {
@@ -30143,7 +30187,7 @@ fn shiftRefs(s: *Sema, tag: Inst.Tag, lhs: Typed, count: ir.Ref) !Operand {
         };
         break :folded try s.add(.{ .width = width, .kind = .{ .constant = n } });
     } else try s.add(.{ .width = width, .kind = .{ .shift = .{ .op = op, .operand = operand, .count = count } } });
-    if (scale) return .typed(ty, try s.shiftPadding(ty, shifted, .right_signed));
+    if (scale) return .typed(ty, try s.shiftPadding(ty, shifted, if (signed) .right_signed else .right));
     return Operand.typed(ty, if (padded and tag == .shl) try s.restorePadding(ty, shifted, .low) else shifted);
 }
 

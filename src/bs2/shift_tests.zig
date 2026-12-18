@@ -14,19 +14,21 @@ test "indirect shifts match Zig at every legal count and clear sign padding" {
         var s = Session.init(testing.allocator);
         defer s.deinit();
         const source = comptime std.fmt.comptimePrint(
-            \\fn probe(comptime T: type, x: T, n: {s}, l: T, r: T) bool {{
-            \\    return x << n == l and x >> n == r;
+            \\fn probe(comptime T: type, x: T, n: {s}, l: T, r: T) u8 {{
+            \\    const p = @shlWithOverflow(x, n);
+            \\    if (x << n != l or x >> n != r or p[0] != l) return 2;
+            \\    return p[1];
             \\}}
-            \\export fn start() u8 {{ return @intFromBool(probe({s}, 0, 0, 0, 0)); }}
+            \\export fn start() u8 {{ return probe({s}, 0, 0, 0, 0); }}
         , .{ @typeName(std.math.Log2Int(T)), @typeName(T) });
         try s.begin(source, "start");
         const units = s.state.building.units.keys();
         try testing.expectEqual(2, units.len);
-        var cells: [512]memory.Cell = undefined;
+        var cells: [1024]memory.Cell = undefined;
         var constants = memory.Memory.init(&cells);
         const graph = try prepareGraph(&s, units[1], &constants);
         var frames: [2]ir.Frame = undefined;
-        var scratch: [512]u64 = undefined;
+        var scratch: [1024]u64 = undefined;
         const U = @Int(.unsigned, @bitSizeOf(T));
         const Storage = @Int(.unsigned, std.mem.alignForward(usize, @bitSizeOf(T), 64));
         const high: U = 1 << (@bitSizeOf(T) - 1);
@@ -34,7 +36,7 @@ test "indirect shifts match Zig at every legal count and clear sign padding" {
             var mem = constants;
             try testing.expectError(error.OutOfBounds, graph.execute(&.{ 0, @bitSizeOf(T), 0, 0 }, &frames, &scratch, .{ .blocks = 16 }, &mem));
         }
-        for ([_]U{ 0, high, high - 1, ~@as(U, 4), high | (1 << 77) | 0xfedcba9876543210 }) |raw| {
+        for ([_]U{ 0, 1, high, high - 1, ~@as(U, 4), high | (1 << 77) | 0xfedcba9876543210 }) |raw| {
             const x: T = @bitCast(raw);
             for (0..@bitSizeOf(T)) |count| {
                 const n: std.math.Log2Int(T) = @intCast(count);
@@ -45,9 +47,46 @@ test "indirect shifts match Zig at every legal count and clear sign padding" {
                     std.mem.writeInt(Storage, &bytes, @as(U, @bitCast(v)), .little);
                     args[i] = try mem.input(&bytes, 8);
                 }
-                try testing.expectEqual(1, try graph.execute(&args, &frames, &scratch, .{ .blocks = 16 }, &mem));
+                const min: T = std.math.minInt(T);
+                const max: T = std.math.maxInt(T);
+                const overflow = x < min >> n or x > max >> n;
+                try testing.expectEqual(@as(u64, @intFromBool(overflow)), try graph.execute(&args, &frames, &scratch, .{ .blocks = 16 }, &mem));
             }
         }
+    }
+}
+
+test "exact shifts keep the declared width and reject discarded bits" {
+    const check = @import("tests.zig").checkSource;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn pair(x: i97, n: u7, expected: i97) bool {
+        \\    return @shrExact(x, n) == expected and @shlExact(expected, n) == x;
+        \\}
+        \\fn f(x: i140, n: u8) u8 {
+        \\    const p = @shlWithOverflow(x, n);
+        \\    if (p[1] != 0 or p[0] != -3 << 131) return 1;
+        \\    if (@shrExact(@shlExact(x, n), n) != x) return 2;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 {
+        \\    if (@shlExact(1, 1) != 2 or @shrExact(-12, 2) != -3) return 3;
+        \\    if (!pair(-5 << 67, 67, -5) or !pair(7 << 62, 62, 7)) return 4;
+        \\    if (@shrExact(@as(i140, -3 << 131), 131) != -3) return 5;
+        \\    if (@shlExact(@as(u0, 0), 0) != 0) return 6;
+        \\    return f(-3, 131);
+        \\}
+    , "start");
+    defer s.gpa.free(image);
+    if (native) try execute(image, .{ .exited = 42 });
+    try testing.expectError(error.Overflow, s.begin("export fn start() u8 { return @intFromBool(@shrExact(-3, 1) == -2); }", "start"));
+    try testing.expectError(error.Overflow, s.begin("export fn start() u8 { return @intFromBool(@shlExact(@as(i140, 1), 139) == 0); }", "start"));
+    inline for (.{ "u5", "i97", "i140" }, .{ "u3", "u7", "u8" }, .{ "4", "96", "139" }) |ty, count, n| {
+        const prefix = "fn f(x: " ++ ty ++ ", n: " ++ count ++ ") u8 { return @intFromBool(";
+        const call = "(x, n) == 0); } export fn start() u8 { return f(3, " ++ n ++ "); }";
+        try check(&s, prefix ++ "@shlExact" ++ call, "start", error.Overflow);
+        try check(&s, prefix ++ "@shrExact" ++ call, "start", error.Overflow);
     }
 }
 
