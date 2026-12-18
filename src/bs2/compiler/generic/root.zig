@@ -319,7 +319,7 @@ fn intOperands(zir: Zir, body: []const Inst.Index) Error!void {
     for (body) |i| {
         const item = zir.instructions.get(@backingInt(i));
         switch (item.tag) {
-            .int, .int_type, .decl_literal, .type_info, .ref, .field_ptr, .field_ptr_load, .add, .bit_size_of => {},
+            .int, .int_type, .decl_literal, .type_info, .ref, .field_ptr, .field_ptr_load, .add, .mul, .bit_size_of => {},
             .extended => if (item.data.extended.opcode != .std_lang_value) return error.UnsupportedSignature,
             else => return error.UnsupportedSignature,
         }
@@ -419,7 +419,7 @@ pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
             if (body.len != 3 or captureSlot(zir, body[0]) == null or
                 data[@backingInt(last)].un_node.operand != body[0].toRef()) return error.UnsupportedSignature;
         },
-        .field_ptr_load, .add => try intOperands(zir, body[0 .. body.len - 2]),
+        .field_ptr_load, .add, .mul => try intOperands(zir, body[0 .. body.len - 2]),
         .vector_type, .min, .max => for (body[0 .. body.len - 2]) |i| switch (tags[@backingInt(i)]) {
             .int, .int_type, .decl_val, .add, .sub, .mul => {},
             else => return error.UnsupportedSignature,

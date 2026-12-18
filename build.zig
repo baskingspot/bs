@@ -589,6 +589,9 @@ pub fn build(b: *std.Build) void {
             \\    if (!@import("std").testing.backend_can_print) return error.Wrong;
             \\    if (!@import("std").meta.hasUniqueRepresentation(u8)) return error.Wrong;
             \\    if (@import("std").meta.hasUniqueRepresentation(bool)) return error.Wrong;
+            \\    const bytes = [_]u8{ 0xb6, 0x19, 0xa3, 0x52 };
+            \\    try expect(mem.readPackedInt(i12, &bytes, 5, .little) == -1843);
+            \\    try expect(mem.readPackedInt(i12, &bytes, 5, .big) == -742);
             \\    const x = lib.leaf();
             \\    if (x != 40) return error.Wrong;
             \\    try expect(next(x) == 41);

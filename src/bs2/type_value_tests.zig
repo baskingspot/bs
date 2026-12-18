@@ -11,6 +11,44 @@ const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
+test "a dependent byte width covers an unaligned field in either byte order" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var session = Session.init(heap.allocator());
+    defer session.deinit();
+    const prefix =
+        \\fn field(comptime T: type, bytes: []const u8, shift: u3, big: bool) T {
+        \\    const len = @divCeil(@as(usize, @bitSizeOf(T)) + 7, 8);
+        \\    const Word = @Int(.unsigned, len * 8);
+        \\    const base = if (big) bytes.len - len else 0;
+        \\    const raw: Word = @bitCast(bytes[base..][0..len].*);
+        \\    const word = if (big) @byteSwap(raw) else raw;
+        \\    return @truncate(word >> shift);
+        \\}
+        \\export fn start() u32 {
+        \\    const bytes = [_]u8{ 0xb6, 0x19, 0xa3, 0x52 };
+        \\    return field(
+    ;
+    const bytes = [_]u8{ 0xb6, 0x19, 0xa3, 0x52 };
+    inline for (.{ u5, u12, u17 }, .{ 7, 5, 2 }) |T, offset| {
+        inline for (.{ .little, .big }) |order| {
+            const args = std.fmt.comptimePrint("{s}, &bytes, {d}, {}); }}", .{ @typeName(T), offset, order == .big });
+            try tests.checkSource(&session, prefix ++ args, "start", std.mem.readPackedInt(T, &bytes, offset, order));
+        }
+    }
+}
+
+test "wrapping a zero-bit shift count still checks its operands" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const prefix =
+        \\fn shift(x: u1, n: u8) u1 { return x << (@as(u0, 0) -% @as(u0, @intCast(n))); }
+        \\export fn start() u8 { return shift(1,
+    ;
+    try tests.checkSource(&session, prefix ++ "0); }", "start", 1);
+    try tests.checkSource(&session, prefix ++ "1); }", "start", error.OutOfRange);
+}
+
 test "computed integer results preserve the extra bit across a call" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -27,11 +65,13 @@ test "computed integer results preserve the extra bit across a call" {
         \\    return round(T, x) & (@as(U, 1) << info.bits) == 0;
         \\}
         \\fn widen(comptime T: type, x: T) @Int(.signed, @bitSizeOf(T) + 8) { return x; }
+        \\fn twice(comptime T: type, x: T) @Int(.unsigned, @bitSizeOf(T) * 2) { return x; }
         \\export fn start() u8 {
         \\    if (round(u8, 1) != 1 or round(u8, 129) != 256) return 1;
         \\    if (!fits(u16, 32768) or fits(u16, 32769)) return 2;
         \\    if (round(u32, 0xffffffff) != 0x100000000) return 3;
         \\    if (widen(i8, -128) != -128) return 4;
+        \\    if (@bitSizeOf(@TypeOf(twice(u12, 1))) != 24) return 5;
         \\    return 42;
         \\}
     , "start", 42);

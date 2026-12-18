@@ -403,7 +403,7 @@ pub const Value = struct {
         widen_signed: Ref,
         /// Changing signedness at equal width requires a clear sign bit.
         nonnegative: Ref,
-        narrow_signed: Ref,
+        narrow_signed: struct { operand: Ref, bits: u8 },
         /// Shift counts and checked casts to u0 use a byte carrier.
         narrow: struct { operand: Ref, bits: u8, checked: bool },
     },
@@ -801,9 +801,9 @@ pub const Function = struct {
                     const from = try f.widthOf(chain, index, i, n.operand);
                     if (n.bits >= @backingInt(from) or Width.forBits(n.bits) != v.width) return error.InvalidNarrow;
                 },
-                .narrow_signed => |ref| {
-                    const from = try f.widthOf(chain, index, i, ref);
-                    if (@backingInt(from) <= @backingInt(v.width)) return error.InvalidNarrow;
+                .narrow_signed => |n| {
+                    const from = try f.widthOf(chain, index, i, n.operand);
+                    if (n.bits == 0 or n.bits >= @backingInt(from) or Width.forBits(n.bits) != v.width) return error.InvalidNarrow;
                 },
             }
         }
@@ -966,9 +966,11 @@ pub const Function = struct {
                     },
                     .copy, .widen => |ref| scratch[ref],
                     .nonnegative => |ref| if (v.width.signedValue(scratch[ref]) < 0) return error.OutOfRange else scratch[ref],
-                    .widen_signed, .narrow_signed => |ref| blk: {
-                        const n = f.values[ref].width.signedValue(scratch[ref]);
-                        if (v.kind == .narrow_signed and !v.width.signedInteger().fits(n)) return error.OutOfRange;
+                    .widen_signed => |ref| @as(u64, @bitCast(f.values[ref].width.signedValue(scratch[ref]))) & v.width.mask(),
+                    .narrow_signed => |cast| blk: {
+                        const n = f.values[cast.operand].width.signedValue(scratch[cast.operand]);
+                        const to = Int.init(.signed, cast.bits) catch unreachable;
+                        if (!to.fits(n)) return error.OutOfRange;
                         break :blk @as(u64, @bitCast(n)) & v.width.mask();
                     },
                     .narrow => |n| blk: {
@@ -2398,7 +2400,7 @@ test "signed casts preserve low bits and reject both sides of the destination in
         inline for (.{ i8, i16, i32, i64 }, widths) |To, to| {
             var values = [_]Value{
                 .{ .width = from, .kind = .{ .parameter = 0 } },
-                .{ .width = to, .kind = .{ .narrow_signed = 0 } },
+                .{ .width = to, .kind = .{ .narrow_signed = .{ .operand = 0, .bits = @bitSizeOf(To) } } },
             };
             const f: Function = .{ .values = &values, .arguments = &.{}, .blocks = &.{returns(2, 1)}, .result = to };
             if (@bitSizeOf(From) <= @bitSizeOf(To)) try testing.expectError(error.InvalidNarrow, f.validate());
@@ -2408,7 +2410,7 @@ test "signed casts preserve low bits and reject both sides of the destination in
             const lo = std.math.minInt(To);
             const hi = std.math.maxInt(To);
             const narrow = @bitSizeOf(From) > @bitSizeOf(To);
-            if (narrow) values[1].kind = .{ .narrow_signed = 0 };
+            if (narrow) values[1].kind = .{ .narrow_signed = .{ .operand = 0, .bits = @bitSizeOf(To) } };
             var scratch: [2]u64 = undefined;
             const inputs = if (narrow) [_]From{ lo - 1, lo, -1, 0, hi, hi + 1 } else [_]From{ std.math.minInt(From), -1, 0, std.math.maxInt(From) };
             for (inputs) |input| {

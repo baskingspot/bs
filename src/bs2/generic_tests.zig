@@ -8,6 +8,33 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "dependent parameters preserve signedness and logical width across replay" {
+    const helper =
+        \\fn check(comptime T: type, lhs: T, rhs: T, expected: T) !void {
+        \\    var x = lhs;
+        \\    x +|= rhs;
+        \\    if (x != expected) return error.Wrong;
+        \\}
+    ;
+    const caller =
+        \\export fn start() u8 {
+        \\    check(i2, 1, 1, 1) catch unreachable;
+        \\    check(u2, 1, 1, 2) catch unreachable;
+        \\    check(i3, 1, 1, 2) catch unreachable;
+        \\    check(i2, -2, -1, -2) catch unreachable;
+        \\    return 5;
+        \\}
+    ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s, helper ++ caller, "start", 5);
+    try testing.expectEqual(4, s.committed.?.units.count());
+    try tests.checkSource(&s, "const moved = 0;\n" ++ helper ++ caller, "start", 5);
+    try testing.expectEqual(4, s.committed.?.reused);
+}
+
 test "local records borrow slices and bind callbacks per specialization across edits" {
     const source =
         \\fn put(comptime T: type, dest: *T, x: T) void { dest.* = x; }
@@ -1243,6 +1270,47 @@ test "comptime values follow constant edits and parameter type changes" {
         .{ wide ++ "const k = 4;\n" ++ calls, 49, 5, 0 },
         .{ wide ++ "const k = 5;\n" ++ calls, 50, 4, 3 },
     });
+}
+
+test "dependent comptime integers specialize by type and both values across edits" {
+    const prefix =
+        \\noinline fn rank(comptime T: type, comptime lhs: T, comptime rhs: T) u8 {
+        \\    if (lhs < rhs) return 1;
+        \\    if (lhs == rhs) return 2;
+        \\    return 3;
+        \\}
+        \\export fn start() u8 {
+        \\    return rank(i1, -1, 0) + rank(i3, -1, 0) + rank(i3, -1, 0) +
+        \\        rank(i3, 0, 0) + rank(i63, -0x4000000000000000, 1) +
+        \\        rank(u3, 7, 0) + rank(i3, -1,
+    ;
+    const equal = prefix ++ " -1); }";
+    const greater = prefix ++ " -4); }";
+    try checkRevisions(&.{
+        .{ equal, 11, 7, 0 },
+        .{ "const moved = 0;\n" ++ equal, 11, 7, 7 },
+        .{ greater, 12, 7, 5 },
+    });
+}
+
+test "dependent comptime integers check the logical range before padding" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const prefix =
+        \\noinline fn check(comptime T: type, comptime a: T, comptime b: T) !void {
+        \\    if (a == b) return error.Same;
+        \\}
+        \\test { try check(
+    ;
+    const suffix = "); }";
+    inline for (.{ "i1, 0, 1", "i3, -5, 0", "i3, 0, 4", "u3, -1, 0", "u3, 0, 8" }) |args| {
+        _ = try s.requestTests("root.zig", &.{});
+        try testing.expectError(error.ArgumentOutOfRange, s.supply(prefix ++ args ++ suffix));
+    }
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectEqual(null, try s.supply(prefix ++ "i1, 0, -1" ++ suffix));
 }
 
 test "forward typed constants but reject runtime values" {

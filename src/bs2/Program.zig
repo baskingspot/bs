@@ -282,8 +282,7 @@ pub fn countType(p: *const Program, ref: Inst.Ref) ?Int {
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) != .int_type) return null;
     const t = p.data(i).int_type;
-    if (t.bit_count < 2 or t.bit_count > 63) return null;
-    if (t.signedness == .signed and t.bit_count % 8 != 0) return null;
+    if (t.bit_count == 0 or t.bit_count > 63) return null;
     return Int.init(t.signedness, t.bit_count) catch unreachable;
 }
 
@@ -1150,7 +1149,7 @@ fn resolveType(p: *const Program, ty: generic.Type, sig: *const Signature) !Scal
                 else => return error.UnsupportedSignature,
             };
             const bits = try Signature.dimension(sig.instance, p, query.params, bin.rhs, 0);
-            if (bits > 64 or (sign == .signed and (bits == 0 or bits % 8 != 0))) return error.UnsupportedSignature;
+            if (bits > 64 or (sign == .signed and bits == 0)) return error.UnsupportedSignature;
             break :blk .{ .integer = try Int.init(sign, @intCast(bits)) };
         },
         .parameter => |i| if (args[i] == .type_arg) args[i].type_arg.scalar() else error.UnsupportedSignature,
@@ -1279,11 +1278,12 @@ pub const Signature = struct {
                 const ty = try arrayInt(instance, p, params, p.data(i).un_node.operand);
                 return if (p.tag(i) == .bit_size_of) ty.bits() else if (ty == zero_bit) 0 else (Scalar{ .integer = ty }).layout().size;
             },
-            .div_exact, .add => {
+            .div_exact, .add, .mul => {
                 const bin = p.storeOperands(i);
                 const lhs = try dimension(instance, p, params, bin.lhs, depth + 1);
                 const rhs = try dimension(instance, p, params, bin.rhs, depth + 1);
                 if (p.tag(i) == .add) return std.math.add(u64, lhs, rhs);
+                if (p.tag(i) == .mul) return std.math.mul(u64, lhs, rhs);
                 if (rhs == 0 or lhs % rhs != 0) return error.UnsupportedSignature;
                 return lhs / rhs;
             },

@@ -165,7 +165,8 @@ const Frame = struct {
                         f.rax = null; // Loading lhs can overwrite a live rhs.
                         try f.use(if (tag == .eq_u8x16) b.rhs.ref else b.rhs, false);
                     },
-                    .copy, .widen, .widen_signed, .narrow_signed, .nonnegative, .float_cast => |ref| try f.use(ref, false),
+                    .copy, .widen, .widen_signed, .nonnegative, .float_cast => |ref| try f.use(ref, false),
+                    .narrow_signed => |n| try f.use(n.operand, false),
                     .narrow => |n| try f.use(n.operand, false),
                 }
                 f.rax = @intCast(i);
@@ -1041,13 +1042,18 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.put(.{ .jcc_rel32 = .{ .condition = .greater_equal, .displacement = 2 } });
                     try e.put(.ud2);
                 },
-                .narrow_signed => |ref| {
+                .narrow_signed => |n| {
                     // The truncated result must sign-extend back to the source bits.
-                    try e.load(ref);
+                    try e.load(n.operand);
                     try e.put(.mov_rcx_rax);
-                    try e.signExtend(v.width);
-                    try e.put(switch (input.values[ref].width) {
-                        .byte => unreachable,
+                    if (n.bits == @backingInt(v.width)) {
+                        try e.signExtend(v.width);
+                    } else {
+                        try e.put(.{ .shl_rax = 64 - n.bits });
+                        try e.put(.{ .sar_rax = 64 - n.bits });
+                    }
+                    try e.put(switch (input.values[n.operand].width) {
+                        .byte => .cmp_al_cl,
                         .word => .cmp_ax_cx,
                         .dword => .cmp_eax_ecx,
                         .qword => .cmp_rax_rcx,

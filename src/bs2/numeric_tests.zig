@@ -243,6 +243,76 @@ test "padded arithmetic checks both logical and carrier overflow before widening
     }
 }
 
+test "signed arithmetic agrees with unbounded products, sums and differences across every padded width" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    for (1..64) |bits| {
+        if (bits == 8 or bits == 16 or bits == 32) continue;
+        var arena = std.heap.ArenaAllocator.init(s.gpa);
+        defer arena.deinit();
+        const source = try arena.allocator().printSentinel(
+            \\export fn calc(a: i64, b: i64, op: u8) i64 {{
+            \\    const x: i{0d} = @intCast(a);
+            \\    const y: i{0d} = @intCast(b);
+            \\    switch (op) {{
+            \\        0 => return x + y, 1 => return x +% y, 2 => return x +| y,
+            \\        3 => return x - y, 4 => return x -% y, 5 => return x -| y,
+            \\        6 => return x * y, 7 => return x *% y, else => return x *| y,
+            \\    }}
+            \\}}
+            \\export fn start() i64 {{ return calc(0, 0, 0); }}
+        , .{bits}, 0);
+        try s.begin(source, "start");
+        const job = (try s.next(arena.allocator())).?;
+        const replay = try job.input.prepareReplay();
+        const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+        const page = if (tests.native) try mapLeaf(job) else null;
+        defer if (tests.native) std.posix.munmap(page);
+        const half = @as(i64, 1) << @intCast(bits - 1);
+        const inputs = [_]i64{ -half, -half + 1, -half >> 1, -1, 0, half >> 1, half - 1 };
+        for (inputs) |a| for (inputs) |b| {
+            const wide: i128 = a;
+            for ([_]i128{ wide + b, wide - b, wide * b }, 0..) |n, i| {
+                const clamped = std.math.clamp(n, -half, half - 1);
+                const wrapped = @mod(n + half, 2 * @as(i128, half)) - half;
+                for ([_]i128{ n, wrapped, clamped }, 0..) |value, mode| {
+                    const op: u8 = @intCast(i * 3 + mode);
+                    const result = replay.execute(&.{ @bitCast(a), @bitCast(b), op }, &.{}, scratch, 32);
+                    if (mode == 0 and n != clamped) {
+                        try testing.expectError(error.Overflow, result);
+                        continue;
+                    }
+                    const expected: i64 = @intCast(value);
+                    try testing.expectEqual(expected, @as(i64, @bitCast(try result)));
+                    if (tests.native) {
+                        const run: *const fn (i64, i64, u8) callconv(.c) i64 = @ptrCast(page.ptr);
+                        try testing.expectEqual(expected, run(a, b, op));
+                    }
+                }
+            }
+        };
+        for ([_]i64{ -half - 1, half }) |bad| try testing.expectError(error.OutOfRange, replay.execute(&.{ @bitCast(bad), 0, 0 }, &.{}, scratch, 32));
+        s.cancel();
+    }
+}
+
+test "signed padded arithmetic checks, wraps and saturates at the logical sign bit" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    inline for (.{ i4, i9, i21, i33, i63 }) |T| {
+        const prefix = "fn f(x: " ++ @typeName(T) ++ ") i64 { return ";
+        const call = std.fmt.comptimePrint("; }} export fn start() i64 {{ return f({d}); }}", .{std.math.minInt(T)});
+        try tests.checkSource(&s, prefix ++ "x - 1" ++ call, "start", error.Overflow);
+        try tests.checkSource(&s, prefix ++ "x -% 1" ++ call, "start", std.math.maxInt(T));
+        try tests.checkSource(&s, prefix ++ "x *| -1" ++ call, "start", std.math.maxInt(T));
+        try tests.checkSource(&s, prefix ++ "x *% 2" ++ call, "start", 0);
+    }
+}
+
 test "padded integers cannot inherit overflow flags or external ABI from their carrier" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -261,10 +331,13 @@ test "padded integers cannot inherit overflow flags or external ABI from their c
     }
     try testing.expectError(error.UnsupportedSignature, s.begin("extern fn f(u21) u32;" ++ call, "start"));
     try testing.expectError(error.UnsupportedSignature, s.begin("extern fn f(i24) u32;" ++ call, "start"));
-    try testing.expectError(error.UnsupportedExpression, s.begin("fn f(x: i32) i24 { return @intCast(x); } export fn start() i32 { return f(1); }", "start"));
+    try tests.checkSource(&s, "fn f(x: i32) i24 { return @intCast(x); } export fn start() i32 { return f(-8388609); }", "start", error.OutOfRange);
+    try testing.expectError(error.UnsupportedSignature, s.begin("extern fn f(i12) callconv(.c) u32;" ++ call, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("export fn f(x: i12) callconv(.c) u32 { return @intCast(x); }" ++ call, "start"));
+    try tests.checkSource(&s, "fn f(x: i3) i3 { return @addWithOverflow(x, 1)[0]; } export fn start() i32 { return f(3); }", "start", 0xfffffffc);
     try testing.expectError(error.UnsupportedSignature, s.begin("export fn f(x: u32) u29 { return @truncate(x); }" ++ call, "start"));
     try testing.expectError(error.UnsupportedSignature, s.begin("fn f(x: u65) u32 { return @truncate(x); }" ++ call, "start"));
-    try testing.expectError(error.UnsupportedSignature, s.begin("fn f(x: i21) u32 { return @intCast(x); }" ++ call, "start"));
+    try tests.checkSource(&s, "fn f(x: i21) u32 { return @intCast(x); }" ++ call, "start", 1);
     try testing.expectError(error.NarrowingReturn, s.begin("fn f(x: u22) u21 { return x; }" ++ call, "start"));
     try testing.expectError(error.ArgumentOutOfRange, s.begin("fn f(x: u21) u32 { return x; } export fn start() u32 { return f(0x200000); }", "start"));
     const trap = try s.compile("fn f(x: u32) u21 { return @intCast(x); } export fn start() u32 { return f(0x200000); }", "start");

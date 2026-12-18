@@ -8,7 +8,7 @@ const tests = @import("tests.zig");
 const Operation = enum { add, sub, mul };
 
 test "both overflow fields agree with wide arithmetic and native Zig Debug" {
-    inline for (.{ u1, u2, u3, u4, u5, u6, u7, u8, i8, u16, i16, u32, i32, u64, i64 }) |T| {
+    inline for (.{ u1, u2, u3, u4, u5, u6, u7, u8, i1, i3, i8, i12, u16, i16, i21, u32, i32, i33, i63, u64, i64 }) |T| {
         inline for (std.enums.values(Operation)) |op| try checkPairs(T, op);
     }
 }
@@ -16,7 +16,8 @@ test "both overflow fields agree with wide arithmetic and native Zig Debug" {
 fn checkPairs(comptime T: type, comptime op: Operation) !void {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    const Abi = if (@bitSizeOf(T) < 8) u8 else T;
+    const Abi = @Int(@typeInfo(T).int.signedness, @sizeOf(T) * 8);
+    const Raw = @Int(.unsigned, @bitSizeOf(Abi));
     try s.begin(comptime std.fmt.comptimePrint(
         \\export fn f(a: {0s}, b: {0s}, flag: u8) {0s} {{
         \\    const x: {2s} = @intCast(a);
@@ -58,11 +59,14 @@ fn checkPairs(comptime T: type, comptime op: Operation) !void {
         const flag: U = @intFromBool(exact < std.math.minInt(T) or exact > std.math.maxInt(T));
         try testing.expectEqual(low, @as(U, @bitCast(native[0])));
         try testing.expectEqual(flag, native[1]);
-        for ([_]U{ low, flag }, 0..) |expected, field| {
-            try testing.expectEqual(expected, try replay.execute(&.{ a, b, field }, &.{}, scratch, 6));
+        const wrapped: T = @bitCast(low);
+        for ([_]Raw{ @bitCast(@as(Abi, wrapped)), flag }, 0..) |expected, field| {
+            const left: Raw = @bitCast(@as(Abi, x));
+            const right: Raw = @bitCast(@as(Abi, y));
+            try testing.expectEqual(expected, try replay.execute(&.{ left, right, field }, &.{}, scratch, 6));
             if (tests.native) {
                 const run: *const fn (Abi, Abi, u8) callconv(.c) Abi = @ptrCast(page.ptr);
-                const actual: @Int(.unsigned, @bitSizeOf(Abi)) = @bitCast(run(x, y, @intCast(field)));
+                const actual: Raw = @bitCast(run(x, y, @intCast(field)));
                 try testing.expectEqual(expected, actual);
             }
         }

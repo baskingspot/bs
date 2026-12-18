@@ -5,6 +5,33 @@ const Session = @import("Session.zig");
 const execute = @import("tests.zig").execute;
 const native = @import("tests.zig").native;
 
+test "signed shifts check logical counts and preserve sign padding in folded and runtime values" {
+    const check = @import("tests.zig").checkSource;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn check(x: i12, n: u4, big: u64) u8 {
+        \\    if (x << n != -2048 or @as(i12, 1) << 11 != -2048) return 1;
+        \\    if (-x >> n != -1 or @as(i12, -2048) >> 11 != -1) return 2;
+        \\    if (@shlExact(-x, n) != -2048 or @shrExact(x << n, n) != -1) return 3;
+        \\    if (x <<| big != 2047 or -x <<| big != -2048) return 4;
+        \\    if (@as(i12, -1) <<| 15 != -2048 or @as(i12, 1) <<| 12 != 2047) return 5;
+        \\    return switch (x) { -2048...15 => 42, else => 6 };
+        \\}
+        \\export fn start() u8 { return check(1, 11, 4294967296); }
+    ;
+    try check(&s, source, "start", 42);
+    const image = try s.compile(source, "start");
+    defer s.gpa.free(image);
+    if (native) try execute(image, .{ .exited = 42 });
+    const prefix = "fn f(x: i12, n: u4) i64 { return ";
+    const call = "; } export fn start() i64 { return f(1, ";
+    try check(&s, prefix ++ "x >> n" ++ call ++ "12); }", "start", error.OutOfBounds);
+    try check(&s, prefix ++ "@shlExact(x,n)" ++ call ++ "11); }", "start", error.Overflow);
+    try check(&s, prefix ++ "@shrExact(x,n)" ++ call ++ "1); }", "start", error.Overflow);
+    try testing.expectError(error.OutOfRange, s.begin("export fn start() i64 { return @as(i12, 1) << 12; }", "start"));
+}
+
 test "exact shifts preserve signed values and saturating shifts inspect the entire count" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
