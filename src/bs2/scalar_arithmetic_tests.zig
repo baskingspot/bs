@@ -1,11 +1,14 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const testing = std.testing;
 
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
 test "root arithmetic replays both imports and recovers the last committed reader" {
-    var s = Session.init(testing.allocator);
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
     defer s.deinit();
     const root =
         \\pub const score = @import("left.zig").base * 3 + @import("right.zig").offset;

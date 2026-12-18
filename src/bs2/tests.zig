@@ -122,7 +122,9 @@ test "record fields, methods and slice strides survive independent layout and bo
         \\    return fold(&a, 2);
         \\}
     ;
-    var s = Session.init(gpa);
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
     defer s.deinit();
     const cases = [_]struct { [:0]const u8, u8, usize }{
         .{ first ++ add ++ body, 42, 0 },
@@ -133,9 +135,9 @@ test "record fields, methods and slice strides survive independent layout and bo
     };
     for (cases) |case| {
         const image = try s.compile(case[0], "main");
-        defer gpa.free(image);
+        defer s.gpa.free(image);
         try testing.expectEqual(case[2], s.committed.?.reused);
-        try compareFresh(gpa, case[0], "main", image);
+        try compareFresh(s.gpa, case[0], "main", image);
         if (native) try execute(image, .{ .exited = case[1] });
     }
 }
@@ -159,7 +161,9 @@ test "one read-only array feeds indexing, iteration and slices across revisions"
         \\}
         \\export fn main() u32 { return total() + rows[0].y + tail(rows[1..]); }
     ;
-    var s = Session.init(gpa);
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
     defer s.deinit();
     const cases = [_]struct { [:0]const u8, u8, usize }{
         .{ auto ++ first ++ body, 27, 0 },
@@ -169,10 +173,10 @@ test "one read-only array feeds indexing, iteration and slices across revisions"
     };
     for (cases) |case| {
         const image = try s.compile(case[0], "main");
-        defer gpa.free(image);
+        defer s.gpa.free(image);
         try testing.expectEqual(1, s.committed.?.data.count());
         try testing.expectEqual(case[2], s.committed.?.reused);
-        try compareFresh(gpa, case[0], "main", image);
+        try compareFresh(s.gpa, case[0], "main", image);
         if (native) try execute(image, .{ .exited = case[1] });
     }
 }
@@ -323,7 +327,9 @@ test "extern prototypes bind calls without demanding a body" {
 }
 
 test "unused declarations keep their names and visibility across demand and replay" {
-    var s = Session.init(gpa);
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
     defer s.deinit();
     const unused = "const lib = @import(\"lib.zig\"); export fn main() u8 { return 2; }";
     const call = "export fn main() u8 { return @import(\"lib.zig\").f(); }";
@@ -351,7 +357,7 @@ test "unused declarations keep their names and visibility across demand and repl
             .{ .path = "root.zig", .bytes = root },
             .{ .path = "lib.zig", .bytes = lib },
         };
-        var fresh = Session.init(gpa);
+        var fresh = Session.init(s.gpa);
         defer fresh.deinit();
         if (failure) |err| {
             try testing.expectError(err, s.beginFiles(&inputs, "main"));
@@ -359,9 +365,9 @@ test "unused declarations keep their names and visibility across demand and repl
             continue;
         }
         const image = try s.compileFiles(&inputs, "main");
-        defer gpa.free(image);
+        defer s.gpa.free(image);
         const clean = try fresh.compileFiles(&inputs, "main");
-        defer gpa.free(clean);
+        defer fresh.gpa.free(clean);
         try testing.expectEqualSlices(u8, clean, image);
         try testing.expectEqual(reused, s.committed.?.reused);
     }
@@ -1363,10 +1369,12 @@ test "allocation failure cannot publish a partial frontend diagnostic" {
             return error.ExpectedDiagnostic;
         }
     };
-    try testing.checkAllAllocationFailures(gpa, Scenario.run, .{ "pub fn leaf(", error.Syntax });
-    try testing.checkAllAllocationFailures(gpa, Scenario.run, .{ "test missing {}", error.Lowering });
-    try testing.checkAllAllocationFailures(gpa, Scenario.run, .{ "export fn leaf() u8 { return 256; }", error.OutOfRange });
-    try testing.checkAllAllocationFailures(gpa, Scenario.run, .{ "const bad = 1; export fn leaf() u8 { return bad.pick(); }", error.ExpectedNamespace });
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ "pub fn leaf(", error.Syntax });
+    try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ "test missing {}", error.Lowering });
+    try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ "export fn leaf() u8 { return 256; }", error.OutOfRange });
+    try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ "const bad = 1; export fn leaf() u8 { return bad.pick(); }", error.ExpectedNamespace });
 }
 
 test "an import edit reparses one file and validates the cached caller" {
@@ -1625,16 +1633,16 @@ test "imports keep equal local names distinct across a transitive edit" {
 
 test "every allocation failure releases the attempt" {
     const Scenario = struct {
-        fn run(allocator: Allocator, base: []const Session.Source, edit: []const Session.Source) !void {
+        fn run(allocator: Allocator, recovery: Allocator, base: []const Session.Source, edit: []const Session.Source) !void {
             var s = Session.init(allocator);
             defer s.deinit();
             const initial = try s.compileFiles(base, "answer");
             defer allocator.free(initial);
             const edited = s.compileFiles(edit, "answer") catch |err| {
                 try testing.expect(s.state == .idle);
-                s.gpa = gpa;
+                s.gpa = recovery;
                 const recovered = try s.compileFiles(base, "answer");
-                defer gpa.free(recovered);
+                defer recovery.free(recovered);
                 try testing.expectEqual(2, s.committed.?.reused);
                 try testing.expectEqualSlices(u8, initial, recovered);
                 return err;
@@ -1644,13 +1652,16 @@ test "every allocation failure releases the attempt" {
     };
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);
+    // Recovery must still reject frees from the failing heap and vice versa.
+    var recovery = std.heap.SafeAllocator.init(std.heap.smp_allocator, .{ .stack_trace_frames = 0, .canary = 0xb52 });
+    defer assert(recovery.deinit() == 0);
     const base = [_]Session.Source{ importing, library("pub fn leaf() u8 { return 10; }") };
     const edit = [_]Session.Source{ importing, library("pub fn leaf() u8 { return 11; }") };
-    try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ &base, &edit });
-    try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ &base, &base });
+    try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ recovery.allocator(), &base, &edit });
+    try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ recovery.allocator(), &base, &base });
     const before = [_]Session.Source{.{ .path = "root.zig", .bytes = revision("", "10") }};
     const after = [_]Session.Source{.{ .path = "root.zig", .bytes = revision("", "11") }};
-    try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ &before, &after });
+    try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ recovery.allocator(), &before, &after });
 }
 
 test "test selection changes the roots even with unchanged files" {

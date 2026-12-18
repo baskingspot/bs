@@ -1,4 +1,5 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const testing = std.testing;
 const gpa = testing.allocator;
 
@@ -15,7 +16,9 @@ fn executable(s: *Session, source: [:0]const u8) ![]u8 {
 }
 
 test "main edits change startup without changing the status of other entries" {
-    var s = Session.init(gpa);
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
     defer s.deinit();
     const other = "export fn other() u8 { return 2; }";
     const edits = [_]struct { [:0]const u8, u8 }{
@@ -31,25 +34,25 @@ test "main edits change startup without changing the status of other entries" {
     };
     for (edits, 0..) |edit, i| {
         const image = try executable(&s, edit[0]);
-        defer gpa.free(image);
+        defer s.gpa.free(image);
         if (i != 0) try testing.expectEqual(1, s.committed.?.reused);
-        var fresh = Session.init(gpa);
+        var fresh = Session.init(s.gpa);
         defer fresh.deinit();
         const clean = try executable(&fresh, edit[0]);
-        defer gpa.free(clean);
+        defer fresh.gpa.free(clean);
         try testing.expectEqualSlices(u8, clean, image);
         if (tests.native) try tests.execute(image, .{ .exited = edit[1] });
     }
     const source = edits[4][0];
     const explicit = try s.compile(source, "other");
-    defer gpa.free(explicit);
+    defer s.gpa.free(explicit);
     if (tests.native) try tests.execute(explicit, .{ .exited = 2 });
     const implicit = try executable(&s, source);
-    defer gpa.free(implicit);
+    defer s.gpa.free(implicit);
     try testing.expectError(error.MissingEntry, s.compile(source, "main"));
     try testing.expectError(error.MissingEntry, s.compile(source, "root.zig:main"));
     const again = try executable(&s, source);
-    defer gpa.free(again);
+    defer s.gpa.free(again);
     try testing.expectEqual(0, s.committed.?.files.parsed);
     try testing.expectEqual(3, s.committed.?.reused);
     try testing.expectEqualSlices(u8, implicit, again);

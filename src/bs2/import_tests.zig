@@ -1,4 +1,5 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const Io = std.Io;
 const testing = std.testing;
 const gpa = testing.allocator;
@@ -126,6 +127,7 @@ test "failed scalar edits point to the leaf, typed alias or argument that reject
 }
 
 test "module-local aliases and same-named siblings rebind across edits and rollback" {
+    const tests = @import("tests.zig");
     const root =
         \\const unused = @import("unused");
         \\export fn answer() u8 { return @import("api").pick() + @import("std").pick(); }
@@ -137,7 +139,9 @@ test "module-local aliases and same-named siblings rebind across edits and rollb
     const sibling = "pub fn pick() u8 { return @import(\"api\").pick(); }";
     const one = "pub fn pick() u8 { return 1; }";
     const two = "pub fn pick() u8 { return 2; }";
-    var retained = Session.init(gpa);
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var retained = Session.init(heap.allocator());
     defer retained.deinit();
     for ([_]struct { []const u8, [:0]const u8, usize }{
         .{ "left", one, 0 }, .{ "left", two, 4 }, .{ "right", one, 4 }, .{ "left", one, 4 },
@@ -154,7 +158,7 @@ test "module-local aliases and same-named siblings rebind across edits and rollb
         try modules.getPtr("main").?.deps.put(a, "unused", if (std.mem.eql(u8, edit[0], "left")) "right" else "left");
         try modules.getPtr("std").?.deps.put(a, "api", edit[0]);
         const expected = if (std.mem.eql(u8, edit[0], "left")) "mod:left:std.zig" else "mod:right:std.zig";
-        var fresh = Session.init(gpa);
+        var fresh = Session.init(retained.gpa);
         defer fresh.deinit();
         var clean: []u8 = undefined;
         for ([_]*Session{ &fresh, &retained }) |s| {
@@ -167,7 +171,7 @@ test "module-local aliases and same-named siblings rebind across edits and rollb
             try testing.expectEqual(null, try s.supply(edit[1]));
             try s.generate();
             const image = try s.finish();
-            defer gpa.free(image);
+            defer s.gpa.free(image);
             if (s == &fresh) clean = try a.dupe(u8, image) else try testing.expectEqualSlices(u8, clean, image);
         }
         try testing.expectEqual(edit[2], retained.committed.?.reused);

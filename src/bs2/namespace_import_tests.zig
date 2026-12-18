@@ -1,7 +1,9 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const testing = std.testing;
 
 const Session = @import("Session.zig");
+const tests = @import("tests.zig");
 
 const root =
     \\const chosen = @import("router.zig").target;
@@ -73,7 +75,9 @@ test "namespace discards follow only selected tests and rebind aliases on replay
     const b = "pub const target = @import(\"b.zig\"); test \"keep\" {}";
     const scalar = "pub const target: u8 = 7; test \"keep\" {}";
     const Edit = struct { router: [:0]const u8, filters: []const []const u8, reused: usize };
-    var s = Session.init(testing.allocator);
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
     defer s.deinit();
     for ([_]Edit{
         .{ .router = a, .filters = &.{}, .reused = 0 },

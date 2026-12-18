@@ -1,4 +1,5 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const print = std.debug.print;
 const testing = std.testing;
 
@@ -95,7 +96,9 @@ test "each branch reads only its incoming value" {
         .update = "x += 2;",
         .copy = "x = x;",
     });
-    var s = Session.init(testing.allocator);
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
     defer s.deinit();
     for ([_]?u8{ null, 6 }) |input| {
         for (std.enums.values(Action)) |left| for (std.enums.values(Action)) |right| {
