@@ -6,6 +6,49 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "labeled comptime exits preserve effects and select only the reached value" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn twice(x: u8) u8 { return x * 2; }
+        \\export fn start() u8 {
+        \\    const T = comptime ty: { break :ty @Int(.unsigned, 8); };
+        \\    const n = comptime value: {
+        \\        var x: u8 = 7;
+        \\        x += 4;
+        \\        break :value twice(x);
+        \\    };
+        \\    const v = comptime empty: { if (false) break :empty 91; };
+        \\    const k = comptime early: { if (true) break :early 3; };
+        \\    if (T == u8 and v == {}) return n + k;
+        \\    return 0;
+        \\}
+    , "start", 25);
+    const guarded = "export fn start() u8 { const n = comptime b: { if (";
+    const tail = ") break :b 17; if (true) @compileError(\"reached\"); break :b 29; }; return n; }";
+    try testing.expectError(error.ComptimeError, s.begin(guarded ++ "false" ++ tail, "start"));
+    try tests.checkSource(&s, guarded ++ "true" ++ tail, "start", 17);
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\export fn start() u8 {
+        \\    const n = comptime b: { defer unreachable; break :b 7; };
+        \\    return n;
+        \\}
+    , "start"));
+}
+
+test "labeled comptime array survives the interpreter frame" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn make(comptime T: type) [3]T { return .{ 1, 513, 7 }; }
+        \\fn get(comptime T: type, index: usize) T {
+        \\    const table = comptime b: { break :b make(T); };
+        \\    return table[index];
+        \\}
+        \\export fn start() u16 { return get(u16, 1); }
+    , "start", 513);
+}
+
 test "comptime overflow after a nested call reports the logical operands' result at the operator" {
     var s = Session.init(gpa);
     defer s.deinit();

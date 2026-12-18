@@ -19,6 +19,7 @@ scratch: Keys,
 cursors: Keys,
 locals: usize,
 has_return: bool,
+has_continue: bool,
 local_break: bool,
 outer_break: bool,
 copy_input: bool,
@@ -99,6 +100,7 @@ fn summarize(input: Input, updates: Body, bindings: anytype) !LoopWrites {
         .cursors = .{},
         .locals = 0,
         .has_return = false,
+        .has_continue = false,
         .local_break = false,
         .outer_break = false,
         .copy_input = false,
@@ -117,8 +119,10 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
     for (updates.parts) |part| for (part) |inst| switch (p.tag(inst)) {
         .dbg_var_ptr, .alloc_comptime_mut => w.locals += 1,
         .@"try", .try_ptr, .ret_node, .ret_err_value, .condbr, .switch_block_err_union => w.has_return = true,
-        .@"break" => if (try p.breakTarget(inst) == updates.block) {
-            has_break = true;
+        .@"break" => {
+            const target = try p.breakTarget(inst);
+            if (target == updates.block) has_break = true;
+            if (target == updates.continue_block) w.has_continue = true;
         },
         inline .call, .field_call => |tag| {
             if (tag == .field_call) bindings.loopReceiver(inst);
@@ -154,6 +158,7 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
             else
                 continue;
             if (loop.outer_target == updates.block) has_break = true;
+            if (loop.outer_target == updates.continue_block) w.has_continue = true;
             _ = try w.walk(input, .loop(loop), bindings, depth + 1);
             if (loop.exhaustion.len != 0) {
                 var handler = Body.loop(loop);
@@ -208,7 +213,7 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
                     w.outer_break = true;
                     continue;
                 }
-                if (target == updates.block) has_break = true else if (target != updates.continue_block) return error.UnsupportedBody;
+                if (target == updates.block) has_break = true else if (target == updates.continue_block) w.has_continue = true else return error.UnsupportedBody;
                 continue;
             } else {
                 const cond = try p.conditional(inst);

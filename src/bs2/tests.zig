@@ -2709,6 +2709,53 @@ test "a stream can stop on EOF or a failed write without a loop-carried local" {
     try testing.expectError(error.BudgetExceeded, pump.execute(&.{}, &stream, &scratch, 8));
 }
 
+test "while tails return only on entry and skip the step" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try s.begin(
+        \\export fn start() u8 { return pick(5); }
+        \\extern fn step() u8;
+        \\export fn pick(n: u8) u8 {
+        \\    var i = n;
+        \\    while (i != 0) : (i = step()) {
+        \\        if (i == 1) return 29;
+        \\        if (i == 2) continue;
+        \\        return i + 7;
+        \\    }
+        \\    return 41;
+        \\}
+    , "start");
+    const pick = try s.state.building.units.get("pick").?.state.ready.prepareReplay();
+    var scratch: [32]u64 = undefined;
+    try testing.expectEqual(41, try pick.execute(&.{0}, &.{}, &scratch, 32));
+    try testing.expectEqual(29, try pick.execute(&.{1}, &.{}, &scratch, 32));
+    try testing.expectEqual(13, try pick.execute(&.{2}, &.{.{ .arguments = &.{}, .result = 6 }}, &scratch, 64));
+    try testing.expectEqual(12, try pick.execute(&.{5}, &.{}, &scratch, 32));
+}
+
+test "while tail compile errors report only the selected arm" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try testing.expectError(error.ComptimeError, s.begin(
+        \\export fn start() u8 {
+        \\    while (false) { @compileError("dead"); }
+        \\    while (true) { if (true) break; @compileError("after break"); }
+        \\    if (comptime probe(false) != 17) return 0;
+        \\    while (true) { @compileError("live"); }
+        \\}
+        \\fn probe(fail: bool) u8 {
+        \\    while (fail) { @compileError("not entered"); }
+        \\    return 17;
+        \\}
+    , "start"));
+    try testing.expectEqualStrings("live", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(5, s.diagnostic.?.location.line);
+}
+
 test "while without mutable locals selects a scalar exit and types earlier literals" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);

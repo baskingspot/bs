@@ -168,35 +168,74 @@ pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.I
         },
         else => return error.UnsupportedBody,
     };
-    // A labeled break can carry the enclosing call's result location.
-    // The caller coerces the evaluated argument, outside this block.
-    if (!mask and tags[@backingInt(root)] == .as_node) {
+    return root;
+}
+
+/// A labeled break can carry the enclosing call's result location.
+/// The caller coerces the evaluated argument, outside this block.
+pub fn breakOperand(zir: Zir, body: []const Inst.Index) Inst.Ref {
+    const operand = zir.instructions.items(.data)[@backingInt(body[body.len - 1])].@"break".operand;
+    const root = operand.toIndex() orelse return operand;
+    const tags = zir.instructions.items(.tag);
+    if (tags[@backingInt(root)] == .as_node) {
         const cast = zir.extraData(Inst.As, zir.instructions.items(.data)[@backingInt(root)].pl_node.payload_index).data;
         if (cast.dest_type.toIndex()) |dest| {
             const tag = tags[@backingInt(dest)];
             if ((tag == .call or tag == .field_call) and std.mem.findScalar(Inst.Index, body, dest) == null)
-                return cast.operand.toIndex() orelse return error.UnsupportedBody;
+                return cast.operand;
         }
     }
-    return root;
+    return operand;
+}
+
+pub const ValueBlock = struct {
+    statements: []const Ast.Node.Index,
+    body: []const Inst.Index,
+    fallback: Inst.Ref,
+};
+
+/// AstGen uses the labeled block itself as the comptime scope. Only an
+/// explicit final break consumes a source statement; fallthrough adds void.
+pub fn valueBlock(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, buf: *[2]Ast.Node.Index) error{UnsupportedBody}!ValueBlock {
+    const nodes = tree.blockStatements(buf, node) orelse return error.UnsupportedBody;
+    if (nodes.len == 0 or !tree.isTokenPrecededByTags(tree.nodeMainToken(node), &.{ .identifier, .colon })) return error.UnsupportedBody;
+    const explicit = tree.nodeTag(nodes[nodes.len - 1]) == .@"break";
+    const body = try checkedBody(tree, zir, node, block, tree.nodeMainToken(node) - 2);
+    const fallback = breakOperand(zir, body);
+    if (!explicit and fallback != .void_value) return error.UnsupportedBody;
+    return .{ .statements = nodes[0 .. nodes.len - @intFromBool(explicit)], .body = body[0 .. body.len - 1], .fallback = fallback };
 }
 
 pub fn blockBody(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index) error{UnsupportedBody}![]const Inst.Index {
+    const body = try checkedBody(tree, zir, node, block, null);
+    if (zir.instructions.items(.data)[@backingInt(body[body.len - 1])].@"break".operand != .void_value) return error.UnsupportedBody;
+    return body[0 .. body.len - 1];
+}
+
+fn checkedBody(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, label: ?Ast.TokenIndex) error{UnsupportedBody}![]const Inst.Index {
     const inst = zir.instructions.get(@backingInt(block));
     if (tree.language != .zig_0_17 or inst.tag != .block_comptime) return error.UnsupportedBody;
     const extra = zir.extraData(Inst.BlockComptime, inst.data.pl_node.payload_index);
     const body = zir.bodySlice(extra.end, extra.data.body_len);
     if (extra.data.reason != .comptime_keyword or body.len == 0) return error.UnsupportedBody;
     const end = zir.instructions.get(@backingInt(body[body.len - 1]));
-    if (end.tag != .break_inline or end.data.@"break".operand != .void_value or
+    if (end.tag != .break_inline or
         zir.extraData(Inst.Break, end.data.@"break".payload_index).data.block_inst != block) return error.UnsupportedBody;
     // Even a folded guard or an expression buried in an argument must
     // never transfer control out of the isolated wrapper.
     for (tree.firstToken(node)..tree.lastToken(node)) |token| switch (tree.tokenTag(@intCast(token))) {
-        .keyword_return, .keyword_break, .keyword_continue, .keyword_defer, .keyword_errdefer => return error.UnsupportedBody,
+        .keyword_break => {
+            const name = label orelse return error.UnsupportedBody;
+            const colon: Ast.TokenIndex = @intCast(token + 1);
+            if (tree.tokenTag(colon) != .colon or !std.mem.eql(u8, tree.tokenSlice(colon + 1), tree.tokenSlice(name))) return error.UnsupportedBody;
+        },
+        // Statement wrappers reserve their result for a try failure site.
+        // A value wrapper has no such status channel.
+        .keyword_try => if (label != null) return error.UnsupportedBody,
+        .keyword_return, .keyword_continue, .keyword_defer, .keyword_errdefer => return error.UnsupportedBody,
         else => {},
     };
-    return body[0 .. body.len - 1];
+    return body;
 }
 
 pub fn tryCall(tree: Ast, zir: Zir, stmt: Ast.Node.Index, i: Inst.Index) error{UnsupportedBody}!Inst.Index {

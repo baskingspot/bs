@@ -5273,10 +5273,16 @@ pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, basel
     const tail = try iteration.terminalExit(p.tree, p.zir, stmts, parts[0], i, cond.yes[0], produces_value);
     if (parts[0].len == 0) return error.UnsupportedBody;
     const last = parts[0][parts[0].len - 1];
-    if (tail.statements.len == stmts.len and p.tag(last) != .compile_error and (try p.exitTarget(last, exit_tag) != cond.yes[0] or p.data(last).@"break".operand != .void_value)) return error.UnsupportedBody;
+    const terminates = p.tag(last) == .ret_node or p.tag(last) == .compile_error;
+    if (terminates) {
+        if (stmts.len == 0 or p.data(last).un_node.src_node.toAbsolute(baseline) != iteration.ungroup(p.tree, stmts[stmts.len - 1])) return error.UnsupportedBody;
+    } else if (tail.statements.len == stmts.len) {
+        if (try p.exitTarget(last, exit_tag) != cond.yes[0] or p.data(last).@"break".operand != .void_value) return error.UnsupportedBody;
+    }
     if (unroll and produces_value) return error.UnsupportedBody;
     const scope: iteration.Scope = if (unroll) .{ .inline_body = baseline } else .{ .runtime_body = baseline };
-    try iteration.validateStatements(p.tree, p.zir, parts[0], tail.statements, scope);
+    const skip = @intFromBool(terminates);
+    try iteration.validateStatements(p.tree, p.zir, parts[0][0 .. parts[0].len - skip], tail.statements[0 .. tail.statements.len - skip], scope);
     const step_block = if (cont) |step| p.tree.blockStatements(&buf, step) else null;
     if (step_block != null) {
         // AstGen keeps a runtime scope around the step, but emits its

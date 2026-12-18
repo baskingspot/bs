@@ -1276,17 +1276,30 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
         try s.namespaces.appendSlice(s.arena, parent.namespaces.items);
     }
     var buf: [2]Ast.Node.Index = undefined;
+    var block_value: ?Local = null;
     switch (p.tag(root)) {
         .declaration => {
             const decl = try comptime_call.decodeDeclaration(p.tree, p.zir, root, &buf);
             result.* = .{ .direct = .{ .word = .plain_void } };
             return s.wrapBlock(decl.statements, decl.body);
         },
-        .block_comptime => {
+        .block_comptime => block: {
             const node = p.data(root).pl_node.src_node.toAbsolute(s.baseline);
+            result.* = .{ .direct = .{ .word = .plain_void } };
+            if (p.tree.blockStatements(&buf, node) != null) {
+                const plan = try comptime_call.valueBlock(p.tree, p.zir, node, root, &buf);
+                s.value_block = root;
+                defer s.value_block = null;
+                // A taken break binds the block. A trap also ends the path,
+                // but the interpreter must run it to report the failure.
+                block_value = if (try s.wrapStatements(plan.statements, plan.body, 0))
+                    s.locals.get(root.toRef()) orelse return s.finish(.qword)
+                else
+                    try s.infer(plan.fallback, 0, null);
+                break :block;
+            }
             const body = try comptime_call.blockBody(p.tree, p.zir, node, root);
             const statements = p.tree.blockStatements(&buf, p.tree.nodeData(node).node) orelse return error.UnsupportedBody;
-            result.* = .{ .direct = .{ .word = .plain_void } };
             return s.wrapBlock(statements, body);
         },
         .field_call, .block => |tag| receiver: {
@@ -1315,10 +1328,14 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
     else if (error_flow.isCall(p.tag(root)))
         try s.callResult(root, 0, .{ .names = parent.error_names })
     else blk: {
-        const value = if (enum_field)
+        const value = block_value orelse if (enum_field)
             try s.infer(p.data(root).@"break".operand, 0, null)
         else if (initializer) try s.initializerValue(root) else try s.infer(root.toRef(), 0, null);
-        if (initializer and value == .sequence) {
+        if (block_value != null and value == .void_value) {
+            try s.endReturn(try s.coerce(.{ .literal = 0 }, usize_type));
+            return s.finish(.qword);
+        }
+        if ((initializer or block_value != null) and value == .sequence) {
             const seq = value.sequence;
             if (!seq.array or seq.sentinel != null or seq.elem != .scalar or seq.elem.scalar != .integer) return error.UnsupportedExpression;
             const size = (try seq.elem.layout().array(try seq.fixedLen(s))).size;
@@ -1327,7 +1344,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
             try s.endReturn(seq.ptr);
             return s.finish(.qword);
         }
-        if (enum_field and value == .type_value) break :blk .{ .type_value = value.type_value };
+        if ((enum_field or block_value != null) and value == .type_value) break :blk .{ .type_value = value.type_value };
         if (value == .null_value) break :blk .null_value;
         if (value == .float_literal) break :blk .{ .float_literal = value.float_literal };
         if (value == .extended_float) break :blk .{ .extended_float = value.extended_float };
@@ -3170,6 +3187,12 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 if (store != null or count >= statements.len or statements[count] != node.toAbsolute(s.baseline)) return unsupported;
                 count += 1;
                 continue;
+            },
+            .ret_node => {
+                if (label == null or label.?.continue_block == null) continue;
+                if (index + 1 != body.len or count + 1 != statements.len or p.tree.nodeTag(ungroup(p.tree, statements[count])) != .@"return") return unsupported;
+                try s.lowerReturn(inst, result);
+                return true;
             },
             .compile_error => {
                 try s.endCompileError(inst);
@@ -6038,7 +6061,8 @@ fn comptimeResult(s: *Sema, i: Inst.Index) !CallResult {
     const p = &s.file.program;
     const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
     var unwrapped: ?Ast.Node.Index = null;
-    const root = if (p.tag(i) != .block_comptime) i else try comptime_call.scalarExpression(p.tree, p.zir, node, i) orelse blk: {
+    var buf: [2]Ast.Node.Index = undefined;
+    const root = if (p.tag(i) != .block_comptime or p.tree.blockStatements(&buf, node) != null) i else try comptime_call.scalarExpression(p.tree, p.zir, node, i) orelse blk: {
         const call = try s.comptimeCall(node, i);
         if (call.propagation != .none) return error.UnsupportedExpression;
         unwrapped = call.unwrap;
@@ -6069,6 +6093,12 @@ fn comptimeResult(s: *Sema, i: Inst.Index) !CallResult {
     if (value.result == .literal) return .{ .literal = value.result.literal };
     if (value.result == .float_literal) return .{ .float_literal = value.result.float_literal };
     if (value.result == .extended_float) return .{ .extended_float = value.result.extended_float };
+    if (value.result == .array) {
+        const a = value.result.array;
+        const elem: Program.Scalar = .{ .integer = a.lane };
+        const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = a.bytes, .alignment = elem.layout().alignment, .slots = &.{} } }));
+        return .{ .emitted = .{ .ty = .{ .array = .{ .elem = elem, .len = @intCast(a.bytes.len / elem.layout().size) } }, .value = ptr } };
+    }
     if (value.result == .record) {
         const output = value.result.record;
         return .{ .emitted = .{ .ty = .{ .record = output.ty }, .value = try s.materializeRecord(output), .frozen = output } };
@@ -6198,6 +6228,13 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
     if (value == .float_literal) return .{ .float_literal = value.float_literal };
     if (value == .extended_float) return .{ .extended_float = value.extended_float };
     if (value == .optional_literal) return .{ .optional_literal = value.optional_literal };
+    if (value.emitted.ty == .plain_void) return .void_value;
+    if (value.emitted.ty == .array) return .{ .sequence = .{
+        .elem = .{ .scalar = value.emitted.ty.array.elem },
+        .ptr = value.emitted.value,
+        .len = try s.coerce(.{ .literal = value.emitted.ty.array.len }, usize_type),
+        .array = true,
+    } };
     if (value.emitted.ty == .record) return .{ .record = value.emitted.recordValue() };
     if (value.emitted.ty != .scalar) return error.TypeMismatch;
     return Local.typed(value.emitted.ty.scalar, value.emitted.value);
@@ -16878,6 +16915,9 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         index = try s.coerce(.{ .literal = 0 }, usize_type);
         carried[0] = &index;
         len = 1;
+    } else if (updates.condition_ref == .bool_false and value == null) {
+        if (handler) |node| return s.selectedStatements(block, node, updates.exhaustion, result, 0);
+        return false;
     } else if (p.tag(block) == .block_inline or s.folded_return != null or
         (value == null and handler == null and transfer == null and s.writesComptimeInteger(updates)))
     {
@@ -16886,11 +16926,6 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         const terminal = iteration.loopExit(p.tree, body) != null;
         return s.unrollLoop(updates, result, body[0 .. body.len - @intFromBool(terminal)], loop.cont_expr.unwrap(), null);
     }
-    s.runtime_depth += 1;
-    defer s.runtime_depth -= 1;
-    const outer_loop = s.in_loop;
-    s.in_loop = true;
-    defer s.in_loop = outer_loop;
     const parts = updates.parts;
     const condition_ref = updates.condition_ref;
     const always = condition_ref == .bool_true;
@@ -16903,6 +16938,32 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         if (err == error.TooManyLoopValues) s.reason = .{ .loop_limit = carried.len };
         return err;
     };
+    const statements = if (each) |e| e.statements else stmts: {
+        const expr = p.tree.fullWhile(stmt).?.ast.then_expr;
+        break :stmts p.tree.blockStatements(&buf, expr) orelse &.{expr};
+    };
+    if (each == null) {
+        const last = p.tag(parts[0][parts[0].len - 1]);
+        ends_return = last == .ret_node;
+        // Without an earlier loop transfer a terminating body is a guard.
+        // Let the condition select it, including during interpretation.
+        if ((ends_return or last == .compile_error) and !writes.local_break and !writes.has_continue and updates.poll == null and candidate == null) {
+            const edge = try s.conditionBranch(block, condition_ref, 0);
+            if (edge == .runtime) {
+                s.runtime_depth += 1;
+                defer s.runtime_depth -= 1;
+                if (try s.lowerArm(block, .{ .statements = statements }, parts[0], result, 0, null) != null) return error.UnsupportedBody;
+                try s.afterGuard(edge.runtime);
+            } else if (edge.known) return s.lowerStatements(statements, parts[0], result, 1);
+            if (handler) |node| return s.selectedStatements(block, node, updates.exhaustion, result, 0);
+            return false;
+        }
+    }
+    s.runtime_depth += 1;
+    defer s.runtime_depth -= 1;
+    const outer_loop = s.in_loop;
+    s.in_loop = true;
+    defer s.in_loop = outer_loop;
     // A by-value array load precedes every iteration, including writes
     // to elements whose payloads have not been captured yet.
     if (writes.copy_input) {
@@ -17003,10 +17064,6 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     const outer_snapshot = s.snapshot_loop;
     s.snapshot_loop = outer_snapshot or captures.snapshot != .none;
     defer s.snapshot_loop = outer_snapshot;
-    const statements = if (each) |e| e.statements else stmts: {
-        const expr = p.tree.fullWhile(stmt).?.ast.then_expr;
-        break :stmts p.tree.blockStatements(&buf, expr) orelse &.{expr};
-    };
     // A return leaves every scope. A back edge leaves only the current
     // iteration, after reading any break value and before running the step.
     const base = s.deferred.items.len;
@@ -17894,6 +17951,12 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
     if (body.len == 0) return error.UnsupportedBody;
     const last = body[body.len - 1];
     const target = ungroup(p.tree, syntax);
+    if (result == null and s.value_block != null and p.tree.nodeTag(target) == .@"break") {
+        const owner = s.value_block.?;
+        if (try p.exitTarget(last, .break_inline) != owner) return error.UnsupportedBody;
+        try s.bindConst(owner.toRef(), try s.infer(comptime_call.breakOperand(p.zir, body), depth + 1, null));
+        return true;
+    }
     if (s.switch_loop) |loop| {
         if (block == loop.owner or p.tag(last) == .switch_continue or
             (p.tag(last) == .@"break" and try p.breakTarget(last) == loop.owner))
