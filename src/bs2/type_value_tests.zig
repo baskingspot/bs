@@ -2574,6 +2574,39 @@ test "switch assignment selects the previous union tag in both directions" {
     , "start", 7);
 }
 
+test "inline union field keeps its tag beside a defaulted record field" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\export fn start() u8 {
+        \\    const Value = struct {
+        \\        ref: u32 = 2,
+        \\        kind: union(enum) { None: usize, Bool: bool },
+        \\    };
+        \\    var v = Value{ .kind = .{ .Bool = true } };
+        \\    _ = &v;
+        \\    if (v.ref != 2 or !v.kind.Bool) return 1;
+        \\    return @sizeOf(Value);
+        \\}
+    , "start", 24);
+}
+
+test "inline union field copies an underaligned payload at runtime and comptime" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\fn read() u8 {
+        \\    const T = struct { a: u8, b: union { c: u16 align(1) } };
+        \\    const init: T = .{ .a = 7, .b = .{ .c = 0x1234 } };
+        \\    var t: T = init;
+        \\    _ = &t;
+        \\    if (t.a != 7 or t.b.c != 0x1234) return 0;
+        \\    return @sizeOf(T);
+        \\}
+        \\export fn start() u8 { return read() + comptime read(); }
+    , "start", 6);
+}
+
 test "local union results and record replacements keep the nested tag" {
     var session = Session.init(gpa);
     defer session.deinit();

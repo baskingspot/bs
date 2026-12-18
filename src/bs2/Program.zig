@@ -529,6 +529,22 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
     if (p.tag(inst) == .extended) switch (p.data(inst).extended.opcode) {
         .enum_decl => return p.enumField("", inst),
         .struct_decl => return .{ .record = try p.namedRecord("", inst) orelse return error.UnsupportedSignature },
+        .union_decl => {
+            const decl = p.zir.getUnionDecl(inst);
+            if (decl.kind == .tagged_enum) return .{ .tagged = try p.taggedField("", inst) };
+            if (decl.kind != .auto or decl.field_names.len != 1) return error.UnsupportedSignature;
+            var it = decl.iterateFields();
+            const field = it.next().?;
+            const body = field.type_body orelse return error.UnsupportedSignature;
+            if (body.len != 1 or field.value_body != null) return error.UnsupportedSignature;
+            const ty = try p.result(body);
+            var layout = (try Scalar.fromElementRef(ty)).layout();
+            if (field.align_body) |alignment| {
+                const a = try pointer.byteAlignment(try p.integer(try p.scalarBody(alignment)));
+                layout.alignment = @intCast(a.toByteUnits());
+            }
+            return p.singleVariant(arena, inst, p.zir.nullTerminatedString(field.name), ty, layout);
+        },
         .closure_get => {
             if (prefix.len != 0 and f.default_body == null) {
                 const slot = p.data(inst).extended.small;
@@ -597,6 +613,23 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
         return resolver.namedField(arena, f);
     const owner = try p.enumDecl(f.ty);
     return p.enumField(owner.name, owner.inst);
+}
+
+fn singleVariant(p: *const Program, arena: Allocator, inst: Inst.Index, name: []const u8, ty: Inst.Ref, payload: Layout) !Record.FieldType {
+    const variants = try arena.alloc(Record.Tagged.Variant, 1);
+    variants[0] = .{ .name = name, .ty = ty };
+    const tagged = try arena.create(Record.Tagged);
+    tagged.* = .{
+        .captured = false,
+        .file = p.file_path,
+        .inst = inst,
+        .name = "",
+        .variants = variants,
+        .has_slice = false,
+        .tag_offset = null,
+        .layout = (try Layout.unionStorage(payload, null)).layout,
+    };
+    return .{ .tagged = tagged };
 }
 
 pub fn taggedField(p: *const Program, name: []const u8, inst: Inst.Index) !*const Record.Tagged {
@@ -895,8 +928,9 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         }
         // Unlike scalar defaults, nested literals have no separate replay read.
         if (ty == .record and f.default_body != null and f.default_body.?.len > 2) observe_source = true;
-        // An inline enum has no declaration of its own to observe on replay.
+        // Inline enums and unions have no declaration of their own to observe on replay.
         if (ty == .tag and ty.tag.name.len == 0) observe_source = true;
+        if (ty == .tagged and ty.tagged.name.len == 0) observe_source = true;
         if (context != null and f.default_body != null and ty != .scalar and ty != .array and ty != .optional_many and ty != .record) return null;
         if (f.fixed and ty != .scalar and ty != .array and ty != .record and ty != .callback) return null;
         if (f.fixed and ty == .array) observe_source = true;
@@ -3734,20 +3768,7 @@ pub const Factory = struct {
                 var child: Factory = .init(f.origin, owner, &.{}, &.{});
                 child.parent = f;
                 const ty = try child.typeCapture(p, variant.payload.toIndex() orelse return error.UnsupportedSignature) orelse return error.UnsupportedSignature;
-                const variants = try arena.alloc(Record.Tagged.Variant, 1);
-                variants[0] = .{ .name = variant.name, .ty = ty };
-                const tagged = try arena.create(Record.Tagged);
-                tagged.* = .{
-                    .captured = false,
-                    .file = p.file_path,
-                    .inst = owner,
-                    .name = "",
-                    .variants = variants,
-                    .has_slice = false,
-                    .tag_offset = null,
-                    .layout = (try Scalar.fromRef(ty)).layout(),
-                };
-                return .{ .tagged = tagged };
+                return p.singleVariant(arena, owner, variant.name, ty, (try Scalar.fromRef(ty)).layout());
             }
             if (generic.captureSlot(p.zir, body[0])) |slot| {
                 const arg = try f.capture(p, slot);
