@@ -769,7 +769,7 @@ const Reader = struct {
                 const payload = r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index;
                 if (r.zir.extraData(Inst.FieldCall, payload).data.flags.ensure_result_used) return error.UnsupportedExpression;
             },
-            .bool_br_and, .bool_br_or, .reify_int, .vector_type, .reduce => |tag| {
+            .bool_br_and, .bool_br_or, .reify_int, .vector_type, .reduce, .splat => |tag| {
                 if (tag == .vector_type) {
                     const bin = r.zir.extraData(Inst.Bin, r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index).data;
                     try r.vectorOperand(bin.lhs);
@@ -822,6 +822,7 @@ const Reader = struct {
                 const result_inst = value.toIndex() orelse return error.UnsupportedExpression;
                 if (r.zir.instructions.items(.tag)[@backingInt(result_inst)] != .array_init) return error.UnsupportedExpression;
             },
+            .splat_op_result_ty => {},
             .@"try", .switch_block, .array_init => if (value != i.toRef()) return error.UnsupportedExpression,
             .extended => {
                 const ext = r.zir.instructions.items(.data)[@backingInt(i)].extended;
@@ -839,6 +840,7 @@ const Reader = struct {
                 }
             },
             .block_comptime => {
+                if (value == i.toRef()) continue;
                 // The consuming builtin must evaluate this type operand.
                 var consumer = next;
                 while (consumer < body.len - 1) : (consumer += 1) {

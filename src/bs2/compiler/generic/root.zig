@@ -228,9 +228,7 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
                     .enum_decl => break :blk .{ .enum_decl = body[0] },
                     else => {},
                 };
-                const ty = try typeBody(zir, param, body, params[0..i]);
-                if (ty == .type_call and inst.tag != .param_comptime) return error.UnsupportedSignature;
-                break :blk ty;
+                break :blk try typeBody(zir, param, body, params[0..i]);
             },
             else => return error.UnsupportedSignature,
         };

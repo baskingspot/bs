@@ -7,6 +7,32 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "selected enum arm evaluates locals before breaking to the enclosing type switch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum { add, sub, invalid };
+        \\fn choose(x: u8, comptime mode: Mode) u8 {
+        \\    const y = done: switch (@typeInfo(@TypeOf(x))) {
+        \\        .int => switch (mode) {
+        \\            .add, .sub => {
+        \\                const n = x + 2;
+        \\                break :done switch (mode) {
+        \\                    .add => n + 1,
+        \\                    .sub => n - 1,
+        \\                    .invalid => comptime unreachable,
+        \\                };
+        \\            },
+        \\            .invalid => unreachable,
+        \\        },
+        \\        else => x,
+        \\    };
+        \\    return y;
+        \\}
+        \\export fn start() u8 { return choose(20, .add) + choose(18, .sub); }
+    , "start", 42);
+}
+
 test "packed switch labels compare all bits across signed union views" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

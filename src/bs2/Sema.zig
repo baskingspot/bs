@@ -3873,6 +3873,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             .inline_vector => |v| switch (v) {
                 .small => |lanes| .{ .int_vector = lanes },
                 .boolean => |lanes| .{ .bool_lanes = lanes },
+                .float => |lanes| .{ .float_vector = lanes.refs },
                 .wide => |lanes| .{ .wide_vector = lanes },
                 .array => |a| .{ .pair_array = a },
             },
@@ -3982,11 +3983,15 @@ const LabelTail = struct {
 };
 
 fn valueBlock(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, result: Program.Result, depth: u32) !?Local {
+    return s.valueBody(inst, statements, s.file.program.blockBody(inst), result, depth);
+}
+
+fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) !?Local {
     if (s.deferred.items.len != 0) return error.UnsupportedBody;
     const outer = s.value_block;
     defer s.value_block = outer;
     s.value_block = inst;
-    if (!try s.lowerStatements(statements, s.file.program.blockBody(inst), result, depth + 1)) return error.UnsupportedBody;
+    if (!try s.lowerStatements(statements, body, result, depth + 1)) return error.UnsupportedBody;
     // A return exits the function. Only a break targeting this block binds a value.
     return s.locals.get(inst.toRef());
 }
@@ -8927,6 +8932,7 @@ const NamedParams = struct {
             .inline_vector => |v| switch (v) {
                 .small => |x| integerVectorType(@intCast(x.refs.len), x.lane),
                 .boolean => |x| .{ .type_value = try vectorTypeValue(@intCast(x.len), .boolean) },
+                .float => |x| .{ .type_value = try vectorTypeValue(@intCast(x.refs.len), .{ .float = x.width }) },
                 .wide => |x| integerVectorType(x.len, x.lanes[0].ty),
                 .array => |a| .{ .pair_array_type = .{ .len = @intCast(a.lanes.len), .lane = a.lane } },
             },
@@ -9008,6 +9014,7 @@ const NamedParams = struct {
 
     fn valueResult(ty: Program.TypeValue) !Program.Result {
         if (ty == .layout_int and ty.layout_int.bits() > 64) return .{ .wide = ty.layout_int };
+        if (ty.extendedFloat()) return .{ .extended = ty.ref };
         return .{ .scalar = try ty.scalar() };
     }
 
@@ -11589,8 +11596,25 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             }
             if (tag == .bitcast and target == .vector) {
                 const v = target.vector;
-                const lane = try vectorScalar(v);
                 const input = try s.bitCastInput(cast.rhs, depth + 1);
+                if (v.lane == .layout_int and (input == .vector_arg or input == .indirect_vector)) {
+                    const src = if (input == .vector_arg) input.vector_arg.ty else input.indirect_vector.ty;
+                    if (src.len != v.len or src.lane != .layout_int or src.lane.layout_int.bits() != v.lane.layout_int.bits()) return error.InvalidBitCast;
+                    if (input == .vector_arg) {
+                        const lanes = try s.arena.alloc(Number, v.len);
+                        for (lanes, input.vector_arg.lanes) |*out, n| out.* = try n.truncated(s.arena, v.lane.layout_int);
+                        return .{ .vector_arg = .{ .ty = v, .lanes = lanes } };
+                    }
+                    // Multiword slots have zero padding for either signedness.
+                    if (!v.lane.layout_int.isWordPair()) return .{ .indirect_vector = .{ .ty = v, .ptr = input.indirect_vector.ptr } };
+                    const out = try IndirectVector.init(s, v);
+                    for (0..v.len) |j| {
+                        const lane = try input.indirect_vector.read(s, j);
+                        try out.write(s, j, .{ .wide = try s.reinterpretPair(lane.wide, v.lane.layout_int) });
+                    }
+                    return .{ .indirect_vector = out };
+                }
+                const lane = try vectorScalar(v);
                 if (input.arrayValue() and input.sequence.elem.same(.{ .scalar = .{ .integer = byte } }) and v.lane.child().is(.u8_type) and (v.len == 8 or v.len == 16)) {
                     const seq = try s.byteArray(input, @intCast(v.len * 8));
                     return s.snapshotVector(seq.ptr, try maskWidth(v.len));
@@ -12810,6 +12834,21 @@ fn vectorInteger(v: Program.Vector) !Int {
 
 fn vectorCast(s: *Sema, tag: Inst.Tag, dest: Program.Vector, value: Local) !Local {
     const elem = try vectorScalar(dest);
+    if (tag == .truncate and elem == .integer and (value == .vector_arg or value == .indirect_vector)) {
+        const src = if (value == .vector_arg) value.vector_arg.ty else value.indirect_vector.ty;
+        if (src.len != dest.len or src.lane != .layout_int) return error.TypeMismatch;
+        const refs = try s.arena.alloc(ir.Ref, dest.len);
+        for (refs, 0..) |*r, j| {
+            if (value == .vector_arg) {
+                const n = try value.vector_arg.lanes[j].truncated(s.arena, elem.integer);
+                r.* = try s.add(try s.constant(n.small, elem.integer));
+            } else {
+                const low = try s.wordAt(try value.indirect_vector.lanePtr(s, j), 0);
+                r.* = try s.intCast(.typed(usize_type, low), elem.integer, false);
+            }
+        }
+        return .lanes(elem, refs);
+    }
     if (!value.numericVector() or vectorLen(value) != dest.len) return error.TypeMismatch;
     const refs = try s.arena.alloc(ir.Ref, dest.len);
     switch (tag) {
@@ -12923,7 +12962,11 @@ fn coerceLanes(s: *Sema, source: Local, len: u32, elem: Program.Scalar) !Local {
 }
 
 fn constantVector(s: *Sema, value: Comptime.Vector) !Local {
-    if (value == .numbers) return .{ .vector_arg = value.numbers };
+    if (value == .numbers) {
+        const v = value.numbers;
+        if (v.ty.indirect()) return .{ .vector_arg = v };
+        return s.argumentLanes(v);
+    }
     const v = value.words;
     const refs = try s.arena.alloc(ir.Ref, v.values.len);
     for (refs, v.values) |*r, n| r.* = try s.add(try s.constant(n, v.lane));
@@ -14583,7 +14626,7 @@ fn inferVariable(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref) !?Variable {
         } });
         return null;
     }
-    if (value == .int_vector or value == .byte_vector or value == .optional_record or value == .optional_array) {
+    if (value == .int_vector or value == .byte_vector or value == .float_vector or value == .optional_record or value == .optional_array) {
         try s.bindMutableAggregate(dest, value);
         return null;
     }
@@ -28967,6 +29010,10 @@ fn inlineVector(s: *Sema, value: Local, ordinary: bool) !Program.Argument {
         return .{ .inline_vector = .{ .wide = .{ .len = value.wide_vector.len, .lanes = lanes } } };
     }
     if (!ordinary and value == .int_vector) return .{ .inline_vector = .{ .small = value.int_vector } };
+    if (!ordinary and value == .float_vector) return .{ .inline_vector = .{ .float = .{
+        .width = s.vectorElement(value).scalar.float,
+        .refs = value.float_vector,
+    } } };
     const refs = try s.arena.alloc(ir.Ref, vectorLen(value));
     for (refs, 0..) |*r, n| {
         const src = try s.vectorLane(value, @intCast(n));
@@ -30879,7 +30926,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             } else if (try s.undefinedArgument(undef_type, arg, depth + 1)) |ty| blk: {
                 break :blk .{ .undef_arg = ty };
             } else if (sig.constantFloatType(callee, param.ty)) |ty| blk: {
-                if (ty != .comptime_float_type and !param.is_comptime) break :blk .fixed;
+                const fold_result = s.evaluation.depth != 0 and g.wrapper == .plain and g.result == .type_call;
+                if (ty != .comptime_float_type and !param.is_comptime and !fold_result) break :blk .fixed;
                 const start = s.values.items.len;
                 const outer = s.extended_argument;
                 defer s.extended_argument = outer;
@@ -31111,7 +31159,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 op.inferred = .{ .word = ref };
                 break :blk .{ .inferred = ty };
             } else if (param.is_comptime) .{ .value_arg = undefined } else .fixed;
-            if (instance[index] == .inline_enum or instance[index] == .inline_union or instance[index] == .inline_struct or instance[index] == .inline_error or instance[index] == .inline_callback_type or instance[index] == .inline_info) {
+            if (instance[index] == .inline_enum or instance[index] == .inline_union or instance[index] == .inline_struct or instance[index] == .inline_error or instance[index] == .inline_callback_type or instance[index] == .inline_info or (instance[index] == .extended_float and !param.is_comptime)) {
                 inline_only = true;
                 continue;
             }
@@ -31151,9 +31199,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                         continue;
                     }
                 };
-                if ((g.result == .type_call or (g.result == .parameter and std.meta.eql(g.result, param.ty))) and instance[index] == .fixed and sig.vector_lens[index] != 0 and sig.scalars[index] == .integer) {
+                const vector_result = g.result == .type_call or (g.result == .parameter and std.meta.eql(g.result, param.ty));
+                if (vector_result and instance[index] == .fixed and sig.vector_lens[index] != 0 and (sig.scalars[index] == .integer or sig.scalars[index] == .float)) {
                     const value = try op.vectorValue(s, sig.scalars[index], sig.vector_lens[index], depth);
-                    if (!value.integerVector()) return error.UnsupportedVectorValue;
+                    if (!value.numericVector()) return error.UnsupportedVectorValue;
                     instance[index] = try s.inlineVector(value, false);
                     inline_only = true;
                     continue;
@@ -31287,17 +31336,13 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 },
                 .vector => |v| {
                     if (s.evaluation.depth != 0) break :result .vector;
-                    if (!ordinary) {
-                        named.vector_result = v;
-                        break :result .inline_vector;
-                    }
+                    if (ordinary) inline_only = true;
+                    if (named.widened.count() != 0) break :result .widened_bytes;
+                    named.vector_result = v;
+                    break :result .inline_vector;
                 },
                 else => {},
             };
-        }
-        if (wordVectorParameter(g.result, instance)) {
-            inline_only = true;
-            break :result .widened_bytes;
         }
         if (g.result == .ref and g.result.ref == .type_type) break :result .type_value;
         if (g.result == .ref) if (g.result.ref.toIndex()) |v| if (callee.tag(v) == .vector_type) break :result .vector;
@@ -31323,7 +31368,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             if (ty == .type_value and ty.type_value == .vector) {
                 named.vector_result = ty.type_value.vector;
                 kind = if (s.evaluation.depth == 0) .inline_vector else .vector;
-            } else sig.result = named.runtimeResult(ty) catch |err| return s.signatureFailure(decl, .result, err);
+            } else {
+                sig.result = named.runtimeResult(ty) catch |err| return s.signatureFailure(decl, .result, err);
+                if (sig.result == .extended and slots == 0) kind = .extended_float;
+            }
         } else sig.specializeResult(callee, decl.decl, g, &named, context) catch |err| return s.signatureFailure(decl, .result, err);
     };
     if (view) |v| {
@@ -31401,7 +31449,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             return .{ .function = key };
         }
         // Expansion must not make ordinary runtime arguments comptime-known.
-        const runtime_call = ordinary and (kind == .emitted or kind == .widened_bytes);
+        const runtime_call = ordinary and (kind == .emitted or kind == .widened_bytes or kind == .inline_vector);
         if (runtime_call) {
             for (frame.words()) |*input| input.* = try s.runtimeValue(input.*);
         }
@@ -31719,7 +31767,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
         child.optional_literal_result = kind == .optional_literal;
         child.widened_result = kind == .widened_bytes;
         child.field_names_result = kind == .field_names;
-        if (kind == .extended_float or kind == .float_literal) child.extended_result = sig.constantFloatType(p, payload.?.result).?;
+        if (kind == .extended_float or kind == .float_literal) child.extended_result = sig.constantFloatType(p, payload.?.result) orelse sig.result.extended;
         const depth = child.evaluation.depth;
         if (kind != .widened_bytes and kind != .inline_vector and kind != .inline_optional) child.evaluation.depth = @max(1, depth);
         defer child.evaluation.depth = depth;
@@ -34684,6 +34732,28 @@ fn checkedShiftWords(s: *Sema, ty: Int, src: ir.Ref, count: Operand, left: bool,
     return result;
 }
 
+fn shiftPair(s: *Sema, tag: Inst.Tag, lhs: Wide, count: ir.Ref) !Wide {
+    const left = tag == .shl or tag == .shl_exact;
+    const result = if (left) try s.wideShiftLeft(lhs, count) else try s.wideShiftRight(lhs, count);
+    if (tag == .shl_exact or tag == .shr_exact) {
+        const restored = if (left) try s.wideShiftRight(result, count) else try s.wideShiftLeft(result, count);
+        const lost = try s.wordOp(.bit_or, try s.wordOp(.xor, restored.lo, lhs.lo), try s.wordOp(.xor, restored.hi, lhs.hi));
+        return s.finishPair(result, lost, null, tag, null);
+    }
+    if (!left) return result;
+    return s.maskPair(result.ty, result.lo, result.hi);
+}
+
+fn foldShift(s: *Sema, tag: Inst.Tag, x: Number, ty: Int, n: Literal) !Number {
+    const left = tag != .shr and tag != .shr_exact;
+    const result = if (left) try x.shiftLeftFixed(s.arena, ty, @intCast(n), tag == .shl_sat) else try x.shiftRight(s.arena, n);
+    if (tag == .shl_exact or tag == .shr_exact) {
+        const restored = if (left) try result.shiftRight(s.arena, n) else try result.shiftLeft(s.arena, n);
+        if (restored.order(x) != .eq) return error.Overflow;
+    }
+    return result;
+}
+
 fn inferShift(s: *Sema, i: Inst.Index, depth: u32) !Local {
     const p = &s.file.program;
     const tag = p.tag(i);
@@ -34691,15 +34761,44 @@ fn inferShift(s: *Sema, i: Inst.Index, depth: u32) !Local {
     const lhs = try s.unaryInput(bin.lhs, depth + 1);
     const left = tag != .shr and tag != .shr_exact;
     const exact = tag == .shl_exact or tag == .shr_exact;
-    if (tag == .shl_sat and lhs.integerVector()) {
-        const rhs = try s.unaryInput(bin.rhs, depth + 1);
+    if (tag != .shl_sat and (lhs == .vector_arg or lhs == .indirect_vector)) {
+        const v = if (lhs == .vector_arg) lhs.vector_arg.ty else lhs.indirect_vector.ty;
+        const rhs = try s.unaryInput(shiftOperand(p, bin.rhs), depth + 1);
+        if (v.lane != .layout_int or !rhs.integerVector() or vectorLen(rhs) != v.len) return error.TypeMismatch;
+        const ty = v.lane.layout_int;
+        const counts = try s.arena.alloc(ir.Ref, v.len);
+        var known = lhs == .vector_arg;
+        for (counts, 0..) |*count, j| {
+            count.* = try s.checkedShiftCount(ty, .typed(vectorInt(rhs), try s.vectorLane(rhs, @intCast(j))));
+            known = known and s.knownInt(.typed(ty.shiftCount(), count.*)) != null;
+        }
+        if (known) {
+            const lanes = try s.arena.alloc(Number, v.len);
+            for (lanes, lhs.vector_arg.lanes, counts) |*lane, x, count| lane.* = try s.foldShift(tag, x, ty, s.knownInt(.typed(ty.shiftCount(), count)).?);
+            return .{ .vector_arg = .{ .ty = v, .lanes = lanes } };
+        }
+        const src = try s.runtimeVector(lhs);
+        const out = try IndirectVector.init(s, v);
+        for (counts, 0..) |count, j| {
+            const x = try src.read(s, j);
+            const amount: Operand = .typed(ty.shiftCount(), count);
+            const shifted: Local = if (x == .wide) .{ .wide = try s.shiftPair(tag, x.wide, count) } else if (exact)
+                try s.checkedShiftWords(ty, x.packed_words.ptr, amount, left, null)
+            else
+                try s.shiftWords(ty, x.packed_words.ptr, amount, left);
+            try out.write(s, j, shifted);
+        }
+        return .{ .indirect_vector = out };
+    }
+    if (lhs.integerVector()) {
+        const rhs = try s.unaryInput(shiftOperand(p, bin.rhs), depth + 1);
         if (!rhs.integerVector() or vectorLen(lhs) != vectorLen(rhs)) return error.TypeMismatch;
         const lane = vectorInt(lhs);
         const refs = try s.arena.alloc(ir.Ref, vectorLen(lhs));
         for (refs, 0..) |*out, n| {
             const value = try s.vectorLane(lhs, @intCast(n));
             const amount: Operand = .typed(vectorInt(rhs), try s.vectorLane(rhs, @intCast(n)));
-            const count = try s.saturatingCount(.{ .integer = amount }, lane.bits());
+            const count = if (tag == .shl_sat) try s.saturatingCount(.{ .integer = amount }, lane.bits()) else try s.checkedShiftCount(lane, amount);
             out.* = (try s.shiftRefs(tag, .{ .ty = lane, .ref = value }, count)).value.ref;
         }
         return .{ .int_vector = .{ .lane = lane, .refs = refs } };
@@ -34713,11 +34812,7 @@ fn inferShift(s: *Sema, i: Inst.Index, depth: u32) !Local {
         } else .typed(ty.shiftCount(), try s.shiftCount(ty, bin.rhs, depth + 1));
         if (lhs != .packed_words) if (s.knownInt(count)) |n| {
             const x = try s.comptimeInteger(lhs);
-            const result = if (left) try x.shiftLeftFixed(s.arena, ty, @intCast(n), sat) else try x.shiftRight(s.arena, n);
-            if (exact) {
-                const restored = if (left) try result.shiftRight(s.arena, n) else try result.shiftLeft(s.arena, n);
-                if (restored.order(x) != .eq) return error.Overflow;
-            }
+            const result = try s.foldShift(tag, x, ty, n);
             return s.integerResult(.{ .layout_int = ty }, null, result);
         };
         const src = try s.wordPointer(.{ .integer = ty }, lhs);
@@ -34743,14 +34838,7 @@ fn inferShift(s: *Sema, i: Inst.Index, depth: u32) !Local {
             return .{ .wide = try s.checkedShiftLeft(lhs.wide, count, null) };
         }
         const count = try s.shiftCount(lhs.wide.ty, bin.rhs, depth + 1);
-        const result = if (left) try s.wideShiftLeft(lhs.wide, count) else try s.wideShiftRight(lhs.wide, count);
-        if (exact) {
-            const restored = if (left) try s.wideShiftRight(result, count) else try s.wideShiftLeft(result, count);
-            const lost = try s.wordOp(.bit_or, try s.wordOp(.xor, restored.lo, lhs.wide.lo), try s.wordOp(.xor, restored.hi, lhs.wide.hi));
-            return .{ .wide = try s.finishPair(result, lost, null, tag, null) };
-        }
-        if (!left) return .{ .wide = result };
-        return .{ .wide = try s.maskPair(result.ty, result.lo, result.hi) };
+        return .{ .wide = try s.shiftPair(tag, lhs.wide, count) };
     }
     if (literalNumber(lhs)) |x| {
         const count = shiftOperand(p, bin.rhs);
@@ -35804,7 +35892,25 @@ fn switchInitializer(s: *Sema, i: Inst.Index, node: Ast.Node.Index, sel: switch_
     defer s.endSelection(i, sel);
     const p = &s.file.program;
     if (sel.body.len == 0 or p.tag(sel.body[sel.body.len - 1]) != .ret_node) {
-        const value = try s.infer(try sel.expression(p.zir, i), depth + 1, null);
+        const ref = try sel.expression(p.zir, i);
+        if (ref.toIndex()) |inner| if (p.tag(inner) == .switch_block) {
+            const operand = p.zir.getSwitchBlock(inner).main_operand;
+            if (try s.findLocal(operand)) |local| if (local == .enum_value and s.knownInt(.typed(local.enum_value.ty.tag, local.enum_value.ref)) != null) {
+                const key, const sw = try s.typedSwitch(inner, depth, .known_statement, local);
+                const arm = sw.select(s.knownInt(key)) orelse return error.UnsupportedBody;
+                // The selected block can break to the outer label instead of
+                // producing a value for the inner switch.
+                const nested = try switch_cases.statement(sel.index, p.tree, node);
+                const target = try switch_cases.statement(arm.index, p.tree, nested);
+                var buf: [2]Ast.Node.Index = undefined;
+                if (p.tree.blockStatements(&buf, target)) |stmts| {
+                    try s.bindSwitchCapture(key, sw, arm);
+                    defer s.endSwitchCapture(sw);
+                    return s.valueBody(i, stmts, arm.body, result, depth);
+                }
+            };
+        };
+        const value = try s.infer(ref, depth + 1, null);
         return value;
     }
     const target = try switch_cases.statement(sel.index, p.tree, node);

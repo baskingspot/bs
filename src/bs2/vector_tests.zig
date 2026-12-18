@@ -1360,6 +1360,27 @@ test "folded and runtime vector extrema widen before subtraction in a return arm
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
 }
 
+test "folded and mutable float vectors reach an inferred parameter through a computed result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Same(comptime T: type) type {
+        \\    return switch (@typeInfo(T)) { .vector => |v| @Vector(v.len, v.child), else => T };
+        \\}
+        \\inline fn diff(comptime T: type, a: T, b: T) Same(T) { return a - b; }
+        \\noinline fn same(x: anytype, y: @TypeOf(x)) bool { return @reduce(.And, x == y); }
+        \\fn check(comptime T: type, comptime a: T, comptime b: T, x: T) u8 {
+        \\    const v = comptime diff(T, a, b);
+        \\    var w = x;
+        \\    _ = &w;
+        \\    if (!same(v, diff(T, w, b))) return 1;
+        \\    if (same(v, diff(T, b, w))) return 2;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return check(@Vector(2, f32), .{ 3, -1 }, .{ 3, 4 }, .{ 3, -1 }); }
+    , "start", 42);
+}
+
 test "folded extended float vector arguments keep their lanes through a computed result" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

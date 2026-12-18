@@ -10,6 +10,23 @@ const numeric = @import("numeric_tests.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "computed extended result preserves bits beyond f64 in folded and runtime calls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Float(comptime T: type) type {
+        \\    return switch (@typeInfo(T)) { .float => T, else => unreachable };
+        \\}
+        \\inline fn diff(comptime T: type, a: T, b: T) Float(T) { return a - b; }
+        \\fn check(comptime T: type, comptime a: T, x: T) u8 {
+        \\    const expected = comptime diff(T, a, 1);
+        \\    if (expected != 0x1p-63 or diff(T, x, 1) != expected) return 1;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return check(f80, 0x1.0000000000000002p0, 0x1.0000000000000002p0); }
+    , "start", 42);
+}
+
 test "quarter units model signed float division without floating point division" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

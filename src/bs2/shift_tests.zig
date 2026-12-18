@@ -10,6 +10,52 @@ const execute = @import("tests.zig").execute;
 const native = @import("tests.zig").native;
 const prepareGraph = @import("tests.zig").prepareGraph;
 
+test "vector shifts check the count and lost bits in every lane" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn Scalar(comptime T: type) type {
+        \\    return switch (@typeInfo(T)) { .vector => |v| v.child, else => T };
+        \\}
+        \\fn broadcast(comptime T: type, x: Scalar(T)) T {
+        \\    return switch (@typeInfo(T)) { .vector => @splat(x), else => x };
+        \\}
+        \\fn probe(x: @Vector(2, i5), n: @Vector(2, u3)) u8 {
+        \\    const v = @shlExact(x, n);
+        \\    const result = v >> broadcast(@Vector(2, u3), 1);
+        \\    if (result[0] != -3 or result[1] != 6) return 1;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return probe(.{ -3, 3 }, .{ 1,
+    ;
+    try checkSource(&s, prefix ++ "2 }); }", "start", 42);
+    try checkSource(&s, prefix ++ "3 }); }", "start", error.Overflow);
+    try checkSource(&s, prefix ++ "5 }); }", "start", error.OutOfBounds);
+}
+
+test "wide signed lanes shift across words with independently truncated counts" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\inline fn shift(comptime T: type, a: T, b: T) T {
+        \\    const raw: @Vector(2, u137) = @bitCast(b);
+        \\    const n: @Vector(2, u8) = @truncate(raw);
+        \\    return @shlExact(a, n);
+        \\}
+        \\fn check(comptime T: type, comptime a: T, comptime b: T, x: T, y: T) u8 {
+        \\    const folded = comptime shift(T, a, b);
+        \\    if (folded[0] != -3 << 129 or folded[1] != 5 << 64) return 1;
+        \\    const v = shift(T, x, y);
+        \\    if (v[0] != -3 << 129 or v[1] != 5 << 64) return 2;
+        \\    return 42;
+        \\}
+        \\fn known(comptime T: type, comptime a: T, comptime b: T) u8 { return check(T, a, b, a, b); }
+        \\export fn start() u8 { return known(@Vector(2, i137), .{ -3, 5 }, .{ -127, 320 }); }
+    , "start");
+    defer s.gpa.free(image);
+    if (native) try execute(image, .{ .exited = 42 });
+}
+
 test "indirect saturating products and shifts clamp exact results at the declared width" {
     inline for (.{ u129, i129, u140, i140, u192, i192, u200, i200, u256, i256 }) |T| {
         var s = Session.init(testing.allocator);
