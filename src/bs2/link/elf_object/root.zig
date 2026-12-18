@@ -12,20 +12,22 @@ const Elf = elf.Elf64;
 const mem = std.mem;
 const testing = std.testing;
 
-pub const Function = struct { name: []const u8, code: []const u8, calls: Calls, private: bool, section: u16, comdat: bool };
+pub const Function = struct { name: []const u8, code: []const u8, calls: Calls, private: bool, section: u16, comdat: bool, weak: bool };
 pub const Call = struct {
     target: []const u8,
     /// First byte of the patch, relative to Function.code.
     offset: usize,
-    /// Null for calls, SHN_UNDEF for external data, otherwise a local section.
+    /// Null for branches, SHN_UNDEF for symbolic addresses, otherwise a local section.
     section: ?u16,
     relax_mov: bool,
+    /// An untyped symbol can name a function when taking its address.
+    address: bool,
     /// Section offset for local data, signed displacement from an external symbol otherwise.
     target_offset: i64,
     trailing: u3,
 
     fn direct(target: []const u8, offset: usize) Call {
-        return .{ .target = target, .offset = offset, .section = null, .relax_mov = false, .target_offset = 0, .trailing = 0 };
+        return .{ .target = target, .offset = offset, .section = null, .relax_mov = false, .address = false, .target_offset = 0, .trailing = 0 };
     }
 };
 
@@ -47,11 +49,13 @@ pub const Calls = struct {
         if (dataTarget(sym, before)) {
             const kind: elf.R_X86_64 = @fromBackingInt(rel.info.type);
             const trailing = if (absolute(kind)) 0 else immediateSize(before);
+            const section = if (sym.info.type == .FUNC) elf.SHN_UNDEF else sym.shndx;
             return .{
-                .target = if (sym.shndx == elf.SHN_UNDEF) mem.sliceTo(c.strings[sym.name..], 0) else "",
+                .target = if (section == elf.SHN_UNDEF) mem.sliceTo(c.strings[sym.name..], 0) else "",
                 .offset = rel.offset - c.base,
-                .section = sym.shndx,
+                .section = section,
                 .relax_mov = kind == .REX_GOTPCRELX or kind == .GOTPCREL,
+                .address = takesAddress(kind, before),
                 .target_offset = @intCast(dataOffset(sym, rel, trailing)),
                 .trailing = trailing,
             };
@@ -70,9 +74,15 @@ fn directBranch(before: []const u8) bool {
 
 fn dataTarget(sym: Elf.Sym, before: []const u8) bool {
     if (directBranch(before)) return false;
+    if (sym.info.type == .FUNC) return external(sym);
+    if (sym.shndx == elf.SHN_UNDEF and sym.info.bind == .WEAK) return sym.info.type == .NOTYPE;
     if (sym.shndx == elf.SHN_UNDEF) return sym.info.bind == .GLOBAL and
         (sym.info.type == .NOTYPE or sym.info.type == .OBJECT);
     return definedDataTarget(sym);
+}
+
+fn external(sym: Elf.Sym) bool {
+    return sym.info.bind == .GLOBAL or sym.info.bind == .WEAK;
 }
 
 fn definedDataTarget(sym: Elf.Sym) bool {
@@ -98,8 +108,12 @@ fn absolute(kind: elf.R_X86_64) bool {
     return kind == .@"32S" or kind == .@"64";
 }
 
+fn takesAddress(kind: elf.R_X86_64, before: []const u8) bool {
+    return absolute(kind) or kind == .GOTPCREL or kind == .REX_GOTPCRELX or before[before.len - 2] == 0x8d;
+}
+
 fn dataOffset(sym: Elf.Sym, rel: Elf.Rela, trailing: u3) i128 {
-    const at = @as(i128, sym.value) + rel.addend;
+    const at = @as(i128, if (sym.info.type == .FUNC) 0 else sym.value) + rel.addend;
     return if (absolute(@fromBackingInt(rel.info.type))) at else at + 4 + trailing;
 }
 
@@ -145,7 +159,6 @@ pub const Reader = struct {
     strings: []const u8,
     remaining: []align(1) const Elf.Sym,
     helpers: ?[]align(1) const Elf.Sym,
-    signature: ?usize,
     split: bool,
     text_offsets: bool,
     adjacent_relas: bool,
@@ -262,7 +275,6 @@ pub const Reader = struct {
             .remaining = symbols,
             .helpers = null,
             .strings = strings,
-            .signature = if (group) |g| g.info else null,
             .split = text_count > 1 or group != null,
             .text_offsets = false,
             .adjacent_relas = adjacent_relas,
@@ -309,7 +321,7 @@ pub const Reader = struct {
                 }
                 if (try reader.textPointer(rel, !sections[s.info].flags.shf.WRITE) != null) continue;
                 if (target.shndx == elf.SHN_UNDEF or target.info.type == .FUNC) {
-                    if (target.info.bind != .GLOBAL) return error.UnsupportedRelocation;
+                    if (!external(target) or (target.info.bind == .WEAK and target.info.type == .OBJECT)) return error.UnsupportedRelocation;
                     switch (target.info.type) {
                         .FUNC => if (rel.addend != 0) return error.UnsupportedRelocation,
                         .OBJECT, .NOTYPE => {},
@@ -374,7 +386,6 @@ pub const Reader = struct {
             r.helpers = null;
         }
         while (r.remaining.len != 0) {
-            const index = r.symbols.len - r.remaining.len;
             const sym = r.remaining[0];
             r.remaining = r.remaining[1..];
             if (sym.shndx == elf.SHN_COMMON) return error.UnsupportedObject;
@@ -385,7 +396,7 @@ pub const Reader = struct {
                 // travel with the preceding entry, even across padding.
                 if (sym.value != 0 or r.helpers.?.len != r.remaining.len + 1) continue;
                 r.helpers = r.remaining;
-            } else if (!private and sym.info.bind != .GLOBAL and index != r.signature) {
+            } else if (!private and !external(sym)) {
                 if (r.split or r.helpers != null) return error.UnsupportedObject;
                 continue;
             }
@@ -422,7 +433,7 @@ pub const Reader = struct {
                 .base = sym.value,
                 .code = code,
             };
-            return .{ .name = name, .code = code, .calls = calls, .private = private, .section = sym.shndx, .comdat = s.flags.shf.GROUP };
+            return .{ .name = name, .code = code, .calls = calls, .private = private, .section = sym.shndx, .comdat = s.flags.shf.GROUP, .weak = sym.info.bind == .WEAK };
         }
         if (r.helpers) |locals| if (locals.len != 0) return error.UnsupportedObject;
         if (r.relas.len != 0) return error.UnsupportedRelocation;
@@ -473,14 +484,14 @@ pub const Reader = struct {
         for (r.symbols) |f| {
             if (f.shndx != sym.shndx or f.info.type != .FUNC or f.value > at) continue;
             if (allow_labels and sym.info.type == .SECTION and at - f.value < f.size) {
-                if (f.info.bind == .GLOBAL) return .{
+                if (external(f)) return .{
                     .owner = f,
                     .offset = std.math.cast(u32, at - f.value) orelse return error.UnsupportedRelocation,
                 };
                 if (f.info.bind == .LOCAL) found = true;
             }
             if (f.info.bind == .LOCAL and f.value == at) found = true;
-            if (f.info.bind == .GLOBAL or (f.info.bind == .LOCAL and f.value == 0 and owner == null)) owner = f;
+            if (external(f) or (f.info.bind == .LOCAL and f.value == 0 and owner == null)) owner = f;
         }
         const span = owner orelse return error.UnsupportedRelocation;
         if (!found or at - span.value > std.math.maxInt(u32)) return error.UnsupportedRelocation;
@@ -490,7 +501,10 @@ pub const Reader = struct {
     pub const DataSymbol = struct { name: []const u8, section: u16, offset: u64 };
 
     pub fn dataSymbol(r: *const Reader, sym: Elf.Sym) Error!?DataSymbol {
-        if (sym.info.type != .OBJECT or sym.info.bind != .GLOBAL or sym.shndx == elf.SHN_UNDEF) return null;
+        if (sym.info.type != .OBJECT or sym.shndx == elf.SHN_UNDEF) return null;
+        // Never turn an unsupported definition into a null optional reference.
+        if (sym.info.bind == .WEAK) return error.UnsupportedObject;
+        if (sym.info.bind != .GLOBAL) return null;
         if (sym.shndx >= elf.SHN_LORESERVE) return error.UnsupportedObject;
         if (sym.name >= r.strings.len or r.strings[sym.name] == 0) return error.InvalidObject;
         _ = try r.dataSection(sym);
@@ -512,7 +526,7 @@ pub const Reader = struct {
         if (sym.value != r.previous_end) return error.UnsupportedObject;
         if (r.relocated != 0 and r.relocated != sym.shndx) return error.UnsupportedRelocation;
         const limit = for (r.remaining) |next_sym| {
-            if (next_sym.info.type != .FUNC or next_sym.shndx == elf.SHN_UNDEF or next_sym.info.bind != .GLOBAL) continue;
+            if (next_sym.info.type != .FUNC or next_sym.shndx == elf.SHN_UNDEF or !external(next_sym)) continue;
             if (next_sym.shndx != sym.shndx) return error.UnsupportedObject;
             break next_sym.value;
         } else text.len;
@@ -561,9 +575,10 @@ pub const Reader = struct {
                 end += trailing;
                 const at = dataOffset(target, rel, trailing);
                 if (at > std.math.maxInt(u32)) return error.UnsupportedRelocation;
+                if (target.info.type == .FUNC and (at != 0 or !takesAddress(kind, before))) return error.UnsupportedRelocation;
                 if (target.shndx == elf.SHN_UNDEF) {
                     if (target.value != 0 or target.name >= r.strings.len or r.strings[target.name] == 0) return error.InvalidObject;
-                } else if (at < 0 or at >= (try r.dataSection(target)).size) return error.UnsupportedRelocation;
+                } else if (target.info.type != .FUNC and (at < 0 or at >= (try r.dataSection(target)).size)) return error.UnsupportedRelocation;
                 continue;
             }
             if (got or absolute(kind) or !directBranch(before) or rel.addend != -4) return error.UnsupportedRelocation;
@@ -580,7 +595,7 @@ pub const Reader = struct {
                 }
                 if (kind != .PC32 or target.info.type != .FUNC or target.shndx != sym.shndx or
                     std.math.cast(i32, @as(i128, target.value) - end) == null) return error.UnsupportedRelocation;
-            } else if (target.info.bind != .GLOBAL and rel.info.sym != r.signature) return error.UnsupportedRelocation;
+            } else if (!external(target)) return error.UnsupportedRelocation;
             switch (target.info.type) {
                 .FUNC => {},
                 .NOTYPE => if (target.shndx != elf.SHN_UNDEF) return error.UnsupportedRelocation,
@@ -669,8 +684,8 @@ test "borrow exact symbol extents, excluding padding and non-definitions" {
     const first = (try r.next()).?;
     const second = (try r.next()).?;
     try testing.expectEqual(null, try r.next());
-    try testing.expectEqualDeep(Function{ .name = "one", .code = "\x90\xc3", .calls = .empty, .private = false, .section = 1, .comdat = false }, first);
-    try testing.expectEqualDeep(Function{ .name = "two", .code = "\x31\xc0\xc3", .calls = .empty, .private = false, .section = 1, .comdat = false }, second);
+    try testing.expectEqualDeep(Function{ .name = "one", .code = "\x90\xc3", .calls = .empty, .private = false, .section = 1, .comdat = false, .weak = false }, first);
+    try testing.expectEqualDeep(Function{ .name = "two", .code = "\x31\xc0\xc3", .calls = .empty, .private = false, .section = 1, .comdat = false, .weak = false }, second);
     try testing.expect(second.code.ptr == b[67..].ptr);
     try testing.expect(first.name.ptr == b[71..].ptr);
 }
@@ -816,7 +831,7 @@ test "reject malformed call tables, unsupported targets and unowned patches" {
     for ([_][2]u16{
         .{ 552, 16 }, .{ 528, 47 }, .{ 505, 8 }, // entry size, truncation, compression
         .{ 584, 1 }, .{ 592, 0 }, .{ 564, 0xeb }, // type, addend, short jump
-        .{ 156, 0x22 }, .{ 156, 0x11 }, .{ 156, 2 }, // weak, data, local
+        .{ 156, 0x32 }, .{ 156, 0x11 }, .{ 156, 2 }, // reserved, data, local
         .{ 576, 3 }, .{ 576, 2 }, .{ 600, 5 }, // missing opcode, padding, duplicate
         .{ 216, 10 }, .{ 600, 16 }, .{ 607, 255 }, // overrun, orphan, huge offset
     }) |change| {

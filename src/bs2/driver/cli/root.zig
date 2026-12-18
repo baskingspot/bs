@@ -115,6 +115,8 @@ pub const Graph = struct {
 
 const Emit = union(enum) { none, default, path: []const u8 };
 
+const Archive = struct { path: []const u8, objects_before: usize };
+
 pub const Build = struct {
     /// Empty only for an objects-only static library.
     root: []const u8,
@@ -123,7 +125,7 @@ pub const Build = struct {
     c_sources: []const cc.Source,
     c_options: []const cc.Option,
     objects: []const []const u8,
-    archives: []const []const u8,
+    archives: []const Archive,
     entry: ?[]const u8,
     filters: []const []const u8,
     no_exec: bool,
@@ -215,7 +217,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     var c_sources: std.ArrayList(cc.Source) = .empty;
     var c_flags: []const []const u8 = &.{};
     var objects: std.ArrayList([]const u8) = .empty;
-    var archives: std.ArrayList([]const u8) = .empty;
+    var archives: std.ArrayList(Archive) = .empty;
     var root: ?[]const u8 = null;
     var entry: ?[]const u8 = null;
     var emit: Emit = .default;
@@ -360,7 +362,8 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
                     continue;
                 }
                 if (std.mem.endsWith(u8, arg, ".a")) {
-                    try archives.append(arena, arg);
+                    // Zig links generated C objects after all explicit inputs.
+                    try archives.append(arena, .{ .path = arg, .objects_before = objects.items.len });
                     continue;
                 }
             }
@@ -448,8 +451,10 @@ test "executables accept C, object and archive paths, libraries accept objects i
     for ([_][]const u8{ "build-lib", "build-obj" }) |cmd| try testing.expectError(error.UnexpectedArgument, parse(a, &.{ cmd, "root.zig", "a.c" }));
     try testing.expectError(error.MissingRoot, parse(a, &.{ "build-exe", "a.c" }));
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "a.o", "b.o" }), b.objects);
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ "x.a", "y.a" }), b.archives);
-    try testing.expectEqualStrings("x.a", (try parse(a, &.{ "run", "root.zig", "x.a" })).run.archives[0]);
+    try testing.expectEqualDeep(@as([]const Archive, &.{
+        .{ .path = "x.a", .objects_before = 0 }, .{ .path = "y.a", .objects_before = 2 },
+    }), b.archives);
+    try testing.expectEqualStrings("x.a", (try parse(a, &.{ "run", "root.zig", "x.a" })).run.archives[0].path);
     try testing.expectError(error.UnexpectedArgument, parse(a, &.{ "build-obj", "root.zig", "x.o" }));
     const lib = (try parse(a, &.{ "build-lib", "src/a.o", "b.o", "-static" })).build_lib;
     try testing.expectEqualStrings("", lib.root);
@@ -478,7 +483,7 @@ test "tests accept link inputs when checking, linking without running and servin
     try testing.expectEqualStrings("suite", emit.@"test".emit.path);
     const maker = try parse(a, &.{ "test", "lib.a", "-Igenerated", "-Mroot=suite.zig", "--listen=-" });
     try testing.expect(maker.listener() != null and maker.@"test".no_exec);
-    try testing.expectEqualStrings("lib.a", maker.@"test".archives[0]);
+    try testing.expectEqualStrings("lib.a", maker.@"test".archives[0].path);
 }
 
 test "only run ends compiler options at a standalone --" {
@@ -588,7 +593,7 @@ test "Maker links a Debug static Zig library with its generated include director
     try testing.expectEqualStrings("libmath.a", check.listener().?.name);
     const archive = ".zig-cache/o/digest/libdelta.a";
     const exe = (try parse(a, &(.{ "build-exe", archive, "-Odebug", "-I", ".zig-cache/o/headers", "-Mroot=caller.zig" } ++ common ++ .{"caller"} ++ tail))).build_exe;
-    try testing.expectEqualStrings(archive, exe.archives[0]);
+    try testing.expectEqualStrings(archive, exe.archives[0].path);
     try testing.expectError(error.UnsupportedOption, parse(a, &.{ "build-exe", archive, "-Iheaders", "caller.zig" }));
     for ([_][]const u8{ "-dynamic", "-fentry=start", "-Iheaders", "-DX" }) |flag| {
         try testing.expectError(error.UnsupportedOption, parse(a, &.{ "build-lib", "offset.zig", flag }));

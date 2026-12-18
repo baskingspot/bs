@@ -403,6 +403,43 @@ pub fn build(b: *std.Build) void {
         ));
         c_smoke.expectExitCode(42);
         cc_step.dependOn(&c_smoke.step);
+        const weak_main = inputs.add("weak.zig", "extern fn probe() u8; pub fn main() u8 { return probe(); }");
+        const optional = inputs.add("optional.c",
+            \\extern unsigned char hook(void) __attribute__((weak));
+            \\unsigned char (*slot)(void) = hook;
+            \\unsigned char probe(void) { return slot != hook ? 99 : hook ? hook() : 7; }
+        );
+        const fallback = inputs.add("fallback.c",
+            \\unsigned char filler(void) { return 3; }
+            \\__attribute__((weak)) unsigned char hook(void) { return 11; }
+            \\unsigned char (*saved)(void) = hook;
+            \\unsigned char invoke(void) { return saved != hook ? 99 : hook(); }
+        );
+        const override = inputs.add("override.c",
+            \\unsigned char hook(void) { return 31; }
+            \\unsigned char extra(void) { return 2; }
+        );
+        const providers = b.addSystemCommand(&.{ upstreamZig(b), "ar", "rcs" });
+        const hooks = providers.addOutputFileArg2("hooks.a", .{});
+        for ([_]std.Build.LazyPath{ fallback, override }, [_][]const u8{ "fallback.o", "override.o" }) |src, name| {
+            const compile = b.addSystemCommand(&.{ upstreamZig(b), "cc", "-O0", "-c" });
+            compile.addFileArg(src);
+            compile.addArg("-o");
+            providers.addFileArg(compile.addOutputFileArg2(name, .{}));
+        }
+        const required = inputs.add("required.c", "unsigned char hook(void); unsigned char probe(void) { return hook(); }");
+        const both = inputs.add("both.c", "unsigned char invoke(void), extra(void); unsigned char probe(void) { return invoke() + extra(); }");
+        for ([_][]const std.Build.LazyPath{
+            &.{ optional, hooks },              &.{ required, hooks },              &.{ both, hooks },
+            &.{ optional, fallback, override }, &.{ optional, override, fallback }, &.{ optional, fallback },
+        }, [_]u8{ 7, 31, 33, 31, 31, 11 }) |files, status| {
+            const run = b.addRunArtifact(driver_exe);
+            run.addArg("run");
+            run.addFileArg(weak_main);
+            for (files) |file| run.addFileArg(file);
+            run.expectExitCode(status);
+            cc_step.dependOn(&run.step);
+        }
         const c_test = b.addRunArtifact(driver_exe);
         c_test.addArgs(&.{ "test", "-DOFFSET=37" });
         c_test.addFileArg(inputs.add("external.zig",

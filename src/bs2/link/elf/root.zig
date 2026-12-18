@@ -86,6 +86,7 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     var entry_file: ?[]const u8 = null;
     var end: usize = first;
     var strings: usize = table_names.len;
+    var shadowed: usize = 0;
     for (atoms) |atom| {
         try atom.validate();
         if (atom.code.len > std.math.maxInt(i32) - end or
@@ -96,6 +97,10 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         if (std.mem.eql(u8, atom.name, entry)) entry_file = atom.file;
         try dwarf.addFiles(gpa, atom);
         end += atom.code.len;
+        if (atom.weak == .shadowed) {
+            shadowed += 1;
+            continue;
+        }
         strings += atom.name.len + 1;
     }
     var sections: u16 = 7;
@@ -129,7 +134,7 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     try dwarf.measure(atoms, cu_name);
     const shoff = std.mem.alignForward(usize, file_end, 8);
     const sym = shoff + sections * @sizeOf(Elf.Shdr);
-    const str = sym + (atoms.len + data.len + 2) * @sizeOf(Elf.Sym);
+    const str = sym + (atoms.len - shadowed + data.len + 2) * @sizeOf(Elf.Sym);
     const abbrev = str + strings;
     const info = abbrev + Dwarf.cu_abbrev.len;
     const line = info + dwarf.info_size;
@@ -199,18 +204,19 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         const at = w.end;
         try w.writeAll(atom.code);
         for (atom.calls) |ref| {
-            const dest = offsets.get(ref.target) orelse return error.MissingSymbol;
-            if ((dest.start >= end) != (ref.kind != .call)) return error.WrongSymbolKind;
-            if (ref.target_offset >= dest.size) return error.InvalidCall;
-            const target = dest.start + @as(i32, @intCast(ref.target_offset));
+            const address: i64 = if (offsets.get(ref.target)) |dest| addr: {
+                if (!ref.absolute() and (dest.start >= end) != (ref.kind != .call)) return error.WrongSymbolKind;
+                if (ref.target_offset >= dest.size) return error.InvalidCall;
+                break :addr base + @as(i64, dest.start) + ref.target_offset;
+            } else ref.weak_addend orelse return error.MissingSymbol;
             const field = image[at + ref.offset ..];
             switch (ref.kind) {
                 .call, .data => {
-                    const next: i32 = @intCast(at + ref.offset + 4 + ref.trailing);
-                    std.mem.writeInt(i32, field[0..4], target - next, .little);
+                    const next: i64 = @intCast(base + at + ref.offset + 4 + ref.trailing);
+                    std.mem.writeInt(i32, field[0..4], std.math.cast(i32, @as(i128, address) - next) orelse return error.ImageTooLarge, .little);
                 },
-                .abs32s => std.mem.writeInt(i32, field[0..4], std.math.add(i32, base, target) catch return error.ImageTooLarge, .little),
-                .abs64 => std.mem.writeInt(u64, field[0..8], base + @as(u64, @intCast(target)), .little),
+                .abs32s => std.mem.writeInt(i32, field[0..4], std.math.cast(i32, address) orelse return error.ImageTooLarge, .little),
+                .abs64 => std.mem.writeInt(i64, field[0..8], address, .little),
             }
         }
     }
@@ -220,7 +226,11 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         try w.splatByteAll(0, at - w.end);
         try w.writeAll(d.bytes);
         for (d.pointers) |p| {
-            const dest = offsets.get(p.target) orelse return error.MissingSymbol;
+            const dest = offsets.get(p.target) orelse {
+                if (p.encoding != .abs64) return error.MissingSymbol;
+                std.mem.writeInt(i64, image[at + p.offset ..][0..8], p.weak_addend orelse return error.MissingSymbol, .little);
+                continue;
+            };
             if (p.encoding == .pc32) {
                 if (dest.start >= end) return error.WrongSymbolKind;
                 const place: i64 = @intCast(at + p.offset);
@@ -269,9 +279,12 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     var name: usize = table_names.len;
     var pc: usize = first;
     for (atoms) |atom| {
-        try w.writeStruct(function(name, pc, atom.code.len), .little);
+        defer pc += atom.code.len;
+        if (atom.weak == .shadowed) continue;
+        var symbol = function(name, pc, atom.code.len);
+        if (atom.weak == .selected) symbol.info.bind = .WEAK;
+        try w.writeStruct(symbol, .little);
         name += atom.name.len + 1;
-        pc += atom.code.len;
     }
     for (data) |d| {
         const at: usize = @intCast(offsets.get(d.name).?.start);
@@ -287,6 +300,7 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     }
     try w.writeAll(table_names);
     for (atoms) |atom| {
+        if (atom.weak == .shadowed) continue;
         try w.writeAll(atom.name);
         try w.writeByte(0);
     }
@@ -558,6 +572,26 @@ test "interleaved input groups by permission; only memory pays for BSS alignment
     try testing.expectError(error.ImageTooLarge, linkWithData(a, &.{load_atom}, &.{
         .bss("answer", std.math.maxInt(usize), 1),
     }, "main"));
+}
+
+test "undefined weak references encode virtual address zero, not the load base" {
+    var load = load_atom;
+    load.code = "\xe8....\x48\xc7\xc0....\x48\xb8........\xc3";
+    load.calls = &.{
+        .{ .target = "hook", .kind = .call, .offset = 1, .trailing = 0, .target_offset = 0, .weak_addend = 0 },
+        .{ .target = "hook", .kind = .abs32s, .offset = 8, .trailing = 0, .target_offset = 0, .weak_addend = 0 },
+        .{ .target = "hook", .kind = .abs64, .offset = 14, .trailing = 0, .target_offset = 0, .weak_addend = -3 },
+    };
+    const slot = Data.initialized("slot", .data, "........", 8, &.{
+        .{ .target = "hook", .encoding = .abs64, .offset = 0, .target_offset = 0, .weak_addend = 0 },
+    });
+    const image = try linkWithData(testing.allocator, &.{load}, &.{slot}, "main");
+    defer testing.allocator.free(image);
+    const pc: usize = @intCast(try callDestination(image, 64 + 3 * 56));
+    try testing.expectEqual(-0x400000, try callDestination(image, pc));
+    try testing.expectEqual(0, std.mem.readInt(i32, image[pc + 8 ..][0..4], .little));
+    try testing.expectEqual(-3, std.mem.readInt(i64, image[pc + 14 ..][0..8], .little));
+    try testing.expectEqual(0, std.mem.readInt(u64, image[4096..4104], .little));
 }
 
 test "signed absolute data addresses include the load base before checking range" {

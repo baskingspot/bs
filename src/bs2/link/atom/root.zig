@@ -13,8 +13,10 @@ pub const TextReloc = struct {
     /// Byte within the target data atom. Calls always target the entry.
     target_offset: u32,
     /// Calls and RIP-relative loads count from the next instruction.
-    /// Only imported text uses absolute addresses, always for data.
+    /// Only imported text uses absolute addresses.
     kind: enum { call, data, abs32s, abs64 },
+    /// For an undefined weak symbol S = 0. Keep its signed addend for S + A.
+    weak_addend: ?i64 = null,
 
     pub fn absolute(ref: TextReloc) bool {
         return ref.kind == .abs32s or ref.kind == .abs64;
@@ -37,6 +39,7 @@ pub const Pointer = struct {
     target: []const u8,
     target_offset: u32,
     encoding: enum { abs64, pc32 },
+    weak_addend: ?i64 = null,
 };
 
 pub const Data = struct {
@@ -93,6 +96,9 @@ pub const Atom = struct {
     calls: []const TextReloc,
     file: []const u8,
     line: u32,
+    /// A losing weak span keeps its bytes under a private name, but
+    /// contributes no symbol to the executable.
+    weak: ?enum { selected, shadowed } = null,
     /// Changes after the entry row, relative to the atom's start and line.
     rows: ?[]const Row = null,
     /// Object spans may include local functions from other files. Their

@@ -247,13 +247,12 @@ const Revision = struct {
         try r.inputs.appendSlice(r.arena, input);
     }
 
-    fn readInputs(r: *Revision, io: Io, paths: []const []const u8, inputs: []Session.LinkInput, listen: bool) !void {
-        for (paths, inputs) |name, *input| {
-            if (listen) try r.watch(name);
-            r.reading = name;
-            input.* = .{ .name = name, .bytes = try Dir.cwd().readFileAlloc(io, name, r.arena, .limited(1 << 28)) };
-            r.reading = null;
-        }
+    fn readInput(r: *Revision, io: Io, name: []const u8, listen: bool) !Session.LinkInput {
+        if (listen) try r.watch(name);
+        r.reading = name;
+        const bytes = try Dir.cwd().readFileAlloc(io, name, r.arena, .limited(1 << 28));
+        r.reading = null;
+        return .{ .name = name, .bytes = bytes };
     }
 
     fn analyze(r: *Revision, host: anytype, session: *Session, command: cli.Command) !void {
@@ -341,6 +340,7 @@ const Revision = struct {
             session.cancel();
             for ([_][]const Session.LinkInput{ r.objects, r.archives }) |inputs| {
                 for (inputs) |input| {
+                    if (input.objects_before) |position| hash.add(position);
                     hash.addBytes(input.name);
                     hash.addBytes(input.bytes);
                 }
@@ -413,8 +413,13 @@ const Host = struct {
         const listen = b.listen != null;
         const objects = try r.arena.alloc(Session.LinkInput, b.objects.len + b.c_sources.len);
         const archives = try r.arena.alloc(Session.LinkInput, b.archives.len);
-        try r.readInputs(io, b.objects, objects[0..b.objects.len], listen);
-        try r.readInputs(io, b.archives, archives, listen);
+        var next: usize = 0;
+        for (archives, b.archives) |*input, ar| {
+            while (next < ar.objects_before) : (next += 1) objects[next] = try r.readInput(io, b.objects[next], listen);
+            input.* = try r.readInput(io, ar.path, listen);
+            input.objects_before = next;
+        }
+        while (next < b.objects.len) : (next += 1) objects[next] = try r.readInput(io, b.objects[next], listen);
         if (b.c_sources.len != 0) {
             const zig = try r.upstream(h.process);
             const triple = if (std.mem.eql(u8, b.target, "native")) "x86_64-linux-" ++ @tagName(builtin.abi) else b.target;

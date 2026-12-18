@@ -124,6 +124,7 @@ const Layout = struct {
         var refs: usize = 0;
         for (atoms) |a| {
             try a.validate();
+            if (a.weak != null) return error.UnsupportedRelocation;
             if (a.code.len > std.math.maxInt(u32) - code) return error.ImageTooLarge;
             try l.add(gpa, a.name, text, code, a.code.len);
             try l.dwarf.addFiles(gpa, a);
@@ -146,13 +147,13 @@ const Layout = struct {
         // Pointers have no external symbol kind. Resolve them against definitions
         // before adding undefined functions for external calls.
         for (data) |d| for (d.pointers) |p| {
-            if (p.encoding == .pc32) return error.UnsupportedRelocation; // Requires the original text section layout.
+            if (p.weak_addend != null or p.encoding == .pc32) return error.UnsupportedRelocation;
             const target = l.symbols.get(p.target) orelse return error.MissingSymbol;
             if (p.target_offset >= target.entry.size) return error.InvalidAtom;
             if (target.entry.info.type == .FUNC and p.target_offset != 0) return error.UnsupportedRelocation;
         };
         for (atoms) |a| for (a.calls) |ref| {
-            if (ref.absolute()) return error.UnsupportedRelocation;
+            if (ref.weak_addend != null or ref.absolute()) return error.UnsupportedRelocation;
             if (l.symbols.get(ref.target)) |s| {
                 if ((s.entry.info.type == .OBJECT) != (ref.kind == .data)) return error.WrongSymbolKind;
                 if (ref.kind == .data and ref.target_offset >= s.entry.size) return error.InvalidCall;

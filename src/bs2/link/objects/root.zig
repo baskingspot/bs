@@ -10,7 +10,12 @@ const atom = @import("atom");
 const dwarf = @import("dwarf");
 const elf_object = @import("elf_object");
 
-pub const Input = struct { name: []const u8, bytes: []const u8 };
+pub const Input = struct {
+    name: []const u8,
+    bytes: []const u8,
+    /// An archive's position among direct inputs. Omit for archives after all objects.
+    objects_before: ?usize = null,
+};
 
 /// Borrow inputs until return. The caller owns the archive. Never resolve
 /// references here: each member must remain independently extractable.
@@ -56,8 +61,10 @@ pub const Error = elf_object.Error || Allocator.Error || error{
 /// immediately. Resolve the entry last, as LLD does.
 /// Initial atoms' data references stay for linkWithData.
 /// Reader errors propagate for every inspected member, even a non-match;
-/// unvisited archive tails are not validated. Only duplicate COMDAT functions
-/// coalesce, keeping the first selected copy. Failure frees all storage.
+/// unvisited archive tails are not validated. Weak references never extract.
+/// A direct weak definition outranks a lazy strong one. Among lazy providers
+/// prefer strong, then input order. Re-rank the live definitions. Only duplicate
+/// COMDAT groups discard their bytes and references. Failure frees all storage.
 /// Until Result.deinit keep input bytes, names and initial atoms' referenced
 /// slices intact. The three outer input arrays may be discarded on return.
 pub fn resolve(gpa: Allocator, initial: []const atom.Atom, objects: []const Input, archives: []const Input, entry: []const u8) Error!Result {
@@ -65,25 +72,48 @@ pub fn resolve(gpa: Allocator, initial: []const atom.Atom, objects: []const Inpu
     errdefer arena.deinit();
     var r: Resolver = .{ .gpa = gpa, .out = arena.allocator(), .archives = archives };
     defer r.symbols.deinit(gpa);
+    defer r.fallbacks.deinit(gpa);
+    defer r.groups.deinit(gpa);
+    defer r.local_labels.deinit(gpa);
     defer r.pending.deinit(gpa);
-    for (initial) |a| try r.define(a.name, .code);
+    for (initial) |a| {
+        if (a.weak != null) return error.UnsupportedObject;
+        try r.define(a.name, .code);
+    }
     try r.atoms.appendSlice(r.out, initial);
-    for (objects) |obj| try r.include(obj, null);
+    for (objects, 1..) |obj, i| try r.include(.{ .input = obj, .order = .{ .objects = i, .member = 0 } }, null);
     for (initial) |a| for (a.calls) |call| {
         if (call.absolute()) return error.UnsupportedRelocation;
-        if (call.kind == .call) try r.demand(call.target);
+        if (call.kind == .call and call.weak_addend == null) try r.demand(call.target);
     };
-    for (r.pending.items) |p| try r.demand(p.target.*);
+    for (r.pending.items) |p| if (!p.weak) try r.demand(p.target.*);
     try r.extract(entry);
+    // Zig's second resolution pass ranks only live members. A dormant
+    // strong provider must not hide an incidentally included weak function.
+    for (r.fallbacks.keys(), r.fallbacks.values()) |name, fallback| {
+        const live = fallback.live orelse continue;
+        if (r.symbols.get(name)) |sym| if (sym == .code) continue;
+        try r.define(name, .code);
+        r.atoms.items[live.index].name = name;
+        r.atoms.items[live.index].weak = .selected;
+    }
+    for (r.local_labels.items) |label| label.target.* = r.atoms.items[label.index].name;
     if (try r.lookup(entry) != .code) return error.WrongSymbolKind;
     for (initial) |a| for (a.calls) |call| {
-        if (call.kind == .call and try r.lookup(call.target) != .code) return error.WrongSymbolKind;
+        if (call.kind == .call and call.weak_addend == null and try r.lookup(call.target) != .code) return error.WrongSymbolKind;
     };
     for (r.pending.items) |pending| {
-        const sym = try r.lookup(pending.target.*);
+        if (pending.discarded) continue;
+        const sym = r.lookup(pending.target.*) catch |err| {
+            if (!pending.weak) return err;
+            continue;
+        };
         if (sym == .code) {
             if (pending.kind == .data) return error.WrongSymbolKind;
             if (pending.delta != 0) return error.UnsupportedRelocation;
+            if (pending.text) |ref| if (!ref.absolute()) {
+                ref.kind = .call;
+            };
         } else {
             if (pending.kind == .code) return error.WrongSymbolKind;
             const d = r.data.items[sym.data.index];
@@ -97,11 +127,27 @@ pub fn resolve(gpa: Allocator, initial: []const atom.Atom, objects: []const Inpu
 }
 
 const Resolver = struct {
+    // Member zero is the direct object itself. Number archive members in
+    // scan order, including across consecutive archives in the same gap.
+    const Order = struct {
+        objects: usize,
+        member: usize,
+
+        fn before(a: Order, b: Order) bool {
+            return if (a.objects == b.objects) a.member < b.member else a.objects < b.objects;
+        }
+    };
+    const Member = struct { input: Input, order: Order };
+    const Fallback = struct {
+        // Cleared on inclusion even if another copy won the COMDAT group.
+        first: ?Member,
+        live: ?struct { order: Order, index: usize } = null,
+    };
     const Symbol = union(enum) {
-        provider: Input,
+        provider: Member,
         needed,
         code,
-        comdat,
+        weak,
         data: struct { index: usize, offset: u64 },
     };
     const Sections = std.AutoHashMapUnmanaged(u16, usize);
@@ -110,13 +156,22 @@ const Resolver = struct {
     out: Allocator,
     archives: []const Input,
     current: ?archive.Reader = null,
+    order: Order = .{ .objects = 0, .member = 0 },
+    fallbacks: std.array_hash_map.String(Fallback) = .empty,
     symbols: std.StringHashMapUnmanaged(Symbol) = .empty,
+    groups: std.StringHashMapUnmanaged(struct { order: Order, index: usize, begin: usize, end: usize }) = .empty,
+    // SECTION relocations stay with their original span, even when a later
+    // strong definition takes its name. Atom indices survive list growth.
+    local_labels: std.ArrayList(struct { index: usize, target: *[]const u8 }) = .empty,
     needed: usize = 0,
     pending: std.ArrayList(struct {
         target: *[]const u8,
         offset: *u32,
         delta: i64,
         symbol: u32,
+        weak: bool,
+        discarded: bool = false,
+        text: ?*atom.TextReloc = null,
         kind: enum { code, data, either },
     }) = .empty,
     atoms: std.ArrayList(atom.Atom) = .empty,
@@ -127,7 +182,8 @@ const Resolver = struct {
         if (slot.found_existing) switch (slot.value_ptr.*) {
             .needed => r.needed -= 1,
             .provider => {},
-            .code, .comdat, .data => return error.DuplicateSymbol,
+            .weak => if (symbol != .code) return error.DuplicateSymbol,
+            .code, .data => return error.DuplicateSymbol,
         };
         slot.value_ptr.* = symbol;
     }
@@ -154,7 +210,8 @@ const Resolver = struct {
         return r.out.print(":text:{d}:{d}", .{ first, section });
     }
 
-    fn include(r: *Resolver, input: Input, work: ?*std.ArrayList([]const u8)) Error!void {
+    fn include(r: *Resolver, member: Member, work: ?*std.ArrayList([]const u8)) Error!void {
+        const input = member.input;
         const start = r.pending.items.len;
         var reader = try elf_object.Reader.init(input.bytes);
         var sections: Sections = .empty;
@@ -167,16 +224,43 @@ const Resolver = struct {
         // Append in reader order without inserting atoms between text spans:
         // assembler-resolved calls can cross their boundaries in either direction.
         const first = r.atoms.items.len;
+        var weak_spans: std.StringHashMapUnmanaged(usize) = .empty;
+        defer weak_spans.deinit(r.gpa);
         while (try reader.next()) |f| {
-            if (f.comdat) {
-                // A lazy provider has not contributed its group yet.
-                if (r.symbols.get(f.name)) |sym| if (sym == .comdat) continue;
-                try r.define(f.name, .comdat);
-            } else if (!f.private) try r.define(f.name, .code);
+            var name = f.name;
+            var atom_index = r.atoms.items.len;
+            if (f.private) {
+                name = try r.privateName(first, f.section);
+            } else if (f.weak) {
+                const candidate = try r.rememberWeak(f.name, member);
+                if (candidate.first != null and candidate.first.?.order.member == member.order.member) candidate.first = null;
+                if (f.comdat) {
+                    // A backward pull can reveal an earlier live group. Each
+                    // group owns a whole text section, so reuse its atom slot.
+                    const slot = try r.groups.getOrPut(r.gpa, f.name);
+                    if (slot.found_existing) {
+                        const old = slot.value_ptr.*;
+                        if (!member.order.before(old.order)) continue;
+                        for (r.pending.items[old.begin..old.end]) |*p| p.discarded = true;
+                        atom_index = old.index;
+                    }
+                    slot.value_ptr.* = .{ .order = member.order, .index = atom_index, .begin = r.pending.items.len, .end = undefined };
+                }
+                const span = try weak_spans.getOrPut(r.gpa, f.name);
+                if (span.found_existing) return error.UnsupportedObject;
+                span.value_ptr.* = atom_index;
+                if (candidate.live == null or member.order.before(candidate.live.?.order)) {
+                    candidate.live = .{ .order = member.order, .index = atom_index };
+                }
+                // A direct definition satisfies demand now, but only input
+                // order among live copies decides which span gets the name.
+                if (member.order.member == 0 and !r.symbols.contains(f.name)) try r.define(f.name, .weak);
+                name = try r.out.print(":weak:{d}", .{atom_index});
+            } else try r.define(f.name, .code);
             if (reader.text_offsets) {
                 // For text, the section index names the first contiguous span.
                 const slot = try sections.getOrPut(r.gpa, f.section);
-                if (!slot.found_existing) slot.value_ptr.* = r.atoms.items.len;
+                if (!slot.found_existing) slot.value_ptr.* = atom_index;
             }
             var relaxed: ?[]u8 = null;
             var calls = f.calls;
@@ -205,8 +289,9 @@ const Resolver = struct {
                     .kind = switch (rel.info.type) {
                         @backingInt(std.elf.R_X86_64.@"32S") => .abs32s,
                         @backingInt(std.elf.R_X86_64.@"64") => .abs64,
-                        else => if (call.section == null) .call else .data,
+                        else => if (call.section == null or sym.info.type == .FUNC) .call else .data,
                     },
+                    .weak_addend = if (sym.info.bind == .WEAK and sym.shndx == std.elf.SHN_UNDEF) call.target_offset else null,
                     .target = call.target,
                     .offset = call.offset,
                     .trailing = call.trailing,
@@ -223,17 +308,22 @@ const Resolver = struct {
                         .target = &ref.target,
                         .offset = &ref.target_offset,
                         .delta = call.target_offset,
-                        .kind = if (ref.kind == .call) .code else .data,
+                        .weak = ref.weak_addend != null,
+                        .text = ref,
+                        .kind = if (ref.kind == .call or sym.info.type == .FUNC) .code else if (sym.info.type == .NOTYPE and call.address) .either else .data,
                     });
                 }
             }
-            try r.atoms.append(r.out, .{
-                .name = if (f.private) try r.privateName(first, f.section) else f.name,
+            if (f.comdat) r.groups.getPtr(f.name).?.end = r.pending.items.len;
+            if (atom_index == r.atoms.items.len) _ = try r.atoms.addOne(r.out);
+            r.atoms.items[atom_index] = .{
+                .name = name,
+                .weak = if (f.weak) .shadowed else null,
                 .code = relaxed orelse f.code,
                 .calls = refs[0..count],
                 .file = Io.Dir.path.basename(input.name),
                 .line = 1,
-            });
+            };
         }
         if (try reader.bs2Lines()) |lines| {
             const address = dwarf.readLines(r.out, lines.bytes, r.atoms.items[first..]) catch |err| switch (err) {
@@ -258,6 +348,7 @@ const Resolver = struct {
                         .target_offset = @intCast(rel.addend),
                         .encoding = .pc32,
                     };
+                    try r.local_labels.append(r.gpa, .{ .index = base, .target = &ref.target });
                 } else if (try reader.textPointer(rel, !reader.sections[s.info].flags.shf.WRITE)) |helper| {
                     ref.* = .{
                         .encoding = .abs64,
@@ -265,6 +356,10 @@ const Resolver = struct {
                         .target = if (helper.owner.info.bind == .LOCAL) try r.privateName(first, helper.owner.shndx) else std.mem.sliceTo(reader.strings[helper.owner.name..], 0),
                         .target_offset = helper.offset,
                     };
+                    if (helper.owner.info.bind == .WEAK) {
+                        const span = weak_spans.get(ref.target) orelse return error.UnsupportedRelocation;
+                        try r.local_labels.append(r.gpa, .{ .index = span, .target = &ref.target });
+                    }
                 } else if (sym.shndx != std.elf.SHN_UNDEF and sym.info.type != .FUNC) {
                     const dest = try r.sectionIndex(&reader, &sections, sym.shndx);
                     ref.* = .{
@@ -276,7 +371,9 @@ const Resolver = struct {
                 } else {
                     ref.* = .{ .offset = rel.offset, .target = std.mem.sliceTo(reader.strings[sym.name..], 0), .encoding = .abs64, .target_offset = 0 };
                     if (sym.shndx != std.elf.SHN_UNDEF) continue;
+                    if (sym.info.bind == .WEAK) ref.weak_addend = rel.addend;
                     try r.pending.append(r.gpa, .{
+                        .weak = ref.weak_addend != null,
                         .symbol = rel.info.sym,
                         .target = &ref.target,
                         .offset = &ref.target_offset,
@@ -294,14 +391,14 @@ const Resolver = struct {
         const stack = work orelse return;
         const refs = r.pending.items[start..];
         if (refs.len < 2) {
-            if (refs.len == 1) try stack.append(r.gpa, refs[0].target.*);
+            if (refs.len == 1 and !refs[0].weak) try stack.append(r.gpa, refs[0].target.*);
             return;
         }
         // LLD follows references depth first in symbol order, not relocation
         // order. Push each referenced symbol once, in reverse, without recursion.
         var used = try std.bit_set.Dynamic.initEmpty(r.gpa, reader.symbols.len);
         defer used.deinit(r.gpa);
-        for (refs) |ref| used.set(ref.symbol);
+        for (refs) |ref| if (!ref.weak) used.set(ref.symbol);
         var it = used.iterator(.{ .direction = .reverse });
         while (it.next()) |i| try stack.append(r.gpa, std.mem.sliceTo(reader.strings[reader.symbols[i].name..], 0));
     }
@@ -316,7 +413,6 @@ const Resolver = struct {
     fn lookup(r: *Resolver, name: []const u8) Error!Symbol {
         const sym = r.symbols.get(name) orelse return error.MissingSymbol;
         if (sym == .needed or sym == .provider) return error.MissingSymbol;
-        if (sym == .comdat) return .code;
         return sym;
     }
 
@@ -324,40 +420,65 @@ const Resolver = struct {
         var work: std.ArrayList([]const u8) = .empty;
         defer work.deinit(r.gpa);
         var entry_phase = false;
+        var exhausted = false;
         while (true) {
-            var provider: ?Input = null;
+            var provider: ?Member = null;
             if (work.pop()) |name| {
-                if (r.symbols.get(name)) |sym| {
-                    if (sym != .provider) continue;
+                const sym: Symbol = r.symbols.get(name) orelse .needed;
+                if (sym == .provider) {
                     provider = sym.provider;
+                } else if (sym != .needed) {
+                    continue;
+                } else if (exhausted) {
+                    const candidate = r.fallbacks.get(name) orelse continue;
+                    provider = candidate.first orelse continue;
                 } else {
                     try r.demand(name);
                     // Entry extraction logically runs after all archives. Look
                     // up one name at a time so unused tails stay uninspected.
                     if (!entry_phase) continue;
                 }
-            } else if (r.needed == 0) {
+            } else if (r.needed == 0 or exhausted) {
                 if (entry_phase) return;
-                if (r.symbols.get(entry)) |sym| if (sym != .provider) return;
                 entry_phase = true;
                 try work.append(r.gpa, entry);
                 continue;
             }
-            const input = provider orelse try r.scan() orelse return;
+            const input = provider orelse try r.scan() orelse {
+                // Elf/file.zig:symbolRank gives every lazy strong provider
+                // priority over every lazy weak one. Only settle outstanding
+                // weak candidates after the last archive, in encounter order.
+                if (r.fallbacks.count() == 0) return;
+                exhausted = true;
+                var i = r.fallbacks.count();
+                while (i != 0) {
+                    i -= 1;
+                    const name = r.fallbacks.keys()[i];
+                    if (r.symbols.get(name)) |sym| if (sym == .needed) try work.append(r.gpa, name);
+                }
+                continue;
+            };
             try r.include(input, &work);
         }
     }
 
-    fn remember(r: *Resolver, name: []const u8, member: Input) Error!bool {
+    fn rememberWeak(r: *Resolver, name: []const u8, member: Member) Error!*Fallback {
+        const slot = try r.fallbacks.getOrPut(r.gpa, name);
+        if (!slot.found_existing) slot.value_ptr.* = .{ .first = member };
+        return slot.value_ptr;
+    }
+
+    fn remember(r: *Resolver, name: []const u8, member: Member) Error!bool {
         const slot = try r.symbols.getOrPut(r.gpa, name);
         if (!slot.found_existing) slot.value_ptr.* = .{ .provider = member };
         return slot.value_ptr.* == .needed;
     }
 
-    fn scan(r: *Resolver) Error!?Input {
+    fn scan(r: *Resolver) Error!?Member {
         while (true) {
             if (r.current == null) {
                 if (r.archives.len == 0) return null;
+                r.order.objects = r.archives[0].objects_before orelse std.math.maxInt(usize);
                 r.current = try archive.Reader.init(r.archives[0].bytes);
                 r.archives = r.archives[1..];
             }
@@ -366,9 +487,12 @@ const Resolver = struct {
                 continue;
             };
             var reader = try elf_object.Reader.init(member.bytes);
-            const input: Input = .{ .name = member.name, .bytes = member.bytes };
+            r.order.member += 1;
+            const input: Member = .{ .input = .{ .name = member.name, .bytes = member.bytes }, .order = r.order };
             while (try reader.next()) |f| {
-                if (!f.private and try r.remember(f.name, input)) return input;
+                if (f.weak) {
+                    _ = try r.rememberWeak(f.name, input);
+                } else if (!f.private and try r.remember(f.name, input)) return input;
             }
             for (reader.symbols) |sym| {
                 const d = try reader.dataSymbol(sym) orelse continue;
@@ -446,7 +570,117 @@ fn checkArchive(gpa: Allocator, inputs: []const Input) !void {
     try testing.expectEqual(null, try reader.next());
 }
 
-test "both callers bind to the first selected weak COMDAT function" {
+test "model two providers, direct, lazy or pulled independently, with a required or optional call" {
+    // 3 placements x 2 bindings per provider x 2 caller bindings.
+    for (0..72) |mask| {
+        const optional = mask & 1 != 0;
+        const weak_a = mask & 2 != 0;
+        const weak_b = mask & 4 != 0;
+        const placement_a = mask / 8 % 3;
+        const placement_b = mask / 24;
+        const lazy_a = placement_a != 0;
+        const lazy_b = placement_b != 0;
+        var caller = fixture('m', 'n', 't');
+        var a = fixture('t', 'a', 'm');
+        var b = fixture('t', 'b', 'm');
+        if (optional) caller[156] = 0x20;
+        if (weak_a) a[108] = 0x22;
+        if (weak_b) b[108] = 0x22;
+        const lib_a = std.elf.ARMAG ++ header("a.o/") ++ a;
+        const lib_b = std.elf.ARMAG ++ header("b.o/") ++ b;
+        var direct: [3]Input = undefined;
+        var libs: [2]Input = undefined;
+        direct[0] = .{ .name = "main.o", .bytes = &caller };
+        var n: usize = 1;
+        var l: usize = 0;
+        for ([_]bool{ lazy_a, lazy_b }, [_][]const u8{ &a, &b }, [_][]const u8{ lib_a, lib_b }, [_][]const u8{ "a.o", "b.o" }) |lazy, obj, lib, name| {
+            if (lazy) {
+                libs[l] = .{ .name = "lib.a", .bytes = lib };
+                l += 1;
+            } else {
+                direct[n] = .{ .name = name, .bytes = obj };
+                n += 1;
+            }
+        }
+        const pulls = [_]atom.TextReloc{ .call("a", 1), .call("b", 6) };
+        const initial: atom.Atom = .{
+            .name = "root",
+            .file = "root.zig",
+            .line = 1,
+            .code = "\xe8....\xe8....",
+            .calls = pulls[@intFromBool(placement_a != 2)..if (placement_b == 2) @as(usize, 2) else 1],
+        };
+        const result = resolve(testing.allocator, &.{initial}, direct[0..n], libs[0..l], "n");
+        // Rank all providers to mark live members, then only the live ones.
+        const demands_archive = !optional and lazy_a and lazy_b;
+        const prefer_b = weak_a and !weak_b;
+        const live_a = placement_a != 1 or (demands_archive and !prefer_b);
+        const live_b = placement_b != 1 or (demands_archive and prefer_b);
+        if (live_a and live_b and !weak_a and !weak_b) {
+            try testing.expectError(error.DuplicateSymbol, result);
+            continue;
+        }
+        var linked = try result;
+        defer linked.deinit();
+        const b_wins = live_b and (!live_a or prefer_b or (weak_a == weak_b and lazy_a and !lazy_b));
+        const winner: ?[]const u8 = if (b_wins) "b.o" else if (live_a) "a.o" else null;
+        const count: usize = @as(usize, @intFromBool(live_a)) + @intFromBool(live_b);
+        try testing.expectEqual(3 + 2 * count, linked.atoms.len);
+        var found: ?[]const u8 = null;
+        for (linked.atoms) |item| if (std.mem.eql(u8, item.name, "t")) {
+            try testing.expect(found == null);
+            try testing.expectEqual(if (b_wins) weak_b else weak_a, item.weak == .selected);
+            found = item.file;
+        };
+        try testing.expectEqualDeep(winner, found);
+    }
+}
+
+fn checkLiveWeak(gpa: Allocator) !void {
+    // b pulls a backwards. Both supply a weak t; the earlier a wins even
+    // though b was extracted first. A dormant strong t cannot displace it.
+    var a = fixture('t', 'a', 'm');
+    var b = fixture('t', 'b', 'a');
+    a[108] = 0x22;
+    b[108] = 0x22;
+    const lib = std.elf.ARMAG ++ header("s.o/") ++ fixture('t', 's', '?') ++
+        header("a.o/") ++ a ++ header("b.o/") ++ b;
+    const direct = fixture('m', 'n', 'b');
+    var result = try resolve(gpa, &.{}, &.{.{ .name = "main.o", .bytes = &direct }}, &.{.{ .name = "lib.a", .bytes = lib }}, "m");
+    defer result.deinit();
+    try testing.expectEqual(6, result.atoms.len);
+    try testing.expectEqualStrings("b.o", result.atoms[2].file);
+    try testing.expectEqualStrings("a.o", result.atoms[4].file);
+    try testing.expectEqualStrings("t", result.atoms[4].name);
+}
+
+test "live weak ties follow archive order after backward extraction" {
+    try testing.checkAllAllocationFailures(testing.allocator, checkLiveWeak, .{});
+}
+
+test "an earlier archive wins a weak tie only when another symbol pulls its member" {
+    var a = fixture('t', 'a', 'm');
+    var b = fixture('t', 'b', 'm');
+    a[108] = 0x22;
+    b[108] = 0x22;
+    const lib = std.elf.ARMAG ++ header("a.o/") ++ a;
+    for ([_]u8{ 'a', 't' }) |target| {
+        const caller = fixture('m', 'n', target);
+        const direct = [_]Input{ .{ .name = "main.o", .bytes = &caller }, .{ .name = "b.o", .bytes = &b } };
+        for (0..3) |position| {
+            var result = try resolve(testing.allocator, &.{}, &direct, &.{
+                .{ .name = "lib.a", .bytes = lib, .objects_before = position },
+            }, "m");
+            defer result.deinit();
+            try testing.expectEqual(if (target == 'a') @as(usize, 6) else 4, result.atoms.len);
+            const winner: usize = if (target == 'a' and position < 2) 4 else 2;
+            try testing.expectEqualStrings("t", result.atoms[winner].name);
+            try testing.expect(result.atoms[winner].weak == .selected);
+        }
+    }
+}
+
+test "both callers bind to the earliest live weak COMDAT even when pulled backwards" {
     var a = fixture('t', 'a', 't') ++ @as([136]u8, @splat(0));
     a[60] = 7;
     a[108] = 0x22; // Weak signature in section 6.
@@ -478,14 +712,32 @@ test "both callers bind to the first selected weak COMDAT function" {
     var result = try resolve(testing.allocator, &.{}, &.{.{ .name = "xy.o", .bytes = &direct }}, &.{.{ .name = "lib.a", .bytes = lib }}, "a");
     defer result.deinit();
     try testing.expectEqual(5, result.atoms.len);
-    try testing.expectEqualSlices(u8, "\xcc", result.atoms[2].code);
+    try testing.expectEqualSlices(u8, "\xc3", result.atoms[2].code);
     for (result.atoms[3..]) |caller| try testing.expectEqualDeep(atom.TextReloc.call("t", 2), caller.calls[0]);
 
     const strong = fixture('t', 's', 'a');
     const s: Input = .{ .name = "strong.o", .bytes = &strong };
     const weak: Input = .{ .name = "a.o", .bytes = &a };
-    try testing.expectError(error.DuplicateSymbol, resolve(testing.allocator, &.{}, &.{ s, weak }, &.{}, "a"));
-    try testing.expectError(error.DuplicateSymbol, resolve(testing.allocator, &.{}, &.{ weak, s }, &.{}, "a"));
+    for ([_][2]Input{ .{ s, weak }, .{ weak, s } }) |inputs| {
+        var linked = try resolve(testing.allocator, &.{}, &inputs, &.{}, "a");
+        defer linked.deinit();
+        var matches: usize = 0;
+        for (linked.atoms) |item| {
+            if (!std.mem.eql(u8, item.name, "t")) continue;
+            try testing.expectEqualStrings("strong.o", item.file);
+            matches += 1;
+        }
+        try testing.expectEqual(1, matches);
+    }
+    // COMDAT controls coalescing, not the rank of a lazy weak signature.
+    const later = std.elf.ARMAG ++ header("strong.o/") ++ fixture('t', 's', 'x');
+    const caller = fixture('x', 'y', 't');
+    var ranked = try resolve(testing.allocator, &.{}, &.{.{ .name = "caller.o", .bytes = &caller }}, &.{
+        .{ .name = "lib.a", .bytes = lib }, .{ .name = "later.a", .bytes = later },
+    }, "y");
+    defer ranked.deinit();
+    try testing.expectEqual(4, ranked.atoms.len);
+    try testing.expectEqualStrings("strong.o", ranked.atoms[2].file);
     for ([_]u8{ 5, 6 }) |section| {
         var bad = a;
         bad[500] = section;
@@ -951,6 +1203,12 @@ test "adjacent PC32 slots keep the text base and the full RELA addend" {
         try testing.expectEqualStrings("d", slot.target);
         try testing.expectEqual(addend, slot.target_offset);
     }
+    b[132] = 0x22;
+    const strong = fixture('d', 'x', 'p');
+    var overridden = try resolve(testing.allocator, &.{}, &.{ inputs[0], .{ .name = "strong.o", .bytes = &strong } }, &.{}, "d");
+    defer overridden.deinit();
+    try testing.expect(!std.mem.eql(u8, "d", overridden.atoms[0].name));
+    for (overridden.data[0].pointers) |slot| try testing.expectEqualStrings(overridden.atoms[0].name, slot.target);
     for ([_][2]usize{ .{ 640, 3 }, .{ 640, 13 }, .{ 656, 12 }, .{ 110, 5 }, .{ 652, 2 } }) |change| {
         var bad = b;
         bad[change[0]] = @intCast(change[1]);
@@ -981,8 +1239,18 @@ test "section and local object pointers can refer back to their own storage" {
     try testing.expectError(error.UnsupportedRelocation, elf_object.Reader.init(&b));
 }
 
+test "an unsupported weak data definition cannot silently resolve to zero" {
+    var load = externalLoad();
+    load[156] = 0x20;
+    var data = dataOnly();
+    data[156] = 0x21;
+    try testing.expectError(error.UnsupportedObject, resolve(testing.allocator, &.{}, &.{
+        .{ .name = "load.o", .bytes = &load }, .{ .name = "data.o", .bytes = &data },
+    }, &.{}, "a"));
+}
+
 test "pointer fields reject overlap, overrun, wrong kinds and overflowing addends" {
-    for ([_][2]usize{ .{ 640, 7 }, .{ 640, 9 }, .{ 624, 10 }, .{ 632, 1 }, .{ 132, 0x20 } }) |change| {
+    for ([_][2]usize{ .{ 640, 7 }, .{ 640, 9 }, .{ 624, 10 }, .{ 632, 1 }, .{ 132, 0x21 } }) |change| {
         var b = pointers();
         b[change[0]] = @intCast(change[1]);
         try testing.expectError(error.UnsupportedRelocation, elf_object.Reader.init(&b));
