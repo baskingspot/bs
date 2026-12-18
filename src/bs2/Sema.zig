@@ -31934,9 +31934,9 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
     const ty = try s.typeBinding(arg);
     return switch (ty) {
         .function_pointer_type => |ptr| if (ptr == .callback) .{ .inline_callback_type = ptr.callback } else error.UnsupportedSignature,
-        // Rebuilding a declared union in an expanded body would give its
-        // generated tag a different identity from the caller's tag.
-        .union_type => blk: {
+        // Keep the caller's generated tag identity or error set and payload
+        // in the expanded body. These bindings borrow the analysis arena.
+        .union_type, .error_union_type, .error_set => blk: {
             const local = try s.arena.create(Local);
             local.* = ty;
             saved.* = local;
@@ -32821,7 +32821,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
         }
         switch (element.*) {
             .union_value => |v| element.* = try v.snapshot(s),
-            .union_slot => {},
+            .union_slot, .captured_error => {},
             .integer, .wide, .wide_int, .spill, .boolean, .float, .float_literal, .type_value, .nominal_type, .enum_value, .tuple, .void_value, .anonymous, .null_value, .enum_literal, .optional_slice => {},
             .record => |r| if (r.borrow != .none or r.ty.hasBorrow(.any)) return error.UnsupportedExpression,
             else => return error.UnsupportedExpression,
@@ -32837,7 +32837,7 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, borrows_loca
     remaining.* -= elements.len;
     var needs_expansion = false;
     for (elements) |element| switch (element) {
-        .enum_value => |e| {
+        inline .captured_error, .enum_value => |e| {
             if (is_comptime and s.values.items[e.ref].kind != .constant) return error.RuntimeArgument;
             needs_expansion = true;
         },
@@ -35538,6 +35538,21 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 if (param.is_comptime or param.optional) return error.UnsupportedSignature;
                 sig.callbacks.set(index);
                 sig.aggregate_info[index] = .{ .callback = instance[param.ty.parameter].inline_callback_type };
+            }
+            if (param.ty == .parameter and instance[param.ty.parameter] == .inline_local) {
+                const binding = named.inline_locals[param.ty.parameter].*;
+                if (param.is_comptime or param.optional or op.value != null) return error.UnsupportedSignature;
+                const ty = try s.arena.create(Program.Result);
+                ty.* = switch (binding) {
+                    .error_set => |set| .{ .bare_error = closedSet(set) },
+                    .error_union_type => |eu| blk: {
+                        if (eu.set != .explicit or eu.payload.* != .type_value) return error.UnsupportedSignature;
+                        break :blk try Program.Result.errorScalar(try eu.payload.type_value.scalar(), closedSet(eu.set.explicit));
+                    },
+                    else => return error.UnsupportedSignature,
+                };
+                sig.error_params.set(index);
+                sig.aggregate_info[index] = .{ .error_type = ty };
             }
             if (param.ty != .any_type) named.records[index] = try named.packedOf(param.ty, instance);
             if (named.records[index]) |ty| {

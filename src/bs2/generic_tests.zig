@@ -8,6 +8,35 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "anytype forwards an error union peer type and both values" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn outer(a: anytype, b: anytype) u32 {
+        \\    const T = @TypeOf(a, b);
+        \\    return inner(T, a, b);
+        \\}
+        \\fn inner(comptime T: type, a: T, b: T) u32 {
+        \\    if (T != error{Z}!u32) return 0;
+        \\    const x = a catch return 0;
+        \\    const y = b catch |err| return inspect(.{ x, err });
+        \\    return x + y;
+        \\}
+        \\fn inspect(pair: anytype) u32 {
+        \\    return pair[0] + code(@TypeOf(pair[1]), pair[1]);
+        \\}
+        \\fn code(comptime T: type, err: T) u32 {
+        \\    return if (err == error.Z) 30 else 0;
+        \\}
+        \\export fn start() u32 {
+        \\    const a: error{Z}!u32 = 12;
+        \\    const b: error{Z}!u32 = error.Z;
+        \\    if (outer(a, a) != 24 or outer(b, b) != 0) return 1;
+        \\    return outer(a, b);
+        \\}
+    , "start", 42);
+}
+
 test "factory result captures a type read from a mutable local" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
