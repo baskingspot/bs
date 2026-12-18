@@ -44,6 +44,9 @@ file_path: []const u8,
 tree: Ast,
 lines: LineIndex,
 zir: Zir,
+// Borrow both columns once. Debug leaves a Slice.items call on every read.
+tags: []const Inst.Tag,
+payloads: []const Inst.Data,
 borrowed: bool,
 std_root_sibling: bool,
 addresses: pointer.Addresses,
@@ -80,7 +83,21 @@ pub fn parse(gpa: Allocator, arena: Allocator, file_path: []const u8, source: [:
     return p;
 }
 
-pub const Syntax = struct { tree: Ast, zir: Zir };
+pub const Syntax = struct {
+    tree: Ast,
+    zir: Zir,
+    indexes: ?struct { lines: LineIndex, addresses: pointer.Addresses } = null,
+
+    /// Both indexes depend only on immutable frontend input. The arena must
+    /// outlive every session borrowing the syntax, just like the AST and ZIR.
+    pub fn indexed(tree: Ast, zir: Zir, arena: Allocator) !Syntax {
+        if (zir.hasCompileErrors()) return .{ .tree = tree, .zir = zir };
+        return .{ .tree = tree, .zir = zir, .indexes = .{
+            .lines = try LineIndex.init(arena, tree.source),
+            .addresses = try pointer.addresses(arena, &zir),
+        } };
+    }
+};
 
 pub fn parseZon(gpa: Allocator, path: []const u8, bytes: [:0]const u8, failure: *?Diagnostic) !frontend.Zoir {
     var tree = try Ast.parse(gpa, bytes, .{ .mode = .zon, .language = .newest });
@@ -118,7 +135,7 @@ fn frontendError(gpa: Allocator, path: []const u8, lines: LineIndex, span: Ast.S
 pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *const Syntax, failure: *?Diagnostic) !Program {
     const tree = parsed.tree;
     const zir = parsed.zir;
-    const lines = try LineIndex.init(arena, tree.source);
+    const lines = if (parsed.indexes) |idx| idx.lines else try LineIndex.init(arena, tree.source);
     if (zir.hasCompileErrors()) {
         const errors = zir.extraData(Inst.CompileErrors, zir.extra[@backingInt(Zir.ExtraIndex.compile_errors)]);
         const first = zir.extraData(Inst.CompileErrors.Item, errors.end).data;
@@ -135,9 +152,11 @@ pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *
         .tree = tree,
         .lines = lines,
         .zir = zir,
+        .tags = zir.instructions.items(.tag),
+        .payloads = zir.instructions.items(.data),
         .borrowed = true,
         .std_root_sibling = if (import_path.stdRelative(file_path)) |path| std.mem.findScalar(u8, path, '/') == null else false,
-        .addresses = try pointer.addresses(arena, &zir),
+        .addresses = if (parsed.indexes) |idx| idx.addresses else try pointer.addresses(arena, &zir),
         .decls = .empty,
         .records = .empty,
         .local_records = try arena.create(LocalRecords),
@@ -1044,11 +1063,11 @@ pub fn deinit(p: *Program, gpa: Allocator) void {
 }
 
 pub fn tag(p: *const Program, i: Inst.Index) Inst.Tag {
-    return p.zir.instructions.items(.tag)[@backingInt(i)];
+    return p.tags[@backingInt(i)];
 }
 
 pub fn data(p: *const Program, i: Inst.Index) Inst.Data {
-    return p.zir.instructions.items(.data)[@backingInt(i)];
+    return p.payloads[@backingInt(i)];
 }
 
 pub fn result(p: *const Program, body: []const Inst.Index) !Inst.Ref {

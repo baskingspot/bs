@@ -100,11 +100,13 @@ const Outcomes = std.EnumArray(Outcome, usize);
 // One worker owns these immutable copies. Reread every dependency: only exact
 // bytes can share syntax. Paths, imports and diagnostics stay session-local.
 const DependencySyntax = struct {
-    entries: [32]Session.Syntax = undefined,
+    entries: [64]Session.Syntax = undefined,
+    indexes: std.heap.ArenaAllocator.State = .init,
     len: usize = 0,
     remaining: usize = 4 * 1024 * 1024,
 
     fn deinit(cache: *DependencySyntax, gpa: Allocator) void {
+        cache.indexes.promote(gpa).deinit();
         for (cache.entries[0..cache.len]) |*entry| {
             const bytes = entry.tree.source;
             entry.zir.deinit(gpa);
@@ -129,8 +131,12 @@ const DependencySyntax = struct {
         errdefer gpa.free(bytes);
         var tree = try frontend.Ast.parse(gpa, bytes, .{ .language = .newest });
         errdefer tree.deinit(gpa);
+        var zir = try frontend.AstGen.generateWithoutSourceHashes(gpa, tree);
+        errdefer zir.deinit(gpa);
+        var indexes = cache.indexes.promote(gpa);
+        defer cache.indexes = indexes.state;
         const entry = &cache.entries[cache.len];
-        entry.* = .{ .tree = tree, .zir = try frontend.AstGen.generateWithoutSourceHashes(gpa, tree) };
+        entry.* = try Session.Syntax.indexed(tree, zir, indexes.allocator());
         cache.remaining -= source.len;
         cache.len += 1;
         return entry;
@@ -670,7 +676,7 @@ test "a failed retry preserves syntax; exact selection keeps imported code witho
         \\const Box = struct { test "nested" {} };
         \\comptime { _ = Box; }
         \\test "bad" { @compileError("blocked"); }
-        \\test "one" { if (dep.f() == 1) return error.Fail; }
+        \\test "one" { var x = dep.f(); const ptr = &x; ptr.* = 2; if (x == 1) return error.Fail; }
     )).?;
     var session = Session.init(testing.allocator);
     defer session.deinit();
@@ -693,6 +699,10 @@ test "a failed retry preserves syntax; exact selection keeps imported code witho
     try testing.expectEqual(1, session.committed.?.tests.?.len);
     try testing.expectEqualStrings("a.test.one", session.committed.?.tests.?[0].name);
     try testing.expectEqual(0, session.committed.?.files.parsed);
+    const program = &session.committed.?.files.by_path.get("a.zig").?.program;
+    const indexes = syntax.indexes.?;
+    try testing.expect(program.lines.newlines.ptr == indexes.lines.newlines.ptr);
+    try testing.expect(program.addresses.count() != 0 and program.addresses.metadata == indexes.addresses.metadata);
     try testing.expectEqual(error.TestNotFound, (try root.link(2, .{ .root_decl = .main_struct_inst })).blocked);
 }
 
