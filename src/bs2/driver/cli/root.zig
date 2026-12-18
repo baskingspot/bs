@@ -28,9 +28,11 @@ pub const usage =
     \\Objects and static libraries contain all exports and default to <root>.o and lib<root>.a. No entry point is required.
     \\Zig sources: --zig-lib-dir <dir> overrides ZIG_LIB_DIR and zig env for std imports.
     \\Replace <root.zig> with ([--dep [alias=]name]... -Mname=file.zig)...; the first module is main.
-    \\Executable options: [file.c | file.o | lib.a]... -fentry=<export>, -target <triple> (default native), -O Debug
-    \\For all C sources: [-I dir]... [-D name[=value]]... (joined forms also accepted)
-    \\Static x86_64-linux Debug: export fn main or pub fn main() void, u8 or !void.
+    \\Executable options: -fentry=<export>, -target <triple> (default native), -O Debug
+    \\Additional inputs for build-exe, run and test: [file.c | file.cpp | file.o | lib.a]...
+    \\For C and C++ sources: [-I dir]... [-D name[=value]]... (joined forms also accepted)
+    \\Freestanding C++ only: use extern "C" interfaces. No libc, C++ runtime, exceptions or RTTI.
+    \\Static x86_64-linux Debug: export fn main or pub fn main() void, u8, !void or !u8.
     \\Errors from main exit with status 1 without std logging or a stack trace.
     \\
 ;
@@ -45,19 +47,18 @@ pub const Command = union(enum) {
     build_lib: Build,
     run: Build,
     translate_c: translate_c.Request,
-    @"test": Test,
+    @"test": Build,
 
     pub fn checkOnly(command: Command) bool {
         return switch (command) {
-            inline .build_exe, .build_obj, .build_lib, .@"test" => |b| b.emit == .none,
+            .build_exe, .build_obj, .build_lib, .@"test" => |b| b.emit == .none,
             else => false,
         };
     }
 
     pub fn listener(command: Command) ?Listen {
         return switch (command) {
-            .build_exe, .build_obj, .build_lib => |b| b.listen,
-            .@"test" => |t| t.listen,
+            .build_exe, .build_obj, .build_lib, .@"test" => |b| b.listen,
             else => null,
         };
     }
@@ -104,17 +105,6 @@ pub const Graph = struct {
 
 const Emit = union(enum) { none, default, path: []const u8 };
 
-pub const Test = struct {
-    root: []const u8,
-    graph: Graph,
-    zig_lib_dir: ?[]const u8,
-    target: []const u8,
-    filters: []const []const u8,
-    emit: Emit,
-    no_exec: bool,
-    listen: ?Listen,
-};
-
 pub const Build = struct {
     root: []const u8,
     graph: Graph,
@@ -124,6 +114,8 @@ pub const Build = struct {
     objects: []const []const u8,
     archives: []const []const u8,
     entry: ?[]const u8,
+    filters: []const []const u8,
+    no_exec: bool,
     emit: Emit,
     target: []const u8,
     listen: ?Listen,
@@ -183,9 +175,9 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     const is_test = std.mem.eql(u8, cmd, "test");
     const object = std.mem.eql(u8, cmd, "build-obj");
     const library = std.mem.eql(u8, cmd, "build-lib");
-    const executable = run or std.mem.eql(u8, cmd, "build-exe");
+    const executable = run or is_test or std.mem.eql(u8, cmd, "build-exe");
     const translate = std.mem.eql(u8, cmd, "translate-c");
-    if (!executable and !is_test and !object and !library and !translate) return error.UnknownCommand;
+    if (!executable and !object and !library and !translate) return error.UnknownCommand;
 
     var options: std.ArrayList([]const u8) = .empty;
     var filters: std.ArrayList([]const u8) = .empty;
@@ -274,7 +266,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             deps = .empty;
             debug = false;
         } else if (std.mem.cutPrefix(u8, arg, "-fentry=")) |name| {
-            if (!executable) return error.UnsupportedOption;
+            if (!executable or is_test) return error.UnsupportedOption;
             if (entry != null) return error.DuplicateOption;
             if (!std.zig.isValidId(name)) return error.InvalidEntry;
             entry = name;
@@ -294,7 +286,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         } else {
             if (std.mem.startsWith(u8, arg, "-")) return error.UnsupportedOption;
             if (executable) {
-                if (std.mem.endsWith(u8, arg, ".c")) {
+                if (cc.language(arg) != null) {
                     try c_sources.append(arena, arg);
                     continue;
                 }
@@ -334,16 +326,6 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         .name = if (object) try arena.print("{s}.o", .{name}) else if (library) try arena.print("lib{s}.a", .{name}) else name,
         .cache_dir = maker.get(.@"--cache-dir") orelse ".zig-cache",
     } else null;
-    if (is_test) return .{ .@"test" = .{
-        .root = file,
-        .graph = graph,
-        .zig_lib_dir = zig_lib_dir,
-        .target = triple,
-        .filters = filters.items,
-        .emit = emit,
-        .no_exec = no_exec or listen,
-        .listen = listener,
-    } };
     const build: Build = .{
         .root = file,
         .graph = graph,
@@ -354,9 +336,12 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         .archives = archives.items,
         .emit = emit,
         .entry = entry,
+        .filters = filters.items,
+        .no_exec = no_exec or listen,
         .target = triple,
         .listen = listener,
     };
+    if (is_test) return .{ .@"test" = build };
     if (object) return .{ .build_obj = build };
     if (library) return .{ .build_lib = build };
     return if (run) .{ .run = build } else .{ .build_exe = build };
@@ -388,17 +373,34 @@ test "only executables accept C, object and archive paths, in input order" {
     const b = (try parse(a, &.{ "build-exe", "a.c", "x.a", "a.o", "root.zig", "b.o", "y.a", "b.c", "--listen=-" })).build_exe;
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "a.c", "b.c" }), b.c_sources);
     try testing.expectEqualStrings("a.c", (try parse(a, &.{ "run", "root.zig", "a.c" })).run.c_sources[0]);
-    for ([_][]const u8{ "test", "build-obj" }) |cmd| try testing.expectError(error.UnexpectedArgument, parse(a, &.{ cmd, "root.zig", "a.c" }));
+    for ([_][]const u8{ "build-lib", "build-obj" }) |cmd| try testing.expectError(error.UnexpectedArgument, parse(a, &.{ cmd, "root.zig", "a.c" }));
     try testing.expectError(error.MissingRoot, parse(a, &.{ "build-exe", "a.c" }));
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "a.o", "b.o" }), b.objects);
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "x.a", "y.a" }), b.archives);
     try testing.expectEqualStrings("x.a", (try parse(a, &.{ "run", "root.zig", "x.a" })).run.archives[0]);
-    for ([_][]const u8{ "test", "build-obj" }) |cmd| try testing.expectError(error.UnexpectedArgument, parse(a, &.{ cmd, "root.zig", "x.o" }));
+    for ([_][]const u8{ "build-lib", "build-obj" }) |cmd| try testing.expectError(error.UnexpectedArgument, parse(a, &.{ cmd, "root.zig", "x.o" }));
     try testing.expectError(error.MissingRoot, parse(a, &.{ "build-exe", "a.o" }));
     const linked = (try parse(a, &.{ "build-exe", "lib.o", "-I", "generated headers", "root.zig", "--listen=-" })).build_exe;
     try testing.expectEqualStrings("lib.o", linked.objects[0]);
     const mixed = (try parse(a, &.{ "build-exe", "lib.o", "-I", "generated headers", "root.zig", "a.c", "-DEXTRA=9", "--listen=-" })).build_exe;
     try testing.expectEqualDeep(@as([]const cc.Option, &.{ .{ .include = "generated headers" }, .{ .define = "EXTRA=9" } }), mixed.c_options);
+}
+
+test "tests accept link inputs when checking, linking without running and serving Maker" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const check = try parse(a, &.{ "test", "suite.zig", "leaf.c", "-DOFFSET=37", "-fno-emit-bin" });
+    try testing.expect(check.checkOnly());
+    try testing.expectEqualStrings("leaf.c", check.@"test".c_sources[0]);
+    try testing.expectEqualStrings("OFFSET=37", check.@"test".c_options[0].define);
+    const emit = try parse(a, &.{ "test", "leaf.o", "suite.zig", "--test-no-exec", "-femit-bin=suite" });
+    try testing.expect(!emit.checkOnly() and emit.@"test".no_exec);
+    try testing.expectEqualStrings("leaf.o", emit.@"test".objects[0]);
+    try testing.expectEqualStrings("suite", emit.@"test".emit.path);
+    const maker = try parse(a, &.{ "test", "lib.a", "-Igenerated", "-Mroot=suite.zig", "--listen=-" });
+    try testing.expect(maker.listener() != null and maker.@"test".no_exec);
+    try testing.expectEqualStrings("lib.a", maker.@"test".archives[0]);
 }
 
 test "C options keep order and duplicates across source arguments" {
@@ -646,9 +648,21 @@ test "generated option subsets and orderings preserve values and reject repeats"
     }
 }
 
+test "C++ sources share the C batch and require a Zig root" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const b = (try parse(a, &.{ "build-exe", "a.cpp", "b.c", "root.zig", "c.cc", "-DN=7" })).build_exe;
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "a.cpp", "b.c", "c.cc" }), b.c_sources);
+    try testing.expectEqualStrings("N=7", b.c_options[0].define);
+    try testing.expectEqualStrings("a.cxx", (try parse(a, &.{ "run", "root.zig", "a.cxx" })).run.c_sources[0]);
+    try testing.expectError(error.MissingRoot, parse(a, &.{ "build-exe", "a.cpp" }));
+    try testing.expectError(error.UnsupportedOption, parse(a, &.{ "run", "root.zig", "a.cpp", "-lc++" }));
+}
+
 test "malformed builds fail before reaching the host" {
     try testing.expectError(error.MissingRoot, parse(testing.allocator, &.{ "run", "-O", "Debug" }));
-    try testing.expectError(error.InvalidRoot, parse(testing.allocator, &.{ "build-exe", "a.cpp" }));
+    try testing.expectError(error.InvalidRoot, parse(testing.allocator, &.{ "build-exe", "a.hpp" }));
     try testing.expectError(error.UnexpectedArgument, parse(testing.allocator, &.{ "run", "a.zig", "b.zig" }));
     for ([_][]const u8{ "--", "-OReleaseFast", "-fentry", "-lc" }) |arg| {
         try testing.expectError(error.UnsupportedOption, parse(testing.allocator, &.{ "build-exe", "a.zig", arg }));

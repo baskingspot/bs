@@ -131,7 +131,10 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     // The final supply analyzed all selected roots and their dependencies.
     if (command.checkOnly()) return 0;
     try session.generate();
-    const image = try session.finishWithInputs(revision.objects, revision.archives);
+    const image = session.finishWithInputs(revision.objects, revision.archives) catch |err| {
+        if (revision.linkHint(err)) |hint| try errors.print("bs2: {s}\n", .{hint});
+        return err;
+    };
     defer init.gpa.free(image);
 
     const output: ?[]const u8 = switch (command) {
@@ -148,8 +151,10 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
         break :blk try init.arena.allocator().print(".zig-cache/bs2/run/{x}", .{&nonce});
     };
     if (std.mem.endsWith(u8, path, ".zig")) return error.InvalidOutput;
-    if (command == .build_exe and command.build_exe.c_sources.len != 0 and
-        (std.mem.endsWith(u8, path, ".c") or std.mem.endsWith(u8, path, ".h"))) return error.InvalidOutput;
+    switch (command) {
+        .build_exe, .@"test" => |b| if (b.c_sources.len != 0 and c_sources.isSourceOrHeader(path)) return error.InvalidOutput,
+        else => {},
+    }
     try publish(io, path, image, if (output == null) .temporary else .explicit, outputMode(command));
     defer if (output == null) cwd.deleteFile(io, path) catch |err| std.log.warn("cannot remove {s}: {t}", .{ path, err });
     if (!run) return 0;
@@ -227,12 +232,7 @@ const Revision = struct {
         return zig;
     }
 
-    fn library(r: *Revision, process: std.process.Init, command: cli.Command) ![]const u8 {
-        const flag = switch (command) {
-            .build_exe, .build_obj, .build_lib, .run => |b| b.zig_lib_dir,
-            .@"test" => |t| t.zig_lib_dir,
-            else => unreachable,
-        };
+    fn library(r: *Revision, process: std.process.Init, flag: ?[]const u8) ![]const u8 {
         if (try toolchain.libraryOverride(flag, process.environ_map.get("ZIG_LIB_DIR"))) |lib| return lib;
         return (try zigEnv(r.arena, process.io, try r.upstream(process))).lib_dir;
     }
@@ -265,17 +265,17 @@ const Revision = struct {
         };
         // supply rolls back its own failures and leaves the diagnostic for us.
         errdefer if (session.state != .idle) session.cancel();
-        r.graph = switch (command) {
-            .@"test" => |t| t.graph,
-            .build_exe, .build_obj, .build_lib, .run => |b| b.graph,
+        const opts = switch (command) {
+            .build_exe, .build_obj, .build_lib, .run, .@"test" => |*b| b,
             else => unreachable,
         };
+        r.graph = opts.graph;
         session.setModules(r.graph.modules);
-        const listen = command.listener() != null;
-        if (listen and command == .build_exe) for (command.build_exe.c_sources) |source| try r.watch(source);
+        const listen = opts.listen != null;
+        if (listen) for (opts.c_sources) |source| try r.watch(source);
         while (requested) |name| {
             if (r.zig_lib_dir == null and Session.stdRelative(name) != null) {
-                r.zig_lib_dir = try r.library(process, command);
+                r.zig_lib_dir = try r.library(process, opts.zig_lib_dir);
             }
             const input = try r.path(name);
             if (listen) try r.watch(input);
@@ -290,7 +290,7 @@ const Revision = struct {
             requested = try session.supply(bytes);
         }
         switch (command) {
-            .build_exe, .run => |b| {
+            .build_exe, .run, .@"test" => |b| {
                 const objects = try r.arena.alloc(Session.LinkInput, b.objects.len + b.c_sources.len);
                 const archives = try r.arena.alloc(Session.LinkInput, b.archives.len);
                 try r.readInputs(io, b.objects, objects[0..b.objects.len], listen);
@@ -298,7 +298,7 @@ const Revision = struct {
                 if (b.c_sources.len != 0) {
                     const zig = try r.upstream(process);
                     const triple = if (std.mem.eql(u8, b.target, "native")) "x86_64-linux-" ++ @tagName(builtin.abi) else b.target;
-                    const cache = if (b.listen) |opts| opts.cache_dir else ".zig-cache/bs2";
+                    const cache = if (b.listen) |listener| listener.cache_dir else ".zig-cache/bs2";
                     var headers: std.ArrayList([]const u8) = .empty;
                     const batch = c_sources.compile(r.arena, io, zig, triple, b.c_sources, b.c_options, cache, &r.cc_errors.writer, &headers);
                     if (listen) for (headers.items) |header| try r.watch(header);
@@ -355,6 +355,13 @@ const Revision = struct {
         return digest;
     }
 
+    fn linkHint(r: *const Revision, err: anyerror) ?[]const u8 {
+        for (r.objects) |input| {
+            if (c_sources.linkHint(input.name, err)) |hint| return hint;
+        }
+        return null;
+    }
+
     fn failure(r: *Revision, session: *Session, err: anyerror) !std.zig.ErrorBundle {
         var wip = try std.zig.ErrorBundle.Wip.init(r.arena);
         defer wip.deinit();
@@ -374,6 +381,8 @@ const Revision = struct {
             });
         } else if (err == error.CCompilationFailed and r.cc_errors.written().len != 0) {
             try wip.addRootErrorMessage(.{ .msg = try wip.addString(std.mem.trimEnd(u8, r.cc_errors.written(), "\n")) });
+        } else if (r.linkHint(err)) |hint| {
+            try wip.addRootErrorMessage(.{ .msg = try wip.addString(try r.arena.print("{t}: {s}", .{ err, hint })) });
         } else {
             const message = if (r.reading) |input| try r.arena.print("cannot read {f}: {t}", .{ std.zig.fmtString(input), err }) else @errorName(err);
             try wip.addRootErrorMessage(.{ .msg = try wip.addString(message) });

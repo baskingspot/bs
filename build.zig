@@ -347,6 +347,16 @@ pub fn build(b: *std.Build) void {
         ));
         c_smoke.expectExitCode(42);
         cc_step.dependOn(&c_smoke.step);
+        const c_test = b.addRunArtifact(driver_exe);
+        c_test.addArgs(&.{ "test", "-DOFFSET=37" });
+        c_test.addFileArg(inputs.add("external.zig",
+            \\extern fn leaf(u8) u8;
+            \\test "external" { if (leaf(5) != 42) return error.Wrong; }
+        ));
+        c_test.addFileArg(inputs.add("external.c", "unsigned char leaf(unsigned char x) { return x + OFFSET; }"));
+        c_test.expectExitCode(0);
+        c_test.expectStdErrMatch("external.test.external...OK");
+        cc_step.dependOn(&c_test.step);
         const borrow = b.addRunArtifact(driver_exe);
         borrow.addArg("run");
         borrow.addFileArg(inputs.add("borrow.zig",

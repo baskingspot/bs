@@ -1,4 +1,4 @@
-//! Compile explicit C inputs in the driver's cwd. No files escape the batch.
+//! Compile explicit C and C++ inputs in the driver's cwd. No files escape the batch.
 
 const std = @import("std");
 const Io = std.Io;
@@ -8,6 +8,22 @@ const Allocator = std.mem.Allocator;
 const cc = @import("cc");
 const depfile = @import("depfile");
 const toolchain = @import("toolchain");
+
+pub fn isSourceOrHeader(path: []const u8) bool {
+    for ([_][]const u8{ ".h", ".hh", ".hpp", ".hxx" }) |ext| {
+        if (std.mem.endsWith(u8, path, ext)) return true;
+    }
+    return cc.language(path) != null;
+}
+
+pub fn linkHint(path: []const u8, err: anyerror) ?[]const u8 {
+    if (cc.language(path) != .cpp) return null;
+    return switch (err) {
+        error.MissingSymbol => "use extern \"C\" interfaces; bs2 links neither libc nor the C++ runtime",
+        error.UnsupportedObject, error.UnsupportedRelocation => "freestanding C++ only; give function templates internal linkage (static) and avoid dynamic initialization",
+        else => null,
+    };
+}
 
 /// Probe once per revision with C inputs. The result borrows env or arena.
 pub fn discover(arena: Allocator, io: Io, env: *const std.process.Environ.Map) ![]const u8 {
@@ -63,14 +79,14 @@ pub fn compile(arena: Allocator, io: Io, zig: []const u8, triple: []const u8, so
     defer cwd.deleteTree(io, scratch) catch |err| std.log.warn("cannot remove {s}: {t}", .{ scratch, err });
 
     const objects = try arena.alloc([]const u8, sources.len);
-    const storage = try arena.alloc([]const u8, 19 + 2 * options.len);
+    const storage = try arena.alloc([]const u8, cc.max_fixed_args + 2 * options.len);
     for (sources, objects, 0..) |source, *bytes, i| {
         const object = try arena.print("{s}/{d}.o", .{ scratch, i });
         const deps = try arena.print("{s}/{d}.d", .{ scratch, i });
         const argv = try cc.plan(storage, .{
             .zig = zig,
             .triple = triple,
-            .language = .c,
+            .language = cc.language(source) orelse return error.UnsupportedSource,
             .source = source,
             .object = object,
             .depfile = deps,
@@ -101,7 +117,7 @@ fn readHeaders(arena: Allocator, io: Io, deps: []const u8, headers: *std.ArrayLi
     while (try it.next()) |path| try headers.append(arena, path);
 }
 
-test "zig cc observes header edits and cleans a failed batch before retry" {
+test "zig cc and c++ observe header edits and clean a failed batch before retry" {
     const testing = std.testing;
     const Reader = @import("elf_object").Reader;
     const io = testing.io;
@@ -116,20 +132,27 @@ test "zig cc observes header edits and cleans a failed batch before retry" {
     const cache = try Dir.path.join(arena, &.{ root, "cache" });
     try tmp.dir.createDirPath(io, "include");
     const include = try Dir.path.join(arena, &.{ root, "include" });
-    const header = try Dir.path.join(arena, &.{ include, "local value.h" });
+    const c_header = try Dir.path.join(arena, &.{ include, "base.h" });
+    const cpp_header = try Dir.path.join(arena, &.{ include, "local value.hpp" });
     const options = [_]cc.Option{ .{ .include = include }, .{ .define = "FIRST=first" }, .{ .define = "EXTRA=7" } };
     const sources = [_][]const u8{
         try Dir.path.join(arena, &.{ root, "first.c" }),
-        try Dir.path.join(arena, &.{ root, "second.c" }),
+        try Dir.path.join(arena, &.{ root, "second.cpp" }),
     };
-    try tmp.dir.writeFile(io, .{ .sub_path = "first.c", .data = "int FIRST(void) { return 1; }\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "second.c", .data = "#include <local value.h>\nint NAME(void) { return VALUE + EXTRA; }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "include/base.h", .data = "#define BASE 1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "first.c", .data = "#include <base.h>\nint FIRST(void) { return BASE; }\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "second.cpp", .data =
+        \\#include <local value.hpp>
+        \\extern "C" int FIRST(void);
+        \\template<class T> static T add(T n) { return n + VALUE + EXTRA; }
+        \\extern "C" int NAME(void) { return add(FIRST()); }
+    });
     var diagnostics: Io.Writer.Allocating = .init(arena);
     for ([_][]const u8{ "#define NAME before\n#define VALUE 3\n", "#error broken_header\n", "#define NAME after\n#define VALUE 42\n" }, 0..) |contents, i| {
-        try tmp.dir.writeFile(io, .{ .sub_path = "include/local value.h", .data = contents });
+        try tmp.dir.writeFile(io, .{ .sub_path = "include/local value.hpp", .data = contents });
         var headers: std.ArrayList([]const u8) = .empty;
         const result = compile(arena, io, zig, "x86_64-linux", &sources, &options, cache, &diagnostics.writer, &headers);
-        try testing.expectEqualDeep(@as([]const []const u8, &.{header}), headers.items);
+        try testing.expectEqualDeep(@as([]const []const u8, &.{ c_header, cpp_header }), headers.items);
         if (i == 1) {
             try testing.expectError(error.CCompilationFailed, result);
             try testing.expect(std.mem.find(u8, diagnostics.written(), "broken_header") != null);

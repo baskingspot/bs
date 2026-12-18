@@ -5,6 +5,19 @@ const testing = std.testing;
 
 const target = @import("target");
 
+pub const Language = enum { c, cpp };
+
+pub fn language(path: []const u8) ?Language {
+    if (std.mem.endsWith(u8, path, ".c")) return .c;
+    for ([_][]const u8{ ".C", ".cc", ".cp", ".CPP", ".cpp", ".cxx", ".c++" }) |ext| {
+        if (std.mem.endsWith(u8, path, ext)) return .cpp;
+    }
+    return null;
+}
+
+const cpp_flags = [_][]const u8{ "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-nostdinc++" };
+pub const max_fixed_args = 19 + cpp_flags.len;
+
 pub const Option = union(enum) {
     include: []const u8,
     /// NAME or NAME=value, without the -D prefix or shell quoting.
@@ -14,7 +27,7 @@ pub const Option = union(enum) {
 pub const Request = struct {
     zig: []const u8,
     triple: []const u8,
-    language: enum { c, cpp },
+    language: Language,
     source: []const u8,
     object: []const u8,
     depfile: []const u8,
@@ -23,7 +36,7 @@ pub const Request = struct {
 
 /// Returns a view into caller storage borrowing the request's strings, not
 /// its options array. Keep both storage and strings intact through spawn.
-/// Reserve 19 slots plus two per option. Use an explicit unversioned triple.
+/// Reserve max_fixed_args slots plus two per option. Use an explicit unversioned triple.
 /// Failure leaves storage unchanged. Prefix ambiguous paths with `./`.
 pub fn plan(storage: [][]const u8, request: Request) error{ UnsupportedTarget, InvalidArgument, NoSpaceLeft }![]const []const u8 {
     _ = target.resolve(request.triple, null) catch return error.UnsupportedTarget;
@@ -37,11 +50,13 @@ pub fn plan(storage: [][]const u8, request: Request) error{ UnsupportedTarget, I
     // Keep Debug checks without depending on a UBSan handler runtime.
     const prefix = [_][]const u8{ request.zig, if (cpp) "c++" else "cc", "-target", request.triple, "-O0", "-g", "-fno-omit-frame-pointer", "-fPIC", "-fsanitize-trap=undefined" };
     const suffix = [_][]const u8{ "-MD", "-MV", "-MF", request.depfile, "-x", if (cpp) "c++" else "c", "-c", request.source, "-o", request.object };
-    const fixed = prefix.len + suffix.len;
+    const flags: []const []const u8 = if (cpp) &cpp_flags else &.{};
+    const fixed = prefix.len + flags.len + suffix.len;
     if (storage.len < fixed or request.options.len > (storage.len - fixed) / 2) return error.NoSpaceLeft;
 
     @memcpy(storage[0..prefix.len], &prefix);
-    var i: usize = prefix.len;
+    @memcpy(storage[prefix.len..][0..flags.len], flags);
+    var i: usize = prefix.len + flags.len;
     for (request.options) |option| {
         storage[i], storage[i + 1] = switch (option) {
             .include => |path| .{ "-I", path },
@@ -58,6 +73,14 @@ fn validate(arg: []const u8) error{InvalidArgument}!void {
     if (arg.len == 0 or arg[0] == '@' or arg[0] == '-' or std.mem.findScalar(u8, arg, 0) != null) return error.InvalidArgument;
 }
 
+test "source suffixes match Zig's case-sensitive C++ extensions" {
+    try testing.expectEqual(Language.c, language("dir.cpp/a.c"));
+    for ([_][]const u8{ "a.cc", "a.cpp", "a.cxx", "a.C", "a.cp", "a.CPP", "a.c++" }) |path|
+        try testing.expectEqual(Language.cpp, language(path));
+    for ([_][]const u8{ "a.hpp", "a.Cpp", "a.cpp.o", "cpp" }) |path|
+        try testing.expectEqual(null, language(path));
+}
+
 test "Debug argv preserves option order, duplicates and argument boundaries" {
     const request: Request = .{
         .zig = "my tools/zig",
@@ -69,10 +92,11 @@ test "Debug argv preserves option order, duplicates and argument boundaries" {
         .options = &.{ .{ .include = "first dir" }, .{ .define = "N=1 + 2" }, .{ .include = "second" }, .{ .define = "N=1 + 2" } },
     };
     const expected = [_][]const u8{
-        "my tools/zig", "c++",                       "-target", "aarch64-linux-gnu", "-O0", "-g",      "-fno-omit-frame-pointer",
-        "-fPIC",        "-fsanitize-trap=undefined", "-I",      "first dir",         "-D",  "N=1 + 2", "-I",
-        "second",       "-D",                        "N=1 + 2", "-MD",               "-MV", "-MF",     "deps/a.d",
-        "-x",           "c++",                       "-c",      "src/a file.cpp",    "-o",  "out/a.o",
+        "my tools/zig",   "c++",                       "-target",        "aarch64-linux-gnu", "-O0",       "-g",          "-fno-omit-frame-pointer",
+        "-fPIC",          "-fsanitize-trap=undefined", "-ffreestanding", "-fno-exceptions",   "-fno-rtti", "-nostdinc++", "-I",
+        "first dir",      "-D",                        "N=1 + 2",        "-I",                "second",    "-D",          "N=1 + 2",
+        "-MD",            "-MV",                       "-MF",            "deps/a.d",          "-x",        "c++",         "-c",
+        "src/a file.cpp", "-o",                        "out/a.o",
     };
     var storage: [expected.len][]const u8 = undefined;
     @memset(&storage, "unused");
