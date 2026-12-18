@@ -964,6 +964,10 @@ test "anonymous initializers keep field names, fixed values and auto layout" {
         \\    var a: T = .{ .bar = x + 1, .len = y };
         \\    a.bar += 1;
         \\    if (a.foo != -1234 or @offsetOf(T, "len") != 4 or @offsetOf(T, "bar") != 0) return 0;
+        \\    const U = @TypeOf(a);
+        \\    if (@sizeOf(U) != 8 or @offsetOf(U, "len") != 4 or @offsetOf(U, "bar") != 0) return 0;
+        \\    const b: U = .{ .bar = a.bar, .len = y };
+        \\    if (b.foo != -1234) return 0;
         \\    return a.bar + a.len;
         \\}
     , "main", 24);

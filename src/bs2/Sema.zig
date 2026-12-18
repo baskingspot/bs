@@ -20101,6 +20101,10 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
         };
         if (arg.toIndex()) |load| if (p.tag(load) == .load) {
             const ptr_ref = p.data(load).un_node.operand;
+            if (args.len == 1) {
+                const binding = s.locals.get(ptr_ref) orelse if (s.outer) |outer| outer.locals.get(ptr_ref) else null;
+                if (binding) |local| if (local == .anonymous_storage) return .{ .struct_type = .{ .anonymous = local.anonymous_storage.ty } };
+            }
             const variable = s.variables.get(ptr_ref) orelse if (s.outer) |outer| outer.variables.get(ptr_ref) else null;
             if (variable) |v| if (v.enum_type == null and v.packed_type == null and v.ty != .optional) {
                 if (args.len == 1) return .{ .type_value = try scalarTypeValue(v.ty) };
