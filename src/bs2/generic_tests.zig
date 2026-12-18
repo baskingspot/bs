@@ -694,6 +694,34 @@ test "generic results retain the nominal record and follow its layout edits" {
     try testing.expectEqual(3, s.committed.?.reused);
 }
 
+test "a bound record local uses its specialization's storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = extern struct { x: u8, y: u32 };
+        \\const B = extern struct { y: u16, x: u8 };
+        \\fn Bytes(comptime P: type) type {
+        \\    const p = @typeInfo(P).pointer;
+        \\    var attrs = p.attrs;
+        \\    attrs.@"align" = @alignOf(p.child);
+        \\    return @Pointer(.one, attrs, [@sizeOf(p.child)]u8, null);
+        \\}
+        \\fn bytes(p: anytype) Bytes(@TypeOf(p)) { return @ptrCast(@alignCast(p)); }
+        \\fn make(comptime T: type, n: u8) T {
+        \\    var item: T = undefined;
+        \\    @memset(bytes(&item), n);
+        \\    item.x = @sizeOf(T);
+        \\    return item;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = make(A, 10);
+        \\    const b = make(B, 20);
+        \\    if (a.y != 0x0a0a0a0a or b.y != 0x1414) return 1;
+        \\    return a.x + b.x;
+        \\}
+    , "start", 12);
+}
+
 test "a local record checks its namespace at declaration" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

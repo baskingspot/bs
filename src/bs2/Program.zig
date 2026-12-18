@@ -3672,12 +3672,13 @@ pub const Argument = union(enum) {
     inferred: Scalar,
     inferred_extended: Inst.Ref,
     inferred_vector: Vector,
-    inferred_record: RecordType,
+    inferred_record: InferredRecord,
     inferred_array: ArrayInfo,
     inferred_pointer: pointer.Info,
     inferred_single: Result.Single,
     inferred_packed_pointer: PackedPointer,
 
+    pub const InferredRecord = struct { ty: RecordType, passing: pointer.Passing };
     pub const Singleton = enum { null, undefined };
     pub const PackedPointer = struct { carrier: Int, child: Int, offset: u16, in_host: bool, alignment: ?std.mem.Alignment };
     pub const RecordType = struct { record: *const Record, symbol: []const u8 };
@@ -3756,7 +3757,7 @@ pub const Argument = union(enum) {
         const copy = try arena.dupe(Argument, args);
         for (copy) |*arg| {
             if (arg.* == .record_type and !arg.record_type.record.fileOwned()) return error.UnsupportedSignature;
-            if (arg.* == .inferred_record and !arg.inferred_record.record.fileOwned()) return error.UnsupportedSignature;
+            if (arg.* == .inferred_record and !arg.inferred_record.ty.record.fileOwned()) return error.UnsupportedSignature;
             if (arg.* == .spill) arg.spill.number = try arg.spill.number.clone(arena);
             if (arg.* == .vector_arg) {
                 const lanes = try arena.dupe(wide_literal.Number, arg.vector_arg.lanes);
@@ -5342,7 +5343,8 @@ pub const Signature = struct {
         }
         if (arg == .inferred_record) {
             if (param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
-            sig.aggregate_info[index] = .{ .record = arg.inferred_record.record };
+            sig.aggregate_info[index] = .{ .record = arg.inferred_record.ty.record };
+            sig.passing[index] = arg.inferred_record.passing;
             return;
         }
         if (param.ty == .array) {

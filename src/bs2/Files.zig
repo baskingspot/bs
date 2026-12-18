@@ -328,7 +328,7 @@ pub const Decl = struct {
                 try writeType(&name.writer, .{ .vector = v });
             },
             .inferred_array => |array| try writeArray(&name.writer, array),
-            .inferred_record => |ty| try name.writer.print("R{d}:{s}", .{ ty.symbol.len, ty.symbol }),
+            .inferred_record => |r| try name.writer.print("R{s}:{d}:{s}", .{ @tagName(r.passing), r.ty.symbol.len, r.ty.symbol }),
             .inferred_pointer => |ptr| try writeType(&name.writer, .{ .pointer = ptr }),
             .inferred_single => |ptr| try writeType(&name.writer, ptr.typeValue()),
             .inferred_packed_pointer => |ptr| try name.writer.print("B{d}:{d}:{d}:{d}:{d};", .{ @backingInt(ptr.carrier), @intFromBool(ptr.in_host), ptr.offset, @backingInt(ptr.child), if (ptr.alignment) |a| a.toByteUnits() else 0 }),
