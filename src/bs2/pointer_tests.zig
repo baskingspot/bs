@@ -55,6 +55,24 @@ test "many pointer coercion keeps the backing address and slice offset" {
     if (tests.native) try tests.execute(image, .{ .exited = 23 });
 }
 
+test "path pointers preserve zero termination through calls and recheck it after edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn address(p: [*:0]const u8) usize { return @intFromPtr(p); }
+        \\fn forward(p: [*:0]const u8) usize { return address(p); }
+    ;
+    try tests.checkSource(&s, prefix ++ "export fn main() usize { const path = \"abc\"; return forward(path[1..]) - address(path); }", "main", 1);
+    try tests.checkSource(&s, prefix ++ "fn path(xs: [:0]const u8) usize { return forward(xs[1..]) - address(xs.ptr); } export fn main() usize { return path(\"abc\"); }", "main", 1);
+    const body = "export fn main() usize { return forward(&path) - address(&path); }";
+    try tests.checkSource(&s, prefix ++ "const path = [_:0]u8{7};" ++ body, "main", 0);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const path = [_:9]u8{7};" ++ body, "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const path = [_]u8{0};" ++ body, "main"));
+    inline for (.{ "const p: [*]const u8 = \"x\"; return address(p);", "const p: []const u8 = \"x\"; return address(p.ptr);", "return address(\"abc\"[0..2]);" }) |stmt| {
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "export fn main() usize { " ++ stmt ++ " }", "main"));
+    }
+}
+
 test "many pointers preserve the element type and can only lose write access" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -11,19 +11,30 @@ const Int = @import("types").Int;
 pub const Passing = enum {
     value,
     slice,
+    slice_z,
     mutable_slice,
+    mutable_slice_z,
     many,
+    many_z,
     mutable_many,
     const_array,
     read_only,
     writable,
 
     pub fn isSlice(self: Passing) bool {
-        return self == .slice or self == .mutable_slice;
+        return self == .slice or self == .slice_z or self.isMutableSlice();
+    }
+
+    pub fn isMutableSlice(self: Passing) bool {
+        return self == .mutable_slice or self == .mutable_slice_z;
+    }
+
+    pub fn terminated(self: Passing) bool {
+        return self == .slice_z or self == .mutable_slice_z or self == .many_z;
     }
 
     pub fn isMany(self: Passing) bool {
-        return self == .many or self == .mutable_many;
+        return self == .many or self == .many_z or self == .mutable_many;
     }
 };
 
@@ -48,23 +59,34 @@ pub fn decode(zir: *const Zir, ref: Inst.Ref) !?Type {
 
 pub fn decodeParameter(zir: *const Zir, ref: Inst.Ref, external: bool) !?Type {
     if (ref == .slice_const_u8_type) return .{ .passing = .slice, .elem = .u8_type };
+    if (ref == .slice_const_u8_sentinel_0_type) return .{ .passing = .slice_z, .elem = .u8_type };
     if (ref == .manyptr_const_u8_type) return .{ .passing = .many, .elem = .u8_type };
+    if (ref == .manyptr_const_u8_sentinel_0_type) return .{ .passing = .many_z, .elem = .u8_type };
     if (ref == .manyptr_u8_type) return .{ .passing = .mutable_many, .elem = .u8_type };
     const i = @backingInt(ref.toIndexAllowNone() orelse return null);
     if (zir.instructions.items(.tag)[i] != .ptr_type) return null;
     const ptr = zir.instructions.items(.data)[i].ptr_type;
     var flags = ptr.flags;
     flags.is_mutable = false;
+    flags.has_sentinel = false;
     if (@as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
     // An extern call can pass a single borrow to a C pointer parameter.
     // This does not introduce nullable or indexable pointers in Zig bodies.
     if (ptr.size == .c and !external) return error.UnsupportedSignature;
+    const info = zir.extraData(Inst.PtrType, ptr.payload_index);
+    if (ptr.flags.has_sentinel) {
+        const sentinel: Inst.Ref = @fromBackingInt(zir.extra[info.end]);
+        if (info.data.elem_type != .u8_type or sentinel != .zero_u8) return error.UnsupportedSignature;
+        if (ptr.size == .slice) return .{ .passing = if (ptr.flags.is_mutable) .mutable_slice_z else .slice_z, .elem = .u8_type };
+        if (ptr.size != .many or ptr.flags.is_mutable) return error.UnsupportedSignature;
+        return .{ .passing = .many_z, .elem = .u8_type };
+    }
     const passing: Passing = switch (ptr.size) {
         .one, .c => if (ptr.flags.is_mutable) .writable else .read_only,
         .many => if (ptr.flags.is_mutable) .mutable_many else .many,
         .slice => if (ptr.flags.is_mutable) .mutable_slice else .slice,
     };
-    return .{ .passing = passing, .elem = zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type };
+    return .{ .passing = passing, .elem = info.data.elem_type };
 }
 
 pub const Addresses = std.AutoHashMapUnmanaged(Inst.Ref, void);

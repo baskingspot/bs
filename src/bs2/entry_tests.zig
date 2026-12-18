@@ -16,6 +16,21 @@ fn executable(s: *Session, source: [:0]const u8) ![]u8 {
     return s.finish();
 }
 
+test "mutable slice cursor follows the taken edge" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try executable(&s,
+        \\fn tail(buf: []const u8, skip: bool) u8 {
+        \\    var start = buf;
+        \\    if (skip) start = buf[1..];
+        \\    return start[0];
+        \\}
+        \\pub fn main() u8 { return tail("ab", true); }
+    );
+    defer gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 'b' });
+}
+
 fn supplyMain(s: *Session, source: [:0]const u8, alias: [:0]const u8) !void {
     _ = try s.requestMain("tool.zig");
     try testing.expectEqualStrings("std:std.zig", (try s.supply(source)).?);
@@ -58,9 +73,10 @@ test "argv checks the pointer index before reading a sentinel-terminated argumen
     var s = Session.init(gpa);
     defer s.deinit();
     try supplyMain(&s,
+        \\inline fn second(path: [*:0]const u8) u8 { return path[1]; }
         \\pub fn main(input: @import("std").process.Init.Minimal) u8 {
         \\    const argv = input.args.vector;
-        \\    return argv[1][1];
+        \\    return second(argv[1]);
         \\}
     , "pub const Init = struct { pub const Minimal = struct {}; };");
     var worker = std.heap.ArenaAllocator.init(gpa);

@@ -1,4 +1,5 @@
-const testing = @import("std").testing;
+const std = @import("std");
+const testing = std.testing;
 const gpa = testing.allocator;
 
 const Int = @import("types").Int;
@@ -138,6 +139,59 @@ test "a computed shift type wraps the complementary count at its own width" {
         \\    return 42;
         \\}
     , "start", 42);
+}
+
+test "file comptime searches borrowed type slices by identity across generic calls" {
+    const prefix =
+        \\export fn start() u8 { return 42; }
+        \\comptime {
+        \\    const Search = struct {
+        \\        fn find(comptime T: type, xs: []const T, needle: T) ?usize {
+        \\            return from(T, xs, 0, needle);
+        \\        }
+        \\        fn from(comptime T: type, xs: []const T, start_at: usize, needle: T) ?usize {
+        \\            var i: usize = start_at;
+        \\            while (i < xs.len) : (i += 1) {
+        \\                if (xs[i] == needle) return i;
+        \\            }
+        \\            return null;
+        \\        }
+        \\    };
+        \\    const Alias = c_ulong;
+        \\    const items = [_]type{ u64, c_ulonglong, Alias, u3, bool, type, u64 };
+        \\    const list: []const type = &items;
+        \\
+    ;
+    const checks = comptime blk: {
+        const types = [_]type{ u64, c_ulonglong, c_ulong, u3, bool, type, u64 };
+        var source: []const u8 = "";
+        for (.{ u64, c_ulonglong, c_ulong, u3, bool, type, usize }) |needle| {
+            for (.{ 0, 1, types.len }) |offset| {
+                const call = if (offset == 0)
+                    std.fmt.comptimePrint("Search.find(type, list, {s})", .{@typeName(needle)})
+                else
+                    std.fmt.comptimePrint("Search.from(type, list, {d}, {s})", .{ offset, @typeName(needle) });
+                const check = if (std.mem.findScalarPos(type, &types, offset, needle)) |pos|
+                    std.fmt.comptimePrint(".? != {d}", .{pos})
+                else
+                    " != null";
+                source = source ++ "if (" ++ call ++ check ++ ") @compileError(\"wrong result\");\n";
+            }
+        }
+        break :blk source;
+    };
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session, prefix ++ checks ++
+        \\    if (Search.find(type, list[1..], type).? != 4) @compileError("wrong offset");
+        \\    const empty = [_]type{};
+        \\    if (Search.find(type, &empty, bool) != null) @compileError("empty");
+        \\}
+    , "start", 42);
+    try testing.expectError(error.ComptimeError, session.begin(prefix ++ "if (Search.find(type, list, Alias).? != 1) @compileError(\"wrong\"); }", "start"));
+    try testing.expectError(error.ReachedUnreachable, session.begin(prefix ++ "_ = Search.find(type, list, usize).?; }", "start"));
+    try testing.expectError(error.TypeMismatch, session.begin(prefix ++ "_ = Search.find(u64, list, 7); }", "start"));
+    try testing.expectError(error.TypeMismatch, session.begin("export fn start() u8 { return 42; } comptime { const bad = [_]type{ u8, 7 }; _ = bad; }", "start"));
 }
 
 test "type equality selects generic arithmetic before checking the other branch" {

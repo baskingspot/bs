@@ -98,6 +98,23 @@ test "fallible slice replay checks both the payload and the declared errors" {
     try testing.expectEqual(0, s.committed.?.reused);
 }
 
+test "fallible forwarding cannot restore an erased slice sentinel" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn forward() ![:0]const u8 { return get(); }
+        \\export fn main() usize {
+        \\    const xs = forward() catch return 0;
+        \\    return xs.len + xs[xs.len];
+        \\}
+    ;
+    const terminated = "fn get() ![:0]const u8 { return \"abc\"; }";
+    try tests.checkSource(&s, terminated ++ body, "main", 3);
+    try testing.expectError(error.TypeMismatch, s.begin("fn get() ![]const u8 { return \"abc\"; }" ++ body, "main"));
+    try tests.checkSource(&s, terminated ++ body, "main", 3);
+    try testing.expectEqual(3, s.committed.?.reused);
+}
+
 test "fallible slices reject escaping local views, incompatible payloads and foreign ABI" {
     var s = Session.init(gpa);
     defer s.deinit();

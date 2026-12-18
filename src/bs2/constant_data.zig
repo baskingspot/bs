@@ -22,7 +22,7 @@ pub fn mutable(arena: Allocator, p: *const Program, symbol: []const u8, global: 
 pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: []const u8, array: Program.Array) !Data {
     const elem = array.elem;
     const stride = elem.layout();
-    const layout = try stride.array(array.operands.len);
+    const layout = try array.layout();
     // Even a zero-length slice needs an aligned address for the relocation.
     const bytes = try arena.alloc(u8, @max(1, layout.size));
     @memset(bytes, 0);
@@ -30,6 +30,7 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
     for (array.operands, 0..) |operand, i| {
         const row = bytes[i * stride.size ..][0..stride.size];
         switch (elem) {
+            .type_value => return error.UnsupportedSignature,
             .scalar => |ty| try write(p, row, ty, operand),
             .record => |record| {
                 const init = try p.recordFields(elem, operand, fields);
@@ -41,6 +42,7 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
             },
         }
     }
+    if (array.sentinel) |bits| writeBits(bytes[layout.size - stride.size ..], bits);
     return .rodata(symbol, bytes, layout.alignment);
 }
 
@@ -55,10 +57,13 @@ fn write(p: *const Program, dest: []u8, ty: Program.Scalar, operand: Ref) !void 
     }
     const n = try p.integer(operand);
     if (!ty.integer.fits(n)) return error.OutOfRange;
-    const size = @divExact(ty.integer.bits(), 8);
+    writeBits(dest[0..ty.layout().size], @intCast(n & std.math.maxInt(u64)));
+}
+
+fn writeBits(dest: []u8, bits: u64) void {
     var buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &buf, @intCast(n & std.math.maxInt(u64)), .little);
-    @memcpy(dest[0..size], buf[0..size]);
+    std.mem.writeInt(u64, &buf, bits, .little);
+    @memcpy(dest, buf[0..dest.len]);
 }
 
 test "constant data matches little-endian fields, row stride and zero padding without codegen" {
@@ -87,7 +92,7 @@ test "constant data matches little-endian fields, row stride and zero padding wi
     for (cases) |case| {
         const array = (try p.constantArray(p.decls.get(case[0]).?)).?;
         const ty = try p.arrayType(array.ty);
-        const data = try encode(a, a, &p, case[0], .{ .elem = ty.elem, .operands = array.operands });
+        const data = try encode(a, a, &p, case[0], .{ .elem = try p.element(ty.elem_type), .operands = array.operands, .sentinel = null });
         try testing.expectEqual(case[1], data.alignment);
         try testing.expectEqualSlices(u8, case[2], data.bytes);
     }

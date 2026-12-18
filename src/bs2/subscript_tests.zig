@@ -15,6 +15,78 @@ fn run(s: *Session, source: [:0]const u8, expected: std.process.Child.Term) !voi
     if (tests.native) try tests.execute(image, expected);
 }
 
+test "sentinel storage survives edits without extending iteration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\export fn main() usize {
+        \\    var n: usize = a.len;
+        \\    for (a) |x| n += x;
+        \\    return n + a[1..][1] + a[2..3][0] + @sizeOf([2:7]u16) + @bitSizeOf([2:7]u16);
+        \\}
+    ;
+    try tests.checkSource(&s, "const a = [_:301]u16{3, 11};" ++ body, "main", 672);
+    try tests.checkSource(&s, "const end = 9; const a: [2:end]u16 = .{3, 11};" ++ body, "main", 88);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try testing.expectError(error.IndexOutOfBounds, s.compile("const a = [_]u16{3, 11};" ++ body, "main"));
+}
+
+test "local sentinel is populated after runtime elements and writable at len" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn at(x: u16, i: usize) u16 {
+        \\    var a: [1:37]u16 = .{x};
+        \\    a[1] += 2;
+        \\    return a[0] + a[i];
+        \\}
+        \\export fn main() u16 { return at(11,
+    ;
+    try tests.checkSource(&s, prefix ++ "1); }", "main", 50);
+    try run(&s, prefix ++ "1); }", .{ .exited = 50 });
+    try run(&s, prefix ++ "2); }", .{ .signal = .ILL });
+}
+
+test "sentinel slice calls and moves preserve logical lengths and the end byte" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn tail(xs: [:0]const u8) [:0]const u8 { return xs[1..]; }
+        \\fn shift(xs: [:0]u8) usize {
+        \\    @memset(xs, 9);
+        \\    if (xs[xs.len] != 0) return 1;
+        \\    @memmove(xs, "abc");
+        \\    @memmove(xs[1..], xs[0..2]);
+        \\    const v = tail(xs);
+        \\    return xs.len + v.len + v[1] + v[v.len];
+        \\}
+        \\export fn main() usize {
+        \\    var a = [_:0]u8{ 1, 2, 3 };
+        \\    return shift(&a);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "main", 103);
+    try run(&s, source, .{ .exited = 103 });
+    const prefix = "fn at(xs: [:0]const u8, i: usize) u8 { return xs[i]; } export fn main() u8 { ";
+    try run(&s, prefix ++ "return at(\"\", 0); }", .{ .exited = 0 });
+    try run(&s, prefix ++ "return at(\"\", 1); }", .{ .signal = .ILL });
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const xs: []const u8 = \"a\"; return at(xs, 1); }", "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "return at(&[_:7]u8{1}, 1); }", "main"));
+}
+
+test "sentinel type and physical size are checked even for empty arrays" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "export fn main() i16 { const a = [_:-17]i16{}; return ";
+    try tests.checkSource(&s, prefix ++ "a[0] + 20; }", "main", 3);
+    try testing.expectError(error.IndexOutOfBounds, s.compile(prefix ++ "a[1]; }", "main"));
+    try tests.checkSource(&s, "export fn main() u8 { const a = [_:true]bool{false}; return @intFromBool(a[1]); }", "main", 1);
+    try tests.checkSource(&s, "export fn main() u16 { const a = [_:2]u8{1}; return @bitCast(a); }", "main", 513);
+    try tests.checkSource(&s, "export fn main() u8 { var a: [0:0]u8 = undefined; a[0] = 5; return a[0]; }", "main", 5);
+    try testing.expectError(error.TypeMismatch, s.compile("export fn main() u8 { const a: [1:2]u8 = [_:3]u8{1}; return a[1]; }", "main"));
+    try testing.expectError(error.OutOfRange, s.compile("export fn main() usize { return @sizeOf([0:256]u8); }", "main"));
+}
+
 test "constant subscripts diagnose impossible bounds, including a known empty array" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -54,6 +126,105 @@ test "a guarded store evaluates its index and value only on the taken edge" {
     for (expected, 0..) |word, n| {
         try testing.expectEqual(word, try graph.execute(&.{n}, &frames, &scratch, .{ .blocks = 16 }, &mem));
     }
+}
+
+test "a slice cursor snapshots the old view and carries both words through reslicing" {
+    const source =
+        \\fn advance(buf: []u16, skip: bool, n: usize) []u16 {
+        \\    var rest = buf;
+        \\    if (skip) rest = rest[1..] else rest = rest[0..4];
+        \\    var i: usize = 0;
+        \\    while (i < n) : (i += 1) rest = rest[1..];
+        \\    return rest;
+        \\}
+        \\export fn probe(skip: bool, n: usize) usize {
+        \\    var data = [_]u16{ 3, 101, 257, 509, 701, 911 };
+        \\    var cursor: []u16 = &data;
+        \\    const old = cursor;
+        \\    cursor = advance(cursor, skip, n);
+        \\    cursor[0] += 11;
+        \\    return cursor.len * 10000 + old.len * 1000 + old[0] + cursor[0];
+        \\}
+        \\export fn main() usize { return probe(true, 2); }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(source, "main");
+    var frames: [2]ir.Frame = undefined;
+    var scratch: [192]u64 = undefined;
+    var cells: [96]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "probe", &mem);
+    const orig = [_]u16{ 3, 101, 257, 509, 701, 911 };
+    for (0..2) |skip| for (0..7) |n| {
+        mem.reset();
+        const result = graph.execute(&.{ skip, n }, &frames, &scratch, .{ .blocks = 128 }, &mem);
+        const len = 4 + skip;
+        if (n >= len) {
+            try testing.expectError(error.OutOfBounds, result);
+            continue;
+        }
+        var data = orig;
+        data[skip + n] += 11;
+        try testing.expectEqual((len - n) * 10000 + 6000 + data[0] + data[skip + n], try result);
+    };
+    try s.generate();
+    const image = try s.finish();
+    defer gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 171 });
+}
+
+test "rebinding a terminated slice preserves its end byte and rejects plain slices" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn tail(xs: [:0]const u8, plain: []const u8) usize {
+        \\    var rest: [:0]const u8 = xs;
+        \\    rest =
+    ;
+    const suffix =
+        \\    return rest.len + rest[rest.len];
+        \\}
+        \\export fn main() usize { return tail("abc", "b"); }
+    ;
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ " plain;\n" ++ suffix, "main"));
+    try tests.checkSource(&s, prefix ++ " rest[plain.len..];\n" ++ suffix, "main", 2);
+}
+
+test "cursor rebinding cannot grant writes or return a view into this frame" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.TypeMismatch, s.compile(
+        \\fn bad(buf: []u8) u8 { var c = buf; c = "abc"; return c[0]; }
+        \\export fn main() u8 { var a = [_]u8{1}; return bad(&a); }
+    , "main"));
+    try testing.expectError(error.UnsupportedBody, s.compile(
+        \\fn bad(buf: []u8) u8 { var c: []const u8 = buf; c = buf[1..]; c[0] = 7; return c[0]; }
+        \\export fn main() u8 { var a = [_]u8{1, 2}; return bad(&a); }
+    , "main"));
+    try testing.expectError(error.UnsupportedBody, s.compile(
+        \\fn bad(buf: []const u8, flag: bool) []const u8 {
+        \\    const a = [_]u8{1, 2};
+        \\    var c = buf;
+        \\    if (flag) { c = &a; }
+        \\    return c[1..];
+        \\}
+        \\export fn main() u8 { return bad("ab", true)[0]; }
+    , "main"));
+    const loop =
+        \\fn copy(buf: []const u8, n: usize) []const u8 {
+        \\    var a = [_]u8{ 1, 2 };
+        \\    var c = buf;
+        \\    var i: usize = 0;
+        \\    while (i < n) : (i += 1) {
+        \\        if (i == 1) return c;
+        \\        c = &a;
+        \\    }
+        \\    return buf;
+        \\}
+        \\export fn main() u8 { return copy("ab", 2)[0]; }
+    ;
+    try testing.expectError(error.UnsupportedBody, s.compile(loop, "main"));
 }
 
 test "checked fixed views read bytes before and after an aliased write" {
@@ -534,6 +705,26 @@ test "slice parameters cannot regain write access after a read-only borrow" {
     try testing.expectError(error.UnsupportedBody, s.begin("fn relay(xs: []const u8) void { xs[0] = 42; } " ++ call, "main"));
     try testing.expectError(error.TypeMismatch, s.begin(set ++ "export fn main() u8 { const a = [_]u8{7}; set(&a); return a[0]; }", "main"));
     try testing.expectError(error.TypeMismatch, s.begin(set ++ "export fn main() u8 { var a = [_]i8{7}; set(&a); return 0; }", "main"));
+}
+
+test "array pointer coercion borrows exactly the known slice range" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\    var a = [_]u16{ 7, 13, 29, 51 };
+        \\    const xs: []u16 = a[1..3];
+        \\    const p:
+    ;
+    const prefix = "export fn main() u8 { return 1; } comptime {" ++ body;
+    const write = " = xs; p[0] = 42; if (a[1] != 42 or xs[1] != 29) unreachable; }";
+    const image = try s.compile(prefix ++ "*[2]u16" ++ write, "main");
+    defer gpa.free(image);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "*[1]u16" ++ write, "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "*[4]u16" ++ write, "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "*[2]i16" ++ write, "main"));
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "*const [2]u16" ++ write, "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "*[2]u16 = @as([]const u16, xs); _ = p; }", "main"));
+    try testing.expectError(error.TypeMismatch, s.begin("export fn main() u16 {" ++ body ++ "*[2]u16 = xs; return p[0]; }", "main"));
 }
 
 test "mutable slice stores check the borrowed length, not the backing array" {
