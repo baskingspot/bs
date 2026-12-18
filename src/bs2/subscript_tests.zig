@@ -654,6 +654,96 @@ test "named tuple initializers run in source order and destructure in field orde
     , "main", 12);
 }
 
+test "destructure takes lvalues first, streams literal stores and snapshots array values" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() u16 {
+        \\    var a = [_]u8{ 3, 5 };
+        \\    var i: usize = 0;
+        \\    i, a[i] = .{ 1, 7 };
+        \\    a[1], a[0] = a;
+        \\    var x, const y: u16 = a;
+        \\    x, a[1] = .{ a[1], x };
+        \\    return @as(u16, a[0]) * 1000 + y * 100 + @as(u16, x) * 10 + a[1];
+        \\}
+    , "main", 5777);
+}
+
+test "literal and typed destructures agree with ordered writes under all index aliases" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\export fn probe(i: usize, j: usize, k: usize, l: usize) usize {
+        \\    var a = [_]u8{ 2, 5, 7 };
+        \\    var b = [_]u8{ 2, 5, 7 };
+        \\    a[i], a[j] = .{ a[k], a[l] };
+        \\    b[i], b[j] = [2]u8{ b[k], b[l] };
+        \\    return @as(usize, a[0]) * 100000 + @as(usize, a[1]) * 10000 + @as(usize, a[2]) * 1000 + @as(usize, b[0]) * 100 + b[1] * 10 + b[2];
+        \\}
+        \\export fn main() usize { return probe(0, 1, 1, 0); }
+    , "main");
+    var frames: [2]ir.Frame = undefined;
+    var scratch: [256]u64 = undefined;
+    var cells: [128]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "probe", &mem);
+    for (0..4) |i| for (0..4) |j| for (0..4) |k| for (0..4) |l| {
+        var invocation = mem;
+        const actual = graph.execute(&.{ i, j, k, l }, &frames, &scratch, .{ .blocks = 64 }, &invocation);
+        const initial = [_]u8{ 2, 5, 7 };
+        if (@max(i, j, k, l) >= initial.len) {
+            try testing.expectError(error.OutOfBounds, actual);
+            continue;
+        }
+        var a = initial;
+        var b = initial;
+        a[i] = a[k];
+        a[j] = a[l];
+        b[i] = initial[k];
+        b[j] = initial[l];
+        var expected: usize = 0;
+        for (a ++ b) |digit| expected = expected * 10 + digit;
+        try testing.expectEqual(expected, try actual);
+    };
+}
+
+test "destructure preserves ignored effects, projection indices and selected exits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var calls: u8 = 0;
+        \\fn next() u8 { calls += 1; return calls; }
+        \\fn select(flag: bool) u16 {
+        \\    const x: u16, const y: u8 = blk: {
+        \\        if (flag) break :blk .{ next(), next() };
+        \\        break :blk .{ 9, next() };
+        \\    };
+        \\    return x * 10 + y;
+        \\}
+        \\export fn main() u16 {
+        \\    _, const a = .{ next(), next() };
+        \\    const b, _, const c = [_]u8{ next(), next(), next() };
+        \\    if (a != 2 or b != 3 or c != 5) return 0;
+        \\    return select(false) * 100 + select(true);
+        \\}
+    , "main", 9678);
+}
+
+test "destructure validates arity before discards, destination types and comptime inputs" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "export fn main() u8 { ";
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "_, _, _ = [_]u8{1,2}; return 0; }", "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const a, _ = [_]u8{1,2,3}; return a; }", "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const a, _ = @as(u8, 1); return a; }", "main"));
+    try testing.expectError(error.OutOfRange, s.begin(prefix ++ "const a: u8, _ = .{256, 2}; return a; }", "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const a, _ = .{1, error.Oops}; return a; }", "main"));
+    try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ "var a:u8 = 1; comptime var x, const y = .{a, 2}; x += y; a += 1; return x; }", "main"));
+    try tests.checkSource(&s, prefix ++ "comptime var a, var b = .{2, 5}; comptime { a += b; b *= 3; } return a + b; }", "main", 22);
+    try tests.checkSource(&s, prefix ++ "comptime { const a, var b = .{2, 5}; b += a; if (b != 7) unreachable; } return 1; }", "main", 1);
+}
+
 test "tuple type identity and layout follow edits to the declaration" {
     var s = Session.init(gpa);
     defer s.deinit();

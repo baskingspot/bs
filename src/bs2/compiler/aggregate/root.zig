@@ -106,6 +106,81 @@ pub const Tuple = struct {
     }
 };
 
+/// A literal writes its results one by one, including an explicit discard.
+/// A value instead has one validation and projections only for used fields.
+/// Declarations become visible after the last store in either form.
+pub const Destructure = struct {
+    pub const FieldStore = struct {
+        lhs: Inst.Ref,
+        rhs: Inst.Ref,
+        binding: Inst.Ref,
+
+        pub const empty: FieldStore = .{ .lhs = .none, .rhs = .none, .binding = .none };
+    };
+
+    pub fn stores(zir: *const Zir, tree: frontend.Ast, nodes: []const frontend.Ast.Node.Index, body: []const Inst.Index, operand: ?Inst.Ref, out: []FieldStore) !usize {
+        var pos: usize = 0;
+        for (nodes, out, 0..) |node, *field, index| {
+            const discard = tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "_");
+            field.* = .empty;
+            if (operand) |base| {
+                if (discard) continue;
+                if (pos == body.len) return error.UnsupportedBody;
+                const inst = zir.instructions.get(@backingInt(body[pos]));
+                if (inst.tag != .elem_val_imm or inst.data.elem_val_imm.operand != base or inst.data.elem_val_imm.idx != index) return error.UnsupportedBody;
+                field.rhs = body[pos].toRef();
+                pos += 1;
+            } else {
+                // Operand instructions can separate stores. Never cross a
+                // control-flow boundary or swallow another statement.
+                while (pos < body.len) : (pos += 1) switch (zir.instructions.items(.tag)[@backingInt(body[pos])]) {
+                    .store_node, .store_to_inferred_ptr, .ensure_result_non_error => break,
+                    .block, .switch_block, .loop, .@"break", .ensure_result_used, .dbg_var_val, .dbg_var_ptr, .validate_destructure, .validate_ptr_array_init, .validate_ptr_struct_init => return error.UnsupportedBody,
+                    else => {},
+                };
+            }
+            if (pos == body.len) return error.UnsupportedBody;
+            const inst = zir.instructions.get(@backingInt(body[pos]));
+            pos += 1;
+            if (discard) {
+                if (inst.tag != .ensure_result_non_error) return error.UnsupportedBody;
+                field.rhs = inst.data.un_node.operand;
+                continue;
+            }
+            if (inst.tag != .store_node and inst.tag != .store_to_inferred_ptr) return error.UnsupportedBody;
+            const store = zir.extraData(Inst.Bin, inst.data.pl_node.payload_index).data;
+            if (operand != null and store.rhs != field.rhs) return error.UnsupportedBody;
+            field.* = .{ .lhs = store.lhs, .rhs = store.rhs, .binding = .none };
+        }
+        return pos;
+    }
+
+    pub const Scope = enum { function, comptime_block };
+
+    pub fn bindings(zir: *const Zir, tree: frontend.Ast, nodes: []const frontend.Ast.Node.Index, body: []const Inst.Index, out: []FieldStore, scope: Scope) !usize {
+        var pos: usize = 0;
+        for (nodes, out) |node, *field| {
+            const decl = tree.fullVarDecl(node) orelse continue;
+            const inferred = decl.ast.type_node == .none;
+            field.binding = field.lhs;
+            if (inferred or tree.tokenTag(decl.ast.mut_token) == .keyword_const) {
+                if (pos == body.len) return error.UnsupportedBody;
+                const ptr = zir.instructions.get(@backingInt(body[pos]));
+                const tag: Inst.Tag = if (inferred) .resolve_inferred_alloc else .make_ptr_const;
+                if (ptr.tag != tag or ptr.data.un_node.operand != field.lhs) return error.UnsupportedBody;
+                field.binding = body[pos].toRef();
+                pos += 1;
+            }
+            if (scope == .comptime_block) continue;
+            if (pos == body.len) return error.UnsupportedBody;
+            const dbg = zir.instructions.get(@backingInt(body[pos]));
+            if (dbg.tag != .dbg_var_ptr or dbg.data.str_op.operand != field.binding) return error.UnsupportedBody;
+            pos += 1;
+        }
+        return pos;
+    }
+};
+
 /// AstGen closes each result location with a validation listing its
 /// component pointers in source order. Each pointer owns one store or
 /// nested validation. Consume these before publishing the local.
@@ -227,6 +302,41 @@ fn lower(source: [:0]const u8) !Zir {
 fn value(zir: *const Zir, decl: Inst.Index) Inst.Index {
     const body = zir.getDeclaration(decl).value_body.?;
     return zir.instructions.get(@backingInt(body[body.len - 1])).data.@"break".operand.toIndex().?;
+}
+
+test "destructure skips discarded projections without shifting later bindings" {
+    const gpa = testing.allocator;
+    var tree = try frontend.Ast.parse(gpa,
+        \\test {
+        \\    const a, _, var b: u16 = [_]u8{ 3, 5, 7 };
+        \\    b += a;
+        \\}
+    , .{ .language = .zig_0_17 });
+    defer tree.deinit(gpa);
+    var zir = try frontend.AstGen.generate(gpa, tree);
+    defer zir.deinit(gpa);
+    try testing.expect(!zir.hasCompileErrors());
+    const block = tree.nodeData(tree.rootDecls()[0]).opt_token_and_node[1];
+    var buf: [2]frontend.Ast.Node.Index = undefined;
+    const stmt = tree.blockStatements(&buf, block).?[0];
+    const nodes = tree.assignDestructure(stmt).ast.variables;
+    const body = zir.getFnInfo(value(&zir, zir.getStructDecl(.main_struct_inst).decls[0])).body;
+    for (body, 0..) |i, pos| {
+        const inst = zir.instructions.get(@backingInt(i));
+        if (inst.tag != .validate_destructure) continue;
+        const operand = zir.extraData(Inst.ValidateDestructure, inst.data.pl_node.payload_index).data.operand;
+        const items = body[pos + 1 ..];
+        var out: [3]Destructure.FieldStore = undefined;
+        for (0..4) |n| try testing.expectError(error.UnsupportedBody, Destructure.stores(&zir, tree, nodes, items[0..n], operand, &out));
+        try testing.expectEqual(4, try Destructure.stores(&zir, tree, nodes, items, operand, &out));
+        try testing.expectEqual(3, try Destructure.bindings(&zir, tree, nodes, items[4..], &out, .function));
+        try testing.expectEqual(items[4].toRef(), out[0].binding);
+        try testing.expectEqual(Destructure.FieldStore.empty, out[1]);
+        try testing.expectEqual(out[2].lhs, out[2].binding);
+        try testing.expectEqual(2, zir.instructions.get(@backingInt(out[2].rhs.toIndex().?)).data.elem_val_imm.idx);
+        return;
+    }
+    return error.MissingValidation;
 }
 
 test "inferred array length, contextual and explicit structs preserve source order" {

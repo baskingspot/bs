@@ -1225,17 +1225,25 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
     var count: usize = 0;
     var discarded: usize = 0;
     var components: aggregate.Stores = .empty;
-    for (body, 0..) |i, index| {
+    var index: usize = 0;
+    while (index < body.len) : (index += 1) {
+        const i = body[index];
         // AstGen suppresses dbg_var_* in a comptime scope. Match each
         // statement at its effect, not at calls computing its operands.
         switch (p.tag(i)) {
             .call, .field_call, .builtin_call => if (!p.callStatement(i)) continue,
+            .validate_destructure => {},
             .validate_const, .store_node, .validate_ptr_array_init, .validate_ptr_struct_init, .store_to_inferred_ptr, .ensure_result_used, .ensure_result_non_error, .compile_error, .@"unreachable", .set_eval_branch_quota, .set_runtime_safety, .memset, .memcpy, .memmove => {},
             else => continue,
         }
         if (count == statements.len) return error.UnsupportedBody;
         if (discarded != 0 and p.tag(i) != .ensure_result_non_error) return error.UnsupportedBody;
         const stmt = ungroup(tree, statements[count]);
+        if (tree.nodeTag(stmt) == .assign_destructure) {
+            index += try s.destructure(stmt, body[index..], depth, .comptime_block) - 1;
+            count += 1;
+            continue;
+        }
         if (p.tag(i) == .store_node and tree.nodeTag(stmt) == .simple_var_decl and try components.collect(s.arena, &p.zir, i)) continue;
         if (p.tag(i) == .store_node and tree.fullFor(stmt) != null) {
             try s.checkCounter(p.storeOperands(i));
@@ -1331,6 +1339,13 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
             .store_node => {
                 if (!iteration.assignment(tree, stmt)) return error.UnsupportedBody;
                 const store = p.storeOperands(i);
+                // A straight-line comptime block may update an enclosing
+                // comptime integer. Its cell carries a literal, not an IR ref.
+                if (s.outer) |outer| if (outer.locals.get(store.lhs)) |local| {
+                    if (local != .comptime_integer or outer.query_depth != 0 or outer.runtime_depth != local.comptime_integer.runtime_depth or depth != 0) return error.UnsupportedBody;
+                    for (statements) |node| if (!iteration.assignment(tree, node)) return error.UnsupportedBody;
+                    try s.locals.put(s.arena, store.lhs, .{ .comptime_integer = .{ .value = local.comptime_integer.value, .runtime_depth = s.runtime_depth } });
+                };
                 if (s.locals.get(store.lhs)) |local| switch (local) {
                     .comptime_record => |record| {
                         try s.assignComptimeRecord(record, store.rhs);
@@ -2602,6 +2617,28 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             if (!iteration.assignment(p.tree, action) and !error_flow.callSyntax(p.tree, action)) return unsupported;
             try s.deferred.append(s.arena, stmt);
         }
+        if (count < statements.len and p.tree.nodeTag(statements[count]) == .assign_destructure) {
+            const stmt = statements[count];
+            const starts = switch (p.tag(inst)) {
+                .validate_destructure, .store_node, .store_to_inferred_ptr, .ensure_result_non_error => true,
+                .block_comptime => p.data(inst).pl_node.src_node.toAbsolute(s.baseline) == stmt,
+                else => false,
+            };
+            if (starts) {
+                if (store != null) return unsupported;
+                errdefer s.statementFailure(stmt);
+                index += try s.destructure(stmt, body[index..], depth, .function) - 1;
+                count += 1;
+                continue;
+            }
+            if (p.tag(inst) == .block and p.data(inst).pl_node.src_node.toAbsolute(s.baseline) == ungroup(p.tree, p.tree.assignDestructure(stmt).ast.value_expr)) {
+                if (store != null) return unsupported;
+                errdefer s.statementFailure(stmt);
+                index += try s.destructureBlock(stmt, inst, body[index + 1 ..], result, depth);
+                count += 1;
+                continue;
+            }
+        }
         switch (p.tag(inst)) {
             .@"defer" => {
                 if (s.exit_defers.len != 0) return unsupported;
@@ -2720,14 +2757,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 count += 1;
                 continue;
             },
-            .validate_destructure => {
-                if (store != null or count >= statements.len) return unsupported;
-                const stmt = statements[count];
-                errdefer s.statementFailure(stmt);
-                index += try s.destructureConstants(stmt, body[index..], depth);
-                count += 1;
-                continue;
-            },
+            .validate_destructure => return unsupported,
             .store_node, .store_to_inferred_ptr, .validate_ptr_array_init, .validate_ptr_struct_init => {
                 // A for expression initializes its own counter even when
                 // nested inside another store or declaration.
@@ -2810,24 +2840,12 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             errdefer if (p.data(inst).un_node.src_node.toAbsolute(s.baseline) == rhs) s.statementFailure(stmt);
             if (discarded != 0) count -= 1;
             s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(rhs))).?;
-            var ref = p.data(inst).un_node.operand;
+            const ref = p.data(inst).un_node.operand;
             if (isTry(p.tree, rhs)) {
                 if (try s.lowerTry(rhs, ref.toIndex() orelse return unsupported, result, .discard)) return true;
                 continue;
             }
-            // &var names the binding directly. A temporary address needs
-            // no storage, but computing its operand can still call or trap.
-            if (s.variables.contains(ref)) continue;
-            if (ref.toIndex()) |i| {
-                if (p.tag(i) == .ref) ref = p.data(i).un_tok.operand;
-            }
-            if (ref.toIndex()) |i| {
-                if (error_flow.isCall(p.tag(i)) and !s.locals.contains(ref)) {
-                    try s.discardCall(i);
-                    continue;
-                }
-            }
-            try s.bindDiscard(ref);
+            try s.discardValue(ref);
             continue;
         }
         if (p.tag(inst) == .ensure_result_used) {
@@ -4436,6 +4454,19 @@ fn tryImport(s: *Sema, ref: Inst.Ref, other: ?Inst.Ref) !?bool {
     };
     s.next_order += 1;
     return result;
+}
+
+fn discardValue(s: *Sema, operand: Inst.Ref) !void {
+    // &var names the binding directly. A temporary address needs
+    // no storage, but computing its operand can still call or trap.
+    if (operand == .none or s.variables.contains(operand)) return;
+    const p = &s.file.program;
+    var ref = operand;
+    if (ref.toIndex()) |i| {
+        if (p.tag(i) == .ref) ref = p.data(i).un_tok.operand;
+    }
+    if (ref.toIndex()) |i| if (error_flow.isCall(p.tag(i)) and !s.locals.contains(ref)) return s.discardCall(i);
+    try s.bindDiscard(ref);
 }
 
 fn discardCall(s: *Sema, inst: Inst.Index) !void {
@@ -6717,7 +6748,8 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     return s.arrayCopy(local.sequence);
                 }
             } else if (s.outer) |outer| {
-                if (outer.locals.get(ptr)) |local| if (destructurable(local)) return s.loadVariable(ptr);
+                if (outer.locals.get(ptr)) |local| if (destructurable(local) or local == .comptime_integer) return s.loadVariable(ptr);
+                if (outer.variables.get(ptr)) |v| if (v.comptime_depth != null) return s.loadVariable(ptr);
             }
             break :blk false;
         },
@@ -10013,11 +10045,21 @@ fn destructureSwitch(s: *Sema, stmt: Ast.Node.Index, body: []const Inst.Index, i
     const sel = try s.typeSwitch(sw) orelse return error.UnsupportedBody;
     defer s.endSelection(sw, sel);
     const node = try switch_cases.statement(sel.index, p.tree, ds.value_expr);
-    var buf: [2]Ast.Node.Index = undefined;
-    const stmts = p.tree.blockStatements(&buf, node) orelse return error.UnsupportedBody;
-    if (stmts.len == 0 or p.tree.nodeTag(stmts[stmts.len - 1]) != .@"break") return error.UnsupportedBody;
     if (sel.body.len != 2 or p.tag(sel.body[0]) != .block or try p.breakTarget(sel.body[1]) != sw or try p.result(sel.body) != sel.body[0].toRef()) return error.UnsupportedBody;
-    const block = sel.body[0];
+    if (p.data(sel.body[0]).pl_node.src_node.toAbsolute(s.baseline) != node) return error.UnsupportedBody;
+    const next = start + try s.destructureBlock(stmt, sel.body[0], body[start..], result, depth);
+    if (next <= index) return error.UnsupportedBody;
+    return next - index - 1;
+}
+
+// Every break writes the same result pointers. Keep them as uninitialized
+// SSA locals until the exits join, then publish the final const/var bindings.
+fn destructureBlock(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, suffix: []const Inst.Index, result: Program.Result, depth: u32) !usize {
+    const p = &s.file.program;
+    const ds = p.tree.assignDestructure(stmt).ast;
+    var buf: [2]Ast.Node.Index = undefined;
+    const stmts = p.tree.blockStatements(&buf, p.data(block).pl_node.src_node.toAbsolute(s.baseline)) orelse return error.UnsupportedBody;
+    if (stmts.len == 0 or p.tree.nodeTag(stmts[stmts.len - 1]) != .@"break") return error.UnsupportedBody;
     const inner = p.blockBody(block);
     if (inner.len < ds.variables.len + 2 or try p.voidTarget(inner[inner.len - 1]) != block) return error.UnsupportedBody;
     const end = inner.len - 2;
@@ -10029,74 +10071,200 @@ fn destructureSwitch(s: *Sema, stmt: Ast.Node.Index, body: []const Inst.Index, i
     while (remaining != 0) {
         if (first == 0) return error.UnsupportedBody;
         first -= 1;
-        if (p.tag(inner[first]) == .store_node) remaining -= 1;
+        if (p.tag(inner[first]) == .store_node or p.tag(inner[first]) == .ensure_result_non_error) remaining -= 1;
+    }
+    const fields = try s.arena.alloc(Destructure.FieldStore, ds.variables.len);
+    if (try Destructure.stores(&p.zir, p.tree, ds.variables, inner[first..end], null, fields) != end - first) return error.UnsupportedBody;
+    const next = try Destructure.bindings(&p.zir, p.tree, ds.variables, suffix, fields, .function);
+    for (fields) |field| {
+        if (field.lhs == .none) continue;
+        if (field.binding == .none) {
+            if (!s.variables.contains(field.lhs) or p.addresses.contains(field.lhs)) return error.UnsupportedBody;
+            continue;
+        }
+        const alloc = field.lhs.toIndex() orelse return error.UnsupportedBody;
+        if ((p.tag(alloc) != .alloc and p.tag(alloc) != .alloc_mut) or p.addresses.contains(field.binding)) return error.UnsupportedBody;
+        const ty = try s.localScalar(try s.boundType(p.data(alloc).un_node.operand));
+        try s.variables.put(s.arena, field.lhs, .{ .ty = ty, .ref = null });
+    }
+    try s.destructureExits(block, stmts[0 .. stmts.len - 1], inner[0..first], ds.variables, fields, result, depth + 1);
+    for (fields) |field| {
+        if (field.binding == .none or field.binding == field.lhs) continue;
+        const v = s.variables.get(field.lhs) orelse return error.UnsupportedBody;
+        _ = s.variables.orderedRemove(field.lhs);
+        try s.bindConst(field.binding, .typed(v.ty, v.ref orelse return error.Uninitialized));
+    }
+    return next;
+}
+
+fn destructureExits(s: *Sema, block: Inst.Index, stmts: []const Ast.Node.Index, body: []const Inst.Index, nodes: []const Ast.Node.Index, fields: []const Destructure.FieldStore, result: Program.Result, depth: u32) !void {
+    if (depth >= 64) return error.ExpressionTooDeep;
+    const p = &s.file.program;
+    if (stmts.len != 0 and iteration.guardedExit(p.tree, stmts[0])) {
+        for (body, 0..) |inst, pos| {
+            if (p.tag(inst) != .ensure_result_used) continue;
+            const owner = p.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
+            const guard = try p.ifBlock(owner);
+            if (try p.voidTarget(guard.action) != block) return error.UnsupportedBody;
+            const edge = try s.conditionBranch(owner, guard.condition, depth);
+            if (edge == .known and !edge.known) return s.destructureExits(block, stmts[1..], body[pos + 1 ..], nodes, fields, result, depth + 1);
+            const arm = try s.arena.alloc(Destructure.FieldStore, fields.len);
+            const end = try Destructure.stores(&p.zir, p.tree, nodes, guard.yes, null, arm);
+            if (guard.yes.len != end + 2 or p.tag(guard.yes[end]) != .extended or p.data(guard.yes[end]).extended.opcode != .restore_err_ret_index) return error.UnsupportedBody;
+            for (arm, fields) |item, field| if (item.lhs != field.lhs) return error.UnsupportedBody;
+            const incoming = s.variables;
+            if (edge == .known) return s.storeDestructureArm(arm);
+            s.runtime_depth += 1;
+            defer s.runtime_depth -= 1;
+            s.variables = try incoming.clone(s.arena);
+            try s.storeDestructureArm(arm);
+            const left = s.variables;
+            const operand = s.blocks.items[edge.runtime].exit.branch.lhs;
+            const yes = try s.endArm(operand);
+            try s.beginElse(edge.runtime);
+            s.variables = try incoming.clone(s.arena);
+            try s.destructureExits(block, stmts[1..], body[pos + 1 ..], nodes, fields, result, depth + 1);
+            const no = try s.endArm(operand);
+            const right = s.variables;
+            s.variables = incoming;
+            return s.joinAssignments(edge.runtime, yes, no, left, right);
+        }
+        return error.UnsupportedBody;
     }
     const base = s.deferred.items.len;
     const outer = s.variables.count();
-    if (try s.statementsBeforeReturn(stmts[0 .. stmts.len - 1], inner[0..first], result, depth + 1, null)) return error.UnsupportedBody;
+    if (try s.statementsBeforeReturn(stmts, body, result, depth, null)) return error.UnsupportedBody;
     if (s.deferred.items.len != base or s.variables.count() != outer) return error.UnsupportedBody;
-    var next = start;
-    var cursor = first;
-    for (inner[first..end], first..) |inst, pos| {
-        if (p.tag(inst) != .store_node) continue;
-        if (next >= body.len or try s.statementsBeforeReturn(&.{}, inner[cursor..pos], result, depth + 1, null)) return error.UnsupportedBody;
-        cursor = pos + 1;
-        const store = p.storeOperands(inst);
-        const alloc = store.lhs.toIndex() orelse return error.UnsupportedBody;
-        var ref = store.lhs;
-        if (p.tag(alloc) == .alloc) {
-            if (p.tag(body[next]) != .make_ptr_const or p.data(body[next]).un_node.operand != ref) return error.UnsupportedBody;
-            ref = body[next].toRef();
-            next += 1;
-        } else if (p.tag(alloc) != .alloc_mut) return error.UnsupportedBody;
-        if (next >= body.len or p.tag(body[next]) != .dbg_var_ptr or p.data(body[next]).str_op.operand != ref or p.addresses.contains(ref)) return error.UnsupportedBody;
-        const ty = try s.localScalar(try s.boundType(p.data(alloc).un_node.operand));
-        const value = try s.scalarValue(ty, store.rhs, depth + 1);
-        if (ref == store.lhs) try s.variables.put(s.arena, ref, .{ .ty = ty, .ref = value }) else try s.bindConst(ref, .typed(ty, value));
-        next += 1;
+    try s.storeDestructureArm(fields);
+}
+
+fn storeDestructureArm(s: *Sema, fields: []const Destructure.FieldStore) !void {
+    for (fields) |field| {
+        if (field.lhs == .none) try s.discardValue(field.rhs) else try s.assign(.{ .lhs = field.lhs, .rhs = field.rhs }, null);
     }
-    if (cursor != end or next <= index) return error.UnsupportedBody;
-    return next - index - 1;
 }
 
 fn destructurable(value: Local) bool {
     return value == .integer or value == .boolean or value == .float or value == .void_value;
 }
 
-fn destructureConstants(s: *Sema, stmt: Ast.Node.Index, body: []const Inst.Index, depth: u32) !usize {
+const Destructure = aggregate.Destructure;
+
+fn destructure(s: *Sema, stmt: Ast.Node.Index, body: []const Inst.Index, depth: u32, scope: Destructure.Scope) !usize {
     const p = &s.file.program;
-    const check = p.zir.extraData(Inst.ValidateDestructure, p.data(body[0]).pl_node.payload_index).data;
-    if (check.destructure_node.toAbsolute(s.baseline) != stmt or p.tree.nodeTag(stmt) != .assign_destructure) return error.UnsupportedBody;
+    const ds = p.tree.assignDestructure(stmt);
+    const nodes = ds.ast.variables;
     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(stmt))).?;
-    const base = try s.infer(check.operand, depth + 1, null);
+    var items = body;
+    if (ds.comptime_token != null) {
+        items = try comptime_call.blockBody(p.tree, p.zir, stmt, body[0]);
+        // Only fold pure operands here. A call needs the comptime interpreter.
+        for (items) |i| switch (p.tag(i)) {
+            .int, .float, .as_node, .load, .store_node, .store_to_inferred_ptr => {},
+            else => return error.UnsupportedBody,
+        };
+    }
+    var operand: ?Inst.Ref = null;
+    if (items.len != 0 and p.tag(items[0]) == .validate_destructure) {
+        const check = p.zir.extraData(Inst.ValidateDestructure, p.data(items[0]).pl_node.payload_index).data;
+        if (check.destructure_node.toAbsolute(s.baseline) != stmt or check.expect_len != nodes.len) return error.UnsupportedBody;
+        operand = check.operand;
+        items = items[1..];
+    } else {
+        var buf: [2]Ast.Node.Index = undefined;
+        const literal = p.tree.fullArrayInit(&buf, ungroup(p.tree, ds.ast.value_expr)) orelse return error.UnsupportedBody;
+        if (literal.ast.type_expr != .none or literal.ast.elements.len != nodes.len) return error.UnsupportedBody;
+    }
+    const fields = try s.arena.alloc(Destructure.FieldStore, nodes.len);
+    const consumed = try Destructure.stores(&p.zir, p.tree, nodes, items, operand, fields);
+    if (ds.comptime_token != null and consumed != items.len) return error.UnsupportedBody;
+    const end = if (ds.comptime_token != null) 1 else consumed + @as(usize, @intFromBool(operand != null));
+    const suffix = try Destructure.bindings(&p.zir, p.tree, nodes, body[end..], fields, scope);
+
+    // All lvalues precede the RHS, even when an earlier store changes a
+    // later index. A plain variable already has a stable ZIR reference.
+    for (fields) |field| {
+        if (field.binding != .none or field.lhs == .none) continue;
+        if (ds.comptime_token != null) {
+            if (s.variables.get(field.lhs)) |v| {
+                if (v.comptime_depth == null) return error.RuntimeArgument;
+            } else if (s.locals.get(field.lhs)) |v| {
+                if (v != .comptime_integer) return error.RuntimeArgument;
+            } else return error.UnsupportedBody;
+        }
+        if (s.elementTarget(field.lhs)) |target| {
+            const address = try s.checkedElement(target, depth, .store);
+            if (address != .integer or !address.integer.writable) return error.UnsupportedBody;
+            try s.locals.put(s.arena, field.lhs, .{ .pointer = address.integer });
+        } else if (!s.variables.contains(field.lhs) and s.pointerLocal(field.lhs) == null and p.tag(field.lhs.toIndex() orelse return error.UnsupportedBody) != .decl_ref) return error.UnsupportedBody;
+    }
+    if (operand) |ref| try s.projectDestructure(try s.infer(ref, depth + 1, null), fields);
+    for (fields) |field| {
+        if (field.lhs == .none) {
+            try s.discardValue(field.rhs);
+        } else if (field.binding != .none) {
+            try s.bindDestructure(field, depth, scope);
+        } else if (s.elementTarget(field.lhs) != null) {
+            const ptr = s.locals.fetchRemove(field.lhs).?.value.pointer;
+            try s.storeScalar(ptr.ptr, 0, .{ .integer = ptr.ty }, field.rhs, depth);
+        } else try s.assign(.{ .lhs = field.lhs, .rhs = field.rhs }, null);
+    }
+    return end + suffix;
+}
+
+fn projectDestructure(s: *Sema, base: Local, fields: []const Destructure.FieldStore) !void {
     const len: usize = switch (base) {
         .overflow => 2,
         .tuple => |tuple| tuple.values.len,
+        .sequence => |seq| if (seq.array and !seq.array_ptr and seq.elem == .scalar) try seq.fixedLen(s) else return error.TypeMismatch,
+        .int_vector, .byte_vector => vectorLen(base),
+        else => return error.TypeMismatch,
+    };
+    if (fields.len != len) return error.TypeMismatch;
+    for (fields, 0..) |field, index| {
+        if (field.rhs == .none) continue;
+        const value: Local = switch (base) {
+            .overflow => try s.overflowField(base, index),
+            .tuple => base.tuple.values[index],
+            .sequence => |seq| try s.elementValue(seq, try s.coerce(.{ .literal = @intCast(index) }, usize_type), field.rhs),
+            .int_vector, .byte_vector => .typed(.{ .integer = vectorInt(base) }, try s.vectorLane(base, @intCast(index))),
+            else => unreachable,
+        };
+        if (!destructurable(value)) return error.UnsupportedBody;
+        try s.locals.put(s.arena, field.rhs, value);
+    }
+}
+
+fn bindDestructure(s: *Sema, field: Destructure.FieldStore, depth: u32, scope: Destructure.Scope) !void {
+    const p = &s.file.program;
+    const alloc = field.lhs.toIndex() orelse return error.UnsupportedBody;
+    const ref = field.binding;
+    const variable: Variable = switch (p.tag(alloc)) {
+        .alloc_inferred, .alloc_inferred_comptime, .alloc_inferred_comptime_mut => {
+            const value = try s.infer(field.rhs, depth + 1, null);
+            if (p.tag(alloc) == .alloc_inferred_comptime_mut) {
+                if (literalNumber(value)) |n| return s.bindComptimeInteger(ref, n);
+            }
+            if (!destructurable(value)) return error.UnsupportedBody;
+            if (scope == .function and p.tag(alloc) != .alloc_inferred and try s.tupleConstant(value) == null) return error.RuntimeArgument;
+            if (p.tag(alloc) == .alloc_inferred_comptime_mut) {
+                const ty, const initial = try s.localWord(value);
+                try s.variables.put(s.arena, ref, .{ .ty = ty, .ref = initial, .comptime_depth = if (scope == .function) s.runtime_depth else null });
+                return;
+            }
+            return s.bindConst(ref, value);
+        },
+        .alloc_inferred_mut => try s.inferVariable(ref, field.rhs) orelse return,
+        .alloc, .alloc_mut, .alloc_comptime_mut => blk: {
+            if (p.tag(alloc) == .alloc_comptime_mut and scope == .function) break :blk try s.inlineVariable(alloc, field.rhs);
+            const ty = try s.localScalar(try s.boundType(p.data(alloc).un_node.operand));
+            break :blk .{ .ty = ty, .ref = try s.initialScalar(ty, field.rhs) };
+        },
         else => return error.UnsupportedBody,
     };
-    if (check.expect_len != len) return error.TypeMismatch;
-
-    // AstGen emits all projections and stores before resolving any bindings.
-    // Discards have no store, so use the projection's original field index.
-    var end: usize = 1;
-    while (end < body.len and p.tag(body[end]) == .elem_val_imm) : (end += 2) {
-        if (end + 1 >= body.len or p.tag(body[end + 1]) != .store_to_inferred_ptr) return error.UnsupportedBody;
-    }
-    var next = end;
-    var pos: usize = 1;
-    while (pos < end) : (pos += 2) {
-        const field = p.data(body[pos]).elem_val_imm;
-        const store = p.storeOperands(body[pos + 1]);
-        if (field.operand != check.operand or field.idx >= len or store.rhs != body[pos].toRef()) return error.UnsupportedBody;
-        if (p.tag(store.lhs.toIndex() orelse return error.UnsupportedBody) != .alloc_inferred) return error.UnsupportedBody;
-        if (next + 1 >= body.len or p.tag(body[next]) != .resolve_inferred_alloc or p.data(body[next]).un_node.operand != store.lhs or
-            p.tag(body[next + 1]) != .dbg_var_ptr or p.data(body[next + 1]).str_op.operand != body[next].toRef()) return error.UnsupportedBody;
-        const value = if (base == .overflow) try s.overflowField(base, field.idx) else base.tuple.values[field.idx];
-        if (!destructurable(value)) return error.UnsupportedBody;
-        try s.bindConst(body[next].toRef(), value);
-        next += 2;
-    }
-    return next - 1;
+    if (p.tag(alloc) != .alloc_inferred_mut and ref != field.lhs) return s.bindConst(ref, .typed(variable.ty, variable.ref orelse return error.Uninitialized));
+    if (variable.ref != null and p.addresses.contains(ref)) return s.borrowVariable(ref, variable);
+    try s.variables.put(s.arena, ref, variable);
 }
 
 fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
@@ -10421,7 +10589,14 @@ fn loadVariable(s: *Sema, ptr: Inst.Ref) !Local {
         // Copy the constant into this frame before using its IR reference.
         if (destructurable(local)) return (try s.findLocal(ptr)).?;
     }
-    const current = s.variables.get(ptr) orelse return if (s.outer != null) error.RuntimeArgument else error.UnsupportedExpression;
+    const current = s.variables.get(ptr) orelse {
+        const outer = s.outer orelse return error.UnsupportedExpression;
+        const v = outer.variables.get(ptr) orelse return error.RuntimeArgument;
+        if (v.comptime_depth == null) return error.RuntimeArgument;
+        const value = outer.values.items[v.ref orelse return error.Uninitialized];
+        if (value.kind != .constant) return error.RuntimeArgument;
+        return .typed(v.ty, try s.add(value));
+    };
     const ref = current.ref orelse return error.Uninitialized;
     if (current.comptime_depth != null) return .typed(current.ty, ref);
     // A mutable local is runtime even when its last store was a literal.
