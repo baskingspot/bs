@@ -2082,7 +2082,7 @@ pub const Parameter = struct {
     fn shape(param: Parameter) CallLayout.Shape {
         if (param.passing == .value and param.elem == .record and param.elem.record.layout.size == 0) return .erased;
         if (param.passing == .value and param.elem == .scalar and param.elem.scalar.zeroBit()) return .erased;
-        if (param.passing == .array_value and (param.elem.scalar.zeroBit() or
+        if (param.passing == .array_value and (param.elem.layout().size == 0 or
             (param.array_len == 0 and param.sentinel_bits == null))) return .erased;
         if (param.wideInteger() != null or param.tagged_optional) return .wide;
         if (param.passing == .value and param.elem == .scalar and param.elem.scalar.wideOptional()) return .wide;
@@ -4051,7 +4051,7 @@ pub const Signature = struct {
     // Every cached call retains this column. Fixed array lengths and
     // dependent slice sentinels share the record slot for scalar children.
     const Named = struct { file: []const u8, ref: Inst.Ref };
-    aggregate_info: [max_parameters]extern union { record: ?*const Record, incomplete: ?*const Inst.Data, array_len: u32, sentinel: u64, callback: *const Signature, named: *const Named, error_type: ?*const Result },
+    aggregate_info: [max_parameters]extern union { record: ?*const Record, incomplete: ?*const Inst.Data, array: extern struct { len: u32, row_len: u32 }, sentinel: u64, callback: *const Signature, named: *const Named, error_type: ?*const Result },
     sentinel_slices: std.bit_set.Static(max_parameters),
     incomplete: std.bit_set.Static(max_parameters),
     address_params: std.bit_set.Static(max_parameters),
@@ -4298,6 +4298,17 @@ pub const Signature = struct {
         return std.math.cast(u64, try p.integer(ref)) orelse error.OutOfRange;
     }
 
+    pub fn arrayAlias(p: *const Program, decl: Decl) !?FixedArray {
+        if (decl.kind != .@"const" or decl.type_body != null) return null;
+        const body = decl.value_body orelse return null;
+        const ref = try p.result(body);
+        if (p.tag(ref.toIndex() orelse return null) != .array_type) return null;
+        try p.checkDecl(decl);
+        const array = try generic.fixedArray(p.zir, body[0 .. body.len - 1], ref, &.{}) orelse return null;
+        const fixed = try fixedArray(&.{}, p, array);
+        return fixed;
+    }
+
     fn fixedArray(instance: []const Argument, p: *const Program, array: generic.Array) !FixedArray {
         return fixedArrayLen(instance, p, array, try dimension(instance, p, array.params, array.len, 0));
     }
@@ -4311,19 +4322,32 @@ pub const Signature = struct {
     }
 
     fn fixedArrayParameter(sig: *Signature, index: usize, p: *const Program, array: generic.Array) !void {
-        const elem = try arrayTypeValue(sig.instance, p, array.params, array.elem);
-        if (array.mode == .value and (elem.is(.void_type) or (elem == .small and elem.small == zero_bit))) {
-            const len = try dimension(sig.instance, p, array.params, array.len, 0);
-            return sig.arrayParameter(index, .{
-                .elem = if (elem.is(.void_type)) .void_value else .{ .integer = zero_bit },
-                .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature,
-            }, .value);
-        }
-        sig.arrayParameter(index, try fixedArray(sig.instance, p, array), array.mode);
+        if (array.mode != .value) return sig.arrayParameter(index, try fixedArray(sig.instance, p, array), array.mode);
+        const len = try dimension(sig.instance, p, array.params, array.len, 0);
+        var child = array.elem;
+        // A zero row length denotes a one-dimensional parameter in the cached signature.
+        var row_len: u32 = 0;
+        if (child.toIndex()) |i| if (p.tag(i) == .array_type) {
+            const row = try p.arrayType(child);
+            row_len = std.math.cast(u32, try dimension(sig.instance, p, array.params, row.len, 0)) orelse return error.UnsupportedSignature;
+            if (row_len == 0) return error.UnsupportedSignature;
+            child = row.elem_type;
+        };
+        const elem = try arrayTypeValue(sig.instance, p, array.params, child);
+        const scalar: Scalar = if (elem.is(.void_type)) .void_value else if (elem == .ref and floatWidth(elem.ref) != null)
+            .{ .float = floatWidth(elem.ref).? }
+        else blk: {
+            const int = try elem.integer();
+            if (int != zero_bit and int.bits() != @backingInt(storageWidth(int))) return error.UnsupportedSignature;
+            break :blk .{ .integer = int };
+        };
+        _ = try (try scalar.layout().array(@max(1, row_len))).array(len);
+        sig.arrayParameter(index, .{ .elem = scalar, .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature }, .value);
+        sig.aggregate_info[index].array.row_len = row_len;
     }
 
     fn arrayParameter(sig: *Signature, index: usize, ty: FixedArray, mode: generic.Array.Mode) void {
-        sig.aggregate_info[index] = .{ .array_len = ty.len };
+        sig.aggregate_info[index] = .{ .array = .{ .len = ty.len, .row_len = 0 } };
         sig.passing[index] = switch (mode) {
             .value => .array_value,
             .read_only => .const_array,
@@ -5011,10 +5035,13 @@ pub const Signature = struct {
             .alignment = sig.alignments[index],
         };
         if (sig.passing[index].isArray()) return .{
-            .elem = .{ .scalar = sig.scalars[index] },
+            .elem = if (info.array.row_len == 0) .{ .scalar = sig.scalars[index] } else .{ .row = .{
+                .leaf = .{ .elem = sig.scalars[index], .len = info.array.row_len },
+                .rows = null,
+            } },
             .passing = sig.passing[index],
             .tagged_optional = false,
-            .array_len = info.array_len,
+            .array_len = info.array.len,
             .alignment = sig.alignments[index],
             .sentinel_bits = if (sig.instance.len != 0 and sig.instance[index] == .inferred_array) sig.instance[index].inferred_array.sentinel else null,
         };
@@ -5968,6 +5995,11 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
         }
         if (decl.linkage != .normal and (passing.isSlice() or passing.allowZero())) return error.UnsupportedSignature;
         if (external and passing.isMany() and !passing.isC()) return error.UnsupportedSignature;
+        if (@TypeOf(resolver) != @TypeOf(null) and decl.linkage == .normal) if (try resolver.siblingArray(ref, passing)) |alias| {
+            sig.arrayParameter(index, alias.ty, alias.mode);
+            _ = try sig.place(&layout, index);
+            continue;
+        };
         const self = if (context) |c|
             try c.factory.selfType(c.arena, p, ref, resolver)
         else if (@TypeOf(resolver) != @TypeOf(null))

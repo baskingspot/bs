@@ -8812,6 +8812,21 @@ const NamedParams = struct {
         return names.isThis(&p.zir, ref) and isPacked(p, scope.owner.toRef());
     }
 
+    pub fn siblingArray(params: *NamedParams, ref: Inst.Ref, passing: pointer.Passing) !?struct { ty: Program.FixedArray, mode: Program.generic.Array.Mode } {
+        const scope = params.enclosing orelse return null;
+        const p = &params.file.program;
+        if (scope.source == null or scope.factory != null or p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
+        const mode: Program.generic.Array.Mode = switch (passing) {
+            .value => .value,
+            .read_only => .read_only,
+            .writable => .writable,
+            else => return null,
+        };
+        const member = try names.findMember(&p.zir, .checked, p.zir.typeDecls(scope.owner), try p.declName(ref)) orelse return null;
+        const ty = try Program.Signature.arrayAlias(p, p.zir.getDeclaration(member)) orelse return null;
+        return .{ .ty = ty, .mode = mode };
+    }
+
     pub fn selfType(params: *NamedParams, operand: Inst.Ref, first: bool) !?*const Program.Record {
         const owner: Inst.Index = if (params.enclosing) |scope| scope.owner else .main_struct_inst;
         const p = &params.file.program;
@@ -14027,6 +14042,7 @@ fn derefBase(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
         }
     }
     const local = try s.localAt(ref, depth) orelse return null;
+    if (local == .sequence and local.sequence.array and isAddress(&s.file.program, ref.toIndex().?)) return arrayAddress(local.sequence);
     if (local == .sequence and !local.sequence.array and try local.sequence.knownExtent(s)) return arrayAddress(local.sequence);
     if (local.isC() and local.slice_ptr.elem == .record) {
         const ptr = local.slice_ptr;
@@ -16041,6 +16057,14 @@ fn alignAggregate(s: *Sema, value: *Local, a: AlignedLocal) !void {
 
 fn localArrayType(s: *Sema, ref: Inst.Ref) !?LayoutQuery.ArraySpec {
     const i = ref.toIndex() orelse return null;
+    const p = &s.file.program;
+    if (p.tag(i) == .field_ptr_load) {
+        const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+        if (s.namespaceOwner(field.lhs)) |owner| {
+            const decl = try s.localMember(try s.localOrdinal(owner), p.zir.nullTerminatedString(field.field_name_start));
+            if (try Program.Signature.arrayAlias(p, decl)) |a| return .{ .elem = .{ .scalar = a.elem }, .len = a.len, .sentinel = null };
+        }
+    }
     if (isTypeQuery(&s.file.program, i)) try s.bindLocal(ref);
     const local = try s.findLocal(ref) orelse return null;
     if (local != .type_value) return null;
@@ -20620,6 +20644,10 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
     if (target != .sequence or (p.tag(lhs) == .field_ptr and !target.sequence.array)) return false;
     const dst = target.sequence;
     if (dst.writer == .none) return error.UnsupportedBody;
+    if (store.rhs == .undef and (dst.array or dst.array_ptr)) {
+        try s.poison(dst.ptr, try s.sequenceBytes(dst));
+        return true;
+    }
     const rhs = store.rhs.toIndex() orelse return error.UnsupportedBody;
     const len = s.knownInt(.typed(usize_type, dst.len)) orelse return error.UnsupportedBody;
     if (s.locals.get(store.rhs)) |local| if (local == .widened_bytes) {

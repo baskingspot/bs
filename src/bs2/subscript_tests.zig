@@ -2122,6 +2122,49 @@ test "fixed array arguments snapshot mutable inputs before later arguments and c
     , "main", 66);
 }
 
+test "array parameters give nested literals their shape and evaluate each lane once" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn next(n: *u8) f32 { n.* += 1; return @floatFromInt(n.*); }
+        \\fn read(a: [1]f32, b: [2][3]f32, n: u8) u8 {
+        \\    if (a[0] != 1 or b[0][2] != 2 or b[1][0] != 3 or b[1][2] != 9) unreachable;
+        \\    return n;
+        \\}
+        \\export fn main() u8 {
+        \\    var n: u8 = 0;
+        \\    return read(.{next(&n)}, .{ .{ 7, 8, next(&n) }, .{ next(&n), 4, 9 } }, n);
+        \\}
+    , "main", 3);
+}
+
+test "a named array copy survives writes through the original pointer" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    const S = struct {
+        \\        const Pair = [2]u8;
+        \\        fn replace(dst: *Pair, saved: Pair, src: *Pair) void {
+        \\            src.* = undefined;
+        \\            dst.* = saved;
+        \\        }
+        \\    };
+        \\    var src: S.Pair = .{ 7, 35 };
+        \\    var dst: S.Pair = .{ 8, 9 };
+        \\    const ptr = &src;
+        \\    const saved = ptr.*;
+        \\    src[0] = 12;
+        \\    S.replace(&dst, saved, ptr);
+        \\    return dst[0] + dst[1];
+        \\}
+    , "main", 42);
+}
+
 test "fixed array arguments from checked views, contextual literals and forwarded parameters" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
