@@ -1291,6 +1291,39 @@ test "untagged unions reject language tags and preserve declaration identity" {
     try testing.expectError(error.TypeMismatch, session.compile(head ++ "const V = union { a: u8, b: void }; var u = U{ .a = 1 }; u = V{ .a = 2 }; return u.a; }", "start"));
 }
 
+test "union tags preserve nominal identity and sparse values across edits" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const body =
+        \\const U = union(E) { a: u8, b };
+        \\export fn start() u8 {
+        \\    var x: U = E.b;
+        \\    _ = &x;
+        \\    if (x != .b or E.b != x or @as(E, x) != U.b) return 0;
+        \\    return @backingInt(x);
+        \\}
+    ;
+    try tests.checkSource(&session, "const E = enum(u8) { a = 7, b = 42 };" ++ body, "start", 42);
+    try tests.checkSource(&session, "const E = enum(u8) { a = 7, b = 99 };" ++ body, "start", 99);
+    try testing.expectError(error.TypeMismatch, session.compile("const E = enum(u8) { b, a };" ++ body, "start"));
+    const head = "const E = enum { a, b }; const F = enum { a, b }; const U = union(E) { a: u8, b }; export fn start() u8 { ";
+    try tests.checkSource(&session, head ++ "const x = @as(U, E.b); return @backingInt(x); }", "start", 1);
+    try testing.expectError(error.TypeMismatch, session.compile(head ++ "var x: U = E.b; return @backingInt(&x); }", "start"));
+    inline for (.{ "E.a", "F.b" }) |bad| {
+        try testing.expectError(error.TypeMismatch, session.compile(head ++ "var x: U = " ++ bad ++ "; _ = &x; return 0; }", "start"));
+    }
+    try testing.expectError(error.TypeMismatch, session.compile(head ++ "const x = U{ .a = 2 }; if (x == F.a) return 1; return 0; }", "start"));
+}
+
+test "generated union tags continue after explicit values and check the backing range" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const body = "export fn start() u8 { const x = U{ .b = undefined }; return @backingInt(x); }";
+    try tests.checkSource(&session, "const U = union(enum(u8)) { a = 41, b: u8 };" ++ body, "start", 42);
+    try testing.expectError(error.OutOfRange, session.compile("const U = union(enum(u8)) { a = 255, b: u8 };" ++ body, "start"));
+    try testing.expectError(error.DuplicateEnumTag, session.compile("const U = union(enum(u8)) { a = 2, b: u8 = 2 };" ++ body, "start"));
+}
+
 test "tagged union constructs and projects only the active payload" {
     var session = Session.init(gpa);
     defer session.deinit();
@@ -1385,8 +1418,8 @@ test "type info distinguishes named, local and inline tagged unions and observes
     const good = "const Root = union(enum) { a, b: u8 };";
     try tests.checkSource(&session, "const Root = union { a: u8 };" ++ body, "start", 42);
     try tests.checkSource(&session, "const Root = extern union { a: u8 };" ++ body, "start", 42);
+    try tests.checkSource(&session, "const Root = union(enum(u8)) { a = 1 };" ++ body, "start", 42);
     try tests.checkSource(&session, good ++ body, "start", 42);
-    try testing.expectError(error.UnsupportedUnionTag, session.compile("const Root = union(enum(u8)) { a = 1 };" ++ body, "start"));
     try testing.expectError(error.UnsupportedUnionType, session.compile("const Root = union(enum) { a: @compileError(\"bad\") };" ++ body, "start"));
     try testing.expectError(error.UnsupportedExpression, session.compile(good ++
         \\export fn start() usize {

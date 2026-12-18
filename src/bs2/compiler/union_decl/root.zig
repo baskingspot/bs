@@ -8,6 +8,38 @@ const frontend = @import("frontend");
 const Zir = frontend.Zir;
 const Inst = Zir.Inst;
 
+/// Zig 0.17 requires the same names in the same order. Once checked,
+/// a payload index also indexes the enum's (possibly sparse) values.
+pub fn checkTag(fields: []const []const u8, tags: []const []const u8) !void {
+    if (fields.len != tags.len) return error.TypeMismatch;
+    for (fields, tags) |field, tag| if (!std.mem.eql(u8, field, tag)) return error.TypeMismatch;
+}
+
+/// Only a known tag selecting a void payload supplies a complete value.
+pub fn fromTag(values: []const i128, payloads: []const Inst.Ref, value: i128) !usize {
+    const index = std.mem.findScalar(i128, values, value) orelse return error.InvalidEnumTag;
+    if (payloads[index] != .void_type) return error.TypeMismatch;
+    return index;
+}
+
+test "sparse signed tags select payloads by value, not index" {
+    const values: []const i128 = &.{ 2, -3, 42 };
+    const payloads: []const Inst.Ref = &.{ .u8_type, .void_type, .void_type };
+    try testing.expectEqual(1, try fromTag(values, payloads, -3));
+    try testing.expectEqual(2, try fromTag(values, payloads, 42));
+    try testing.expectError(error.TypeMismatch, fromTag(values, payloads, 2));
+    try testing.expectError(error.InvalidEnumTag, fromTag(values, payloads, 1));
+}
+
+test "a named tag covers the union in declaration order" {
+    const fields: []const []const u8 = &.{ "b", "a" };
+    try checkTag(fields, &.{ "b", "a" });
+    try testing.expectError(error.TypeMismatch, checkTag(fields, &.{ "a", "b" }));
+    try testing.expectError(error.TypeMismatch, checkTag(fields, &.{ "b", "c" }));
+    try testing.expectError(error.TypeMismatch, checkTag(fields, &.{"b"}));
+    try testing.expectError(error.TypeMismatch, checkTag(fields, &.{ "b", "a", "c" }));
+}
+
 pub const Declaration = struct {
     zir: *const Zir,
     owner: Inst.Index,
