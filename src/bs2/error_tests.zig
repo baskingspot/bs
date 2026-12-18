@@ -1914,6 +1914,27 @@ test "optional error fields use Zig layout and preserve a caught error through a
     , "start", error.ReachedUnreachable);
 }
 
+test "loop subtraction keeps the previous value when a captured catch returns" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn step(n: u8) error{Stop}!u8 {
+        \\    if (n == 2) return error.Stop;
+        \\    return 3;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 8;
+        \\    while (n > 0) {
+        \\        n -= step(n) catch |err| {
+        \\            if (err != error.Stop) return 1;
+        \\            return n + 40;
+        \\        };
+        \\    }
+        \\    return 0;
+        \\}
+    , "start", 42);
+}
+
 test "short reads replace the slice descriptor and accumulate only successful calls" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -3995,6 +4016,26 @@ test "runtime labeled break joins the exchange count and skips loop writes" {
         \\fn guard(x: bool) u8 { done: { if (x) break :done; } return 1; }
         \\export fn start() u8 { return guard(true); }
     , "start", 1);
+}
+
+test "a runtime labeled break bypasses a returning tail and its writes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(skip: bool, n: u8) u8 {
+        \\    var total = n;
+        \\    fallback: {
+        \\        if (skip and n == 4) break :fallback;
+        \\        total += 1;
+        \\        if (total > 8) return 1;
+        \\        return total;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 {
+        \\    return read(true, 4) * 10 + read(false, 1);
+        \\}
+    , "start", 42);
 }
 
 test "a final labeled break runs only the exiting scope's defers" {

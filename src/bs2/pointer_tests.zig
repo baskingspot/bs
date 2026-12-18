@@ -4698,6 +4698,43 @@ test "field parent pointers update the original record and follow layout edits" 
     try tests.checkSource(&s, prefix ++ "child: Child, pad: u8, " ++ body, "start", 47);
 }
 
+test "field parent pointers use an imported parent's storage without constructing it" {
+    const prefix =
+        \\const Child = @import("child.zig");
+        \\const Parent = @import("parent.zig");
+        \\const Ops = struct { read: *const fn (*Child) u64 = read };
+        \\export fn start() u8 { const ops = Ops{}; _ = ops; return 0; }
+        \\fn read(c: *Child) u64 {
+    ;
+    const tail = "const p: *Parent = @alignCast(@fieldParentPtr(\"child\", c)); p.child.n += 3; return p.total; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = prefix ++ tail },
+        .{ .path = "parent.zig", .bytes = "total: u64 = 0, child: @import(\"child.zig\")," },
+        .{ .path = "child.zig", .bytes = "n: u32," },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.beginFiles(&files, "start");
+    const Parent = struct { total: u64, child: struct { n: u32 } };
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "root.zig:read", &mem);
+    const ptr = try mem.alloc(@sizeOf(Parent), @alignOf(Parent));
+    try mem.store(ptr + @offsetOf(Parent, "total"), 8, 42);
+    const child = ptr + @offsetOf(Parent, "child");
+    try mem.store(child, 4, 14);
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [64]u64 = undefined;
+    try testing.expectEqual(42, try graph.execute(&.{child}, &frames, &scratch, .{ .blocks = 16 }, &mem));
+    try testing.expectEqual(17, try mem.load(child, 4));
+    try s.generate();
+    testing.allocator.free(try s.finish());
+    files[0].bytes = prefix ++ "const p: *const Parent = @alignCast(@fieldParentPtr(\"child\", c)); p.child.n += 3; return p.total; }";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[0].bytes = prefix ++ "const p: *Parent = @fieldParentPtr(\"child\", c); return p.total; }";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "scalar field parent pointers follow layout edits without gaining access" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

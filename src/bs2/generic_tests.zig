@@ -3396,6 +3396,21 @@ test "conditional generic writes through paired byte views survive caller and ca
     }
 }
 
+test "anytype tuples forward both words of a runtime integer between scalar fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn read(args: anytype) u8 {
+        \\    if (args[1] != 0x123456789abcdef0_1122334455667788) return 1;
+        \\    return args[0] + args[2];
+        \\}
+        \\fn run(n: u128) u8 { return relay(.{ @as(u8, 13), n, @as(u8, 29) }); }
+        \\export fn start() u8 { return run(0x123456789abcdef0_1122334455667788); }
+    ;
+    try tests.checkSource(&s, source ++ "\nfn relay(args: anytype) u8 { return read(args); }", "start", 42);
+    try testing.expectError(error.RuntimeArgument, s.compile(source ++ "\nfn relay(comptime args: anytype) u8 { return read(args); }", "start"));
+}
+
 test "forward slices and a wide literal through inline tuple expansion across format edits" {
     const body =
         \\export fn start() u8 { return read(u8, fmt, "*9", 3); }
@@ -4022,6 +4037,38 @@ test "array pointer reflection preserves extent, sentinel and mutability through
         \\}
     ;
     try tests.checkSource(&session, source, "start", 123);
+}
+
+test "named anytype arguments preserve source order through a folded field lookup" {
+    const body =
+        \\fn find(comptime T: type) ?comptime_int {
+        \\    inline for (@typeInfo(T).@"struct".field_names, 0..) |name, i| {
+        \\        if (name[0] == 'a') return i;
+        \\    }
+        \\    return null;
+        \\}
+        \\fn read(xs: anytype) u8 {
+        \\    const names = @typeInfo(@TypeOf(xs)).@"struct".field_names;
+        \\    const i = comptime find(@TypeOf(xs)) orelse unreachable;
+        \\    return @field(xs, names[i]) * 10 + i;
+        \\}
+        \\export fn start() u8 { return run(3, 7); }
+        \\fn run(x: u8, y: u8) u8 { return read(
+    ;
+    var session = Session.init(testing.allocator);
+    defer session.deinit();
+    try tests.checkSource(&session, body ++ ".{ .a = x, .b = y }); }", "start", 30);
+    try tests.checkSource(&session, body ++ ".{ .b = x, .a = y }); }", "start", 71);
+    try tests.checkSource(&session,
+        \\fn read(xs: anytype) u8 {
+        \\    const names = @typeInfo(@TypeOf(xs)).@"struct".field_names;
+        \\    const bytes = @field(xs, names[1]);
+        \\    if (bytes.len != 3) return 1;
+        \\    return bytes[1] + xs.offset;
+        \\}
+        \\fn run(bytes: []const u8, n: u8) u8 { return read(.{ .offset = n, .data = bytes }); }
+        \\export fn start() u8 { return run("a!b", 9); }
+    , "start", 42);
 }
 
 test "literal tuple names select logical fields when repacking generic arguments" {
