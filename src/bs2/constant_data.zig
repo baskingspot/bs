@@ -11,6 +11,7 @@ const Diagnostic = @import("diagnostic").Diagnostic;
 const Inst = @import("frontend").Zir.Inst;
 const Ref = Inst.Ref;
 const names = @import("names");
+const Layout = @import("types").Layout;
 
 const Files = @import("Files.zig");
 const Program = @import("Program.zig");
@@ -175,12 +176,12 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, kind
     const p = &cell.decl.file.program;
     const symbol = cell.decl.symbol;
     const global = cell.global;
-    var layout = global.ty.layout();
-    switch (global.storage) {
-        .direct => {},
-        .optional_record => return .bss(symbol, try std.math.add(u32, layout.size, layout.alignment), layout.alignment),
-        .pointer => |passing| layout = .{ .size = if (passing.isSlice()) 16 else 8, .alignment = 8 },
-    }
+    const layout: Layout = if (global.storage == .pointer)
+        .{ .size = if (global.storage.pointer.passing.isSlice()) 16 else 8, .alignment = 8 }
+    else
+        global.ty.layout();
+    if (global.storage == .optional_record) return .bss(symbol, try std.math.add(u32, layout.size, layout.alignment), layout.alignment);
+    if (global.storage == .pointer and global.storage.pointer.optional) return .bss(symbol, layout.size, layout.alignment);
     if (kind == .data and global.operand == .zero and global.ty == .scalar and cell.decl.decl.linksection_body == null) return .bss(symbol, layout.size, layout.alignment);
     if (global.operand == .undef) {
         const bytes = try arena.alloc(u8, layout.size);

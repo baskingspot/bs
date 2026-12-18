@@ -69,6 +69,72 @@ test "TLS storage cannot be emitted in objects or archives" {
     }
 }
 
+test "nullable pointer globals snapshot the address across clearing" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Thread = struct {
+        \\    id: u8,
+        \\    var current: ?*Thread = null;
+        \\};
+        \\var saved: ?*u8 = null;
+        \\export fn start() u8 {
+        \\    if (Thread.current != null) return 1;
+        \\    var t = Thread{ .id = 37 };
+        \\    Thread.current = &t;
+        \\    const copy = Thread.current;
+        \\    Thread.current = null;
+        \\    if (Thread.current != null) return 2;
+        \\    var id = copy.?.id;
+        \\    saved = &id;
+        \\    saved.?.* += 5;
+        \\    saved = null;
+        \\    if (saved != null) return 3;
+        \\    return id;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    try testing.expectEqual(2, s.committed.?.data.count());
+    for (s.committed.?.data.values()) |cell| {
+        try testing.expectEqual(8, cell.bss_size);
+        try testing.expectEqual(8, cell.alignment);
+    }
+}
+
+test "nullable pointer globals share a member with its methods and check global addresses" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const types =
+        \\const Thread = struct {
+        \\    id: u8,
+        \\    var current: ?*Thread = null;
+        \\    fn read() u8 { return if (current) |ptr| ptr.id else 0; }
+        \\};
+        \\const Other = struct { id: u8 };
+    ;
+    const reader =
+        \\export fn start() u8 { Thread.current = &t; return Thread.read(); }
+    ;
+    try tests.checkSource(&s, types ++ "var t = Thread{ .id = 61 };" ++ reader, "start", 61);
+    try testing.expectError(error.TypeMismatch, s.compile(types ++ "var t = Other{ .id = 61 };" ++ reader, "start"));
+}
+
+test "nullable pointer globals retain nominal identity without laying out the pointee" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const types =
+        \\const Thread = struct { next: ?*Thread, var current: ?*Thread = null; };
+        \\const Other = struct { next: ?*Other };
+    ;
+    try tests.checkSource(&s, types ++
+        \\export fn start() u8 { return if (Thread.current == null) 17 else 0; }
+    , "start", 17);
+    try testing.expectError(error.TypeMismatch, s.compile(types ++
+        \\var other: ?*Other = null;
+        \\export fn start() u8 { Thread.current = other; return 0; }
+    , "start"));
+}
+
 test "opaque and typed extern pointers share the exported cell across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

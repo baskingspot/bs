@@ -355,7 +355,12 @@ const Cursor = struct {
     fn global(slot: ir.Ref, g: Program.Global) Cursor {
         // Only pointer tables reject stack borrows at every store. Other
         // slots may hold a stack address written by another function.
-        return .{ .slot = slot, .elem = g.ty, .passing = g.storage.pointer, .optional = false, .local_storage = g.ty != .address };
+        const ptr = g.storage.pointer;
+        return .{ .slot = slot, .elem = g.ty, .passing = ptr.passing, .optional = ptr.optional, .local_storage = g.ty != .address };
+    }
+
+    fn singleType(cursor: Cursor) Program.Result.OptionalSingle {
+        return .{ .child = cursor.elem, .passing = cursor.passing, .alignment = cursor.field_alignment, .nested = false };
     }
 };
 const byte = ir.Width.byte.integer();
@@ -5412,6 +5417,11 @@ const LayoutQuery = struct {
     const Shape = struct { layout: Layout, bits: ?u64, has_null_niche: bool = false };
     const error_shape: Shape = .{ .layout = Program.ErrorSet.layout, .bits = Program.ErrorSet.layout.size * 8, .has_null_niche = true };
 
+    pub fn globalPointee(q: LayoutQuery, ref: Inst.Ref, owner: ?Inst.Index) !Program.Element {
+        var params: NamedParams = .{ .sema = q.sema, .file = q.file, .enclosing = null };
+        return params.scopedPointerIdentity(ref, if (owner) |i| .{ .owner = i, .scope = .file } else null);
+    }
+
     pub fn staticContainer(q: LayoutQuery, ref: Inst.Ref, owner: ?Inst.Index) !?Program.Element {
         const p = &q.file.program;
         const i = ref.toIndex() orelse return null;
@@ -9223,12 +9233,15 @@ const NamedParams = struct {
     }
 
     pub fn pointerIdentity(params: *NamedParams, ref: Inst.Ref) !Program.Element {
+        return params.scopedPointerIdentity(ref, if (params.enclosing) |e| e.container() else null);
+    }
+
+    fn scopedPointerIdentity(params: *NamedParams, ref: Inst.Ref, scope: ?names.Container) !Program.Element {
         const s = params.sema;
         var fields: [names.max_fields][]const u8 = undefined;
         const target = try names.read(&params.file.program.zir, ref, null, &fields);
         var reached: std.ArrayList(Files.Namespace) = .empty;
         var origin: Files.Origin = .empty;
-        const scope = if (params.enclosing) |e| e.container() else null;
         const def = try s.files.memberType(s.arena, params.file, scope, target, &reached, &origin);
         const p = &def.file.program;
         const owner = namespace.containerIndex(&p.zir, def.ref) orelse return error.UnsupportedSignature;
@@ -16866,6 +16879,10 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
 
 fn storePointer(s: *Sema, cursor: *Cursor, rhs: Inst.Ref, depth: u32) !void {
     if (rhs == .undef) return s.poison(cursor.slot, try s.coerce(.{ .literal = if (cursor.passing.isSlice()) 16 else 8 }, usize_type));
+    if (cursor.optional and cursor.passing.isSingle()) {
+        const value = try s.optionalSingleValue(cursor.singleType(), rhs, depth);
+        return s.storeCursorAddress(cursor, value.ptr, value.local_storage);
+    }
     if (cursor.packed_view) |view| {
         const value = try s.infer(rhs, depth + 1, null);
         if (value != .packed_ptr) return error.TypeMismatch;
@@ -17091,11 +17108,10 @@ fn cursorLength(s: *const Sema, slot: ir.Ref) ?Literal {
 fn loadCursor(s: *Sema, ref: Inst.Ref, cursor: *const Cursor) !Local {
     const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = cursor.slot, .offset = 0 } } });
     if (cursor.packed_view) |view| return .{ .packed_ptr = view.at(ptr) };
-    if (cursor.passing.isSingle()) return (OptionalSingle{
-        .ty = .{ .child = cursor.elem, .passing = cursor.passing, .alignment = cursor.field_alignment, .nested = false },
-        .ptr = ptr,
-        .local_storage = cursor.local_storage,
-    }).payload();
+    if (cursor.passing.isSingle()) {
+        const value: OptionalSingle = .{ .ty = cursor.singleType(), .ptr = ptr, .local_storage = cursor.local_storage };
+        return if (cursor.optional) .{ .optional_single = value } else value.payload();
+    }
     if (cursor.passing.isMany()) return .{ .slice_ptr = .{
         .elem = cursor.elem,
         .ptr = ptr,
@@ -33227,9 +33243,15 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
     if (optional and arg == .null_value) return .{ .ptr = try s.coerce(.{ .literal = 0 }, usize_type) };
     const p = &s.file.program;
     const address = arg.toIndex() orelse return error.TypeMismatch;
-    if (elem == .incomplete and elem.incomplete == null and p.tag(address) == .decl_ref) {
+    if (elem == .incomplete and p.tag(address) == .decl_ref) {
         const binding = try s.globalBinding(arg) orelse return error.TypeMismatch;
-        if (writable and binding.dependency.kind.global.read_only) return error.TypeMismatch;
+        const g = binding.dependency.kind.global;
+        if (writable and g.read_only) return error.TypeMismatch;
+        if (elem.incomplete) |identity| {
+            const ns = s.incomplete_types.get(identity) orelse return error.TypeMismatch;
+            if (g.storage != .direct or g.ty != .record or !ns.identifies(s.files, g.ty.record)) return error.TypeMismatch;
+            try checkAlignment(g.ty, g.alignment, null);
+        }
         return .{ .ptr = try s.dataAddress(binding) };
     }
     if (elem == .incomplete and elem.incomplete == null and !writable and p.tag(address) == .struct_init_empty_ref_result)

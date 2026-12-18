@@ -1760,7 +1760,7 @@ pub const Array = struct {
 pub const Global = struct {
     ty: Element,
     // ty describes the value, optional payload or pointer's pointee.
-    storage: union(enum) { direct, optional_record, pointer: pointer.Passing },
+    storage: union(enum) { direct, optional_record, pointer: struct { passing: pointer.Passing, optional: bool = false } },
     operand: Inst.Ref,
     owner: ?Inst.Index,
     alignment: ?std.mem.Alignment,
@@ -1802,7 +1802,7 @@ pub fn localUndefined(p: *const Program, decl: Decl, declared: Inst.Ref, owner: 
     else
         .{ .record = try p.storageRecord(child, owner) };
     if (ptr) |info| if (!info.passing.isSingle() and elem != .scalar) return error.UnsupportedSignature;
-    return .{ .ty = elem, .storage = if (ptr) |info| .{ .pointer = info.passing } else .direct, .operand = .undef, .owner = owner, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
+    return .{ .ty = elem, .storage = if (ptr) |info| .{ .pointer = .{ .passing = info.passing } } else .direct, .operand = .undef, .owner = owner, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
 }
 
 pub const StaticPointer = struct {
@@ -2064,18 +2064,31 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
     const ty = if (decl.type_body) |annotation| blk: {
         const declared = try p.result(annotation);
         if (annotation.len == 1) return p.scalarGlobal(decl, body[0 .. body.len - 1], declared, operand);
-        if (annotation.len == 3 and declared == annotation[1].toRef() and p.tag(annotation[1]) == .optional_type and
-            p.data(annotation[1]).un_node.operand == annotation[0].toRef() and p.tag(annotation[0]) == .decl_val and
-            decl.kind == .@"var" and body.len == 1 and operand == .null_value)
+        const last = annotation[annotation.len - 2];
+        if (decl.kind == .@"var" and body.len == 1 and operand == .null_value and
+            declared == last.toRef() and p.tag(last) == .optional_type)
         {
-            const record = try p.storageRecord(annotation[0].toRef(), owner);
+            const child = p.data(last).un_node.operand;
+            if (try pointer.decode(&p.zir, child)) |ptr| {
+                if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedDeclaration;
+                if (ptr.passing != .writable and ptr.passing != .read_only) return error.UnsupportedSignature;
+                // A recursive pointee needs a namespace only. Field access
+                // resolves its layout if the loaded address is dereferenced.
+                const elem = if (ptr.elem.toIndex() != null and p.countType(ptr.elem) == null)
+                    try resolver.globalPointee(ptr.elem, owner)
+                else
+                    try p.optionalChild(ptr.elem, null);
+                return .{ .ty = elem, .storage = .{ .pointer = .{ .passing = ptr.passing, .optional = true } }, .operand = operand, .owner = owner, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
+            }
+            if (annotation.len != 3 or child != annotation[0].toRef() or p.tag(annotation[0]) != .decl_val) return error.UnsupportedDeclaration;
+            const record = try p.storageRecord(child, owner);
             if (record.layout.size == 0) return error.UnsupportedSignature;
             return .{ .ty = .{ .record = record }, .storage = .optional_record, .operand = operand, .owner = owner, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
         }
         if (decl.kind == .@"var" and operand == .undef and body.len == 1) {
             if (try pointer.decode(&p.zir, declared)) |outer| {
                 if (outer.passing == .many) if (try pointer.decode(&p.zir, outer.elem)) |inner| {
-                    return .{ .ty = .{ .address = try .decode(inner) }, .storage = .{ .pointer = outer.passing }, .operand = operand, .owner = owner, .alignment = null, .read_only = false, .tags = &.{} };
+                    return .{ .ty = .{ .address = try .decode(inner) }, .storage = .{ .pointer = .{ .passing = outer.passing } }, .operand = operand, .owner = owner, .alignment = null, .read_only = false, .tags = &.{} };
                 };
             }
         }
