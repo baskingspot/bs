@@ -1400,11 +1400,15 @@ pub fn scalarInit(p: *const Program, decl: Decl) !struct { ty: ?Scalar, operand:
 }
 
 pub fn scalarBody(p: *const Program, body: []const Inst.Index) !Inst.Ref {
-    var result_ref = try p.result(body);
+    return p.scalarResult(body, try p.result(body));
+}
+
+pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !Inst.Ref {
+    var result_ref = ref;
     // A literal result alone does not prove the initializer is pure.
     for (body[0 .. body.len - 1]) |i| switch (p.tag(i)) {
         .as_node => {
-            // AstGen pushes the declaration's coercion into each switch arm.
+            // AstGen pushes the declaration's coercion into each arm.
             // resolveScalar applies it once, after evaluating the selected arm.
             const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
             const dest = cast.dest_type.toIndex() orelse continue;
@@ -1412,7 +1416,8 @@ pub fn scalarBody(p: *const Program, body: []const Inst.Index) !Inst.Ref {
             if (result_ref != i.toRef()) return error.UnsupportedExpression;
             result_ref = cast.operand;
         },
-        .switch_block, .enum_literal, .dbg_stmt => {},
+        .block => if (result_ref != i.toRef()) return error.UnsupportedExpression,
+        .switch_block, .has_decl, .enum_literal, .dbg_stmt => {},
         .field_call => if (p.callStatement(i)) return error.UnsupportedExpression,
         .float, .float128, .bitcast, .float_cast, .float_from_int => {},
         .int, .negate, .bool_not, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
@@ -1511,15 +1516,8 @@ pub fn storeOperands(p: *const Program, inst: Inst.Index) Inst.Bin {
     return p.zir.extraData(Inst.Bin, p.data(inst).pl_node.payload_index).data;
 }
 
-/// AstGen folds a statement's ensure_result_used into the call flags.
 pub fn callStatement(p: *const Program, inst: Inst.Index) bool {
-    const payload = p.data(inst).pl_node.payload_index;
-    return switch (p.tag(inst)) {
-        .call => p.zir.extraData(Inst.Call, payload).data.flags.ensure_result_used,
-        .field_call => p.zir.extraData(Inst.FieldCall, payload).data.flags.ensure_result_used,
-        .builtin_call => p.zir.extraData(Inst.BuiltinCall, payload).data.flags.ensure_result_used,
-        else => unreachable,
-    };
+    return iteration.callStatement(p.zir, inst);
 }
 
 pub fn voidTarget(p: *const Program, inst: Inst.Index) !Inst.Index {
@@ -1651,7 +1649,9 @@ pub fn hasDeclArgs(p: *const Program, i: Inst.Index) !struct { owner: Inst.Ref, 
     const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
     const lhs = bin.lhs.toIndex() orelse return error.ExpectedNamespace;
     const rhs = bin.rhs.toIndex() orelse return error.ExpectedName;
-    if (p.tag(lhs) != .block_comptime or p.tag(rhs) != .str) return error.UnsupportedCondition;
+    if (p.tag(rhs) != .str) return error.UnsupportedCondition;
+    // In a comptime initializer AstGen emits the namespace directly.
+    if (p.tag(lhs) != .block_comptime) return .{ .owner = bin.lhs, .name = p.data(rhs).str.get(p.zir) };
     const block = p.zir.extraData(Inst.BlockComptime, p.data(lhs).pl_node.payload_index);
     return .{
         .owner = try p.result(p.zir.bodySlice(block.end, block.data.body_len)),

@@ -267,6 +267,8 @@ inline_line: ?u32,
 inline_result: ?ir.Ref,
 body_result: ?Program.Result = null,
 return_ptr: ?ir.Ref,
+deferred: std.ArrayList(Ast.Node.Index),
+exit_defers: []const Inst.Index,
 early_returns: std.ArrayList(struct { split: ir.Ref, yes: ir.Ref }),
 namespaces: std.ArrayList(namespace.Namespace),
 files: *Files,
@@ -325,6 +327,8 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .inline_line = null,
         .inline_result = null,
         .return_ptr = null,
+        .deferred = .empty,
+        .exit_defers = &.{},
         .early_returns = .empty,
         .namespaces = .empty,
         .files = files,
@@ -458,14 +462,19 @@ fn wrapBlock(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.In
     return s.finish(.qword);
 }
 
+fn discardRhs(tree: Ast, stmt: Ast.Node.Index) ?Ast.Node.Index {
+    if (tree.nodeTag(stmt) != .assign) return null;
+    const lhs, const rhs = tree.nodeData(stmt).node_and_node;
+    if (tree.nodeTag(lhs) != .identifier or !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(lhs)), "_")) return null;
+    return rhs;
+}
+
 // AstGen emits one ensure_result_non_error per anonymous tuple element.
 // Keep the statement open until its last operand, without building a tuple.
 fn discardOperand(s: *Sema, stmt: Ast.Node.Index, inst: Inst.Index, index: *usize) ?Ast.Node.Index {
     const p = &s.file.program;
     const tree = p.tree;
-    if (tree.nodeTag(stmt) != .assign) return null;
-    const lhs, const rhs = tree.nodeData(stmt).node_and_node;
-    if (tree.nodeTag(lhs) != .identifier or !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(lhs)), "_")) return null;
+    const rhs = discardRhs(tree, stmt) orelse return null;
     var buf: [2]Ast.Node.Index = undefined;
     const tuple = tree.fullArrayInit(&buf, rhs) orelse return rhs;
     if (tuple.ast.type_expr != .none or index.* >= tuple.ast.elements.len) return null;
@@ -476,8 +485,28 @@ fn discardOperand(s: *Sema, stmt: Ast.Node.Index, inst: Inst.Index, index: *usiz
     return element;
 }
 
-fn wrapStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.Index, depth: u32) anyerror!bool {
+// AstGen inlines unlabeled blocks in a comptime scope. Match its flat
+// instruction stream without copying the common, already flat case.
+fn flattenBlocks(s: *Sema, nodes: []const Ast.Node.Index, flat: *std.ArrayList(Ast.Node.Index), depth: u32) !bool {
     if (depth >= 64) return error.ExpressionTooDeep;
+    const tree = s.file.program.tree;
+    var start: usize = 0;
+    for (nodes, 0..) |node, i| {
+        var buf: [2]Ast.Node.Index = undefined;
+        const inner = tree.blockStatements(&buf, node) orelse continue;
+        if (tree.isTokenPrecededByTags(tree.nodeMainToken(node), &.{ .identifier, .colon })) return error.UnsupportedBody;
+        try flat.appendSlice(s.arena, nodes[start..i]);
+        if (!try s.flattenBlocks(inner, flat, depth + 1)) try flat.appendSlice(s.arena, inner);
+        start = i + 1;
+    }
+    if (start == 0) return false;
+    try flat.appendSlice(s.arena, nodes[start..]);
+    return true;
+}
+
+fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.Index, depth: u32) anyerror!bool {
+    var flat: std.ArrayList(Ast.Node.Index) = .empty;
+    const statements = if (try s.flattenBlocks(nodes, &flat, depth)) flat.items else nodes;
     const p = &s.file.program;
     const tree = p.tree;
     var count: usize = 0;
@@ -1073,15 +1102,34 @@ fn checkRuntimeSafety(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
 
 // Pair each source statement with its ZIR result. A comptime-true guard
 // terminates the body; a runtime guard leaves the false arm open.
-fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) !bool {
+fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32, label: ?Inst.Index) anyerror!bool {
+    if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
     const unsupported = if (result == .error_void) error.UnsupportedTest else error.UnsupportedBody;
     var count: usize = 0;
     var discarded: usize = 0;
     var store: ?Inst.Bin = null;
     var components: aggregate.Stores = .empty;
-    for (body) |inst| {
+    var index: usize = 0;
+    while (index < body.len) : (index += 1) {
+        const inst = body[index];
+        // AstGen emits nothing at registration. Each exit carries the
+        // active bodies in reverse order, after the return operand.
+        while (count < statements.len and p.tree.nodeTag(statements[count]) == .@"defer") : (count += 1) {
+            if (depth != 0) return unsupported;
+            const action = p.tree.nodeData(statements[count]).node;
+            if (!iteration.assignment(p.tree, action) and !error_flow.callSyntax(p.tree, action)) return unsupported;
+            try s.deferred.append(s.arena, action);
+        }
         switch (p.tag(inst)) {
+            .@"defer" => {
+                if (s.exit_defers.len != 0) return unsupported;
+                const first = index;
+                while (index + 1 < body.len and p.tag(body[index + 1]) == .@"defer") index += 1;
+                s.exit_defers = body[first .. index + 1];
+                if (s.exit_defers.len != s.deferred.items.len) return unsupported;
+                continue;
+            },
             .extended => {
                 const ext = p.data(inst).extended;
                 if (ext.opcode != .disable_instrumentation) continue;
@@ -1097,22 +1145,28 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 return true;
             },
             .block => {
-                // AstGen also uses blocks for conditionals. Only a standalone
-                // brace statement owns a body we may execute here.
                 const node = p.data(inst).pl_node.src_node.toAbsolute(s.baseline);
+                // A discarded catch has its ensure_result_non_error inside
+                // the success arm. Match the whole RHS, never a nested call.
+                if (p.tree.nodeTag(node) == .@"catch" and count < statements.len and discardRhs(p.tree, statements[count]) == node) {
+                    if (discarded != 0 or store != null) return unsupported;
+                    s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(node))).?;
+                    try s.catchStatement(inst, depth, .discard);
+                    count += 1;
+                    continue;
+                }
                 var buf: [2]Ast.Node.Index = undefined;
                 const nested = p.tree.blockStatements(&buf, node) orelse continue;
                 // An empty block can also be a void initializer inside a declaration.
                 if (nested.len == 0 and count < statements.len and p.tree.nodeTag(statements[count]) == .simple_var_decl) continue;
                 if (store != null or count >= statements.len or statements[count] != node) return unsupported;
-                if (p.tree.isTokenPrecededByTags(p.tree.nodeMainToken(node), &.{ .identifier, .colon })) return unsupported;
+                // A labeled block has an explicit ensure_result_used below.
+                if (p.tree.isTokenPrecededByTags(p.tree.nodeMainToken(node), &.{ .identifier, .colon })) continue;
                 // AstGen scopes locals by ZIR reference. Keep outer writes and
                 // emit nested effects directly into the current control flow.
-                const inner = p.blockBody(inst);
-                const falls_through = inner.len != 0 and p.tag(inner[inner.len - 1]) == .@"break";
-                if (falls_through and try p.result(inner) != .void_value) return unsupported;
-                if (try s.lowerStatements(nested, inner, result, depth + 1)) return true;
-                if (!falls_through) return unsupported;
+                const outer = s.variables.count();
+                defer s.variables.shrinkRetainingCapacity(outer);
+                if (try s.selectedStatements(inst, node, p.blockBody(inst), result, depth)) return true;
                 count += 1;
                 continue;
             },
@@ -1219,6 +1273,28 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
         if (p.tag(inst) == .ensure_result_used) {
             s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(stmt))).?;
             const block = p.data(inst).un_node.operand.toIndex() orelse return unsupported;
+            var nested_buf: [2]Ast.Node.Index = undefined;
+            if (p.tree.blockStatements(&nested_buf, stmt)) |nested| {
+                if (p.tag(block) != .block or p.data(block).pl_node.src_node.toAbsolute(s.baseline) != stmt) return unsupported;
+                const inner = p.blockBody(block);
+                if (inner.len == 0 or try p.voidTarget(inner[inner.len - 1]) != block) return unsupported;
+                const outer = s.variables.count();
+                defer s.variables.shrinkRetainingCapacity(outer);
+                if (try s.statementsBeforeReturn(nested, inner, result, depth + 1, block)) return true;
+                continue;
+            }
+            // A known break resumes after this block with the current writes.
+            // A runtime one would need to merge them with the fallthrough path.
+            if (label) |target| {
+                if (p.tree.nodeTag(stmt) == .if_simple and p.tree.nodeTag(p.tree.ifSimple(stmt).ast.then_expr) == .@"break") {
+                    const guard = try p.ifBlock(block);
+                    if (try p.voidTarget(guard.action) != target) return unsupported;
+                    const edge = try s.conditionBranch(block, guard.condition, 0);
+                    if (edge != .known) return unsupported;
+                    if (edge.known) return false;
+                    continue;
+                }
+            }
             if (isTry(p.tree, stmt)) {
                 if (try s.lowerTry(stmt, block, result, .statement)) return true;
                 continue;
@@ -1257,7 +1333,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 if (try s.statementLoop(stmt, block, result)) return true;
                 continue;
             }
-            if (result == .record or !iteration.simpleIf(p.tree, stmt, false)) {
+            if (s.deferred.items.len != 0 or result == .record or !iteration.simpleIf(p.tree, stmt, false)) {
                 if (try s.statementIf(block, stmt, result, depth)) return true;
                 continue;
             }
@@ -1653,6 +1729,22 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
                 return .{ .boolean = (lhs.boolean == rhs.boolean) == (op == .eq) };
             if (lhs != .integer or rhs != .integer) return error.TypeMismatch;
             return .{ .boolean = std.math.compare(lhs.integer.number, op, rhs.integer.number) };
+        },
+        .has_decl => {
+            const args = try p.hasDeclArgs(i);
+            var fields: [names.max_fields][]const u8 = undefined;
+            const target = try names.read(&p.zir, args.owner, null, &fields);
+            var origin: Files.Origin = .empty;
+            const ns = try s.files.bind(.alias, s.arena, file, target, &walk.reached, &origin) orelse return error.ExpectedNamespace;
+            return .{ .boolean = try ns.hasDecl(s.files, args.name) };
+        },
+        .block => {
+            const cond = try p.conditional(i);
+            const condition = try p.scalarResult(p.blockBody(i), cond.condition);
+            const value = try s.scalarExpr(file, condition, walk, depth + 1, baseline);
+            const body = if ((try s.coerceScalar(value, .boolean)).boolean) cond.yes else cond.no;
+            if (try p.breakTarget(body[body.len - 1]) != i) return error.UnsupportedExpression;
+            return s.scalarExpr(file, try p.scalarBody(body), walk, depth + 1, baseline);
         },
         .switch_block => {
             const body = try s.files.targetArm(p, i);
@@ -3389,10 +3481,34 @@ fn valueBranch(s: *Sema, block: Inst.Index, condition: Inst.Ref, yes: []const In
     const unwrap = try error_flow.catchCall(p.tree, p.zir, s.baseline, condition, yes) orelse return .{ .edge = try s.conditionBranch(block, condition, depth) };
     const call = try s.emitCall(unwrap.call, depth + 1);
     if (call.ty != .error_scalar and call.ty != .error_slice) return error.TypeMismatch;
-    return .{
-        .edge = try s.compare(.eq, try s.errorStatus(call), try s.coerce(.{ .literal = 0 }, byte), byte),
-        .payload = .{ .ref = unwrap.payload, .call = call },
-    };
+    const edge: Edge = if (unwrap.traps) blk: {
+        try s.trapOnError(call);
+        break :blk .{ .known = true };
+    } else try s.compare(.eq, try s.errorStatus(call), try s.coerce(.{ .literal = 0 }, byte), byte);
+    return .{ .edge = edge, .payload = .{ .ref = unwrap.payload, .call = call } };
+}
+
+fn catchStatement(s: *Sema, block: Inst.Index, depth: u32, use: enum { statement, discard }) !void {
+    const p = &s.file.program;
+    const cond = try p.conditional(block);
+    const unwrap = try error_flow.catchCall(p.tree, p.zir, s.baseline, cond.condition, cond.yes) orelse return error.UnsupportedBody;
+    if (!unwrap.traps) return error.UnsupportedBody;
+    const call = try s.emitCall(unwrap.call, depth + 1);
+    if (!call.ty.fallible() or (use == .statement and call.ty != .error_void)) return error.TypeMismatch;
+    try s.trapOnError(call);
+}
+
+fn trapOnError(s: *Sema, call: Emitted) !void {
+    const status = try s.errorStatus(call);
+    const zero = try s.coerce(.{ .literal = 0 }, byte);
+    var failed = try s.compare(.neq, status, zero, byte);
+    if (failed == .known) {
+        if (!failed.known) return;
+        // Even an always-failing inline call needs a typed continuation.
+        failed = try s.runtimeCompare(.neq, status, zero, byte);
+    }
+    try s.endTrap();
+    try s.beginElse(failed.runtime);
 }
 
 fn packPayload(s: *Sema, value: ir.Ref) !ir.Ref {
@@ -3592,12 +3708,13 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             if (iterable != .sequence) return error.UnsupportedExpression;
             if (base != e.iterable) snapshot = iterable.sequence.writer;
             seq = iterable.sequence;
+            if (e.by_ref and seq.array and !isAddress(p.tag(source))) return error.TypeMismatch;
             limit = seq.len;
             if (e.paired) |pair| {
                 const other = try s.localAt(pair.iterable, 0) orelse return error.UnsupportedExpression;
                 if (other != .sequence or seq.array or other.sequence.array) return error.UnsupportedExpression;
                 second = other.sequence;
-                if (!pair.by_ref and (seq.elem != .scalar or second.elem != .scalar)) return error.UnsupportedExpression;
+                if (!e.by_ref and (seq.elem != .scalar or second.elem != .scalar)) return error.UnsupportedExpression;
                 // Check before the empty-loop shortcut or any element load.
                 if (seq.len != second.len) switch (try s.compare(.neq, seq.len, second.len, usize_type)) {
                     .known => |mismatch| if (mismatch) return error.UnsupportedBody,
@@ -3691,15 +3808,13 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     } else try s.conditionBranch(block, condition_ref, 0);
     if (edge != .runtime) return error.UnsupportedCondition;
     if (each) |e| {
-        if (e.paired) |pair| {
-            if (pair.by_ref) {
-                try s.bindConst(e.element, .{ .pointer = try s.borrowElement(seq, e.iterable, index) });
-                try s.bindConst(pair.element, .{ .pointer = try s.borrowElement(second, pair.iterable, index) });
-            } else {
-                try s.bindConst(e.element, try s.elementValue(seq, index));
-                try s.bindConst(pair.element, try s.elementValue(second, index));
-            }
-        } else if (e.element != .none) try s.bindConst(e.element, try s.elementValue(seq, index));
+        if (e.by_ref) {
+            try s.bindConst(e.element, .{ .pointer = try s.borrowElement(seq, e.iterable, index) });
+            if (e.paired) |pair| try s.bindConst(pair.element, .{ .pointer = try s.borrowElement(second, pair.iterable, index) });
+        } else if (e.element != .none) {
+            try s.bindConst(e.element, try s.elementValue(seq, index));
+            if (e.paired) |pair| try s.bindConst(pair.element, try s.elementValue(second, index));
+        }
         if (e.index) |counter| {
             const position: Operand = .typed(usize_type, index);
             const captured = if (start) |base| try s.binary(.add, usize_type, base, position) else position;
@@ -3710,6 +3825,11 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     var terminal: ?Inst.Index = null;
     for (parts[0], 0..) |inst, pos| {
         switch (p.tag(inst)) {
+            .call, .field_call, .builtin_call => if (p.callStatement(inst)) {
+                const node = p.data(inst).pl_node.src_node.toAbsolute(s.baseline);
+                s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(node))).?;
+                if ((try s.emitCall(inst, 0)).ty != .plain_void) return error.TypeMismatch;
+            },
             .dbg_var_val => try s.bindLocal(p.data(inst).str_op.operand),
             .ensure_result_non_error => try s.checkPrototype(p.data(inst).un_node.operand),
             .store_node => {
@@ -3888,7 +4008,36 @@ fn repeatLoop(s: *Sema, header: ir.Ref, carried: []const *ir.Ref, step: []const 
     return back;
 }
 
+fn emitDefers(s: *Sema) anyerror!void {
+    if (s.deferred.items.len != s.exit_defers.len) return error.UnsupportedBody;
+    if (s.exit_defers.len == 0) return;
+    // Several arms of a return expression can share one ZIR cleanup list.
+    // Writes flow to older actions, never to the next arm we lower.
+    const variables = s.variables;
+    s.variables = try variables.clone(s.arena);
+    defer s.variables = variables;
+    const locals = s.locals;
+    s.locals = try locals.clone(s.arena);
+    defer s.locals = locals;
+    const p = &s.file.program;
+    const location = s.location;
+    const actions = s.exit_defers;
+    s.exit_defers = &.{};
+    defer s.exit_defers = actions;
+    for (actions, 0..) |inst, i| {
+        const d = p.data(inst).@"defer";
+        const body = p.zir.bodySlice(d.index, d.len);
+        const last = body[body.len - 1];
+        if (p.tag(last) != .break_inline or p.data(last).@"break".operand != .void_value) return error.UnsupportedBody;
+        const action = s.deferred.items[s.deferred.items.len - 1 - i];
+        if (try s.statementsBeforeReturn(&.{action}, body, .plain_void, 1, null)) return error.UnsupportedBody;
+    }
+    s.location = location;
+}
+
 fn endReturn(s: *Sema, result: ir.Ref) !void {
+    // The result is now an IR value. Deferred writes must not change it.
+    try s.emitDefers();
     if (s.inline_depth != 0) {
         s.inline_result = result;
         return;
@@ -3940,15 +4089,7 @@ fn emitBody(s: *Sema, statements: []const Ast.Node.Index, all: []const Inst.Inde
 
 // Lower in source order: each store is visible to the rest of this arm,
 // but the other arm starts with the original bindings and definitions.
-fn assignmentArm(s: *Sema, block: Inst.Index, node: Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) !Variables {
-    const tree = s.file.program.tree;
-    var buf: [2]Ast.Node.Index = undefined;
-    const stmts = tree.blockStatements(&buf, node) orelse &.{node};
-    for (stmts) |stmt| {
-        if (iteration.assignment(tree, stmt) or tree.nodeTag(stmt) == .simple_var_decl) continue;
-        if (error_flow.callSyntax(tree, stmt)) continue;
-        if (tree.fullIf(stmt) == null and tree.fullWhile(stmt) == null and tree.fullFor(stmt) == null) return error.UnsupportedBody;
-    }
+fn statementArm(s: *Sema, block: Inst.Index, node: Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) !?Variables {
     const incoming = s.variables;
     s.variables = try incoming.clone(s.arena);
     defer s.variables = incoming;
@@ -3956,7 +4097,13 @@ fn assignmentArm(s: *Sema, block: Inst.Index, node: Ast.Node.Index, body: []cons
     s.locals = try locals.clone(s.arena);
     defer s.locals = locals;
     const pending = s.early_returns.items.len;
-    if (try s.selectedStatements(block, node, body, result, depth) or pending != s.early_returns.items.len) return error.UnsupportedBody;
+    // A nested block can return even when AstGen ends the arm with a
+    // synthetic void break. Only a live edge contributes to the join.
+    if (try s.selectedStatements(block, node, body, result, depth)) {
+        try s.joinReturns(pending);
+        return null;
+    }
+    if (pending != s.early_returns.items.len) return error.UnsupportedBody;
     return s.variables;
 }
 
@@ -4000,6 +4147,10 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
     const unsupported = if (result != null and result.? == .error_void) error.UnsupportedTest else error.UnsupportedBody;
+    if (p.tree.nodeTag(stmt) == .@"catch" and p.tag(block) == .block) {
+        try s.catchStatement(block, depth, .statement);
+        return false;
+    }
     const branch_ast = p.tree.fullIf(stmt) orelse return unsupported;
     if (branch_ast.error_token != null or p.tag(block) != .block) return unsupported;
     const cond = try p.conditional(block);
@@ -4018,36 +4169,26 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
                 try s.assign(yes.?, .{ .split = edge.runtime, .fallback = no.?.rhs });
                 return false;
             }
-        } else if (cond.no.len != 1 or try p.voidTarget(cond.no[0]) != block) return unsupported;
-        // Explicit comptime blocks can also mutate records shared by the
-        // two scopes. Only runtime locals have independent SSA definitions.
-        const ty = result orelse return unsupported;
-        const operand = s.blocks.items[edge.runtime].exit.branch.lhs;
-        const left = try s.assignmentArm(block, branch_ast.ast.then_expr, cond.yes, ty, depth);
-        const yes = try s.endArm(operand);
-        try s.beginElse(edge.runtime);
-        const right = if (fallback_node) |fallback| try s.assignmentArm(block, fallback, cond.no, ty, depth) else s.variables;
-        const no = try s.endArm(operand);
-        try s.joinAssignments(edge.runtime, yes, no, left, right);
-        return false;
+        }
+        if (result == null) return unsupported;
     }
     if (result) |ty| {
-        if (fallback_node == null and (cond.no.len != 1 or try p.result(cond.no) != .void_value)) return unsupported;
-        const pending = s.early_returns.items.len;
-        {
-            // The false edge starts with the incoming SSA values, whether
-            // it continues after a guard or returns from an explicit else.
-            const incoming = s.variables;
-            s.variables = try incoming.clone(s.arena);
-            defer s.variables = incoming;
-            const locals = s.locals;
-            s.locals = try locals.clone(s.arena);
-            defer s.locals = locals;
-            if (!try s.selectedStatements(block, branch_ast.ast.then_expr, cond.yes, ty, depth)) return unsupported;
-            try s.joinReturns(pending);
-            try s.afterGuard(edge.runtime);
+        if (fallback_node == null and (cond.no.len != 1 or try p.voidTarget(cond.no[0]) != block)) return unsupported;
+        if (try s.statementArm(block, branch_ast.ast.then_expr, cond.yes, ty, depth)) |left| {
+            const operand = s.blocks.items[edge.runtime].exit.branch.lhs;
+            const yes = try s.endArm(operand);
+            try s.beginElse(edge.runtime);
+            const right = if (fallback_node) |fallback|
+                try s.statementArm(block, fallback, cond.no, ty, depth) orelse return unsupported
+            else
+                s.variables;
+            const no = try s.endArm(operand);
+            try s.joinAssignments(edge.runtime, yes, no, left, right);
+            return false;
         }
+        try s.afterGuard(edge.runtime);
         if (fallback_node) |fallback| {
+            const pending = s.early_returns.items.len;
             if (!try s.selectedStatements(block, fallback, cond.no, ty, depth)) return unsupported;
             try s.joinReturns(pending);
             return true;
@@ -4098,14 +4239,16 @@ fn selectedStatements(s: *Sema, block: Inst.Index, target: Ast.Node.Index, body:
 }
 
 fn lowerStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) anyerror!bool {
-    if (depth >= 64) return error.ExpressionTooDeep;
+    defer if (depth != 0) {
+        s.exit_defers = &.{};
+    };
     const p = &s.file.program;
     const tail = if (statements.len > 0) statements[statements.len - 1] else null;
     const explicit = if (tail) |node| switch (p.tree.nodeTag(node)) {
         .@"return", .unreachable_literal => true,
         else => false,
     } else false;
-    if (try s.statementsBeforeReturn(statements[0 .. statements.len - @intFromBool(explicit)], body, result, depth)) return true;
+    if (try s.statementsBeforeReturn(statements[0 .. statements.len - @intFromBool(explicit)], body, result, depth, null)) return true;
     if (explicit) {
         if (body.len == 0) return error.UnsupportedTest;
         s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(tail.?))).?;
@@ -5558,7 +5701,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *const Pro
             if (p.tree.nodeTag(stmt) == .@"comptime") continue;
             if (p.tree.nodeTag(stmt) != .simple_var_decl or p.tree.tokenTag(p.tree.simpleVarDecl(stmt).ast.mut_token) != .keyword_const) return error.UnsupportedBody;
         }
-        if (try child.statementsBeforeReturn(prefix, body, .plain_void, 0)) return error.UnsupportedBody;
+        if (try child.statementsBeforeReturn(prefix, body, .plain_void, 0, null)) return error.UnsupportedBody;
         const operand = p.data(last).un_node.operand;
         const result: CallResult = if (kind == .type_value)
             .{ .type_value = try child.boundType(operand) }

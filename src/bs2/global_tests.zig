@@ -3,6 +3,101 @@ const testing = @import("std").testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "deferred close reads the live handle on each exit, including split and inlined returns" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\var events: u8 = 0;
+        \\fn close(fd: u8) void { events = 4 * events + fd; }
+    ;
+    const source =
+        \\fn work(early: bool, left: bool) u8 {
+        \\    var fd: u8 = 1;
+        \\    defer close(fd);
+        \\    fd += 1;
+        \\    if (early) return fd;
+        \\    defer fd += 1;
+        \\    defer close(fd);
+        \\    return if (left) fd else fd + 1;
+        \\}
+        \\export fn start() u8 {
+        \\    const result = work(
+    ;
+    const tail = "); return events * 4 + result; }";
+    // The low digit is the saved result. The preceding digits are the
+    // handles closed, in time order, independent of the ZIR representation.
+    inline for (.{
+        .{ "true, false", &[_]u8{2}, 2 },
+        .{ "false, true", &[_]u8{ 2, 3 }, 2 },
+        .{ "false, false", &[_]u8{ 2, 3 }, 3 },
+    }) |case| {
+        var trace: u8 = 0;
+        for (case[1]) |handle| trace = trace * 4 + handle;
+        const expected = trace * 4 + case[2];
+        try tests.checkSource(&s, prefix ++ "\n" ++ source ++ case[0] ++ tail, "start", expected);
+        try tests.checkSource(&s, prefix ++ "\ninline " ++ source ++ case[0] ++ tail, "start", expected);
+    }
+}
+
+test "function defers run after reading the result, newest first, on each reached exit" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\var n: u8 = 2;
+        \\fn bump() void { n += 3; }
+        \\fn read(early: bool) u8 {
+        \\    defer n *= 2;
+        \\    if (early) return n;
+        \\    defer
+    ;
+    const suffix =
+        \\    n += 1;
+        \\    return n;
+        \\}
+        \\fn write(early: bool) void {
+        \\    defer bump();
+        \\    if (early) return;
+        \\    n += 2;
+        \\}
+        \\fn fail(b: bool) !u8 {
+        \\    defer n += 1;
+        \\    if (b) return error.Bad;
+        \\    return 0;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = read(true);
+        \\    const b = read(false);
+        \\    write(true);
+        \\    write(false);
+        \\    return fail(true) catch a + b + n;
+        \\}
+    ;
+    // read returns 2 and 5, leaving (5 + 3) * 2. The void exits
+    // add 3 and 5, then the error exit adds 1.
+    try tests.checkSource(&s, prefix ++ " bump();\n" ++ suffix, "start", 32);
+    try tests.checkSource(&s, prefix ++ " n += 7;\n" ++ suffix, "start", 40);
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ " read(true);\n" ++ suffix, "start"));
+    try tests.checkSource(&s, prefix ++ " bump();\n" ++ suffix, "start", 32);
+}
+
+test "unsupported scopes and propagation edges cannot bypass cleanup" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.UnsupportedBody, s.compile("var n: u8 = 0; export fn start() u8 { { defer n += 1; } return n; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.compile("var n: u8 = 0; export fn start() u8 { defer { n += 1; } return n; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.compile(
+        \\var n: u8 = 0;
+        \\fn check() !void { return error.Bad; }
+        \\fn fail() !u8 { defer n += 1; try check(); return 0; }
+        \\export fn start() u8 { return fail() catch n; }
+    , "start"));
+    try testing.expectError(error.UnsupportedBody, s.compile(
+        \\var n: u8 = 0;
+        \\fn fail() !u8 { errdefer n += 1; return error.Bad; }
+        \\export fn start() u8 { return fail() catch n; }
+    , "start"));
+}
+
 test "comptime arguments and transitive callees cannot access runtime globals" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

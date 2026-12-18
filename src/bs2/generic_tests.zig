@@ -506,6 +506,56 @@ test "byte views cannot discard const, increase alignment or overrun the shorter
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "*T" ++ tail ++ "T" ++ body, "start"));
 }
 
+test "conditional pointer captures replace only matching bytes inside the borrowed range" {
+    const source =
+        \\fn replace(comptime T: type, slice: []T, match: T, replacement: T) void {
+        \\    for (slice) |*e| {
+        \\        if (e.* == match) e.* = replacement;
+        \\    }
+        \\}
+        \\export fn start() u32 {
+        \\    var bytes = [_]u8{ '-', 'a', '-', '-' };
+        \\    const alias: []const u8 = &bytes;
+        \\    replace(u8, bytes[
+    ;
+    const tail =
+        \\], '-', '_');
+        \\    return @as(u32, alias[0]) * 16777216 + @as(u32, alias[1]) * 65536 + @as(u32, alias[2]) * 256 + alias[3];
+        \\}
+    ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    inline for (.{ "0..4", "1..3", "1..2", "2..2", "4..4" }, .{ "_a__", "-a_-", "-a--", "-a--", "-a--" }) |range, expected| {
+        try tests.checkSource(&s, source ++ range ++ tail, "start", std.mem.readInt(u32, expected, .big));
+    }
+}
+
+test "indexed pointer captures see live aliases and preserve read-only access" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const head =
+        \\export fn start() u16 {
+        \\    var a = [_]u16{ 300, 2, 3 };
+        \\    const view: []const u16 = &a;
+        \\    for (
+    ;
+    const tail =
+        \\, 0..) |*x, i| {
+        \\        if (i != 0) x.* += view[i - 1];
+        \\    }
+        \\    return view[2];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "&a" ++ tail, "start", 305);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "view" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "a" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "view) |*x| { if (x.* > 2) return x.*; } return 0; }", "start", 300);
+}
+
 test "conditional generic writes through paired byte views survive caller and callee edits" {
     const head =
         \\fn exchange(comptime T: type, noalias a: *T, noalias b: *T) void {

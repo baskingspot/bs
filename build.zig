@@ -524,8 +524,27 @@ pub fn build(b: *std.Build) void {
         const suite = inputs.add("suite.zig",
             \\const lib = @import("lib.zig");
             \\const expect = @import("std").testing.expect;
+            \\const mem = @import("std").mem;
+            \\fn checkView(bytes: []u8, alias: []const u8, n: usize, k: usize) void {
+            \\    const view = bytes[1..1+n];
+            \\    mem.reverse(u8, view);
+            \\    for (0..n) |i| {
+            \\        if (alias[1+i] != n-i) unreachable;
+            \\    }
+            \\    mem.rotate(u8, view, k);
+            \\    for (0..n) |i| {
+            \\        if (alias[1+i] != n-(i+k)%n) unreachable;
+            \\    }
+            \\    if (alias[0] != 99 or alias[1+n] != 1+n) unreachable;
+            \\}
             \\fn next(x: u8) u8 { return x + 1; }
             \\test "selected pass" {
+            \\    comptime {
+            \\        var bytes = [_]u8{99, 1, 2, 3, 4, 5, 6};
+            \\        checkView(&bytes, &bytes, 0, 0);
+            \\        checkView(&bytes, &bytes, 1, 1);
+            \\        checkView(&bytes, &bytes, 5, 2);
+            \\    }
             \\    if (!@import("std").testing.backend_can_print) return error.Wrong;
             \\    if (!@import("std").meta.hasUniqueRepresentation(u8)) return error.Wrong;
             \\    if (@import("std").meta.hasUniqueRepresentation(bool)) return error.Wrong;

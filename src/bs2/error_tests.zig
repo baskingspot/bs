@@ -8,6 +8,34 @@ const ir = @import("ir");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "catch unreachable traps only on a demanded error and retains the payload width" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn read(x: u8) !u3 { if (x == 0) return error.Bad; return 7; }
+        \\fn get(x: u8) u8 { const v = read(x) catch unreachable; return v +% 2; }
+        \\fn choose(skip: bool) u8 { return if (skip) 42 else (read(0) catch unreachable) +% 2; }
+    ;
+    try tests.checkSource(&s, source ++ "export fn main() u8 { return get(1); }", "main", 1);
+    try tests.checkSource(&s, source ++ "export fn main() u8 { return get(0); }", "main", error.ReachedUnreachable);
+    try tests.checkSource(&s, source ++ "export fn main() u8 { return choose(true); }", "main", 42);
+    try tests.checkSource(&s, source ++ "export fn main() u8 { return choose(false); }", "main", error.ReachedUnreachable);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "export fn main() u8 { read(1) catch unreachable; return 0; }", "main"));
+}
+
+test "catch unreachable checks void and discarded calls exactly once" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn bump(n: *u8) !void { n.* += 1; if (n.* > 2) return error.Bad; }
+        \\inline fn read(ok: bool) !u8 { if (!ok) return error.Bad; return 9; }
+        \\export fn main() u8 { var n: u8 = 1; bump(&n) catch unreachable;
+    ;
+    try tests.checkSource(&s, source ++ "_ = read(true) catch unreachable; return n; }", "main", 2);
+    try tests.checkSource(&s, source ++ "_ = read(false) catch unreachable; return n; }", "main", error.ReachedUnreachable);
+    try tests.checkSource(&s, source ++ "bump(&n) catch unreachable; return n; }", "main", error.ReachedUnreachable);
+}
+
 test "nested try reads a slice length into a wide result only on success" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -288,9 +316,12 @@ test "nested discarded calls run once in order up to the taken return" {
     defer s.deinit();
     try s.begin(
         \\export fn run(n: u8) u8 {
-        \\    { const x = read(9); { if (n == 0) return x; } }
+        \\    { const x = read(9); { if (n == 0) { { return x; } } } }
+        \\    var arg = n;
+        \\    if (n == 7) { { const x = read(2); arg += x; } }
+        \\    else { { const x = read(3); arg -= x; } }
         \\    { _ = read(4); }
-        \\    return read(n);
+        \\    return read(arg);
         \\}
         \\fn read(x: u8) u8 { return x; }
         \\export fn start() u8 { return run(7); }
@@ -299,13 +330,35 @@ test "nested discarded calls run once in order up to the taken return" {
     defer arena.deinit();
     const job = (try s.next(arena.allocator())).?;
     const scratch = try arena.allocator().alloc(u64, job.input.values.len);
-    const calls = [_]ir.Call{
+    var calls = [_]ir.Call{
         .{ .arguments = &.{9}, .result = 21 },
+        .{ .arguments = &.{2}, .result = 10 },
         .{ .arguments = &.{4}, .result = 22 },
-        .{ .arguments = &.{7}, .result = 23 },
+        .{ .arguments = &.{17}, .result = 23 },
     };
     try testing.expectEqual(21, try job.input.execute(&.{0}, calls[0..1], scratch, 2));
-    try testing.expectEqual(23, try job.input.execute(&.{7}, &calls, scratch, 2));
+    try testing.expectEqual(23, try job.input.execute(&.{7}, &calls, scratch, 4));
+    calls[1] = .{ .arguments = &.{3}, .result = 5 };
+    calls[3] = .{ .arguments = &.{6}, .result = 31 };
+    try testing.expectEqual(31, try job.input.execute(&.{11}, &calls, scratch, 4));
+}
+
+test "comptime statement blocks match flat effects in source order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn read(n: u8) u8 { return n; }
+        \\test { comptime {
+        \\    var n: u8 = 1;
+        \\    { const x = read(7); { n += x; } }
+        \\    {}
+        \\    { const x = read(2); n *= x; }
+    ;
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectEqual(null, try s.supply(source ++ "if (n != 16) unreachable; } }"));
+    s.cancel();
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectError(error.ReachedUnreachable, s.supply(source ++ "{ if (n == 16) unreachable; } } }"));
 }
 
 test "terminating guards execute only the first matching sequence of calls" {
@@ -363,11 +416,36 @@ test "a terminating guard keeps its writes off the fallthrough path" {
     }
 }
 
+test "known guards retain loop calls before the labeled exit and skip later calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn bump(p: *u8) void { p.* += 1; }
+        \\fn update(bytes: []u8) void {
+        \\    done: {
+        \\        if (@inComptime()) break :done;
+        \\        for (0..bytes.len) |i| { bump(&bytes[i]); }
+        \\        if (!@inComptime()) break :done;
+        \\        bump(&bytes[0]);
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var data = [_]u8{10, 30};
+        \\    update(&data);
+        \\    return data[0] + data[1];
+        \\}
+    , "start", 42);
+}
+
 test "statement blocks reject unsupported effects" {
     var s = Session.init(gpa);
     defer s.deinit();
     try testing.expectError(error.UnsupportedBody, s.compile("export fn start() u8 { { defer unreachable; } return 1; }", "start"));
     try testing.expectError(error.UnsupportedBody, s.compile("export fn start() u8 { done: { break :done; } return 1; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.compile(
+        \\fn guard(x: bool) u8 { done: { if (x) break :done; } return 1; }
+        \\export fn start() u8 { return guard(true); }
+    , "start"));
 }
 
 test "nested try propagates the first error and reuses callers after a body edit" {

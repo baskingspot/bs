@@ -99,7 +99,7 @@ pub fn tryCall(tree: Ast, zir: Zir, node: Ast.Node.Index, i: Inst.Index) error{U
 /// Match the status test and success projection of a plain catch. The
 /// caller lowers both arms as ordinary conditional expressions, including
 /// any result coercion AstGen placed around the projection.
-pub fn catchCall(tree: Ast, zir: Zir, baseline: Ast.Node.Index, condition: Inst.Ref, yes: []const Inst.Index) error{UnsupportedExpression}!?struct { call: Inst.Index, payload: Inst.Ref } {
+pub fn catchCall(tree: Ast, zir: Zir, baseline: Ast.Node.Index, condition: Inst.Ref, yes: []const Inst.Index) error{UnsupportedExpression}!?struct { call: Inst.Index, payload: Inst.Ref, traps: bool } {
     const i = condition.toIndex() orelse return null;
     const test_inst = zir.instructions.get(@backingInt(i));
     if (test_inst.tag != .is_non_err) return null;
@@ -111,7 +111,7 @@ pub fn catchCall(tree: Ast, zir: Zir, baseline: Ast.Node.Index, condition: Inst.
     if (!isCall(zir.instructions.items(.tag)[@backingInt(call)])) return error.UnsupportedExpression;
     const payload = zir.instructions.get(@backingInt(yes[0]));
     if (payload.tag != .err_union_payload_unsafe or payload.data.un_node.operand != test_data.operand) return error.UnsupportedExpression;
-    return .{ .call = call, .payload = yes[0].toRef() };
+    return .{ .call = call, .payload = yes[0].toRef(), .traps = tree.nodeTag(tree.nodeData(node).node_and_node[1]) == .unreachable_literal };
 }
 
 const Fixture = struct {

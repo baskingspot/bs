@@ -18,7 +18,8 @@ pub const Loop = struct {
     range_end: ?Inst.Ref,
     element: Inst.Ref,
     /// Both captures share a counter and use the same capture mode.
-    paired: ?struct { iterable: Inst.Ref, element: Inst.Ref, by_ref: bool },
+    by_ref: bool,
+    paired: ?struct { iterable: Inst.Ref, element: Inst.Ref },
     index: ?Inst.Ref,
     index_start: ?Inst.Ref,
     continue_block: Inst.Index,
@@ -72,7 +73,7 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
     var prefix: usize = 0;
     var elements = [2]Inst.Ref{ .none, .none };
     const count: usize = if (paired) 2 else @intFromBool(!range and !discarded);
-    const by_ref = paired and end != 0 and z.tag(yes[0]) == .elem_ptr;
+    const by_ref = count != 0 and end != 0 and z.tag(yes[0]) == .elem_ptr;
     const capture_tag: Inst.Tag = if (by_ref) .elem_ptr else .elem_val;
     for (elements[0..count], 0..) |*element, n| {
         if (prefix >= end or z.tag(yes[prefix]) != capture_tag) return error.UnsupportedBody;
@@ -110,7 +111,8 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
         .iterable = refs[0],
         .range_end = if (range) refs[1] else null,
         .element = elements[0],
-        .paired = if (paired) .{ .iterable = refs[2], .element = elements[1], .by_ref = by_ref } else null,
+        .by_ref = by_ref,
+        .paired = if (paired) .{ .iterable = refs[2], .element = elements[1] } else null,
         .index = capture,
         .index_start = index_start,
         .continue_block = steps[1],
@@ -128,6 +130,18 @@ pub fn isCounter(zir: Zir, store: Inst.Bin) bool {
     return store.rhs == .zero_usize and z.tag(alloc) == .alloc and z.data(alloc).un_node.operand == .usize_type;
 }
 
+/// AstGen folds a statement's ensure_result_used into the call flags.
+pub fn callStatement(zir: Zir, inst: Inst.Index) bool {
+    const z: Reader = .{ .zir = zir };
+    const payload = z.data(inst).pl_node.payload_index;
+    return switch (z.tag(inst)) {
+        .call => zir.extraData(Inst.Call, payload).data.flags.ensure_result_used,
+        .field_call => zir.extraData(Inst.FieldCall, payload).data.flags.ensure_result_used,
+        .builtin_call => zir.extraData(Inst.BuiltinCall, payload).data.flags.ensure_result_used,
+        else => unreachable,
+    };
+}
+
 pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, statements: []const Node, scope: Scope) error{UnsupportedBody}!void {
     const z: Reader = .{ .zir = zir };
     var counter = false;
@@ -137,6 +151,7 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
         const inst = body[pos];
         const tag = z.tag(inst);
         switch (tag) {
+            .call, .field_call, .builtin_call => if (!callStatement(zir, inst)) continue,
             .store_node, .dbg_var_val, .ensure_result_used, .ensure_result_non_error => {},
             .store_to_inferred_ptr, .dbg_var_ptr => return error.UnsupportedBody,
             else => continue,
@@ -200,6 +215,11 @@ pub fn simpleIf(tree: Ast, node: Node, loop_body: bool) bool {
 
 fn matches(tree: Ast, node: Node, tag: Inst.Tag, loop_body: bool) bool {
     switch (tag) {
+        .call, .field_call => {
+            var buf: [1]Node = undefined;
+            return loop_body and tree.fullCall(&buf, node) != null;
+        },
+        .builtin_call => return loop_body and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@call"),
         .store_node => return assignment(tree, node),
         .ensure_result_non_error => return loop_body and tree.nodeTag(node) == .assign,
         .ensure_result_used => return simpleIf(tree, node, loop_body),
@@ -368,17 +388,39 @@ test "range captures and terminal loop control" {
     }
 }
 
+test "only a standalone call consumes a statement" {
+    var f = try Fixture.init(
+        \\fn sum(xs: [3]usize) usize {
+        \\    var s: usize = 0;
+        \\    for (xs) |x| { touch(x); s += value(x); }
+        \\    return s;
+        \\}
+        \\fn touch(_: usize) void {}
+        \\fn value(x: usize) usize { return x; }
+    );
+    defer f.deinit();
+    const loop = try f.read();
+    try testing.expectEqual(2, loop.statements.len);
+}
+
+test "a pointer capture and its index use the same counter" {
+    var f = try Fixture.init("fn set(xs: []usize) void { for (xs, 0..) |*x, i| { if (x.* == 0) x.* = i; } }");
+    defer f.deinit();
+    const loop = try f.read();
+    const z: Reader = .{ .zir = f.zir };
+    try testing.expect(loop.by_ref);
+    try testing.expectEqual(loop.index.?, z.bin(loop.element.toIndex().?).rhs);
+}
+
 test "reject extra inputs, unsupported captures and unaccounted statements" {
     inline for (.{
         "inline for (xs) |x| s += x;",
         "for (xs) |x| { s += x; } else { s += 1; }",
-        "for (xs) |*x| s += x.*;",
         "for (0..3, 0..) |i, j| s += i + j;",
         "for (xs, xs) |x, *y| s += x + y.*;",
         "for (xs, xs) |*x, y| s += x.* + y;",
         "for (xs, 0..3) |x, i| s += x + i;",
         "for (xs) |x| { defer touch(x); s += x; }",
-        "for (xs) |x| { touch(x); s += x; }",
         "for (xs) |x| { var t = x; t += 1; s += t; }",
     }) |stmt| {
         errdefer print("failed fixture: {s}\n", .{stmt});

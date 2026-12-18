@@ -6,6 +6,24 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "scalar if rechecks declaration visibility and demands only the selected value" {
+    const caller = "export fn main() u8 { return @import(\"lib.zig\").answer; }";
+    const lib: Session.Source = .{ .path = "lib.zig", .bytes =
+        \\const root = @import("root");
+        \\pub const answer: u8 = if (@hasDecl(root, "choice")) root.choice else 7;
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ caller, 7, 0 },
+        .{ caller ++ "const choice = 9;", 7, 1 },
+        .{ caller ++ "pub const choice = 42;", 42, 0 },
+    }) |edit| {
+        try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = edit[0] }, lib }, "main", edit[1]);
+        try testing.expectEqual(edit[2], s.committed.?.reused);
+    }
+}
+
 test "lazy builtin conditions replay in the declaring namespace" {
     const root: Session.Source = .{ .path = "root.zig", .bytes =
         \\const platform = @import("builtin");
