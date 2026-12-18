@@ -7,6 +7,32 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "static names and embedded bytes decay to sentinel pointers across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const ptr: [*:0]const u8 = text;
+        \\export fn main() u8 {
+        \\    if (@TypeOf(text) != *const [2:0]u8) return 1;
+        \\    if (@TypeOf(ptr) != [*:0]const u8) return 2;
+        \\    return ptr[0..text.len][1] + ptr[text.len];
+        \\}
+    ;
+    try tests.checkSource(&s, "const E = enum { ab }; const text = @tagName(E.ab);\n" ++ body, "main", 'b');
+    try testing.expectError(error.MissingMember, s.begin("const E = enum { ac }; const text = @tagName(E.ab);\n" ++ body, "main"));
+    try tests.checkSource(&s, "const E = enum { ac }; const text = @tagName(E.ac);\n" ++ body, "main", 'c');
+    try tests.checkSource(&s, "const E = error{cd}; const text = @errorName(E.cd);\n" ++ body, "main", 'd');
+    const root: Session.Source = .{ .path = "root.zig", .bytes = "const text = @embedFile(\"bin\");\n" ++ body };
+    for ([_][:0]const u8{ "\x00e", "\x00f" }) |bytes| {
+        try tests.checkFiles(&s, &.{ root, .{ .path = "bin", .bytes = bytes } }, "main", bytes[1]);
+    }
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const text: []const u8 = "ab";
+        \\const ptr: [*:0]const u8 = text;
+        \\export fn main() u8 { return ptr[0]; }
+    , "main"));
+}
+
 test "target-selected optional string arrays and inferred slice aliases across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

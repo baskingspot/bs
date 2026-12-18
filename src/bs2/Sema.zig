@@ -12545,6 +12545,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 if (p.tree.nodeTag(decl.src_node) == .fn_decl)
                     return .{ .function = .{ .returned = try s.functionArgument(ref, depth) } };
                 if (try s.declaredFunctions(found.file)) |functions| return functions;
+                if (try s.declaredString(found.file, depth)) |str| return str;
                 if (decl.kind == .@"const" and decl.type_body == null and decl.linkage == .normal) {
                     if (decl.value_body) |body| if (body.len == 2 and p.tag(body[0]) == .enum_literal and try p.result(body) == body[0].toRef()) {
                         try p.checkDecl(decl);
@@ -13915,6 +13916,43 @@ fn reduceFloat(s: *Sema, op: std.lang.ReduceOp, value: Local) !Local {
     return .{ .float = best };
 }
 
+// Literal and embedded data rebind through bindData. Computed names and
+// pointer coercions also depend on the initializer that produced the view.
+fn declaredString(s: *Sema, index: usize, depth: u32) anyerror!?Local {
+    const p = &s.file.program;
+    const decl = p.decls.values()[index];
+    if (decl.kind != .@"const" or decl.linkage != .normal) return null;
+    const body = decl.value_body orelse return null;
+    const ref = p.result(body) catch return null;
+    const root = ref.toIndex() orelse return null;
+    const dest = if (decl.type_body) |ty| blk: {
+        const annotation = p.result(ty) catch return null;
+        if (ty.len != 1 and !(ty.len == 2 and ty[0].toRef() == annotation)) return null;
+        const ptr = (pointer.decode(&p.zir, annotation) catch return null) orelse return null;
+        if (ptr.elem != .u8_type or !ptr.passing.isMany() or ptr.passing.isC()) return null;
+        break :blk ptr.passing;
+    } else null;
+    if (dest == null and p.tag(root) != .tag_name and p.tag(root) != .error_name) return null;
+    for (body[0 .. body.len - 1]) |part| switch (p.tag(part)) {
+        .str, .embed_file, .decl_val, .decl_ref, .field_ptr_load, .enum_literal, .error_value, .tag_name, .error_name => {},
+        else => return null,
+    };
+    if (depth >= 64) return error.ExpressionTooDeep;
+    try p.checkDecl(decl);
+    try s.reads.append(s.arena, .declSource(p, index));
+    const baseline = s.baseline;
+    defer s.baseline = baseline;
+    s.baseline = decl.src_node;
+    if (dest) |passing| {
+        const ptr = try s.manyArgument(ref, .{ .elem = .byte, .passing = passing }, depth + 1);
+        if (try s.staticAddress(ptr.slice_ptr.ptr) == null) return error.RuntimeArgument;
+        return ptr;
+    }
+    const value = try s.nameView(root, depth + 1);
+    if (!value.sequence.constStringPointer()) return error.RuntimeArgument;
+    return value;
+}
+
 fn nameView(s: *Sema, i: Inst.Index, depth: u32) !Local {
     const p = &s.file.program;
     const operand = p.data(i).un_node.operand;
@@ -14902,7 +14940,10 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
         .decl_val, .decl_ref => blk: {
             const name = try p.declName(base);
             const found = try s.caller.lookup(name);
-            if (found == .file) if (try s.declaredFunctions(found.file)) |functions| break :blk functions;
+            if (found == .file) {
+                if (try s.declaredFunctions(found.file)) |functions| break :blk functions;
+                if (try s.declaredString(found.file, depth)) |str| break :blk str;
+            }
             const binding = try s.bindData(.decl(name), s.next_order) orelse return null;
             if (binding.dependency.kind != .global) {
                 if (binding.dependency.kind == .data and binding.dependency.kind.data.elem == .union_storage) {
