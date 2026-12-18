@@ -5,6 +5,28 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested record parameters preserve padded integers and their file defaults" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const net = @import("net.zig");
+        \\fn next(options: net.Address.Options) u32 { return options.limit +% 1; }
+        \\export fn start() u8 {
+        \\    if (next(.{}) != 129) return 1;
+        \\    if (next(.{ .limit = 0x7fffffff }) != 0) return 2;
+        \\    return 0;
+        \\}
+        },
+        .{ .path = "net.zig", .bytes =
+        \\const default_limit = 128;
+        \\pub const Address = struct {
+        \\    pub const Options = struct { limit: u31 = default_limit };
+        \\};
+        },
+    }, "start", 0);
+}
+
 test "an imported record parameter replays the call across body edits but not field moves" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

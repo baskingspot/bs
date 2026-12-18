@@ -22336,9 +22336,7 @@ fn aggregateScalar(s: *Sema, ty: Program.Scalar, operand: Inst.Ref, depth: u32) 
 }
 
 fn loadPointer(s: *Sema, ptr: Pointer) !Local {
-    if (!ptr.is_volatile or ptr.ty == Program.zero_bit) return s.loadScalar(ptr.ptr, .{ .integer = ptr.ty });
-    const load = try s.add(.{ .width = Program.storageWidth(ptr.ty), .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = 0, .is_volatile = true } } });
-    return .typed(.{ .integer = ptr.ty }, load);
+    return s.loadScalarAt(ptr.ptr, 0, .{ .integer = ptr.ty }, ptr.is_volatile);
 }
 
 fn storeThrough(s: *Sema, ptr: Pointer, operand: Inst.Ref, depth: u32) !void {
@@ -22399,8 +22397,13 @@ fn integerElement(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) !Point
 }
 
 fn loadScalar(s: *Sema, ptr: ir.Ref, scalar: Program.Scalar) !Local {
+    return s.loadScalarAt(ptr, 0, scalar, false);
+}
+
+fn loadScalarAt(s: *Sema, ptr: ir.Ref, offset: u32, scalar: Program.Scalar, is_volatile: bool) !Local {
     if (scalar.zeroBit()) return Local.typed(scalar, try s.add(try s.constant(0, Program.zero_bit)));
-    return Local.typed(scalar, try s.add(.{ .width = scalar.storage(), .kind = .{ .load = .{ .ptr = ptr, .offset = 0 } } }));
+    const load = try s.add(.{ .width = scalar.storage(), .kind = .{ .load = .{ .ptr = ptr, .offset = offset, .is_volatile = is_volatile } } });
+    return Local.typed(scalar, if (scalar == .integer) try s.restorePadding(scalar.integer, load, .low) else load);
 }
 
 fn loadDescriptor(s: *Sema, slot: Descriptor, owner: Inst.Ref) !Local {
@@ -39052,7 +39055,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
         .optional => |payload| try s.loadOptional(record.ptr, f.offset, payload),
         .optional_record => |child| s.loadOptionalRecord(try s.fieldPtr(record.ptr, f.offset), child),
         .optional_error => |codes| try s.loadOptionalError(record.ptr, f.offset, codes),
-        .scalar => |ty| .typed(ty, if (ty.zeroBit()) try s.add(try s.constant(0, Program.zero_bit)) else try s.add(.{ .width = ty.storage(), .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } })),
+        .scalar => |ty| s.loadScalarAt(record.ptr, f.offset, ty, false),
         .slice_string, .slice => blk: {
             const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } });
             const len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset + 8 } } });
@@ -39841,9 +39844,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             if (tag == .load) if (try s.packedVariable(d.un_node.operand)) |target| return s.integerOperand(ref, try target.load(s));
             if (try s.fieldTarget(d.un_node.operand, false)) |field| {
                 if (field.ty != .scalar or field.ty.scalar != .integer) return error.TypeMismatch;
-                if (field.ty.scalar.integer == Program.zero_bit) return Operand.typed(Program.zero_bit, try s.add(try s.constant(0, Program.zero_bit)));
-                const load = try s.add(.{ .width = field.ty.scalar.storage(), .kind = .{ .load = .{ .ptr = field.ptr, .offset = field.offset } } });
-                return Operand.typed(field.ty.scalar.integer, load);
+                return (try s.loadScalarAt(field.ptr, field.offset, field.ty.scalar, false)).integer;
             }
             if (s.pointerAt(d.un_node.operand)) |ptr| return (try s.loadPointer(ptr)).integer;
             if (tag == .deref) {

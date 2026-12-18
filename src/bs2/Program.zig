@@ -988,19 +988,12 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
     const layouts = try arena.alloc(Layout, count);
     for (raw, fields, layouts) |f, *field, *layout| {
         if (f.fixed and (f.default_body == null or f.align_body != null or context != null)) return null;
-        // Padded integers have ordinary byte addresses, but a load from
-        // their storage still needs to discard the padding bits.
-        if (container.layout == .auto and f.default_body == null and
-            (f.type_body.len == 1 or (f.type_body.len == 2 and f.ty == f.type_body[0].toRef())))
-        {
-            if (p.countType(f.ty)) |int| {
-                field.* = .{ .name = f.name, .ty = .layout_only, .offset = undefined, .default_body = null, .fixed = false };
-                layout.* = (Scalar{ .integer = int }).layout();
-                continue;
-            }
-        }
+        const padded = if (container.layout == .auto and
+            (f.type_body.len == 1 or (f.type_body.len == 2 and f.ty == f.type_body[0].toRef()))) p.countType(f.ty) else null;
         const ty: Record.FieldType = if (@TypeOf(resolver) != @TypeOf(null) and container.layout == .@"packed")
             try resolver.factoryPacked(context.?, f)
+        else if (padded) |int|
+            .{ .scalar = .{ .integer = int } }
         else if (p.capturedPointerField(value, f)) |ptr|
             ptr
         else if (p.alignedSelf(f.ty)) |ptr| blk: {
