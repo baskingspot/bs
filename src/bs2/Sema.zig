@@ -376,9 +376,13 @@ const Variable = struct {
     packed_type: ?PackedType = null,
     error_type: ?*ErrorLocal = null,
 
+    fn plainInteger(v: Variable) bool {
+        return v.ty == .integer and v.enum_type == null and v.packed_type == null and v.error_type == null;
+    }
+
     // A type query needs a runtime index to be unknown even before its first store.
     fn queryInteger(v: Variable, s: *Sema) !?Local {
-        if (s.query_depth == 0 or v.comptime_depth != null or v.ty != .integer or v.enum_type != null or v.packed_type != null or v.error_type != null) return null;
+        if (s.query_depth == 0 or v.comptime_depth != null or !v.plainInteger()) return null;
         return .typed(v.ty, try s.add(.{ .width = v.ty.storage(), .kind = .{ .parameter = 0 } }));
     }
 
@@ -7897,7 +7901,7 @@ fn undefinedValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
     }
     if (binding != .type_value) return error.TypeMismatch;
     const target = binding.type_value;
-    if (source == null and (target.is(.comptime_int_type) or target == .pointer or target == .single_pointer)) return .{ .undef = target };
+    if (source == null and (target.is(.comptime_int_type) or target == .layout_int or target == .pointer or target == .single_pointer)) return .{ .undef = target };
     if (source) |from| {
         if (from != .undef) return error.TypeMismatch;
         try checkUndefinedCast(try from.undef.scalar(), try target.scalar());
@@ -16669,7 +16673,7 @@ fn bindVariable(s: *Sema, ref: Inst.Ref, initial: Variable) !void {
     if (v.comptime_depth == null and s.file.program.addresses.contains(ref)) {
         // A comptime alias can initialize an integer one byte at a time.
         if (v.ref != null or (s.evaluation.depth != 0 and v.ty == .integer)) return s.borrowVariable(ref, v);
-        if (v.ty == .integer and v.enum_type == null and v.packed_type == null and v.error_type == null)
+        if (v.plainInteger())
             v.uninitialized_slot = try s.stackScalar(v.ty, null, v.ty.layout().alignment);
     }
     try s.variables.put(s.arena, ref, v);
@@ -28456,6 +28460,16 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
 const Comparison = union(enum) { scalar: Edge, mask: ir.Ref, lanes: []const ir.Ref };
 
 fn comparisonOperand(s: *Sema, ref: Inst.Ref, peer: Inst.Ref, depth: u32) !Local {
+    // Delay only direct undefined reads. An expression using an undefined
+    // operand must still be evaluated, even if its result type is bounded.
+    if (try s.undefinedValue(ref, depth)) |v| if (v == .undef) return v;
+    const p = &s.file.program;
+    if (ref.toIndex()) |i| if (p.tag(i) == .load) {
+        if (s.variables.get(p.data(i).un_node.operand)) |v| {
+            if (s.query_depth == 0 and v.ref == null and v.plainInteger())
+                return .{ .undef = try scalarTypeValue(v.ty) };
+        }
+    };
     if (s.locals.get(ref)) |obj| if (obj == .optional_record_slot) return .{ .optional_record_address = .{ .ptr = obj.optional_record_slot.ptr, .ty = obj.optional_record_slot.ty } };
     // Open error unions have no fixed status codes. Capture the names at
     // the call, in operand order, without evaluating the peer first.
@@ -28544,6 +28558,13 @@ fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, dept
         return .{ .scalar = try s.compare(op, left.function_pointer.ptr, rhs, usize_type) };
     }
     const right = try s.comparisonOperand(bin.rhs, bin.lhs, depth + 1);
+    if (left == .undef or right == .undef) {
+        const target = if (left == .undef) left.undef else right.undef;
+        const ty = if (target == .layout_int) target.layout_int else target.integer() catch return error.Uninitialized;
+        const n = s.comptimeInteger(if (left == .undef) right else left) catch return error.Uninitialized;
+        const result = n.compareDomain(if (left == .undef) op.reverse() else op, ty) orelse return error.Uninitialized;
+        return .{ .scalar = .{ .known = result } };
+    }
     if (left == .function and (op == .eq or op == .neq)) {
         if (right == .function_pointer) {
             const lhs = try s.dataAddress(try s.callbackBinding(left.function, .{ .check = try s.callbackPeer(right.function_pointer.signature) }));
@@ -28789,7 +28810,7 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         if (ty == .record and op != .eq and op != .neq) return error.TypeMismatch;
         if (ty == .integer and (left != .packed_words or right != .packed_words)) {
             const n = try s.comptimeInteger(if (left == .packed_words) right else left);
-            if (n.orderOutside(ty.integer)) |order| return .{ .known = order.compare(if (left == .packed_words) op.reverse() else op) };
+            if (n.compareDomain(if (left == .packed_words) op.reverse() else op, ty.integer)) |result| return .{ .known = result };
         }
         const a = try s.wordPointer(ty, left);
         const b = try s.wordPointer(ty, right);
@@ -28811,7 +28832,7 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
     if (left == .wide or right == .wide) {
         const ty = widePeer(left, right);
         if (literalNumber(if (left == .wide) right else left)) |n| {
-            if (n.orderOutside(ty)) |order| return .{ .known = order.compare(if (left == .wide) op.reverse() else op) };
+            if (n.compareDomain(if (left == .wide) op.reverse() else op, ty)) |result| return .{ .known = result };
         }
         const a = try s.wideOperand(left, ty);
         const b = try s.wideOperand(right, ty);

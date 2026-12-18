@@ -139,6 +139,24 @@ pub const Number = union(enum) {
         return n.order(.{ .small = 0 });
     }
 
+    /// Evaluate `n op x` only when every value of x's type agrees.
+    pub fn compareDomain(n: Number, op: std.math.CompareOperator, ty: Int) ?bool {
+        if (n.orderOutside(ty)) |outside| return outside.compare(op);
+        if (ty.bits() == 0) return std.math.Order.eq.compare(op);
+        if (op == .eq or op == .neq) return null;
+
+        // Once n fits, only the minimum can need the sign bit in its
+        // magnitude, and only the maximum has every payload bit set.
+        var buf: Buffer = undefined;
+        const v = n.view(&buf);
+        const signed = ty.signedness() == .signed;
+        if (op == .gt or op == .lte) {
+            const minimum = if (signed) !v.positive and v.bitCountAbs() == ty.bits() else v.eqlZero();
+            if (minimum) return op == .lte;
+        } else if (v.positive and v.popCount(ty.bits()) == ty.bits() - @intFromBool(signed)) return op == .gte;
+        return null;
+    }
+
     pub fn fromSlot(arena: Allocator, bytes: []const u8, ty: Int) !Number {
         if (ty.bits() < @bitSizeOf(Small)) return .{
             .small = std.mem.readVarPackedInt(Small, bytes, 0, ty.bits(), .little, ty.signedness()),
@@ -292,8 +310,8 @@ pub const Number = union(enum) {
     }
 };
 
-test "literal order is fixed only beyond either endpoint of a wide integer" {
-    inline for (.{ u65, i65, u128, i128, u129, i130, u130, i131, u256, i257 }) |T| {
+test "integer domain comparisons agree with Zig at and around both endpoints" {
+    inline for (.{ u0, u1, i1, u4, i4, u65, i65, u128, i128, u129, i130, u130, i131, u256, i257 }) |T| {
         const ty = try Int.init(@typeInfo(T).int.signedness, @bitSizeOf(T));
         const lo: i259 = std.math.minInt(T);
         const hi: i259 = std.math.maxInt(T);
@@ -305,6 +323,13 @@ test "literal order is fixed only beyond either endpoint of a wide integer" {
                 .{ .spill = .{ .value = big.Mutable.init(&limbs, x).toConst() } };
             const want: ?std.math.Order = if (x < lo) .lt else if (x > hi) .gt else null;
             try testing.expectEqual(want, n.orderOutside(ty));
+            // The endpoints witness both orderings. Include x itself to
+            // witness equality whenever it lies inside the interval.
+            for (std.enums.values(std.math.CompareOperator)) |op| {
+                const first = std.math.compare(x, op, lo);
+                const fixed = first == std.math.compare(x, op, hi) and first == std.math.compare(x, op, std.math.clamp(x, lo, hi));
+                try testing.expectEqual(if (fixed) @as(?bool, first) else null, n.compareDomain(op, ty));
+            }
         }
     }
 }

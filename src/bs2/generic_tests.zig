@@ -5127,6 +5127,24 @@ test "editing an erased parameter type rekeys its forwarded undefined value" {
     });
 }
 
+test "only a type-guaranteed integer comparison can ignore an undefined local" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u8 {
+        \\    var x: i4 = undefined;
+        \\    _ = &x;
+        \\    if (-8 > x) @compileError("below minimum");
+        \\    const y: u130 = undefined;
+        \\    if (y >= (1 << 130)) @compileError("above maximum");
+        \\    return @intFromBool(
+    ;
+    try tests.checkSource(&s, prefix ++ "x <= 7); }", "start", 1);
+    try testing.expectError(error.Uninitialized, s.compile(prefix ++ "x < 7); }", "start"));
+    try testing.expectError(error.Uninitialized, s.compile(prefix ++ "x +% 1 <= 7); }", "start"));
+    try testing.expectError(error.Uninitialized, s.compile(prefix ++ "y == 0); }", "start"));
+}
+
 test "reading a forwarded undefined comptime argument fails at the comparison" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
