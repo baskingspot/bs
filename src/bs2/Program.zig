@@ -2282,7 +2282,9 @@ pub const Argument = union(enum) {
     inferred_record: RecordType,
     inferred_array: ArrayInfo,
     inferred_pointer: pointer.Info,
+    inferred_packed_pointer: PackedPointer,
 
+    pub const PackedPointer = struct { carrier: Int, child: Int, offset: u16 };
     pub const RecordType = struct { record: *const Record, symbol: []const u8 };
 
     // Keep the declared type and mathematical value without an IR carrier.
@@ -3473,6 +3475,12 @@ pub const Signature = struct {
         }
         sig.aggregate_info[index] = .{ .record = null };
         sig.passing[index] = .value;
+        if (arg == .inferred_packed_pointer) {
+            if (param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
+            sig.passing[index] = .writable;
+            sig.scalars[index] = .{ .integer = arg.inferred_packed_pointer.child };
+            return;
+        }
         if (arg == .inferred_pointer) {
             if (param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
             sig.passing[index] = arg.inferred_pointer.passing();
@@ -3765,7 +3773,7 @@ pub const Signature = struct {
     pub fn runtime(sig: *const Signature, index: usize) bool {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
-            .fixed, .shared_table, .inferred, .inferred_pointer, .inferred_array, .inferred_record => true,
+            .fixed, .shared_table, .inferred, .inferred_pointer, .inferred_packed_pointer, .inferred_array, .inferred_record => true,
             .target_cpu, .type_arg, .record_type, .literal, .float_literal, .value_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_enum, .inline_union, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function => false,
         };
     }

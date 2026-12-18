@@ -277,6 +277,7 @@ pub const Decl = struct {
             .inferred_array => |array| try writeArray(&name.writer, array),
             .inferred_record => |ty| try name.writer.print("R{d}:{s}", .{ ty.symbol.len, ty.symbol }),
             .inferred_pointer => |ptr| try writeType(&name.writer, .{ .pointer = ptr }),
+            .inferred_packed_pointer => |ptr| try name.writer.print("B{d}:{d}:{d};", .{ @backingInt(ptr.carrier), ptr.offset, @backingInt(ptr.child) }),
         };
         d.symbol = name.written();
         d.instance = args;

@@ -95,6 +95,97 @@ test "word comparisons respect the integer range and packed declaration" {
     }
 }
 
+test "packed local aliases share storage while value copies stay fixed" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const P = packed struct { lo: u3, hi: u5 };
+        \\    var p: P = .{ .lo = 5, .hi = 17 };
+        \\    const ptr = &p;
+        \\    const saved = ptr.*;
+        \\    ptr.hi = 6;
+        \\    if (p.hi != 6 or p.lo != 5) return 1;
+        \\    p = @bitCast(@as(u8, 0x63));
+        \\    if (ptr.lo != 3 or saved.hi != 17) return 2;
+        \\    return @bitCast(ptr.*);
+        \\}
+    , "start", 0x63);
+}
+
+test "packed field pointer aliases an initially undefined local" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const P = packed struct { lo: u3, hi: u5 };
+        \\    var p: P = undefined;
+        \\    p.hi = 29;
+        \\    const ptr = &p.hi;
+        \\    p.lo = 6;
+        \\    if (ptr.* != 29) return 1;
+        \\    ptr.* = 9;
+        \\    return @bitCast(p);
+        \\}
+    , "start", 78);
+}
+
+test "generic packed field borrows specialize by offset and mutate the caller" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\noinline fn replace(ptr: anytype, n: u4) u4 {
+        \\    const old = ptr.*;
+        \\    ptr.* = n;
+        \\    return old;
+        \\}
+        \\export fn start() u8 {
+        \\    const P = packed struct { lo: u4, hi: u4 };
+        \\    var p = P{ .lo = 2, .hi = 11 };
+        \\    if (replace(&p.hi, 7) != 11) return 1;
+        \\    if (replace(&p.lo, 5) != 2) return 2;
+        \\    p.hi = replace(&p.lo, 9);
+        \\    return @bitCast(p);
+        \\}
+    , "start", 0x59);
+}
+
+test "a packed backing pointer aliases the local and cannot outlive it" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\    const P = packed struct { lo: u3, hi: u5 };
+        \\    var p = P{ .lo = 2, .hi = 11 };
+        \\    const raw: *u8 = @ptrCast(&p);
+    ;
+    try tests.checkSource(&s, "export fn start() u8 {" ++ body ++
+        \\    raw.* = 0x35;
+        \\    p.hi += 1;
+        \\    return raw.*;
+        \\}
+    , "start", 0x3d);
+    try testing.expectError(error.UnsupportedBody, s.begin("fn leak() *u8 {" ++ body ++
+        \\    return raw;
+        \\}
+        \\export fn start() u8 { return leak().*; }
+    , "start"));
+}
+
+test "nested packed field borrows accumulate bit offsets" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const Pair = packed struct { a: u2, b: u3 };
+        \\    const P = packed struct { x: u1, pair: Pair, y: u2 };
+        \\    var p: P = @bitCast(@as(u8, 0xff));
+        \\    const b = &p.pair.b;
+        \\    b.* = 2;
+        \\    return @bitCast(p);
+        \\}
+    , "start", 0xd7);
+}
+
 test "packed projections use bit widths even when child storage rounds up" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

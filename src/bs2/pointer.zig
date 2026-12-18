@@ -182,8 +182,13 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
                 .alloc_comptime_mut => if (tag != .optional_payload_safe_ptr and tag != .optional_payload_unsafe_ptr)
                     try result.put(arena, ref, {}),
                 .field_ptr => {
-                    const field = zir.extraData(Inst.Field, data[@backingInt(alloc)].pl_node.payload_index).data;
-                    try result.put(arena, field.lhs, {});
+                    // A nested field borrows the root allocation too.
+                    var parent = alloc;
+                    while (tags[@backingInt(parent)] == .field_ptr) {
+                        const field = zir.extraData(Inst.Field, data[@backingInt(parent)].pl_node.payload_index).data;
+                        if ((try result.getOrPut(arena, field.lhs)).found_existing) break;
+                        parent = field.lhs.toIndex() orelse break;
+                    }
                 },
                 else => {},
             }
