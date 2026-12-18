@@ -29,6 +29,71 @@ test "constant subscripts diagnose impossible bounds, including a known empty ar
     try run(&s, prefix ++ "a[3..].len + a[0..0].len + a[1]; }", .{ .exited = 11 });
 }
 
+test "returned slices keep the selected offset and length across nested calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\fn part(comptime T: type, xs: []const T, lo: usize, hi: usize) []const T {
+        \\    return xs[lo..hi];
+        \\}
+        \\inline fn choose(xs: []const u16, n: usize) []const u16 {
+        \\    return if (n == 0) xs[0..0] else part(u16, xs, 1, n);
+        \\}
+        \\fn suffix(xs: []const u16) []const u16 { return xs[1..]; }
+        \\export fn probe(n: usize, i: usize) usize {
+        \\    const xs = [_]u16{ 3, 270, 500, 901 };
+        \\    const view = choose(&xs, n);
+        \\    if (view.len == 0) return choose(&xs, n).len;
+        \\    return part(u16, view, 0, view.len)[i] + suffix(choose(&xs, n)).len * 1000;
+        \\}
+        \\export fn main() usize { return probe(4, 2); }
+    , "main");
+    var frames: [3]ir.Frame = undefined;
+    var scratch: [160]u64 = undefined;
+    var cells: [192]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "probe", &mem);
+    const values = [_]u16{ 270, 500, 901 };
+    const endpoints = [_]u64{ 0, 1, 2, 3, 4, 5, 1 << 32, std.math.maxInt(u64) };
+    for (endpoints) |n| for (endpoints) |i| {
+        mem.reset();
+        const result = graph.execute(&.{ n, i }, &frames, &scratch, .{ .blocks = 32 }, &mem);
+        if (n < 2) {
+            try testing.expectEqual(0, try result);
+        } else if (n > 4 or i >= n - 1) {
+            try testing.expectError(error.OutOfBounds, result);
+        } else try testing.expectEqual(values[i] + (n - 2) * 1000, try result);
+    };
+}
+
+test "returned mutable views alias their source and cannot restore write access" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const main =
+        \\export fn main() u8 {
+        \\    var xs = [_]u8{ 1, 2, 3 };
+        \\    const view = tail(u8, &xs);
+        \\    view[0] = 42;
+        \\    return xs[1];
+        \\}
+    ;
+    try tests.checkSource(&s, "fn tail(comptime T: type, x: []T) []T { return x[1..]; }" ++ main, "main", 42);
+    try testing.expectError(error.TypeMismatch, s.begin("fn tail(comptime T: type, x: []const T) []T { return x[1..]; }" ++ main, "main"));
+}
+
+test "slice results invalidate callers on a stride change and cannot outlive local storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const main = "export fn main() usize { return get()[1]; }";
+    try tests.checkSource(&s, "fn get() []const u8 { return \"12\"; }" ++ main, "main", '2');
+    try tests.checkSource(&s, "const xs = [_]u16{11, 502}; fn get() []const u16 { return &xs; }" ++ main, "main", 502);
+    try testing.expectEqual(0, s.committed.?.reused);
+    try testing.expectError(error.TypeMismatch, s.begin("fn get() []const u16 { return \"12\"; }" ++ main, "main"));
+    const f = "fn id(xs: []const u8) []const u8 { return xs; }";
+    try testing.expectError(error.UnsupportedBody, s.begin(f ++ "fn get() []const u8 { const xs = [_]u8{3, 4, 5}; return id(xs[1..]); }" ++ main, "main"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("export fn get() []const u8 { return \"12\"; }" ++ main, "main"));
+}
+
 test "slice replay checks both full-width bounds, the offset and the length passed to a call" {
     var s = Session.init(gpa);
     defer s.deinit();

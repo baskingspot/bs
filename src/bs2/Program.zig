@@ -515,6 +515,7 @@ fn errorSet(p: *const Program, ref: Inst.Ref) !?ErrorSet {
 pub const Result = union(enum) {
     scalar: Scalar,
     record: *const Record,
+    slice: struct { elem: Element, writable: bool },
     plain_void,
     error_void: ?ErrorSet,
     error_scalar: struct { payload: Scalar, errors: ?ErrorSet },
@@ -535,6 +536,7 @@ pub const Result = union(enum) {
         if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
         if (a == .scalar) return std.meta.eql(a.scalar, b.scalar);
         if (a == .record) return a.record.same(b.record);
+        if (a == .slice) return a.slice.writable == b.slice.writable and a.slice.elem.same(b.slice.elem);
         if (a == .error_scalar and !std.meta.eql(a.error_scalar.payload, b.error_scalar.payload)) return false;
         const x = a.errors() orelse return b.errors() == null;
         const y = b.errors() orelse return false;
@@ -543,6 +545,17 @@ pub const Result = union(enum) {
 
     pub fn wideOptional(r: Result) bool {
         return r == .scalar and r.scalar == .optional and r.scalar.optional.scalar().storage() == .qword;
+    }
+
+    // Private calls take a final pointer to caller-owned storage for
+    // the part of the result that cannot fit in the return register.
+    pub fn indirectLayout(r: Result) ?Layout {
+        if (r.wideOptional()) return .{ .size = 1, .alignment = 1 };
+        return switch (r) {
+            .record => |record| record.layout,
+            .slice => .{ .size = 8, .alignment = 8 }, // length
+            else => null,
+        };
     }
 
     fn errorScalar(payload: Scalar, set: ?ErrorSet) !Result {
@@ -554,8 +567,8 @@ pub const Result = union(enum) {
         return switch (r) {
             .plain_void, .error_void => .byte,
             .scalar => |ty| ty.storage(),
-            // Private record calls return the address supplied by the caller.
-            .record => .qword,
+            // Records return the caller's address, slices the borrowed pointer.
+            .record, .slice => .qword,
             // Private convention: low status byte, then the raw payload bits.
             .error_scalar => .qword,
         };
@@ -791,10 +804,8 @@ pub const Signature = struct {
         sig.passing[index] = .value;
         if (param.ty == .slice) {
             if (param.is_comptime or arg != .fixed or slots + 2 > ir.max_arguments) return error.UnsupportedSignature;
-            const elem = if (param.ty.slice.parameter) |i| sig.instance[i] else Argument{ .type_arg = .{ .ref = .u8_type } };
-            if (elem != .type_arg or elem.type_arg != .ref) return error.UnsupportedSignature;
             sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
-            sig.scalars[index] = .{ .integer = try intType(elem.type_arg.ref) };
+            sig.scalars[index] = try sig.sliceElement(param.ty.slice.parameter);
             return;
         }
         if (sig.runtime(index) and slots == ir.max_arguments) return error.UnsupportedSignature;
@@ -818,8 +829,22 @@ pub const Signature = struct {
         };
     }
 
+    fn sliceElement(sig: *const Signature, parameter_index: ?usize) !Scalar {
+        const elem = if (parameter_index) |i| sig.instance[i] else Argument{ .type_arg = .{ .ref = .u8_type } };
+        if (elem != .type_arg or elem.type_arg != .ref) return error.UnsupportedSignature;
+        return .{ .integer = try intType(elem.type_arg.ref) };
+    }
+
     pub fn specializeResult(sig: *Signature, p: *const Program, spec: generic.Signature) !void {
         const set = try p.errorSet(spec.error_set);
+        if (spec.result == .slice) {
+            if (spec.wrapper != .plain) return error.UnsupportedSignature;
+            sig.result = .{ .slice = .{
+                .elem = .{ .scalar = try sig.sliceElement(spec.result.slice.parameter) },
+                .writable = spec.result.slice.writable,
+            } };
+            return;
+        }
         if (sig.isVoid(spec.result)) {
             sig.result = switch (spec.wrapper) {
                 .plain => .plain_void,
@@ -979,6 +1004,9 @@ pub fn functionInfo(p: *const Program, decl: Decl, instance: []const Argument, i
     } else if (body.len == 2 and result_ref == body[0].toRef() and p.tag(body[0]) == .decl_val) blk: {
         if (decl.linkage != .normal or info.inferred_error_set or info.ret_ty_is_generic) return error.UnsupportedSignature;
         break :blk .{ .record = try p.recordType(body[0]) orelse return error.UnsupportedSignature };
+    } else if (try pointer.decode(&p.zir, result_ref)) |ptr| blk: {
+        if (decl.linkage != .normal or info.inferred_error_set or info.ret_ty_is_generic or !ptr.passing.isSlice()) return error.UnsupportedSignature;
+        break :blk .{ .slice = .{ .elem = try p.element(ptr.elem), .writable = ptr.passing == .mutable_slice } };
     } else if (try error_flow.returnType(p.zir, info)) |ty| blk: {
         if (decl.linkage != .normal) return error.UnsupportedSignature;
         const set = try p.errorSet(ty.error_set);

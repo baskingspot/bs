@@ -36,7 +36,8 @@ pub const Pointer = struct {
 pub const Type = struct { passing: Passing, elem: Inst.Ref };
 
 pub fn decode(zir: *const Zir, ref: Inst.Ref) !?Type {
-    const i = @backingInt(ref.toIndex() orelse return null);
+    if (ref == .slice_const_u8_type) return .{ .passing = .slice, .elem = .u8_type };
+    const i = @backingInt(ref.toIndexAllowNone() orelse return null);
     if (zir.instructions.items(.tag)[i] != .ptr_type) return null;
     const ptr = zir.instructions.items(.data)[i].ptr_type;
     var flags = ptr.flags;
