@@ -4,32 +4,39 @@
 const std = @import("std");
 const testing = std.testing;
 
-pub const Rel32 = struct {
+pub const TextReloc = struct {
     target: []const u8,
-    /// First byte of the displacement, relative to the start of the atom.
-    /// Both kinds are relative to the end of the instruction.
+    /// First byte of the patch, relative to the start of the atom.
     offset: usize,
     /// Immediate bytes following a RIP-relative displacement.
     trailing: u3,
     /// Byte within the target data atom. Calls always target the entry.
     target_offset: u32,
-    kind: enum { call, data },
+    /// Calls and RIP-relative loads count from the next instruction.
+    /// Only imported text uses absolute addresses, always for data.
+    kind: enum { call, data, abs32s, abs64 },
 
-    pub fn call(target: []const u8, offset: usize) Rel32 {
+    pub fn absolute(ref: TextReloc) bool {
+        return ref.kind == .abs32s or ref.kind == .abs64;
+    }
+
+    pub fn call(target: []const u8, offset: usize) TextReloc {
         return .{ .kind = .call, .target = target, .offset = offset, .trailing = 0, .target_offset = 0 };
     }
 
-    pub fn data(target: []const u8, offset: usize, target_offset: u32, trailing: u3) Rel32 {
+    pub fn data(target: []const u8, offset: usize, target_offset: u32, trailing: u3) TextReloc {
         return .{ .kind = .data, .target = target, .offset = offset, .target_offset = target_offset, .trailing = trailing };
     }
 };
 
-/// An absolute 64-bit address in initialized data. Offsets are byte offsets
-/// within the source and target atoms, respectively.
+/// An absolute address, or a signed 32-bit displacement from the field.
+/// For PC32 the target is the first span of an intact text section and
+/// target_offset is the RELA addend, including any jump-table slot bias.
 pub const Pointer = struct {
     offset: usize,
     target: []const u8,
     target_offset: u32,
+    encoding: enum { abs64, pc32 },
 };
 
 pub const Data = struct {
@@ -64,9 +71,10 @@ pub const Data = struct {
             !std.math.isPowerOfTwo(d.alignment)) return error.InvalidAtom;
         var end: usize = 0;
         for (d.pointers) |p| {
-            if (p.offset < end or p.offset > d.bytes.len or d.bytes.len - p.offset < 8 or
+            const width: usize = if (p.encoding == .pc32) 4 else 8;
+            if (p.offset < end or p.offset > d.bytes.len or d.bytes.len - p.offset < width or
                 !validName(p.target)) return error.InvalidAtom;
-            end = p.offset + 8;
+            end = p.offset + width;
         }
     }
 };
@@ -81,8 +89,8 @@ pub const Atom = struct {
 
     name: []const u8,
     code: []const u8,
-    /// Calls and RIP-relative data references in displacement order.
-    calls: []const Rel32,
+    /// Calls and data references in patch order.
+    calls: []const TextReloc,
     file: []const u8,
     line: u32,
     /// Changes after the entry row, relative to the atom's start and line.
@@ -104,8 +112,9 @@ pub const Atom = struct {
         }
         var end: usize = 0;
         for (a.calls) |call| {
-            if (call.kind == .call and (call.target_offset != 0 or call.trailing != 0)) return error.InvalidCall;
-            const width = 4 + @as(usize, call.trailing);
+            if (call.kind == .call and call.target_offset != 0) return error.InvalidCall;
+            if (call.kind != .data and call.trailing != 0) return error.InvalidCall;
+            const width: usize = if (call.kind == .abs64) 8 else 4 + @as(usize, call.trailing);
             if (call.offset < end or call.offset > a.code.len or a.code.len - call.offset < width) return error.InvalidCall;
             end = call.offset + width;
         }
@@ -139,7 +148,7 @@ test "absolute addresses occupy eight disjoint file bytes each" {
     const offsets = [_]usize{ 0, 1, 7, 8, 9, 10, std.math.maxInt(usize) };
     for (offsets) |i| for (offsets) |j| {
         const d: Data = .initialized("p", .rodata, &@as([17]u8, @splat(0)), 1, &.{
-            .{ .offset = i, .target = "g", .target_offset = 0 }, .{ .offset = j, .target = "p", .target_offset = 0 },
+            .{ .offset = i, .target = "g", .encoding = .abs64, .target_offset = 0 }, .{ .offset = j, .target = "p", .encoding = .abs64, .target_offset = 0 },
         });
         if (i <= 1 and j >= i + 8 and j <= 9) try d.validate() else try testing.expectError(error.InvalidAtom, d.validate());
     };

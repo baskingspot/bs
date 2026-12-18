@@ -70,6 +70,7 @@ pub fn resolve(gpa: Allocator, initial: []const atom.Atom, objects: []const Inpu
     try r.atoms.appendSlice(r.out, initial);
     for (objects) |obj| try r.include(obj, null);
     for (initial) |a| for (a.calls) |call| {
+        if (call.absolute()) return error.UnsupportedRelocation;
         if (call.kind == .call) try r.demand(call.target);
     };
     for (r.pending.items) |p| try r.demand(p.target.*);
@@ -172,9 +173,14 @@ const Resolver = struct {
                 if (r.symbols.get(f.name)) |sym| if (sym == .comdat) continue;
                 try r.define(f.name, .comdat);
             } else if (!f.private) try r.define(f.name, .code);
+            if (reader.text_offsets) {
+                // For text, the section index names the first contiguous span.
+                const slot = try sections.getOrPut(r.gpa, f.section);
+                if (!slot.found_existing) slot.value_ptr.* = r.atoms.items.len;
+            }
             var relaxed: ?[]u8 = null;
             var calls = f.calls;
-            const refs = try r.out.alloc(atom.Rel32, calls.entries.len);
+            const refs = try r.out.alloc(atom.TextReloc, calls.entries.len);
             var count: usize = 0;
             for (f.calls.entries) |rel| {
                 const call = calls.next().?;
@@ -196,7 +202,11 @@ const Resolver = struct {
                 const ref = &refs[count];
                 count += 1;
                 ref.* = .{
-                    .kind = if (call.section == null) .call else .data,
+                    .kind = switch (rel.info.type) {
+                        @backingInt(std.elf.R_X86_64.@"32S") => .abs32s,
+                        @backingInt(std.elf.R_X86_64.@"64") => .abs64,
+                        else => if (call.section == null) .call else .data,
+                    },
                     .target = call.target,
                     .offset = call.offset,
                     .trailing = call.trailing,
@@ -240,8 +250,17 @@ const Resolver = struct {
             r.data.items[index].pointers = refs;
             for (entries, refs) |rel, *ref| {
                 const sym = reader.symbols[rel.info.sym];
-                if (try reader.helperPointer(rel)) |helper| {
+                if (rel.info.type == @backingInt(std.elf.R_X86_64.PC32)) {
+                    const base = sections.get(sym.shndx) orelse return error.UnsupportedRelocation;
                     ref.* = .{
+                        .offset = rel.offset,
+                        .target = r.atoms.items[base].name,
+                        .target_offset = @intCast(rel.addend),
+                        .encoding = .pc32,
+                    };
+                } else if (try reader.textPointer(rel, !reader.sections[s.info].flags.shf.WRITE)) |helper| {
+                    ref.* = .{
+                        .encoding = .abs64,
                         .offset = rel.offset,
                         .target = if (helper.owner.info.bind == .LOCAL) try r.privateName(first, helper.owner.shndx) else std.mem.sliceTo(reader.strings[helper.owner.name..], 0),
                         .target_offset = helper.offset,
@@ -249,12 +268,13 @@ const Resolver = struct {
                 } else if (sym.shndx != std.elf.SHN_UNDEF and sym.info.type != .FUNC) {
                     const dest = try r.sectionIndex(&reader, &sections, sym.shndx);
                     ref.* = .{
+                        .encoding = .abs64,
                         .offset = rel.offset,
                         .target = r.data.items[dest].name,
                         .target_offset = @intCast(@as(i128, sym.value) + rel.addend),
                     };
                 } else {
-                    ref.* = .{ .offset = rel.offset, .target = std.mem.sliceTo(reader.strings[sym.name..], 0), .target_offset = 0 };
+                    ref.* = .{ .offset = rel.offset, .target = std.mem.sliceTo(reader.strings[sym.name..], 0), .encoding = .abs64, .target_offset = 0 };
                     if (sym.shndx != std.elf.SHN_UNDEF) continue;
                     try r.pending.append(r.gpa, .{
                         .symbol = rel.info.sym,
@@ -459,7 +479,7 @@ test "both callers bind to the first selected weak COMDAT function" {
     defer result.deinit();
     try testing.expectEqual(5, result.atoms.len);
     try testing.expectEqualSlices(u8, "\xcc", result.atoms[2].code);
-    for (result.atoms[3..]) |caller| try testing.expectEqualDeep(atom.Rel32.call("t", 2), caller.calls[0]);
+    for (result.atoms[3..]) |caller| try testing.expectEqualDeep(atom.TextReloc.call("t", 2), caller.calls[0]);
 
     const strong = fixture('t', 's', 'a');
     const s: Input = .{ .name = "strong.o", .bytes = &strong };
@@ -511,7 +531,7 @@ test "only the selected COMDAT's RELA demands an archive provider" {
     defer result.deinit();
     try testing.expectEqual(5, result.atoms.len);
     try testing.expectEqualStrings("t", result.atoms[1].name);
-    try testing.expectEqualDeep(atom.Rel32.call("x", 2), result.atoms[1].calls[0]);
+    try testing.expectEqualDeep(atom.TextReloc.call("x", 2), result.atoms[1].calls[0]);
     try testing.expectEqualStrings("x", result.atoms[3].name);
 
     // Wrong target, missing SHF_GROUP, empty table or unsupported patch.
@@ -553,8 +573,8 @@ test "split text relocations call a private section which calls a global" {
     defer result.deinit();
     try testing.expectEqual(2, result.atoms.len);
     const helper = result.atoms[0];
-    try testing.expectEqualDeep(atom.Rel32.call("a", 2), helper.calls[0]);
-    try testing.expectEqualDeep(atom.Rel32.call(helper.name, 2), result.atoms[1].calls[0]);
+    try testing.expectEqualDeep(atom.TextReloc.call("a", 2), helper.calls[0]);
+    try testing.expectEqualDeep(atom.TextReloc.call(helper.name, 2), result.atoms[1].calls[0]);
     for ([_][2]usize{
         .{ 628, 1 }, // duplicate relocation table
         .{ 656, 7 }, // orphan patch in the helper
@@ -605,7 +625,7 @@ test "private helpers do not provide archive symbols but their calls pull member
     for (result.atoms, "ab", "ba") |f, name, target| {
         try testing.expectEqualStrings(&.{name}, f.name);
         try testing.expectEqualStrings("\xc3\x90\xe8\x00\x00\x00\x00\xc3", f.code);
-        try testing.expectEqualDeep(atom.Rel32.call(&.{target}, 3), f.calls[0]);
+        try testing.expectEqualDeep(atom.TextReloc.call(&.{target}, 3), f.calls[0]);
     }
 }
 
@@ -628,7 +648,7 @@ fn checkResolution(gpa: Allocator) !void {
     try testing.expectEqualStrings("early.o", result.atoms[4].file);
     try testing.expect(result.atoms[1].code.ptr == main[65..].ptr);
     try testing.expect(result.atoms[1].calls[0].target.ptr == main[77..].ptr);
-    try testing.expectEqualDeep(atom.Rel32.call("c", 2), result.atoms[1].calls[0]);
+    try testing.expectEqualDeep(atom.TextReloc.call("c", 2), result.atoms[1].calls[0]);
 }
 
 test "whole members, backward dependencies, first provider, cycles and allocation failures" {
@@ -796,8 +816,8 @@ fn checkPointers(gpa: Allocator) !void {
     try testing.expectEqual(4, result.atoms.len);
     try testing.expectEqual(2, result.data.len);
     try testing.expectEqualDeep(@as([]const atom.Pointer, &.{
-        .{ .target = "c", .offset = 0, .target_offset = 0 },
-        .{ .target = result.data[1].name, .offset = 8, .target_offset = 1 },
+        .{ .target = "c", .offset = 0, .encoding = .abs64, .target_offset = 0 },
+        .{ .target = result.data[1].name, .offset = 8, .encoding = .abs64, .target_offset = 1 },
     }), result.data[0].pointers);
 }
 
@@ -829,12 +849,24 @@ test "section and function pointers keep same-named helpers private to each obje
         try testing.expectEqual(2, result.data.len);
         for (result.data, "de") |d, name| {
             try testing.expectEqualDeep(@as([]const atom.Pointer, &.{
-                .{ .target = &.{name}, .offset = 0, .target_offset = 6 },
-                .{ .target = &.{name}, .offset = 8, .target_offset = 6 },
+                .{ .target = &.{name}, .offset = 0, .encoding = .abs64, .target_offset = 6 },
+                .{ .target = &.{name}, .offset = 8, .encoding = .abs64, .target_offset = 6 },
             }), d.pointers);
         }
     }
-    for ([_]u8{ 5, 7, 8 }) |at| {
+    // A read-only absolute table may target byte 7 inside the helper,
+    // but not the padding before it or the byte past its end.
+    a[656] = 7;
+    {
+        var labels = try resolve(testing.allocator, &.{}, inputs[0..1], &.{}, "d");
+        defer labels.deinit();
+        try testing.expectEqual(7, labels.data[0].pointers[1].target_offset);
+        var writable = a;
+        writable[528] = 3;
+        @memcpy(writable[592..600], ".data\x00\x00\x00");
+        try testing.expectError(error.UnsupportedRelocation, elf_object.Reader.init(&writable));
+    }
+    for ([_]u8{ 5, 8 }) |at| {
         a[656] = at;
         try testing.expectError(error.UnsupportedRelocation, elf_object.Reader.init(&a));
     }
@@ -858,6 +890,74 @@ test "section and function pointers keep same-named helpers private to each obje
     }
 }
 
+test "both table encodings select the second private function section" {
+    var b = pointers() ++ @as([7 * 64]u8, @splat(0));
+    // Move the headers to make room for section 6, the second half of text.
+    b[296] = 4;
+    @memcpy(b[664..1048], b[200..584]);
+    @memcpy(b[1048..1112], b[264..328]);
+    std.mem.writeInt(u64, b[40..48], 664, .little);
+    b[60] = 7;
+    b[1072] = 68;
+    b[108] = 3; // section symbol
+    b[110] = 6;
+    b[132] = 2; // local d
+    b[134] = 1;
+    b[144] = 4;
+    b[156] = 2; // local p
+    b[158] = 6;
+    b[168] = 4;
+    b[624] = 2; // PC32
+    b[632] = 1;
+    b[652] = 1; // absolute
+    std.mem.writeInt(i64, b[656..664], 3, .little);
+    const main: atom.Atom = .{ .name = "m", .file = "m.zig", .line = 1, .code = "\xc3", .calls = &.{} };
+    var result = try resolve(testing.allocator, &.{main}, &.{.{ .name = "split.o", .bytes = &b }}, &.{}, "m");
+    defer result.deinit();
+    const target = result.atoms[2];
+    try testing.expectEqualSlices(u8, b[68..72], target.code);
+    try testing.expectEqualDeep(@as([]const atom.Pointer, &.{
+        .{ .offset = 0, .target = target.name, .encoding = .pc32, .target_offset = 1 },
+        .{ .offset = 8, .target = target.name, .encoding = .abs64, .target_offset = 3 },
+    }), result.data[0].pointers);
+}
+
+test "adjacent PC32 slots keep the text base and the full RELA addend" {
+    var b = pointers();
+    b[108] = 3; // local .text section
+    b[110] = 1;
+    b[132] = 0x12; // global d
+    b[134] = 1;
+    b[144] = 1;
+    b[156] = 0x12; // global p follows three bytes of padding
+    b[158] = 1;
+    b[160] = 4;
+    b[168] = 4;
+    b[624] = 2;
+    b[632] = 5;
+    b[640] = 4;
+    b[648] = 2;
+    b[652] = 1;
+    std.mem.writeInt(i64, b[656..664], 11, .little); // case at byte 7, slot at +4
+    const inputs = [_]Input{.{ .name = "switch.o", .bytes = &b }};
+    var result = try resolve(testing.allocator, &.{}, &inputs, &.{}, "d");
+    defer result.deinit();
+    try testing.expectEqualSlices(u8, b[64..68], result.atoms[0].code);
+    try testing.expectEqualSlices(u8, b[68..72], result.atoms[1].code);
+    const slots = result.data[0].pointers;
+    try testing.expectEqual(2, slots.len);
+    for (slots, [_]u32{ 5, 11 }) |slot, addend| {
+        try testing.expectEqual(.pc32, slot.encoding);
+        try testing.expectEqualStrings("d", slot.target);
+        try testing.expectEqual(addend, slot.target_offset);
+    }
+    for ([_][2]usize{ .{ 640, 3 }, .{ 640, 13 }, .{ 656, 12 }, .{ 110, 5 }, .{ 652, 2 } }) |change| {
+        var bad = b;
+        bad[change[0]] = @intCast(change[1]);
+        try testing.expectError(error.UnsupportedRelocation, elf_object.Reader.init(&bad));
+    }
+}
+
 test "section and local object pointers can refer back to their own storage" {
     var b = pointers();
     b[108] = 3; // SECTION + 15
@@ -874,8 +974,8 @@ test "section and local object pointers can refer back to their own storage" {
     try testing.expectEqual(1, result.data.len);
     const d = result.data[0];
     try testing.expectEqualDeep(@as([]const atom.Pointer, &.{
-        .{ .target = d.name, .offset = 0, .target_offset = 15 },
-        .{ .target = d.name, .offset = 8, .target_offset = 0 },
+        .{ .target = d.name, .offset = 0, .encoding = .abs64, .target_offset = 15 },
+        .{ .target = d.name, .offset = 8, .encoding = .abs64, .target_offset = 0 },
     }), d.pointers);
     b[632] = 16;
     try testing.expectError(error.UnsupportedRelocation, elf_object.Reader.init(&b));
@@ -922,7 +1022,7 @@ fn checkExternal(gpa: Allocator) !void {
     const load = result.atoms[1];
     try testing.expectEqualStrings("\x4c\x8d\x0d....", load.code);
     try testing.expectEqual(0x8b, lib[8 + 60 + 608 + 60 + 66]);
-    try testing.expectEqualDeep(atom.Rel32.data(d.name, 3, 4, 0), load.calls[0]);
+    try testing.expectEqualDeep(atom.TextReloc.data(d.name, 3, 4, 0), load.calls[0]);
 }
 
 test "PIC load pulls an earlier data-only BSS member without touching the archive" {
@@ -1010,7 +1110,7 @@ fn checkConstants(gpa: Allocator) !void {
         try testing.expectEqual(8, d.alignment);
         try testing.expectEqual(expected, d.bytes[4]);
         const ref = result.atoms[i].calls[0];
-        try testing.expectEqualDeep(atom.Rel32.data(d.name, 2, 4, 0), ref);
+        try testing.expectEqualDeep(atom.TextReloc.data(d.name, 2, 4, 0), ref);
     }
 }
 
@@ -1064,7 +1164,26 @@ test "two RIP loads share a constant pool with local NOTYPE labels" {
     }
 }
 
-test "reject absolute, PLT, call-to-data, out-of-range and rodata patches" {
+test "absolute indexed data addresses use the symbol plus addend, not the next PC" {
+    var b = constantFixture('a', 'b', 42);
+    @memcpy(b[65..72], "\x8b\x04\x85...."); // mov table(,%rax,4), %eax
+    b[176] = 4;
+    b[184] = 11; // R_X86_64_32S
+    b[192] = 3;
+    const inputs = [_]Input{.{ .name = "index.o", .bytes = &b }};
+    var result = try resolve(testing.allocator, &.{}, &inputs, &.{}, "b");
+    defer result.deinit();
+    const ref = result.atoms[1].calls[0];
+    try testing.expectEqual(.abs32s, ref.kind);
+    try testing.expectEqual(3, ref.offset);
+    try testing.expectEqual(3, ref.target_offset);
+    try testing.expectEqualStrings(result.data[0].name, ref.target);
+    try testing.expectError(error.UnsupportedRelocation, resolve(testing.allocator, result.atoms, &.{}, &.{}, "b"));
+    b[192] = 8;
+    try testing.expectError(error.UnsupportedRelocation, elf_object.Reader.init(&b));
+}
+
+test "reject overwide absolute, PLT, call-to-data, out-of-range and rodata patches" {
     for ([_][2]usize{ .{ 184, 1 }, .{ 184, 4 }, .{ 66, 0xe8 }, .{ 192, 4 }, .{ 500, 5 } }) |change| {
         var b = constantFixture('a', 'b', 42);
         b[change[0]] = @intCast(change[1]);
@@ -1098,7 +1217,7 @@ test "archive member stores an immediate in object-local data or NOBITS" {
             try testing.expectEqual(0, d.bytes.len);
             try testing.expectEqual(1 << 24, d.bss_size);
         } else try testing.expectEqual(42, d.bytes[4]);
-        try testing.expectEqualDeep(atom.Rel32.data(d.name, 2, 0, 1), result.atoms[1].calls[0]);
+        try testing.expectEqualDeep(atom.TextReloc.data(d.name, 2, 0, 1), result.atoms[1].calls[0]);
 
         b[500] = 5;
         try testing.expectError(error.UnsupportedRelocation, elf_object.Reader.init(&b));

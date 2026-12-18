@@ -2,9 +2,9 @@
 //! borrow the caller's immutable bytes. One sorted RELA table per text section.
 //! Either one section with ordered locals and globals or one per function.
 //! E8 calls and E9 tail jumps (PLT32 or PC32, addend -4), PC32 data
-//! references and relaxable GOT loads.
-//! Sorted R_X86_64_64 tables patch initialized data with section-relative
-//! addresses or named globals. ELF symbols do not describe C signatures. No allocation.
+//! references, relaxable GOT loads and absolute 32S/64 data addresses.
+//! Sorted data patches are absolute addresses or PC32 offsets to local text.
+//! ELF symbols do not describe C signatures. No allocation.
 
 const std = @import("std");
 const elf = std.elf;
@@ -15,7 +15,7 @@ const testing = std.testing;
 pub const Function = struct { name: []const u8, code: []const u8, calls: Calls, private: bool, section: u16, comdat: bool };
 pub const Call = struct {
     target: []const u8,
-    /// First byte of the rel32 displacement, relative to Function.code.
+    /// First byte of the patch, relative to Function.code.
     offset: usize,
     /// Null for calls, SHN_UNDEF for external data, otherwise a local section.
     section: ?u16,
@@ -45,12 +45,13 @@ pub const Calls = struct {
         const sym = c.symbols[rel.info.sym];
         const before = c.code[0 .. rel.offset - c.base];
         if (dataTarget(sym, before)) {
-            const trailing = immediateSize(before);
+            const kind: elf.R_X86_64 = @fromBackingInt(rel.info.type);
+            const trailing = if (absolute(kind)) 0 else immediateSize(before);
             return .{
                 .target = if (sym.shndx == elf.SHN_UNDEF) mem.sliceTo(c.strings[sym.name..], 0) else "",
                 .offset = rel.offset - c.base,
                 .section = sym.shndx,
-                .relax_mov = rel.info.type != @backingInt(elf.R_X86_64.PC32),
+                .relax_mov = kind == .REX_GOTPCRELX or kind == .GOTPCREL,
                 .target_offset = @intCast(dataOffset(sym, rel, trailing)),
                 .trailing = trailing,
             };
@@ -93,8 +94,13 @@ fn immediateSize(before: []const u8) u3 {
     };
 }
 
+fn absolute(kind: elf.R_X86_64) bool {
+    return kind == .@"32S" or kind == .@"64";
+}
+
 fn dataOffset(sym: Elf.Sym, rel: Elf.Rela, trailing: u3) i128 {
-    return @as(i128, sym.value) + rel.addend + 4 + trailing;
+    const at = @as(i128, sym.value) + rel.addend;
+    return if (absolute(@fromBackingInt(rel.info.type))) at else at + 4 + trailing;
 }
 
 fn symbolTable(bytes: []const u8, sections: []align(1) const Elf.Shdr, sym: Elf.Shdr) Error!struct { []align(1) const Elf.Sym, []const u8 } {
@@ -141,6 +147,7 @@ pub const Reader = struct {
     helpers: ?[]align(1) const Elf.Sym,
     signature: ?usize,
     split: bool,
+    text_offsets: bool,
     adjacent_relas: bool,
     relocated: u32,
     relas: []align(1) const Elf.Rela,
@@ -257,6 +264,7 @@ pub const Reader = struct {
             .strings = strings,
             .signature = if (group) |g| g.info else null,
             .split = text_count > 1 or group != null,
+            .text_offsets = false,
             .adjacent_relas = adjacent_relas,
             .relocated = 0,
             .relas = &.{},
@@ -278,12 +286,28 @@ pub const Reader = struct {
             const size = sections[s.info].size;
             var end: u64 = 0;
             for (entries) |rel| {
-                if (rel.info.type != @backingInt(elf.R_X86_64.@"64") or rel.offset < end or
-                    rel.offset > size or size - rel.offset < 8) return error.UnsupportedRelocation;
-                end = rel.offset + 8;
+                const width: u64 = switch (rel.info.type) {
+                    @backingInt(elf.R_X86_64.@"64") => 8,
+                    @backingInt(elf.R_X86_64.PC32) => 4,
+                    else => return error.UnsupportedRelocation,
+                };
+                if (rel.offset < end or rel.offset > size or size - rel.offset < width) return error.UnsupportedRelocation;
+                end = rel.offset + width;
                 if (rel.info.sym == 0 or rel.info.sym >= symbols.len) return error.InvalidObject;
                 const target = symbols[rel.info.sym];
-                if (try reader.helperPointer(rel) != null) continue;
+                if (width == 4) {
+                    if (target.info.bind != .LOCAL or target.info.type != .SECTION or target.value != 0 or
+                        target.shndx == elf.SHN_UNDEF or target.shndx >= sections.len) return error.UnsupportedRelocation;
+                    const text = sections[target.shndx];
+                    // A jump table adds the slot distance from the table base
+                    // to the label offset. That distance is at most rel.offset.
+                    if (!text.flags.shf.ALLOC or !text.flags.shf.EXECINSTR or text.flags.shf.GROUP or text.size == 0 or
+                        rel.addend < 0 or rel.addend > std.math.maxInt(u32) or
+                        @as(i128, rel.addend) - rel.offset >= text.size) return error.UnsupportedRelocation;
+                    reader.text_offsets = true;
+                    continue;
+                }
+                if (try reader.textPointer(rel, !sections[s.info].flags.shf.WRITE) != null) continue;
                 if (target.shndx == elf.SHN_UNDEF or target.info.type == .FUNC) {
                     if (target.info.bind != .GLOBAL) return error.UnsupportedRelocation;
                     switch (target.info.type) {
@@ -305,6 +329,9 @@ pub const Reader = struct {
             try reader.checkSplit(text_count, rela_count);
             return reader;
         }
+        // Section-relative labels require takeSpan to retain the padding
+        // between functions even if there are no local helpers.
+        if (reader.text_offsets) reader.helpers = &.{};
         for (symbols, 0..) |fun, i| {
             if (fun.info.type == .FUNC and fun.info.bind == .LOCAL and fun.shndx != elf.SHN_UNDEF) {
                 reader.helpers = symbols[i..];
@@ -315,6 +342,7 @@ pub const Reader = struct {
             // Reject orphan patches even when a consumer stops at its first match.
             var check = reader;
             while (try check.next()) |_| {}
+            if (reader.text_offsets and check.previous_end == 0) return error.UnsupportedRelocation;
         }
         return reader;
     }
@@ -426,9 +454,9 @@ pub const Reader = struct {
         return mem.bytesAsSlice(Elf.Rela, r.bytes[s.offset..][0..s.size]);
     }
 
-    /// clang names the text section plus an addend instead of the helper.
-    /// Only an exact function entry is valid. takeSpan checks the partition.
-    pub fn helperPointer(r: *const Reader, rel: Elf.Rela) Error!?struct { owner: Elf.Sym, offset: u32 } {
+    /// Read-only switch tables name labels inside functions via SECTION+A.
+    /// Calls and FUNC references still require an exact helper entry.
+    pub fn textPointer(r: *const Reader, rel: Elf.Rela, allow_labels: bool) Error!?struct { owner: Elf.Sym, offset: u32 } {
         const sym = r.symbols[rel.info.sym];
         if (sym.info.bind != .LOCAL or sym.shndx == elf.SHN_UNDEF) return null;
         const at: u64 = switch (sym.info.type) {
@@ -444,6 +472,13 @@ pub const Reader = struct {
         var owner: ?Elf.Sym = null;
         for (r.symbols) |f| {
             if (f.shndx != sym.shndx or f.info.type != .FUNC or f.value > at) continue;
+            if (allow_labels and sym.info.type == .SECTION and at - f.value < f.size) {
+                if (f.info.bind == .GLOBAL) return .{
+                    .owner = f,
+                    .offset = std.math.cast(u32, at - f.value) orelse return error.UnsupportedRelocation,
+                };
+                if (f.info.bind == .LOCAL) found = true;
+            }
             if (f.info.bind == .LOCAL and f.value == at) found = true;
             if (f.info.bind == .GLOBAL or (f.info.bind == .LOCAL and f.value == 0 and owner == null)) owner = f;
         }
@@ -502,23 +537,24 @@ pub const Reader = struct {
         var end = sym.value;
         for (r.relas) |rel| {
             if (rel.offset >= r.previous_end) break;
-            if (rel.offset <= end or r.previous_end - rel.offset < 4) return error.UnsupportedRelocation;
             const kind: elf.R_X86_64 = @fromBackingInt(rel.info.type);
+            const width: u64 = if (kind == .@"64") 8 else 4;
+            if (rel.offset <= end or r.previous_end - rel.offset < width) return error.UnsupportedRelocation;
             const got = kind == .REX_GOTPCRELX or kind == .GOTPCREL;
-            if (kind != .PLT32 and kind != .PC32 and !got) return error.UnsupportedRelocation;
+            if (kind != .PLT32 and kind != .PC32 and !got and !absolute(kind)) return error.UnsupportedRelocation;
             if (rel.info.sym == 0 or rel.info.sym >= r.symbols.len) return error.InvalidObject;
             const target = r.symbols[rel.info.sym];
             const gap = rel.offset - end;
-            end = rel.offset + 4;
+            end = rel.offset + width;
             r.relas = r.relas[1..];
             const before = text[base..rel.offset];
             if (dataTarget(target, before)) {
                 // RIP-relative ModR/M: mod=00, r/m=101, any register.
-                if (gap < 2 or before[before.len - 1] & 0xc7 != 0x05 or kind == .PLT32) return error.UnsupportedRelocation;
+                if (!absolute(kind) and (gap < 2 or before[before.len - 1] & 0xc7 != 0x05 or kind == .PLT32)) return error.UnsupportedRelocation;
                 // Only movq name@GOTPCREL(%rip), reg can become a direct lea.
                 if (got and (gap < 3 or before[before.len - 3] & 0xfb != 0x48 or
                     before[before.len - 2] != 0x8b or rel.addend != -4)) return error.UnsupportedRelocation;
-                const trailing = immediateSize(before);
+                const trailing = if (absolute(kind)) 0 else immediateSize(before);
                 // A padding byte before a helper cannot be an operand-size prefix.
                 if (trailing == 2 and rel.offset - sym.value == 2) return error.UnsupportedRelocation;
                 if (trailing > r.previous_end - end) return error.UnsupportedRelocation;
@@ -530,7 +566,7 @@ pub const Reader = struct {
                 } else if (at < 0 or at >= (try r.dataSection(target)).size) return error.UnsupportedRelocation;
                 continue;
             }
-            if (got or !directBranch(before) or rel.addend != -4) return error.UnsupportedRelocation;
+            if (got or absolute(kind) or !directBranch(before) or rel.addend != -4) return error.UnsupportedRelocation;
             // zig cc emits PLT32 even for calls within the translation unit.
             // init walks every definition, including forward call targets.
             if (target.info.bind == .LOCAL) {
@@ -538,7 +574,7 @@ pub const Reader = struct {
                     // GCC uses PC32 and clang PLT32 against the helper's section.
                     var pointer = rel;
                     pointer.addend = 0;
-                    _ = try r.helperPointer(pointer) orelse return error.UnsupportedRelocation;
+                    _ = try r.textPointer(pointer, false) orelse return error.UnsupportedRelocation;
                     if (target.name >= r.strings.len) return error.InvalidObject;
                     continue;
                 }

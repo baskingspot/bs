@@ -92,6 +92,7 @@ pub fn prepareGraph(fresh: *Session, entry: []const u8, mem: *memory.Memory) !ir
             if (n == unit.relocations.len) return error.RelocationMismatch;
             const rel = unit.relocations[n];
             switch (rel.kind) {
+                .abs32s, .abs64 => return error.RelocationMismatch,
                 .call => {
                     if (v.kind != .call) return error.CallMismatch;
                     calls[call_count] = .{ .site = @intCast(site), .function = @intCast(units.getIndex(rel.target) orelse return error.MissingCallee) };

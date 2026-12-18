@@ -7,7 +7,7 @@ const assert = std.debug.assert;
 
 const Atom = @import("atom").Atom;
 const Data = @import("atom").Data;
-const Rel32 = @import("atom").Rel32;
+const TextReloc = @import("atom").TextReloc;
 const Diagnostic = @import("diagnostic").Diagnostic;
 const elf = @import("elf");
 const elf_relocatable = @import("elf_relocatable");
@@ -82,7 +82,7 @@ const Unit = struct {
     line: u32,
     rows: []const Atom.Row,
     bindings: []const Sema.Dependency,
-    relocations: []Rel32,
+    relocations: []TextReloc,
     evaluated: bool,
     state: Scheduler.State,
 
@@ -348,7 +348,7 @@ const Snapshot = struct {
                 read.target = try scalar.read.target.clone(a);
             }
             const bindings = try a.alloc(Sema.Dependency, sema.bindings.items.len);
-            const relocations = try a.alloc(Rel32, runtime_count);
+            const relocations = try a.alloc(TextReloc, runtime_count);
             for (sema.bindings.items, 0..) |binding, index| {
                 bindings[index] = binding.dependency;
                 if (binding.dependency.target) |target| bindings[index].target = try target.clone(a);
@@ -701,7 +701,7 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
     const object_start = relocatable and attempt.entry != null;
     const atoms = try scratch.allocator().alloc(Atom, count + @as(usize, @intFromBool(attempt.tests != null or object_start)));
     if (attempt.tests) |tests| atoms[count] = try test_start.make(scratch.allocator(), attempt.files.by_path.keys()[0], tests, attempt.test_symbols);
-    var call: [1]Rel32 = undefined;
+    var call: [1]TextReloc = undefined;
     if (object_start) {
         call[0] = .call(attempt.entry.?, 1);
         atoms[count] = .{ .name = "_start", .file = attempt.files.by_path.keys()[0], .line = 1, .code = attempt.startup.bytes(), .calls = &call };

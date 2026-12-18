@@ -146,11 +146,13 @@ const Layout = struct {
         // Pointers have no external symbol kind. Resolve them against definitions
         // before adding undefined functions for external calls.
         for (data) |d| for (d.pointers) |p| {
+            if (p.encoding == .pc32) return error.UnsupportedRelocation; // Requires the original text section layout.
             const target = l.symbols.get(p.target) orelse return error.MissingSymbol;
             if (p.target_offset >= target.entry.size) return error.InvalidAtom;
             if (target.entry.info.type == .FUNC and p.target_offset != 0) return error.UnsupportedRelocation;
         };
         for (atoms) |a| for (a.calls) |ref| {
+            if (ref.absolute()) return error.UnsupportedRelocation;
             if (l.symbols.get(ref.target)) |s| {
                 if ((s.entry.info.type == .OBJECT) != (ref.kind == .data)) return error.WrongSymbolKind;
                 if (ref.kind == .data and ref.target_offset >= s.entry.size) return error.InvalidCall;
@@ -388,10 +390,10 @@ test "absolute pointers use source section offsets and symbol-relative addends" 
     const image = try link(testing.allocator, &.{.{ .name = "a:f", .file = "a.zig", .line = 7, .code = "\xc3", .calls = &.{} }}, &.{
         .rodata("prefix", "x", 1),
         .initialized("table", .data, "................", 8, &.{
-            .{ .offset = 0, .target = "a:f", .target_offset = 0 },
-            .{ .offset = 8, .target = "a:slot", .target_offset = 8 },
+            .{ .offset = 0, .target = "a:f", .encoding = .abs64, .target_offset = 0 },
+            .{ .offset = 8, .target = "a:slot", .encoding = .abs64, .target_offset = 8 },
         }),
-        .initialized("a:slot", .rodata, "x........", 32, &.{.{ .offset = 1, .target = "zero", .target_offset = 0xffff_fffe }}),
+        .initialized("a:slot", .rodata, "x........", 32, &.{.{ .offset = 1, .target = "zero", .encoding = .abs64, .target_offset = 0xffff_fffe }}),
         .bss("zero", 0xffff_ffff, 64),
     });
     defer testing.allocator.free(image);
@@ -426,8 +428,22 @@ test "absolute pointers use source section offsets and symbol-relative addends" 
     try testing.expectEqual(3, count);
 }
 
+test "the object writer rejects imported switch table encodings" {
+    var ref: atom.TextReloc = .data("table", 2, 0, 0);
+    const f: atom.Atom = .{ .name = "f", .file = "a", .line = 1, .code = "\x48\xb8........", .calls = (&ref)[0..1] };
+    const table = atom.Data.rodata("table", "........", 8);
+    inline for (.{ .abs32s, .abs64 }) |kind| {
+        ref.kind = kind;
+        try testing.expectError(error.UnsupportedRelocation, link(testing.allocator, &.{f}, &.{table}));
+    }
+    ref.kind = .data;
+    try testing.expectError(error.UnsupportedRelocation, link(testing.allocator, &.{f}, &.{
+        .initialized("table", .rodata, "........", 8, &.{.{ .offset = 0, .target = "f", .encoding = .pc32, .target_offset = 0 }}),
+    }));
+}
+
 test "pointer targets must exist and fit their own atom" {
-    var p: atom.Pointer = .{ .offset = 0, .target = "missing", .target_offset = 0 };
+    var p: atom.Pointer = .{ .offset = 0, .target = "missing", .encoding = .abs64, .target_offset = 0 };
     const d: atom.Data = .initialized("p", .data, "........", 8, (&p)[0..1]);
     const gpa = testing.allocator;
     try testing.expectError(error.MissingSymbol, link(gpa, &.{}, &.{d}));
@@ -481,7 +497,7 @@ test "DWARF relocates both section offsets and the full text range" {
 
 test "data-only self reference needs one relocation section and no DWARF" {
     const image = try link(testing.allocator, &.{}, &.{
-        .initialized("p", .data, "........", 8, &.{.{ .offset = 0, .target = "p", .target_offset = 7 }}),
+        .initialized("p", .data, "........", 8, &.{.{ .offset = 0, .target = "p", .encoding = .abs64, .target_offset = 7 }}),
     });
     defer testing.allocator.free(image);
     const h = std.mem.bytesAsValue(Elf.Ehdr, image[0..@sizeOf(Elf.Ehdr)]);
@@ -520,7 +536,7 @@ test "BSS alone bounds memory independently of the file" {
 }
 
 test "only external calls may remain unresolved" {
-    var ref: atom.Rel32 = .call("a:g", 1);
+    var ref: atom.TextReloc = .call("a:g", 1);
     const a: atom.Atom = .{ .name = "f", .file = "a", .line = 1, .code = "\xe8....", .calls = (&ref)[0..1] };
     const gpa = testing.allocator;
     try testing.expectError(error.MissingSymbol, link(gpa, &.{a}, &.{}));

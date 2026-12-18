@@ -12,7 +12,7 @@ const builtin = @import("builtin");
 
 const Atom = @import("atom").Atom;
 const Data = @import("atom").Data;
-const Rel32 = @import("atom").Rel32;
+const TextReloc = @import("atom").TextReloc;
 const Dwarf = @import("dwarf").Dwarf;
 
 pub const Startup = enum {
@@ -189,11 +189,18 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         try w.writeAll(atom.code);
         for (atom.calls) |ref| {
             const dest = offsets.get(ref.target) orelse return error.MissingSymbol;
-            if ((dest.start >= end) != (ref.kind == .data)) return error.WrongSymbolKind;
+            if ((dest.start >= end) != (ref.kind != .call)) return error.WrongSymbolKind;
             if (ref.target_offset >= dest.size) return error.InvalidCall;
-            const next: i32 = @intCast(at + ref.offset + 4 + ref.trailing);
             const target = dest.start + @as(i32, @intCast(ref.target_offset));
-            std.mem.writeInt(i32, image[at + ref.offset ..][0..4], target - next, .little);
+            const field = image[at + ref.offset ..];
+            switch (ref.kind) {
+                .call, .data => {
+                    const next: i32 = @intCast(at + ref.offset + 4 + ref.trailing);
+                    std.mem.writeInt(i32, field[0..4], target - next, .little);
+                },
+                .abs32s => std.mem.writeInt(i32, field[0..4], std.math.add(i32, base, target) catch return error.ImageTooLarge, .little),
+                .abs64 => std.mem.writeInt(u64, field[0..8], base + @as(u64, @intCast(target)), .little),
+            }
         }
     }
     for ([_]Data.Kind{ .rodata, .data }) |kind| for (data) |d| {
@@ -203,6 +210,13 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         try w.writeAll(d.bytes);
         for (d.pointers) |p| {
             const dest = offsets.get(p.target) orelse return error.MissingSymbol;
+            if (p.encoding == .pc32) {
+                if (dest.start >= end) return error.WrongSymbolKind;
+                const place: i64 = @intCast(at + p.offset);
+                const delta = @as(i64, dest.start) + p.target_offset - place;
+                std.mem.writeInt(i32, image[at + p.offset ..][0..4], std.math.cast(i32, delta) orelse return error.InvalidAtom, .little);
+                continue;
+            }
             if (p.target_offset >= dest.size) return error.InvalidAtom;
             const address = base + @as(u64, @intCast(dest.start)) + p.target_offset;
             std.mem.writeInt(u64, image[at + p.offset ..][0..8], address, .little);
@@ -337,7 +351,7 @@ test "generated calls reach the named function in shuffled ELF layouts" {
         errdefer print("seed {x}, layout {d}\n", .{ seed, layout });
         var atoms: [labels.len]Atom = undefined;
         var code: [labels.len][128]u8 = undefined;
-        var calls: [labels.len][8]Rel32 = undefined;
+        var calls: [labels.len][8]TextReloc = undefined;
         for (&atoms, 0..) |*atom, i| {
             var w = Writer.fixed(&code[i]);
             // Mark each function start with mov al, id, independently of its name.
@@ -528,18 +542,57 @@ test "interleaved input groups by permission; only memory pays for BSS alignment
     }, "main"));
 }
 
+test "signed absolute data addresses include the load base before checking range" {
+    // BSS starts on the first page after text and costs no file bytes.
+    const last = 0x7fff_ffff - 0x401000;
+    const data = [_]Data{.bss("answer", last + 2, 1)};
+    var load = load_atom;
+    load.code = "\x48\xc7\xc0....\xc3";
+    var ref = TextReloc.data("answer", 3, last, 0);
+    ref.kind = .abs32s;
+    load.calls = (&ref)[0..1];
+    const code = 64 + 3 * 56 + 15;
+    const image = try linkWithData(testing.allocator, &.{load}, &data, "main");
+    defer testing.allocator.free(image);
+    try testing.expectEqualSlices(u8, "\xff\xff\xff\x7f\xc3", image[code + 3 .. code + 8]);
+    ref.target_offset += 1;
+    try testing.expectError(error.ImageTooLarge, linkWithData(testing.allocator, &.{load}, &data, "main"));
+    ref.kind = .abs64;
+    try testing.expectError(error.InvalidCall, load.validate());
+    ref.offset = 2;
+    load.code = "\x48\xb8........\xc3";
+    const wide = try linkWithData(testing.allocator, &.{load}, &data, "main");
+    defer testing.allocator.free(wide);
+    try testing.expectEqualSlices(u8, "\x00\x00\x00\x80\x00\x00\x00\x00\xc3", wide[code + 2 .. code + 11]);
+}
+
+test "jump table offsets from a nonzero table base reach the case labels" {
+    const image = try linkWithData(testing.allocator, &.{load_atom}, &.{
+        .initialized("answer", .rodata, "keep........", 4, &.{
+            .{ .offset = 4, .target = "main", .target_offset = 6, .encoding = .pc32 },
+            .{ .offset = 8, .target = "main", .target_offset = 4, .encoding = .pc32 },
+        }),
+    }, "main");
+    defer testing.allocator.free(image);
+    // ELF header, three program headers and the 15-byte startup precede main.
+    const main = 64 + 3 * 56 + 15;
+    try testing.expectEqualStrings("keep", image[0x1000..0x1004]);
+    try testing.expectEqual(main + 6, 0x1004 + std.mem.readInt(i32, image[0x1004..0x1008], .little));
+    try testing.expectEqual(main, 0x1004 + std.mem.readInt(i32, image[0x1008..0x100c], .little));
+}
+
 test "absolute slots use final virtual addresses across RX, R, RW and zero fill" {
     const gpa = testing.allocator;
     const slots = "!................";
     const image = try linkWithData(gpa, &.{load_atom}, &.{
         .bss("zero", 8, 32),
         .initialized("table", .data, slots, 8, &.{
-            .{ .offset = 1, .target = "main", .target_offset = 0 },
-            .{ .offset = 9, .target = "answer", .target_offset = 12 },
+            .{ .offset = 1, .target = "main", .encoding = .abs64, .target_offset = 0 },
+            .{ .offset = 9, .target = "answer", .encoding = .abs64, .target_offset = 12 },
         }),
         .initialized("answer", .rodata, slots, 1, &.{
-            .{ .offset = 0, .target = "table", .target_offset = 0 },
-            .{ .offset = 8, .target = "zero", .target_offset = 7 },
+            .{ .offset = 0, .target = "table", .encoding = .abs64, .target_offset = 0 },
+            .{ .offset = 8, .target = "zero", .encoding = .abs64, .target_offset = 7 },
         }),
     }, "main");
     defer gpa.free(image);

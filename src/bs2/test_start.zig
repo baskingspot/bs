@@ -7,7 +7,7 @@ const testing = std.testing;
 const builtin = @import("builtin");
 
 const Atom = @import("atom").Atom;
-const Rel32 = @import("atom").Rel32;
+const TextReloc = @import("atom").TextReloc;
 const elf = @import("elf");
 const protocol = @import("test_protocol");
 const Test = @import("test_runner").Test;
@@ -24,7 +24,7 @@ pub fn make(arena: Allocator, file: []const u8, tests: []const Test, symbols: []
     const table = startup.len + frames.len + metadata.len;
     if (table + symbols.len * 5 > std.math.maxInt(i32)) return error.ImageTooLarge;
     const code = try arena.alloc(u8, table + symbols.len * 5);
-    const calls = try arena.alloc(Rel32, symbols.len);
+    const calls = try arena.alloc(TextReloc, symbols.len);
     @memcpy(code[0..startup.len], startup);
     @memcpy(code[startup.len..][0..frames.len], &frames);
     @memcpy(code[startup.len + frames.len .. table], metadata);
