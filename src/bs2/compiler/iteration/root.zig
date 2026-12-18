@@ -325,6 +325,25 @@ pub fn scopeStatement(tree: Ast, node: Node, remaining: []const Node) bool {
     return tree.blockStatements(&buf, node) != null and !tree.isTokenPrecededByTags(tree.nodeMainToken(node), &.{ .identifier, .colon });
 }
 
+pub fn discardRhs(tree: Ast, stmt: Node) ?Node {
+    if (tree.nodeTag(stmt) != .assign) return null;
+    const lhs, const rhs = tree.nodeData(stmt).node_and_node;
+    if (tree.nodeTag(lhs) != .identifier or !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(lhs)), "_")) return null;
+    return ungroup(tree, rhs);
+}
+
+// AstGen pushes the discard into each prong, leaving no check after the switch.
+pub fn discardedSwitch(tree: Ast, zir: Zir, inst: Inst.Index, baseline: Node, remaining: []const Node) ?Node {
+    if (remaining.len == 0) return null;
+    const rhs = discardRhs(tree, remaining[0]) orelse return null;
+    const z: Reader = .{ .zir = zir };
+    const node = if (z.tag(inst) == .switch_block_err_union)
+        zir.getSwitchBlock(inst).catch_or_if_src_node_offset.unwrap() orelse return null
+    else
+        z.data(inst).pl_node.src_node;
+    return if (node.toAbsolute(baseline) == rhs) rhs else null;
+}
+
 pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, statements: []const Node, scope: Scope) error{UnsupportedBody}!void {
     const z: Reader = .{ .zir = zir };
     var counter = false;
@@ -338,6 +357,10 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
         const inst = body[pos];
         const tag = z.tag(inst);
         switch (tag) {
+            .switch_block, .switch_block_err_union => {
+                if (scope == .runtime_body and discardedSwitch(tree, zir, inst, scope.runtime_body, statements[n..]) != null) n += 1;
+                continue;
+            },
             .block => {
                 if (scope == .runtime_body and scopeStatement(tree, z.data(inst).pl_node.src_node.toAbsolute(scope.runtime_body), statements[n..])) n += 1;
                 continue;
@@ -438,6 +461,9 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
             const baseline = if (scope == .runtime_body) scope.runtime_body else scope.inline_body;
             if (z.tag(inner) != expected or z.data(inner).pl_node.src_node.toAbsolute(baseline) != stmt) return error.UnsupportedBody;
             counter = false;
+        } else if (scope == .runtime_body and tag == .ensure_result_used and tree.nodeTag(stmt) == .@"comptime") {
+            const inner = z.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
+            if (z.tag(inner) != .block_comptime or z.data(inner).pl_node.src_node.toAbsolute(scope.runtime_body) != stmt) return error.UnsupportedBody;
         } else if (scope == .inline_body and tag == .ensure_result_used and tree.nodeTag(stmt) == .@"comptime") {
             const expr = tree.nodeData(stmt).node;
             var buf: [1]Node = undefined;

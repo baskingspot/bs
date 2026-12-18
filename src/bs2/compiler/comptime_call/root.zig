@@ -247,6 +247,7 @@ fn checkedBody(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, lab
         zir.extraData(Inst.Break, end.data.@"break".payload_index).data.block_inst != block) return error.UnsupportedBody;
     // Even a folded guard or an expression buried in an argument must
     // never transfer control out of the isolated wrapper.
+    var continues: usize = 0;
     for (tree.firstToken(node)..tree.lastToken(node)) |token| switch (tree.tokenTag(@intCast(token))) {
         .keyword_break => {
             const name = label orelse return error.UnsupportedBody;
@@ -256,9 +257,25 @@ fn checkedBody(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, lab
         // Statement wrappers reserve their result for a try failure site.
         // A value wrapper has no such status channel.
         .keyword_try => if (label != null) return error.UnsupportedBody,
-        .keyword_return, .keyword_continue, .keyword_defer, .keyword_errdefer => return error.UnsupportedBody,
+        .keyword_continue => continues += 1,
+        .keyword_return, .keyword_defer, .keyword_errdefer => return error.UnsupportedBody,
         else => {},
     };
+    // AstGen reserves the wrapper before its contents. Only redispatches
+    // to switches inside that wrapper can stay in the isolated evaluation.
+    if (continues != 0) {
+        const first = @backingInt(block) + 1;
+        const last = @backingInt(body[body.len - 1]);
+        const tags = zir.instructions.items(.tag);
+        for (tags[first..last], first..) |tag, i| {
+            if (tag != .switch_continue) continue;
+            const br = zir.instructions.items(.data)[i].@"break";
+            const target = @backingInt(zir.extraData(Inst.Break, br.payload_index).data.block_inst);
+            if (target < first or target >= i or tags[target] != .switch_block or continues == 0) return error.UnsupportedBody;
+            continues -= 1;
+        }
+        if (continues != 0) return error.UnsupportedBody;
+    }
     return body;
 }
 

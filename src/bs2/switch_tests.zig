@@ -33,6 +33,104 @@ test "selected enum arm evaluates locals before breaking to the enclosing type s
     , "start", 42);
 }
 
+test "known switch return leaves an infinite loop without taking a step" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(n: u8) u8 {
+        \\    while (true) {
+        \\        switch (n) { 1 => return 3, 2 => break, else => continue }
+        \\    }
+        \\    return 7;
+        \\}
+        \\export fn start() u8 { return (comptime pick(1)) * 10 + pick(2); }
+    , "start", 37);
+}
+
+test "a switch supplying a labeled break can also break directly to that label" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(n: u8) u8 {
+        \\    const x: u8 = if (n == 0) 5 else out: {
+        \\        break :out switch (n) { 1 => 3, else => break :out 7 };
+        \\    };
+        \\    return x;
+        \\}
+        \\export fn start() u8 { return pick(1) * 10 + pick(2); }
+    , "start", 37);
+}
+
+test "discarded redispatch breaks to the while value and skips its suffix" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var seen: u8 = 0;
+        \\    const x = while (true) {
+        \\        _ = again: switch (@as(u8, 1)) {
+        \\            1 => { seen += 2; continue :again 23; },
+        \\            else => |n| { seen *= 3; break n; },
+        \\        };
+        \\        comptime unreachable;
+        \\    };
+        \\    return x + seen;
+        \\}
+    , "start", 29);
+}
+
+test "discarded switch executes the selected arm on every iteration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var n: u8 = 1;
+        \\    for (0..3) |_| _ = switch (n) {
+        \\        1 => { n += 2; },
+        \\        else => { n *= 2; },
+        \\    };
+        \\    return n;
+        \\}
+    , "start", 12);
+}
+
+test "discarded redispatch executes its final block before resuming the loop" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var n: u8 = 1;
+        \\    for (0..2) |_| _ = again: switch (@as(u8, 0)) {
+        \\        0 => { n += 1; continue :again 1; },
+        \\        else => { n *= 3; },
+        \\    };
+        \\    return n;
+        \\}
+    , "start", 21);
+}
+
+test "comptime loops repeat discarded union, enum and error switches" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    comptime {
+        \\        const u: union(enum) { a, b } = .b;
+        \\        for (0..2) |_| _ = switch (u) { .b => |_, tag| tag, else => unreachable };
+        \\        const e: enum { a, b } = .a;
+        \\        for (0..2) |_| _ = next: switch (e) { .a => continue :next .b, else => 33 };
+        \\        const x: anyerror!void = error.Bad;
+        \\        for (0..2) |_| _ = x catch |err| switch (err) {
+        \\            error.Other => unreachable,
+        \\            error.Bad => {},
+        \\            else => unreachable,
+        \\        };
+        \\    }
+        \\    return 5;
+        \\}
+    , "start", 5);
+}
+
 test "packed switch labels compare all bits across signed union views" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

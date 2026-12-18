@@ -19,6 +19,7 @@ scratch: Keys,
 cursors: Keys,
 locals: usize,
 has_return: bool,
+switch_return: bool,
 has_continue: bool,
 local_break: bool,
 outer_break: bool,
@@ -100,6 +101,7 @@ fn summarize(input: Input, updates: Body, bindings: anytype) !LoopWrites {
         .cursors = .{},
         .locals = 0,
         .has_return = false,
+        .switch_return = false,
         .has_continue = false,
         .local_break = false,
         .outer_break = false,
@@ -118,7 +120,7 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
     // feeds ensure_result_used, and a scope feeds neither.
     for (updates.parts) |part| for (part) |inst| switch (p.tag(inst)) {
         .dbg_var_ptr, .alloc_comptime_mut => w.locals += 1,
-        .@"try", .try_ptr, .ret_node, .ret_err_value, .condbr, .switch_block_err_union => w.has_return = true,
+        .@"try", .try_ptr, .ret_node, .ret_err_value, .condbr => w.has_return = true,
         .@"break" => {
             const target = try p.breakTarget(inst);
             if (target == updates.block) has_break = true;
@@ -166,7 +168,8 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
                 _ = try w.walk(input, handler, bindings, depth + 1);
             }
         },
-        .switch_block, .switch_block_ref => {
+        .switch_block, .switch_block_ref, .switch_block_err_union => {
+            if (p.tag(inst) == .switch_block_err_union) w.has_return = true;
             var arms = updates;
             arms.ends_break = false;
             const sw = p.zir.getSwitchBlock(inst);
@@ -181,10 +184,12 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
                     offset += pair[1].bodyLen() orelse 0;
                 }
                 arms.parts = .{ body, &.{} };
+                if (body.len != 0 and p.tag(body[body.len - 1]) == .ret_node) w.switch_return = true;
                 if (try w.walk(input, arms, bindings, depth + 1)) has_break = true;
             }
             if (sw.else_case) |other| {
                 arms.parts = .{ other.body, &.{} };
+                if (other.body.len != 0 and p.tag(other.body[other.body.len - 1]) == .ret_node) w.switch_return = true;
                 if (try w.walk(input, arms, bindings, depth + 1)) has_break = true;
             }
         },

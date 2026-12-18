@@ -1961,12 +1961,7 @@ fn wrapBlock(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.In
     return s.finish(.qword);
 }
 
-fn discardRhs(tree: Ast, stmt: Ast.Node.Index) ?Ast.Node.Index {
-    if (tree.nodeTag(stmt) != .assign) return null;
-    const lhs, const rhs = tree.nodeData(stmt).node_and_node;
-    if (tree.nodeTag(lhs) != .identifier or !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(lhs)), "_")) return null;
-    return ungroup(tree, rhs);
-}
+const discardRhs = iteration.discardRhs;
 
 // AstGen emits one ensure_result_non_error per anonymous tuple element.
 // Keep the statement open until its last operand, without building a tuple.
@@ -2049,6 +2044,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                 if (p.tag(i) != .validate_const) return error.UnsupportedBody;
                 const ref = p.data(i).un_node.operand;
                 const init_node = local.ast.init_node.unwrap().?;
+                if (try s.bindComptimeFailure(ref)) continue;
                 if (tree.nodeTag(init_node) == .@"try") {
                     if (try s.lowerTry(init_node, ref.toIndex() orelse return error.UnsupportedBody, null, .payload)) return true;
                 } else if (isPacked(p, ref)) {
@@ -9985,6 +9981,9 @@ fn localUnion(s: *Sema, ty: Inst.Ref) !?*const UnionType {
     const ref = Program.generic.castTarget(p.zir, ty) catch return null;
     if (ref.toIndex()) |i| if (p.tag(i) == .extended and p.data(i).extended.opcode == .union_decl) {
         if (try s.findLocal(ref)) |local| return if (local == .union_type) local.union_type else null;
+        if (isPacked(p, ref)) return null;
+        const union_type = try s.localUnionDecl(i);
+        return union_type;
     };
     if (try s.localContainer(ref)) |child| {
         if (p.data(child).extended.opcode != .union_decl) return null;
@@ -15235,6 +15234,24 @@ fn optionalNever(s: *Sema, rhs: Inst.Ref, depth: u32) !Local {
         .null_value, .optional_noreturn => .optional_noreturn,
         else => error.TypeMismatch,
     };
+}
+
+// A known failure still has an open error set. Keep the name table
+// with its status, as for a mutable binding.
+fn bindComptimeFailure(s: *Sema, ref: Inst.Ref) !bool {
+    const p = &s.file.program;
+    const cast = ref.toIndex() orelse return false;
+    if (p.tag(cast) != .as_node) return false;
+    const as = p.zir.extraData(Inst.As, p.data(cast).pl_node.payload_index).data;
+    if (p.tag(as.operand.toIndex() orelse return false) != .error_value) return false;
+    const target = try s.unionTarget(as.dest_type) orelse return false;
+    if (target.ty != .error_void or target.ty.error_void != null) return false;
+    const slot = try s.arena.create(ErrorLocal);
+    slot.* = .{ .ty = target.ty };
+    var v: Variable = .{ .ty = .{ .integer = byte }, .error_type = slot, .ref = null };
+    v.ref = try v.operand(s, as.operand);
+    try s.variables.put(s.arena, ref, v);
+    return true;
 }
 
 fn bindErrorLocal(s: *Sema, target: UnionTarget, store: Inst.Bin, components: ?*aggregate.Stores) !void {
@@ -23473,7 +23490,7 @@ fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.
         else
             return error.UnsupportedBody;
         const status = try s.errorStatus(call);
-        if ((call.ty == .error_void) != (use == .statement)) return error.TypeMismatch;
+        if (use != .discard and (call.ty == .error_void) != (use == .statement)) return error.TypeMismatch;
         // A known success never enters the handler, even to resolve case labels.
         const known_success = codes.count() == 0 or s.knownInt(.typed(byte, status)) == 0;
         if (use == .discard and known_success) return false;
@@ -23492,6 +23509,8 @@ fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.
             if (sw.payload_capture_placeholder.unwrap()) |slot| try s.locals.put(s.arena, slot.toRef(), captured);
         }
         const cases = try decodeLabels(labels, depth, if (use == .returned or binding) .catch_return else .returns);
+        if (use == .discard and s.knownInt(.typed(byte, status)) != null)
+            return s.statementSwitch(block, handler, .typed(byte, status), cases, result, depth);
         if (cases.fallback.result == .void_value) return error.UnsupportedBody;
         var recovers = yieldsValue(p, cases.fallback);
         for (cases.cases) |case| {
@@ -23861,7 +23880,10 @@ const LoopValue = struct {
     }
 
     fn arm(v: *LoopValue, s: *Sema, operand: Inst.Ref) !ir.Ref {
-        const local = try s.infer(s.armOperand(operand), v.depth + 1, v.arg_type);
+        return v.join(s, try s.infer(s.armOperand(operand), v.depth + 1, v.arg_type));
+    }
+
+    fn join(v: *LoopValue, s: *Sema, local: Local) !ir.Ref {
         if (v.record) |prior| {
             if (local != .packed_value or !std.meta.eql(prior.def, local.packed_value.ty.def)) return error.TypeMismatch;
             return local.packed_value.ref;
@@ -24357,9 +24379,9 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     }
     if (transfer != null and (writes.local_break or value != null)) return error.UnsupportedBody;
     const breaks = writes.local_break or writes.outer_break or transfer != null;
-    // The last block must repeat to the header. Route a terminal return
-    // through the same saved result as a return from an expanded call.
-    const returns = ends_return or ((s.inline_depth != 0 or s.loop_return != null) and writes.has_return);
+    // A known switch can select a return as the loop's final edge.
+    // Save it like a terminal return so the last block still repeats.
+    const returns = ends_return or writes.switch_return or ((s.inline_depth != 0 or s.loop_return != null) and writes.has_return);
     const has_break = breaks or returns;
     // Reserve even nested declarations before taking pointers into the
     // variable table. Only definitions live on entry cross this header.
@@ -24490,6 +24512,37 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         }
         switch (p.tag(inst)) {
             .compile_error => return s.compileError(inst),
+            .switch_block, .switch_block_err_union => {
+                const node = iteration.discardedSwitch(p.tree, p.zir, inst, s.baseline, statements[count..]) orelse continue;
+                count += 1;
+                if (p.tag(inst) == .switch_block_err_union) {
+                    if (try s.capturedCatch(node, inst.toRef(), result, 0, .discard)) return error.UnsupportedBody;
+                    continue;
+                }
+                if (p.zir.getSwitchBlock(inst).has_continue) {
+                    if (value) |v| {
+                        // SwitchLoop checks every finish against the enclosing
+                        // loop. No path can execute the remaining statements.
+                        if (outer_block != null or base != s.deferred.items.len) return error.UnsupportedBody;
+                        var inner: LoopValue = .{ .depth = v.depth, .arg_type = v.arg_type, .outer = block };
+                        v.ref = try v.join(s, try s.switchLoop(inst, 0, &inner));
+                        closed = try s.repeatLoop(header, carried[0..len], parts[1], limit, flow.edge(.@"break"), result);
+                        break;
+                    }
+                    _ = try s.switchLoop(inst, 0, null);
+                    continue;
+                }
+                if (try s.typeSwitch(inst)) |sel| {
+                    defer s.endSelection(inst, sel);
+                    const target = try switch_cases.statement(sel.index, p.tree, node);
+                    if (!try s.selectedStatements(inst, target, sel.body, result, 0)) continue;
+                } else {
+                    const key, const sw = try s.decodeSwitch(inst, 0, .loop_statement);
+                    if (!try s.statementSwitch(inst, node, key, sw, result, 0)) continue;
+                }
+                closed = try s.closedRepeat(header);
+                break;
+            },
             .block => {
                 const node = p.data(inst).pl_node.src_node.toAbsolute(s.baseline);
                 if (!iteration.scopeStatement(p.tree, node, statements[count..])) continue;
@@ -24650,6 +24703,10 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 }
                 const guard = p.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
                 const node = ungroup(p.tree, statements[count - 1]);
+                if (p.tag(guard) == .block_comptime) {
+                    if (try s.checkBlock(s.caller, guard, node, result)) return error.UnsupportedBody;
+                    continue;
+                }
                 if (p.tag(guard) == .switch_block) {
                     const key, const sw = try s.decodeSwitch(guard, 0, .loop_statement);
                     if (!try s.statementSwitch(guard, node, key, sw, result, 0)) continue;
@@ -25567,6 +25624,20 @@ fn guardedStatements(s: *Sema, block: Inst.Index, split: ir.Ref, node: Ast.Node.
     return false;
 }
 
+// A block discards void after executing its statements. Following only
+// the checked operand would lose every store and call in the block.
+fn discardProng(s: *Sema, target: Ast.Node.Index, body: []const Inst.Index, check: Inst.Index, result: ?Program.Result, depth: u32) !bool {
+    const p = &s.file.program;
+    const operand = p.data(check).un_node.operand;
+    var buf: [2]Ast.Node.Index = undefined;
+    if (p.tree.blockStatements(&buf, target)) |stmts| {
+        if (operand != .void_value) return error.UnsupportedBody;
+        const pos = std.mem.findScalar(Inst.Index, body, check).?;
+        return s.lowerStatements(stmts, body[0..pos], result orelse return error.UnsupportedBody, depth + 1);
+    }
+    return s.discardArm(operand);
+}
+
 fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body: []const Inst.Index, result: ?Program.Result, depth: u32) !bool {
     const p = &s.file.program;
     if (body.len == 0) return error.UnsupportedBody;
@@ -25590,7 +25661,7 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
         const discard = p.data(check).un_node;
         if (discard.src_node.toAbsolute(s.baseline) == target) {
             if (try p.voidTarget(last) != block) return error.UnsupportedBody;
-            return s.discardArm(discard.operand);
+            return s.discardProng(target, body, check, result, depth);
         }
     }
     // An unbraced expression supplies the break operand rather than
@@ -36150,7 +36221,7 @@ fn typedSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode, ope
         else => return error.UnsupportedExpression,
     };
     const known_statement = (mode == .returns or mode == .statement) and s.knownInt(key) != null;
-    if (key != .value and mode != .expression and mode != .inline_loop and !known_statement) return error.UnsupportedExpression;
+    if (key != .value and mode != .expression and mode != .break_operand and mode != .inline_loop and !known_statement) return error.UnsupportedExpression;
     const arm_mode = if (known_statement) switch_cases.Mode.known_statement else mode;
     const sw = if (operand == .enum_value) blk: {
         const e = operand.enum_value.ty;
@@ -36367,8 +36438,13 @@ const SwitchLoop = struct {
             .@"continue", .@"break", .unreachable_literal => true,
             else => false,
         };
-        const prefix = if (explicit) statements[0 .. statements.len - 1] else if (action == .finish and action.finish == .void_value) statements else &.{};
-        if (try s.statementsBeforeReturn(prefix, body, result, depth + 1, null)) return;
+        if (iteration.discardedExit(p.zir, body)) |check| {
+            if (loop.value != null or p.data(check).un_node.src_node.toAbsolute(s.baseline) != target) return error.UnsupportedBody;
+            if (try s.discardProng(target, body, check, result, depth)) return;
+        } else {
+            const prefix = if (explicit) statements[0 .. statements.len - 1] else if (action == .finish and action.finish == .void_value) statements else &.{};
+            if (try s.statementsBeforeReturn(prefix, body, result, depth + 1, null)) return;
+        }
         var refs: [ir.max_loop_values]*ir.Ref = undefined;
         @memcpy(refs[0..loop.carried.len], loop.carried);
         var outgoing: ir.Ref = undefined;
@@ -36457,7 +36533,9 @@ fn switchLoop(s: *Sema, i: Inst.Index, depth: u32, result_value: ?*LoopValue) an
     }
     var writes = try LoopWrites.dispatch(.{ .program = p, .baseline = s.baseline, .snapshot = .none, .outer_block = null }, i, s);
     // A handler's writes would also need to join the success path.
-    if (result_value != null and result_value.?.outer != null and writes.scalars.len != 0) return error.UnsupportedBody;
+    if (result_value) |v| if (v.outer) |dest| {
+        if (p.tag(dest) != .loop and writes.scalars.len != 0) return error.UnsupportedBody;
+    };
     if (writes.cursors.len != 0 or (dispatch == null and writes.scratch.len != 0)) return error.UnsupportedBody;
     if (writes.has_return and dispatch == null and wide == null) return error.UnsupportedBody;
     for (writes.scratch.slice()) |ref| {
@@ -37312,6 +37390,15 @@ fn guardedPair(tree: Ast, stmts: []const Ast.Node.Index) bool {
     return stmts.len == 2 and tree.nodeTag(stmts[1]) == .@"break" and iteration.guardedExit(tree, stmts[0]) and tree.ifSimple(stmts[0]).payload_token == null;
 }
 
+fn breakSwitch(s: *Sema, inst: Inst.Index, mode: switch_cases.Mode, depth: u32, arg_type: ?Program.Scalar, slice: ?Program.Result.Slice) anyerror!Local {
+    if (try s.typeSwitch(inst)) |sel| {
+        defer s.endSelection(inst, sel);
+        return s.conditionalOperand(try sel.breakValue(s.file.program.zir, inst, mode), depth + 1, arg_type, slice);
+    }
+    const key, const sw = try s.decodeSwitch(inst, depth, mode);
+    return s.switchValue(key, sw, depth, .{ .scalar = arg_type });
+}
+
 fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scalar, slice: ?Program.Result.Slice) anyerror!Local {
     const p = &s.file.program;
     const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
@@ -37332,16 +37419,15 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
         }
         if (stmts.len == 1 and p.tree.fullSwitch(stmts[0]) != null) {
             for (body) |inst| if (p.tag(inst) == .switch_block and p.data(inst).pl_node.src_node.toAbsolute(s.baseline) == stmts[0]) {
-                if (try s.typeSwitch(inst)) |sel| {
-                    defer s.endSelection(inst, sel);
-                    return s.conditionalOperand(try sel.breakValue(p.zir, inst, i), depth + 1, arg_type, slice);
-                }
-                const key, const sw = try s.decodeSwitch(inst, depth, .{ .break_value = i });
-                return s.switchValue(key, sw, depth, .{ .scalar = arg_type });
+                return s.breakSwitch(inst, .{ .break_value = i }, depth, arg_type, slice);
             };
         }
         if (stmts.len == 0 or p.tree.nodeTag(stmts[stmts.len - 1]) != .@"break" or body.len == 0 or try p.breakTarget(body[body.len - 1]) != i) return error.UnsupportedExpression;
         const fallback = try p.result(body);
+        if (stmts.len == 1 and slice == null and !s.locals.contains(fallback)) if (fallback.toIndex()) |inst| {
+            if (p.tag(inst) == .switch_block and !p.zir.getSwitchBlock(inst).has_continue)
+                return s.breakSwitch(inst, .{ .break_operand = i }, depth, arg_type, slice);
+        };
         if (stmts.len == 1) return s.conditionalOperand(fallback, depth + 1, arg_type, slice);
         // A guarded break and a final break supply the same two peers as an if expression.
         if (guardedPair(p.tree, stmts)) {

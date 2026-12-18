@@ -87,8 +87,8 @@ pub const Selection = struct {
         return (try reader.arm(sel.body, sel.index, false)).result;
     }
 
-    pub fn breakValue(sel: Selection, zir: Zir, sw: Inst.Index, block: Inst.Index) !Inst.Ref {
-        const reader: Reader = .{ .zir = zir, .target = sw, .offset = 0, .mode = .{ .break_value = block } };
+    pub fn breakValue(sel: Selection, zir: Zir, sw: Inst.Index, mode: Mode) !Inst.Ref {
+        const reader: Reader = .{ .zir = zir, .target = sw, .offset = 0, .mode = mode };
         return (try reader.arm(sel.body, sel.index, false)).result;
     }
 };
@@ -207,7 +207,7 @@ fn selectNamed(zir: Zir, block: Zir.UnwrappedSwitchBlock, members: anytype, seen
             if (seen.isSet(index)) return error.UnsupportedExpression;
             seen.set(index);
             if (is_union) {
-                if (!block.has_continue and !info.is_inline and (info.has_tag_capture or (info.capture != .none and members.values()[index] == .void_type))) return error.UnsupportedExpression;
+                if (!block.has_continue and !info.is_inline and c.item_infos.len != 1 and (info.has_tag_capture or (info.capture != .none and members.values()[index] == .void_type))) return error.UnsupportedExpression;
                 if (index != key) continue;
             } else {
                 if (members.values()[index] != key) continue;
@@ -287,7 +287,7 @@ pub fn directExit(zir: Zir, body: []const Inst.Index, tag: Inst.Tag) ?Inst.Index
     return last;
 }
 
-pub const Mode = union(enum) { expression, returns, error_statement, statement, known_statement, loop_statement, dispatch, inline_loop, catch_return, break_value: Inst.Index };
+pub const Mode = union(enum) { expression, returns, error_statement, statement, known_statement, loop_statement, dispatch, inline_loop, catch_return, break_value: Inst.Index, break_operand: Inst.Index };
 
 /// A switch continue replaces the operand. A break (including AstGen's
 /// implicit prong break) supplies the result instead. Neither may consume
@@ -647,7 +647,10 @@ const Reader = struct {
         const end = r.zir.instructions.get(@backingInt(body[body.len - 1]));
         if (end.tag != tag) return error.UnsupportedExpression;
         const br = end.data.@"break";
-        if (r.zir.extraData(Inst.Break, br.payload_index).data.block_inst != r.target) return error.UnsupportedExpression;
+        const dest = r.zir.extraData(Inst.Break, br.payload_index).data.block_inst;
+        // In `break :out switch (...)` either destination supplies the
+        // same value. Label expressions still break_inline to the switch.
+        if (dest != r.target and !(tag == .@"break" and r.mode == .break_operand and dest == r.mode.break_operand)) return error.UnsupportedExpression;
         return br.operand;
     }
 
@@ -711,7 +714,7 @@ const Reader = struct {
         if (r.mode == .break_value) reader.target = r.mode.break_value;
         // A labeled expression breaks to its own block, then to the switch.
         // Peel only that wrapper. Validate the entire inner body below.
-        while (r.mode == .expression and body.len >= 2) {
+        while ((r.mode == .expression or r.mode == .break_operand) and body.len >= 2) {
             const i = body[body.len - 2];
             const inst = r.zir.instructions.get(@backingInt(i));
             if (inst.tag != .block or try reader.result(body, .@"break") != i.toRef()) break;
@@ -789,12 +792,14 @@ const Reader = struct {
             .dbg_stmt, .str, .array_cat, .int, .float, .float128, .int_type, .decl_val, .decl_ref, .load, .as_node, .as_shift_operand, .int_cast, .truncate, .bitcast, .error_value => {},
             .typeof_log2_int_type, .field_ptr, .field_ptr_load, .ref, .int_from_bool, .enum_literal, .decl_literal, .backing_int, .int_from_enum => {},
             .dbg_var_val, .size_of, .bit_size_of, .align_of, .elem_ptr_load => {},
-            .block => {
-                // A conditional may supply an operand, but a standalone block
-                // could have effects the result walk would never execute.
-                const block = r.zir.extraData(Inst.Block, r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index);
-                const nested = r.zir.bodySlice(block.end, block.data.body_len);
-                if (nested.len == 0 or r.zir.instructions.items(.tag)[@backingInt(nested[nested.len - 1])] != .condbr) return error.UnsupportedExpression;
+            .block, .@"try" => |tag| {
+                // A conditional or try must be on the result walk. Otherwise
+                // lowering the result alone could silently skip an effect.
+                if (tag == .block) {
+                    const block = r.zir.extraData(Inst.Block, r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index);
+                    const nested = r.zir.bodySlice(block.end, block.data.body_len);
+                    if (nested.len == 0 or r.zir.instructions.items(.tag)[@backingInt(nested[nested.len - 1])] != .condbr) return error.UnsupportedExpression;
+                }
                 var ref = i.toRef();
                 for (body[next .. body.len - 1]) |user| {
                     if (ref == value) break;
@@ -823,7 +828,7 @@ const Reader = struct {
                 if (r.zir.instructions.items(.tag)[@backingInt(result_inst)] != .array_init) return error.UnsupportedExpression;
             },
             .splat_op_result_ty => {},
-            .@"try", .switch_block, .array_init => if (value != i.toRef()) return error.UnsupportedExpression,
+            .switch_block, .array_init => if (value != i.toRef()) return error.UnsupportedExpression,
             .extended => {
                 const ext = r.zir.instructions.items(.data)[@backingInt(i)].extended;
                 switch (ext.opcode) {
@@ -1104,6 +1109,26 @@ test "union loop dispatch covers inhabited fields in declaration order within bu
         const edge = try Transition.read(f.zir, f.index, body[body.len - 1]);
         try testing.expect(if (field == 2) edge == .finish else edge == .redispatch);
     }
+}
+
+test "a break operand joins only the switch and its immediate destination" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try Fixture.init(a,
+        \\fn pick(n: u8) u8 {
+        \\    const x = out: { break :out switch (n) { 1 => 2, else => break :out 3 }; };
+        \\    return x;
+        \\}
+    );
+    const dest: Inst.Index = for (f.zir.instructions.items(.tag), 0..) |tag, i| {
+        if (tag == .block) break @fromBackingInt(@intCast(i));
+    } else return error.MissingBlock;
+    try testing.expectError(error.UnsupportedExpression, decodeCases(a, f.zir, f.index, 1, null, .expression));
+    try testing.expectError(error.UnsupportedExpression, decodeCases(a, f.zir, f.index, 1, null, .{ .break_operand = .main_struct_inst }));
+    const sw = try decodeCases(a, f.zir, f.index, 1, null, .{ .break_operand = dest });
+    try testing.expectEqual(2, (try f.expectOp(sw.cases[0].arm.result, .int)).int);
+    try testing.expectEqual(3, (try f.expectOp(sw.fallback.result, .int)).int);
 }
 
 test "switch loop distinguishes replacement from result and checks the owner" {

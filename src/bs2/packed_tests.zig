@@ -705,6 +705,13 @@ test "void fields retain their type and require an initializer or default" {
 test "packed union writes preserve adjacent bits and snapshots across layout edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const Local = packed union { signed: i4, raw: u4 };
+        \\    const x: Local = .{ .signed = -3 };
+        \\    return x.raw;
+        \\}
+    , "start", 13);
     const prefix = "const U = packed union(i16) { raw: u16, lanes: packed struct { ";
     const body =
         \\ } };
