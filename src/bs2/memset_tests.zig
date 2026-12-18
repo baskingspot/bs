@@ -8,6 +8,30 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "undefined scalar initializers poison only their aggregate member" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Pair = struct { first: u16, second: u16 };
+        \\fn run() u8 {
+        \\    const pair = Pair{ .second = undefined, .first = 13 };
+        \\    const a = [_]u16{ 7, undefined, 22 };
+    ;
+    inline for (.{ "", "comptime " }) |mode| {
+        try tests.checkSource(&s, prefix ++ "return @intCast(pair.first + a[0] + a[2]); } export fn start() u8 { return " ++ mode ++ "run(); }", "start", 42);
+    }
+    inline for (.{ "pair.second + a[0]", "pair.first + a[1]" }) |expr| {
+        try testing.expectError(error.Uninitialized, s.begin(prefix ++ "return @intCast(" ++ expr ++ "); } export fn start() u8 { return comptime run(); }", "start"));
+    }
+    try testing.expectError(error.Uninitialized, s.begin(
+        \\export fn start() u8 {
+        \\    const x: u8 = undefined;
+        \\    const a = [_]u8{ undefined, x + 1, 42 };
+        \\    return a[2];
+        \\}
+    , "start"));
+}
+
 test "discarding a record through its receiver invalidates exactly that record" {
     const prefix =
         \\const Item = struct { value: u32, tail: u8 };

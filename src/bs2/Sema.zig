@@ -11918,10 +11918,25 @@ fn structLiteral(s: *Sema, literal: aggregate.StructInit, declared: ?Inst.Ref, s
             const def = try s.packedDefinition(s.file, try s.localTypeOperand(literal.ty), &walk);
             if (declared) |dest| if (!std.meta.eql(def, try s.packedDefinition(s.file, try s.localTypeOperand(dest), &walk))) return error.TypeMismatch;
             const layout = try s.packedLayout(def, &walk, depth);
-            if (layout.overlay and literal.fields.len == 1 and literal.fields[0].operand == .undef) {
-                _ = try layout.member(literal.fields[0].name);
-                try s.visit(walk.reached.items);
-                return .{ .undef = .{ .ref = literal.ty } };
+            // A packed value has one carrier. It is wholly undefined only
+            // when no initializer or omitted default contributes bits.
+            if (literal.fields.len != 0 and literal.fields.len == (if (layout.overlay) 1 else layout.fields.len)) {
+                for (literal.fields) |field| {
+                    if (field.operand != .undef) break;
+                } else {
+                    if (layout.overlay) {
+                        _ = try layout.member(literal.fields[0].name);
+                    } else {
+                        _ = try s.packedRecord(layout, .{
+                            .file = s.file,
+                            .fields = literal.fields,
+                            .baseline = s.baseline,
+                            .slots = try s.arena.alloc(PackedInit.Slot, literal.fields.len),
+                        }, &walk, depth);
+                    }
+                    try s.visit(walk.reached.items);
+                    return .{ .undef = .{ .ref = literal.ty } };
+                }
             }
             return s.packedLocal(layout, literal.fields, stores, &walk, depth);
         },
@@ -13042,7 +13057,10 @@ fn storeThrough(s: *Sema, ptr: Pointer, operand: Inst.Ref, depth: u32) !void {
 }
 
 fn storeScalar(s: *Sema, ptr: ir.Ref, offset: u32, ty: Program.Scalar, operand: Inst.Ref, depth: u32) !void {
-    if (operand == .undef and ty.zeroBit()) return;
+    if (operand == .undef) {
+        if (ty.zeroBit()) return;
+        return s.poisonElement(try s.fieldPtr(ptr, offset), .{ .scalar = ty });
+    }
     const value = try s.aggregateScalar(ty, operand, depth);
     if (ty.zeroBit()) return;
     _ = try s.add(.{ .width = ty.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = value } } });

@@ -5,6 +5,19 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a fully undefined packed literal has a type but no backing bits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const decl =
+        \\export fn start() u8 {
+        \\    const P = packed struct(u8) { lo: u3, hi: u5 };
+    ;
+    const prefix = decl ++ "const p: P = .{ .hi = undefined, .lo = undefined };";
+    try tests.checkSource(&s, prefix ++ "_ = p; return 42; }", "start", 42);
+    try testing.expectError(error.Uninitialized, s.begin(prefix ++ "return p.hi; }", "start"));
+    try testing.expectError(error.MissingMember, s.begin(decl ++ "const p: P = .{ .hi = undefined, .bad = undefined }; _ = p; return 0; }", "start"));
+}
+
 test "packed projections use bit widths even when child storage rounds up" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
