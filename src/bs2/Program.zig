@@ -33,8 +33,16 @@ borrowed: bool,
 addresses: pointer.Addresses,
 decls: std.array_hash_map.String(Decl),
 records: std.array_hash_map.String(*const Record),
+local_records: *LocalRecords,
 imports: []const []const u8,
 checks: []const Inst.Index,
+
+const LocalRecords = struct {
+    arena: Allocator,
+    // A failed revision can retry a lookup against the same file arena.
+    // Cache unsupported layouts too, so each literal allocates only once.
+    types: std.AutoHashMapUnmanaged(Inst.Index, ?*const Record) = .empty,
+};
 
 /// Let the frontend free temporary buffers as it goes. Only the declaration
 /// and import indexes live in the same arena as the source.
@@ -87,9 +95,11 @@ pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *
         .addresses = try pointer.addresses(arena, &zir),
         .decls = .empty,
         .records = .empty,
+        .local_records = try arena.create(LocalRecords),
         .imports = &.{},
         .checks = &.{},
     };
+    p.local_records.* = .{ .arena = arena };
     const index = zir.extra[@backingInt(Zir.ExtraIndex.imports)];
     if (index != 0) {
         const header = zir.extraData(Inst.Imports, index);
@@ -152,16 +162,16 @@ fn indexDecl(p: *Program, arena: Allocator, name: []const u8, decl: Decl) !?Inst
     return value;
 }
 
-fn indexRecord(p: *Program, arena: Allocator, name: []const u8, value: Inst.Index) !void {
+fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst.Index) !?*const Record {
     const container = p.zir.getStructDecl(value);
-    if (container.field_names.len == 0) return;
+    if (container.field_names.len == 0) return null;
     const count = container.field_names.len;
-    const raw = aggregate.fields(&p.zir, value, try arena.alloc(aggregate.Field, count)) catch return;
+    const raw = aggregate.fields(&p.zir, value, try arena.alloc(aggregate.Field, count)) catch return null;
     const fields = try arena.alloc(Record.Field, count);
     const layouts = try arena.alloc(Layout, count);
     for (raw, fields, layouts) |f, *field, *layout| {
-        const ty = Scalar.fromRef(f.ty) catch return;
-        field.* = .{ .name = f.name, .ty = ty, .offset = undefined };
+        const ty = Scalar.fromRef(f.ty) catch return null;
+        field.* = .{ .name = f.name, .ty = ty, .offset = undefined, .default_body = f.default_body };
         layout.* = ty.layout();
     }
     const order: Layout.Order = if (container.layout == .@"extern") .@"extern" else .auto;
@@ -169,9 +179,21 @@ fn indexRecord(p: *Program, arena: Allocator, name: []const u8, value: Inst.Inde
     const layout = try Layout.structure(order, layouts, offsets);
     for (fields, offsets[0..count]) |*field, offset| field.offset = offset;
     const record = try arena.create(Record);
-    record.* = .{ .name = name, .fields = fields, .layout = layout };
+    record.* = .{
+        .name = name,
+        .inst = value,
+        .literal = if (name.len == 0) p.tree.getNodeSource(container.src_node) else "",
+        .fields = fields,
+        .layout = layout,
+        .baseline = container.fields_baseline_src_node,
+    };
+    return record;
+}
+
+fn indexRecord(p: *Program, arena: Allocator, name: []const u8, value: Inst.Index) !void {
+    const record = try p.makeRecord(arena, name, value) orelse return;
     try p.records.put(arena, name, record);
-    for (container.decls) |idx| {
+    for (p.zir.getStructDecl(value).decls) |idx| {
         const method = p.zir.getDeclaration(idx);
         if (method.kind != .@"const" or method.linkage != .normal) continue;
         const member_name = p.zir.nullTerminatedString(method.name);
@@ -296,10 +318,13 @@ pub const Scalar = union(enum) {
 
 pub const Record = struct {
     name: []const u8,
+    inst: Inst.Index,
+    literal: []const u8,
     fields: []const Field,
     layout: Layout,
+    baseline: Ast.Node.Index,
 
-    pub const Field = struct { name: []const u8, ty: Scalar, offset: u32 };
+    pub const Field = struct { name: []const u8, ty: Scalar, offset: u32, default_body: ?[]const Inst.Index };
 
     pub fn fieldIndex(r: *const Record, name: []const u8) !usize {
         for (r.fields, 0..) |f, i| if (std.mem.eql(u8, f.name, name)) return i;
@@ -312,10 +337,14 @@ pub const Record = struct {
         return r.fields[try r.fieldIndex(name)];
     }
 
+    // Adding a default introduces a new scalar read. Edits to existing
+    // defaults are checked by replay, never by comparing ZIR references.
     fn same(a: *const Record, b: *const Record) bool {
         if (a == b) return true;
+        if (!std.mem.eql(u8, a.literal, b.literal)) return false;
         if (!std.mem.eql(u8, a.name, b.name) or !std.meta.eql(a.layout, b.layout) or a.fields.len != b.fields.len) return false;
         for (a.fields, b.fields) |x, y| {
+            if ((x.default_body == null) != (y.default_body == null)) return false;
             if (x.offset != y.offset or !std.meta.eql(x.ty, y.ty) or !std.mem.eql(u8, x.name, y.name)) return false;
         }
         return true;
@@ -344,11 +373,20 @@ pub fn typeOperand(p: *const Program, ref: Inst.Ref) !Inst.Ref {
     return ref;
 }
 
+pub fn recordType(p: *const Program, i: Inst.Index) !?*const Record {
+    if (p.tag(i) != .extended) return p.records.get(try p.declName(i.toRef()));
+    if (p.data(i).extended.opcode != .struct_decl or i == .main_struct_inst) return null;
+    const cache = p.local_records;
+    if (cache.types.get(i)) |record| return record;
+    const record = try p.makeRecord(cache.arena, "", i);
+    try cache.types.put(cache.arena, i, record);
+    return record;
+}
+
 pub fn element(p: *const Program, ref: Inst.Ref) !Element {
     const ty = try p.typeOperand(ref);
-    if (ty.toIndex() == null) return .{ .scalar = try Scalar.fromRef(ty) };
-    const name = try p.declName(ty);
-    return .{ .record = p.records.get(name) orelse return error.UnsupportedSignature };
+    const i = ty.toIndex() orelse return .{ .scalar = try Scalar.fromRef(ty) };
+    return .{ .record = try p.recordType(i) orelse return error.UnsupportedSignature };
 }
 
 pub const Array = struct {
@@ -901,8 +939,21 @@ pub const Read = struct {
     name: []const u8,
     fact: union(enum) { record: *const Record, builtin, decl_source },
 
-    pub fn layout(record: *const Record) Read {
-        return .{ .owner = record.name, .name = "", .fact = .{ .record = record } };
+    // Earlier declarations can move every instruction in an unchanged body.
+    local_offset: ?i64 = null,
+
+    fn anchor(decl: Decl) i64 {
+        const body = decl.value_body.?;
+        return @backingInt(body[body.len - 1]);
+    }
+
+    pub fn layout(record: *const Record, caller: Decl) Read {
+        return .{
+            .owner = record.name,
+            .name = "",
+            .fact = .{ .record = record },
+            .local_offset = if (record.name.len == 0) @as(i64, @backingInt(record.inst)) - anchor(caller) else null,
+        };
     }
 
     // Borrow the whole definition: even an unreferenced field can change
@@ -912,13 +963,22 @@ pub const Read = struct {
         return .{ .owner = p.decls.keys()[index], .name = source, .fact = .decl_source };
     }
 
-    pub fn valid(r: Read, p: *const Program) bool {
+    pub fn rebind(r: *Read, p: *const Program, caller: Decl) !bool {
         if (r.fact == .builtin) return p.isBuiltin(r.name);
         if (r.fact == .decl_source) {
-            const decl = p.decls.get(r.owner) orelse return false;
-            return std.mem.eql(u8, r.name, p.tree.getNodeSource(decl.src_node));
+            const current = declSource(p, p.decls.getIndex(r.owner) orelse return false);
+            if (!std.mem.eql(u8, r.name, current.name)) return false;
+            r.* = current;
+            return true;
         }
-        return r.fact.record.same(p.records.get(r.owner) orelse return false);
+        const record = if (r.local_offset) |offset| blk: {
+            const n = std.math.cast(u32, anchor(caller) + offset) orelse return false;
+            if (n >= p.zir.instructions.len or p.tag(@fromBackingInt(n)) != .extended) return false;
+            break :blk try p.recordType(@fromBackingInt(n)) orelse return false;
+        } else p.records.get(r.owner) orelse return false;
+        if (!r.fact.record.same(record)) return false;
+        r.* = layout(record, caller);
+        return true;
     }
 };
 

@@ -73,11 +73,9 @@ const Unit = struct {
     evaluated: bool,
     state: Scheduler.State,
 
-    fn valid(u: Unit, p: *const Program, source: []const u8) bool {
+    fn valid(u: Unit, source: []const u8) bool {
         // Runtime bindings record signatures, not the bodies read by comptime.
-        if (u.evaluated or !std.mem.eql(u8, u.source, source)) return false;
-        for (u.reads) |read| if (!read.valid(p)) return false;
-        return true;
+        return !u.evaluated and std.mem.eql(u8, u.source, source);
     }
 };
 
@@ -279,7 +277,7 @@ const Snapshot = struct {
             // AstGen can fold a captured constant directly into a local body.
             const source = caller.source();
             const old = if (session.committed) |*prev| prev.units.getPtr(key) else null;
-            const valid = old != null and std.mem.eql(u8, old.?.file, file.path) and old.?.valid(p, source);
+            const valid = old != null and std.mem.eql(u8, old.?.file, file.path) and old.?.valid(source);
             if (valid and old.?.bindings.len == 0 and old.?.scalars.len == 0 and old.?.imports.len == 0 and old.?.reads.len == 0) {
                 // A leaf has no demands to replay. Its code and line rows
                 // must outlive the previous snapshot, even after a move.
@@ -295,7 +293,7 @@ const Snapshot = struct {
             }
             var evaluation = Comptime.init(session.gpa, scratch, a);
             var sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
-            const reuse = valid and try sema.replay(old.?.bindings, old.?.scalars, old.?.imports);
+            const reuse = valid and try sema.replay(old.?.bindings, old.?.scalars, old.?.imports, old.?.reads);
             var state: Scheduler.State = undefined;
             if (reuse) {
                 state = .{ .done = try a.dupe(u8, old.?.state.done) };
@@ -378,16 +376,9 @@ const Snapshot = struct {
                     },
                 }
             }
-            const reads = try a.dupe(Program.Read, if (reuse) old.?.reads else sema.reads.items);
+            const reads = try a.dupe(Program.Read, sema.reads.items);
             for (reads) |*read| {
-                if (read.fact == .record) {
-                    read.* = .layout(p.records.get(read.owner).?);
-                    continue;
-                }
-                if (read.fact == .decl_source) {
-                    if (reuse) read.* = .declSource(p, p.decls.getIndex(read.owner).?);
-                    continue;
-                }
+                if (read.fact != .builtin) continue;
                 read.owner = try a.dupe(u8, read.owner);
                 read.name = try a.dupe(u8, read.name);
             }

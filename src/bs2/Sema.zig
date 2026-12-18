@@ -127,7 +127,8 @@ pub const Dependency = struct {
 const Binding = struct { dependency: Dependency, decl: Files.Decl, reached: Target = &.{} };
 
 const ScalarValue = union(enum) { integer: struct { number: i128, ty: ?Int }, boolean: bool, type_value: Inst.Ref };
-pub const ScalarRead = struct { target: names.Path, value: ScalarValue, order: u32 };
+const DefaultField = struct { layout: u32, index: u32, overridden: bool };
+pub const ScalarRead = struct { target: names.Path, value: ScalarValue, order: u32, default_field: ?DefaultField = null };
 const Observation = struct { read: ScalarRead, reached: Target };
 pub const ImportRead = struct {
     target: names.Path,
@@ -370,7 +371,7 @@ fn wrapStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const In
                 if (p.tag(ptr) != .alloc_inferred_comptime_mut or index + 1 >= body.len) return error.UnsupportedBody;
                 const resolved = body[index + 1];
                 if (p.tag(resolved) != .resolve_inferred_alloc or p.data(resolved).un_node.operand != store.lhs) return error.UnsupportedBody;
-                if (try s.bindInferredArray(resolved.toRef(), store.rhs)) continue;
+                if (try s.bindInferredAggregate(resolved.toRef(), store.rhs)) continue;
                 try s.variables.put(s.arena, resolved.toRef(), try s.inferVariable(store.rhs));
             } else {
                 const store: Inst.Bin = switch (p.tag(i)) {
@@ -642,7 +643,9 @@ fn replayNamespaces(s: *Sema, body: []const Inst.Index, depth: u32) !void {
     }
 }
 
-pub fn replay(s: *Sema, previous: []const Dependency, scalars: []const ScalarRead, imports: []const ImportRead) !bool {
+pub fn replay(s: *Sema, previous: []const Dependency, scalars: []const ScalarRead, imports: []const ImportRead, reads: []const Program.Read) !bool {
+    try s.reads.appendSlice(s.arena, reads);
+    for (s.reads.items) |*read| if (!try read.rebind(&s.file.program, s.caller.decl)) return false;
     for (imports) |old| {
         var origin: Files.Origin = .empty;
         const present = s.observeImport(old.target, old.order, old.name, &origin) catch |err| switch (err) {
@@ -655,11 +658,16 @@ pub fn replay(s: *Sema, previous: []const Dependency, scalars: []const ScalarRea
     // constant and contribute its tests. Never publish a partial replay.
     try s.scalars.ensureTotalCapacityPrecise(s.arena, scalars.len);
     for (scalars) |old| {
-        const current = s.observe(old.target, old.order, null) catch |err| switch (err) {
+        // The record layout read already checked field names and order.
+        const current = (if (old.default_field) |field|
+            s.observeDefault(field, old.order)
+        else
+            s.observe(old.target, old.order, null)) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return false,
         };
-        if (!std.meta.eql(old.value, current.read.value)) return false;
+        const used = old.default_field == null or !old.default_field.?.overridden;
+        if (used and !std.meta.eql(old.value, current.read.value)) return false;
         s.scalars.appendAssumeCapacity(current);
     }
     try s.bindings.ensureTotalCapacityPrecise(s.arena, previous.len);
@@ -811,9 +819,13 @@ fn parameter(s: *Sema, width: ir.Width) !ir.Ref {
 }
 
 fn observeElement(s: *Sema, elem: Program.Element) !void {
-    if (elem != .record) return;
-    for (s.reads.items) |read| if (read.fact == .record and read.fact.record == elem.record) return;
-    try s.reads.append(s.arena, .layout(elem.record));
+    if (elem == .record) _ = try s.observeRecord(elem.record);
+}
+
+fn observeRecord(s: *Sema, record: *const Program.Record) !u32 {
+    for (s.reads.items, 0..) |read, i| if (read.fact == .record and read.fact.record == record) return @intCast(i);
+    try s.reads.append(s.arena, .layout(record, s.caller.decl));
+    return @intCast(s.reads.items.len - 1);
 }
 
 // Pair each source statement with its ZIR result. A comptime-true guard
@@ -1022,7 +1034,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     if (init_store.lhs != p.data(ptr).un_node.operand) return unsupported;
                     const alloc = init_store.lhs.toIndex() orelse return unsupported;
                     if (p.tag(alloc) != .alloc_inferred_mut) return unsupported;
-                    if (try s.bindInferredArray(ref, init_store.rhs)) continue;
+                    if (try s.bindInferredAggregate(ref, init_store.rhs)) continue;
                     break :blk try s.inferVariable(init_store.rhs);
                 },
                 else => return unsupported,
@@ -1134,7 +1146,7 @@ const LayoutQuery = struct {
                 const child = try q.shape(bin.rhs, depth + 1);
                 return .{ .layout = try child.layout.array(len), .bits = if (child.bits) |bits| bits * len else null };
             },
-            .decl_val => if (p.records.get(try p.declName(ref))) |record| {
+            .decl_val, .extended => if (try p.recordType(i)) |record| {
                 if (q.scalar == null) try q.sema.observeElement(.{ .record = record });
                 return .{ .layout = record.layout, .bits = null };
             },
@@ -1301,6 +1313,32 @@ fn observe(s: *Sema, target: names.Path, order: u32, expr: ?Ast.Node.Index) !Obs
     var walk: ScalarWalk = .{};
     const value = try s.resolveScalar(s.file, target, &walk, 0, expr);
     return .{ .read = .{ .target = target, .value = value, .order = order }, .reached = walk.reached.items };
+}
+
+fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
+    const record = s.reads.items[read.layout].fact.record;
+    const field = record.fields[read.index];
+    const p = &s.file.program;
+    // AstGen's final break has no operand location for a field default.
+    errdefer if (s.error_file == null) {
+        var buf: [2]Ast.Node.Index = undefined;
+        const container = p.tree.fullContainerDecl(&buf, p.zir.getStructDecl(record.inst).src_node).?;
+        var index: usize = 0;
+        for (container.ast.members) |node| {
+            const member = p.tree.fullContainerField(node) orelse continue;
+            if (index == read.index) {
+                s.conversionFailure(s.file, member.ast.value_expr.unwrap().?);
+                break;
+            }
+            index += 1;
+        }
+    };
+    const initializer = try p.scalarBody(field.default_body.?);
+    var walk: ScalarWalk = .{};
+    // Zig checks the default even when an explicit value replaces it.
+    const raw = try s.scalarExpr(s.file, initializer, &walk, 0, record.baseline);
+    const value = try s.coerceScalar(raw, field.ty);
+    return .{ .read = .{ .target = .decl(record.name), .default_field = read, .value = value, .order = order }, .reached = walk.reached.items };
 }
 
 fn rootLocal(s: *Sema, i: Inst.Index) !Local {
@@ -1934,14 +1972,15 @@ fn undefinedArray(s: *Sema, ty: Inst.Ref) !?Local {
     } };
 }
 
-fn bindInferredArray(s: *Sema, ref: Inst.Ref, rhs: Inst.Ref) !bool {
+fn bindInferredAggregate(s: *Sema, ref: Inst.Ref, rhs: Inst.Ref) !bool {
     const i = rhs.toIndex() orelse return false;
     const tag = s.file.program.tag(i);
-    if (tag != .array_init and tag != .struct_init_empty) return false;
+    if (tag != .array_init and tag != .struct_init_empty and tag != .struct_init) return false;
     // `var b = a` can reuse a const initializer's ZIR. A copy must
     // snapshot its bytes, never rerun its effects.
     if (s.locals.contains(rhs)) return error.UnsupportedBody;
-    try s.bindMutableArray(ref, try s.aggregateInit(i, 0, null));
+    const value = try s.aggregateInit(i, 0, null);
+    if (value == .record) try s.locals.put(s.arena, ref, value) else try s.bindMutableArray(ref, value);
     return true;
 }
 
@@ -1958,8 +1997,9 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
     const p = &s.file.program;
     const i = rhs.toIndex() orelse return null;
     switch (p.tag(i)) {
-        .validate_ptr_array_init, .struct_init_empty_result => {
-            const ptrs = if (p.tag(i) == .validate_ptr_array_init) aggregate.Stores.components(&p.zir, i) else &.{};
+        .struct_init_empty_result => return try s.emptyAggregate(ty, null, 0),
+        .validate_ptr_array_init => {
+            const ptrs = aggregate.Stores.components(&p.zir, i);
             const query: LayoutQuery = .{ .sema = s, .file = s.file };
             const elem = try query.arrayElement(ty, ptrs.len);
             const operands = try s.arena.alloc(Inst.Ref, ptrs.len);
@@ -1982,9 +2022,21 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
     }
 }
 
+fn emptyAggregate(s: *Sema, ty: Inst.Ref, declared: ?Inst.Ref, depth: u32) !Local {
+    const p = &s.file.program;
+    if (p.tag(ty.toIndex() orelse return error.TypeMismatch) == .array_type) {
+        const query: LayoutQuery = .{ .sema = s, .file = s.file };
+        return s.initArray(try query.array(.{ .ty = ty, .operands = &.{} }, declared), null, depth);
+    }
+    const elem = try p.element(ty);
+    if (declared) |dest| if (!std.meta.eql(try p.element(dest), elem)) return error.TypeMismatch;
+    return s.recordInit(elem, &.{}, depth);
+}
+
 fn aggregateInit(s: *Sema, i: Inst.Index, depth: u32, declared: ?Inst.Ref) anyerror!Local {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
+    if (p.tag(i) == .struct_init_empty) return s.emptyAggregate(p.data(i).un_node.operand, declared, depth);
     if (p.tag(i) == .struct_init) {
         const n = p.zir.extraData(Inst.StructInit, p.data(i).pl_node.payload_index).data.fields_len;
         const fields = try aggregate.structInit(&p.zir, i, try s.arena.alloc(aggregate.InitField, n));
@@ -1998,7 +2050,6 @@ fn aggregateInit(s: *Sema, i: Inst.Index, depth: u32, declared: ?Inst.Ref) anyer
 
 fn recordInit(s: *Sema, elem: Program.Element, fields: []const aggregate.InitField, depth: u32) !Local {
     if (elem != .record) return error.UnsupportedExpression;
-    try s.observeElement(elem);
     const ptr = try s.stackSpace(elem.layout());
     try s.initRecord(ptr, 0, elem.record, fields, depth);
     return .{ .record = .{ .ptr = ptr, .ty = elem.record } };
@@ -2031,11 +2082,30 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
 }
 
 fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, fields: []const aggregate.InitField, depth: u32) !void {
-    if (fields.len != record.fields.len) return error.MissingMember;
+    const layout = try s.observeRecord(record);
     for (fields, 0..) |init_field, index| {
         const field = try record.initField(fields, index);
         try s.storeScalar(ptr, offset + field.offset, field.ty, init_field.operand, depth);
     }
+    var initialized = fields.len;
+    for (record.fields, 0..) |field, index| {
+        if (field.default_body == null) continue;
+        const overridden = for (fields) |explicit| {
+            if (std.mem.eql(u8, field.name, explicit.name)) break true;
+        } else false;
+        const observed = try s.observeDefault(.{ .layout = layout, .index = @intCast(index), .overridden = overridden }, s.next_order);
+        try s.scalars.append(s.arena, observed);
+        s.next_order += 1;
+        if (overridden) continue;
+        initialized += 1;
+        const value = switch (observed.read.value) {
+            .boolean => |b| try s.coerce(.{ .literal = @intFromBool(b) }, byte),
+            .integer => |n| try s.coerce(.{ .literal = n.number }, field.ty.integer),
+            .type_value => unreachable,
+        };
+        _ = try s.add(.{ .width = field.ty.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = offset + field.offset, .value = value } } });
+    }
+    if (initialized != record.fields.len) return error.MissingMember;
 }
 
 fn storeScalar(s: *Sema, ptr: ir.Ref, offset: u32, ty: Program.Scalar, operand: Inst.Ref, depth: u32) !void {
@@ -3252,13 +3322,13 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
             return .{ .known = s.evaluation.depth != 0 };
         },
         .decl_val, .field_ptr_load => {
-            const local = try s.rootLocal(cmp);
+            const local = if (p.tag(cmp) == .decl_val) try s.rootLocal(cmp) else try s.fieldLocal(cmp, depth);
             if (local != .boolean) {
                 s.rejected = .{ .ref = condition, .value = local };
                 s.reason = .constant_type_mismatch;
                 return error.TypeMismatch;
             }
-            return .{ .known = s.values.items[local.boolean].kind.constant != 0 };
+            return s.compare(.neq, local.boolean, try s.coerce(.{ .literal = 0 }, byte), byte);
         },
         .call, .field_call, .elem_ptr_load, .block, .loop, .switch_block, .block_comptime, .load, .optional_payload_safe, .optional_payload_unsafe => return s.compare(.neq, try s.boolValue(condition, depth), try s.coerce(.{ .literal = 0 }, byte), byte),
         .as_node => {
@@ -4133,7 +4203,6 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (obj != .record) return error.UnsupportedExpression;
     const record = obj.record;
     const f = record.ty.fields[try record.ty.fieldIndex(name)];
-    if (f.ty != .integer) return error.TypeMismatch;
     return .typed(f.ty, try s.add(.{ .width = f.ty.storage(), .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } }));
 }
 

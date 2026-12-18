@@ -59,9 +59,14 @@ pub const File = struct {
 
     fn parse(gpa: Allocator, path: []const u8, input: Input, modules: *const import_path.Modules, failure: *?Diagnostic) !*File {
         var arena = std.heap.ArenaAllocator.init(gpa);
-        errdefer arena.deinit();
-        const a = arena.allocator();
-        const file = try a.create(File);
+        const file = arena.allocator().create(File) catch |err| {
+            arena.deinit();
+            return err;
+        };
+        // Lazy record lookups retain this allocator, so give it a stable address.
+        file.arena = arena;
+        errdefer file.arena.deinit();
+        const a = file.arena.allocator();
         file.path = try a.dupe(u8, path);
         file.program = switch (input) {
             .bytes => |source| try Program.parse(gpa, a, path, try a.dupeSentinel(u8, source, 0), failure),
@@ -93,7 +98,6 @@ pub const File = struct {
             symbol.* = if (decl.linkage == .normal) try a.print("{s}:{s}", .{ path, name }) else name;
         }
         file.symbols = symbols;
-        file.arena = arena;
         return file;
     }
 };

@@ -9,21 +9,21 @@ const frontend = @import("frontend");
 const Zir = frontend.Zir;
 const Inst = Zir.Inst;
 
-pub const Field = struct { name: []const u8, ty: Inst.Ref };
+pub const Field = struct { name: []const u8, ty: Inst.Ref, default_body: ?[]const Inst.Index };
 
 pub fn fields(zir: *const Zir, i: Inst.Index, scratch: []Field) ![]const Field {
     const inst = zir.instructions.get(@backingInt(i));
     if (inst.tag != .extended or inst.data.extended.opcode != .struct_decl) return error.UnsupportedDeclaration;
     const decl = zir.getStructDecl(i);
     if (decl.layout == .@"packed" or decl.captures.len != 0 or
-        decl.field_align_body_lens != null or decl.field_default_body_lens != null or
+        decl.field_align_body_lens != null or
         decl.field_comptime_bits != null) return error.UnsupportedDeclaration;
     if (decl.field_names.len > scratch.len) return error.NoSpaceLeft;
     var it = decl.iterateFields();
     while (it.next()) |field| {
         const last = zir.instructions.get(@backingInt(field.type_body[field.type_body.len - 1]));
         if (last.tag != .break_inline) return error.UnsupportedDeclaration;
-        scratch[field.idx] = .{ .name = zir.nullTerminatedString(field.name), .ty = last.data.@"break".operand };
+        scratch[field.idx] = .{ .name = zir.nullTerminatedString(field.name), .ty = last.data.@"break".operand, .default_body = field.default_body };
     }
     return scratch[0..decl.field_names.len];
 }
@@ -77,12 +77,13 @@ pub const Stores = struct {
 
     pub fn record(s: *Stores, zir: *const Zir, i: Inst.Index, scratch: []InitField) ![]const InitField {
         const ptrs = components(zir, i);
-        if (ptrs.len != scratch.len) return error.MissingMember;
-        for (ptrs, scratch) |ptr, *field| {
+        if (ptrs.len > scratch.len) return error.MissingMember;
+        const out = scratch[0..ptrs.len];
+        for (ptrs, out) |ptr, *field| {
             const info = zir.extraData(Inst.Field, zir.instructions.items(.data)[@backingInt(ptr)].pl_node.payload_index).data;
             field.* = .{ .name = zir.nullTerminatedString(info.field_name_start), .operand = try s.take(ptr.toRef()) };
         }
-        return scratch;
+        return out;
     }
 };
 
@@ -188,7 +189,7 @@ test "inferred array length, contextual and explicit structs preserve source ord
 test "untyped initializers and unsupported shapes" {
     var zir = try lower(
         \\const items = .{ .{ .z = 1 }, 0 };
-        \\const Defaults = struct { x: u8 = 0 };
+        \\const Defaults = struct { x: u8 = 0, y: bool };
         \\const Tuple = struct { u8, bool };
     );
     defer zir.deinit(testing.allocator);
@@ -206,5 +207,9 @@ test "untyped initializers and unsupported shapes" {
     try testing.expectError(error.UnsupportedExpression, structInit(&zir, items, &scratch));
     try testing.expectError(error.UnsupportedExpression, arrayInit(&zir, array.operands[0].toIndex().?));
     var buf: [2]Field = undefined;
-    for (decls[1..]) |decl| try testing.expectError(error.UnsupportedDeclaration, fields(&zir, value(&zir, decl), &buf));
+    const fs = try fields(&zir, value(&zir, decls[1]), &buf);
+    const body = fs[0].default_body.?;
+    try testing.expectEqual(Inst.Ref.zero, zir.instructions.get(@backingInt(body[body.len - 1])).data.@"break".operand);
+    try testing.expect(fs[1].default_body == null);
+    try testing.expectError(error.UnsupportedDeclaration, fields(&zir, value(&zir, decls[2]), &buf));
 }

@@ -249,6 +249,128 @@ test "an invalid scalar edit cannot replace committed data and empty arrays rema
     try testing.expectError(error.IndexOutOfBounds, s.compile("const xs = [_]u8{}; export fn main() u8 { return xs[0]; }", "main"));
 }
 
+test "local and direct records retain distinct identities and replay their own defaults" {
+    const body =
+        \\fn local() u32 {
+        \\    const S = struct { a: u32 = base };
+        \\    _ = S{ .a = 1 };
+        \\    const r = S{};
+        \\    return r.a;
+        \\}
+        \\export fn main() u32 {
+        \\    const r: extern struct { x: u8, y: u32 } = .{ .y = 7, .x = 3 };
+        \\    return local() + r.x + r.y + @sizeOf(struct { a: u32 });
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try checkSource(&s, "const base = 9;" ++ body, "main", 23);
+    try checkSource(&s, "const base = 12;" ++ body, "main", 26);
+    try testing.expectEqual(1, s.committed.?.reused);
+    // The first record now has the old layout and default value, but no
+    // dependency on base. Replaying local against it would miss this edit.
+    const shifted = "fn other() u32 { const r = (struct { a: u32 = 12 }){}; return r.a; }";
+    try checkSource(&s, shifted ++ "const base = 12;" ++ body, "main", 26);
+    try testing.expectEqual(2, s.committed.?.reused);
+    try checkSource(&s, shifted ++ "const base = 17;" ++ body, "main", 31);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try checkSource(&s, "const base = 17;" ++ body, "main", 31);
+    try testing.expectEqual(2, s.committed.?.reused);
+    try checkSource(&s, shifted ++ "export fn main() u32 { return other(); }", "main", 12);
+    try testing.expectError(error.TypeMismatch, s.compile(
+        \\export fn main() u32 {
+        \\    const A = struct { a: u32 };
+        \\    const B = struct { a: u32 };
+        \\    const r: A = B{ .a = 3 };
+        \\    return r.a;
+        \\}
+    , "main"));
+    try checkSource(&s,
+        \\export fn main() u8 {
+        \\    const @":1" = struct { a: u8 = @as(u8, 3) };
+        \\    const B = struct { a: u8 = 5 };
+        \\    const r = @":1"{};
+        \\    const b = B{};
+        \\    return r.a * 10 + b.a;
+        \\}
+    , "main", 35);
+}
+
+test "only omitted record fields depend on defaults across edits and rollback" {
+    const body =
+        \\fn explicit() u32 {
+        \\    const r: R = .{ .y = 4, .x = 3 };
+        \\    return r.x + r.y;
+        \\}
+        \\export fn main() u32 {
+        \\    const a = R{};
+        \\    const b: R = .{};
+        \\    const c = R{ .x = 2 };
+        \\    return a.x + b.y + c.x + c.y + explicit();
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const revisions = [_]struct { base: u8, x: ?u16, reused: usize = 0 }{
+        .{ .base = 8, .x = 11 },
+        .{ .base = 8, .x = 19, .reused = 1 },
+        .{ .base = 8, .x = null },
+        .{ .base = 8, .x = 256 },
+        .{ .base = 8, .x = 19, .reused = 2 },
+        .{ .base = 5, .x = 19, .reused = 1 },
+        .{ .base = 8, .x = 11, .reused = 1 },
+    };
+    for (revisions) |rev| {
+        var buf: [512]u8 = undefined;
+        var literal: [16]u8 = undefined;
+        const default = if (rev.x) |x| try std.mem.print(&literal, " = {d}", .{x}) else "";
+        const source = try std.mem.printSentinel(&buf, "const base = {d}; const R = struct {{ x: u8{s}, y: u16 = base + 1 }};\n{s}", .{ rev.base, default, body }, 0);
+        const x = rev.x orelse {
+            try testing.expectError(error.MissingMember, s.compile(source, "main"));
+            continue;
+        };
+        if (x > 255) {
+            try testing.expectError(error.OutOfRange, s.compile(source, "main"));
+            continue;
+        }
+        const y = rev.base + 1;
+        try checkSource(&s, source, "main", x + y + 2 + y + 3 + 4);
+        try testing.expectEqual(rev.reused, s.committed.?.reused);
+    }
+}
+
+test "an explicit override still checks the default on replay" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "const R = struct { x: u8 = ";
+    const body = " }; export fn main() u8 { var r = R{ .x = 4 }; _ = &r; return r.x; }";
+    try checkSource(&s, prefix ++ "123" ++ body, "main", 4);
+    try testing.expectError(error.OutOfRange, s.compile(prefix ++ "256" ++ body, "main"));
+    try testing.expectEqual(prefix.len + 1, s.diagnostic.?.location.column);
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "true" ++ body, "main"));
+    try checkSource(&s, prefix ++ "255" ++ body, "main", 4);
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
+test "partial records preserve explicit call order and signed and boolean defaults" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compile(
+        \\var count: u8 = 0;
+        \\fn next() u8 { count += 1; return count; }
+        \\const R = struct { x: u8, ok: bool = true, y: u8 = 9, delta: i8 = -3 };
+        \\export fn main() u8 {
+        \\    const a: R = .{ .y = next(), .x = next() };
+        \\    const b = R{ .ok = false, .x = next() };
+        \\    if (!a.ok or b.ok or b.delta != -3) return 0;
+        \\    return a.x * 10 + a.y + b.x + b.y;
+        \\}
+    , "main");
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .exited = 33 });
+    try testing.expectError(error.MissingMember, s.compile("const R = struct { x: u8, y: u8 = 1 }; export fn main() u8 { const a: R = .{ .y = 2 }; return a.y; }", "main"));
+}
+
 test "typed locals initialize in place in source order, including mixed record literals" {
     const source =
         \\const R = struct { x: u8, y: u32 };
