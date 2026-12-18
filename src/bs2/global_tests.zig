@@ -500,6 +500,117 @@ test "qualified and lexical stores share the declaring namespace across alias ed
     try tests.checkSource(&s, prefix ++ " A;" ++ body, "start", 139);
 }
 
+test "a file record singleton copies a named initializer and relinks its opaque context" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Threaded = @This();
+        \\busy_count: usize = 0,
+        \\join_requested: bool = false,
+        \\context: *anyopaque,
+        \\var storage: u32 = 0;
+        \\var other: u32 = 7;
+        \\pub const init_single_threaded: Threaded = .{ .busy_count = 17, .context = &
+    ;
+    const body =
+        \\ };
+        \\var global_single_threaded_instance: Threaded = .init_single_threaded;
+        \\pub const global_single_threaded: *Threaded = &global_single_threaded_instance;
+        \\export fn start() usize {
+        \\    const t = global_single_threaded;
+        \\    t.busy_count += 25;
+        \\    if (@intFromPtr(t.context) != @intFromPtr(&storage)) return 1;
+        \\    return global_single_threaded.busy_count;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "storage" ++ body, "start", 42);
+    try tests.checkSource(&s, prefix ++ "other" ++ body, "start", 1);
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
+test "global record edges follow edits independently of text reuse" {
+    // Zig's own layout is the oracle. The initializer reverses both pointers,
+    // and the backing cell is reachable only by following a relocation.
+    const Model = struct {
+        n: u8,
+        next: *Self,
+        prev: *const Self,
+
+        const Self = @This();
+    };
+    const prefix =
+        \\const Cell = struct { n: u8, next: *@This(), prev: *const @This() };
+        \\pub const handle: *Cell = &a;
+        \\export fn start() u8 {
+        \\    const p = handle;
+        \\    p.next.n = 25;
+        \\    return handle.n + p.next.n;
+        \\}
+        \\var a: Cell = .{ .prev = &a, .n = 17, .next = &
+    ;
+    const other = "b }; var b: Cell = .{ .n = 9, .prev = &b, .next = &a };";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, prefix ++ "a };", "start", 50);
+    try testing.expectEqual(1, s.committed.?.data.count());
+    try tests.checkSource(&s, prefix ++ other, "start", 42);
+    const snapshot = s.committed.?;
+    try testing.expectEqual(1, snapshot.reused);
+    try testing.expectEqual(2, snapshot.data.count());
+    for ([_][]const u8{ "root.zig:a", "root.zig:b" }, 0..) |name, i| {
+        const atom = snapshot.data.get(name).?;
+        try testing.expectEqual(@sizeOf(Model), atom.bytes.len);
+        try testing.expectEqual(@alignOf(Model), atom.alignment);
+        try testing.expectEqual(@as(u8, if (i == 0) 17 else 9), atom.bytes[@offsetOf(Model, "n")]);
+        try testing.expectEqual(2, atom.pointers.len);
+        const offsets = [_]usize{ @offsetOf(Model, "next"), @offsetOf(Model, "prev") };
+        const targets = [_][]const u8{ if (i == 0) "root.zig:b" else "root.zig:a", name };
+        for (atom.pointers, offsets, targets) |ptr, offset, target| {
+            try testing.expectEqual(offset, ptr.offset);
+            try testing.expectEqualStrings(target, ptr.target);
+            try testing.expectEqual(.abs64, ptr.encoding);
+            try testing.expectEqual(0, ptr.target_offset);
+        }
+    }
+    try testing.expectError(error.MissingMember, s.begin(prefix ++ "b }; var b: Cell = .{ .next = &a, .n = 1 };", "start"));
+    try testing.expectError(error.Lowering, s.begin(prefix ++ "b };", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "b }; const b: Cell = undefined;", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "b }; var b: u8 = 0;", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "b }; const Other = struct { n: u8, next: *@This(), prev: *const @This() }; var b: Other = undefined;", "start"));
+    try testing.expectEqual(2, s.committed.?.data.count());
+    try tests.checkSource(&s, prefix ++ "a };", "start", 50);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try testing.expectEqual(1, s.committed.?.data.count());
+}
+
+test "local static cycles preserve identity through writes and read-only edges" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        other: *@This(), x: u8,
+        \\        var a: @This() = .{ .other = &b, .x = undefined };
+        \\        var b: @This() = .{ .other = &a, .x = undefined };
+        \\    };
+        \\    const T = struct {
+        \\        other: *const @This(), x: u8,
+        \\        const a: @This() = .{ .other = &a, .x = 2 };
+        \\    };
+        \\    S.a.other.x = 13;
+        \\    S.a.other.other.x = 27;
+        \\    if (S.b.other != &S.a or T.a.other != &T.a) return 0;
+        \\    return S.b.x + S.a.x + T.a.other.x;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    const image = try s.compile("const unused = 42;\n" ++ source, "start");
+    defer testing.allocator.free(image);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try tests.compareFresh(testing.allocator, "const unused = 42;\n" ++ source, "start", image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
 test "static pointers rebind the same global cells across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

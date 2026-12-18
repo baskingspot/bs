@@ -1229,6 +1229,7 @@ pub const Array = struct {
 pub const Global = struct {
     ty: Element,
     operand: Inst.Ref,
+    owner: ?Inst.Index = null,
 
     pub fn scalar(g: Global) !Scalar {
         return if (g.ty == .scalar) g.ty.scalar else error.TypeMismatch;
@@ -1238,7 +1239,7 @@ pub const Global = struct {
 pub const StaticPointer = struct {
     pub const Access = struct { writable: bool, optional: bool };
     access: Access,
-    child: ?Int,
+    child: ?Element,
     address: Inst.Ref,
 };
 
@@ -1260,17 +1261,21 @@ pub fn staticPointer(p: *const Program, decl: Decl) !?StaticPointer {
     };
     const ty = (try p.result(annotation)).toIndex() orelse return null;
     const optional = p.tag(ty) == .optional_type;
-    if (annotation.len != @as(usize, 2) + @intFromBool(optional)) return null;
+    const named = !optional and annotation.len == 3 and p.tag(annotation[0]) == .decl_val;
+    if (!named and annotation.len != @as(usize, 2) + @intFromBool(optional)) return null;
     const child = if (optional) p.data(ty).un_node.operand else ty.toRef();
-    if (child != annotation[0].toRef()) return null;
+    if (child != annotation[@intFromBool(named)].toRef()) return null;
     const ptr = try pointer.decode(&p.zir, child) orelse return null;
     if (ptr.passing != .writable and ptr.passing != .read_only) return null;
-    const int = intType(ptr.elem) catch return null;
+    const elem: Element = if (named) blk: {
+        if (ptr.elem != annotation[0].toRef()) return null;
+        break :blk .{ .record = try p.argumentRecord(try p.declName(ptr.elem)) orelse return null };
+    } else .{ .scalar = .{ .integer = intType(ptr.elem) catch return null } };
     if (!optional and address == .null_value) return error.TypeMismatch;
-    return .{ .access = .{ .writable = ptr.passing == .writable, .optional = optional }, .child = int, .address = address };
+    return .{ .access = .{ .writable = ptr.passing == .writable, .optional = optional }, .child = elem, .address = address };
 }
 
-pub fn global(p: *const Program, decl: Decl) !Global {
+pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index) !Global {
     try p.checkDecl(decl);
     if (decl.is_pub or decl.is_threadlocal or decl.linkage != .normal) return error.UnsupportedDeclaration;
     const body = decl.value_body orelse return error.UnsupportedDeclaration;
@@ -1292,16 +1297,32 @@ pub fn global(p: *const Program, decl: Decl) !Global {
         if (p.tag(body[0]) != .decl_val) return error.UnsupportedDeclaration;
         break :blk body[0].toRef();
     };
-    for (body[0 .. body.len - 1]) |i| switch (p.tag(i)) {
-        .decl_val, .int, .negate, .validate_struct_init_result_ty, .validate_struct_init_ty, .struct_init_field_type, .struct_init, .struct_init_empty_result, .struct_init_empty => {},
+    const record = (if (names.isThis(&p.zir, ty))
+        try p.recordType(owner orelse .main_struct_inst)
+    else
+        try p.argumentRecord(try p.declName(ty))) orelse return error.UnsupportedSignature;
+    if (record.layout.size == 0) return error.UnsupportedSignature;
+    // A file container can initialize its singleton from a named constant.
+    // Copy the literal into the instance, never alias the constant's storage.
+    const init = if (owner == null and record.inst == .main_struct_inst and body.len == 2 and p.tag(body[0]) == .decl_literal and operand == body[0].toRef()) blk: {
+        const field = p.zir.extraData(Inst.Field, p.data(body[0]).pl_node.payload_index).data;
+        const source = p.decls.get(p.zir.nullTerminatedString(field.field_name_start)) orelse return error.MissingMember;
+        try p.checkDecl(source);
+        if (source.kind != .@"const" or source.linkage != .normal) return error.TypeMismatch;
+        const annotation = source.type_body orelse return error.UnsupportedDeclaration;
+        if (annotation.len != 2 or try p.result(annotation) != annotation[0].toRef()) return error.UnsupportedDeclaration;
+        if (!try p.isThisBody(annotation) and try p.argumentRecord(try p.declName(annotation[0].toRef())) != record) return error.TypeMismatch;
+        break :blk source.value_body orelse return error.UnsupportedDeclaration;
+    } else body;
+    for (init[0 .. init.len - 1]) |i| switch (p.tag(i)) {
+        .decl_ref, .validate_ref_ty, .decl_val, .int, .negate, .validate_struct_init_result_ty, .validate_struct_init_ty, .struct_init_field_type, .struct_init, .struct_init_empty_result, .struct_init_empty => {},
         else => return error.UnsupportedExpression,
     };
-    const record = try p.argumentRecord(try p.declName(ty)) orelse return error.UnsupportedSignature;
-    if (record.layout.size == 0) return error.UnsupportedSignature;
     for (record.fields) |field| {
+        if (field.ty == .record_pointer or field.ty == .context or field.ty == .optional_context) continue;
         if (field.ty != .scalar or (field.ty.scalar != .integer and field.ty.scalar != .boolean)) return error.UnsupportedSignature;
     }
-    return .{ .ty = .{ .record = record }, .operand = operand };
+    return .{ .ty = .{ .record = record }, .operand = try p.result(init), .owner = owner };
 }
 
 pub const StringInit = union(enum) { literal: []const u8, array: []const u8, embed: []const u8 };
@@ -4509,7 +4530,7 @@ pub fn isThisAlias(p: *const Program, index: Inst.Index) !bool {
     return p.isThisBody(decl.value_body orelse return false);
 }
 
-fn isThisBody(p: *const Program, body: []const Inst.Index) !bool {
+pub fn isThisBody(p: *const Program, body: []const Inst.Index) !bool {
     return body.len == 2 and try p.result(body) == body[0].toRef() and names.isThis(&p.zir, body[0].toRef());
 }
 
@@ -4635,6 +4656,7 @@ pub fn scalarBody(p: *const Program, body: []const Inst.Index) !Inst.Ref {
 
 pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !Inst.Ref {
     var result_ref = ref;
+    var receiver: ?Inst.Ref = null;
     // A literal result alone does not prove the initializer is pure.
     for (body[0 .. body.len - 1]) |i| switch (p.tag(i)) {
         .as_node => {
@@ -4664,6 +4686,14 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
         },
         .switch_block, .has_decl, .has_field, .field_type_ref, .slice_start, .slice_end, .enum_literal, .dbg_stmt => {},
         .validate_struct_init_ty, .validate_struct_init_result_ty, .struct_init, .struct_init_empty, .struct_init_empty_result, .struct_init_field_type, .decl_literal => {},
+        .optional_payload_safe_ptr => {
+            if (receiver != null) return error.UnsupportedExpression;
+            receiver = i.toRef();
+        },
+        .validate_ref_ty => {
+            const addr = result_ref.toIndex() orelse return error.UnsupportedExpression;
+            if (p.tag(addr) != .decl_ref and p.tag(addr) != .field_ptr) return error.UnsupportedExpression;
+        },
         .call, .field_call => if (p.callStatement(i)) return error.UnsupportedExpression,
         .sqrt, .floor, .ceil, .trunc, .round, .min, .max, .sin, .cos, .tan, .exp, .exp2, .log, .log2, .log10 => {},
         .extended => switch (p.data(i).extended.opcode) {
@@ -4679,6 +4709,10 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
         .size_of, .align_of, .bit_size_of, .offset_of, .bit_offset_of, .str, .array_type, .array_type_sentinel, .vector_type, .int_type, .ptr_type, .optional_type => {},
         else => return error.UnsupportedExpression,
     };
+    if (receiver) |obj| {
+        const call = result_ref.toIndex() orelse return error.UnsupportedExpression;
+        if (p.tag(call) != .field_call or p.zir.extraData(Inst.FieldCall, p.data(call).pl_node.payload_index).data.obj_ptr != obj) return error.UnsupportedExpression;
+    }
     return result_ref;
 }
 

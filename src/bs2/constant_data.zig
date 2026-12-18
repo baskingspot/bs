@@ -9,6 +9,7 @@ const Data = @import("atom").Data;
 const Pointer = @import("atom").Pointer;
 const Diagnostic = @import("diagnostic").Diagnostic;
 const Ref = @import("frontend").Zir.Inst.Ref;
+const names = @import("names");
 
 const Files = @import("Files.zig");
 const Program = @import("Program.zig");
@@ -38,15 +39,90 @@ pub const Table = struct {
     }
 };
 
-pub fn mutable(arena: Allocator, scratch: Allocator, p: *const Program, symbol: []const u8, global: Program.Global) !Data {
+const Address = struct { field: Program.Record.Field, name: []const u8 };
+
+pub const Cell = struct {
+    decl: Files.Decl,
+    global: Program.Global,
+
+    fn resolve(cell: Cell, arena: Allocator, address: Address) !Cell {
+        const file = cell.decl.file;
+        const p = &file.program;
+        const scope: ?names.Container = if (cell.global.owner) |owner| .{ .owner = owner, .scope = .checked } else null;
+        const binding = try names.lookup(&p.zir, &p.decls, scope, address.name);
+        const decl = switch (binding) {
+            .file => |index| file.declaration(index),
+            .sibling => |index| blk: {
+                // Keep the defining namespace's prefix, even after inlining
+                // into another file. The prefix can itself contain colons.
+                const symbol = cell.decl.symbol;
+                const len = p.zir.nullTerminatedString(cell.decl.decl.name).len;
+                const sibling = try arena.print("{s}{s}", .{ symbol[0 .. symbol.len - len], address.name });
+                break :blk Files.Decl.init(file, p.zir.getDeclaration(index), sibling);
+            },
+            .missing => return error.MissingMember,
+        };
+        try p.checkDecl(decl.decl);
+        const writable = switch (address.field.ty) {
+            .record_pointer => |ptr| ptr.writable,
+            .context, .optional_context => |access| access,
+            else => unreachable,
+        };
+        if (decl.decl.kind != .@"var" and (writable or decl.decl.kind != .@"const")) return error.TypeMismatch;
+        const target = try p.global(decl.decl, if (binding == .sibling) cell.global.owner else null);
+        if (address.field.ty == .record_pointer) {
+            const expected = if (address.field.ty.record_pointer.target) |name| blk: {
+                if (name.start != .decl or name.fields.len != 0) return error.UnsupportedSignature;
+                break :blk try p.argumentRecord(name.start.decl) orelse return error.UnsupportedSignature;
+            } else cell.global.ty.record;
+            if (target.ty != .record or !target.ty.record.sameType(expected)) return error.TypeMismatch;
+        }
+        return .{ .decl = decl, .global = target };
+    }
+};
+
+/// Rebuild the reachable data even on a code hit. Mark each symbol before
+/// following its edges so cycles need neither recursion nor placeholder bytes.
+pub fn globals(arena: Allocator, scratch: Allocator, atoms: *std.array_hash_map.String(Data), root: Cell) !void {
+    var pending: std.ArrayList(Cell) = .empty;
+    var addresses: std.ArrayList(Address) = .empty;
+    var current = root;
+    while (true) : (current = pending.pop() orelse break) {
+        const symbol = current.decl.symbol;
+        const slot = try atoms.getOrPut(arena, symbol);
+        if (slot.found_existing) continue;
+        addresses.clearRetainingCapacity();
+        const kind: Data.Kind = if (current.decl.decl.kind == .@"const") .rodata else .data;
+        var data = try storage(arena, scratch, &current.decl.file.program, symbol, kind, current.global, &addresses);
+        const pointers = try arena.alloc(Pointer, addresses.items.len);
+        for (addresses.items, pointers) |address, *ptr| {
+            const target = try current.resolve(arena, address);
+            ptr.* = .{ .offset = address.field.offset, .target = target.decl.symbol, .target_offset = 0, .encoding = .abs64 };
+            try pending.append(scratch, target);
+        }
+        std.mem.sort(Pointer, pointers, {}, Table.lessThan);
+        data.pointers = pointers;
+        try data.validate();
+        slot.value_ptr.* = data;
+    }
+}
+
+fn storage(arena: Allocator, scratch: Allocator, p: *const Program, symbol: []const u8, kind: Data.Kind, global: Program.Global, addresses: *std.ArrayList(Address)) !Data {
     const layout = global.ty.layout();
-    if (global.operand == .zero and global.ty == .scalar) return .bss(symbol, layout.size, layout.alignment);
+    if (kind == .data and global.operand == .zero and global.ty == .scalar) return .bss(symbol, layout.size, layout.alignment);
     if (global.operand == .undef) {
         const bytes = try arena.alloc(u8, layout.size);
         @memset(bytes, 0xaa);
-        return .initialized(symbol, .data, bytes, layout.alignment, &.{});
+        return .initialized(symbol, kind, bytes, layout.alignment, &.{});
     }
-    return encode(arena, scratch, p, symbol, .data, .literal(global.ty, &.{global.operand}, null));
+    if (global.ty == .scalar) return encode(arena, scratch, p, symbol, kind, .literal(global.ty, &.{global.operand}, null));
+    const bytes = try arena.alloc(u8, layout.size);
+    @memset(bytes, 0);
+    const record = global.ty.record;
+    const fields = try scratch.alloc(aggregate.InitField, record.fields.len);
+    const init = try p.recordFields(global.ty, global.operand, fields);
+    try writeRecord(scratch, p, bytes, record, init, addresses);
+    return .initialized(symbol, kind, bytes, layout.alignment, &.{});
 }
 
 pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: []const u8, kind: Data.Kind, array: Program.Array) !Data {
@@ -69,7 +145,7 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
             .scalar => |ty| try write(p, row, ty, operand),
             .record => |record| {
                 const init = try p.recordFields(elem, operand, fields);
-                try writeRecord(p, row, record, init);
+                try writeRecord(scratch, p, row, record, init, null);
             },
         }
     }
@@ -77,11 +153,11 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
     return .initialized(symbol, kind, bytes, layout.alignment, &.{});
 }
 
-fn writeRecord(p: *const Program, row: []u8, record: *const Program.Record, init: []const aggregate.InitField) !void {
+fn writeRecord(scratch: Allocator, p: *const Program, row: []u8, record: *const Program.Record, init: []const aggregate.InitField, addresses: ?*std.ArrayList(Address)) !void {
     // Zig checks defaults even when the initializer overrides them.
     var missing: usize = 0;
     for (record.fields) |field| {
-        if (field.ty != .scalar) return error.UnsupportedSignature;
+        if (field.ty != .scalar and (addresses == null or field.default_body != null)) return error.UnsupportedSignature;
         const body = field.default_body orelse {
             missing += 1;
             continue;
@@ -91,7 +167,17 @@ fn writeRecord(p: *const Program, row: []u8, record: *const Program.Record, init
     for (init, 0..) |item, j| {
         const field = try record.initField(init, j);
         if (field.default_body == null) missing -= 1;
-        try write(p, row[field.offset..], field.ty.scalar, item.operand);
+        if (field.ty == .scalar) {
+            try write(p, row[field.offset..], field.ty.scalar, item.operand);
+        } else if (item.operand == .undef) {
+            @memset(row[field.offset..][0..8], 0xaa);
+        } else if (item.operand == .null_value) {
+            if (field.ty != .optional_context and !(field.ty == .record_pointer and field.ty.record_pointer.optional)) return error.TypeMismatch;
+        } else {
+            if (p.tag(item.operand.toIndex() orelse return error.TypeMismatch) != .decl_ref) return error.TypeMismatch;
+            const path = try names.read(&p.zir, item.operand, null, &.{});
+            try addresses.?.append(scratch, .{ .field = field, .name = path.start.decl });
+        }
     }
     if (missing != 0) return error.MissingMember;
 }

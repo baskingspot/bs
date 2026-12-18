@@ -495,16 +495,13 @@ const Snapshot = struct {
                         }
                         if (str == .literal) bindings[index].kind.string.literal = slot.value_ptr.bytes[0..str.literal.len];
                     },
-                    .data, .global => {
+                    .global => |global| try constant_data.globals(a, scratch, &s.data, .{ .decl = binding.decl, .global = global }),
+                    .data => |array| {
                         // Code depends on shape alone. Always link this revision's bytes.
                         const slot = try s.data.getOrPut(a, symbol);
                         if (!slot.found_existing) {
                             const program = &binding.decl.file.program;
-                            const kind = binding.dependency.kind;
-                            slot.value_ptr.* = if (kind == .global)
-                                try constant_data.mutable(a, scratch, program, symbol, kind.global)
-                            else
-                                try constant_data.encode(a, scratch, program, symbol, if (binding.decl.decl.kind == .@"var") .data else .rodata, kind.data);
+                            slot.value_ptr.* = try constant_data.encode(a, scratch, program, symbol, if (binding.decl.decl.kind == .@"var") .data else .rodata, array);
                         }
                     },
                 }

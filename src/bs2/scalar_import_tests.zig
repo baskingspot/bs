@@ -6,6 +6,67 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a static optional method receiver follows the selected declaration across edits" {
+    const root = "const lib = @import(\"lib.zig\"); export fn start() u8 { const result = lib.Options.result; return result.code; }";
+    const lib =
+        \\const root = @import("root");
+        \\pub const Device = @import("Device.zig");
+        \\pub const Options = struct {
+        \\    const selected: ?*const Device = if (@hasDecl(root, "custom")) root.custom else Device.default;
+        \\    pub const result: Device = if (@hasDecl(root, "override")) root.override else selected.?.read();
+        \\};
+    ;
+    const device =
+        \\code: u8,
+        \\pub fn read(self: *const @This()) @This() { return .{ .code = self.code + 1 }; }
+        \\pub const default: *const @This() = &instance;
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = lib },
+        .{ .path = "Device.zig", .bytes = device ++ "const instance: @This() = .{ .code = 16 };" },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 17);
+    files[2].bytes = device ++ "const instance: @This() = .{ .code = 22 };";
+    try tests.checkFiles(&s, &files, "start", 23);
+    files[0].bytes = root ++ "const instance: lib.Device = .{ .code = 41 }; pub const custom: *const lib.Device = &instance;";
+    files[2].bytes = device ++ "const instance: @This() = @compileError(\"unselected default\");";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = root ++ "pub const custom: ?*const lib.Device = null;";
+    try testing.expectError(error.ComptimeError, s.compileFiles(&files, "start"));
+    try testing.expectEqualStrings("lib.zig", s.diagnostic.?.file);
+    try testing.expectEqualStrings("unable to unwrap null", s.diagnostic.?.reason.lowering);
+    files[0].bytes = root;
+    files[2].bytes = device ++ "const instance: @This() = .{ .code = 22 };";
+    try tests.checkFiles(&s, &files, "start", 23);
+}
+
+test "a static optional method mutates only the selected global" {
+    const root = "const lib = @import(\"lib.zig\"); export fn start() u8 { lib.selected.?.bump(); return lib.read(); }";
+    const lib =
+        \\pub const Counter = struct {
+        \\    n: u8,
+        \\    pub fn bump(self: *Counter) void { self.n += 3; }
+        \\};
+        \\var a: Counter = .{ .n = 7 };
+        \\var b: Counter = .{ .n = 7 };
+        \\pub fn read() u8 { return a.n; }
+        \\pub const selected: ?*Counter =
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = lib ++ " &a;" },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 10);
+    files[1].bytes = lib ++ " &b;";
+    try tests.checkFiles(&s, &files, "start", 7);
+    try testing.expect(s.committed.?.reused != 0);
+}
+
 test "method scalar reads replay sibling declarations in the current revision" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
