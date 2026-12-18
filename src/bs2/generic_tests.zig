@@ -672,6 +672,28 @@ test "record type arguments retain nominal specializations across layout edits" 
     try testing.expectEqual(3, s.committed.?.reused);
 }
 
+test "generic results retain the nominal record and follow its layout edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "const A = extern struct { x: ";
+    const suffix =
+        \\ };
+        \\const B = extern struct { x: u8 };
+        \\fn make(comptime T: type) T { return .{ .x = @sizeOf(T) }; }
+        \\export fn start() u8 {
+        \\    const a: A = make(A);
+        \\    const b: B = make(B);
+        \\    return @intCast(a.x * 10 + b.x);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "u8" ++ suffix, "start", 11);
+    try testing.expectEqual(3, s.committed.?.units.count());
+    try tests.checkSource(&s, prefix ++ "u32" ++ suffix, "start", 41);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try tests.checkSource(&s, prefix ++ "u32" ++ suffix, "start", 41);
+    try testing.expectEqual(3, s.committed.?.reused);
+}
+
 test "a local record checks its namespace at declaration" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

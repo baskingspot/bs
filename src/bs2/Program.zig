@@ -5526,6 +5526,13 @@ pub const Signature = struct {
             sig.result = .{ .record = try resolver.signatureRecord(decl, spec.result.struct_decl, sig.instance) };
             return;
         }
+        if (spec.wrapper == .plain and spec.result == .parameter) {
+            const arg = sig.instance[spec.result.parameter];
+            if (arg == .record_type) {
+                sig.result = .{ .record = arg.record_type.record };
+                return;
+            }
+        }
         if (spec.wrapper == .plain) if (sig.constantFloatType(p, spec.result)) |ref| {
             if (ref == .comptime_float_type) return error.UnsupportedSignature;
             sig.result = .{ .extended = ref };
