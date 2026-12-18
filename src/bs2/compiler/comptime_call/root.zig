@@ -120,9 +120,19 @@ pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.I
     const root = body[body.len - 2];
     const tags = zir.instructions.items(.tag);
     if (!mask) switch (tags[@backingInt(root)]) {
-        .block => {
-            if (tree.nodeTag(node) != .@"comptime") return null;
-            const inner = tree.nodeData(node).node;
+        .block => conditional: {
+            // A comptime variable points at its initializer, without an
+            // explicit keyword node. Never skip statements inside an arm.
+            const inner = if (tree.nodeTag(node) == .@"comptime") tree.nodeData(node).node else node;
+            if (tree.fullIf(inner)) |branch| {
+                if (branch.payload_token != null or branch.error_token != null) return null;
+                for ([_]Ast.Node.Index{ branch.ast.cond_expr, branch.ast.then_expr, branch.ast.else_expr.unwrap() orelse return null }) |part| switch (tree.nodeTag(part)) {
+                    .identifier, .number_literal => {},
+                    else => return null,
+                };
+                break :conditional;
+            }
+            if (inner == node) return null;
             if (tree.nodeTag(inner) != .@"orelse") return null;
             const lhs, const rhs = tree.nodeData(inner).node_and_node;
             var buf: [1]Ast.Node.Index = undefined;
@@ -130,7 +140,7 @@ pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.I
             if (tree.nodeTag(rhs) != .number_literal and tree.nodeTag(rhs) != .unreachable_literal and
                 !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(rhs)), "@compileError")) return null;
         },
-        .as_node, .builtin_call, .switch_block, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .int_from_ptr => {},
+        .as_node, .int_cast, .builtin_call, .switch_block, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .int_from_ptr => {},
         .int, .int_big, .shl, .shr, .abs, .negate, .add, .sub, .mul, .mul_add, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .min, .max, .sqrt, .floor, .ceil, .trunc, .round => {},
         .extended => switch (zir.instructions.items(.data)[@backingInt(root)].extended.opcode) {
             .round_op, .ret_addr, .min_multi, .max_multi => {},
@@ -206,7 +216,7 @@ pub fn valueBlock(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, 
     return .{ .statements = nodes[0 .. nodes.len - @intFromBool(explicit)], .body = body[0 .. body.len - 1], .fallback = fallback };
 }
 
-/// An unbraced comptime if yields the conditional directly instead of
+/// An unbraced comptime if or catch yields the conditional directly instead of
 /// wrapping it in ensure_result_used like a statement inside braces.
 pub fn ifStatement(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index) !Inst.Index {
     const body = try checkedBody(tree, zir, node, block, null);

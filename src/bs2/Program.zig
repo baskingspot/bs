@@ -6391,6 +6391,26 @@ pub fn ifStatement(p: *const Program, inst: Inst.Index) !IfStatement {
     return p.ifBlock(block);
 }
 
+/// A bare comptime break targets the surrounding runtime label. Keep the
+/// guard in the caller and reject any cleanup or effect we would skip.
+pub fn comptimeBreak(p: *const Program, block: Inst.Index, node: Ast.Node.Index, baseline: Ast.Node.Index) !IfStatement {
+    if (p.tag(block) != .block) return error.UnsupportedBody;
+    const cond = try p.conditional(block);
+    if (cond.no.len != 1 or try p.voidTarget(cond.no[0]) != block) return error.UnsupportedBody;
+    var yes = cond.yes;
+    if (p.tag(yes[0]) == .dbg_stmt) yes = yes[1..];
+    if (yes.len < 2 or p.tag(yes[0]) != .block_comptime or p.data(yes[0]).pl_node.src_node.toAbsolute(baseline) != node) return error.UnsupportedBody;
+    if (yes.len == 3) {
+        if (p.tag(yes[1]) != .ensure_result_used or p.data(yes[1]).un_node.operand != yes[0].toRef() or try p.voidTarget(yes[2]) != block) return error.UnsupportedBody;
+    } else if (yes.len != 2 or try p.breakTarget(yes[1]) != block or p.data(yes[1]).@"break".operand != yes[0].toRef()) return error.UnsupportedBody;
+    const body = p.comptimeBody(yes[0].toRef()).?;
+    for (body[0 .. body.len - 1]) |part| switch (p.tag(part)) {
+        .dbg_stmt, .restore_err_ret_index_unconditional => {},
+        else => return error.UnsupportedBody,
+    };
+    return .{ .condition = cond.condition, .action = body[body.len - 1], .yes = body };
+}
+
 pub fn ifBlock(p: *const Program, block: Inst.Index) !IfStatement {
     if (p.tag(block) != .block) return error.UnsupportedBody;
     const cond = try p.conditional(block);

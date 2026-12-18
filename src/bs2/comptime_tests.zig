@@ -11,6 +11,67 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime expression: integer cast keeps the destination type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "export fn start() u16 { const x: u16 = comptime @intCast(";
+    const tail = "); return x >> 8; }";
+    try tests.checkSource(&s, head ++ "513" ++ tail, "start", 2);
+    try testing.expectError(error.OutOfRange, s.begin(head ++ "65536" ++ tail, "start"));
+}
+
+test "comptime expression: conditional selects the initializer in each instance" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(comptime a: bool) u8 {
+        \\    const x: u8 = 7;
+        \\    const y: u8 = 3;
+        \\    comptime var z: u8 = if (a) x else y;
+        \\    _ = &z;
+        \\    return z;
+        \\}
+        \\export fn start() u8 { return choose(true) * 10 + choose(false); }
+    , "start", 73);
+    try testing.expectError(error.RuntimeArgument, s.compile("fn run(a: bool) u8 { const x = comptime if (a) 7 else 3; return x; } export fn start() u8 { return run(true); }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin("fn fail() void { unreachable; } export fn start() u8 { const x = comptime if (true) b: { fail(); break :b 1; } else 2; return x; }", "start"));
+}
+
+test "comptime expression: unbraced statement executes only the selected effect" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "export fn start() u8 { comptime if (";
+    const tail = ") @compileError(\"effect\"); return 11; }";
+    try tests.checkSource(&s, head ++ "false" ++ tail, "start", 11);
+    try testing.expectError(error.ComptimeError, s.begin(head ++ "true" ++ tail, "start"));
+}
+
+test "comptime expression: catch unreachable runs the call and traps on error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "fn check(ok: bool) !void { if (!ok) return error.Bad; } export fn start() u8 { comptime check(";
+    const tail = ") catch unreachable; return 9; }";
+    try tests.checkSource(&s, head ++ "true" ++ tail, "start", 9);
+    try testing.expectError(error.ReachedUnreachable, s.begin(head ++ "false" ++ tail, "start"));
+}
+
+test "comptime expression: a guarded break exits only on the taken edge" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn run(c: bool) u8 {
+        \\    var n: u8 = 2;
+        \\    blk: {
+        \\        if (c) { comptime break :blk; }
+        \\        n = 7;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return run(true) * 10 + run(false); }
+    , "start", 27);
+    try testing.expectError(error.UnsupportedBody, s.begin("export fn start() u8 { blk: { if (true) { comptime break :blk 1; } } return 9; }", "start"));
+}
+
 test "labeled comptime exits preserve effects and select only the reached value" {
     var s = Session.init(gpa);
     defer s.deinit();

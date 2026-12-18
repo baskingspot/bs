@@ -488,6 +488,15 @@ pub fn guardedExit(tree: Ast, node: Node) bool {
     return tree.nodeTag(action) == .@"break" or tree.nodeTag(action) == .@"continue";
 }
 
+pub fn guardedComptimeBreak(tree: Ast, node: Node) ?Node {
+    if (tree.nodeTag(node) != .if_simple) return null;
+    const branch = tree.ifSimple(node);
+    if (branch.payload_token != null) return null;
+    const action = singleAction(tree, branch.ast.then_expr) orelse return null;
+    if (tree.nodeTag(action) != .@"comptime" or tree.nodeTag(tree.nodeData(action).node) != .@"break") return null;
+    return action;
+}
+
 pub fn simpleIf(tree: Ast, node: Node, loop_body: bool) bool {
     if (tree.nodeTag(node) != .if_simple) return false;
     const branch = tree.ifSimple(node);

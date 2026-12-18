@@ -1505,21 +1505,23 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
                     try s.infer(plan.fallback, 0, null);
                 break :block;
             }
-            if (p.tree.nodeTag(node) == .@"comptime" and p.tree.fullIf(p.tree.nodeData(node).node) != null) {
+            if (p.tree.nodeTag(node) != .@"comptime") return error.UnsupportedBody;
+            const inner = p.tree.nodeData(node).node;
+            if (p.tree.fullIf(inner) != null or p.tree.nodeTag(inner) == .@"catch") {
                 const conditional = try comptime_call.ifStatement(p.tree, p.zir, node, root);
-                if (try s.statementIf(conditional, p.tree.nodeData(node).node, null, 0)) return s.finish(.qword);
+                if (try s.statementIf(conditional, inner, null, 0)) return s.finish(.qword);
                 return s.wrapBlock(&.{}, &.{});
             }
             const body = try comptime_call.blockBody(p.tree, p.zir, node, root);
-            const statements = p.tree.blockStatements(&buf, p.tree.nodeData(node).node) orelse return error.UnsupportedBody;
+            const statements = p.tree.blockStatements(&buf, inner) orelse return error.UnsupportedBody;
             return s.wrapBlock(statements, body);
         },
         .field_call, .block => |tag| receiver: {
             if (in_decl) break :receiver;
             // An orelse expression tests the call and unwraps its saved result.
             const method = if (tag == .field_call) root else blk: {
-                const test_inst = (try p.conditional(root)).condition.toIndex() orelse return error.UnsupportedBody;
-                if (p.tag(test_inst) != .is_non_null) return error.UnsupportedBody;
+                const test_inst = (try p.conditional(root)).condition.toIndex() orelse break :receiver;
+                if (p.tag(test_inst) != .is_non_null) break :receiver;
                 const call = p.data(test_inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
                 if (p.tag(call) != .field_call) break :receiver;
                 break :blk call;
@@ -3971,8 +3973,9 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             if (label) |scope| {
                 const unroll = scope.continue_block != null;
                 const node = if (unroll and p.tree.nodeTag(stmt) == .@"comptime") p.tree.nodeData(stmt).node else stmt;
-                if (iteration.guardedExit(p.tree, node)) {
-                    const guard = try p.ifStatement(inst);
+                const wrapped = if (unroll) null else iteration.guardedComptimeBreak(p.tree, node);
+                if (wrapped != null or iteration.guardedExit(p.tree, node)) {
+                    const guard = if (wrapped) |action| try p.comptimeBreak(block, action, s.baseline) else try p.ifStatement(inst);
                     const target = try p.exitTarget(guard.action, if (unroll) .break_inline else .@"break");
                     if (!unroll and target == s.value_block) {
                         if (try s.statementIf(block, stmt, result, depth)) return true;
@@ -4017,9 +4020,11 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             }
             if (p.tree.nodeTag(stmt) == .@"comptime") {
                 var buf: [2]Ast.Node.Index = undefined;
-                if (p.tree.blockStatements(&buf, p.tree.nodeData(stmt).node)) |nodes| {
+                const inner = p.tree.nodeData(stmt).node;
+                const nodes = p.tree.blockStatements(&buf, inner);
+                if (nodes != null or p.tree.nodeTag(inner) == .@"catch" or p.tree.fullIf(inner) != null) {
                     if (p.tag(block) != .block_comptime or p.data(block).pl_node.src_node.toAbsolute(s.baseline) != stmt) return unsupported;
-                    if (s.folded_return) |dest| if (nodes.len != 0 and p.tree.nodeTag(nodes[nodes.len - 1]) == .@"return") {
+                    if (s.folded_return) |dest| if (nodes) |items| if (items.len != 0 and p.tree.nodeTag(items[items.len - 1]) == .@"return") {
                         dest.* = (try s.comptimeReturn(block)).toRef();
                         return true;
                     };
