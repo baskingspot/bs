@@ -2066,6 +2066,10 @@ pub const Vector = struct {
     // Bound SSA expansion independently of the source-controlled branch quota.
     pub const max_lanes = 256;
 
+    pub fn indirect(v: Vector) bool {
+        return v.len != 0 and (v.lane == .layout_int or v.lane.child().is(.bool_type));
+    }
+
     pub fn layout(v: Vector) !Layout {
         return Layout.vector(v.len, if (v.lane.child().is(.bool_type)) .boolean else .{ .numeric = try v.lane.bits() });
     }
@@ -3799,7 +3803,7 @@ pub const Signature = struct {
                 const ty = sig.instance[param.ty.parameter];
                 if (ty == .type_arg and ty.type_arg == .vector) {
                     const v = ty.type_arg.vector;
-                    if (v.len != 0 and (v.lane == .layout_int or v.lane.child().is(.bool_type) or v.lane.child().extendedFloat())) {
+                    if (v.indirect() or (v.len != 0 and v.lane.child().extendedFloat())) {
                         sig.indirect_vectors[index] = @intCast(param.ty.parameter);
                         break :blk .{ .integer = .usize };
                     }

@@ -1464,7 +1464,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
             .optional_int => |n| .{ .optional_int = n },
             .type_value => |ty| .{ .type_value = ty },
             .field_names => |fields| .{ .field_names = fields },
-            .vector => |v| .{ .vector = .{ .lane = v.lane, .values = try parent.arena.dupe(Literal, v.values) } },
+            .vector => |v| .{ .vector = try v.clone(parent.arena) },
             else => return error.UnsupportedSignature,
         } };
         try s.endReturn(try s.coerce(.{ .literal = 0 }, byte));
@@ -9490,6 +9490,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         .bit_not, .clz, .ctz, .pop_count => |tag| {
             const arg = p.data(i).un_node.operand;
             const value = try s.unaryInput(arg, depth + 1);
+            if (tag == .bit_not and value == .vector_arg) return s.vectorBitwise(tag, value.vector_arg, null);
             if (value == .wide_vector) {
                 const v = value.wide_vector;
                 if (tag == .bit_not) {
@@ -9505,11 +9506,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (tag == .bit_not and value == .packed_words) return s.bitwiseWords(.xor, value, null);
             if (multiwordType(value)) |ty| {
                 if (tag != .bit_not) return .{ .integer = try s.multiwordCount(tag, ty, value) };
-                const one: Number = .{ .small = 1 };
-                const ones: Number = if (ty.signedness() == .signed)
-                    .{ .small = -1 }
-                else
-                    try (try one.shiftLeft(s.arena, ty.bits())).arithmetic(s.arena, .sub, one);
+                const ones = try s.bitMask(ty);
                 return s.integerResult(.{ .layout_int = ty }, null, try ones.arithmetic(s.arena, .xor, try s.comptimeInteger(value)));
             }
             if (value == .boolean) {
@@ -9626,6 +9623,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 } };
             }
             if (tag == .bit_and or tag == .bit_or or tag == .xor) {
+                if (lhs == .vector_arg and rhs == .vector_arg) return s.vectorBitwise(tag, lhs.vector_arg, rhs.vector_arg);
                 if (lhs == .packed_words) return s.bitwiseWords(try booleanOp(tag), lhs, rhs);
                 if (rhs == .packed_words) return s.bitwiseWords(try booleanOp(tag), rhs, lhs);
                 if (!lhs.vectorValue() and !rhs.vectorValue()) return s.knownBitwise(tag, lhs, rhs);
@@ -10087,7 +10085,14 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             .ty => |ty| .{ .type_value = ty },
             .present => unreachable,
         },
-        .bool_not, .bool_br_and, .bool_br_or, .has_decl, .has_field => true,
+        .bool_not => blk: {
+            if (try s.findLocal(p.data(i).un_node.operand)) |value| if (value == .vector_arg) {
+                if (!value.vector_arg.ty.lane.child().is(.bool_type)) return error.TypeMismatch;
+                return s.vectorBitwise(.bit_not, value.vector_arg, null);
+            };
+            break :blk true;
+        },
+        .bool_br_and, .bool_br_or, .has_decl, .has_field => true,
         .extended => blk: {
             const opcode = p.data(i).extended.opcode;
             if (opcode == .c_va_arg) return s.vaArg(i);
@@ -10525,7 +10530,9 @@ fn coerceLanes(s: *Sema, source: Local, len: u32, elem: Program.Scalar) !Local {
     return .lanes(elem, refs);
 }
 
-fn constantVector(s: *Sema, v: Comptime.Vector) !Local {
+fn constantVector(s: *Sema, value: Comptime.Vector) !Local {
+    if (value == .numbers) return .{ .vector_arg = value.numbers };
+    const v = value.words;
     const refs = try s.arena.alloc(ir.Ref, v.values.len);
     for (refs, v.values) |*r, n| r.* = try s.add(try s.constant(n, v.lane));
     return .{ .int_vector = .{ .lane = v.lane, .refs = refs } };
@@ -21306,13 +21313,32 @@ fn knownBitwise(s: *Sema, tag: Inst.Tag, lhs: Local, rhs: Local) !Local {
     const a = if (left != null) try s.comptimeInteger(lhs) else literalNumber(lhs) orelse return error.TypeMismatch;
     const b = if (right != null) try s.comptimeInteger(rhs) else literalNumber(rhs) orelse return error.TypeMismatch;
     if (ty) |t| if (!a.fits(t) or !b.fits(t)) return error.OutOfRange;
-    const result = switch (tag) {
-        .bit_and => try a.arithmetic(s.arena, .bit_and, b),
-        .bit_or => try a.arithmetic(s.arena, .bit_or, b),
-        .xor => try a.arithmetic(s.arena, .xor, b),
+    const result = try s.numberBitwise(tag, a, b);
+    return if (ty) |t| s.integerResult(.{ .layout_int = t }, null, result) else numberLocal(result);
+}
+
+fn bitMask(s: *Sema, ty: Int) !Number {
+    if (ty.signedness() == .signed) return .{ .small = -1 };
+    const one: Number = .{ .small = 1 };
+    return (try one.shiftLeft(s.arena, ty.bits())).arithmetic(s.arena, .sub, one);
+}
+
+fn numberBitwise(s: *Sema, tag: Inst.Tag, a: Number, b: Number) !Number {
+    return switch (tag) {
+        .bit_and => a.arithmetic(s.arena, .bit_and, b),
+        .bit_or => a.arithmetic(s.arena, .bit_or, b),
+        .xor, .bit_not => a.arithmetic(s.arena, .xor, b),
         else => unreachable,
     };
-    return if (ty) |t| s.integerResult(.{ .layout_int = t }, null, result) else numberLocal(result);
+}
+
+fn vectorBitwise(s: *Sema, tag: Inst.Tag, a: Program.Argument.VectorArg, b: ?Program.Argument.VectorArg) !Local {
+    if (!a.ty.indirect()) return error.TypeMismatch;
+    if (b) |rhs| if (!std.meta.eql(a.ty, rhs.ty)) return error.TypeMismatch;
+    const mask: Number = if (b != null) undefined else if (a.ty.lane == .layout_int) try s.bitMask(a.ty.lane.layout_int) else .{ .small = 1 };
+    const lanes = try s.arena.alloc(Number, a.lanes.len);
+    for (lanes, a.lanes, 0..) |*dest, x, i| dest.* = try s.numberBitwise(tag, x, if (b) |rhs| rhs.lanes[i] else mask);
+    return .{ .vector_arg = .{ .ty = a.ty, .lanes = lanes } };
 }
 
 fn literalNumber(local: Local) ?Number {
@@ -24381,6 +24407,14 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 s.failed_expr = .{ .file = s.file, .node = op.node(s) };
                 return err;
             };
+            // A folded T -> T call can bind immutable lanes directly. Passing a
+            // data address here would lose the numbers before the operator runs.
+            if (sig.indirect_vectors[index]) |source| {
+                if (s.evaluation.depth != 0 and g.wrapper == .plain and g.result == .parameter and g.result.parameter == source and instance[source].type_arg.vector.indirect()) {
+                    instance[index] = try s.vectorArgument(i, arg, depth + 1, instance[source].type_arg.vector);
+                    continue;
+                }
+            }
             if (!sig.runtime(index)) {
                 if (instance[index] != .value_arg or param.ty == .any_type) continue;
                 // An ordinary comptime parameter can force its expression.
@@ -24466,6 +24500,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         }
         if (returns_names) break :result .field_names;
         if (g.result == .prototype) break :result .function;
+        if (s.evaluation.depth != 0 and g.result == .parameter) {
+            const t = instance[g.result.parameter];
+            if (t == .type_arg and t.type_arg == .vector and t.type_arg.vector.indirect()) break :result .vector;
+        }
         if (wordVectorParameter(g.result, instance)) {
             inline_only = true;
             break :result .widened_bytes;
@@ -24548,7 +24586,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         if (runtime_call) {
             for (frame.words()) |*input| input.* = try s.runtimeValue(input.*);
         }
-        const payload = if (kind == .optional_int or kind == .extended_float or kind == .float_literal) &spec.? else computed;
+        const payload = if (kind == .optional_int or kind == .extended_float or kind == .float_literal or kind == .vector) &spec.? else computed;
         // Expanded calls have no binding for checkPropagation to inspect.
         // Check inferred exits against the destination during expansion.
         if (expansion.?.inferred_error_set) switch (sig.result) {
@@ -24845,6 +24883,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             break :blk try ty.type_value.integer();
         } else null;
         const vector = if (kind == .vector) blk: {
+            if (payload.?.result == .parameter) break :blk decl.instance[payload.?.result.parameter].type_arg.vector;
             const ref = info.ret_ty_body[info.ret_ty_body.len - 2];
             const args = p.storeOperands(ref);
             if (args.rhs.toIndex()) |i| if (error_flow.isCall(p.tag(i))) try child.bindLocal(args.rhs);
@@ -24868,13 +24907,17 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             if (value != .field_names) return error.TypeMismatch;
             break :blk .{ .field_names = value.field_names };
         } else if (kind == .vector) blk: {
-            const lane = try vectorInteger(vector);
             const value = try child.infer(operand, 0, null);
+            if (value == .vector_arg) {
+                if (!std.meta.eql(vector, value.vector_arg.ty)) return error.TypeMismatch;
+                break :blk .{ .vector = .{ .numbers = value.vector_arg } };
+            }
+            const lane = try vectorInteger(vector);
             if (value != .int_vector and value != .byte_vector) return error.TypeMismatch;
             if (vectorLen(value) != vector.len or vectorInt(value) != lane) return error.TypeMismatch;
             const values = try s.arena.alloc(Literal, vector.len);
             for (values, 0..) |*n, j| n.* = child.knownInt(.typed(lane, try child.vectorLane(value, @intCast(j)))) orelse return error.RuntimeArgument;
-            break :blk .{ .vector = .{ .lane = lane, .values = values } };
+            break :blk .{ .vector = .{ .words = .{ .lane = lane, .values = values } } };
         } else if (kind == .type_value) blk: {
             if (operand.toIndex()) |inst| if (p.tag(inst) == .extended and p.data(inst).extended.opcode == .struct_decl) {
                 if (decl.enclosing != null or inputs.len != 0) return error.UnsupportedSignature;

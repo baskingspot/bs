@@ -850,6 +850,85 @@ test "indirect extended float vectors preserve signed zero and the last signific
     }
 }
 
+test "folded vector bitwise results preserve signed spill limbs and unsigned width" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn combine(comptime T: type, a: T, b: T) T { return a ^ b; }
+        \\inline fn invert(comptime T: type, a: T) T { return ~a; }
+        \\fn check(comptime T: type, comptime a: T, comptime b: T) u8 {
+        \\    const v = comptime combine(T, a, b);
+        \\    if (v[0] != -1 or v[1] != 6 or v[2] != -0x10000000000000000000000000000000000000000000000000000000000000001) return 1;
+        \\    return 42;
+        \\}
+        \\fn unsigned(comptime T: type, comptime a: T) u8 {
+        \\    const v = comptime invert(T, a);
+        \\    if (v[0] != (1 << 1024) - 1) return 2;
+        \\    return check(@Vector(3, i1025), .{ -1, 3, -1 }, .{ 0, 5, 0x10000000000000000000000000000000000000000000000000000000000000000 });
+        \\}
+        \\export fn main() u8 { return unsigned(@Vector(1, u1025), .{ 1 << 1024 }); }
+    , "main", 42);
+}
+
+test "folded unsigned vector operations retain the top bit across calls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn both(comptime T: type, a: T, b: T) T { return a & b; }
+        \\inline fn either(comptime T: type, a: T, b: T) T { return a | b; }
+        \\fn check(comptime T: type, comptime a: T, comptime b: T) u8 {
+        \\    const x = comptime both(T, a, b);
+        \\    const y = comptime either(T, a, b);
+        \\    if (x[0] != 2 or x[1] != 0 or x[2] != 1 << 1024) return 1;
+        \\    return if (y[0] == 7 and y[1] == 9 and y[2] == 1 << 1024) 42 else 2;
+        \\}
+        \\export fn main() u8 { return check(@Vector(3, u1025), .{ 3, 1, 1 << 1024 }, .{ 6, 8, 1 << 1024 }); }
+    , "main", 42);
+}
+
+test "folded bool bitwise vectors include lane 128" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix: [128][7]u8 = @splat("false, ".*);
+    try tests.checkSource(&s,
+        \\inline fn invert(comptime T: type, a: T) T { return ~(a & a); }
+        \\inline fn negate(comptime T: type, a: T) T { return !a; }
+        \\fn pick(comptime T: type, comptime a: T) u8 {
+        \\    const v = comptime invert(T, a);
+        \\    const w = comptime negate(T, v);
+        \\    return if (v[127] and !v[128] and !w[127] and w[128]) 42 else 1;
+        \\}
+        \\export fn main() u8 { return pick(@Vector(129, bool), .{
+    ++ std.mem.asBytes(&prefix) ++ "true }); }", "main", 42);
+}
+
+test "folded vector bitwise calls reject mismatched lengths" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\inline fn both(comptime T: type, a: T, b: T) T { return a & b; }
+        \\fn pick(comptime T: type, comptime a: T, comptime U: type, comptime b: U) u8 {
+        \\    const v = comptime both(T, a, b);
+        \\    return if (v[0] == 1) 42 else 1;
+        \\}
+        \\export fn main() u8 { return pick(@Vector(1, u1025), .{ 1 }, @Vector(3, u1025), .{ 1, 2, 3 }); }
+    , "main"));
+}
+
+test "folded bitwise calls cannot read a runtime vector parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.RuntimeArgument, s.begin(
+        \\inline fn invert(comptime T: type, a: T) T { return ~a; }
+        \\fn pick(comptime T: type, a: T) u8 {
+        \\    const v = comptime invert(T, a);
+        \\    return if (v[0] == 0) 42 else 1;
+        \\}
+        \\fn pass(comptime T: type, comptime a: T) u8 { return pick(T, a); }
+        \\export fn main() u8 { return pass(@Vector(1, u1025), .{ 1 }); }
+    , "main"));
+}
+
 test "nested comptime calls preserve vector arguments and their spill limbs" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
