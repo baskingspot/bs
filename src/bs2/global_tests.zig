@@ -1159,6 +1159,31 @@ test "nested global enum defaults and overrides use their own files on replay" {
     try testing.expectEqualSlices(u8, std.mem.asBytes(&[4]u32{ 3, 19, 19, 42 }), s.committed.?.data.get("root.zig:state").?.bytes);
 }
 
+test "an undefined nested record needs its extent but not a field encoder" {
+    const Action = struct { mask: [3]u32, flags: u64 };
+    const State = struct { before: u8, action: Action, after: u16 };
+    const head =
+        \\const Mask = [96 / @bitSizeOf(u32)]u32;
+        \\const Action = struct { mask: Mask, flags: u64 };
+        \\const enabled = true;
+        \\before: u8,
+        \\action: if (enabled) Action else void,
+        \\after: u16,
+        \\var state: @This() = .{ .before = 7, .after = 513, .action =
+    ;
+    const tail = " }; export fn start() u16 { return state.after; }";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(head ++ " undefined" ++ tail, "start");
+    const data = s.state.building.data.get("root.zig:state").?;
+    try testing.expectEqual(@sizeOf(State), data.bytes.len);
+    try testing.expectEqual(7, data.bytes[@offsetOf(State, "before")]);
+    try testing.expectEqualSlices(u8, &.{ 1, 2 }, data.bytes[@offsetOf(State, "after")..][0..2]);
+    try testing.expectEqualSlices(u8, &@as([@sizeOf(Action)]u8, @splat(0xaa)), data.bytes[@offsetOf(State, "action")..][0..@sizeOf(Action)]);
+    s.cancel();
+    try testing.expectError(error.UnsupportedSignature, s.begin(head ++ " .{ .flags = 3, .mask = 1 }" ++ tail, "start"));
+}
+
 test "global record defaults construct captured enum and packed values across files" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

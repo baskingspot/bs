@@ -491,12 +491,19 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
             tag_index += 1;
             continue;
         }
+        // Only materialized records need field encoders. An undefined child
+        // consumes its whole layout without visiting any of its fields.
+        switch (field.ty) {
+            .scalar => |ty| if (ty != .integer and ty != .boolean) return error.UnsupportedSignature,
+            .record, .record_pointer, .context, .optional_context => if (global == null) return error.UnsupportedSignature,
+            else => return error.UnsupportedSignature,
+        }
         // A checked null default is already present in the zeroed row.
         if (field.ty == .record_pointer and field.ty.record_pointer.optional) {
             if (field.default_body == null) missing += 1;
             continue;
         }
-        if (field.ty == .record and field.default_body != null and global != null) {
+        if (field.ty == .record and field.default_body != null) {
             const child = field.ty.record;
             const initial = try defaults.globalInit(field.default_body.?, null, child);
             var writer = global.?;
@@ -504,11 +511,11 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
             try writer.nested(scratch, row[field.offset..][0..child.layout.size], child, initial.operand, record.inst, field.offset);
             continue;
         }
-        if (field.ty != .scalar and (global == null or field.default_body != null)) return error.UnsupportedSignature;
         const body = field.default_body orelse {
             missing += 1;
             continue;
         };
+        if (field.ty != .scalar) return error.UnsupportedSignature;
         try write(defaults, row[field.offset..], field.ty.scalar, try defaults.scalarBody(body));
     }
     for (init, 0..) |item, j| {

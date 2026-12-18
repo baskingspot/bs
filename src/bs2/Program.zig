@@ -1851,26 +1851,9 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
     const value = try p.globalInit(init, resolver, record);
     var tag_count: usize = 0;
     for (record.fields) |field| {
-        if (@TypeOf(resolver) != @TypeOf(null) and field.ty == .tag) {
-            tag_count += 1;
-            continue;
-        }
-        if (field.ty.globalVariant()) continue;
-        if (field.ty == .record) {
-            const child = field.ty.record;
-            for (child.fields) |member| {
-                if (@TypeOf(resolver) != @TypeOf(null) and member.ty == .tag) continue;
-                if (member.ty.globalVariant()) continue;
-                if (member.ty == .record and member.ty.record.factory != null) continue;
-                if (child.factory != null and member.ty == .layout_only) continue;
-                if (member.ty == .record_pointer and member.ty.record_pointer.optional) continue;
-                if (child.inst == .main_struct_inst and field.default_body == null and (member.ty == .record_pointer or member.ty == .context)) continue;
-                if (member.ty != .scalar or (member.ty.scalar != .integer and member.ty.scalar != .boolean)) return error.UnsupportedSignature;
-            }
-            continue;
-        }
-        if (field.ty == .record_pointer or field.ty == .context or field.ty == .optional_context) continue;
-        if (field.ty != .scalar or (field.ty.scalar != .integer and field.ty.scalar != .boolean)) return error.UnsupportedSignature;
+        if (field.ty != .tag) continue;
+        if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
+        tag_count += 1;
     }
     const tags = if (@TypeOf(resolver) != @TypeOf(null) and tag_count != 0) try resolver.globalTags(record, value.operand, tag_count) else &.{};
     return .{ .ty = .{ .record = record }, .indirect = null, .operand = value.operand, .owner = owner, .alignment = null, .read_only = decl.kind == .@"const", .tags = tags, .evaluated = value.evaluated };
