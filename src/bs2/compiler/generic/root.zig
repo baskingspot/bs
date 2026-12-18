@@ -523,7 +523,14 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
             flags.is_mutable = false;
             if (@as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
             if (body.len != 1) {
-                if (body.len != 2 or ptr.size != .one or elem != body[0].toRef()) return error.UnsupportedSignature;
+                const child_expr = body[0 .. body.len - 1];
+                const end = child_expr[child_expr.len - 1];
+                if (ptr.size != .one or elem != end.toRef()) return error.UnsupportedSignature;
+                if (zir.instructions.items(.tag)[@backingInt(end)] == .field_ptr_load) {
+                    _ = try typeExpr(zir, child_expr, elem, params);
+                    return .{ .pointer = .{ .child = .{ .named = end }, .writable = ptr.flags.is_mutable } };
+                }
+                if (body.len != 2) return error.UnsupportedSignature;
                 const child = zir.instructions.get(@backingInt(body[0]));
                 if (child.tag == .block_inline and !ptr.flags.is_mutable)
                     return .{ .callback = .{ .ptr = last, .outer = params } };

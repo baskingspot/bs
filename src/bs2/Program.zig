@@ -3662,6 +3662,10 @@ pub const Signature = struct {
             }
             if (ptr.child == .named) {
                 const i = ptr.child.named;
+                if (p.tag(i) == .field_ptr_load) {
+                    if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
+                    return sig.setElement(index, try resolver.fileRecord(i.toRef(), .pointer) orelse return error.UnsupportedSignature);
+                }
                 const self = if (@TypeOf(resolver) != @TypeOf(null)) try resolver.selfType(i.toRef(), index == 0) else null;
                 sig.aggregate_info[index] = .{ .record = self orelse try p.recordType(i) orelse return error.UnsupportedSignature };
                 return;

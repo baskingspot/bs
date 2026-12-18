@@ -1072,6 +1072,43 @@ test "a nested address follows the stored pointer and edits the embedded record 
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "generic qualified pointers follow the declaring alias and borrow the argument" {
+    const caller =
+        \\pub const R = struct { n: u8 };
+        \\pub const Other = struct { n: u8 };
+        \\export fn start() u8 {
+        \\    var r = R{ .n = 12 };
+        \\    const old = @import("api.zig").edit(u8, &r, 31);
+        \\    return old + r.n;
+        \\}
+    ;
+    const api =
+        \\const types = @import("types.zig");
+        \\pub fn edit(comptime T: type, p: *types.Item, n: T) T {
+        \\    const old = read(T, p);
+        \\    p.n = n;
+        \\    return old;
+        \\}
+        \\fn read(comptime T: type, p: *const types.Item) T { return p.n; }
+    ;
+    const alias = "pub const Item = @import(\"root.zig\").R;";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = caller },
+        .{ .path = "api.zig", .bytes = api },
+        .{ .path = "types.zig", .bytes = alias },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 43);
+    files[2].bytes = "pub const Item = @import(\"root.zig\").Other;";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[2].bytes = alias;
+    files[0].bytes = "pub const R = struct { n: u8 }; export fn start() u8 { const r = R{ .n = 12 }; return @import(\"api.zig\").edit(u8, &r, 31); }";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[0].bytes = caller;
+    try tests.checkFiles(&s, &files, "start", 43);
+}
+
 test "default callback borrows an imported embedded receiver across layout edits" {
     var files = [_]Session.Source{
         .{ .path = "root.zig", .bytes =
