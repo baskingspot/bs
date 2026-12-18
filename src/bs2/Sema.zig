@@ -1032,6 +1032,12 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             if (try s.lowerTry(init_node, ref.toIndex() orelse return unsupported, result, .payload)) return true;
             continue;
         }
+        if (ref.toIndex()) |i| if (p.tag(i) == .switch_block and !s.locals.contains(ref)) {
+            if (switch_cases.errorFallback(p.zir, p.zir.getSwitchBlock(i))) |ret| {
+                if (try s.guardedSwitch(i, ret, result)) return true;
+                continue;
+            }
+        };
         if (p.tree.nodeTag(init_node) == .@"orelse" and p.tree.nodeTag(p.tree.nodeData(init_node).node_and_node[1]) == .@"return") {
             const block = ref.toIndex() orelse return unsupported;
             if (p.tag(block) != .block) return unsupported;
@@ -4490,6 +4496,38 @@ fn switchValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Int, mode: enum {
             return err;
         };
     } else try switch_cases.decode(s.arena, zir, i, 63 - depth);
+    if (try s.selectedCase(key, sw)) |selected| return s.infer(selected, depth + 1, arg_type);
+    return s.switchArms(key, sw, depth, arg_type);
+}
+
+fn guardedSwitch(s: *Sema, i: Inst.Index, ret: Inst.Index, result: Program.Result) !bool {
+    var sw = try switch_cases.decode(s.arena, s.file.program.zir, i, 63);
+    const operand = try s.infer(sw.operand, 1, null);
+    if (operand != .integer or operand.integer != .value) return error.UnsupportedExpression;
+    const key = operand.integer;
+    if (try s.selectedCase(key, sw)) |selected| {
+        if (selected == ret.toRef()) {
+            try s.lowerReturn(ret, result);
+            return true;
+        }
+        try s.bindConst(i.toRef(), try s.infer(selected, 1, null));
+        return false;
+    }
+
+    // Keep the return outside the value joins. Once the guard passes, the
+    // last case is exhaustive and only the successful arms need a peer type.
+    const split = try s.switchBranch(key.value, sw.ranges);
+    s.invertBranch(split);
+    try s.lowerReturn(ret, result);
+    try s.afterGuard(split);
+    const last = sw.cases.len - 1;
+    sw.fallback = sw.cases[last].arm;
+    sw.cases = sw.cases[0..last];
+    try s.bindConst(i.toRef(), try s.switchArms(key, sw, 0, null));
+    return false;
+}
+
+fn selectedCase(s: *Sema, key: Operand, sw: switch_cases.Switch) !?Inst.Ref {
     const ty = key.value.ty;
     const known = s.knownInt(key);
     var selected = sw.fallback.result;
@@ -4504,8 +4542,10 @@ fn switchValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Int, mode: enum {
     };
     // Disjoint intervals covering the type make the required else unreachable.
     if (covered == @as(i128, 1) << @intCast(ty.bits())) return error.UnsupportedExpression;
-    if (known != null or sw.cases.len == 0) return s.infer(selected, depth + 1, arg_type);
+    return if (known != null or sw.cases.len == 0) selected else null;
+}
 
+fn switchArms(s: *Sema, key: Operand, sw: switch_cases.Switch, depth: u32, arg_type: ?Int) anyerror!Local {
     // As for an if expression, reserve literal definitions in their own arms.
     // Any prong (including else) may supply the first concrete peer type.
     const Arm = struct { split: ir.Ref, yes: ir.Ref, integer: ?Operand };

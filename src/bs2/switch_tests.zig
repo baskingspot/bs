@@ -2,6 +2,7 @@ const std = @import("std");
 const testing = std.testing;
 
 const ir = @import("ir");
+const memory = @import("memory");
 
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
@@ -33,6 +34,45 @@ test "boolean switch results preserve range endpoints and select only one value"
         const count: usize = @intFromBool(x == 0 or x == 255);
         try testing.expectEqual(@intFromBool(expected), try replay.execute(&.{x}, calls[0..count], scratch, 32));
     }
+}
+
+test "switch error fallback skips checked arms and the continuation" {
+    const source =
+        \\fn digit(c: u8, base: u8) !u8 {
+        \\    const v = switch (c) {
+        \\        '0'...'9' => c - '0',
+        \\        'A'...'Z' => c - 'A' + 10,
+        \\        'a'...'z' => c - 'a' + 10,
+        \\        else => return error.InvalidCharacter,
+        \\    };
+        \\    if (c == 0) unreachable;
+        \\    if (v >= base) return error.InvalidCharacter;
+        \\    return v;
+        \\}
+        \\export fn read(c: u8, base: u8) u8 { return digit(c, base) catch 255; }
+        \\export fn answer() u8 {
+        \\    const ok = comptime read('F', 16);
+        \\    const bad = comptime read(0, 16);
+        \\    if (bad != 255 or read(0, 10) != 255) return 1;
+        \\    return ok + read('9', 10) + read('i', 36);
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(source, "answer");
+    const graph = try tests.prepareGraph(&s, "read");
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    var cells: [4]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    for (0..256) |c| for ([_]u8{ 10, 16, 36 }) |base| {
+        const expected = std.fmt.charToDigit(@intCast(c), base) catch 255;
+        try testing.expectEqual(expected, try graph.execute(&.{ c, base }, &frames, &scratch, .{ .blocks = 32 }, &mem));
+    };
+    try s.generate();
+    const image = try s.finish();
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
 }
 
 test "sparse enum arms read tuple elements inside a type info capture" {

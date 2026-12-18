@@ -13,6 +13,7 @@ pub const Switch = struct {
     operand: Inst.Ref,
     cases: []const Case,
     fallback: Arm,
+    ranges: []const Range,
 };
 
 pub const Case = struct {
@@ -100,6 +101,17 @@ pub fn decode(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32) !Switch
     return decodeCases(arena, zir, i, max_items, null);
 }
 
+/// A direct `else => return error.Name` has no value or preceding effects.
+pub fn errorFallback(zir: Zir, block: Zir.UnwrappedSwitchBlock) ?Inst.Index {
+    const body = (block.else_case orelse return null).body;
+    if (body.len == 0) return null;
+    const last = body[body.len - 1];
+    const tags = zir.instructions.items(.tag);
+    if (tags[@backingInt(last)] != .ret_err_value) return null;
+    for (body[0 .. body.len - 1]) |inst| if (tags[@backingInt(inst)] != .dbg_stmt) return null;
+    return last;
+}
+
 pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, labels: anytype) !Switch {
     const is_enum = @TypeOf(labels) != @TypeOf(null);
     if (zir.instructions.items(.tag)[@backingInt(i)] != .switch_block) return error.UnsupportedExpression;
@@ -111,6 +123,7 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
     var reader: Reader = .{ .zir = zir, .target = i, .offset = block.end, .returns = is_enum and labels.returns };
     const other: ?Arm = if (block.else_case) |fallback| blk: {
         if (fallback.capture != .none or fallback.is_inline or fallback.has_tag_capture) return error.UnsupportedExpression;
+        if (!is_enum) if (errorFallback(zir, block)) |ret| break :blk .{ .body = fallback.body, .result = ret.toRef() };
         break :blk try reader.arm(fallback.body);
     } else if (is_enum) null else return error.UnsupportedExpression;
     const cases = try arena.alloc(Case, block.prong_infos.len);
@@ -161,11 +174,11 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
         if (used == labels.count) {
             if (other != null) return error.UnreachableElse;
             const last = cases.len - 1;
-            return .{ .operand = block.main_operand, .cases = cases[0..last], .fallback = cases[last].arm };
+            return .{ .operand = block.main_operand, .cases = cases[0..last], .fallback = cases[last].arm, .ranges = ranges };
         }
         if (other == null) return error.MissingSwitchCase;
     }
-    return .{ .operand = block.main_operand, .cases = cases, .fallback = other.? };
+    return .{ .operand = block.main_operand, .cases = cases, .fallback = other.?, .ranges = ranges };
 }
 
 const Reader = struct {
@@ -363,6 +376,7 @@ test "reject captures, inline, computed labels, missing else and work outside th
         "1 + 2 => x, else => 2",
         "0 => x",
         "0 => blk: { sink(); break :blk x; }, else => 2",
+        "0 => x, else => { sink(); return error.Bad; }",
         "0 => x, else => return 2",
     }) |prongs| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
