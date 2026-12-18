@@ -14355,6 +14355,20 @@ fn reduceFloat(s: *Sema, op: std.lang.ReduceOp, value: Local) !Local {
         else => return error.TypeMismatch,
     };
     if (value.extendedVector()) |v| {
+        if (v.len == 0) return error.UnsupportedVectorValue;
+        if (value == .vector_arg) {
+            const lanes = value.vector_arg.lanes;
+            var best: Program.ExtendedFloat = .fromBits(v.lane.ref, lanes[0].small);
+            for (lanes[1..]) |bits| {
+                const lane: Program.ExtendedFloat = .fromBits(v.lane.ref, bits.small);
+                best = switch (operation) {
+                    .min, .max => if (ir.keepFloatLeft(best.widen(), lane.widen(), op == .Min, true)) best else lane,
+                    .add, .mul => try foldExtended(if (op == .Add) .add else .mul, best, lane),
+                    else => unreachable,
+                };
+            }
+            return .{ .extended_float = best };
+        }
         var best = try s.extendedOperand(v.lane.ref, try s.extendedLane(value, v, 0));
         for (1..v.len) |j| {
             const lane = try s.extendedOperand(v.lane.ref, try s.extendedLane(value, v, j));

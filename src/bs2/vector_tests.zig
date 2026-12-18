@@ -2340,6 +2340,27 @@ test "signed reductions agree with Zig for every leading byte, including wraparo
     }
 }
 
+test "comptime extended reductions return a scalar at lane precision" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn sum(comptime T: type, v: T) @typeInfo(T).vector.child {
+        \\    @setFloatMode(.optimized);
+        \\    return @reduce(.Add, v);
+        \\}
+        \\inline fn minimum(comptime T: type, v: T) @typeInfo(T).vector.child {
+        \\    return @reduce(.Min, v);
+        \\}
+        \\export fn main() u8 {
+        \\    const a = comptime sum(@Vector(3, f80), .{ 0x1p64, 1, -0x1p64 });
+        \\    const b = comptime minimum(@Vector(3, f128), .{ 2, 0x1.0000000000000001p0, 3 });
+        \\    if (@TypeOf(a) != f80 or a != 0) return 1;
+        \\    if (@TypeOf(b) != f128 or b != 0x1.0000000000000001p0) return 2;
+        \\    return 0;
+        \\}
+    , "main", 0);
+}
+
 test "float reductions keep the last constant zero and ignore a leading extended NaN" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
