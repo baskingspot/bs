@@ -5,7 +5,6 @@ const Allocator = std.mem.Allocator;
 
 const Zir = @import("frontend").Zir;
 const Inst = Zir.Inst;
-const ir = @import("ir");
 const metadata = @import("pointer_type");
 const Int = @import("types").Int;
 
@@ -15,19 +14,6 @@ pub const Attributes = metadata.Attributes;
 pub const Info = metadata.Info;
 pub const Passing = metadata.Passing;
 pub const Size = metadata.Size;
-
-/// Only the address crosses a call. Stack borrows cannot leave their frame.
-pub const Pointer = struct {
-    ptr: ir.Ref,
-    ty: Int,
-    writable: bool,
-    local_storage: bool,
-
-    pub fn coerceTo(self: Pointer, ty: Int, writable: bool) !Pointer {
-        if (self.ty != ty or (writable and !self.writable)) return error.TypeMismatch;
-        return .{ .ptr = self.ptr, .ty = ty, .writable = writable, .local_storage = self.local_storage };
-    }
-};
 
 pub const Type = struct { passing: Passing, elem: Inst.Ref };
 

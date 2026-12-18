@@ -436,6 +436,12 @@ fn autoField(p: *const Program, f: aggregate.Field, container: Inst.Index, prefi
         return .{ .slice = .{ .elem = slice.elem, .writable = slice.passing.isMutableSlice(), .optional = true } };
     }
     if (f.type_body.len != 2 or f.type_body[0].toRef() != f.ty) return error.UnsupportedSignature;
+    const inst = f.type_body[0];
+    if (p.tag(inst) == .extended) switch (p.data(inst).extended.opcode) {
+        .struct_decl => return .{ .record = try p.namedRecord("", inst) orelse return error.UnsupportedSignature },
+        .tuple_decl => return .{ .record = try p.tupleRecord(inst, p.zir.getStructDecl(container).fields_baseline_src_node) },
+        else => {},
+    };
     if (try p.optionalPayload(f.ty)) |payload| {
         if (payload != .integer) return error.UnsupportedSignature;
         return .{ .optional = payload.integer };
@@ -531,6 +537,37 @@ fn dependentArray(p: *const Program, field: aggregate.Field) bool {
     return false;
 }
 
+fn tupleRecord(p: *const Program, inst: Inst.Index, baseline: Ast.Node.Index) !*const Record {
+    const arena = p.local_records.arena;
+    const ext = p.data(inst).extended;
+    const header = p.zir.extraData(Inst.TupleDecl, ext.operand);
+    const refs = p.zir.refSlice(header.end, @as(u32, ext.small) * 2);
+    const fields = try arena.alloc(Record.Field, ext.small);
+    const layouts = try arena.alloc(Layout, ext.small);
+    for (fields, layouts, 0..) |*field, *layout, i| {
+        if (refs[2 * i + 1] != .none) return error.UnsupportedSignature;
+        const ty = try Scalar.fromRef(refs[2 * i]);
+        field.* = .{ .name = try arena.print("{d}", .{i}), .ty = .{ .scalar = ty }, .offset = undefined, .default_body = null };
+        layout.* = ty.layout();
+    }
+    const offsets = try arena.alloc(u32, Layout.storageLen(.auto, ext.small));
+    const layout = try Layout.structure(.auto, layouts, offsets);
+    for (fields, offsets[0..fields.len]) |*field, offset| field.offset = offset;
+    const record = try arena.create(Record);
+    record.* = .{
+        .file = p.file_path,
+        .name = "",
+        .inst = inst,
+        .factory = null,
+        .literal = "",
+        .fields = fields,
+        .layout = layout,
+        .baseline = baseline,
+        .kind = .tuple,
+    };
+    return record;
+}
+
 fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst.Index, context: ?*Factory, resolver: anytype) !?*const Record {
     const container = p.zir.getStructDecl(value);
     const count = container.field_names.len;
@@ -538,6 +575,7 @@ fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst
     // Other packed layouts need bit offsets, not Record's byte offsets.
     if (container.layout == .@"packed" and (@TypeOf(resolver) == @TypeOf(null) or context == null or count != 1)) return null;
     const raw = aggregate.structFields(&p.zir, value, try arena.alloc(aggregate.Field, count), context != null) catch return null;
+    var observe_source = name.len == 0 and value != .main_struct_inst;
     const fields = try arena.alloc(Record.Field, count);
     const layouts = try arena.alloc(Layout, count);
     for (raw, fields, layouts) |f, *field, *layout| {
@@ -560,7 +598,11 @@ fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst
         } else if (f.type_body.len == 1 and f.ty == .void_type) blk: {
             if (f.default_body) |body| if (body.len != 1 or try p.result(body) != .void_value) return null;
             break :blk .void_value;
-        } else if (f.type_body.len == 1)
+        } else if (floatWidth(f.ty)) |width|
+            .{ .scalar = .{ .float = width } }
+        else if (f.ty == .u0_type)
+            .{ .scalar = .{ .integer = zero_bit } }
+        else if (f.type_body.len == 1)
             .{ .scalar = Scalar.fromRef(f.ty) catch return null }
         else if (@TypeOf(resolver) != @TypeOf(null) and context != null and p.dependentArray(f))
             try resolver.factoryArray(context.?, f)
@@ -589,14 +631,19 @@ fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst
                 error.OutOfMemory => return err,
                 else => return null,
             };
-        if (ty != .scalar and ty != .array and container.layout != .auto and !(container.layout == .@"extern" and ty == .many_z)) return null;
+        if (ty != .scalar and ty != .array and container.layout != .auto) {
+            if (container.layout != .@"extern") return null;
+            if (ty != .many_z and (ty != .record or ty.record.kind != .@"extern")) return null;
+        }
+        // Unlike scalar defaults, nested literals have no separate replay read.
+        if (ty == .record and f.default_body != null and f.default_body.?.len > 2) observe_source = true;
         if (context != null and f.default_body != null and ty != .scalar and ty != .array and ty != .optional_many and ty != .record) return null;
         field.* = .{ .name = f.name, .ty = ty, .offset = undefined, .default_body = f.default_body };
         layout.* = switch (ty) {
             .record => |r| r.layout,
             .record_pointer, .context, .optional_context, .callback, .optional_many, .many_z => .{ .size = 8, .alignment = 8 },
             .tagged => |t| t.layout,
-            .scalar => |scalar| scalar.layout(),
+            .scalar => |scalar| if (scalar.zeroBit()) .{ .size = 0, .alignment = 1 } else scalar.layout(),
             .array => |a| try a.leaf.layout().array(a.rows orelse 1),
             .optional => |int| try (Scalar{ .integer = int }).layout().array(2),
             .optional_error => .{ .size = 2, .alignment = 2 },
@@ -616,10 +663,11 @@ fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst
         .name = name,
         .inst = value,
         .factory = context,
-        .literal = if (name.len == 0 and value != .main_struct_inst) p.tree.getNodeSource(container.src_node) else "",
+        .literal = if (observe_source) p.tree.getNodeSource(container.src_node) else "",
         .fields = fields,
         .layout = layout,
         .baseline = container.fields_baseline_src_node,
+        .kind = if (order == .@"extern") .@"extern" else .auto,
     };
     return record;
 }
@@ -741,6 +789,10 @@ pub const Scalar = union(enum) {
         return if (ref == .bool_type) .boolean else .{ .integer = try intType(ref) };
     }
 
+    pub fn zeroBit(ty: Scalar) bool {
+        return ty == .integer and ty.integer == zero_bit;
+    }
+
     pub fn wideOptional(ty: Scalar) bool {
         return ty == .optional and ty.optional.scalar().storage() == .qword;
     }
@@ -769,6 +821,12 @@ pub const Record = struct {
     fields: []const Field,
     layout: Layout,
     baseline: Ast.Node.Index,
+    kind: enum { auto, @"extern", tuple },
+
+    // Only extern field offsets can confer stronger alignment than the field type.
+    pub fn fieldAlignment(r: *const Record, offset: u32) u32 {
+        return if (r.kind == .@"extern") std.math.gcd(r.layout.alignment, offset) else 1;
+    }
 
     pub fn local(r: *const Record) ?*Factory {
         const f = r.factory orelse return null;
@@ -880,6 +938,14 @@ pub const Record = struct {
             return std.meta.eql(a, b);
         }
 
+        pub fn addressElement(ty: FieldType) ?Element {
+            return switch (ty) {
+                .scalar => |scalar| .{ .scalar = scalar },
+                .record => |record| .{ .record = record },
+                else => null,
+            };
+        }
+
         pub fn storage(ty: FieldType) !ir.Width {
             return switch (ty) {
                 .callback => .qword,
@@ -956,6 +1022,7 @@ pub const Record = struct {
     // Compare captures within a snapshot, never declaration indices across edits.
     pub fn sameType(a: *const Record, b: *const Record) bool {
         if (a == b) return true;
+        if (a.kind == .tuple) return a.same(b);
         const left_factory = a.factory orelse return false;
         const right_factory = b.factory orelse return false;
         const x = left_factory.parent orelse left_factory;
@@ -980,6 +1047,7 @@ pub const Record = struct {
     // names because replay would otherwise rebind the old target.
     pub fn same(a: *const Record, b: *const Record) bool {
         if (a == b) return true;
+        if (a.kind != b.kind) return false;
         if (!std.mem.eql(u8, a.file, b.file)) return false;
         if (!std.mem.eql(u8, a.literal, b.literal)) return false;
         if (!std.mem.eql(u8, a.name, b.name) or !std.meta.eql(a.layout, b.layout) or a.fields.len != b.fields.len) return false;

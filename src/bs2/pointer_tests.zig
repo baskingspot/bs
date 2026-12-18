@@ -2666,9 +2666,63 @@ test "field parent pointers update the original record and follow layout edits" 
     try tests.checkSource(&s, prefix ++ "child: Child, pad: u8, " ++ body, "start", 47);
 }
 
+test "scalar field parent pointers follow layout edits without gaining access" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "const P = struct { total: u32, ";
+    const body =
+        \\};
+        \\fn add(c: *u8) void {
+        \\    const p: *P = @alignCast(@fieldParentPtr("child", c));
+        \\    p.tag += c.*;
+        \\}
+        \\export fn start() u8 {
+        \\    var p = P{ .total = 1, .tag = 7, .child = 13 };
+        \\    add(&p.child);
+        \\    return p.tag + @offsetOf(P, "child");
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "tag: u8, child: u8" ++ body, "start", 25);
+    try tests.checkSource(&s, prefix ++ "child: u8, tag: u8" ++ body, "start", 24);
+    const read = "const P = struct { tag: u8, child: i8 }; export fn start() u8 { const x = P{ .tag = 7, .child = -1 }; const c = &x.child; const p: ";
+    try tests.checkSource(&s, read ++ "*const P = @fieldParentPtr(\"child\", c); return p.tag; }", "start", 7);
+    try testing.expectError(error.TypeMismatch, s.begin(read ++ "*P = @fieldParentPtr(\"child\", c); return p.tag; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(read ++ "*const P = @fieldParentPtr(\"tag\", c); return p.tag; }", "start"));
+}
+
+test "extern field pointer slots retain alignment and follow nested defaults" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "const P = extern struct { wide: u32, c: extern struct { n: u8 } = .{ .n = ";
+    const body =
+        \\ }, z: u0 = 0, other: u8 };
+        \\export fn start() u8 {
+        \\    const x = P{ .wide = 101, .other = 11 };
+        \\    var child: @TypeOf(&x.c) = undefined;
+        \\    child = &x.c;
+        \\    var p: *const P = undefined;
+        \\    p = @fieldParentPtr("c", child);
+        \\    return p.c.n + p.other + @offsetOf(P, "other");
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "37" ++ body, "start", 53);
+    try tests.checkSource(&s, prefix ++ "21" ++ body, "start", 37);
+}
+
 test "field pointers retain sibling slice borrows through calls and later writes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\const P = struct { buf: []const u8, c: usize };
+        \\export fn start() u8 { return bad()[0]; }
+        \\fn bad() []const u8 {
+        \\    var a = [_]u8{ 11, 13 };
+        \\    var x = P{ .buf = "ok", .c = 3 };
+        \\    const p: *const P = @fieldParentPtr("c", &x.c);
+        \\    x.buf = &a;
+        \\    return p.buf;
+        \\}
+    , "start"));
     const prefix =
         \\const C = struct { n: usize };
         \\const P = struct { buf: []const u8, c: C };
