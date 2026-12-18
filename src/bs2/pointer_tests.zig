@@ -2481,6 +2481,60 @@ test "slice callback results borrow the receiver's storage through a copied tabl
     try testing.expectError(error.UnsupportedBody, s.begin(local ++ "return tmp;" ++ body, "start"));
 }
 
+test "named record results through a runtime table preserve the payload and its declaration" {
+    const root =
+        \\const Dir = @import("dir.zig");
+        \\const Ops = struct {
+        \\    open: *const fn (u8) Dir.OpenError!Dir,
+        \\    stat: *const fn (u8) Dir.StatError!Dir.Stat,
+        \\    plain: *const fn (u8) Dir.Stat,
+        \\};
+        \\fn probe(ops: *const Ops, n: u8) u8 {
+        \\    const d = ops.open(n) catch return 3;
+        \\    const st = ops.stat(d.handle) catch return 11;
+        \\    const extra = ops.plain(st.first);
+        \\    return st.last + extra.first;
+        \\}
+        \\export fn start() u8 {
+        \\    const ops = Ops{ .open = Dir.open, .stat = Dir.stat, .plain = Dir.plain };
+        \\    return probe(&ops, 0) + probe(&ops, 1) + probe(&ops, 5);
+        \\}
+    ;
+    const dir =
+        \\handle: u8,
+        \\const Dir = @This();
+        \\pub const OpenError = error{Denied, Missing};
+        \\pub const StatError = error{Missing};
+        \\pub const Stat = struct { first: u8, last: u8 };
+        \\pub const Other = struct { first: u8, last: u8 };
+        \\pub fn open(n: u8) error{Denied}!Dir {
+        \\    if (n == 0) return error.Denied;
+        \\    return .{ .handle = n + 2 };
+        \\}
+        \\pub fn plain(n: u8) Stat { return .{ .first = n + 4, .last = 99 }; }
+    ++ "\npub fn stat(n: u8) ";
+    const body =
+        \\ {
+        \\    if (n == 3) return error.Missing;
+        \\    return .{ .first = n, .last = n * 3 };
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "dir.zig", .bytes = dir ++ "StatError!Stat" ++ body },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compileFiles(&files, "start");
+    defer testing.allocator.free(image);
+    try tests.checkImage(&files, "start", 46, image);
+    if (tests.native) try tests.execute(image, .{ .exited = 46 });
+    inline for (.{ "StatError!Other", "OpenError!Stat" }) |result| {
+        files[1].bytes = dir ++ result ++ body;
+        try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    }
+}
+
 test "fallible writer callbacks preserve receiver, descriptor, trailing count and wide payload" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

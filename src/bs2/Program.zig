@@ -5240,6 +5240,7 @@ pub const Signature = struct {
         switch (adjusted) {
             .error_scalar => |*r| r.errors = dest,
             .error_single => |*r| r.errors = dest,
+            .error_record => |*r| r.errors = dest,
             .error_void => adjusted.error_void = dest,
             else => return false,
         }
@@ -5890,6 +5891,21 @@ fn pointerElement(p: *const Program, ref: Inst.Ref) !Element {
     return .{ .scalar = .{ .integer = try intType(ref) } };
 }
 
+fn callbackRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?Inst.Index) !?*const Record {
+    const i = ref.toIndex() orelse return null;
+    if (!p.namedSignatureType(i)) return null;
+    // A field needs only the pointer layout. Resolve its result in the
+    // defining file at use, after the owner and imports are available.
+    if (owner) |container| {
+        if (@TypeOf(resolver) == @TypeOf(null)) return error.IncompleteResult;
+        if (p.tag(i) == .decl_val) {
+            const member = try names.findMember(&p.zir, .local, p.zir.typeDecls(container), try p.declName(ref));
+            if (member != null and try p.isThisAlias(member.?)) return p.recordType(container);
+        }
+    }
+    return p.resultRecord(ref, resolver, null);
+}
+
 fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?Inst.Index) !Result {
     if (ref == .void_type) return .plain_void;
     if (try pointer.decode(&p.zir, ref)) |ptr| {
@@ -5899,9 +5915,11 @@ fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?I
     if (try p.decodeOptionalPointer(ref, resolver, false)) |ty| return if (ty == .optional_single and !ty.optional_single.tagged()) ty else error.UnsupportedSignature;
     if (ref.toIndex()) |i| if (p.tag(i) == .error_union_type) {
         const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+        const record = try p.callbackRecord(bin.rhs, resolver, owner);
         const set = try p.errorSet(bin.lhs, resolver);
         if (bin.rhs == .void_type) return .{ .error_void = set };
         if (try pointer.decode(&p.zir, bin.rhs)) |ptr| if (ptr.passing.isSingle()) return p.errorSingle(ptr, set, resolver, owner);
+        if (record) |r| return .{ .error_record = .{ .payload = r, .errors = set } };
         return Result.errorScalar(try p.callbackScalar(bin.rhs, .result), set orelse return error.UnsupportedSignature);
     };
     return .{ .scalar = try p.callbackScalar(ref, .result) };
@@ -5930,19 +5948,11 @@ pub fn resolveCallback(p: *const Program, key: Inst.Index, body: ?[]const Inst.I
 
 fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype, arena: Allocator, owner: ?Inst.Index, depth: u32) anyerror!*const Signature {
     if (depth >= 64 or proto.noalias_bits != 0) return error.UnsupportedSignature;
-    // The field occupies one pointer. Only a call or assignment needs the
-    // completed layout of the record returned through that pointer.
     var named_result: ?*const Signature.Named = null;
     const result_type: Result = result: {
-        if (owner) |container| if (proto.result.toIndex()) |i| if (p.tag(i) == .decl_val) {
-            const member = try names.findMember(&p.zir, .local, p.zir.typeDecls(container), try p.declName(proto.result));
-            if (member != null and try p.isThisAlias(member.?)) {
-                if (@TypeOf(resolver) == @TypeOf(null)) return error.IncompleteResult;
-                break :result .{ .record = try p.recordType(container) orelse return error.UnsupportedSignature };
-            }
-        };
         // Resolve enum identity in the current file graph, like named parameters.
         if (proto.result.toIndex()) |i| if (!proto.c_convention and p.namedSignatureType(i)) {
+            if (try p.callbackRecord(proto.result, resolver, owner)) |r| break :result .{ .record = r };
             named_result = try Signature.Named.create(arena, p, proto.result);
             break :result .plain_void;
         };
