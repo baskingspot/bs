@@ -380,6 +380,33 @@ test "a file record counts its literal sentinel after a computed length" {
     try tests.checkSource(&s, source ++ "const count = 1;", "start", 1);
 }
 
+test "file-level field alias selects void without demanding the other arm" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const lib =
+        \\const api = @import("api.zig");
+        \\const needed = switch (@import("builtin").os.tag) { .netbsd, .illumos => true, else => false };
+        \\const Extra = if (needed) api.Missing else void;
+        \\const Flag = if (api.enabled) api.Word else void;
+        \\pub const R = struct { n: u8 = 0, extra: Extra, flag: Flag };
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 { return @sizeOf(lib.R) + @alignOf(lib.R); }
+        },
+        .{ .path = "lib.zig", .bytes = lib },
+        .{ .path = "api.zig", .bytes = "pub const enabled = false;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 2);
+    files[2].bytes = "pub const enabled = true; pub const Word = u32;";
+    try tests.checkFiles(&s, &files, "start", 12);
+    files[2].bytes = "pub const enabled = true; pub const Word = u16;";
+    try tests.checkFiles(&s, &files, "start", 6);
+    files[2].bytes = "pub const enabled = false;";
+    try tests.checkFiles(&s, &files, "start", 2);
+}
+
 test "selected record includes optional callbacks, computed array and target switch" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

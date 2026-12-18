@@ -6123,11 +6123,15 @@ const LayoutQuery = struct {
             const i = (try p.result(field.type_body)).toIndex() orelse continue;
             if (p.tag(i) == .block or p.tag(i) == .switch_block or p.tag(i) == .typeof_builtin or p.tag(i) == .array_type_sentinel) return true;
             if (alignedSlice(p, i)) return true;
-            if (mode == .global or decl.decls.len == 0) continue;
+            if (mode == .global) continue;
             if (p.tag(i) != .decl_val and p.tag(i) != .field_ptr_load) continue;
             var parts: [names.max_fields][]const u8 = undefined;
             const path = names.read(&p.zir, i.toRef(), null, &parts) catch continue;
-            if (try PointerLayout.siblingDecl(p, .{ .owner = container, .scope = .file }, path) != null) return true;
+            if (container != .main_struct_inst and try PointerLayout.siblingDecl(p, .{ .owner = container, .scope = .file }, path) != null) return true;
+            if (p.tag(i) == .decl_val) {
+                const alias = p.decls.get(path.start.decl) orelse continue;
+                if (try PointerLayout.conditionalAlias(p, alias)) return true;
+            }
         }
         return false;
     }
@@ -24693,13 +24697,12 @@ const PointerLayout = struct {
         return names.findMember(&p.zir, .file, p.zir.typeDecls(container.owner), path.start.decl);
     }
 
-    fn conditionalAlias(p: *const Program, idx: Inst.Index) !?Program.Decl {
-        const alias = p.zir.getDeclaration(idx);
-        if (alias.kind != .@"const" or alias.linkage != .normal or alias.type_body != null) return null;
-        const root = (try p.result(alias.value_body orelse return null)).toIndex() orelse return null;
-        if (p.tag(root) != .block) return null;
+    fn conditionalAlias(p: *const Program, alias: Program.Decl) !bool {
+        if (alias.kind != .@"const" or alias.linkage != .normal or alias.type_body != null) return false;
+        const root = (try p.result(alias.value_body orelse return false)).toIndex() orelse return false;
+        if (p.tag(root) != .block) return false;
         try p.checkDecl(alias);
-        return alias;
+        return true;
     }
 
     fn fieldErrors(s: *Sema, p: *const Program, scope: ?names.Container, path: names.Path, reached: *std.ArrayList(Files.Namespace)) !Program.ErrorSet {
@@ -24830,14 +24833,15 @@ const PointerLayout = struct {
         var origin: Files.Origin = .empty;
         const ns: ?Files.Namespace = if (try siblingDecl(p, scope, path)) |idx| blk: {
             if (child != ref) break :blk null;
-            if (path.fields.len == 0) if (try conditionalAlias(p, idx)) |alias| {
+            const alias = p.zir.getDeclaration(idx);
+            if (path.fields.len == 0 and try conditionalAlias(p, alias)) {
                 if (depth >= 64) return error.ExpressionTooDeep;
                 var walk: ScalarWalk = .{ .reached = reached.* };
                 var level = depth;
                 const selected = try s.selectedInitializer(.{ .file = file, .decl = alias, .index = null, .owner = scope.?.owner }, &walk, &level);
                 reached.* = walk.reached;
                 return storage(s, file, scope, selected, field, level, reached);
-            };
+            }
             const member = try s.files.memberType(s.arena, file, scope, path, reached, &origin);
             if (member.ref.toIndex() == null) return storage(s, member.file, null, member.ref, field, depth, reached);
             const index = namespace.containerIndex(&member.file.program.zir, member.ref) orelse return error.UnsupportedSignature;
@@ -24920,9 +24924,8 @@ const PointerLayout = struct {
             }
             return integerLayout(s, e.tag);
         }
-        const scalar = try Program.Scalar.fromRef(def.ref);
-        if (field) |f| f.value = .{ .scalar = scalar };
-        return scalar.layout();
+        if (def.ref.toIndex() != null) return error.UnsupportedSignature;
+        return storage(s, def.file, null, def.ref, field, depth, reached);
     }
 
     fn recordStorage(s: *Sema, ns: Files.Namespace, field: ?*Field, depth: u32, reached: *std.ArrayList(Files.Namespace)) anyerror!Layout {
