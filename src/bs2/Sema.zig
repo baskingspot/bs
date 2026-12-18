@@ -914,6 +914,8 @@ const Local = union(enum) {
     pair_array: Program.PairLanes,
     pair_array_type: Program.Vector,
     vector_storage: Sequence,
+    // Target bits in a comptime vector are not interpreter addresses.
+    target_address: ir.Ref,
     vector_ptr: struct { slots: Sequence, is_volatile: bool },
     literal_view: LiteralView,
     comptime_array: InlineArray,
@@ -4960,6 +4962,8 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     var value = initial;
                     if (mutable and (value == .type_list or value == .literal_view)) return error.RuntimeArgument;
                     if (mutable and initial.hasLanes()) value = .{ .vector_storage = try s.vectorArray(initial) };
+                    if (mutable and initial == .indirect_vector and initial.indirect_vector.ty.lane.isPointer())
+                        value = .{ .indirect_vector_slot = try initial.indirect_vector.snapshot(s) };
                     const needs_slots = (mutable or aligned != null) and (value == .tuple or value == .anonymous);
                     if (needs_slots or (mutable and (value == .packed_value or (value == .packed_words and value.packed_words.ty == .record) or value == .union_value or value == .union_slot or value == .union_array or value == .optional_record or value == .optional_array))) {
                         try s.bindMutableAggregate(ref, value);
@@ -6062,7 +6066,7 @@ const LayoutQuery = struct {
         const p = &q.file.program;
         const bin = p.storeOperands(i);
         const len = std.math.cast(u32, try q.length(bin.lhs, depth + 1)) orelse return error.Overflow;
-        const child = try q.resolveType(bin.rhs, depth + 1);
+        const child = try q.pointerOrOptionalType(bin.rhs, depth + 1) orelse try q.resolveType(bin.rhs, depth + 1);
         return .{ .vector = .{ .len = len, .lane = try child.vectorLane() } };
     }
 
@@ -12595,6 +12599,27 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             return .{ .float = if (tag == .bitcast) try s.bitCast(value, @backingInt(width)) else try s.castFloat(value, width, true) };
         },
         .int_big => return numberLocal(try p.integerLiteral(s.arena, ref)),
+        .ptr_from_int => {
+            const cast = p.storeOperands(i);
+            const target = try s.boundType(cast.lhs);
+            if (target != .vector) return error.TypeMismatch;
+            return s.pointerVector(target.vector, cast.rhs, depth);
+        },
+        .int_from_ptr => blk: {
+            const operand = p.data(i).un_node.operand;
+            if (operand.toIndex()) |idx| if (isAddress(p, idx)) break :blk false;
+            const previous = s.address_bits;
+            s.address_bits = operand;
+            defer s.address_bits = previous;
+            const value = try s.infer(operand, depth + 1, null);
+            if (value == .empty_vector and value.empty_vector.lane.isPointer()) return .{ .empty_vector = .{ .len = 0, .lane = .{ .ref = .usize_type } } };
+            if (value == .indirect_vector) {
+                const v = value.indirect_vector;
+                if (!v.ty.lane.isPointer()) return error.TypeMismatch;
+                return s.loadLanes(v.ptr, .{ .integer = usize_type }, v.ty.len, false);
+            }
+            return .{ .integer = try s.pointerInteger(value) };
+        },
         .int_from_float, .truncate, .int_cast => |tag| blk: {
             const cast = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
             const target = try s.boundType(cast.lhs);
@@ -13557,7 +13582,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     if (p.tag(src) == .array_init_anon) return s.vectorLiteral(target.vector, (try aggregate.arrayInit(&p.zir, src)).operands, depth);
                     if (p.tag(src) == .array_init) return s.aggregateInit(src, depth + 1, cast.dest_type);
                 };
-                if (target.vector.lane == .layout_int or target.vector.lane.child().extendedFloat()) return s.coerceVector(try s.infer(cast.operand, depth + 1, null), target.vector);
+                if (target.vector.lane.isPointer() or target.vector.lane == .layout_int or target.vector.lane.child().extendedFloat()) return s.coerceVector(try s.infer(cast.operand, depth + 1, null), target.vector);
                 const elem = try vectorScalar(target.vector);
                 if (s.vectorSource(cast.operand)) |local| if (local.arrayValue()) {
                     return s.coerceLanes(local, target.vector.len, elem);
@@ -13899,6 +13924,7 @@ fn vectorCast(s: *Sema, tag: Inst.Tag, dest: Program.Vector, value: Local) !Loca
 }
 
 fn coerceVector(s: *Sema, value: Local, dest: Program.Vector) !Local {
+    if (value == .empty_vector and std.meta.eql(value.empty_vector, dest)) return value;
     if (value == .pair_array) {
         const a = value.pair_array;
         if (a.lanes.len != dest.len or !std.meta.eql(a.lane, dest.lane)) return error.TypeMismatch;
@@ -14117,10 +14143,12 @@ fn vectorSplat(s: *Sema, v: Program.Vector, rhs: Inst.Ref, depth: u32) !Local {
         lanes[0] = try s.wideValue(rhs, depth + 1, ty);
         return .{ .wide_vector = .{ .len = v.len, .lanes = lanes } };
     }
-    if (v.lane == .layout_int) {
+    if (v.lane == .layout_int or v.lane.isPointer()) {
         const out = try IndirectVector.init(s, v);
-        const value = try s.infer(s.splatOperand(rhs), depth + 1, null);
-        try out.write(s, 0, value);
+        const operand = s.splatOperand(rhs);
+        if (v.lane.isPointer()) {
+            try s.pointerLaneOperand(out, 0, operand, depth);
+        } else try out.write(s, 0, try s.infer(operand, depth + 1, null));
         const stride: u32 = @intCast(indirectStride(v.lane.child()));
         for (1..v.len) |j| try s.copyToFreshArray(try out.lanePtr(s, j), out.ptr, stride);
         return .{ .indirect_vector = out };
@@ -14265,9 +14293,68 @@ fn literalPairs(s: *Sema, lane: Program.Lane, operands: []const Inst.Ref, depth:
     return lanes;
 }
 
+fn pointerLane(lane: Program.Lane) !Program.Result.OptionalSingle {
+    if (lane == .pointer) {
+        const p = lane.pointer;
+        if (p.sentinel != null) return error.UnsupportedSignature;
+        return .{ .child = .{ .scalar = .{ .integer = p.child } }, .passing = p.passing(), .alignment = p.attrs.alignment, .nested = false };
+    }
+    if (lane != .single_pointer) return error.TypeMismatch;
+    const one = lane.single_pointer;
+    const child: Program.Element = switch (one.child) {
+        .scalar => |scalar| .{ .scalar = scalar },
+        .incomplete => |id| if (id == null) .{ .incomplete = null } else return error.UnsupportedSignature,
+        else => return error.UnsupportedSignature,
+    };
+    return .{ .child = child, .passing = try pointer.Passing.forSingle(one.writable, one.is_volatile).qualified(one.allow_zero), .alignment = one.alignment, .nested = false };
+}
+
+fn storePointerLane(s: *Sema, out: IndirectVector, index: usize, address: ir.Ref) !void {
+    const lane = out.ty.lane;
+    const ty = try pointerLane(lane);
+    const allow_zero = ty.passing.acceptsZero() or (lane == .single_pointer and lane.single_pointer.optional);
+    const alignment = if (ty.child == .incomplete and ty.alignment == null) 1 else alignmentBytes(ty.child, ty.alignment);
+    try s.checkAddress(address, alignment, allow_zero);
+    try s.storeWord(out.ptr, usize_type, index, address);
+}
+
+fn pointerVector(s: *Sema, v: Program.Vector, operand: Inst.Ref, depth: u32) !Local {
+    if (!v.lane.isPointer()) return error.TypeMismatch;
+    const input = try s.infer(operand, depth + 1, null);
+    if (v.len == 0 and input == .empty_vector) {
+        _ = try input.empty_vector.lane.child().integer();
+        return .{ .empty_vector = v };
+    }
+    const out = try IndirectVector.init(s, v);
+    const ints = try s.coerceLanes(input, v.len, .{ .integer = usize_type });
+    for (ints.int_vector.refs, 0..) |address, j| try s.storePointerLane(out, j, address);
+    return .{ .indirect_vector = out };
+}
+
+fn pointerLaneOperand(s: *Sema, out: IndirectVector, j: usize, operand: Inst.Ref, depth: u32) !void {
+    const p = &s.file.program;
+    if (operand == .null_value and out.ty.lane == .single_pointer and out.ty.lane.single_pointer.optional)
+        return s.storePointerLane(out, j, try s.coerce(.{ .literal = 0 }, usize_type));
+    if (operand.toIndex()) |i| if (p.tag(i) == .ptr_from_int and !s.locals.contains(operand)) {
+        const addr = try s.expression(p.storeOperands(i).rhs, depth + 1, usize_type);
+        return s.storePointerLane(out, j, try s.coerce(addr, usize_type));
+    };
+    if (s.evaluation.depth != 0) return error.RuntimeArgument;
+    const ty = try pointerLane(out.ty.lane);
+    const value = try s.infer(operand, depth + 1, null);
+    if (value == .optional_single and !(out.ty.lane == .single_pointer and out.ty.lane.single_pointer.optional)) return error.TypeMismatch;
+    const ptr = try s.coerceOptionalPointer(ty, value, false);
+    try s.storeWord(out.ptr, usize_type, j, ptr.ptr);
+}
+
 fn vectorLiteral(s: *Sema, v: Program.Vector, operands: []const Inst.Ref, depth: u32) !Local {
     if (v.len != operands.len) return error.ArrayLengthMismatch;
     if (v.len == 0 or v.len > max_vector_lanes) return error.UnsupportedVectorValue;
+    if (v.lane.isPointer()) {
+        const out = try IndirectVector.init(s, v);
+        for (operands, 0..) |operand, j| try s.pointerLaneOperand(out, j, operand, depth);
+        return .{ .indirect_vector = out };
+    }
     if (v.lane.child().extendedFloat()) {
         const stride = indirectStride(v.lane.child());
         const ptr = try s.stackSpace(.{ .size = @intCast(v.len * stride), .alignment = 16 });
@@ -14494,6 +14581,7 @@ fn reduceVector(s: *Sema, i: Inst.Index, depth: u32) !Local {
             }
             return best;
         }
+        if (!v.ty.lane.child().is(.bool_type)) return error.TypeMismatch;
         matches = try s.loadLanes(v.ptr, .boolean, v.ty.len, false);
     }
     if (matches == .wide_vector) {
@@ -17800,7 +17888,7 @@ fn isArrayType(s: *Sema, i: Inst.Index) !bool {
 }
 
 fn undefinedVector(s: *Sema, v: Program.Vector) !Local {
-    if (v.lane.child().extendedFloat()) return .{ .indirect_vector_slot = try IndirectVector.init(s, v) };
+    if (v.lane.isPointer() or v.lane.child().extendedFloat()) return .{ .indirect_vector_slot = try IndirectVector.init(s, v) };
     return .{ .vector_storage = try s.arrayStorage(.{ .scalar = try vectorScalar(v) }, v.len, null) };
 }
 
@@ -18833,10 +18921,10 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
         else => false,
     };
     const source = s.vectorSource(rhs);
-    const vector_source = if (source) |local| local.vectorValue() or local.arrayValue() else false;
+    const vector_source = if (source) |local| local.vectorValue() or local.arrayValue() or local == .indirect_vector or local == .indirect_vector_slot else false;
     if (arithmetic_result or vector_source) {
         if (try s.literalVector(ty)) |dest| {
-            const value = source orelse try s.infer(rhs, 0, null);
+            const value = if (source == null or source.? == .indirect_vector_slot) try s.infer(rhs, 0, null) else source.?;
             const vector = try s.coerceVector(value, dest);
             return vector;
         }
@@ -21923,6 +22011,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         const inst = operand.toIndex() orelse return error.UnsupportedExpression;
         switch (p.tag(inst)) {
             .extended => if (p.data(inst).extended.opcode != .select) return error.UnsupportedExpression,
+            .int_from_ptr, .ptr_from_int => {},
             .add, .sub, .mul, .div, .div_trunc, .div_floor, .div_ceil, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .shl_sat, .negate, .bit_and, .bit_or, .xor => {},
             else => return error.UnsupportedExpression,
         }
@@ -24428,6 +24517,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         if (s.locals.get(target.lhs)) |base| if (base == .indirect_vector_slot) {
             const v = base.indirect_vector_slot;
             const index = try s.tupleIndex(target.rhs, 0, v.ty.len);
+            if (v.ty.lane.isPointer()) return s.pointerLaneOperand(v, index, store.rhs, 0);
             if (v.ty.lane.child().is(.bool_type)) return s.storeScalar(try v.lanePtr(s, index), 0, .boolean, store.rhs, 0);
             return v.write(s, index, try s.infer(store.rhs, 0, null));
         };
@@ -29143,6 +29233,11 @@ fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, dept
         if (!std.meta.eql(a.ty, b.ty)) return error.TypeMismatch;
         if (a.ty.len > max_vector_lanes) return error.UnsupportedVectorValue;
         const lanes = try s.arena.alloc(ir.Ref, a.ty.len);
+        if (a.ty.lane.isPointer()) {
+            if (op != .eq and op != .neq) return error.TypeMismatch;
+            for (lanes, 0..) |*lane, j| lane.* = try s.edgeValue(try s.compare(op, try s.wordAt(a.ptr, j), try s.wordAt(b.ptr, j), usize_type));
+            return .{ .lanes = lanes };
+        }
         for (lanes, 0..) |*lane, j| lane.* = try s.edgeValue(try s.scalarComparison(cmp, op, try a.read(s, j), try b.read(s, j)));
         return .{ .lanes = lanes };
     }
@@ -30517,6 +30612,15 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             }
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             return .{ .type_value = .{ .address_array = .{ .len = len, .elem = elem } } };
+        }
+        if (args.len > 1 and index == 0 and local == .indirect_vector) {
+            const ty = local.indirect_vector.ty;
+            for (args[1..]) |other| {
+                const v = try s.queryOperand(other);
+                if (v != .indirect_vector or !std.meta.eql(ty, v.indirect_vector.ty)) return error.TypeMismatch;
+            }
+            try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
+            return .{ .type_value = .{ .vector = ty } };
         }
         if (args.len > 1 and index == 0) if (try s.aggregatePeer(local)) |lhs| {
             var pair: [2]Program.AggregatePeer = undefined;
@@ -32930,6 +33034,15 @@ const IndirectVector = struct {
 
     fn read(v: IndirectVector, s: *Sema, j: usize) !Local {
         const ty = v.ty.lane.child();
+        if (v.ty.lane.isPointer()) {
+            const address = try s.wordAt(v.ptr, j);
+            if (s.evaluation.depth != 0) return .{ .target_address = address };
+            const word: PointerWord = .{
+                .value = .{ .ty = try pointerLane(v.ty.lane), .ptr = address, .local_storage = s.mayBorrowLocal(address) },
+                .optional = ty == .single_pointer and ty.single_pointer.optional,
+            };
+            return word.load();
+        }
         const ptr = try v.lanePtr(s, j);
         if (ty.extendedFloat()) return s.loadExtended(ptr, ty.ref);
         if (ty.is(.bool_type)) return s.loadScalar(ptr, .boolean);
@@ -35379,9 +35492,13 @@ fn addressFromInt(s: *Sema, op: Inst.Index, required: usize, depth: u32, allow_z
     }
     const cast = s.file.program.storeOperands(op);
     const address = try s.coerce(try s.expression(cast.rhs, depth + 1, usize_type), usize_type);
+    try s.checkAddress(address, required, allow_zero);
+    return address;
+}
+
+fn checkAddress(s: *Sema, address: ir.Ref, required: usize, allow_zero: bool) !void {
     if (!allow_zero) try s.rejectAddress(.eq, address);
     try s.requireAlignment(address, required);
-    return address;
 }
 
 fn cAddress(s: *Sema, n: Operand) !ir.Ref {
@@ -37974,28 +38091,8 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
                 }
                 return Operand.typed(usize_type, (try s.pointerValue(operand, depth + 1, false)).ptr);
             };
-            const previous = s.address_bits;
-            s.address_bits = operand;
-            defer s.address_bits = previous;
-            const value = try s.infer(operand, depth + 1, null);
-            if (TupleStorage.get(value)) |t| return Operand.typed(usize_type, t.ptr);
-            const address = switch (value) {
-                .optional_single => |ptr| if (!ptr.ty.tagged()) ptr.ptr else return error.TypeMismatch,
-                .record => |r| if (r.borrow != .none) r.ptr else return error.TypeMismatch,
-                .incomplete_pointer => |ptr| ptr.ptr,
-                .function_pointer => |fp| fp.ptr,
-                .empty_tuple_ptr => |ptr| ptr,
-                .slice_ptr => |ptr| ptr.ptr,
-                .field_address => |address| address.ptr,
-                .scalar_ptr => |address| address.ptr,
-                .vector_ptr => |address| address.slots.ptr,
-                .packed_ptr => |ptr| ptr.ptr,
-                .pointer => |ptr| ptr.ptr,
-                .sequence => |seq| if (seq.array_ptr) seq.ptr else return error.TypeMismatch,
-                else => return error.TypeMismatch,
-            };
-            if (s.evaluation.depth != 0 and s.values.items[address].kind != .constant) return error.RuntimeArgument;
-            return Operand.typed(usize_type, address);
+            const result = try s.infer(ref, depth, null);
+            return if (result == .integer) result.integer else error.TypeMismatch;
         },
         .backing_int, .int_from_enum => {
             const value = try s.backingInt(i, depth);
@@ -38135,6 +38232,28 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
         },
         else => return error.UnsupportedExpression,
     }
+}
+
+fn pointerInteger(s: *Sema, value: Local) !Operand {
+    if (value == .target_address) return Operand.typed(usize_type, value.target_address);
+    if (TupleStorage.get(value)) |t| return Operand.typed(usize_type, t.ptr);
+    const address = switch (value) {
+        .optional_single => |ptr| if (!ptr.ty.tagged()) ptr.ptr else return error.TypeMismatch,
+        .record => |r| if (r.borrow != .none) r.ptr else return error.TypeMismatch,
+        .incomplete_pointer => |ptr| ptr.ptr,
+        .function_pointer => |fp| fp.ptr,
+        .empty_tuple_ptr => |ptr| ptr,
+        .slice_ptr => |ptr| ptr.ptr,
+        .field_address => |address| address.ptr,
+        .scalar_ptr => |address| address.ptr,
+        .vector_ptr => |address| address.slots.ptr,
+        .packed_ptr => |ptr| ptr.ptr,
+        .pointer => |ptr| ptr.ptr,
+        .sequence => |seq| if (seq.array_ptr) seq.ptr else return error.TypeMismatch,
+        else => return error.TypeMismatch,
+    };
+    if (s.evaluation.depth != 0 and s.values.items[address].kind != .constant) return error.RuntimeArgument;
+    return Operand.typed(usize_type, address);
 }
 
 fn reverseWide(s: *Sema, x: Wide, op: ir.Unary) !Wide {

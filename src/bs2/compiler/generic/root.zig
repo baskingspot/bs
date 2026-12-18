@@ -683,6 +683,7 @@ pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
         .optional_payload_safe, .field_ptr_load, .add, .mul, .div, .switch_block, .as_node => try intOperands(zir, body[0 .. body.len - 2]),
         .vector_type, .min, .max => for (body[0 .. body.len - 2]) |i| switch (tags[@backingInt(i)]) {
             .int, .int_type, .decl_val, .add, .sub, .mul => {},
+            .ptr_type, .optional_type => if (tags[@backingInt(last)] != .vector_type) return error.UnsupportedSignature,
             .type_info, .ref, .field_ptr, .field_ptr_load, .bit_size_of => if (tags[@backingInt(last)] == .vector_type) return error.UnsupportedSignature,
             else => return error.UnsupportedSignature,
         },

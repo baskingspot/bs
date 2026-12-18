@@ -67,6 +67,65 @@ test "select chooses each lane after coercing both arms" {
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "@Vector(2, bool){ true, true }, a, [1]u8{ 0 })[0]; }", "start"));
 }
 
+test "pointer vector casts preserve each address and snapshot mutable lanes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check() u8 {
+        \\    var a: @Vector(3, usize) = .{ 1, 0x8000000000000000, 0xffffffffffffffff };
+        \\    _ = &a;
+        \\    const p: @Vector(3, *anyopaque) = @ptrFromInt(a);
+        \\    if (@intFromPtr(p[0]) != 1 or @intFromPtr(p[1]) != 0x8000000000000000 or @intFromPtr(p[2]) != 0xffffffffffffffff) return 1;
+        \\    var q: @Vector(3, *u16) = .{ @ptrFromInt(2), @ptrFromInt(4), @ptrFromInt(8) };
+        \\    const before: @Vector(3, usize) = @intFromPtr(q);
+        \\    q[1] = @ptrFromInt(10);
+        \\    const after = @intFromPtr(q);
+        \\    if (before[0] != 2 or before[1] != 4 or before[2] != 8 or after[1] != 10) return 2;
+        \\    return 0;
+        \\}
+        \\export fn start() u8 {
+        \\    if (comptime check() != 0) return 3;
+        \\    return check();
+        \\}
+    , "start", 0);
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var l: u32 = 13;
+        \\    var r: u32 = 29;
+        \\    const p: @Vector(2, *u32) = .{ &l, &r };
+        \\    const n = @intFromPtr(p);
+        \\    if (n[0] != @intFromPtr(&l) or n[1] != @intFromPtr(&r)) return 1;
+        \\    const q: @Vector(2, *u32) = @ptrFromInt(n);
+        \\    if (q[0].* != 13 or q[1].* != 29) return 2;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
+test "pointer vector casts widen and check every lane" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn check(n: u16) u8 {
+        \\    const a: @Vector(4, u16) = .{ 4, 8, 65532, n };
+        \\    const p: @Vector(4, *u32) = @ptrFromInt(a);
+        \\    const b = @intFromPtr(p);
+        \\    if (b[0] != 4 or b[1] != 8 or b[2] != 65532 or b[3] != n) return 1;
+        \\    return 0;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return check(12); }", "start", 0);
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return check(0); }", "start", error.ReachedUnreachable);
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return check(14); }", "start", error.ReachedUnreachable);
+    inline for (.{ "*allowzero u32", "?*u32", "[*c]u32" }) |ptr| {
+        try tests.checkSource(&s, "export fn start() u8 { const a: @Vector(2, usize) = .{ 4, 0 }; const p: @Vector(2, " ++ ptr ++ ") = @ptrFromInt(a); const b = @intFromPtr(p); return @intFromBool(b[0] != 4 or b[1] != 0); }", "start", 0);
+    }
+    const prefix = "export fn start() u8 { const a: @Vector(3, usize) = .{ 4, 8, 10 }; ";
+    try testing.expectError(error.OutOfRange, s.begin(prefix ++ "const p: @Vector(3, *u32) = @ptrFromInt(a); _ = p; return 0; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const p: @Vector(2, *u8) = @ptrFromInt(a); _ = p; return 0; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "_ = @intFromPtr(a); return 0; }", "start"));
+}
+
 test "record vector fields preserve alignment, snapshots and neighboring bytes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

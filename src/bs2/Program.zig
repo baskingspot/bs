@@ -2879,6 +2879,12 @@ pub const Lane = union(enum) {
     ref: Inst.Ref,
     small: Int,
     layout_int: Int,
+    single_pointer: TypeValue.SinglePointer,
+    pointer: pointer.Info,
+
+    pub fn isPointer(lane: Lane) bool {
+        return lane == .single_pointer or lane == .pointer;
+    }
 
     pub fn child(lane: Lane) TypeValue {
         return switch (lane) {
@@ -2888,6 +2894,7 @@ pub const Lane = union(enum) {
 
     pub fn bits(lane: Lane) !u16 {
         return switch (lane) {
+            .single_pointer, .pointer => 64,
             .small, .layout_int => |int| int.bits(),
             .ref => |ref| switch (ref) {
                 .bool_type => 1,
@@ -2910,7 +2917,7 @@ pub const Vector = struct {
     pub const max_lanes = 256;
 
     pub fn indirect(v: Vector) bool {
-        return v.len != 0 and (v.lane == .layout_int or v.lane.child().is(.bool_type) or v.lane.child().extendedFloat());
+        return v.len != 0 and (v.lane.isPointer() or v.lane == .layout_int or v.lane.child().is(.bool_type) or v.lane.child().extendedFloat());
     }
 
     pub fn layout(v: Vector) !Layout {
@@ -2945,7 +2952,12 @@ pub const TypeValue = union(enum) {
     layout_int: Int,
     vector: Vector,
     pointer: pointer.Info,
-    single_pointer: struct {
+    single_pointer: SinglePointer,
+    array: ArrayType,
+    address_array: AddressArray,
+    array_pointer: ArrayInfo,
+
+    const SinglePointer = struct {
         // The caller's container instruction is an identity only. The
         // factory cannot interpret it in its own ZIR or persist it in a symbol.
         child: union(enum) { scalar: Scalar, empty_tuple, type_value, pointer: pointer.Info, incomplete: ?*const anyopaque },
@@ -2954,10 +2966,7 @@ pub const TypeValue = union(enum) {
         allow_zero: bool = false,
         optional: bool,
         alignment: ?std.mem.Alignment,
-    },
-    array: ArrayType,
-    address_array: AddressArray,
-    array_pointer: ArrayInfo,
+    };
 
     pub const AddressArray = struct { len: u32, elem: Element.Address };
 
@@ -2974,8 +2983,10 @@ pub const TypeValue = union(enum) {
     };
 
     pub fn vectorLane(ty: TypeValue) !Lane {
+        if (ty == .pointer and ty.pointer.size == .slice) return error.UnsupportedSignature;
+        if (ty == .single_pointer and ty.single_pointer.optional and ty.single_pointer.allow_zero) return error.UnsupportedSignature;
         const lane: Lane = switch (ty) {
-            .empty_struct, .pointer, .single_pointer, .array, .address_array, .array_pointer, .vector, .optional_comptime_int, .optional, .optional_wide => return error.UnsupportedSignature,
+            .empty_struct, .array, .address_array, .array_pointer, .vector, .optional_comptime_int, .optional, .optional_wide => return error.UnsupportedSignature,
             inline else => |value, kind| @unionInit(Lane, @tagName(kind), value),
         };
         _ = try lane.bits();
@@ -3000,6 +3011,7 @@ pub const TypeValue = union(enum) {
 
     // The private call representation is not the Zig memory layout.
     pub fn indirectStride(ty: TypeValue) usize {
+        if (ty == .single_pointer or ty == .pointer) return 8;
         if (ty.is(.bool_type)) return 1;
         if (ty.extendedFloat()) return 16;
         return wordBytes(ty.layout_int);
