@@ -2269,6 +2269,11 @@ pub const Result = union(enum) {
         return r == .error_scalar or r == .error_wide or r == .error_single or r == .error_optional_single or r == .error_slice or r == .error_record or r == .error_tagged;
     }
 
+    pub fn emptyErrors(r: Result) bool {
+        const set = r.errors() orelse return false;
+        return set.members.len == 0;
+    }
+
     pub fn errors(r: Result) ?ErrorSet {
         return switch (r) {
             .error_scalar, .optional_union => |ty| ty.errors,
@@ -4348,6 +4353,11 @@ pub const Signature = struct {
                 break :blk try sig.vectorLane(index, v);
             };
             if (param.ty == .ref and param.ty.ref == .anyerror_type) break :blk sig.errorParameter(index);
+            if (param.ty == .ref) if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .error_set_decl) {
+                const scalar = sig.errorParameter(index);
+                sig.aggregate_info[index] = .{ .error_type = try p.errorParameterType(i, resolver) };
+                break :blk scalar;
+            };
             if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .ref) {
                 if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load) {
                     if (index == 0) if (try resolver.selfType(param.ty.ref, true)) |record| {

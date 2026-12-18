@@ -9,6 +9,70 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "catch skips only proven empty errors and follows inferred body edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const caller = "export fn start() u8 { check() catch @compileError(\"reachable\"); return read() catch @compileError(\"payload\"); }";
+    const read = "fn read() error{}!u8 { return 42; }";
+    try tests.checkSource(&s, caller ++ read ++ "fn check() !void {}", "start", 42);
+    inline for (.{ "!void { return error.Bad; }", "error{Bad}!void {}", "anyerror!void {}" }) |result| {
+        try testing.expectError(error.ComptimeError, s.begin(caller ++ read ++ "fn check() " ++ result, "start"));
+    }
+    try tests.checkSource(&s, caller ++ read ++ "fn check() error{}!void {}", "start", 42);
+    const capture = "export fn start() u8 { check() catch |e| { _ = e; @compileError(\"reachable\"); }; return 42; }";
+    try tests.checkSource(&s, capture ++ "fn check() !void {}", "start", 42);
+    try tests.checkSource(&s, capture ++ "fn check() error{}!void {}", "start", 42);
+}
+
+test "a generated method calls the selected nested type across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        const A = struct { pub fn get() error{}!usize { return 42; } };
+        \\        const B = struct { pub fn get() error{Bad}!usize { return error.Bad; } };
+        \\        fn Wrap(comptime T: type) type {
+        \\            return struct {
+        \\                fn read() !u8 { return @intCast(try T.get()); }
+        \\            };
+        \\        }
+        \\    };
+        \\    const Reader = S.Wrap(S.
+    ;
+    const suffix = "); return Reader.read() catch 17; }";
+    try tests.checkSource(&s, prefix ++ "A" ++ suffix, "start", 42);
+    try tests.checkSource(&s, prefix ++ "B" ++ suffix, "start", 17);
+}
+
+test "an empty union keeps all usize payload bits across comptime try" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const caller =
+        \\const E = error{};
+        \\fn read() !u8 {
+        \\    const n = try comptime get(0x810000000000002a);
+        \\    if (n != try get(0x810000000000002a)) return 1;
+        \\    return @truncate(n);
+        \\}
+        \\export fn start() u8 { return read() catch 2; }
+    ;
+    try tests.checkSource(&s, caller ++ "fn get(n: usize) E!usize { return n; }", "start", 42);
+    try tests.checkSource(&s, caller ++ "fn get(n: usize) E!usize { return n + 1; }", "start", 43);
+}
+
+test "generic singleton error parameter has one possible integer code" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const check =
+        \\fn check(e: error{A}, comptime code: u32) void {
+        \\    if (@intFromError(e) != code) @compileError("wrong");
+        \\}
+    ;
+    try tests.checkSource(&s, check ++ "export fn start() u8 { check(error.A, @intFromError(error.A)); return 42; }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(check ++ "export fn start() u8 { check(error.B, @intFromError(error.A)); return 42; }", "start"));
+}
+
 test "error name views follow relocated identities and keep the terminator outside the length" {
     var s = Session.init(gpa);
     defer s.deinit();

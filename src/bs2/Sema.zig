@@ -1609,6 +1609,12 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
     } else if (emitted.ty.wideOptional()) {
         if (emitted.ty.scalar.optional != .integer) return error.UnsupportedSignature;
         result.* = .{ .wide = .{ .ty = emitted.ty.scalar.optional.integer, .status = emitted.result_ptr orelse return error.UnsupportedSignature } };
+    } else if (emitted.ty == .error_scalar and emitted.ty.emptyErrors() and emitted.ty.error_scalar.payload == .integer and emitted.ty.indirectLayout() != null) {
+        // Only the payload crosses the interpreter boundary. There is no
+        // possible error and the callee's result pointer cannot escape.
+        result.* = .{ .direct = .{ .word = emitted.ty } };
+        try s.endReturn(try s.wordAt(emitted.result_ptr.?, 0));
+        return s.finish(.qword);
     } else {
         if (emitted.ty.indirectLayout() != null) return error.UnsupportedSignature;
         result.* = .{ .direct = .{ .word = emitted.ty } };
@@ -6856,7 +6862,17 @@ fn comptimeResult(s: *Sema, i: Inst.Index) !CallResult {
         const to = (try IntegerExtrema.known(n, false).resultType()).?;
         return .{ .emitted = .{ .ty = .{ .scalar = .{ .integer = to } }, .value = try s.add(try s.constant(n, to)) } };
     }
-    return .{ .emitted = .{ .ty = ty, .value = try s.add(.{ .width = ty.storage(), .kind = .{ .constant = value.bits } }) } };
+    return .{ .emitted = try s.materializeWord(value) };
+}
+
+fn materializeWord(s: *Sema, value: Comptime.Value) !Emitted {
+    const ty = value.result.word;
+    if (ty == .error_scalar and ty.indirectLayout() != null) {
+        const payload = ty.error_scalar.payload;
+        const word = try s.add(.{ .width = .qword, .kind = .{ .constant = value.bits } });
+        return .{ .ty = ty, .value = try s.coerce(.{ .literal = 0 }, byte), .result_ptr = try s.stackScalar(payload, word, payload.layout().alignment) };
+    }
+    return .{ .ty = ty, .value = try s.add(.{ .width = ty.storage(), .kind = .{ .constant = value.bits } }) };
 }
 
 fn arrayByte(s: *Sema, ref: Inst.Ref) !u8 {
@@ -19793,8 +19809,7 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, result: ?Program.R
         defers = decoded.defers;
         const value = try s.evaluate(s.caller, decoded.call, node);
         if (value.result != .word) return error.TypeMismatch;
-        const ty = value.result.word;
-        break :blk .{ .ty = ty, .value = try s.add(.{ .width = ty.storage(), .kind = .{ .constant = value.bits } }) };
+        break :blk try s.materializeWord(value);
     } else blk: {
         const decoded = try error_flow.tryOperand(p.tree, p.zir, node, inst);
         defers = decoded.defers;
@@ -20120,7 +20135,7 @@ fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.
     const call, const codes = if (unwrap.stored) try s.savedWithErrorNames(unwrap.operand) else try s.callWithErrorNames(unwrap.operand, depth);
     if (use == .statement and call.ty != .error_void) return error.TypeMismatch;
     const status = try s.errorStatus(call);
-    const edge = try s.compare(.neq, status, try s.coerce(.{ .literal = 0 }, byte), byte);
+    const edge: Edge = if (codes.count() == 0) .{ .known = false } else try s.compare(.neq, status, try s.coerce(.{ .literal = 0 }, byte), byte);
     if (edge == .runtime or edge.known) {
         try s.locals.put(s.arena, body[0].toRef(), .{ .captured_error = .{ .names = codes, .ref = status } });
         if (try s.catchArm(block, edge, body[1..], result, depth, use == .statement or use == .discard)) return true;
@@ -20201,16 +20216,30 @@ fn valueBranch(s: *Sema, block: Inst.Index, condition: Inst.Ref, yes: []const In
     const call: Emitted = if (unwrap.stored) try s.savedUnion(unwrap.operand) else if (s.folded_return != null) blk: {
         const value = try s.evaluate(s.caller, unwrap.operand, p.data(block).pl_node.src_node.toAbsolute(s.baseline));
         if (value.result != .word or value.result.word != .error_scalar) return error.TypeMismatch;
-        if (unwrap.traps and @as(u8, @truncate(value.bits)) != 0) return error.ReachedUnreachable;
-        const ty = value.result.word;
-        break :blk .{ .ty = ty, .value = try s.add(.{ .width = ty.storage(), .kind = .{ .constant = value.bits } }) };
+        if (unwrap.traps and !value.result.word.emptyErrors() and @as(u8, @truncate(value.bits)) != 0) return error.ReachedUnreachable;
+        break :blk try s.materializeWord(value);
     } else try s.emitCall(unwrap.operand, depth + 1);
     return s.catchBranch(unwrap.payload, unwrap.traps, call);
 }
 
+fn emptyCatch(s: *Sema, call: Emitted) bool {
+    if (call.ty.errors() != null) return call.ty.emptyErrors();
+    const binding = &s.bindings.items[call.binding orelse return false];
+    const decl = binding.decl;
+    if (decl.instance.len != 0 or decl.decl.value_body == null) return false;
+    // The closed-body proof admits returning a parameter as a payload.
+    // An error parameter could instead forward a failure without a literal.
+    if (binding.dependency.kind.call.error_params.count() != 0) return false;
+    const empty: Program.ErrorSet = .{ .members = &.{}, .owners = &.{} };
+    if ((empty.missingInferred(&decl.file.program, decl.decl) catch return false) != null) return false;
+    // The signature alone no longer justifies omitting the handler.
+    binding.dependency.inferred_source = decl.source();
+    return true;
+}
+
 fn catchBranch(s: *Sema, payload: Inst.Ref, traps: bool, call: Emitted) !ValueBranch {
     if (!call.ty.hasErrorPayload()) return error.TypeMismatch;
-    const edge: Edge = if (traps) blk: {
+    const edge: Edge = if (s.emptyCatch(call)) .{ .known = true } else if (traps) blk: {
         try s.trapOnError(call);
         break :blk .{ .known = true };
     } else try s.compare(.eq, try s.errorStatus(call), try s.coerce(.{ .literal = 0 }, byte), byte);
@@ -20241,6 +20270,7 @@ fn catchStatement(s: *Sema, block: Inst.Index, result: ?Program.Result, depth: u
     if (unwrap.stored and s.knownSuccess(unwrap.operand) != null) return if (use == .discard) false else error.TypeMismatch;
     const call = if (unwrap.stored) try s.savedUnion(unwrap.operand) else try s.emitCall(unwrap.operand, depth + 1);
     if (!call.ty.fallible() or (use == .statement and call.ty != .error_void)) return error.TypeMismatch;
+    if (s.emptyCatch(call)) return false;
     if (unwrap.traps) {
         try s.trapOnError(call);
         return false;
@@ -21731,7 +21761,8 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
             try s.locals.put(s.arena, cond.no[0].toRef(), failure);
             cond.no = try p.afterCapture(cond.no);
         }
-        const success: Edge = if (call.ty.errors() != null and call.ty.errors().?.members.len == 0) .{ .known = true } else try s.compare(.eq, status, try s.coerce(.{ .literal = 0 }, byte), byte);
+        const empty = if (codes) |set| set.count() == 0 else s.emptyCatch(call);
+        const success: Edge = if (empty) .{ .known = true } else try s.compare(.eq, status, try s.coerce(.{ .literal = 0 }, byte), byte);
         break :blk .{ .edge = success, .payload = if (check_void) null else .{ .ref = payload.toRef(), .call = call } };
     } else .{ .edge = try s.conditionBranch(block, cond.condition, 0) };
     const edge = split.edge;
@@ -22012,8 +22043,7 @@ fn missingError(s: *Sema, span: Ast.Span, name: []const u8) !void {
 fn checkPropagation(s: *Sema, dest: Program.Result, call: Emitted, node: Ast.Node.Index) !void {
     const set = dest.errors() orelse return;
     const missing = if (call.ty.errors()) |from| set.missing(from) else blk: {
-        // Only narrowing depends on the body. Ordinary catches and explicit
-        // sets continue to replay against the signature alone.
+        // Narrowing an inferred set depends on the body.
         const binding = &s.bindings.items[call.binding orelse return error.TypeMismatch];
         if (binding.decl.instance.len != 0 or binding.decl.enclosing != null) return error.TypeMismatch;
         binding.dependency.inferred_source = binding.decl.source();
@@ -24630,6 +24660,11 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
         else
             try p.recordType(owner) orelse return error.UnsupportedSignature;
         return .{ .record_type = .{ .record = record, .symbol = scope.prefix } };
+    }
+    if (namespace.projection(&p.zir, ref)) |field| {
+        const scope = try s.localScope(try s.localOrdinal(field.owner));
+        const member = try names.findMember(&p.zir, .checked, p.zir.typeDecls(field.owner), field.name) orelse return error.MissingMember;
+        if (try s.memberType(p, scope, member)) |ty| if (ty == .record_type) return .{ .record_type = ty.record_type };
     }
     if (ref.toIndex()) |i| {
         // Unlike a result location, a type argument can demand a bare call.

@@ -515,7 +515,7 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
         return .{ .pointer = .{ .child = .{ .parameter = child.parameter }, .writable = false, .many_sentinel = sentinel.parameter } };
     }
     switch (inst.tag) {
-        .int_type, .decl_val => return .{ .ref = body[0].toRef() },
+        .int_type, .decl_val, .error_set_decl => return .{ .ref = body[0].toRef() },
         .block_inline => {
             const block = zir.extraData(Inst.Block, inst.data.pl_node.payload_index);
             const inner = zir.bodySlice(block.end, block.data.body_len);
