@@ -91,6 +91,84 @@ test "void fields retain their type and require an initializer or default" {
     try testing.expectError(error.MissingMember, s.begin(types ++ "return @bitCast(Bits{ .n = item.n }); }", "start"));
 }
 
+test "packed union writes preserve adjacent bits and snapshots across layout edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "const U = packed union(i16) { raw: u16, lanes: packed struct { ";
+    const body =
+        \\ } };
+        \\fn read(input: i16) u8 {
+        \\    const original: U = @fromBackingInt(input);
+        \\    var copy: U = .{ .raw = original.raw };
+        \\    copy.lanes.mid = 12;
+        \\    if (@backingInt(original) != -291) return 0;
+        \\    if (copy == original) return 1;
+        \\    if (copy.lanes.mid != 12) return 2;
+        \\    if (copy.raw >> 8 != 0xfe) return 3;
+        \\    return @truncate(copy.raw);
+        \\}
+        \\export fn start() u8 { return read(-291); }
+    ;
+    try tests.checkSource(&s, prefix ++ "lo: u3, mid: i6, hi: u7" ++ body, "start", 0x65);
+    try tests.checkSource(&s, prefix ++ "lo: u2, mid: i6, hi: u8" ++ body, "start", 0x31);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "lo: u2, mid: i6, hi: u7" ++ body, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const U = packed union { raw: u8 };
+        \\const V = packed union { raw: u8 };
+        \\fn read(v: V) u8 { return v.raw; }
+        \\export fn start() u8 { return read(U{ .raw = 5 }); }
+    , "start"));
+    try testing.expectError(error.NarrowingReturn, s.begin(
+        \\const U = packed union(i8) { raw: u8, signed: i8 };
+        \\fn read(n: u8) u8 { const x: U = @fromBackingInt(n); return x.raw; }
+        \\export fn start() u8 { return read(254); }
+    , "start"));
+}
+
+test "nested packed defaults and reflected backing types follow member edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const P = packed struct(u16) {
+        \\    low: u4 = 7,
+        \\    flags: packed union { raw: u8, fields: packed struct { active: bool =
+    ;
+    const fields =
+        \\, rest: u7 = 26 } } = .{ .fields = .{} },
+        \\    high: u4 = 10,
+        \\    const pair = .{ .val = @as(P, .{}), .bits = @as(@typeInfo(P).@"struct".backing_integer.?,
+    ;
+    const body =
+        \\) };
+        \\};
+        \\fn read(p: P) u8 {
+        \\    if (@backingInt(p) != P.pair.bits) return 0;
+        \\    return p.flags.raw;
+        \\}
+        \\export fn start() u8 { return read(P.pair.val); }
+    ;
+    try tests.checkSource(&s, prefix ++ "true" ++ fields ++ "0xa357" ++ body, "start", 0x35);
+    try tests.checkSource(&s, prefix ++ "true" ++ fields ++ "0xa347" ++ body, "start", 0);
+    try tests.checkSource(&s, prefix ++ "false" ++ fields ++ "0xa347" ++ body, "start", 0x34);
+}
+
+test "wide packed backing comparisons include both ends of the value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = packed union(i200) { bits: u200, signed: i200 };
+        \\fn read(v: U) u8 {
+        \\    const n = @backingInt(v);
+        \\    if (v.signed != n) return 0;
+        \\    if (n == @as(i200, 10)) return 1;
+        \\    if (n == @as(i200, @bitCast(@as(u200, (1 << 199) + 11)))) return 2;
+        \\    if (n != @as(i200, @bitCast(@as(u200, (1 << 199) + 10)))) return 3;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return read(.{ .bits = (1 << 199) + 10 }); }
+    , "start", 42);
+}
+
 test "local packed literals follow their declaration across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

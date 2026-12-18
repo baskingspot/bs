@@ -2890,6 +2890,21 @@ pub fn typeInfoOperand(p: *const Program, field: Inst.Field) ?Inst.Ref {
     return p.data(info).un_node.operand;
 }
 
+pub fn backingQuery(p: *const Program, i: Inst.Index) ?struct { ty: Inst.Ref, overlay: bool } {
+    if (p.tag(i) != .optional_payload_safe and p.tag(i) != .optional_payload_unsafe) return null;
+    const load = p.data(i).un_node.operand.toIndex() orelse return null;
+    if (p.tag(load) != .field_ptr_load) return null;
+    const field = p.zir.extraData(Inst.Field, p.data(load).pl_node.payload_index).data;
+    if (!std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "backing_integer")) return null;
+    const ptr = field.lhs.toIndex() orelse return null;
+    if (p.tag(ptr) != .field_ptr) return null;
+    const info = p.zir.extraData(Inst.Field, p.data(ptr).pl_node.payload_index).data;
+    const name = p.zir.nullTerminatedString(info.field_name_start);
+    const overlay = std.mem.eql(u8, name, "union");
+    if (!overlay and !std.mem.eql(u8, name, "struct")) return null;
+    return .{ .ty = p.typeInfoOperand(info) orelse return null, .overlay = overlay };
+}
+
 /// @field(object, name) wraps the name in a comptime block
 /// outside comptime contexts. Never skip statements in that block.
 pub fn namedField(p: *const Program, i: Inst.Index) !struct { object: Inst.Ref, name: Inst.Index } {
@@ -4312,7 +4327,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
             if (@TypeOf(resolver) == @TypeOf(null) or passing != .value or decl.linkage != .normal) return err;
             const i = ref.toIndex() orelse return err;
             if (p.tag(i) == .vector_type) break :blk .{ .scalar = try sig.vectorLane(index, try p.literalVector(i)) };
-            if (!p.namedSignatureType(i)) return err;
+            if (!p.namedSignatureType(i) and !(p.tag(i) == .extended and p.data(i).extended.opcode == .closure_get) and p.backingQuery(i) == null) return err;
             break :blk try resolver.resolve(&sig, index, ref, &passing);
         };
         if (decl.linkage == .@"export" and elem == .record and !passing.isC()) return error.UnsupportedSignature;

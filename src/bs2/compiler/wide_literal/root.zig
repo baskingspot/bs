@@ -76,6 +76,13 @@ pub const Number = union(enum) {
         return a.view(&left).order(b.view(&right));
     }
 
+    pub fn writeField(n: Number, bytes: []u8, offset: u16, ty: Int) !void {
+        var buf: Buffer = undefined;
+        const value = n.view(&buf);
+        if (!value.fitsInTwosComp(ty.signedness(), ty.bits())) return error.OutOfRange;
+        if (ty.bits() != 0) value.writePackedTwosComplement(bytes, offset, ty.bits(), .little);
+    }
+
     pub fn negate(n: Number, arena: Allocator) !Number {
         if (n == .small and n.small != std.math.minInt(Small)) return .{ .small = -n.small };
         var buf: Buffer = undefined;

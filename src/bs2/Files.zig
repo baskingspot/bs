@@ -628,6 +628,10 @@ pub fn bind(files: *Files, comptime kind: enum { call, factory, scalar, projecti
                         return error.ExpectedNamespace;
                     }
                     const nested = found.value_body orelse return error.ExpectedNamespace;
+                    if (kind == .projection and rest + 2 == fields.len) {
+                        if ((try p.result(nested)).toIndex()) |value| if (p.tag(value) == .struct_init_anon)
+                            return .{ .file = file, .decl = found, .index = null, .owner = i, .field = fields[rest + 1] };
+                    }
                     if (nested.len != 2 or try p.result(nested) != nested[0].toRef()) return error.ExpectedNamespace;
                     container = namespace.structIndex(&p.zir, nested[0].toRef()) orelse return error.ExpectedNamespace;
                     prefix = try scratch.print("{s}.{s}", .{ prefix, fields[rest] });
