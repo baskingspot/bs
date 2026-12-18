@@ -3,6 +3,11 @@ const Io = std.Io;
 const testing = std.testing;
 const gpa = testing.allocator;
 
+const Diagnostic = @import("diagnostic").Diagnostic;
+
+const Comptime = @import("Comptime.zig");
+const Files = @import("Files.zig");
+const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
@@ -1367,29 +1372,55 @@ test "inferred integer repeats and calls spend the same quota in source order" {
     defer s.deinit();
     var buf: [512]u8 = undefined;
     for (999..1003) |n| for (1000..1004) |limit| for ([_]bool{ false, true }) |expand| {
+        // Run the longest exact fit and one-over through Session from zero.
+        // Else start after 996 repeats, including their sum and quota cost.
+        const prefix: u32 = if (n == 1002 and limit == 1003) 0 else 996;
         const source = try std.mem.printSentinel(&buf,
             \\fn check(ok: bool) void {{ if (!ok) unreachable; }}
             \\{s}fn one() u8 {{ return 1; }}
             \\export fn start() u8 {{
             \\    comptime {{
-            \\        var i = 0;
-            \\        var sum = 0;
+            \\        var i = {d};
+            \\        var sum = {d};
             \\        @setEvalBranchQuota({d});
             \\        while (i < {d}) : (i += 1) {{ sum += i; }}
             \\        check(sum == {d});
             \\    }}
             \\    return one();
             \\}}
-        , .{ if (expand) "inline " else "", limit, n, n * (n - 1) / 2 }, 0);
+        , .{ if (expand) "inline " else "", prefix, prefix * (prefix -| 1) / 2, limit, n, n * (n - 1) / 2 }, 0);
         // Count source events, independently of how Sema splits the work
         // with the interpreter. An ordinary runtime call costs nothing.
         const spent = n + 1 + @as(usize, @intFromBool(expand));
+        if (prefix == 0) {
+            if (spent > limit) {
+                try testing.expectError(error.BranchQuotaExceeded, s.begin(source, "start"));
+                try testing.expectEqual(limit, s.diagnostic.?.reason.branch_quota);
+            } else {
+                try s.begin(source, "start");
+                s.cancel();
+            }
+            continue;
+        }
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var files = Files.empty;
+        defer files.releaseExcept(gpa, &.empty);
+        try files.enqueue(a, Files.root);
+        var diagnostic: ?Diagnostic = null;
+        try files.observe(gpa, a, .{ .bytes = source }, &.empty, &diagnostic);
+        const file = files.by_path.get(Files.root).?;
+        const start = file.declaration(file.program.decls.getIndex("start").?);
+        var evaluation = Comptime.init(gpa, a, a);
+        evaluation.branches_left -= prefix;
+        var sema = Sema.init(a, a, &files, start, &evaluation);
         if (spent > limit) {
-            try testing.expectError(error.BranchQuotaExceeded, s.begin(source, "start"));
-            try testing.expectEqual(limit, s.diagnostic.?.reason.branch_quota);
+            try testing.expectError(error.BranchQuotaExceeded, sema.analyze(null));
+            try testing.expectEqual(limit, sema.failureDiagnostic(error.BranchQuotaExceeded).?.reason.branch_quota);
         } else {
-            try s.begin(source, "start");
-            s.cancel();
+            _ = try sema.analyze(null);
+            try testing.expectEqual(limit - spent, evaluation.branches_left);
         }
     };
 }
