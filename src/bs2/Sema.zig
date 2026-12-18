@@ -4422,6 +4422,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         .splat => {
             const args = p.storeOperands(i);
             const target = try s.boundType(args.lhs);
+            if (target == .ref) if (try s.arraySplat(target.ref, i, depth)) |value| return value;
             if (target != .vector) return error.UnsupportedVectorValue;
             const width = try maskWidth(target.vector.len);
             const lane = try indexLane(target.vector.lane.child(), width);
@@ -5164,15 +5165,19 @@ fn undefinedAggregate(s: *Sema, ty: Inst.Ref) !?Local {
     const len = try query.length(array.len, 0);
     const sentinel = try query.sentinel(array, 0);
     const elem = try query.element(array.elem_type);
+    return .{ .sequence = try s.arrayStorage(elem, len, sentinel) };
+}
+
+fn arrayStorage(s: *Sema, elem: Program.Element, len: u64, sentinel: ?u64) !Sequence {
     if (elem != .scalar and elem != .slice) return error.UnsupportedBody;
-    return .{ .sequence = .{
+    return .{
         .ptr = try s.stackSpace(try elem.layout().array(try Program.Array.storageCount(len, sentinel))),
         .len = try s.coerce(.{ .literal = len }, usize_type),
         .elem = elem,
         .array = true,
         .sentinel = .from(sentinel),
         .local_storage = true,
-    } };
+    };
 }
 
 // AstGen can reuse a const initializer's ZIR for `var b = a`. Snapshot
@@ -5181,7 +5186,7 @@ fn boundArray(s: *Sema, rhs: Inst.Ref) ?Sequence {
     const value = s.locals.get(rhs) orelse return null;
     if (value != .sequence or !value.sequence.array) return null;
     const elem = value.sequence.elem;
-    return if (elem == .slice or (elem == .scalar and elem.scalar == .integer)) value.sequence else null;
+    return if (elem == .slice or elem == .scalar) value.sequence else null;
 }
 
 fn bindInferredAggregate(s: *Sema, ref: Inst.Ref, rhs: Inst.Ref) !bool {
@@ -5195,8 +5200,11 @@ fn bindInferredAggregate(s: *Sema, ref: Inst.Ref, rhs: Inst.Ref) !bool {
     if (tag == .as_node and !s.locals.contains(rhs)) {
         const as = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
         const op = as.operand.toIndex() orelse return false;
-        if (p.tag(op) != .bitcast) return false;
-        const value = try s.arrayBitCast(as.dest_type, op) orelse return false;
+        const value = switch (p.tag(op)) {
+            .bitcast => try s.arrayBitCast(as.dest_type, op) orelse return false,
+            .splat => try s.arraySplat(as.dest_type, op, 0) orelse return false,
+            else => return false,
+        };
         try s.bindMutableAggregate(ref, value);
         return true;
     }
@@ -5304,6 +5312,31 @@ fn arrayBitCast(s: *Sema, ty: Inst.Ref, i: Inst.Index) !?Local {
     return .{ .sequence = .{ .ptr = ptr, .len = try s.coerce(.{ .literal = len }, usize_type), .elem = elem, .array = true, .local_storage = true } };
 }
 
+fn arraySplat(s: *Sema, ty: Inst.Ref, i: Inst.Index, depth: u32) !?Local {
+    const p = &s.file.program;
+    const target = ty.toIndex() orelse return null;
+    if (p.tag(target) != .array_type) return null;
+    const value = (try s.undefinedAggregate(ty)) orelse return null;
+    try s.fillSplat(value.sequence, i, depth);
+    return value;
+}
+
+fn fillSplat(s: *Sema, seq: Sequence, i: Inst.Index, depth: u32) !void {
+    const p = &s.file.program;
+    if (seq.elem != .scalar) return error.UnsupportedBody;
+    // AstGen coerces the operand to the splat lane. We already
+    // know that type from the destination array.
+    var operand = p.storeOperands(i).rhs;
+    if (operand.toIndex()) |inst| if (p.tag(inst) == .as_node) {
+        const cast = p.zir.extraData(Inst.As, p.data(inst).pl_node.payload_index).data;
+        if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .splat_op_result_ty) {
+            operand = cast.operand;
+        };
+    };
+    const fill = try s.scalarValue(seq.elem.scalar, operand, depth + 1);
+    try s.memoryLoop(seq, .{ .fill = fill }, false);
+}
+
 fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stores) !?Local {
     const p = &s.file.program;
     const i = rhs.toIndex() orelse return null;
@@ -5317,25 +5350,7 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
     switch (p.tag(i)) {
         .bitcast => return s.arrayBitCast(ty, i),
         .struct_init_empty_result => return try s.emptyAggregate(ty, null, 0),
-        .splat => {
-            const target = ty.toIndex() orelse return null;
-            if (p.tag(target) != .array_type) return null;
-            const value = (try s.undefinedAggregate(ty)) orelse return null;
-            const seq = value.sequence;
-            if (seq.elem != .scalar) return error.UnsupportedBody;
-            // AstGen coerces the operand to the splat lane. We already
-            // know that type from the destination array.
-            var operand = p.storeOperands(i).rhs;
-            if (operand.toIndex()) |inst| if (p.tag(inst) == .as_node) {
-                const cast = p.zir.extraData(Inst.As, p.data(inst).pl_node.payload_index).data;
-                if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .splat_op_result_ty) {
-                    operand = cast.operand;
-                };
-            };
-            const fill = try s.scalarValue(seq.elem.scalar, operand, 0);
-            try s.memoryLoop(seq, .{ .fill = fill }, false);
-            return value;
-        },
+        .splat => return s.arraySplat(ty, i, 0),
         .call, .field_call, .builtin_call => {
             const target = (try p.typeOperand(ty)).toIndex() orelse return null;
             if (p.tag(target) == .call) {
@@ -6194,7 +6209,7 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
     _ = try s.merge(split, yes, try s.endArm(seq.ptr), .qword);
 }
 
-fn memoryLoop(s: *Sema, seq: Sequence, input: MemoryInput, reverse: bool) !void {
+fn memoryLoop(s: *Sema, seq: Sequence, input: MemoryInput, reverse: bool) anyerror!void {
     const zero = try s.coerce(.{ .literal = 0 }, usize_type);
     const header = std.math.cast(ir.Ref, s.blocks.items.len + 1) orelse return error.FunctionTooLarge;
     const initial = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
@@ -6325,7 +6340,7 @@ fn assignArray(s: *Sema, store: Inst.Bin) !bool {
 }
 
 fn copyArray(s: *Sema, dst: ir.Ref, elem: Program.Element, len: usize, operand: Inst.Ref, depth: u32) !void {
-    const src = try s.arraySource(null, operand, elem, depth);
+    const src = try s.arraySource(null, operand, elem, len, depth);
     if (src.elem != .scalar or len != try src.fixedLen(s)) return error.TypeMismatch;
     try s.snapshotArray(dst, src.ptr, src.elem.scalar, len);
 }
@@ -6336,23 +6351,36 @@ fn arrayCat(s: *Sema, bin: Inst.Bin, depth: u32) !Local {
     if (left != .sequence or right != .sequence) return error.UnsupportedExpression;
     const a = left.sequence;
     const b = right.sequence;
-    if (!a.array_ptr or !b.array_ptr or a.elem != .scalar or !a.elem.same(b.elem) or a.sentinel != b.sentinel or a.sentinel == .other) return error.UnsupportedExpression;
+    if ((!a.array and !a.array_ptr) or (!b.array and !b.array_ptr) or a.elem != .scalar or !a.elem.same(b.elem)) return error.UnsupportedExpression;
+    if (a.sentinel == .other or b.sentinel == .other) return error.UnsupportedExpression;
+    const terminated = a.sentinel == .zero or b.sentinel == .zero;
+    const by_ptr = a.array_ptr or b.array_ptr;
     const n = try a.fixedLen(s);
     const len = try std.math.add(u32, n, try b.fixedLen(s));
-    // Skip the left sentinel. The right sentinel terminates the whole result.
-    const count = try std.math.add(u32, len, @intFromBool(b.sentinel == .zero));
+    const count = try std.math.add(u32, len, @intFromBool(terminated));
     const ptr = try s.stackSpace(try a.elem.layout().array(count));
-    try s.snapshotArray(ptr, a.ptr, a.elem.scalar, n);
-    try s.snapshotArray(try s.indexPtr(ptr, a.len, a.elem.layout().size), b.ptr, b.elem.scalar, count - n);
+    try s.copyToFreshArray(ptr, a);
+    try s.copyToFreshArray(try s.indexPtr(ptr, a.len, a.elem.layout().size), b);
+    if (terminated) try s.storeScalar(ptr, @intCast(len * a.elem.layout().size), a.elem.scalar, .zero, depth);
     return .{ .sequence = .{
         .elem = a.elem,
         .ptr = ptr,
         .len = try s.coerce(.{ .literal = len }, usize_type),
-        .array = false,
-        .array_ptr = true,
-        .sentinel = a.sentinel,
+        .array = !by_ptr,
+        .array_ptr = by_ptr,
+        .sentinel = if (terminated) .zero else .none,
         .local_storage = true,
     } };
+}
+
+// Fresh storage cannot overlap the source. A loop avoids keeping every
+// element of a large array live at once.
+fn copyToFreshArray(s: *Sema, ptr: ir.Ref, src: Sequence) !void {
+    const len = try src.fixedLen(s);
+    if (len <= 16 or s.evaluation.depth != 0) return s.snapshotArray(ptr, src.ptr, src.elem.scalar, len);
+    var dst = src;
+    dst.ptr = ptr;
+    try s.memoryLoop(dst, .{ .copy = src }, false);
 }
 
 fn arrayCopy(s: *Sema, seq: Sequence) !Local {
@@ -6360,7 +6388,10 @@ fn arrayCopy(s: *Sema, seq: Sequence) !Local {
     const count = len + @intFromBool(seq.sentinel != .none);
     const ptr = try s.stackSpace(try seq.elem.layout().array(@intCast(count)));
     switch (seq.elem) {
-        .scalar => |scalar| try s.snapshotArray(ptr, seq.ptr, scalar, @intCast(count)),
+        .scalar => |scalar| if (seq.sentinel == .none)
+            try s.copyToFreshArray(ptr, seq)
+        else
+            try s.snapshotArray(ptr, seq.ptr, scalar, @intCast(count)),
         .slice => try s.snapshotArray(ptr, seq.ptr, .{ .integer = usize_type }, @intCast(2 * count)),
         else => return error.UnsupportedBody,
     }
@@ -10151,7 +10182,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         } else if (ty.passing.isSlice() or ty.passing.isArray()) {
             if (ty.elem == .type_value and s.evaluation.depth == 0) return error.RuntimeArgument;
             const seq = inferred_sequence orelse if (ty.passing == .array_value)
-                try s.arraySource(i, arg, ty.elem, depth + 1)
+                try s.arraySource(i, arg, ty.elem, ty.array_len, depth + 1)
             else
                 try s.sequenceArgument(arg, ty.elem, ty.passing, depth + 1);
             // A call may return a view of any sequence argument. This keeps
@@ -10615,7 +10646,7 @@ fn checkSlice(src: Program.Element, mutable: bool, elem: Program.Element, writab
     if (!std.meta.eql(src, elem) or (writable and !mutable)) return error.TypeMismatch;
 }
 
-fn arraySource(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, elem: Program.Element, depth: u32) !Sequence {
+fn arraySource(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, elem: Program.Element, len: usize, depth: u32) !Sequence {
     const p = &s.file.program;
     const i = arg.toIndex() orelse return error.TypeMismatch;
     if (isAddress(p.tag(i))) return error.TypeMismatch;
@@ -10629,7 +10660,12 @@ fn arraySource(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, elem: Program.Element
             if (base != .sequence or !base.sequence.array_ptr or !base.sequence.elem.same(elem)) return error.TypeMismatch;
             return base.sequence;
         },
-        .field_ptr_load => try s.infer(arg, depth, null),
+        .field_ptr_load, .as_node, .array_cat => try s.infer(arg, depth, null),
+        .splat => {
+            const seq = try s.arrayStorage(elem, len, null);
+            try s.fillSplat(seq, i, depth);
+            return seq;
+        },
         .array_init => blk: {
             const array = try aggregate.arrayInit(&p.zir, i);
             if (call != null and array.ty == call.?.toRef()) break :blk try s.initArray(.{ .elem = elem, .operands = array.operands, .sentinel = null }, null, depth);

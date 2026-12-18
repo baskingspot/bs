@@ -317,6 +317,20 @@ test "many pointer views preserve const, alignment and stack lifetime" {
     , "main"));
 }
 
+test "array splats own their elements before copying and concatenation" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() usize {
+        \\    const a: [3]u8 = @splat(5);
+        \\    var b = a;
+        \\    b[2] = 3;
+        \\    const str = @as([9]u8, @splat(a[2])) ++ "\xc0";
+        \\    return str.len + str[0] + str[8] + str[9] + str[10] + b[2];
+        \\}
+    , "main", 10 + 5 + 5 + 192 + 0 + 3);
+}
+
 test "bool array membership tracks both splat values and byte endpoints" {
     var s = Session.init(gpa);
     defer s.deinit();
