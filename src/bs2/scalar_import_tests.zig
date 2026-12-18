@@ -2,7 +2,6 @@ const std = @import("std");
 const assert = std.debug.assert;
 const print = std.debug.print;
 const testing = std.testing;
-const gpa = testing.allocator;
 
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
@@ -20,6 +19,9 @@ test "lazy builtin conditions replay in the declaring namespace" {
         \\};
         \\pub const enabled = vectors and !platform.fuzz;
     ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     for ([_]struct { [:0]const u8, u8, usize }{
@@ -61,6 +63,9 @@ test "imported target switches replay only the selected scalar" {
         \\    .x86, .x86_64 => @import("leaf.zig").n + 2,
         \\    else =>
     ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     for ([_]struct { [:0]const u8, [:0]const u8, u8, usize }{
@@ -90,6 +95,9 @@ test "target switches require a builtin binding, valid labels and a valid select
     const binding = "const builtin = @import(\"builtin\");";
     const start = "const n: u8 = switch (builtin.os.tag) { .linux => 7, ";
     const end = "else => 0 }; export fn main() u8 { return n; }";
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const image = try s.compile(binding ++ start ++ end, "main");
@@ -104,6 +112,9 @@ test "target switches require a builtin binding, valid labels and a valid select
 }
 
 test "imported @as constants replay type and value and recover from invalid casts" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const steps = [_]struct { expr: []const u8, result: anyerror!u8, reused: usize = 0 }{
@@ -150,6 +161,9 @@ test "scalar comparisons short circuit imports and diagnostics across edits" {
     };
     const leaf: Session.Source = .{ .path = "leaf.zig", .bytes = "pub const n: u8 = 1; test \"leaf\" {}" };
     const read = "@import(\"leaf.zig\").n <= 256";
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     var previous: ?bool = null;
@@ -342,6 +356,9 @@ test "failed scalar redirects diagnose the exact alias segment and preserve the 
     };
     const mid: Session.Source = .{ .path = "mid.zig", .bytes = "pub const inner = @import(\"leaf.zig\");" };
     const leaf: Session.Source = .{ .path = "leaf.zig", .bytes = "pub const off = false;" };
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const image = try s.compileFiles(&.{ root, lib, mid, leaf }, "main");
@@ -389,6 +406,9 @@ test "direct imports check each alias and diagnose the defining file after rollb
     };
     const body = "const off = false; pub const on = !off; pub const answer: u8 = n;\n";
     const ok: Session.Source = .{ .path = "lib.zig", .bytes = body ++ "const n = 21;" };
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    const gpa = heap.allocator();
     var s = Session.init(gpa);
     defer s.deinit();
     const image = try s.compileFiles(&.{ root, ok }, "main");
