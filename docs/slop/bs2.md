@@ -113,7 +113,15 @@ Tests and private functions can propagate errors through direct `try` calls. Suc
 
 For wider integers and borrowed slices, the private callee returns a status byte and writes the payload to caller storage only on success. `try` and `catch` branch on the status before loading any of those bytes. Slice payloads still obey the same lifetime rules as plain slice returns.
 
-An explicit error set can be anonymous or a file-level constant. Callers check set inclusion by name, even across files. A change to a named set rechecks the declaring function's returns as well as its callers. Inferred sets cannot yet prove inclusion in a narrower explicit set. `catch return` sends the fallback to the caller's return type, so `std.fmt.charToDigit` can yield a byte on success and its caller can return 65536 on failure. An independent C caller checked all bytes in bases 2 through 36 and checked `std.math.add`, `sub` and `mul` on all `u8` and `i8` pairs plus 225 `u16` pairs. Both compilers matched all 402,851 observations.
+An explicit error set can be anonymous or a file-level constant. Callers check set inclusion by name, even across files. A change to a named set rechecks the declaring function's returns as well as its callers.
+
+The private ABI distinguishes ordinary failures from `SkipZigTest`. When `catch |err|` compares error names, Sema expands the fallible call chain and assigns a byte to each name within that capture. Success keeps zero. A 256th distinct name exhausts the budget. An ordinary call still receives runtime arguments, even when expansion exposes a constant. A `noinline` call cannot use this path yet.
+
+On a scope exit, Sema saves the result before running the reached `defer` actions in reverse order. An error exit interleaves `errdefer` in the same order. A Linux file checksum program matched Zig on 76 inputs as an executable and as an object linked by `ld`. It opened the same file 1,100 times with a 128-descriptor limit, closing each handle at the end of its loop iteration.
+
+Direct returns and `try` can narrow an inferred runtime leaf to an explicit set. The proof walks blocks and both sides of branches, accepts simple scalar returns and checks literal errors by name. It rejects calls, external reads and unknown instructions. Only narrowing adds the leaf's source to the caller's replay checks. An independent C caller checked both paths through `std.unicode.utf8CodepointSequenceLength` for all 2,097,152 `u21` values against Zig 0.17.1 Debug.
+
+`catch return` sends the fallback to the caller's return type, so `std.fmt.charToDigit` can yield a byte on success and its caller can return 65536 on failure. An independent C caller checked all bytes in bases 2 through 36 and checked `std.math.add`, `sub` and `mul` on all `u8` and `i8` pairs plus 225 `u16` pairs. Both compilers matched all 402,851 observations.
 
 Private boolean and integer optionals through 32 bits use the same payload position. A present `false` or zero has a different status byte from `null`. `if` captures, `orelse` and a direct `catch` evaluate the input once and visit only the selected arm at execution. A C caller checked the value and call counts for all 65,536 signed 16-bit inputs on the present, absent and failed paths through both compilers' objects.
 

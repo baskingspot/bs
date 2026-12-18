@@ -104,22 +104,110 @@ test "function defers run after reading the result, newest first, on each reache
     try tests.checkSource(&s, prefix ++ " bump();\n" ++ suffix, "start", 32);
 }
 
-test "unsupported scopes and propagation edges cannot bypass cleanup" {
+test "errdefer follows the saved result and interleaves with reached defers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\var events: u8 = 0;
+        \\fn mark(id: u8) void { events = events * 4 + id; }
+        \\fn read(bad: bool) !u8 { mark(1); if (bad) return error.Bad; return events; }
+        \\fn work(bad: bool) !u8 {
+        \\    defer mark(2);
+        \\    errdefer mark(3);
+        \\    defer mark(1);
+    ;
+    inline for (.{
+        "mark(1); return if (bad) error.Bad else events;",
+        "return read(bad);",
+        "return try read(bad);",
+        "const n = try read(bad); errdefer mark(2); return n;",
+    }) |body| {
+        const source = prefix ++ "\n" ++ body ++ "\n} export fn start() u8 { const n = work(";
+        // Success saves 1 before marks 1,2. Failure records 1,1,3,2 and never reaches the late registration.
+        try tests.checkSource(&s, source ++ "false) catch 0; return events + n; }", "start", 23);
+        try tests.checkSource(&s, source ++ "true) catch 0; return events + n; }", "start", 94);
+    }
+}
+
+test "void error exits run only the actions registered before each guard" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\var n: u8 = 1;
+        \\fn check(x: u8) !void { if (x == 1) return error.Bad; }
+        \\fn work(x: u8) !void {
+        \\    errdefer n *= 3;
+        \\    if (x == 0) return error.Early;
+        \\    defer n += 2;
+        \\    errdefer n *= 5;
+        \\    try check(x);
+        \\    n += 10;
+        \\}
+        \\fn run(x: u8) !u8 { try work(x); return 100 + n; }
+        \\export fn start() u8 { return run(
+    ;
+    const tail = ") catch n; }";
+    try tests.checkSource(&s, source ++ "0" ++ tail, "start", 3);
+    try tests.checkSource(&s, source ++ "1" ++ tail, "start", 21);
+    try tests.checkSource(&s, source ++ "2" ++ tail, "start", 113);
+}
+
+test "discarded calls and scoped cleanups follow the taken loop exit" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\var events: u32 = 0;
+        \\fn mark(id: u32) u32 { events = events * 10 + id; return events; }
+        \\fn work(stop: bool) u32 {
+        \\    defer _ = mark(9);
+        \\    var i: u32 = 0;
+        \\    while (i < 3) : (i += 1) {
+        \\        _ = mark(1);
+        \\        defer _ = mark(i + 2);
+        \\        if (i == 0) continue;
+        \\        defer _ = mark(4);
+        \\        if (stop) return mark(5);
+        \\        if (i == 1) break;
+        \\    }
+        \\    return mark(6);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "export fn start() u8 { const n = work(true); if (n != 1215) return 0; return @intFromBool(events == 1215439); }", "start", 1);
+    try tests.checkSource(&s, prefix ++ "export fn start() u8 { const n = work(false); if (n != 121436) return 0; return @intFromBool(events == 1214369); }", "start", 1);
+}
+
+test "fallthrough leaves only the innermost scope and reads deferred arguments at exit" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var events: u32 = 0;
+        \\fn mark(id: u32) u32 { events = events * 10 + id; return events; }
+        \\export fn start() u8 {
+        \\    var id: u32 = 1;
+        \\    {
+        \\        defer _ = mark(id);
+        \\        for (0..2) |_| {
+        \\            defer _ = mark(id);
+        \\            _ = mark(4);
+        \\            id += 1;
+        \\        }
+        \\        id += 2;
+        \\    }
+        \\    return @intFromBool(events == 42435);
+        \\}
+    , "start", 1);
+    try testing.expectError(error.TypeMismatch, s.compile("fn fail() !u8 { return error.Bad; } export fn start() u8 { for (0..2) |_| _ = fail(); return 0; }", "start"));
+}
+
+test "unsupported scopes cannot bypass cleanup" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try testing.expectError(error.UnsupportedBody, s.compile("var n: u8 = 0; export fn start() u8 { { defer n += 1; } return n; }", "start"));
     try testing.expectError(error.UnsupportedBody, s.compile("var n: u8 = 0; export fn start() u8 { defer { n += 1; } return n; }", "start"));
-    try testing.expectError(error.UnsupportedBody, s.compile(
-        \\var n: u8 = 0;
-        \\fn check() !void { return error.Bad; }
-        \\fn fail() !u8 { defer n += 1; try check(); return 0; }
-        \\export fn start() u8 { return fail() catch n; }
-    , "start"));
-    try testing.expectError(error.UnsupportedBody, s.compile(
-        \\var n: u8 = 0;
-        \\fn fail() !u8 { errdefer n += 1; return error.Bad; }
-        \\export fn start() u8 { return fail() catch n; }
-    , "start"));
+    inline for (.{ "errdefer { n += 1; }", "if (n == 0) { errdefer n += 1; return error.Inner; }" }) |stmt| {
+        try testing.expectError(error.UnsupportedBody, s.compile("var n: u8 = 0; fn fail() !u8 { " ++ stmt ++
+            " return error.Bad; } export fn start() u8 { return fail() catch n; }", "start"));
+    }
 }
 
 test "comptime arguments and transitive callees cannot access runtime globals" {

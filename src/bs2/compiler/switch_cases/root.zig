@@ -25,8 +25,8 @@ pub const Case = struct {
 pub const Range = struct { first: i128, last: i128 };
 
 pub const Arm = struct {
-    /// Includes the final break, return or compile_error. Only Sema knows which
-    /// arms are demanded, so keep the failing instruction as their result.
+    /// Includes the terminator. Only Sema knows which arms are demanded,
+    /// so keep unreachable and compile_error as their own results.
     body: []const Inst.Index,
     result: Inst.Ref,
 };
@@ -153,21 +153,26 @@ pub fn selectType(zir: Zir, i: Inst.Index, key: Inst.Ref) !Selection {
 /// Cases and ranges live in arena (including partial allocations on error).
 /// Bodies and refs borrow zir. AstGen groups scalar cases before multi cases.
 pub fn decode(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32) !Switch {
-    return decodeCases(arena, zir, i, max_items, null);
+    return decodeCases(arena, zir, i, max_items, null, .expression);
 }
 
 /// A direct `else => return error.Name` has no value or preceding effects.
 pub fn errorFallback(zir: Zir, block: Zir.UnwrappedSwitchBlock) ?Inst.Index {
-    const body = (block.else_case orelse return null).body;
+    return directExit(zir, (block.else_case orelse return null).body, .ret_err_value);
+}
+
+pub fn directExit(zir: Zir, body: []const Inst.Index, tag: Inst.Tag) ?Inst.Index {
     if (body.len == 0) return null;
     const last = body[body.len - 1];
     const tags = zir.instructions.items(.tag);
-    if (tags[@backingInt(last)] != .ret_err_value) return null;
+    if (tags[@backingInt(last)] != tag) return null;
     for (body[0 .. body.len - 1]) |inst| if (tags[@backingInt(inst)] != .dbg_stmt) return null;
     return last;
 }
 
-pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, labels: anytype) !Switch {
+pub const Mode = enum { expression, returns, statement };
+
+pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, labels: anytype, mode: Mode) !Switch {
     const is_enum = @TypeOf(labels) != @TypeOf(null);
     if (zir.instructions.items(.tag)[@backingInt(i)] != .switch_block) return error.UnsupportedExpression;
     const block = zir.getSwitchBlock(i);
@@ -175,10 +180,10 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
     const count = block.totalItemsLen();
     if (count > max_items) return error.ExpressionTooDeep;
     if (is_enum and block.anyRanges()) return error.UnsupportedExpression;
-    var reader: Reader = .{ .zir = zir, .target = i, .offset = block.end, .returns = is_enum and labels.returns };
+    var reader: Reader = .{ .zir = zir, .target = i, .offset = block.end, .mode = mode };
     const other: ?Arm = if (block.else_case) |fallback| blk: {
         if (fallback.capture != .none or fallback.is_inline or fallback.has_tag_capture) return error.UnsupportedExpression;
-        if (!is_enum) if (errorFallback(zir, block)) |ret| break :blk .{ .body = fallback.body, .result = ret.toRef() };
+        if (!is_enum and mode == .expression) if (errorFallback(zir, block)) |ret| break :blk .{ .body = fallback.body, .result = ret.toRef() };
         break :blk try reader.arm(fallback.body);
     } else if (is_enum) null else return error.UnsupportedExpression;
     const cases = try arena.alloc(Case, block.prong_infos.len);
@@ -240,7 +245,7 @@ const Reader = struct {
     zir: Zir,
     target: Inst.Index,
     offset: usize,
-    returns: bool = false,
+    mode: Mode = .expression,
 
     fn take(r: *Reader, len: u32) []const Inst.Index {
         const body = r.zir.bodySlice(r.offset, len);
@@ -258,12 +263,19 @@ const Reader = struct {
     }
 
     fn arm(r: Reader, body: []const Inst.Index) !Arm {
+        // Statement lowering visits the whole body, including its stores.
+        if (r.mode == .statement) {
+            if (try r.result(body, .@"break") != .void_value) return error.UnsupportedBody;
+            return .{ .body = body, .result = .void_value };
+        }
+        if (directExit(r.zir, body, .@"unreachable")) |trap|
+            return .{ .body = body, .result = trap.toRef() };
         if (body.len != 0) {
             const last = body[body.len - 1];
             if (r.zir.instructions.items(.tag)[@backingInt(last)] == .compile_error)
                 return .{ .body = body, .result = last.toRef() };
         }
-        const value = if (r.returns) blk: {
+        const value = if (r.mode == .returns) blk: {
             if (body.len == 0) return error.UnsupportedBody;
             const end = r.zir.instructions.get(@backingInt(body[body.len - 1]));
             if (end.tag != .ret_node) return error.UnsupportedBody;
@@ -273,7 +285,7 @@ const Reader = struct {
         // Sema follows the result ref. Never let it skip an independent
         // statement, a nested block or a store through a result pointer.
         for (body[0 .. body.len - 1], body[1..]) |i, next| switch (r.zir.instructions.items(.tag)[@backingInt(i)]) {
-            .restore_err_ret_index_unconditional, .restore_err_ret_index_fn_entry => if (!r.returns) return error.UnsupportedExpression,
+            .restore_err_ret_index_unconditional, .restore_err_ret_index_fn_entry => if (r.mode != .returns) return error.UnsupportedExpression,
             .call => {
                 const payload = r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index;
                 if (r.zir.extraData(Inst.Call, payload).data.flags.ensure_result_used) return error.UnsupportedExpression;

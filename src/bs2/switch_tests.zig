@@ -7,6 +7,86 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "returned switches trap only on selected unreachable prongs" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\fn f() error{Bad}!u21 { return 0x10ffff; }
+        \\inline fn decode(n: u8, x: u21) error{Bad}!u21 {
+        \\    return switch (n) { 1 => x, 2 => f(), else => unreachable };
+        \\}
+        \\fn check(n: u8) u8 {
+        \\    return switch (n) { 5 => unreachable, else => n & 3 };
+        \\}
+        \\export fn read(n: u8) u32 { return decode(check(n), 0x12345) catch 0; }
+        \\export fn start() u32 { return read(1); }
+    , "start");
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [64]u64 = undefined;
+    var cells: [4]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "read", &mem);
+    for (0..6) |n| {
+        const result = graph.execute(&.{n}, &frames, &scratch, .{ .blocks = 16 }, &mem);
+        switch (n) {
+            1 => try testing.expectEqual(0x12345, try result),
+            2 => try testing.expectEqual(0x10ffff, try result),
+            else => try testing.expectError(error.ReachedUnreachable, result),
+        }
+    }
+}
+
+test "comptime returned switch demands only the selected prong" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn pick(n: u8) u21 {
+        \\    return switch (n) { 0 => unreachable, 1 => 9, 2 => @compileError("unused"), else => unreachable };
+        \\}
+        \\export fn start() u32 { return comptime pick(
+    ;
+    const end = "); }";
+    try testing.expectError(error.ReachedUnreachable, s.begin(source ++ "0" ++ end, "start"));
+    try testing.expectError(error.ReachedUnreachable, s.begin(source ++ "3" ++ end, "start"));
+    try s.begin(source ++ "1" ++ end, "start");
+}
+
+test "optional capture switches join a base and cursor only on the selected path" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\fn pick(ok: bool, x: u8) ?u8 { return if (ok) x else null; }
+        \\fn parse(buf: []const u8, ok: bool, x: u8, skip: usize) usize {
+        \\    var base: u8 = 10;
+        \\    var rest = buf;
+        \\    if (pick(ok, x)) |c| switch (c) {
+        \\        'b' => { base = 2; rest = buf[1..]; },
+        \\        'x' => { base = 16; rest = buf[skip..]; },
+        \\        else => {},
+        \\    };
+        \\    return rest.len * 10000 + @as(usize, base) * 100 + rest[0];
+        \\}
+        \\export fn probe(ok: bool, x: u8, skip: usize) usize {
+        \\    var data = [_]u8{ 65, 66, 67 };
+        \\    return parse(&data, ok, x, skip);
+        \\}
+        \\export fn start() usize { return probe(true, 'x', 2); }
+    , "start");
+    var frames: [3]ir.Frame = undefined;
+    var scratch: [192]u64 = undefined;
+    var cells: [96]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "probe", &mem);
+    for (0..2) |ok| for (0..256) |x| {
+        mem.reset();
+        const hex = ok != 0 and x == 'x';
+        const expected: u64 = if (hex) 11667 else if (ok != 0 and x == 'b') 20266 else 31065;
+        try testing.expectEqual(expected, try graph.execute(&.{ ok, x, if (hex) 2 else 4 }, &frames, &scratch, .{ .blocks = 64 }, &mem));
+    };
+    mem.reset();
+    try testing.expectError(error.OutOfBounds, graph.execute(&.{ 1, 'x', 4 }, &frames, &scratch, .{ .blocks = 64 }, &mem));
+}
+
 test "boolean switch results preserve range endpoints and select only one value" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

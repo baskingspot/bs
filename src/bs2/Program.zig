@@ -43,6 +43,7 @@ const LocalRecords = struct {
     // A failed revision can retry a lookup against the same file arena.
     // Cache unsupported layouts too, so each literal allocates only once.
     types: std.AutoHashMapUnmanaged(Inst.Index, ?*const Record) = .empty,
+    sets: std.AutoHashMapUnmanaged(u32, ErrorSet) = .empty,
 };
 
 /// Let the frontend free temporary buffers as it goes. The declaration and
@@ -486,51 +487,144 @@ pub const Parameter = struct {
 // compare names when checking calls and replaying cached signatures.
 pub const ErrorSet = struct {
     zir: *const Zir,
-    index: Inst.Index,
-    owner: ?u32,
+    members: []const u32,
+    owners: []const u32,
 
-    fn fields(set: ErrorSet) []const u32 {
-        const inst = set.zir.instructions.items(.data)[@backingInt(set.index)];
-        const decl = set.zir.extraData(Inst.ErrorSetDecl, inst.pl_node.payload_index);
-        return set.zir.extra[decl.end..][0..decl.data.fields_len];
+    fn fields(zir: *const Zir, index: Inst.Index) []const u32 {
+        const inst = zir.instructions.items(.data)[@backingInt(index)];
+        const decl = zir.extraData(Inst.ErrorSetDecl, inst.pl_node.payload_index);
+        return zir.extra[decl.end..][0..decl.data.fields_len];
     }
 
     pub fn contains(set: ErrorSet, name: []const u8) bool {
-        for (set.fields()) |field| {
+        for (set.members) |field| {
             if (std.mem.eql(u8, name, set.zir.nullTerminatedString(@fromBackingInt(field)))) return true;
         }
         return false;
     }
 
     pub fn missing(dest: ErrorSet, src: ErrorSet) ?[]const u8 {
-        if (dest.zir == src.zir and dest.index == src.index) return null;
-        const members = dest.fields();
-        for (src.fields(), 0..) |field, i| {
+        if (dest.members.ptr == src.members.ptr and dest.members.len == src.members.len) return null;
+        for (src.members, 0..) |field, i| {
             const name = src.zir.nullTerminatedString(@fromBackingInt(field));
             // Replaying an unchanged declaration in new ZIR stays linear.
-            if (i < members.len and std.mem.eql(u8, name, dest.zir.nullTerminatedString(@fromBackingInt(members[i])))) continue;
+            if (i < dest.members.len and std.mem.eql(u8, name, dest.zir.nullTerminatedString(@fromBackingInt(dest.members[i])))) continue;
             if (!dest.contains(name)) return name;
         }
         return null;
+    }
+
+    pub fn missingInferred(dest: ErrorSet, p: *const Program, decl: Decl) !?[]const u8 {
+        const func = (try p.result(decl.value_body.?)).toIndex().?;
+        const info = p.zir.getFnInfo(func);
+        if (!info.inferred_error_set or info.body.len == 0) return error.TypeMismatch;
+        return dest.checkBody(p, info.body, 0);
+    }
+
+    // Prove a closed body, not just the absence of unknown error literals.
+    // Follow both arms even for constant conditions. A call, captured value,
+    // declaration read or unfamiliar nested body needs a separate proof.
+    fn checkBody(dest: ErrorSet, p: *const Program, body: []const Inst.Index, depth: u32) error{TypeMismatch}!?[]const u8 {
+        if (depth >= 64) return error.TypeMismatch;
+        for (body) |i| switch (p.tag(i)) {
+            .ret_err_value, .error_value => {
+                const name = p.data(i).str_tok.get(p.zir);
+                if (!dest.contains(name)) return name;
+            },
+            .block => if (try dest.checkBody(p, p.blockBody(i), depth + 1)) |name| return name,
+            .condbr => {
+                const br = p.zir.extraData(Inst.CondBr, p.data(i).pl_node.payload_index);
+                const yes = p.zir.bodySlice(br.end, br.data.then_body_len);
+                const no = p.zir.bodySlice(br.end + yes.len, br.data.else_body_len);
+                if (try dest.checkBody(p, yes, depth + 1)) |name| return name;
+                if (try dest.checkBody(p, no, depth + 1)) |name| return name;
+            },
+            .ret_node => if (p.data(i).un_node.operand.toIndex()) |value| switch (p.tag(value)) {
+                .param, .int, .as_node, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
+                else => return error.TypeMismatch,
+            },
+            .ret_type, .dbg_stmt, .ensure_result_used, .@"break", .ret_implicit => {},
+            .restore_err_ret_index_fn_entry, .restore_err_ret_index_unconditional => {},
+            .int, .int_type, .as_node, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
+            else => return error.TypeMismatch,
+        };
+        return null;
+    }
+};
+
+// Visit each declaration once, even when aliases form a diamond. Only the
+// active path is cyclic. AstGen interns field names within this file.
+const SetBuilder = struct {
+    owners: [64]u32 = undefined,
+    count: usize = 0,
+    active: std.bit_set.Static(64) = .empty,
+    literal: ?[]const u32 = null,
+    members: error_flow.Members = .empty,
+
+    // A single literal already has unique names and can stay in ZIR,
+    // including sets larger than the temporary merge buffer.
+    fn add(b: *SetBuilder, fields: []const u32) !void {
+        if (fields.len == 0) return;
+        if (b.literal) |first| {
+            try b.members.merge(first);
+            b.literal = null;
+        } else if (b.members.len == 0) {
+            b.literal = fields;
+            return;
+        }
+        try b.members.merge(fields);
+    }
+
+    fn visit(b: *SetBuilder, p: *const Program, slot: u32) error{ UnsupportedSignature, UnsupportedDeclaration }!void {
+        if (std.mem.findScalar(u32, b.owners[0..b.count], slot)) |i| {
+            if (b.active.isSet(i)) return error.UnsupportedSignature;
+            return;
+        }
+        const n = b.count;
+        if (n == b.owners.len) return error.UnsupportedSignature;
+        b.owners[n] = slot;
+        b.count += 1;
+        b.active.set(n);
+        defer b.active.unset(n);
+        const decl = p.decls.values()[slot];
+        try p.checkDecl(decl);
+        if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.UnsupportedSignature;
+        const body = decl.value_body orelse return error.UnsupportedSignature;
+        if (body.len < 2 or (p.result(body) catch return error.UnsupportedSignature) != body[body.len - 2].toRef()) return error.UnsupportedSignature;
+        // The only accepted operations are leaves and binary unions. Every
+        // leaf contributes, so no intermediate set needs to be materialized.
+        for (body[0 .. body.len - 1]) |i| switch (p.tag(i)) {
+            .error_set_decl => try b.add(ErrorSet.fields(&p.zir, i)),
+            .decl_val => {
+                const name = p.data(i).str_tok.get(p.zir);
+                try b.visit(p, @intCast(p.decls.getIndex(name) orelse return error.UnsupportedSignature));
+            },
+            .merge_error_sets => {
+                const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+                if (bin.lhs.toIndex() == null or bin.rhs.toIndex() == null) return error.UnsupportedSignature;
+            },
+            else => return error.UnsupportedSignature,
+        };
     }
 };
 
 fn errorSet(p: *const Program, ref: Inst.Ref) !?ErrorSet {
     if (ref == .none or ref == .anyerror_type) return null;
-    var index = ref.toIndex() orelse return error.UnsupportedSignature;
-    var owner: ?u32 = null;
-    if (p.tag(index) == .decl_val) {
-        const slot = p.decls.getIndex(try p.declName(ref)) orelse return error.UnsupportedSignature;
-        const decl = p.decls.values()[slot];
-        try p.checkDecl(decl);
-        if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.UnsupportedSignature;
-        const body = decl.value_body orelse return error.UnsupportedSignature;
-        if (body.len != 2 or try p.result(body) != body[0].toRef()) return error.UnsupportedSignature;
-        owner = @intCast(slot);
-        index = body[0];
-    }
-    if (p.tag(index) != .error_set_decl) return error.UnsupportedSignature;
-    return .{ .zir = &p.zir, .index = index, .owner = owner };
+    const index = ref.toIndex() orelse return error.UnsupportedSignature;
+    if (p.tag(index) == .error_set_decl) return .{ .zir = &p.zir, .members = ErrorSet.fields(&p.zir, index), .owners = &.{} };
+    if (p.tag(index) != .decl_val) return error.UnsupportedSignature;
+    const slot: u32 = @intCast(p.decls.getIndex(try p.declName(ref)) orelse return error.UnsupportedSignature);
+    const cache = p.local_records;
+    if (cache.sets.get(slot)) |set| return set;
+    var b: SetBuilder = .{};
+    try b.visit(p, slot);
+    const set: ErrorSet = .{
+        .zir = &p.zir,
+        .members = b.literal orelse try cache.arena.dupe(u32, b.members.items()),
+        .owners = try cache.arena.dupe(u32, b.owners[0..b.count]),
+    };
+    try cache.sets.put(cache.arena, slot, set);
+    return set;
 }
 
 pub const Result = union(enum) {
@@ -576,7 +670,7 @@ pub const Result = union(enum) {
         if (a == .error_scalar and !std.meta.eql(a.error_scalar.payload, b.error_scalar.payload)) return false;
         const x = a.errors() orelse return b.errors() == null;
         const y = b.errors() orelse return false;
-        return x.fields().len == y.fields().len and x.missing(y) == null;
+        return x.members.len == y.members.len and x.missing(y) == null;
     }
 
     pub fn wideOptional(r: Result) bool {
@@ -1621,7 +1715,7 @@ fn exitTarget(p: *const Program, inst: Inst.Index, expected: Inst.Tag) !Inst.Ind
     return p.zir.extraData(Inst.Break, br.payload_index).data.block_inst;
 }
 
-pub const IfStatement = struct { condition: Inst.Ref, action: Inst.Index };
+pub const IfStatement = struct { condition: Inst.Ref, action: Inst.Index, yes: []const Inst.Index };
 
 /// Only a break to the if's own block rejoins after an assignment.
 pub fn ifStatement(p: *const Program, inst: Inst.Index) !IfStatement {
@@ -1640,14 +1734,14 @@ pub fn ifBlock(p: *const Program, block: Inst.Index) !IfStatement {
         action = cond.yes[cond.yes.len - 2];
         if (p.tag(action) != .store_node) return error.UnsupportedBody;
     }
-    return .{ .condition = cond.condition, .action = action };
+    return .{ .condition = cond.condition, .action = action, .yes = cond.yes };
 }
 
-pub fn nestedLoop(p: *const Program, inst: Inst.Index) ?Inst.Index {
+pub fn loopOrTry(p: *const Program, inst: Inst.Index) ?Inst.Index {
     if (p.tag(inst) != .ensure_result_used) return null;
     const operand = p.data(inst).un_node.operand.toIndex() orelse return null;
     return switch (p.tag(operand)) {
-        .loop, .block_inline => operand,
+        .loop, .block_inline, .@"try", .try_ptr => operand,
         else => null,
     };
 }

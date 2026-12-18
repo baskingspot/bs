@@ -8,6 +8,89 @@ const ir = @import("ir");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "only narrowing observes the imported inferred body across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\fn read(x: u8) error{Large}!u8 { return lib.leaf(x); }
+        \\fn size(x: u8) error{Large}!u16 { return try lib.leaf(x); }
+        \\export fn main() u16 {
+        \\    const a = read(127) catch return 99;
+        \\    const b = size(128) catch 5;
+        \\    return a + b + (lib.leaf(0) catch 7);
+        \\}
+    ;
+    const leaf = "pub fn leaf(x: u8) !u8 { if (x < 128) return 2; return error.Large; }";
+    var files = [_]Session.Source{ .{ .path = "root.zig", .bytes = root }, .{ .path = "lib.zig", .bytes = leaf } };
+    try tests.checkFiles(&s, &files, "main", 9);
+    files[1].bytes = "const unused = 3;\n" ++ leaf;
+    try tests.checkFiles(&s, &files, "main", 9);
+    try testing.expectEqual(4, s.committed.?.reused);
+    files[1].bytes = "pub fn leaf(x: u8) !u8 { if (x < 128) return error.Other; return error.Large; }";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "main"));
+    try testing.expectEqualStrings("root.zig", s.diagnostic.?.file);
+    try testing.expectEqualStrings("'error.Other' not a member of destination error set", s.diagnostic.?.reason.lowering);
+    files[1].bytes = "pub fn leaf(x: u8) !u8 { if (x < 129) return 4; return error.Large; }";
+    try tests.checkFiles(&s, &files, "main", 12);
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
+test "narrowing cannot assume forwarded or imported errors are local literals" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "const lib = @import(\"lib.zig\"); fn leaf() !u8 { ";
+    const caller = " } fn read() error{A}!u8 { return try leaf(); } export fn main() u8 { return read() catch 1; }";
+    inline for (.{ "return lib.bad;", "return lib.fail();", "return try lib.fail();" }) |body| {
+        try testing.expectError(error.TypeMismatch, s.compileFiles(&.{
+            .{ .path = "root.zig", .bytes = prefix ++ body ++ caller },
+            .{ .path = "lib.zig", .bytes = "pub const bad = error.B; pub fn fail() !u8 { return error.B; }" },
+        }, "main"));
+    }
+}
+
+test "captured loop and comptime exits save the result before both frames unwind" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\var events: u8 = 0;
+        \\fn mark(id: u8) void { events = events * 4 + id; }
+        \\fn fixed() !u8 { return error.Second; }
+        \\fn check(i: u8, x: u8) !void { if (x == 6 and i == 2) return error.Third; }
+        \\fn leaf(x: u8) !u8 {
+        \\    defer mark(2);
+        \\    errdefer mark(3);
+        \\    var i: u8 = 0;
+        \\    while (i < 3) : (i += 1) {
+        \\        try check(i, x);
+        \\        if (x == 0) return 0;
+        \\        if (i == x) return error.First;
+        \\    }
+        \\    if (x == 3) return try comptime fixed();
+        \\    if (x == 4) return comptime fixed();
+        \\    return switch (x) { 7 => x, 8 => error.Second, else => unreachable };
+        \\}
+        \\fn forward(x: u8) !u8 { defer mark(1); errdefer mark(2); return leaf(x); }
+        \\fn decode(x: u8) u8 {
+        \\    const n = forward(x) catch |e| {
+        \\        if (e == error.Second) return 2;
+        \\        if (e == error.Third) return 3;
+        \\        return 1;
+        \\    };
+        \\    return n;
+        \\}
+        \\export fn main() u8 { const n = decode(
+    ;
+    const tail = "); return events + n; }";
+    // Failure records 3,2,2,1 in base four (233); success records 2,1 (9).
+    try tests.checkSource(&s, source ++ "0" ++ tail, "main", 9);
+    try tests.checkSource(&s, source ++ "1" ++ tail, "main", 234);
+    try tests.checkSource(&s, source ++ "6" ++ tail, "main", 236);
+    inline for (.{ "3", "4", "8" }) |x| try tests.checkSource(&s, source ++ x ++ tail, "main", 235);
+    try tests.checkSource(&s, source ++ "7" ++ tail, "main", 16);
+    try tests.checkSource(&s, source ++ "5" ++ tail, "main", error.ReachedUnreachable);
+}
+
 test "catch unreachable traps only on a demanded error and retains the payload width" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -34,6 +117,82 @@ test "catch unreachable checks void and discarded calls exactly once" {
     try tests.checkSource(&s, source ++ "_ = read(true) catch unreachable; return n; }", "main", 2);
     try tests.checkSource(&s, source ++ "_ = read(false) catch unreachable; return n; }", "main", error.ReachedUnreachable);
     try tests.checkSource(&s, source ++ "bump(&n) catch unreachable; return n; }", "main", error.ReachedUnreachable);
+}
+
+test "captured errors distinguish propagated names across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\fn forward(x: u8) !u8 { return try lib.read(x); }
+        \\fn decode(x: u8) u8 {
+        \\    const n = forward(x) catch |e| { if (e == error.Overflow) return 1; return 2; };
+        \\    return n;
+        \\}
+        \\export fn main() u8 { return decode(0) * 100 + decode(1) * 10 + decode(7); }
+    ;
+    const prefix =
+        \\const E = Base || error{ InvalidCharacter };
+        \\const Base = Alias;
+        \\fn other() !u8 { return error.InvalidCharacter; }
+        \\pub fn read(x: u8) !u8 { if (x == 1) return other(); return first(x); }
+        \\fn first(x: u8) E!u8 { if (x == 0) return error.
+    ;
+    const overflow = prefix ++ "Overflow; return x; }\n";
+    const alias = "const Alias = error{Overflow};";
+    var files = [_]Session.Source{ .{ .path = "root.zig", .bytes = root }, .{ .path = "lib.zig", .bytes = overflow ++ alias } };
+    try tests.checkFiles(&s, &files, "main", 127);
+    files[1].bytes = overflow ++ "const Alias = error{InvalidCharacter};";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "main"));
+    try testing.expectEqualStrings("'error.Overflow' not a member of destination error set", s.diagnostic.?.reason.lowering);
+    files[1].bytes = prefix ++ "InvalidCharacter; return x; }\n" ++ alias;
+    try tests.checkFiles(&s, &files, "main", 227);
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
+test "captured error aliases compare by name even through anyerror" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn read(x: u8) anyerror!usize {
+        \\    if (x == 0) return error.SkipZigTest;
+        \\    if (x == 1) return error.Bad;
+        \\    return 500;
+        \\}
+        \\fn decode(x: u8) usize {
+        \\    const n = read(x) catch |e| {
+        \\        const alias = e;
+        \\        const skip = error.SkipZigTest;
+        \\        if (skip == alias) return 11;
+        \\        return 23;
+        \\    };
+        \\    return n;
+        \\}
+        \\export fn main() usize { return decode(0) * 10 + decode(1) + decode(2); }
+    ;
+    try tests.checkSource(&s, source, "main", 633);
+    try testing.expectError(error.TypeMismatch, s.begin("export fn main() u8 { _ = error.Bad; return 0; }", "main"));
+}
+
+test "discarded catch evaluates once and traps only on the wrong error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn read(x: u8, count: *u8) !u8 {
+        \\    count.* += 1;
+        \\    if (x == 0) return error.InvalidCharacter;
+        \\    if (x == 1) return error.Overflow;
+        \\    return x;
+        \\}
+        \\fn check(x: u8, count: *u8) void {
+        \\    _ = read(x, count) catch |e| { if (e != error.InvalidCharacter) unreachable; return; };
+        \\    count.* += 10;
+        \\}
+        \\export fn main() u8 { var n: u8 = 0; check(0, &n); check(7, &n); return n; }
+        \\export fn trap() u8 { var n: u8 = 0; check(1, &n); return n; }
+    ;
+    try tests.checkSource(&s, source, "main", 12);
+    try tests.checkSource(&s, source, "trap", error.ReachedUnreachable);
 }
 
 test "nested try reads a slice length into a wide result only on success" {
@@ -781,6 +940,61 @@ test "named generic errors replay both sides of try and recheck unchanged leaf b
         defer fresh.gpa.free(clean);
         try testing.expectEqualSlices(u8, clean, replayed);
     }
+}
+
+test "expanding a captured call does not specialize away runtime checks" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "fn f() error{A}!u8 { return 0; } export fn main() u8 { const n = f() catch |e| { ";
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "_ = e; return 2; }; return n; }", "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "if (e == error.B) return error.Bad; return 1; }; return n; }", "main"));
+    const main = "export fn main() usize { const n = g(1) catch |e| { if (e == error.A) return 2; return 1; }; return n; }";
+    try testing.expectError(error.TypeMismatch, s.begin("fn g(x:u8) error{A}!usize { if (x == 2) return error.B; return 0; }" ++ main, "main"));
+    try testing.expectError(error.TypeMismatch, s.begin("fn f() error{A,B}!usize { return 0; } fn g(_:u8) error{A}!usize { return try f(); }" ++ main, "main"));
+}
+
+test "a comptime failure forwarded into a capture keeps its name" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn f() !u8 { return error.B; }
+        \\fn g() !u8 { return try comptime f(); }
+        \\export fn main() u8 { const n = g() catch |e| { if (e == error.B) return 2; return 1; }; return n; }
+    , "main", 2);
+}
+
+test "private merged errors recheck both an imported signature and its unchanged leaf" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\fn read() error{A,B,C}!u21 { return lib.decode("x"); }
+        \\export fn main() u32 { return read() catch 9; }
+    ;
+    const lib =
+        \\const All = Left || Right || error{C};
+        \\const Left = Base;
+        \\const Right = error{C} || Base;
+        \\pub fn decode(bytes: []const u8) All!u21 {
+        \\    if (bytes.len == 0) return error.B;
+        \\    return 0x10ffff;
+        \\}
+    ;
+    var files = [_]Session.Source{ .{ .path = "root.zig", .bytes = root }, .{ .path = "lib.zig", .bytes = lib ++ "\nconst Base = error{A,B};" } };
+    try tests.checkFiles(&s, &files, "main", 0x10ffff);
+    files[1].bytes = lib ++ "\nconst Base = error{D,B};";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "main"));
+    try testing.expectEqualStrings("root.zig", s.diagnostic.?.file);
+    try testing.expectEqualStrings("'error.D' not a member of destination error set", s.diagnostic.?.reason.lowering);
+    files[1].bytes = lib ++ "\nconst Base = error{A,C};";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "main"));
+    try testing.expectEqualStrings("lib.zig", s.diagnostic.?.file);
+    try testing.expectEqualStrings("'error.B' not a member of destination error set", s.diagnostic.?.reason.lowering);
+    files[1].bytes = lib ++ "\nconst Base = Left;";
+    try testing.expectError(error.UnsupportedSignature, s.compileFiles(&files, "main"));
+    files[1].bytes = lib ++ "\nconst Base = error{B,A,C};";
+    try tests.checkFiles(&s, &files, "main", 0x10ffff);
+    try testing.expectEqual(2, s.committed.?.reused);
 }
 
 test "anonymous error sets check direct returns and forwarding before packing status" {

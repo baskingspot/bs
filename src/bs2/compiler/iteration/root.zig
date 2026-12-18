@@ -148,6 +148,12 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
     var n: usize = 0;
     var pos: usize = 0;
     while (pos < body.len) : (pos += 1) {
+        if (scope == .while_body or scope == .for_body) {
+            while (n < statements.len and tree.nodeTag(statements[n]) == .@"defer") : (n += 1) {
+                const action = tree.nodeData(statements[n]).node;
+                if (tree.nodeTag(action) != .assign) return error.UnsupportedBody;
+            }
+        }
         const inst = body[pos];
         const tag = z.tag(inst);
         switch (tag) {
@@ -228,7 +234,7 @@ fn matches(tree: Ast, node: Node, tag: Inst.Tag, loop_body: bool) bool {
         .builtin_call => return loop_body and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@call"),
         .store_node => return assignment(tree, node),
         .ensure_result_non_error => return loop_body and tree.nodeTag(node) == .assign,
-        .ensure_result_used => return simpleIf(tree, node, loop_body),
+        .ensure_result_used => return (loop_body and tree.nodeTag(node) == .@"try") or simpleIf(tree, node, loop_body),
         .dbg_var_val => {
             if (tree.nodeTag(node) != .simple_var_decl) return false;
             const local = tree.simpleVarDecl(node);
