@@ -773,6 +773,7 @@ const Local = union(enum) {
     union_value: UnionValue,
     enum_literal: []const u8,
     error_set: error_flow.Set,
+    inferred_set: Inst.Index,
     error_union_type: ErrorUnionType,
     error_union_info: ErrorUnionType,
     error_set_info: error_flow.Set,
@@ -1726,7 +1727,11 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
             const inner = p.tree.nodeData(node).node;
             if (p.tree.fullIf(inner) != null or p.tree.nodeTag(inner) == .@"catch") {
                 const conditional = try comptime_call.ifStatement(p.tree, p.zir, node, root);
-                if (try s.statementIf(conditional, inner, null, 0)) return s.finish(.qword);
+                const ended = if (isCapture(p.tree, inner))
+                    try s.capturedCatch(inner, conditional.toRef(), .plain_void, 0, .discard)
+                else
+                    try s.statementIf(conditional, inner, null, 0);
+                if (ended) return s.finish(.qword);
                 return s.wrapBlock(&.{}, &.{});
             }
             const body = try comptime_call.blockBody(p.tree, p.zir, node, root);
@@ -2191,7 +2196,10 @@ fn statementCall(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !bool {
         if (value.result != .word or value.result.word != .plain_void) return error.TypeMismatch;
         return false;
     }
-    switch ((try s.emitCall(inst, 0)).ty) {
+    const call = try s.callResult(inst, 0, .{});
+    if (call == .terminated) return true;
+    if (call != .emitted) return error.TypeMismatch;
+    switch (call.emitted.ty) {
         .plain_void => return false,
         .never => {
             try s.endTrap();
@@ -2341,7 +2349,7 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
     if (local == .record_fields or local == .record_attrs or local == .optional_literal_string or local == .default_ptr) return local;
     if (local == .union_fields or local == .union_attrs or local == .union_info or local == .container_layout) return local;
     if (local == .function_type or local == .function_pointer_type or local == .convention or local == .function_info or local == .function_params or local == .function_attrs or local == .param_attrs or local == .reflected_type) return local;
-    if (local == .record_type or local == .nominal_type or local == .struct_type or local == .struct_info or local == .field_names or local == .tuple_fields or local == .tuple_attrs or local == .error_set or local == .error_literal) return local;
+    if (local == .record_type or local == .nominal_type or local == .struct_type or local == .struct_info or local == .field_names or local == .tuple_fields or local == .tuple_attrs or local == .error_set or local == .inferred_set or local == .error_literal) return local;
     // Vector arguments contain only immutable numbers, including spill limbs.
     // The enclosing specialization outlives this nested evaluation.
     if (local == .wide_int or local == .spill or local == .extended_float or local == .vector_arg) return local;
@@ -4358,6 +4366,10 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             const ref = p.data(inst).un_node.operand;
             if (isTry(p.tree, rhs)) {
                 if (try s.lowerTry(rhs, ref.toIndex() orelse return unsupported, result, .discard)) return true;
+                continue;
+            }
+            if (p.tree.nodeTag(rhs) == .@"comptime" and isCapture(p.tree, p.tree.nodeData(rhs).node)) {
+                if (try s.checkBlock(s.caller, ref.toIndex() orelse return unsupported, rhs, result)) return true;
                 continue;
             }
             try s.discardValue(ref);
@@ -7272,9 +7284,13 @@ fn prefetch(s: *Sema, payload: u32, stmt: Ast.Node.Index, depth: u32) !void {
 }
 
 fn discardValue(s: *Sema, operand: Inst.Ref) !void {
+    if (try s.discardArm(operand)) return error.UnsupportedBody;
+}
+
+fn discardArm(s: *Sema, operand: Inst.Ref) !bool {
     // &var names the binding directly. A temporary address needs
     // no storage, but computing its operand can still call or trap.
-    if (operand == .none or s.variables.contains(operand)) return;
+    if (operand == .none or s.variables.contains(operand)) return false;
     const p = &s.file.program;
     var ref = operand;
     if (ref.toIndex()) |i| {
@@ -7282,11 +7298,13 @@ fn discardValue(s: *Sema, operand: Inst.Ref) !void {
     }
     if (ref.toIndex()) |i| if (error_flow.isCall(p.tag(i)) and !s.locals.contains(ref)) return s.discardCall(i);
     try s.bindDiscard(ref);
+    return false;
 }
 
-fn discardCall(s: *Sema, inst: Inst.Index) !void {
+fn discardCall(s: *Sema, inst: Inst.Index) !bool {
     const call = try s.callResult(inst, 0, .{});
     if (call == .emitted and (call.emitted.ty.fallible() or call.emitted.ty == .bare_error)) return error.TypeMismatch;
+    return call == .terminated;
 }
 
 fn bindDiscard(s: *Sema, ref: Inst.Ref) !void {
@@ -12489,7 +12507,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (try s.floatType(dest, expected)) |width| return .{ .float = try s.scalarValue(.{ .float = width }, cast.operand, depth + 1) };
             if (dest == .type_type) {
                 const value = try s.infer(cast.operand, depth + 1, null);
-                return if (value == .type_value or value == .type_id or value == .enum_type or value == .error_set or value == .optional_error_type) value else error.TypeMismatch;
+                return if (value == .type_value or value == .type_id or value == .enum_type or value == .error_set or value == .inferred_set or value == .optional_error_type) value else error.TypeMismatch;
             }
             if (try pointer.decode(&p.zir, dest)) |ty| {
                 if (try s.callbackType(dest, ty)) |sig| return .{ .function_pointer = .{
@@ -23812,7 +23830,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 {
                     try s.bindDiscard(ref);
                 } else if (error_flow.isCall(p.tag(operand))) {
-                    try s.discardCall(operand);
+                    if (try s.discardCall(operand)) return error.UnsupportedBody;
                 } else try s.checkPrototype(ref);
             },
             .store_to_inferred_ptr => {
@@ -24857,8 +24875,7 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
         const discard = p.data(check).un_node;
         if (discard.src_node.toAbsolute(s.baseline) == target) {
             if (try p.voidTarget(last) != block) return error.UnsupportedBody;
-            try s.discardValue(discard.operand);
-            return false;
+            return s.discardArm(discard.operand);
         }
     }
     // An unbraced expression supplies the break operand rather than
@@ -26683,6 +26700,12 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         }
         if ((left == .optional_error or left == .optional_identity) and (right == .optional_error or right == .optional_identity))
             return s.compare(op, try s.optionalErrorWord(null, left), try s.optionalErrorWord(null, right), usize_type);
+        if (left == .inferred_set or right == .inferred_set) {
+            _ = try typeId(left);
+            _ = try typeId(right);
+            const equal = left == .inferred_set and right == .inferred_set and left.inferred_set == right.inferred_set;
+            return .{ .known = equal == (op == .eq) };
+        }
         if (left == .error_set or right == .error_set) {
             const peer = if (left == .error_set) right else left;
             if (peer != .error_set and peer != .type_value and peer != .enum_type and peer != .record_type and peer != .union_type) return error.TypeMismatch;
@@ -27615,7 +27638,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             return .{ .function_type = ty };
         }
-        const is_type = local == .function_type or local == .function_pointer_type or local == .type_value or local == .error_set or local == .error_union_type or local == .optional_error_type or local == .nominal_type or local == .enum_type;
+        const is_type = local == .function_type or local == .function_pointer_type or local == .type_value or local == .error_set or local == .inferred_set or local == .error_union_type or local == .optional_error_type or local == .nominal_type or local == .enum_type;
         if (index == singletons and !has_null) type_peer = is_type;
         if (type_peer != is_type) return error.TypeMismatch;
         if (type_peer) continue;
@@ -28972,6 +28995,7 @@ const Emitted = struct {
 const EnumValue = struct { ty: *const Enum, ref: ir.Ref };
 const CallResult = union(enum) {
     emitted: Emitted,
+    terminated,
     union_value: UnionValue,
     union_type: *const UnionType,
     enum_type: *const Enum,
@@ -31298,6 +31322,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 for (declared.members) |name| _ = try set.code(s.evaluation.scratch, name);
             } else set.open = true;
         };
+        if (expanded == .terminated) return expanded;
         if (expanded == .emitted) {
             if (runtime_call) expanded.emitted.value = try s.runtimeValue(expanded.emitted.value);
             expanded.emitted.borrows_local = result_borrow.local;
@@ -31710,6 +31735,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
     child.return_enum = named.result;
     child.emitBody(statements, info.body, sig.result) catch |err| return if (err == error.UnsupportedTest) error.UnsupportedBody else err;
     try child.joinReturns(0);
+    if (sig.result == .never) return .terminated;
     return .{ .emitted = .{ .ty = sig.result, .value = child.inline_result orelse return error.UnsupportedBody, .result_ptr = child.return_ptr } };
 }
 
@@ -32685,11 +32711,12 @@ fn typeInfoField(s: *Sema, field: Inst.Field) !?Local {
     else
         try s.reflectionBinding(p.typeInfoOperand(field) orelse return null);
     if (!std.mem.eql(u8, name, @tagName(try typeId(binding)))) return error.TypeMismatch;
-    const payload = try infoPayload(binding);
+    const payload = try s.infoPayload(binding);
     return payload;
 }
 
-fn infoPayload(binding: Local) !Local {
+fn infoPayload(s: *Sema, binding: Local) !Local {
+    if (binding == .inferred_set) return .{ .error_set_info = try Program.ErrorSet.inferredNames(&s.file.program, binding.inferred_set, s.arena) };
     if (binding == .pair_array_type) return binding;
     if (binding == .type_value and binding.type_value.is(.void_type)) return .void_value;
     if (binding == .union_type) return .{ .union_info = binding.union_type.info() };
@@ -33046,9 +33073,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             if (std.mem.eql(u8, name, "error_set")) {
                 const set = info.error_union_info.set;
                 if (set == .explicit) return .{ .error_set = set.explicit };
-                const empty: Program.ErrorSet = .{ .members = &.{}, .owners = &.{} };
-                if (try empty.missingInferredFunction(p, set.inferred) != null) return error.UnsupportedSignature;
-                return .{ .error_set = empty.explicit() };
+                return .{ .inferred_set = set.inferred };
             }
             if (std.mem.eql(u8, name, "payload")) return info.error_union_info.payload.*;
             return error.UnsupportedExpression;
@@ -34733,7 +34758,7 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
         const n: usize = @intFromBool(selected.body.len != 0 and p.tag(selected.body[0]) == .ref);
         if (selected.body.len > n and p.tag(selected.body[n]) == .dbg_var_val and
             p.data(selected.body[n]).str_op.operand == capture.toRef()) selected.body = selected.body[n + 1 ..];
-        try s.locals.put(s.arena, capture.toRef(), try infoPayload(ty));
+        try s.locals.put(s.arena, capture.toRef(), try s.infoPayload(ty));
     }
     return selected;
 }
@@ -34743,7 +34768,7 @@ fn typeId(local: Local) !std.lang.TypeId {
         .pair_array_type => return .array,
         .function_type => return .@"fn",
         .pointer_info, .reflected_pointer, .function_pointer_type => return .pointer,
-        .error_set => return .error_set,
+        .error_set, .inferred_set => return .error_set,
         .error_union_type => return .error_union,
         .struct_type => return .@"struct",
         .enum_type => return .@"enum",

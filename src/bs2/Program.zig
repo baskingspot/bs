@@ -2143,13 +2143,23 @@ pub const ErrorSet = struct {
 
     pub fn missingInferred(dest: ErrorSet, p: *const Program, decl: Decl) !?[]const u8 {
         const func = (try p.result(decl.value_body.?)).toIndex().?;
-        return dest.missingInferredFunction(p, func);
-    }
-
-    pub fn missingInferredFunction(dest: ErrorSet, p: *const Program, func: Inst.Index) !?[]const u8 {
         const info = p.zir.getFnInfo(func);
         if (!info.inferred_error_set or info.body.len == 0) return error.TypeMismatch;
         return dest.checkBody(p, info.body, 0);
+    }
+
+    pub fn inferredNames(p: *const Program, func: Inst.Index, arena: Allocator) !error_flow.Set {
+        const body = p.zir.getFnInfo(func).body;
+        if (body.len == 0) return error.UnsupportedSignature;
+        // The subset check can prove emptiness. A missing name alone does
+        // not prove membership: only count a direct error return here.
+        const empty: ErrorSet = .{ .members = &.{}, .owners = &.{} };
+        const last = body[body.len - 1];
+        const direct = p.tag(last) == .ret_err_value;
+        const prefix = if (direct) body[0 .. body.len - 1] else body;
+        if (try empty.checkBody(p, prefix, 0) != null) return error.UnsupportedSignature;
+        if (!direct) return empty.explicit();
+        return .{ .members = try arena.dupe([]const u8, &.{p.data(last).str_tok.get(p.zir)}) };
     }
 
     // Prove a closed body, not just the absence of unknown error literals.
@@ -4862,6 +4872,10 @@ pub const Signature = struct {
                 .optional => if (spec.result.slice.parameter == null) .{ .optional_slice = slice } else return error.UnsupportedSignature,
                 .fallible => .{ .error_slice = .{ .payload = slice, .errors = set, .optional = spec.optional_payload } },
             };
+            return;
+        }
+        if (spec.wrapper == .plain and spec.result == .ref and spec.result.ref == .noreturn_type) {
+            sig.result = .never;
             return;
         }
         if (sig.isVoid(spec.result)) {

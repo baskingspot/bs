@@ -628,16 +628,12 @@ pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
     const tags = zir.instructions.items(.tag);
     switch (tags[@backingInt(last)]) {
         .block, .typeof_builtin, .extended, .decl_val, .load, .ptr_type, .int_type => if (body.len != 2) return error.UnsupportedSignature,
-        .optional_payload_safe => {
-            if (body.len != 3 or tags[@backingInt(body[0])] != .field_ptr_load or
-                zir.instructions.items(.data)[@backingInt(last)].un_node.operand != body[0].toRef()) return error.UnsupportedSignature;
-        },
         .bit_size_of => if (body.len != 2) {
             const data = zir.instructions.items(.data);
             if (body.len != 3 or captureSlot(zir, body[0]) == null or
                 data[@backingInt(last)].un_node.operand != body[0].toRef()) return error.UnsupportedSignature;
         },
-        .field_ptr_load, .add, .mul, .div, .switch_block, .as_node => try intOperands(zir, body[0 .. body.len - 2]),
+        .optional_payload_safe, .field_ptr_load, .add, .mul, .div, .switch_block, .as_node => try intOperands(zir, body[0 .. body.len - 2]),
         .vector_type, .min, .max => for (body[0 .. body.len - 2]) |i| switch (tags[@backingInt(i)]) {
             .int, .int_type, .decl_val, .add, .sub, .mul => {},
             .type_info, .ref, .field_ptr, .field_ptr_load, .bit_size_of => if (tags[@backingInt(last)] == .vector_type) return error.UnsupportedSignature,

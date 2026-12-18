@@ -84,6 +84,50 @@ test "fallible try through nested void calls" {
     , "start", 173);
 }
 
+test "prototype error identity survives equal members and empty bodies" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\export fn start() usize {
+        \\    const S = struct {
+        \\        fn a() !void { return error.Red; }
+        \\        fn b() !void { return error.Red; }
+        \\        fn c() !void {}
+        \\    };
+        \\    const A = @typeInfo(@typeInfo(@TypeOf(S.a)).@"fn".return_type.?).error_union.error_set;
+        \\    const B = @typeInfo(@typeInfo(@TypeOf(S.b)).@"fn".return_type.?).error_union.error_set;
+        \\    const C = @typeInfo(@typeInfo(@TypeOf(S.c)).@"fn".return_type.?).error_union.error_set;
+        \\    if (A == B or A == error{Red} or C == error{}) return 1;
+        \\    if (@typeInfo(C).error_set.error_names.?.len != 0) return 2;
+        \\    const names = @typeInfo(A).error_set.error_names.?;
+        \\    if (names.len != 1) return 3;
+        \\    return names[0][0];
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 'R');
+}
+
+test "discarded catch ends only the failed path in a generic noreturn handler" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn read(ok: bool) !?i64 {
+        \\    if (ok) return 9;
+        \\    return error.Bad;
+        \\}
+        \\fn fail(e: anytype) noreturn {
+        \\    switch (e) { error.Bad => {} }
+        \\    unreachable;
+        \\}
+        \\export fn start() u8 { _ =
+    ;
+    const suffix = " catch |e| fail(e); return 23; }";
+    try tests.checkSource(&s, prefix ++ " read(true)" ++ suffix, "start", 23);
+    try tests.checkSource(&s, prefix ++ " read(false)" ++ suffix, "start", error.ReachedUnreachable);
+    try tests.checkSource(&s, prefix ++ " comptime read(true)" ++ suffix, "start", 23);
+    try testing.expectError(error.ReachedUnreachable, s.begin(prefix ++ " comptime read(false)" ++ suffix, "start"));
+}
+
 test "catch skips only proven empty errors and follows inferred body edits" {
     var s = Session.init(gpa);
     defer s.deinit();
