@@ -195,6 +195,24 @@ test "mulAdd keeps the product residual at comptime and across runtime lane call
     );
 }
 
+test "mulAdd rounds once across half and extended lane calls" {
+    // 1.5 times (1 + 3 ulps) lands 4.5 ulps above 1.5. The tiny
+    // addend breaks the tie upward, even though a wider FMA loses it.
+    try checkFloatProgram(
+        \\fn check(h: f16, y: f128) u8 {
+        \\    if (@mulAdd(f16, h, 0x1.00cp0, 0x1p-24) != 0x1.814p0) return 1;
+        \\    const bits: u80 = @bitCast(@mulAdd(f80, h, 0x1.0000000000000006p0, 0x1p-120));
+        \\    if (bits != 0x3fff_c000000000000005) return 2;
+        \\    if (@mulAdd(f128, y, 0x1.fffffffffffffffffffffffffffep-1, -1) != -0x1p-224) return 3;
+        \\    return 42;
+        \\}
+        \\export fn main() u8 {
+        \\    if (comptime check(1.5, 0x1.0000000000000000000000000001p0) != 42) return 4;
+        \\    return check(1.5, 0x1.0000000000000000000000000001p0);
+        \\}
+    );
+}
+
 test "vector casts round signed integers and midpoints and truncate fractions per lane" {
     try checkFloatProgram(
         \\fn check(x: i32, y: f32, z: f64) u8 {

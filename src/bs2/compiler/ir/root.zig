@@ -13,6 +13,7 @@ pub const word_math = @import("word_math");
 
 pub const ExtendedOp = @import("extended.zig").Op;
 pub const FloatUnary = @import("extended.zig").Unary;
+pub const fused = @import("fused.zig");
 
 pub const Width = enum(u8) {
     byte = 8,
@@ -242,8 +243,48 @@ pub fn FloatType(comptime w: Width) type {
     };
 }
 
+pub const ExtendedMulAdd = struct {
+    args: [6]Ref,
+    quad: bool,
+
+    pub fn libcall(m: ExtendedMulAdd) []const u8 {
+        return fused.symbol(m.quad);
+    }
+
+    fn eval(m: ExtendedMulAdd, scratch: []const u64) u128 {
+        var operands: [3]u128 = undefined;
+        for (&operands, 0..) |*x, i| x.* = @as(u128, scratch[m.args[2 * i + 1]]) << 64 | scratch[m.args[2 * i]];
+        const a, const b, const c = operands;
+        return if (m.quad) fused.bits(f128, a, b, c) else fused.bits(f80, a, b, c);
+    }
+};
+
+pub const ExtendedWiden = struct {
+    args: [1]Ref,
+    quad: bool,
+
+    pub fn libcall(m: ExtendedWiden) []const u8 {
+        return fused.widenSymbol(m.quad);
+    }
+
+    fn eval(m: ExtendedWiden, scratch: []const u64) u128 {
+        const x = scratch[m.args[0]];
+        return if (m.quad) fused.widen(f128, x) else fused.widen(f80, x);
+    }
+};
+
+pub fn mulAddSymbol(width: Width) []const u8 {
+    return switch (width) {
+        .word => "__bs2_fma16",
+        .dword => "fmaf",
+        .qword => "fma",
+        .byte => unreachable,
+    };
+}
+
 pub fn mulAddBits(width: Width, a: u64, b: u64, c: u64) u64 {
     switch (width) {
+        .word => return @intCast(fused.bits(f16, a, b, c)),
         inline .dword, .qword => |w| {
             const U = @Int(.unsigned, @backingInt(w));
             const F = FloatType(w);
@@ -618,6 +659,8 @@ pub const Value = struct {
         divmod: [5]Ref,
         extended_binary: ExtendedBinary,
         extended_unary: ExtendedUnary,
+        extended_mul_add: ExtendedMulAdd,
+        extended_widen: ExtendedWiden,
         pair_high,
         /// Fresh destination and two operands, all by address. Returns the overflow bit.
         word_math: struct { args: [3]Ref, plan: word_math.Plan },
@@ -1095,7 +1138,7 @@ pub const Function = struct {
                     const dst = f.values[d.args[0]].kind;
                     if (dst != .alloc or dst.alloc.size < d.plan.bytes()) return error.InvalidRef;
                 },
-                inline .divmod, .extended_binary, .extended_unary => |value, tag| {
+                inline .divmod, .extended_binary, .extended_unary, .extended_mul_add, .extended_widen => |value, tag| {
                     const args = if (tag == .divmod) value else value.args;
                     if (v.width != .qword) return error.WidthMismatch;
                     for (args) |ref| if (try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch;
@@ -1109,7 +1152,7 @@ pub const Function = struct {
                     if (v.width != .qword) return error.WidthMismatch;
                     if (i == f.start(index)) return error.InvalidRef;
                     switch (f.values[i - 1].kind) {
-                        .divmod, .extended_binary, .extended_unary => {},
+                        .divmod, .extended_binary, .extended_unary, .extended_mul_add, .extended_widen => {},
                         else => return error.InvalidRef,
                     }
                 },
@@ -1131,7 +1174,7 @@ pub const Function = struct {
                     if (lhs != rhs or v.width != (if (tag == .float_compare) .byte else lhs)) return error.WidthMismatch;
                 },
                 .mul_add => |args| {
-                    if (v.width != .dword and v.width != .qword) return error.WidthMismatch;
+                    if (v.width == .byte) return error.WidthMismatch;
                     for (args) |arg| if (try f.widthOf(chain, index, i, arg) != v.width) return error.WidthMismatch;
                 },
                 .float_unary => |u| {
@@ -1457,7 +1500,7 @@ pub const Function = struct {
                         scratch[i + 1] = @intCast(q >> 64);
                         break :blk @truncate(q);
                     },
-                    inline .extended_binary, .extended_unary => |b| blk: {
+                    inline .extended_binary, .extended_unary, .extended_mul_add, .extended_widen => |b| blk: {
                         const result = b.eval(scratch);
                         scratch[i + 1] = @intCast(result >> 64);
                         break :blk @truncate(result);

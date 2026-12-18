@@ -4,6 +4,7 @@ const zon = @import("build.zig.zon");
 
 const codegen_tests = @import("src/bs2/codegen_tests.zig");
 const extended = @import("src/bs2/compiler/ir/extended.zig");
+const fused = @import("src/bs2/compiler/ir/fused.zig");
 const component_tests = @import("src/bs2/component_tests.zig");
 const host_tests = @import("src/bs2/host_tests.zig");
 const leaf_tests = @import("src/bs2/leaf_tests.zig");
@@ -2992,6 +2993,9 @@ fn mathRuntime(b: *std.Build, bs2: *std.Build.Module, zig_lib_dir: []const u8) v
         math.addArgs(&.{ "-u", "__udivmodti4" });
         if (i >= 1) {
             math.addArgs(&.{ "-u", "__bs_word_math" });
+            math.addArgs(&.{ "-u", "__bs2_fma16" });
+            inline for (.{ false, true }) |quad|
+                math.addArgs(&.{ "-u", fused.symbol(quad), "-u", fused.widenSymbol(quad) });
             inline for (std.enums.values(extended.Op)) |op|
                 math.addArgs(&.{ "-u", op.symbol(false), "-u", op.symbol(true) });
         }

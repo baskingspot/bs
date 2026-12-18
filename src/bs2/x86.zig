@@ -119,7 +119,7 @@ const Frame = struct {
                     .loop_param => |loop| {
                         // A later call in the loop precedes even the guard on re-entry.
                         if (i == start and f.args_intact) for (f.values[i..input.blocks[loop.back].end]) |body| {
-                            if (body.kind == .call or body.kind == .divmod or body.kind == .extended_binary or body.kind == .extended_unary or body.kind == .word_math or body.kind == .mul_add or body.kind == .syscall or body.kind == .poison or body.kind == .copy_bytes or body.kind == .binary_dwords or
+                            if (body.kind == .call or body.kind == .divmod or body.kind == .extended_binary or body.kind == .extended_unary or body.kind == .extended_mul_add or body.kind == .extended_widen or body.kind == .word_math or body.kind == .mul_add or body.kind == .syscall or body.kind == .poison or body.kind == .copy_bytes or body.kind == .binary_dwords or
                                 (body.kind == .float_unary and body.kind.float_unary.op.libcall(body.width) != null) or
                                 (body.kind == .float_binary and body.kind.float_binary.op.libcall(body.width) != null))
                             {
@@ -197,7 +197,7 @@ const Frame = struct {
                         for (input.arguments[args.start..][0..args.len]) |ref| try f.use(ref, true);
                         f.args_intact = false;
                     },
-                    inline .divmod, .mul_add, .word_math, .extended_binary, .extended_unary => |payload, tag| {
+                    inline .divmod, .mul_add, .word_math, .extended_binary, .extended_unary, .extended_mul_add, .extended_widen => |payload, tag| {
                         const args = if (tag == .divmod or tag == .mul_add) payload else payload.args;
                         for (args) |ref| try f.use(ref, true);
                         f.relocations += 1;
@@ -1528,7 +1528,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.load(operands[0]);
                     try e.put(.syscall);
                 },
-                inline .divmod, .word_math, .extended_binary, .extended_unary => |payload, tag| {
+                inline .divmod, .word_math, .extended_binary, .extended_unary, .extended_mul_add, .extended_widen => |payload, tag| {
                     const args = if (tag == .divmod) payload else payload.args;
                     for (args, 0..) |ref, reg| {
                         try e.load(ref);
@@ -1622,12 +1622,12 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 .mul_add => |args| {
                     for (args, 0..) |arg, reg| {
                         try e.load(arg);
-                        try e.toXmm(v.width, @fromBackingInt(@as(u3, @intCast(reg))));
+                        if (v.width == .word) try e.put(.{ .mov_arg_rax = @intCast(reg) }) else try e.toXmm(v.width, @fromBackingInt(@as(u3, @intCast(reg))));
                     }
                     try e.put(.{ .call_rel32 = 0 });
                     rel32[relocation] = e.bytes.items.len - 4;
                     relocation += 1;
-                    try e.fromXmm(v.width, .xmm0);
+                    if (v.width != .word) try e.fromXmm(v.width, .xmm0);
                 },
                 .float_binary => |b| if (b.op.libcall(v.width) != null) {
                     rel32[relocation] = try e.floatRemainder(v.width, b.op, b.lhs, b.rhs);

@@ -6136,7 +6136,7 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
         const a = try s.scalarExpr(file, args.mulend1, walk, depth + 1, baseline);
         const b = try s.scalarExpr(file, args.mulend2, walk, depth + 1, baseline);
         const c = try s.scalarExpr(file, args.addend, walk, depth + 1, baseline);
-        if (c != .float or c.float.width == .word) return error.UnsupportedExpression;
+        if (c != .float) return error.UnsupportedExpression;
         const w = c.float.width;
         return .{ .float = .{ .width = w, .bits = ir.mulAddBits(w, try a.floatBits(w, false), try b.floatBits(w, false), c.float.bits) } };
     };
@@ -8078,6 +8078,12 @@ fn coerceExtended(s: *Sema, target: Inst.Ref, input: Local) !Local {
 
 fn extendedOperand(s: *Sema, target: Inst.Ref, input: Local) !Wide {
     const ty = extendedCarrier(target);
+    if (input == .float and s.values.items[input.float].kind != .constant) {
+        const op: ir.ExtendedWiden = .{ .args = .{try s.coerceFloat(input, .qword)}, .quad = target == .f128_type };
+        try s.bindMath(op.libcall());
+        const lo = try s.add(.{ .width = .qword, .kind = .{ .extended_widen = op } });
+        return .{ .ty = ty, .lo = lo, .hi = try s.add(.{ .width = .qword, .kind = .pair_high }) };
+    }
     const value = try s.coerceExtended(target, input);
     if (value == .extended_pair) return value.extended_pair.bits;
     return s.wideOperand(.{ .integer = .{ .literal = value.extended_float.bits() } }, ty);
@@ -11128,8 +11134,18 @@ fn mulAddLane(s: *Sema, a: ir.Ref, b: ir.Ref, c: ir.Ref) !ir.Ref {
     const z = s.values.items[c].kind;
     if (x == .constant and y == .constant and z == .constant)
         return s.add(.{ .width = w, .kind = .{ .constant = ir.mulAddBits(w, x.constant, y.constant, z.constant) } });
-    try s.bindMath(if (w == .dword) "fmaf" else "fma");
+    try s.bindMath(ir.mulAddSymbol(w));
     return s.add(.{ .width = w, .kind = .{ .mul_add = .{ a, b, c } } });
+}
+
+fn extendedMulAdd(s: *Sema, target: Inst.Ref, a: Local, b: Local, c: Local) !Local {
+    const x = try s.extendedOperand(target, a);
+    const y = try s.extendedOperand(target, b);
+    const z = try s.extendedOperand(target, c);
+    const op: ir.ExtendedMulAdd = .{ .args = .{ x.lo, x.hi, y.lo, y.hi, z.lo, z.hi }, .quad = target == .f128_type };
+    try s.bindMath(op.libcall());
+    const lo = try s.add(.{ .width = .qword, .kind = .{ .extended_mul_add = op } });
+    return pairLocal(target, x.ty, lo, try s.add(.{ .width = .qword, .kind = .pair_high }));
 }
 
 fn floatSign(s: *Sema, operand: ir.Ref, absolute: bool) !ir.Ref {
@@ -11198,10 +11214,22 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         const a = try s.infer(args.mulend1, depth + 1, null);
         const b = try s.infer(args.mulend2, depth + 1, null);
         const c = try s.infer(args.addend, depth + 1, null);
+        if (c.extendedType()) |target| return s.extendedMulAdd(target, a, b, c);
+        if (c.extendedVector()) |v| {
+            if (!std.meta.eql(v, a.extendedVector() orelse return error.TypeMismatch) or
+                !std.meta.eql(v, b.extendedVector() orelse return error.TypeMismatch)) return error.TypeMismatch;
+            const out = try IndirectVector.init(s, v);
+            for (0..v.len) |j| {
+                const x = try s.extendedLane(a, v, j);
+                const y = try s.extendedLane(b, v, j);
+                const z = try s.extendedLane(c, v, j);
+                try out.write(s, j, try s.extendedMulAdd(v.lane.ref, x, y, z));
+            }
+            return .{ .indirect_vector = out };
+        }
         if (c == .float_vector) {
             const len = vectorLen(c);
             const elem = s.vectorElement(c).scalar;
-            if (elem.float == .word) return error.UnsupportedExpression;
             const x = try s.coerceLanes(a, len, elem);
             const y = try s.coerceLanes(b, len, elem);
             const lanes = try s.arena.alloc(ir.Ref, len);
@@ -11211,7 +11239,6 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         }
         if (c != .float) return error.UnsupportedExpression;
         const w = s.values.items[c.float].width;
-        if (w == .word) return error.UnsupportedExpression;
         return .{ .float = try s.mulAddLane(try s.coerceFloat(a, w), try s.coerceFloat(b, w), c.float) };
     };
     if (ref.toIndex()) |i| if (FloatBuiltin.read(p, i)) |b| {
@@ -15956,6 +15983,7 @@ fn bindMutableAggregate(s: *Sema, ref: Inst.Ref, initial: Local) !void {
             try value.union_value.borrow(s, true);
         },
         .int_vector, .byte_vector, .float_vector, .bool_lanes => value = .{ .vector_storage = try s.vectorArray(initial) },
+        .indirect_vector => |v| value = .{ .indirect_vector_slot = v },
         .bool_vector => |mask| value = .{ .vector_storage = try s.vectorArray(try s.unpackMask(mask)) },
         .sequence => |seq| {
             if (seq.elem == .type_value) return error.UnsupportedBody;

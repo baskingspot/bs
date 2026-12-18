@@ -3,12 +3,28 @@ const std = @import("std");
 const rt = @import("compiler_rt");
 
 const extended = @import("compiler/ir/extended.zig");
+const fused = @import("compiler/ir/fused.zig");
 const Plan = @import("compiler/word_math/root.zig").Plan;
+
+fn fma16(a: u64, b: u64, c: u64) callconv(.c) u64 {
+    return @intCast(fused.bits(f16, a, b, c));
+}
 
 comptime {
     rt.symbol(&wordMath, "__bs_word_math");
+    rt.symbol(&fma16, "__bs2_fma16");
     // Keep the x87 and compiler_rt binary128 ABIs behind a two-word call.
     for (.{ f80, f128 }) |F| {
+        const Math = struct {
+            fn mulAdd(a: u128, b: u128, c: u128) callconv(.c) u128 {
+                return fused.bits(F, a, b, c);
+            }
+            fn widen(a: u64) callconv(.c) u128 {
+                return fused.widen(F, a);
+            }
+        };
+        rt.symbol(&Math.mulAdd, fused.symbol(F == f128));
+        rt.symbol(&Math.widen, fused.widenSymbol(F == f128));
         for (std.enums.values(extended.Unary)) |op| {
             const Entry = struct {
                 fn apply(a: u128) callconv(.c) u128 {
