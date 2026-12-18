@@ -7,6 +7,24 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime aggregate writes initialize only their destination" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\export fn main() u8 { comptime {
+        \\    var a: [3]u8 = undefined;
+        \\    const pair: [2]u8 = .{ 17, 9 };
+        \\    a[1..3].* = pair;
+        \\    var b: [2]extern struct { x: u8, y: void } = undefined;
+    ;
+    const write = "b[1] = .{ .x = a[1] + a[2], .y = {} }; ";
+    const end = " } return 0; }";
+    try tests.checkSource(&s, head ++ write ++ "if (b[1].x != 26 or a[2] != 9) unreachable;" ++ end, "main", 0);
+    try testing.expectError(error.Uninitialized, s.begin(head ++ write ++ "if (a[0] == 0) unreachable;" ++ end, "main"));
+    try testing.expectError(error.Uninitialized, s.begin(head ++ write ++ "if (b[0].x == 0) unreachable;" ++ end, "main"));
+    try testing.expectError(error.IndexOutOfBounds, s.begin(head ++ "b[2] = .{ .x = 1, .y = {} };" ++ end, "main"));
+}
+
 test "descriptor copies preserve pointer and length across scratch and overlapping moves" {
     var s = Session.init(gpa);
     defer s.deinit();

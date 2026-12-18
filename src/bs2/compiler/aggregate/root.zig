@@ -250,6 +250,17 @@ pub const Stores = struct {
 
     pub const empty: Stores = .{ .values = .empty };
 
+    /// A result-location initializer writes through the allocation, but later
+    /// reads name the const pointer AstGen makes after validation.
+    pub fn constantBinding(zir: *const Zir, validation: Inst.Index, rest: []const Inst.Index) !struct { ty: Inst.Ref, ref: Inst.Ref } {
+        const dest = destination(zir, validation);
+        const alloc = zir.instructions.get(@backingInt(dest.toIndex() orelse return error.UnsupportedBody));
+        if (alloc.tag != .alloc or rest.len == 0) return error.UnsupportedBody;
+        const binding = zir.instructions.get(@backingInt(rest[0]));
+        if (binding.tag != .make_ptr_const or binding.data.un_node.operand != dest) return error.UnsupportedBody;
+        return .{ .ty = alloc.data.un_node.operand, .ref = rest[0].toRef() };
+    }
+
     pub fn collect(s: *Stores, arena: Allocator, zir: *const Zir, i: Inst.Index) !bool {
         const inst = zir.instructions.get(@backingInt(i));
         const payload = inst.data.pl_node.payload_index;
@@ -379,6 +390,26 @@ fn lower(source: [:0]const u8) !Zir {
 fn value(zir: *const Zir, decl: Inst.Index) Inst.Index {
     const body = zir.getDeclaration(decl).value_body.?;
     return zir.instructions.get(@backingInt(body[body.len - 1])).data.@"break".operand.toIndex().?;
+}
+
+test "constant result locations require their own binding" {
+    var zir = try lower("fn f() void { const a: [2]u8 = .{ 1, 2 }; const b: [2]u8 = .{ 3, 4 }; _ = a; _ = b; }");
+    defer zir.deinit(testing.allocator);
+    const body = zir.getFnInfo(value(&zir, zir.getStructDecl(.main_struct_inst).decls[0])).body;
+    var first: ?Inst.Index = null;
+    for (body, 0..) |i, pos| {
+        if (zir.instructions.items(.tag)[@backingInt(i)] != .validate_ptr_array_init) continue;
+        const rest = body[pos + 1 ..];
+        const binding = try Stores.constantBinding(&zir, i, rest);
+        try testing.expectEqual(rest[0].toRef(), binding.ref);
+        try testing.expectError(error.UnsupportedBody, Stores.constantBinding(&zir, i, &.{}));
+        if (first) |other| {
+            try testing.expectError(error.UnsupportedBody, Stores.constantBinding(&zir, other, rest));
+            return;
+        }
+        first = i;
+    }
+    return error.MissingValidation;
 }
 
 test "destructure skips discarded projections without shifting later bindings" {

@@ -640,7 +640,7 @@ fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst
             };
         if (ty != .scalar and ty != .array and container.layout != .auto) {
             if (container.layout != .@"extern") return null;
-            if (ty != .many_z and (ty != .record or ty.record.kind != .@"extern")) return null;
+            if (ty != .void_value and ty != .many_z and (ty != .record or ty.record.kind != .@"extern")) return null;
         }
         // Unlike scalar defaults, nested literals have no separate replay read.
         if (ty == .record and f.default_body != null and f.default_body.?.len > 2) observe_source = true;

@@ -1382,7 +1382,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
             count += 1;
             continue;
         }
-        if (p.tag(i) == .store_node and tree.nodeTag(stmt) == .simple_var_decl and try components.collect(s.arena, &p.zir, i)) continue;
+        if (p.tag(i) == .store_node and try components.collect(s.arena, &p.zir, i)) continue;
         if (p.tag(i) == .store_node and tree.fullFor(stmt) != null) {
             try s.checkCounter(p.storeOperands(i));
             continue;
@@ -1393,6 +1393,10 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
             const local = tree.simpleVarDecl(stmt);
             if (local.comptime_token != null) return error.UnsupportedBody;
             if (tree.tokenTag(local.ast.mut_token) == .keyword_const) {
+                if (p.tag(i) == .validate_ptr_array_init or p.tag(i) == .validate_ptr_struct_init) {
+                    try s.bindConstAggregate(i, body[index + 1 ..], &components);
+                    continue;
+                }
                 if (p.tag(i) != .validate_const) return error.UnsupportedBody;
                 const ref = p.data(i).un_node.operand;
                 const init_node = local.ast.init_node.unwrap().?;
@@ -1489,6 +1493,10 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
         }
         switch (p.tag(i)) {
             .memset, .memcpy, .memmove, .atomic_store => try s.lowerMemory(i, stmt),
+            .validate_ptr_array_init, .validate_ptr_struct_init => {
+                if (tree.nodeTag(stmt) != .assign) return error.UnsupportedBody;
+                try s.assignAggregate(i, &components);
+            },
             .set_runtime_safety => try s.checkRuntimeSafety(i, stmt),
             .set_eval_branch_quota => {
                 const data = p.data(i).un_node;
@@ -12886,6 +12894,12 @@ fn singleStore(p: *const Program, node: Ast.Node.Index, body: []const Inst.Index
 
 const ConditionalStore = struct { split: ir.Ref, fallback: ?Inst.Ref = null };
 
+fn bindConstAggregate(s: *Sema, inst: Inst.Index, rest: []const Inst.Index, stores: *aggregate.Stores) !void {
+    const binding = try aggregate.Stores.constantBinding(&s.file.program.zir, inst, rest);
+    const value = try s.typedAggregate(binding.ty, inst.toRef(), stores) orelse return error.UnsupportedBody;
+    try s.locals.put(s.arena, binding.ref, value);
+}
+
 fn assignAggregate(s: *Sema, inst: Inst.Index, stores: *aggregate.Stores) !void {
     const p = &s.file.program;
     const dest = aggregate.Stores.destination(&p.zir, inst);
@@ -14962,13 +14976,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             },
             .validate_ptr_struct_init, .validate_ptr_array_init => {
                 if (p.tree.nodeTag(statements[count]) == .simple_var_decl) {
-                    const dest = aggregate.Stores.destination(&p.zir, inst);
-                    const binding = parts[0][pos + 1];
-                    const alloc = dest.toIndex() orelse return error.UnsupportedBody;
-                    if (p.tag(alloc) != .alloc or p.data(binding).un_node.operand != dest) return error.UnsupportedBody;
-                    const ty = p.data(alloc).un_node.operand;
-                    const aggregate_value = try s.typedAggregate(ty, inst.toRef(), &components) orelse return error.UnsupportedBody;
-                    try s.locals.put(s.arena, binding.toRef(), aggregate_value);
+                    try s.bindConstAggregate(inst, parts[0][pos + 1 ..], &components);
                 } else try s.assignAggregate(inst, &components);
                 count += 1;
             },
