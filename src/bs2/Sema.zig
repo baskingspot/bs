@@ -13209,9 +13209,11 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 if (obj == .packed_ptr) return .{ .packed_ptr = try obj.packed_ptr.member(p.zir.nullTerminatedString(field.field_name_start)) };
                 if (obj == .incomplete_pointer) {
                     const ptr = obj.incomplete_pointer;
+                    if (ptr.optional) return error.TypeMismatch;
                     const f = try s.pointerField(ptr.identity, p.zir.nullTerminatedString(field.field_name_start));
-                    const nested = try f.embedded(s, ptr);
-                    return nested orelse error.TypeMismatch;
+                    if (f.value == .scalar and !f.underaligned)
+                        return recordBorrow(.{ .scalar = f.value.scalar }, try s.fieldPtr(ptr.ptr, f.offset), ptr.writable, ptr.local);
+                    return try f.embedded(s, ptr) orelse error.TypeMismatch;
                 }
                 if (obj == .union_value or obj == .union_slot) {
                     const name = p.zir.nullTerminatedString(field.field_name_start);
@@ -13807,7 +13809,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             } };
             if (PointerCast.read(p, cast.operand)) |ptr| {
                 if (ptr.dest != cast.dest_type) return error.UnsupportedExpression;
-                const source = try ptr.operand(s, depth);
+                const source = try ptr.unwrapContext(s, try ptr.operand(s, depth));
                 if (ptr.flags.volatile_cast and source != .pointer) return error.UnsupportedExpression;
                 if (try ptr.bytePointer(p, source)) |value| return value;
                 if (source == .incomplete_pointer) {
@@ -18177,6 +18179,25 @@ const PointerCast = struct {
         ptr.writable = writable;
         if (target == .single_pointer) return .{ .pointer = ptr };
         return .{ .sequence = try s.oneElement(owner, ptr, null) };
+    }
+
+    // Parameters and record fields use different representations of ?*anyopaque.
+    // A cast to a non-null pointer checks the address even if it is never read.
+    fn unwrapContext(cast: PointerCast, s: *Sema, source: Local) !Local {
+        var ctx = switch (source) {
+            .optional_single => |v| blk: {
+                if (v.ty.child != .incomplete or v.ty.child.incomplete != null or v.ty.nested) return source;
+                if (v.ty.passing != .read_only and v.ty.passing != .writable) return source;
+                break :blk v.payload().incomplete_pointer;
+            },
+            .incomplete_pointer => |v| if (v.optional and v.identity == null) v else return source,
+            else => return source,
+        };
+        const dest = try pointer.decode(&s.file.program.zir, cast.dest) orelse return source;
+        if (dest.passing != .read_only and dest.passing != .writable) return source;
+        try s.rejectAddress(.eq, ctx.ptr);
+        ctx.optional = false;
+        return .{ .incomplete_pointer = ctx };
     }
 
     // A byte view of an erased address needs no alignment increase.
@@ -24709,11 +24730,14 @@ const PointerField = struct {
     file: *const Files.File,
     enumeration: ?*const Enum,
     embedded_record: bool,
+    underaligned: bool,
+    factory: ?*const Program.Record,
 
     fn embedded(f: PointerField, s: *Sema, ptr: @FieldType(Local, "incomplete_pointer")) !?Local {
-        if (!f.embedded_record) return null;
+        if (!f.embedded_record or f.underaligned) return null;
         var params: NamedParams = .{ .sema = s, .file = f.file, .enclosing = null };
-        const elem = try params.fileRecord(f.ty, .field) orelse return null;
+        // A factory call has no lexical type name. Layout already resolved its specialization.
+        const elem: Program.Element = if (f.factory) |record| .{ .record = record } else try params.fileRecord(f.ty, .field) orelse return null;
         return recordBorrow(elem, try s.fieldPtr(ptr.ptr, f.offset), ptr.writable, ptr.local);
     }
 
@@ -24745,7 +24769,9 @@ fn pointerField(s: *Sema, identity: ?*const Inst.Data, name: []const u8) !Pointe
             .file = file,
             .enumeration = field.enumeration,
             // Incomplete pointers cannot express a weakened alignment.
-            .embedded_record = !field.underaligned and (field.nested != null or field.value == .record),
+            .embedded_record = field.nested != null or field.value == .record or field.factory != null,
+            .underaligned = field.underaligned,
+            .factory = field.factory,
         };
     }
     return error.MissingMember;
@@ -33315,12 +33341,24 @@ fn contextCast(s: *Sema, i: Inst.Index, dest: Inst.Ref, obj: Local) !Local {
         if (ptr.passing != .read_only) return error.UnsupportedSignature;
         return .{ .empty_tuple_ptr = ctx.ptr };
     }
-    const elem = try s.recordElement(ptr.elem);
-    if (elem == .scalar and ctx.base == null) {
-        try s.requireAlignment(ctx.ptr, elem.layout().alignment);
+    const elem = s.recordElement(ptr.elem) catch |err| blk: {
+        if (err != error.UnsupportedSignature or ctx.base != null) return err;
+        // A file record can have a pointer identity and layout even when
+        // its field defaults keep it from being a record value.
+        var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
+        break :blk try params.fileRecord(try p.typeOperand(ptr.elem), .pointer) orelse return err;
+    };
+    if (elem != .record) {
+        if (ctx.base != null) return error.TypeMismatch;
+        const alignment = if (elem == .incomplete) blk: {
+            const ns = s.incomplete_types.get(elem.incomplete.?).?;
+            const layout = try PointerLayout.resolve(s, ns, 0);
+            try s.visit(layout.reached);
+            break :blk layout.layout.alignment;
+        } else elem.layout().alignment;
+        try s.requireAlignment(ctx.ptr, alignment);
         return (FieldAddress{ .elem = elem, .ptr = ctx.ptr, .writable = ptr.passing == .writable, .local = ctx.local }).value();
     }
-    if (elem != .record) return error.TypeMismatch;
     try s.observeElement(elem);
     try s.requireAlignment(ctx.ptr, elem.record.layout.alignment);
     var result: Local = .borrowed(.{ .elem = elem, .passing = ptr.passing, .array_len = 0, .tagged_optional = false }, i, ctx.ptr);
@@ -33736,12 +33774,15 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
     }
     const base = switch (p.tag(address)) {
         .extended => if (extendedAlloc(p, address)) arg else return error.TypeMismatch,
-        .alloc_mut, .resolve_inferred_alloc, .param, .as_node, .field_ptr_load, .optional_payload_safe_ptr => arg,
+        .alloc_mut, .resolve_inferred_alloc, .param, .as_node, .field_ptr, .field_ptr_load, .optional_payload_safe_ptr => arg,
         .make_ptr_const => if (!writable) arg else return error.TypeMismatch,
         .ref => if (!writable) p.data(address).un_tok.operand else return error.TypeMismatch,
         else => return error.TypeMismatch,
     };
-    const obj = s.locals.get(base) orelse if (p.tag(address) == .field_ptr_load or p.tag(address) == .optional_payload_safe_ptr) try s.infer(arg, depth + 1, null) else return error.TypeMismatch;
+    const obj = s.locals.get(base) orelse switch (p.tag(address)) {
+        .field_ptr, .field_ptr_load, .optional_payload_safe_ptr => try s.infer(arg, depth + 1, null),
+        else => return error.TypeMismatch,
+    };
     if (obj == .union_slot) {
         if (writable and !obj.union_slot.writable) return error.TypeMismatch;
         if (base != arg or elem != .incomplete or elem.incomplete != &p.zir.instructions.items(.data)[@backingInt(obj.union_slot.ty.owner)]) return error.TypeMismatch;
@@ -34150,6 +34191,9 @@ const CallArguments = struct {
             sig.optional_pointers.isSet(index) or (ty.passing != .value and !ty.passing.isSlice()) or ty.elem.scalar.wideOptional())) return error.UnsupportedSignature;
         const record_borrow = ty.passing.isC() and ty.elem == .record and
             if (arg.toIndex()) |i| isAddress(&s.file.program, i) or (s.locals.get(arg) orelse .void_value) == .record else false;
+        // Passing &record to ?*anyopaque borrows the same storage as *anyopaque.
+        const erased_record = ty.elem == .incomplete and ty.elem.incomplete == null and !ty.tagged_optional and
+            (ty.passing == .read_only or ty.passing == .writable) and (s.locals.get(arg) orelse .void_value) == .record;
         if (ty.wideInteger()) |int| {
             const value = if (op.inferred == .wide) op.inferred.wide else if (sig.extended[index] != .none) blk: {
                 if (op.value == null and arg == .undef and sig.discarded.isSet(index)) {
@@ -34178,7 +34222,7 @@ const CallArguments = struct {
         } else if (sig.optional_records.isSet(index)) {
             const record = try s.optionalRecordValue(ty.elem.record, arg, null);
             a.inputs[slot] = record.ptr;
-        } else if (sig.optional_pointers.isSet(index)) {
+        } else if (sig.optional_pointers.isSet(index) and !erased_record) {
             if (ty.passing.isSlice()) {
                 const seq = try s.optionalSliceValue(.{ .elem = ty.elem, .passing = ty.passing, .alignment = ty.alignment }, arg, depth + 1);
                 s.includeSequence(&a.local, arg, seq);

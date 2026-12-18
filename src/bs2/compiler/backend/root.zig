@@ -114,8 +114,10 @@ pub const Query = struct {
                 .gnux32, .muslx32, .x32 => false,
                 else => true,
             });
-            if (!pathIs(path.fields, &.{"link_libc"}) and !pathIs(path.fields, &.{"fuzz"}) and !pathIs(path.fields, &.{"strip_debug_info"})) return null;
-            return Comparison.boolean(path.start, false);
+            for ([_][]const u8{ "link_libc", "fuzz", "strip_debug_info", "single_threaded" }) |flag| {
+                if (pathIs(path.fields, &.{flag})) return Comparison.boolean(path.start, false);
+            }
+            return null;
         }
         const operand = readEnum(zir, q.subject, abi) orelse return null;
         if (q.kind == .method) {

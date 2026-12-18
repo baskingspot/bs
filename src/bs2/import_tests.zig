@@ -1158,6 +1158,23 @@ test "builtin.is_test follows the request even for a shared helper in unchanged 
     try helpers.checkSource(&s, source, "answer", 0);
 }
 
+test "single_threaded follows the builtin import through aliases, not its name" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const builtin = info;
+        \\export fn answer() u8 {
+        \\    if (builtin.single_threaded) return 17;
+        \\    return 42;
+        \\}
+    ;
+    const real = "const info = @import(\"builtin\");\n" ++ body;
+    const shadow = "const info = struct { pub const single_threaded = true; };\n" ++ body;
+    try helpers.checkSource(&s, real, "answer", 42);
+    try helpers.checkSource(&s, shadow, "answer", 17);
+    try helpers.checkSource(&s, real, "answer", 42);
+}
+
 test "platform guards follow a redirected import even when a user namespace has the same field" {
     var s = Session.init(gpa);
     defer s.deinit();

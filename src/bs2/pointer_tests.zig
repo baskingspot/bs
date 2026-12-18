@@ -1260,6 +1260,36 @@ test "opaque context cast observes the file record layout through a self alias" 
     try tests.checkFiles(&s, &files, "start", 12);
 }
 
+test "optional opaque context casts check the address and preserve access" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = @This();
+        \\n: usize,
+        \\fn bump(ctx: ?*anyopaque) void {
+        \\    const r: *R = @ptrCast(@alignCast(ctx));
+        \\    r.n += 7;
+        \\}
+        \\export fn start() usize { var r = R{ .n = 35 }; bump(&r); return r.n; }
+    , "start", 42);
+    try tests.checkSource(&s,
+        \\const R = struct { n: usize };
+        \\const H = struct { ctx: ?*anyopaque };
+        \\fn check(h: H) u8 { const r: *R = @ptrCast(@alignCast(h.ctx)); _ = r; return 8; }
+        \\export fn start() u8 { return check(.{ .ctx = null }); }
+    , "start", error.ReachedUnreachable);
+    const head =
+        \\const R = struct { n: usize };
+        \\fn check(ctx: ?*const anyopaque) u8 {
+    ;
+    const check = head ++ "const r: *const R = @ptrCast(@alignCast(ctx)); _ = r; return 8; }";
+    try tests.checkSource(&s, check ++ "export fn start() u8 { return check(null); }", "start", error.ReachedUnreachable);
+    // The model places the first byte-aligned allocation at address 1.
+    try tests.checkSource(&s, check ++ "export fn start() u8 { var n: u8 = 0; return check(&n); }", "start", error.ReachedUnreachable);
+    try tests.checkSource(&s, check ++ "export fn start() u8 { var n: usize = 0; return check(&n); }", "start", 8);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const r: *R = @ptrCast(@alignCast(ctx)); _ = r; return 8; } export fn start() u8 { return check(null); }", "start"));
+}
+
 test "opaque context casts check alignment even before a field load" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1275,6 +1305,23 @@ test "opaque context casts check alignment even before a field load" {
         \\export fn start() u8 { const x = Byte{ .n = 4 }; return check(&x); }
     ;
     try tests.checkSource(&s, source, "start", error.ReachedUnreachable);
+}
+
+test "opaque context cast preserves incomplete file identity and checks alignment" {
+    const source =
+        \\field: ?*u8 = null,
+        \\const R = @This();
+        \\fn pass(_: *R) u8 { return 37; }
+        \\fn check(ctx: ?*anyopaque) u8 {
+        \\    const r: *R = @ptrCast(@alignCast(ctx.?));
+        \\    return pass(r);
+        \\}
+        \\export fn start() u8 { const p: [*]u8 = @ptrFromInt(24); return check(p); }
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 37);
+    try tests.checkSource(&s, "n: usize align(16), " ++ source, "start", error.ReachedUnreachable);
 }
 
 test "opaque contexts preserve access and the lifetime of slice fields" {
@@ -1505,6 +1552,30 @@ test "a result slot lends the pointee with the field's current permissions" {
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "incomplete pointer field addresses retain identity and constness" {
+    const head =
+        \\const R = @import("state.zig");
+        \\const Ops = struct { edit: *const fn (*R) void = edit };
+        \\fn ops() Ops { return .{}; }
+        \\export fn start() u8 { const o = ops(); _ = o; return 37; }
+        \\fn take(p: *@import("inner.zig")) void { _ = p; }
+        \\fn edit(r: *R) void { take(&r.inner); read(r); }
+        \\fn read(p: *const R) void {
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "_ = @atomicLoad(u32, &p.id, .unordered); }" },
+        .{ .path = "state.zig", .bytes = "stamp: i96, inner: @import(\"inner.zig\"), id: Id, pub const Id = u32;" },
+        .{ .path = "inner.zig", .bytes = "n: i96," },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    testing.allocator.free(try s.compileFiles(&files, "start"));
+    inline for (.{ "take(&p.inner); }", "@atomicStore(u32, &p.id, 1, .unordered); }" }) |write| {
+        files[0].bytes = head ++ write;
+        try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    }
+}
+
 test "a nested address follows the stored pointer and edits the embedded record in place" {
     const handle = "stamp: i96, target: *@import(\"state.zig\"),";
     var files = [_]Session.Source{
@@ -1595,6 +1666,49 @@ test "generic qualified pointers follow the declaring alias and borrow the argum
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
     files[0].bytes = caller;
     try tests.checkFiles(&s, &files, "start", 43);
+}
+
+test "a method borrows the generated record embedded in an incomplete pointee" {
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const cells = @import("cell.zig");
+        \\const M = extern struct { pad: u32, state: cells.Cell(u32) };
+        \\fn change(m: *M) u32 { return m.state.swap(42); }
+        \\export fn start() u8 {
+        \\    const V = struct { f: *const fn (*M) u32 };
+        \\    const v: *const V = &.{ .f = change };
+        \\    _ = v;
+        \\    return 0;
+        \\}
+        },
+        .{ .path = "cell.zig", .bytes =
+        \\pub fn Cell(comptime T: type) type {
+        \\    return extern struct {
+        \\        raw: T,
+        \\        const Self = @This();
+        \\        pub fn swap(c: *Self, x: T) T {
+        \\            const old = c.raw;
+        \\            c.raw = x;
+        \\            return old;
+        \\        }
+        \\    };
+        \\}
+        },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.beginFiles(&files, "start");
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "root.zig:change", &mem);
+    const ptr = try mem.alloc(8, 4);
+    try mem.store(ptr, 4, 11);
+    try mem.store(ptr + 4, 4, 23);
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [64]u64 = undefined;
+    try testing.expectEqual(23, try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 16 }, &mem));
+    try testing.expectEqual(42, try mem.load(ptr + 4, 4));
+    try testing.expectEqual(11, try mem.load(ptr, 4));
 }
 
 test "default callback borrows an imported embedded receiver across layout edits" {
