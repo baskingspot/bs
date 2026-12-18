@@ -389,9 +389,10 @@ const Reader = struct {
         const value = if (exits) blk: {
             if (body.len == 0) return error.UnsupportedBody;
             const end = r.zir.instructions.get(@backingInt(body[body.len - 1]));
-            // An ordinary switch statement must run the whole prong before
-            // returning or trapping, including stores and loops.
-            if (!catching and (end.tag == .ret_node or end.tag == .ret_err_value or end.tag == .@"unreachable"))
+            // Run stores and loops before a terminal return. A bare return
+            // in a catch prong has no error payload to forward either.
+            const bare_return = end.tag == .ret_node and end.data.un_node.operand == .void_value;
+            if (bare_return or (!catching and (end.tag == .ret_node or end.tag == .ret_err_value or end.tag == .@"unreachable")))
                 return .{ .body = body, .result = body[body.len - 1].toRef(), .index = index, .terminal_statements = true, .forwarded_error = null };
             if (end.tag == .@"break" and r.mode == .catch_return) break :blk try r.result(body, .@"break");
             if (end.tag == .condbr and catching) {

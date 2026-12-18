@@ -8,6 +8,121 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory locals bind methods by specialization across imported member edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const Box = @import("box.zig").Box;
+        \\export fn start() u8 {
+        \\    var wide: Box(u32, 7) = .seed;
+        \\    const a: Box(u8, 11) = .seed;
+        \\    const b: Box(u8, 19) = .seed;
+        \\    wide.set(70001);
+        \\    if (wide.get() != 70008) return 1;
+        \\    return a.get() + b.get();
+        \\}
+    ;
+    const factory =
+        \\pub fn Box(comptime T: type, comptime n: u8) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        value: T,
+        \\        pub const seed: Self = .{ .value = 3 };
+        \\        pub fn get(self: *const Self) T { return self.value + n; }
+        \\        pub fn set(self: *Self, x: T) void { self.value =
+    ;
+    const end = "; } }; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "box.zig", .bytes = factory ++ " x" ++ end },
+    };
+    try tests.checkFiles(&s, &files, "start", 36);
+    files[1].bytes = factory ++ " x + 1" ++ end;
+    try tests.checkFiles(&s, &files, "start", 1);
+    files[0].bytes =
+        \\const Box = @import("box.zig").Box;
+        \\export fn start() u8 {
+        \\    const a: Box(u8, 11) = .seed;
+        \\    a.set(5);
+        \\    return a.get();
+        \\}
+    ;
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
+test "factory declaration literals give each variable its own initialized record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        items: []T,
+        \\        value: T,
+        \\        pub const seed: Self = .{ .items = &.{}, .value =
+    ;
+    const suffix =
+        \\ };
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var a: Box(u32) = .seed;
+        \\    const b: Box(u32) = .seed;
+        \\    const c: Box(u8) = .seed;
+        \\    a.value = 70001;
+        \\    if (a.value != 70001 or a.items.len != 0) return 1;
+        \\    if (b.value != c.value) return 2;
+        \\    return c.value;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "37" ++ suffix, "start", 37);
+    try tests.checkSource(&s, prefix ++ "53" ++ suffix, "start", 53);
+}
+
+test "imported factory literals retain captures, nested defaults and nominal type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Box = @import("box.zig").Box;
+        \\export fn start() u8 {
+        \\    const a: Box(7) = .first;
+        \\    const b: Box(19) = .first;
+        \\    if (a.value != 7 or b.value != 19) return 1;
+        \\    return a.meta.code;
+        \\}
+    ;
+    const factory =
+        \\const meta = @import("meta.zig");
+        \\pub fn Box(comptime n: u8) type {
+        \\    return struct {
+        \\        value: u8,
+        \\        meta: meta.Info,
+        \\        pub const first: @This() = .{ .value = n, .meta = .{} };
+        \\    };
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "box.zig", .bytes = factory },
+        .{ .path = "meta.zig", .bytes = "pub const Info = struct { code: u8 = 41 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 41);
+    files[2].bytes = "pub const Info = struct { code: u8 = 67 };";
+    try tests.checkFiles(&s, &files, "start", 67);
+    files[1].bytes =
+        \\const meta = @import("meta.zig");
+        \\pub fn Box(comptime n: u8) type {
+        \\    return struct {
+        \\        value: u8,
+        \\        meta: meta.Info,
+        \\        const Other = struct { value: u8, meta: meta.Info };
+        \\        pub const first: Other = .{ .value = n, .meta = .{} };
+        \\    };
+        \\}
+    ;
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
 test "try inside an aligned many pointer cast returns a borrowed typed slice" {
     const source =
         \\const A = enum(u6) {
@@ -1392,6 +1507,64 @@ test "private and imported callbacks with the same name keep distinct loop bodie
     }
 }
 
+test "forwarded factories keep the defining file and callback across edits" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\fn equal(a: []const u8, b: []const u8) bool { return a.len != b.len; }
+        \\export fn start() u8 {
+        \\    return lib.wrap(u8).get() + lib.withEql(u8, equal).get();
+        \\}
+    };
+    const lib =
+        \\pub inline fn wrap(comptime V: type) type { return withEql(V, equal); }
+        \\pub fn withEql(comptime V: type, comptime eql: fn (a: []const u8, b: []const u8) bool) type {
+        \\    return struct {
+        \\        pub fn get() V { return if (eql("a", "b")) 72 else 1; }
+        \\    };
+        \\}
+    ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const equal = "\nfn equal(a: []const u8, b: []const u8) bool { return a.len == b.len; }";
+    const different = "\nfn equal(a: []const u8, b: []const u8) bool { return a.len != b.len; }";
+    try tests.checkFiles(&s, &.{ root, .{ .path = "lib.zig", .bytes = lib ++ equal } }, "start", 73);
+    try tests.checkFiles(&s, &.{ root, .{ .path = "lib.zig", .bytes = lib ++ different } }, "start", 2);
+    try testing.expect(s.committed.?.reused > 0);
+    // Move both declarations to new ZIR indices without editing the caller.
+    try tests.checkFiles(&s, &.{ root, .{ .path = "lib.zig", .bytes = equal ++ "\n" ++ lib } }, "start", 73);
+    inline for (.{
+        "fn equal(_: []u8, _: []const u8) bool { return true; }",
+        "fn equal(_: []const u8, _: []const u16) bool { return true; }",
+        "fn equal(_: []const u8) bool { return true; }",
+        "fn equal(_: []const u8, _: []const u8) u8 { return 1; }",
+    }) |bad| try testing.expectError(error.TypeMismatch, s.compileFiles(&.{ root, .{ .path = "lib.zig", .bytes = lib ++ "\n" ++ bad } }, "start"));
+    try tests.checkFiles(&s, &.{ root, .{ .path = "lib.zig", .bytes = lib ++ equal } }, "start", 73);
+}
+
+test "forwarded and direct factory records agree only for the same callback" {
+    const source =
+        \\fn equal(a: []const u8, b: []const u8) bool { return a.len == b.len; }
+        \\fn other(a: []const u8, b: []const u8) bool { return a.len != b.len; }
+        \\fn wrap(comptime V: type) type { return withEql(V, equal); }
+        \\fn withEql(comptime V: type, comptime eql: fn ([]const u8, []const u8) bool) type {
+        \\    return struct {
+        \\        n: V,
+        \\        const Self = @This();
+        \\        pub fn init() Self { return .{ .n = if (eql("a", "b")) 73 else 1 }; }
+        \\    };
+        \\}
+        \\export fn start() u8 { const x: wrap(u8) = withEql(u8,
+    ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s, source ++ "equal).init(); return x.n; }", "start", 73);
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ "other).init(); return x.n; }", "start"));
+}
+
 test "a factory captures a returned comparator and replays optional comptime edits" {
     const root: Session.Source = .{ .path = "root.zig", .bytes =
         \\const lib = @import("lib.zig");
@@ -1765,6 +1938,44 @@ test "inline tuples preserve scalar types and static indices across forwarding" 
     try testing.expectEqual(8, try job.input.execute(&.{44}, &.{}, scratch, 16));
 }
 
+test "nested comptime tuples keep mixed fields and row boundaries across edits" {
+    const prefix =
+        \\fn select(rows: anytype, key: u8) u8 {
+        \\    if (rows.len != 3 or rows[2].len != 0) return 2;
+        \\    if (!rows[0][2] or rows[1][2]) return 4;
+        \\    if (@sizeOf(rows[0][3]) != 2 or @sizeOf(rows[1][3]) != 4) return 5;
+        \\    if (rows[0][0][0] == key) return rows[0][1];
+        \\    if (rows[1][0][0] == key) return rows[1][1];
+        \\    return 0;
+        \\}
+        \\fn pass(comptime rows: anytype, key: u8) u8 { return select(rows, key); }
+        \\fn run(key: u8) u8 {
+        \\    return pass(.{ .{ "a", @as(u8, 86), true, u16 },
+    ;
+    const suffix =
+        \\        .{} }, key);
+        \\}
+        \\export fn start() u8 { return run('a') - run('b'); }
+    ;
+    try checkRevisions(&.{
+        .{ prefix ++ ".{ \"b\", 13, false, u32 }," ++ suffix, 73, 2, 0 },
+        .{ prefix ++ ".{ \"c\", 13, false, u32 }," ++ suffix, 86, 2, 1 },
+        .{ prefix ++ ".{ \"b\", 16, false, u32 }," ++ suffix, 70, 2, 1 },
+    });
+}
+
+test "nested tuple arguments check unused runtime fields and inner bounds" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const caller =
+        \\fn use(x: u8) u8 { return read(.{ .{ "k", 76 }, .{ "v", x } }); }
+        \\export fn start() u8 { return use(3); }
+    ;
+    try tests.checkSource(&s, "fn read(rows: anytype) u8 { return rows[0][1] - rows[1][1]; }\n" ++ caller, "start", 73);
+    try testing.expectError(error.RuntimeArgument, s.compile("fn read(comptime rows: anytype) u8 { return rows[0][1]; }\n" ++ caller, "start"));
+    try testing.expectError(error.IndexOutOfBounds, s.compile("fn read(rows: anytype) u8 { return rows[0][2]; }\n" ++ caller, "start"));
+}
+
 test "private tuples forward runtime slots and specialize by shape, type and literal" {
     const body =
         \\fn pick(a: i32, xs: anytype, b: i32) i32 {
@@ -2060,6 +2271,47 @@ test "reflected tuple slices alias the same bytes" {
     }});
 }
 
+test "array pointer reflection preserves extent, sentinel and mutability through generic calls" {
+    var session = Session.init(testing.allocator);
+    defer session.deinit();
+    const source =
+        \\fn kind(v: anytype) u8 {
+        \\    const T = @TypeOf(v);
+        \\    switch (@typeInfo(T)) {
+        \\        .pointer => |info| switch (info.size) {
+        \\            .one => return if (info.attrs.@"const") 1 else 2,
+        \\            .slice => return 3,
+        \\            else => return 4,
+        \\        },
+        \\        else => return 5,
+        \\    }
+        \\}
+        \\fn same(a: anytype, b: anytype) bool { return @TypeOf(a) == @TypeOf(b); }
+        \\export fn start() u8 {
+        \\    const slice: []const u8 = "az";
+        \\    var data: [2]u8 = .{ 1, 2 };
+        \\    const fixed: [2]u8 = .{ 3, 4 };
+        \\    if (!same("az", "bc") or same("az", "abc") or same("az", slice)) return 98;
+        \\    if (same("az", &fixed) or same(&fixed, &data)) return 99;
+        \\    if (@typeInfo(@TypeOf("az")).pointer.size != .one) return 100;
+        \\    return kind("az") * 100 + kind(&data) * 10 + kind(slice);
+        \\}
+    ;
+    try tests.checkSource(&session, source, "start", 123);
+}
+
+test "literal tuple names select logical fields when repacking generic arguments" {
+    const body =
+        \\fn combine(xs: anytype) usize { return xs[0] + xs[1].len + xs[2]; }
+        \\fn reorder(xs: anytype) usize {
+        \\    return combine(.{ @field(xs, "10"), xs.@"1", @field(xs, "0") });
+        \\}
+        \\fn run(n: usize, s: []const u8) usize { return reorder(.{ n, s, 2, 3, 4, 5, 6, 7, 8, 9, 31 }); }
+        \\export fn start() usize { return run(8, "abc"); }
+    ;
+    try checkRevisions(&.{.{ body, 42, 4, 0 }});
+}
+
 test "tuple reads require static in-range indices" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -2070,6 +2322,9 @@ test "tuple reads require static in-range indices" {
     const call = "fn index() usize { return 1; } export fn start() u8 { return pick(.{ 7, 9 }, index()); }";
     try testing.expectError(error.RuntimeArgument, session.compile("inline " ++ body ++ call, "start"));
     try testing.expectError(error.RuntimeArgument, session.compile(body ++ call, "start"));
+    const pair = "export fn start() u8 { return pick(.{7,9}); }";
+    try testing.expectError(error.MissingMember, session.compile("fn pick(xs: anytype) u8 { return @field(xs, \"01\"); }" ++ pair, "start"));
+    try testing.expectError(error.IndexOutOfBounds, session.compile("fn pick(xs: anytype) u8 { return xs.@\"2\"; }" ++ pair, "start"));
     try testing.expectError(error.RuntimeArgument, session.compile(
         \\fn pick(xs: anytype, i: usize) u8 {
         \\    const names = @typeInfo(@TypeOf(xs)).@"struct".field_names;
@@ -3309,6 +3564,23 @@ test "forwarded type arguments and unsupported generic work" {
     try checkRevisions(&.{.{ "fn f(x: anytype) @TypeOf(x) { return x; } export fn start() u8 { return f(3); }", 3, 1, 0 }});
     try testing.expectError(error.ArgumentOutOfRange, session.compile(id ++
         "export fn start() u8 { return id(u8, 256); }", "start"));
+}
+
+test "a root comptime_int call follows edits to the selected architecture arm" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const head =
+        \\const platform = @import("std");
+        \\const size: comptime_int = choose(@import("builtin").cpu);
+        \\export fn answer() u8 { return size + 1; }
+        \\fn choose(c: platform.Target.Cpu) u16 {
+        \\    return switch (c.arch) { .arm, .x86_64 =>
+    ;
+    const tail = ", else => @compileError(\"wrong arm\") }; }";
+    try tests.checkSource(&s, head ++ "41" ++ tail, "answer", 42);
+    try tests.checkSource(&s, head ++ "56" ++ tail, "answer", 57);
 }
 
 test "a CPU change refolds vector lengths even without a source edit" {

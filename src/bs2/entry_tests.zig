@@ -403,6 +403,36 @@ test "Minimal borrows a null-terminated environment independently of argv" {
     try testing.expectError(error.OutOfBounds, job.input.executeMemory(&.{ 0, 3, env, 2 }, &.{}, &scratch, 32, &mem, &.{}));
 }
 
+test "for captures optional environment entries but excludes the null sentinel" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try supplyMain(&s,
+        \\pub fn main(ctx: @import("std").process.Init.Minimal) u8 {
+        \\    const env = ctx.environ.block.slice;
+        \\    var h: u8 = 0;
+        \\    for (env) |opt| {
+        \\        const entry = opt orelse return 99;
+        \\        h = h *% 3 +% entry[2];
+        \\    }
+        \\    return h;
+        \\}
+    , "pub const Init = struct { pub const Minimal = struct {}; };");
+    var worker = std.heap.ArenaAllocator.init(gpa);
+    defer worker.deinit();
+    const job = (try s.next(worker.allocator())).?;
+    var scratch: [128]u64 = undefined;
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const env = try mem.alloc(24, 8);
+    try mem.store(env, 8, try mem.input("A=1\x00", 1));
+    try mem.store(env + 8, 8, try mem.input("B=2\x00", 1));
+    try mem.store(env + 16, 8, 0);
+    try testing.expectEqual('1' * 3 + '2', try job.input.executeMemory(&.{ 0, 0, env, 2 }, &.{}, &scratch, 32, &mem, &.{}));
+    try testing.expectEqual(0, try job.input.executeMemory(&.{ 0, 0, env + 16, 0 }, &.{}, &scratch, 32, &mem, &.{}));
+    try mem.store(env + 8, 8, 0);
+    try testing.expectEqual(99, try job.input.executeMemory(&.{ 0, 0, env, 2 }, &.{}, &scratch, 32, &mem, &.{}));
+}
+
 test "main edits change startup without changing the status of other entries" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

@@ -408,6 +408,7 @@ test "lazy builtin conditions replay in the declaring namespace" {
     defer s.deinit();
     for ([_]struct { [:0]const u8, u8, usize }{
         .{ flags ++ "const platform = builtin;", 42, 0 },
+        .{ "pub const enabled = @import(\"builtin\").mode.runtimeSafety();", 42, 1 },
         .{ flags ++ "const platform = @import(\"other.zig\");", 7, 0 },
         .{ "pub const enabled = @import(\"builtin\").mode != .debug and @import(\"missing.zig\").flag;", 7, 1 },
         .{ "pub const enabled = .stage2_x86_64 == @import(\"builtin\").zig_backend or @compileError(\"dead\");", 42, 0 },
@@ -832,9 +833,12 @@ test "unsupported scalar declarations point to the rejected part across moves an
     inline for (.{ alias, "const pad = 1;\n\n" ++ alias }, .{ 2, 4 }) |prefix, line| {
         const good: Session.Source = .{ .path = "lib.zig", .bytes = prefix ++ "const n: u8 = 42;" };
         try tests.checkFiles(&s, &.{ root, good }, "main", 42);
+        const call: Session.Source = .{ .path = "lib.zig", .bytes = prefix ++ "const n: u8 = get(43); fn get(x: u8) u8 { return x; }" };
+        try tests.checkFiles(&s, &.{ root, call }, "main", 43);
+        try tests.checkFiles(&s, &.{ root, good }, "main", 42);
         inline for (.{
             .{ "const n: ?[3][]const u8 = undefined;", "?[3][]const u8", 10 },
-            .{ "const n: u8 = get(42); fn get(x: u8) u8 { return x; }", "get(42)", 18 },
+            .{ "const n: u8 = @min(42, 43);", "@min(42, 43)", 15 },
             .{ "const n = switch (@min(1, 2)) {\n 0 => 1,\n else => 2,\n};", "switch", 11 },
         }) |case| {
             const source = prefix ++ case[0];

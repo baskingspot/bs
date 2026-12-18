@@ -1,4 +1,5 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const testing = std.testing;
 
 const mapLeaf = @import("numeric_tests.zig").mapLeaf;
@@ -14,7 +15,9 @@ test "both overflow fields agree with wide arithmetic and native Zig Debug" {
 }
 
 fn checkPairs(comptime T: type, comptime op: Operation) !void {
-    var s = Session.init(testing.allocator);
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
     defer s.deinit();
     const Abi = @Int(@typeInfo(T).int.signedness, @sizeOf(T) * 8);
     const Raw = @Int(.unsigned, @bitSizeOf(Abi));
@@ -28,7 +31,7 @@ fn checkPairs(comptime T: type, comptime op: Operation) !void {
         \\}}
         \\export fn start() {0s} {{ return f(0,0,0); }}
     , .{ @typeName(Abi), @tagName(op), @typeName(T) }), "start");
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(heap.allocator());
     defer arena.deinit();
     const job = (try s.next(arena.allocator())).?;
     const scratch = try arena.allocator().alloc(u64, job.input.values.len);
@@ -114,6 +117,24 @@ test "mutable overflow fields retain independent wrapped and flag values" {
         \\    return pair[0] + pair[1];
         \\}
         \\export fn start() u8 { return mask(252) + mask(18); }
+    , "start", 42);
+}
+
+test "destructured addition returns the largest usize and errors one past it" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn checked(a: usize, b: usize) error{Full}!usize {
+        \\    const n, const carry = @addWithOverflow(a, b);
+        \\    if (carry != 0) return error.Full;
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    const n = checked(18446744073709551608, 7) catch return 1;
+        \\    if (n != 18446744073709551615) return 2;
+        \\    _ = checked(n, 1) catch return 42;
+        \\    return 3;
+        \\}
     , "start", 42);
 }
 

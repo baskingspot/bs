@@ -208,10 +208,7 @@ pub const Decl = struct {
                 .integer => |int| try name.writer.print("vi{d}:{d}", .{ @backingInt(int), v.bits }),
             },
             .inferred => |ty| try writeScalar(&name.writer, ty),
-            .inferred_array => |array| {
-                try name.writer.print("A{d}:{d}:{?d}:{d}:", .{ @backingInt(array.mode), array.ty.len, array.sentinel, if (array.alignment) |a| a.toByteUnits() else 0 });
-                try writeScalar(&name.writer, array.ty.elem);
-            },
+            .inferred_array => |array| try writeArray(&name.writer, array),
             .inferred_record => |record| {
                 const prefix = record.local().?.local_prefix.?;
                 try name.writer.print("R{d}:{s}", .{ prefix.len, prefix });
@@ -222,12 +219,18 @@ pub const Decl = struct {
         d.instance = args;
     }
 
+    fn writeArray(writer: *Io.Writer, array: Program.ArrayInfo) !void {
+        try writer.print("A{d}:{d}:{?d}:{d}:", .{ @backingInt(array.mode), array.ty.len, array.sentinel, if (array.alignment) |a| a.toByteUnits() else 0 });
+        try writeScalar(writer, array.ty.elem);
+    }
+
     fn writeType(writer: *Io.Writer, ty: Program.TypeValue) !void {
         if (ty == .vector) try writer.print("V{d}:", .{ty.vector.len});
         switch (if (ty == .vector) ty.vector.lane.child() else ty) {
             .ref => |ref| try writer.print("t{d}", .{@backingInt(ref)}),
             .small => |int| try writer.print("p{d}", .{@backingInt(int)}),
             .layout_int => |int| try writer.print("I{d}", .{@backingInt(int)}),
+            .array_pointer => |array| try writeArray(writer, array),
             .pointer => |ptr| try writer.print("P{d}:{d}:{d}", .{ @backingInt(ptr.passing()), if (ptr.attrs.alignment) |a| a.toByteUnits() else 0, @backingInt(ptr.child) }),
             .optional_comptime_int => try writer.writeByte('?'),
             .vector => unreachable,
@@ -265,7 +268,7 @@ const Function = struct {
     file: *const File,
     index: usize,
     member: ?struct { owner: Inst.Index, index: Inst.Index, factory: ?Program.Factory },
-    receiver: ?struct { literal: Inst.Index, path: []const []const u8 } = null,
+    receiver: ?struct { initializer: Inst.Index, path: []const []const u8 } = null,
 };
 
 /// One step in evaluation order. Names borrow the current file's ZIR.
@@ -391,24 +394,30 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, projection, alias
                 }
             }
             if (decl.kind != .@"const") return error.ExpectedNamespace;
-            if (decl.type_body != null) {
+            const direct_method = kind == .call and rest + 1 == fields.len and decl.linkage == .normal;
+            if (decl.type_body != null and !direct_method) {
                 if (kind == .projection and rest + 1 == fields.len and decl.linkage == .normal)
                     return .{ .file = file, .decl = decl, .index = null, .field = fields[rest] };
                 return error.ExpectedNamespace;
             }
             const body = try files.selectedBody(p, decl.value_body orelse return error.ExpectedNamespace);
             const ref = try p.result(body);
-            if (kind == .call and rest < fields.len and decl.linkage == .normal) {
-                if (ref.toIndex()) |i| if (p.tag(i) == .struct_init) {
-                    _ = try p.scalarResult(body, ref);
+            const factory = if (direct_method and decl.type_body == null) try p.factory(scratch, body, files.abi) else null;
+            if (kind == .call and rest < fields.len and decl.linkage == .normal and factory == null) {
+                const value = if (decl.type_body != null) try p.scalarResult(body, ref) else ref;
+                if (value.toIndex()) |i| if ((decl.type_body == null and p.tag(i) == .struct_init) or
+                    (direct_method and (p.tag(i) == .call or p.tag(i) == .field_call)))
+                {
+                    if (decl.type_body == null) _ = try p.scalarResult(body, ref);
                     return .{
                         .file = file,
                         .index = index,
                         .member = null,
-                        .receiver = .{ .literal = i, .path = try scratch.dupe([]const u8, fields[rest..]) },
+                        .receiver = .{ .initializer = i, .path = try scratch.dupe([]const u8, fields[rest..]) },
                     };
                 };
             }
+            if (decl.type_body != null) return error.ExpectedNamespace;
             if (decl.linkage == .normal and body.len == 2 and ref == body[0].toRef() and
                 p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .this)
             {
@@ -444,7 +453,6 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, projection, alias
                 }
             }
             if (kind == .scalar or kind == .projection or (kind == .call and rest + 1 == fields.len)) {
-                const factory = if (kind == .call and decl.linkage == .normal) try p.factory(scratch, body, files.abi) else null;
                 const owner = if (factory) |f| f.owner else if (body.len == 2 and ref == body[0].toRef()) blk: {
                     if (kind == .call and p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .enum_decl) break :blk body[0];
                     if (kind != .call and p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .union_decl) break :blk body[0];

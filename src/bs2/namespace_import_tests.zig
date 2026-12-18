@@ -99,6 +99,92 @@ test "fallible factory pointers preserve stride and borrows through forwarding a
     try testing.expectError(error.UnsupportedBody, s.begin(local ++ "const p = try tmp.get(fail); return p;" ++ tail, "start"));
 }
 
+test "fallible factory slices preserve the captured element and error path" {
+    const source =
+        \\const Pool = struct { const Error = error{Full}; };
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Slice = []T;
+        \\        items: Slice,
+        \\        fn init(buf: Slice) Self { return .{ .items = buf }; }
+        \\        fn tail(self: *Self, index: usize) Pool.Error![]T {
+        \\            if (index >= self.items.len) return error.Full;
+        \\            return self.items[index..];
+        \\        }
+        \\        fn put(self: *Self, index: usize, value: T) Pool.Error!void {
+        \\            const rest = try self.tail(index);
+        \\            rest[0] = value;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [_]u8{ 3, 5, 7 };
+        \\    var b = [_]u32{ 11, 13 };
+        \\    var x = List(u8).init(&a);
+        \\    var y = List(u32).init(&b);
+        \\    x.put(2, 23) catch return 1;
+        \\    y.put(1, 70001) catch return 2;
+        \\    if (a[0] != 3 or a[1] != 5 or a[2] != 23) return 3;
+        \\    if (b[0] != 11 or b[1] != 70001) return 4;
+        \\    y.put(2, 42) catch return 0;
+        \\    return 5;
+        \\}
+    ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 0);
+}
+
+test "fallible slice transfer snapshots the descriptor before resetting the receiver" {
+    const head =
+        \\const Pool = struct { const Failure = error{Busy}; };
+        \\fn Bag(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const View = []T;
+        \\        items: View,
+        \\        capacity: usize,
+        \\        const vacant: Self = .{ .items = &.{}, .capacity = 0 };
+        \\        fn init(buf: View) Self { return .{ .items = buf, .capacity = buf.len }; }
+        \\        fn take(self: *Self, fail: bool) Pool.Failure!View {
+        \\            if (fail) return error.Busy;
+        \\            const old = self.items;
+        \\            self.* = .vacant;
+        \\            return old;
+        \\        }
+        \\        fn forward(self: *Self, fail: bool) Pool.Failure![]T {
+    ;
+    const tail =
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var x: Bag(u8) = .vacant;
+        \\    const empty = x.take(false) catch return 1;
+        \\    if (empty.len != 0) return 2;
+        \\    var b = [_]u32{ 11, 13 };
+        \\    var y = Bag(u32).init(&b);
+        \\    const v = y.forward(false) catch return 3;
+        \\    if (v.len != 2 or y.items.len != 0 or y.capacity != 0) return 4;
+        \\    v[1] = 70001;
+        \\    if (b[0] != 11 or b[1] != 70001) return 5;
+        \\    const unexpected = y.forward(true) catch return 0;
+        \\    return @intCast(unexpected.len + 6);
+        \\}
+    ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "return try self.take(fail);" ++ tail, "start", 0);
+    const local = head ++ "var buf = [_]T{ self.items[0] }; var tmp = Self.init(&buf);";
+    try testing.expectError(error.UnsupportedBody, s.begin(local ++ "return tmp.take(fail);" ++ tail, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(local ++ "return try tmp.take(fail);" ++ tail, "start"));
+}
+
 test "optional enum factory arguments distinguish aliases and direct method calls" {
     const source =
         \\const Mode = enum { a, b };

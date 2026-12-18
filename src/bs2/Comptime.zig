@@ -32,6 +32,7 @@ symbols: Allocator,
 queries: std.ArrayList(Files.Decl),
 overflow_sites: std.ArrayList(Sema.OverflowSite),
 depth: usize,
+active_receivers: [8]?*const Inst.Data = undefined,
 remaining: usize,
 quota: u32,
 branches_left: u32,
@@ -132,12 +133,20 @@ pub const Outputs = struct {
     receiver: ?struct { ptr: ir.Ref, state: *RecordOutput } = null,
 };
 
-pub const Initializer = struct { ty: *const Program.Record, local: bool };
+pub const Initializer = struct { ty: ?*const Program.Record, local: bool };
 
 pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Index, initializer: ?Initializer) anyerror!Value {
     // Nested explicit expressions recurse through Sema. Ordinary recursion
     // uses the interpreter's bounded frame stack instead of the host stack.
-    if (ctx.depth == 8) return error.DepthExceeded;
+    if (ctx.depth == ctx.active_receivers.len) return error.DepthExceeded;
+    // Only file constants have one value across all invocations. A local
+    // initializer may legitimately run again with different arguments.
+    const receiver = if (initializer != null and !initializer.?.local)
+        &owner.file.program.zir.instructions.items(.data)[@backingInt(root)]
+    else
+        null;
+    if (receiver != null and std.mem.findScalar(?*const Inst.Data, ctx.active_receivers[0..ctx.depth], receiver) != null) return error.DependencyLoop;
+    ctx.active_receivers[ctx.depth] = receiver;
     ctx.depth += 1;
     defer ctx.depth -= 1;
     const mark = ctx.overflow_sites.items.len;
@@ -252,10 +261,10 @@ const Graph = struct {
         ctx.remaining -= 1;
         var sema = Sema.init(a, a, parent.files, owner, ctx);
         const body = (switch (request) {
-            .wrapper => |w| if (w.initializer) |init_record| blk: {
-                g.outputs.result = .{ .record = init_record.ty };
-                break :blk sema.wrapRecord(if (init_record.local) parent else null, w.root, init_record.ty);
-            } else sema.wrapComptime(parent, w.root, &g.outputs),
+            .wrapper => |w| if (w.initializer) |init_record|
+                sema.wrapRecord(if (init_record.local) parent else null, w.root, init_record.ty, &g.outputs)
+            else
+                sema.wrapComptime(parent, w.root, &g.outputs),
             .arguments => |words| sema.analyze(words),
         }) catch |err| {
             // Locations and diagnostic names borrow the revision's source.

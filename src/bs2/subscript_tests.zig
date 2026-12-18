@@ -558,6 +558,51 @@ test "explicit array elements give checked and truncating casts their width" {
     try run(&s, prefix ++ "256, 263); }", .{ .signal = .ILL });
 }
 
+test "aligned local arrays keep their address, stride and sentinel across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "export fn main() u8 { var a: [3:0]u8 align(";
+    const body =
+        \\) = .{ 11, 22, 33 };
+        \\    const xs: [:0]u8 = &a;
+        \\    const tail: []u8 = a[1..3];
+        \\    if (@intFromPtr(xs.ptr) % 16 != 0) return 1;
+        \\    if (@intFromPtr(tail.ptr) != @intFromPtr(&a) + 1) return 2;
+        \\    if (xs.len != 3 or tail.len != 2 or xs[3] != 0) return 3;
+        \\    tail[1] = 42;
+        \\    return a[2];
+        \\}
+    ;
+    try run(&s, head ++ "16" ++ body, .{ .exited = 42 });
+    const borrow = ") = .{ 11, 22, 33 }; const xs: []align(8) u8 = &a; return xs[1]; }";
+    try run(&s, head ++ "8" ++ borrow, .{ .exited = 22 });
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "4" ++ borrow, "main"));
+    try testing.expectError(error.OutOfRange, s.begin(head ++ "3" ++ body, "main"));
+    try testing.expectError(error.IndexOutOfBounds, s.begin(head ++ "4) = .{ 1, 2, 3 }; a[4] = 1; return 0; }", "main"));
+    try run(&s, "export fn main() u8 { var a align(8) = [_]u8{1,2,3}; const xs: []align(8) u8 = &a; xs[0] = 42; return a[0]; }", .{ .exited = 42 });
+}
+
+test "aligned storage charges padding and the sentinel but no trailing padding" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ 4, 16, 2 }) |alignment| {
+        try s.begin("export fn main() usize { var a: [2:0]u8 align(" ++ std.fmt.comptimePrint("{d}", .{alignment}) ++ ") = .{ 1, 2 }; return @intFromPtr(&a) + a[2]; }", "main");
+        var worker = std.heap.ArenaAllocator.init(gpa);
+        defer worker.deinit();
+        const job = (try s.next(worker.allocator())).?;
+        const scratch = try worker.allocator().alloc(u64, job.input.values.len);
+        // Address 1 is occupied. The next aligned address is alignment.
+        var cells: [alignment + 2]memory.Cell = undefined;
+        var short = memory.Memory.init(cells[0 .. cells.len - 1]);
+        _ = try short.alloc(1, 1);
+        try testing.expectError(error.Exhausted, job.input.executeMemory(&.{}, &.{}, scratch, 1, &short, &.{}));
+        var mem = memory.Memory.init(&cells);
+        _ = try mem.alloc(1, 1);
+        try testing.expectEqual(alignment, try job.input.executeMemory(&.{}, &.{}, scratch, 1, &mem, &.{}));
+        s.cancel();
+    }
+}
+
 test "local sentinel is populated after runtime elements and writable at len" {
     var s = Session.init(gpa);
     defer s.deinit();

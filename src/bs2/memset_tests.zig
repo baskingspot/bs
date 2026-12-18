@@ -8,6 +8,28 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "discarding a record through its receiver invalidates exactly that record" {
+    const prefix =
+        \\const Item = struct { value: u32, tail: u8 };
+        \\fn discard(p: *Item) void { p.* = undefined; }
+        \\fn run() u8 {
+        \\    var x = Item{ .value = 100, .tail = 2 };
+        \\    const y = Item{ .value = 5, .tail = 31 };
+        \\    discard(&x);
+        \\    x.value = 6;
+    ;
+    const end = "return @intCast(x.value + y.value + y.tail); } export fn start() u8 { return run(); }";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, prefix ++ end, "start", 42);
+    try testing.expectError(error.Uninitialized, s.begin(prefix ++ "return x.tail + y.tail; } export fn start() u8 { return comptime run(); }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const Item = struct { value: u32 };
+        \\fn discard(p: *const Item) void { p.* = undefined; }
+        \\export fn start() u8 { const x = Item{ .value = 7 }; discard(&x); return 0; }
+    , "start"));
+}
+
 test "undefined element stores preserve the old value and poison only the checked element" {
     var s = Session.init(gpa);
     defer s.deinit();

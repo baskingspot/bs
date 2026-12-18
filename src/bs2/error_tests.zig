@@ -9,6 +9,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "catch switch runs stores before a bare return only on failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = error{Full};
+        \\fn attempt(n: u8) E!void { if (n == 0) return error.Full; }
+        \\fn update(p: *u8, n: u8) void {
+        \\    attempt(n) catch |e| switch (e) {
+        \\        error.Full => { p.* = 4; return; },
+        \\    };
+        \\    p.* = 2;
+        \\}
+        \\export fn start() u8 {
+        \\    var x: u8 = 0;
+        \\    update(&x, 0);
+        \\    const first = x;
+        \\    update(&x, 1);
+        \\    return first * 10 + x;
+        \\}
+    , "start", 42);
+}
+
 test "return orelse unwinds only the selected path and forwards captured errors" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -74,7 +96,7 @@ test "projected optional error fields rebind imported members across edits" {
         \\    const n = read(r) catch |err| return if (err == error.Busy) 17 else 1;
         \\    return @intCast(n);
         \\}
-        \\fn read(r: *R) R.Failure!u64 {
+        \\inline fn read(r: *R) R.Failure!u64 {
         \\    if (r.saved) |err| return err;
         \\    return 42;
         \\}
@@ -943,6 +965,29 @@ test "void error calls run once and only the selected exit writes" {
         \\    return n;
         \\}
     , "main", 74);
+}
+
+test "named catch rejoins after a short-circuiting declared error call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn probe(x: u8) error{Busy,Full}!bool {
+        \\    if (x == 1) return error.Busy;
+        \\    return error.Full;
+        \\}
+        \\noinline fn grow(x: u8) error{Busy,Full}!void {
+        \\    if (x == 0 or (try probe(x))) return;
+        \\}
+        \\fn check(x: u8) u8 {
+        \\    var failed = false;
+        \\    grow(x) catch |err| {
+        \\        if (err != error.Full) return 3;
+        \\        failed = true;
+        \\    };
+        \\    return if (failed) 2 else 1;
+        \\}
+        \\export fn main() u8 { return check(0) * 100 + check(1) * 10 + check(2); }
+    , "main", 132);
 }
 
 test "statement catch checks the error and the call's writes across edits" {

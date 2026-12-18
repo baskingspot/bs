@@ -21,6 +21,79 @@ test "comptime overflow after a nested call reports the logical operands' result
     }
 }
 
+test "file record calls freeze the constructor result and rebind after failed edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Pair = struct {
+        \\    a: u8, b: u8,
+        \\    fn init(n: u8) Pair { return .{ .a = n, .b = n + (
+    ;
+    const middle =
+        \\) }; }
+        \\    fn get(self: Pair) u8 { return self.a + self.b; }
+        \\};
+        \\fn make(n: u8) Pair { return Pair.init(n); }
+        \\const first = Pair.init(
+    ;
+    const tail =
+        \\);
+        \\const second: Pair = make(first.get());
+        \\export fn start() u8 { return second.get() + first.get(); }
+    ;
+    const base = head ++ "1" ++ middle;
+    // Each pair sums n and n + step. The second starts at the first sum,
+    // so the two method calls return 6n + 4step in total.
+    inline for (.{ 3, 11, 11, 0 }, .{ 1, 1, 3, 1 }, 0..) |n, step, i| {
+        const source = head ++ std.fmt.comptimePrint("{d}", .{step}) ++ middle ++ std.fmt.comptimePrint("{d}", .{n}) ++ tail;
+        try tests.checkSource(&s, source, "start", 6 * n + 4 * step);
+        try testing.expectEqual(@as(usize, @intFromBool(i != 0)), s.committed.?.reused);
+        if (i == 0) try testing.expectError(error.DependencyLoop, s.begin(base ++ "second.get()" ++ tail, "start"));
+        if (i == 2) try testing.expectError(error.Overflow, s.begin(base ++ "255" ++ tail, "start"));
+    }
+}
+
+test "file receiver follows a replaced imported constructor across rollback" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const item = @import("lib.zig").make(7);
+        \\fn stable() u8 { return 3; }
+        \\export fn start() u8 { return stable() + item.get(); }
+    };
+    const types =
+        \\const A = struct { n: u8, pub fn get(self: A) u8 { return self.n; } };
+        \\const B = struct { pad: u8, n: u8, pub fn get(self: B) u8 { return self.n * 2; } };
+    ;
+    const make = "pub fn make(x: u8) A { return .{ .n = x + ";
+    const a = types ++ make ++ "1 }; }";
+    const changed = types ++ make ++ "5 }; }";
+    const b = types ++ "pub fn make(x: u8) B { return .{ .pad = 99, .n = x }; }";
+    var files = [_]Session.Source{ root, .{ .path = "lib.zig", .bytes = a } };
+    try tests.checkFiles(&s, &files, "start", 11);
+    try testing.expectEqual(0, s.committed.?.reused);
+
+    var fresh = Session.init(gpa);
+    defer fresh.deinit();
+    files[1].bytes = types;
+    for ([_]*Session{ &s, &fresh }) |session| {
+        try testing.expectError(error.MissingFile, session.beginFiles(&.{root}, "start"));
+        try testing.expectError(error.UnknownFunction, session.beginFiles(&files, "start"));
+    }
+    try testing.expectEqualDeep(fresh.diagnostic, s.diagnostic);
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("make", d.reason.lookup.name);
+    try testing.expectEqual(1, d.location.line);
+    try testing.expectEqual(33, d.location.column);
+
+    // A body edit keeps both helpers. A type change keeps only stable.
+    inline for (.{ changed, b, a, a }, .{ 15, 17, 11, 11 }, .{ 2, 1, 1, 3 }) |lib, expected, reused| {
+        files[1].bytes = lib;
+        try tests.checkFiles(&s, &files, "start", expected);
+        try testing.expectEqual(@as(usize, reused), s.committed.?.reused);
+    }
+}
+
 test "comptime diagnostics read the caught error or byte only on the failing path" {
     var s = Session.init(gpa);
     defer s.deinit();

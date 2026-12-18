@@ -193,6 +193,9 @@ pub fn build(b: *std.Build) void {
     const assignment_join = domains.add("compiler/assignment_join");
     assignment_join.addImport("ir", ir);
     bs2.addImport("assignment_join", assignment_join);
+    const call_borrow = domains.add("compiler/call_borrow");
+    call_borrow.addImport("ir", ir);
+    bs2.addImport("call_borrow", call_borrow);
     _ = domains.add("codegen/aarch64");
     const copies = domains.add("codegen/parallel_copies");
     copies.addImport("ir", ir);

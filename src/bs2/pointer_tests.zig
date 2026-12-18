@@ -30,6 +30,68 @@ test "integer array pointers retain address and length on slice return" {
     }) |case| try tests.checkSource(&s, source ++ "const x = view([]u16, " ++ case[0] ++ ") catch return 3; return @intCast(@intFromPtr(x.ptr) + x.len); }", "start", case[1]);
 }
 
+test "method calls through a bound address preserve receiver access and borrow ownership" {
+    const prefix =
+        \\const View = struct {
+        \\    items: []u8,
+        \\    fn set(v: *View, x: []u8) void { v.items = x; }
+        \\    fn read(v: *const View) u8 { return v.items[0]; }
+        \\};
+        \\fn change(input: []u8) []u8 {
+        \\    var buf = [_]u8{ 31, 9 };
+        \\    var v = View{ .items = input };
+        \\    const p = &v;
+        \\    const saved = v.items;
+    ;
+    const suffix =
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [_]u8{ 7 };
+        \\    return change(&a)[0];
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const set = prefix ++ "p.set(&buf);";
+    try tests.checkSource(&s, set ++ "saved[0] += p.read() + v.items[1]; return saved;" ++ suffix, "start", 47);
+    try testing.expectError(error.UnsupportedBody, s.begin(set ++ "if (saved.len == 0) return input; return v.items;" ++ suffix, "start"));
+    const read_only = set ++ "saved[0] += get(p); return saved;" ++ suffix ++ "fn get(q: *const View) u8 { ";
+    try tests.checkSource(&s, read_only ++ "return q.read(); }", "start", 38);
+    try testing.expectError(error.TypeMismatch, s.begin(read_only ++ "q.set(q.items); return q.read(); }", "start"));
+}
+
+test "slice receiver stores update live aliases but not descriptor snapshots" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "v.items = x;", "v.items.ptr = x.ptr;" }, .{ 3, 2 }) |write, len| {
+        const prefix =
+            \\const View = struct {
+            \\    items: []u8,
+            \\    fn set(v: *View, x: []u8) void {
+        ++ write ++
+            \\    }
+            \\};
+            \\fn read(input: []u8) []u8 {
+            \\    var buf = [_]u8{ 5, 31, 9 };
+            \\    var v = View{ .items = input };
+            \\    const alias = &v;
+            \\    const saved = v.items;
+            \\    v.set(&buf);
+            \\    alias.items[1] += 1;
+        ;
+        const suffix =
+            \\}
+            \\export fn start() u8 {
+            \\    var a = [_]u8{ 7, 42 };
+            \\    return read(&a)[1];
+            \\}
+        ;
+        const check = std.fmt.comptimePrint("if (alias.items.len != {d} or buf[1] != 32) input[1] = 0;", .{len});
+        try tests.checkSource(&s, prefix ++ check ++ "return saved;" ++ suffix, "start", 42);
+        try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "if (saved.len == 0) return input; return alias.items;" ++ suffix, "start"));
+    }
+}
+
 test "fallible many pointers preserve high addresses and check the specialized alignment" {
     const source =
         \\const E = error{Full};
@@ -726,8 +788,8 @@ test "immutable dispatch table replays fallible methods with nested slices" {
         source ++ reordered ++ other,
         other ++ reordered ++ source,
     };
-    // The catch expands run in probe, so probe always needs fresh analysis.
-    for (edits, [_]u8{ 126, 126, 42, 42 }, [_]usize{ 0, 3, 3, 5 }) |input, expected, reused| {
+    // The declared error set keeps run and probe independently reusable.
+    for (edits, [_]u8{ 126, 126, 42, 42 }, [_]usize{ 0, 5, 5, 7 }) |input, expected, reused| {
         const image = try s.compile(input, "start");
         defer testing.allocator.free(image);
         try tests.checkImage(&.{.{ .path = "root.zig", .bytes = input }}, "start", expected, image);
@@ -1072,6 +1134,61 @@ test "callback setters cannot retain a stack slice beyond its owner" {
     ;
     try tests.checkSource(&s, prefix ++ "cb(&w, x); return w.path; }", "start", 42);
     try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "var a = [_]u8{ x[0], 2 }; cb(&w, &a); return w.path; }", "start"));
+}
+
+test "a setter can retain a borrowed child of a temporary slice table" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Box = struct { view: []const u8 };
+        \\fn set(b: *Box, parts: []const []const u8) void { b.view = parts[1]; }
+        \\export fn start() u8 {
+        \\    var b = Box{ .view = "!" };
+        \\    apply(set, &b, "*Z");
+        \\    return b.view[0];
+        \\}
+        \\fn apply(cb: *const fn (*Box, []const []const u8) void, b: *Box, x: []const u8) void {
+    ;
+    inline for (.{ "cb", "_ = cb; set" }) |call| {
+        try tests.checkSource(&s, prefix ++ call ++ "(b, &.{ \"\", x }); }", "start", 42);
+        try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "var a = [_]u8{x[0]}; " ++ call ++ "(b, &.{ \"\", &a, x }); }", "start"));
+    }
+}
+
+test "a reused call can lend local bytes only while the callee does not publish them" {
+    const head =
+        \\const View = struct { items: []u8 };
+        \\export fn start() u8 {
+        \\    var a = [_]u8{ 7 };
+        \\    var v = View{ .items = &a };
+        \\    give(&v, consume);
+        \\    return a[0];
+        \\}
+        \\fn give(v: *View, cb: *const fn (*View, []u8) void) void {
+        \\    var local = [_]u8{ 42 };
+    ;
+    const tail =
+        \\}
+        \\fn consume(v: *View, bytes: []u8) void { sink(v, bytes); }
+        \\fn sink(v: *View, bytes: []u8) void {
+    ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    inline for (.{ "cb", "_ = cb; consume" }) |call| {
+        const source = head ++ call ++ "(v, &local);\n" ++ tail;
+        try tests.checkSource(&s, source ++ "v.items[0] = bytes[0]; }", "start", 42);
+        inline for (.{ "v.items = bytes; }", "v.items.ptr = bytes.ptr; }" }) |store| {
+            try testing.expectError(error.UnsupportedBody, s.begin(source ++ store, "start"));
+            var fresh = Session.init(heap.allocator());
+            defer fresh.deinit();
+            try testing.expectError(error.UnsupportedBody, fresh.begin(source ++ store, "start"));
+            try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+        }
+        try tests.checkSource(&s, source ++ "v.items[0] = bytes[0] - 1; }", "start", 41);
+        try testing.expectEqual(3, s.committed.?.reused);
+    }
 }
 
 test "indirect writes cannot invalidate a by-value array iteration" {

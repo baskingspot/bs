@@ -8,6 +8,7 @@ const assert = std.debug.assert;
 const Atom = @import("atom").Atom;
 const Data = @import("atom").Data;
 const TextReloc = @import("atom").TextReloc;
+const call_borrow = @import("call_borrow");
 const Diagnostic = @import("diagnostic").Diagnostic;
 const elf = @import("elf");
 const elf_relocatable = @import("elf_relocatable");
@@ -89,6 +90,7 @@ const Unit = struct {
     // One runtime binding per relocation, followed by query-only dependencies.
     dependencies: []const Sema.Dependency,
     relocations: []TextReloc,
+    retention: Sema.Retention,
     evaluated: bool,
     state: Scheduler.State,
 
@@ -491,15 +493,65 @@ const Snapshot = struct {
                 .imports = imports,
                 .dependencies = deps,
                 .relocations = relocations,
+                .retention = if (reuse) old.?.retention else sema.retention,
                 .evaluated = sema.evaluations.items.len != 0,
                 .state = state,
             });
         }
+        try s.checkRetention(session, scratch);
         if (queue.selection != null) {
             s.tests = queue.tests.items;
             s.test_symbols = queue.symbols.items;
         }
         return null;
+    }
+
+    // Recheck the resolved graph, including reused callers. A body edit
+    // can turn a consumer into a setter without changing its signature.
+    fn checkRetention(s: *const Snapshot, session: *Session, scratch: Allocator) !void {
+        const units = s.units.values();
+        for (units) |*u| {
+            if (u.retention.stores_descriptor) break;
+        } else return;
+        guarded: for (units) |*u| {
+            if (u.retention.check_indirect != null or u.retention.check_expanded != null) break;
+            for (u.bindings()) |*dep| if (dep.check_retention != null) break :guarded;
+        } else return;
+
+        // Route indirect calls through one extra node. Taking an address
+        // makes a target possible, but does not itself call that function.
+        const indirect = units.len;
+        var graph = try call_borrow.Retention.init(scratch, units.len + 1);
+        for (units, 0..) |*u, i| {
+            if (u.retention.stores_descriptor) graph.publish(i);
+            if (u.retention.calls_indirect) try graph.call(scratch, i, indirect);
+            for (u.relocations) |r| {
+                if (!r.targetsCode()) continue;
+                const callee = s.units.getIndex(r.target) orelse continue;
+                try graph.call(scratch, if (r.kind == .call) i else indirect, callee);
+            }
+        }
+        for (s.data.values()) |data| for (data.pointers) |ptr| {
+            if (ptr.encoding != .callback64) continue;
+            const callee = s.units.getIndex(ptr.target) orelse continue;
+            try graph.call(scratch, indirect, callee);
+        };
+        graph.propagate();
+
+        for (units, 0..) |*u, i| {
+            if (!graph.retains(i)) continue;
+            const site: Location = blk: {
+                if (u.retention.check_expanded) |site| break :blk site;
+                if (u.retention.check_indirect) |site| if (graph.retains(indirect)) break :blk site;
+                for (u.bindings(), u.relocations) |*dep, r| {
+                    const site = dep.check_retention orelse continue;
+                    if (graph.retains(s.units.getIndex(r.target).?)) break :blk site;
+                }
+                continue;
+            };
+            try session.saveDiagnostic(.at(u.file, .{ .line = u.line + site.line, .column = site.column }, .{ .expression_failure = error.UnsupportedBody }));
+            return error.UnsupportedBody;
+        }
     }
 };
 
