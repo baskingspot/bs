@@ -805,6 +805,8 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             .{ .scalar = .{ .float = width } }
         else if (f.ty == .u0_type)
             .{ .scalar = .{ .integer = zero_bit } }
+        else if (f.type_body.len == 1 and (f.ty == .i128_type or f.ty == .u128_type) and f.default_body == null)
+            .{ .wide = p.typeValue(f.ty).wordPair().? }
         else if (f.type_body.len == 1)
             .{ .scalar = Scalar.fromRef(f.ty) catch return null }
         else if (f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .array_type_sentinel) blk: {
@@ -830,7 +832,6 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             break :blk .{ .array = .{ .elem = .{ .record_address = record }, .len = len } };
         } else if (generic.fixedArray(p.zir, f.type_body[0 .. f.type_body.len - 1], f.ty, &.{}) catch return null) |array| blk: {
             if (array.mode != .value) return null;
-            if (!f.fixed) if (f.default_body) |body| if (body.len != 1 or try p.result(body) != .undef) return null;
             var leaf = array;
             var rows: ?u32 = null;
             if (array.elem.toIndex()) |i| if (p.tag(i) == .array_type) {
@@ -840,6 +841,11 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
                 leaf.elem = inner.rhs;
             };
             const len = try p.fieldDimension(value, leaf.len, parent) orelse return null;
+            if (!f.fixed) if (f.default_body) |body| {
+                const init = try p.result(body);
+                const empty = (rows orelse len) == 0 and body.len == 2 and init == body[0].toRef() and p.tag(body[0]) == .struct_init_empty_result;
+                if (!empty and (body.len != 1 or init != .undef)) return null;
+            };
             if (rows == null) if (try p.capturedRecord(value, leaf.elem, parent)) |child|
                 break :blk .{ .array = .{ .elem = .{ .record = child }, .len = len } };
             const fixed: FixedArray = if (rows == null and (leaf.elem == .void_type or leaf.elem == .u0_type))
@@ -863,7 +869,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
                 error.OutOfMemory, error.MissingFile => return err,
                 else => return null,
             };
-        if (ty != .scalar and ty != .array and container.layout != .auto) {
+        if (ty != .scalar and ty != .wide and ty != .array and container.layout != .auto) {
             if (container.layout != .@"extern") return null;
             if (ty != .void_value and ty != .many_z and ty != .layout_only and (ty != .record or ty.record.kind != .@"extern")) return null;
         }
@@ -880,6 +886,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             .packed_record => |r| (Scalar{ .integer = r.int }).layout(),
             .record_pointer, .context, .optional_context, .callback, .optional_many, .many_z, .layout_only => .{ .size = 8, .alignment = 8 },
             .tagged => |t| t.layout,
+            .wide => Record.wide_layout,
             .scalar => |scalar| scalar.layout(),
             .array => |a| try a.elem.layout().array(try Array.storageCount(a.len, a.sentinel)),
             .optional => |payload| try payload.optionalLayout(),
@@ -1080,6 +1087,8 @@ pub const Scalar = union(enum) {
 };
 
 pub const Record = struct {
+    pub const wide_layout: Layout = .{ .size = 16, .alignment = 16 };
+
     file: []const u8,
     name: []const u8,
     inst: Inst.Index,
@@ -1179,6 +1188,7 @@ pub const Record = struct {
         optional_context: bool, // nullable pointer, copied without unwrapping
         callback: CallbackField,
         scalar: Scalar,
+        wide: Int,
         array: FieldArray,
         optional: Payload,
         optional_many,
@@ -1260,7 +1270,7 @@ pub const Record = struct {
                 .record_pointer, .context, .optional_context, .optional_many, .many_z => .qword,
                 .optional_error => .word,
                 .tag => |backing| storageWidth(backing.ty),
-                .optional, .tagged, .record, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .error_union, .layout_only => error.UnsupportedBody,
+                .wide, .optional, .tagged, .record, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .error_union, .layout_only => error.UnsupportedBody,
             };
         }
     };
@@ -1742,7 +1752,7 @@ pub fn globalInit(p: *const Program, body: []const Inst.Index, resolver: anytype
             if (call.field == null and p.tag(call.callee.toIndex() orelse return error.UnsupportedExpression) != .decl_literal_no_coerce) return error.UnsupportedExpression;
         },
         .enum_literal, .decl_literal, .field_ptr, .field_ptr_load, .error_value, .elem_type, .struct_init_ref, .struct_init_empty_ref_result => {},
-        .decl_ref, .validate_ref_ty, .decl_val, .int, .negate, .validate_struct_init_result_ty, .validate_struct_init_ty, .struct_init_field_type, .struct_init, .struct_init_empty_result, .struct_init_empty => {},
+        .decl_ref, .validate_ref_ty, .decl_val, .int, .int_big, .negate, .validate_struct_init_result_ty, .validate_struct_init_ty, .struct_init_field_type, .struct_init, .struct_init_empty_result, .struct_init_empty => {},
         .validate_const, .save_err_ret_index => if (block == null) return error.UnsupportedExpression,
         .ref => {
             // AstGen takes a const's address at its binding, before the
@@ -6332,6 +6342,20 @@ test "only a bare member falls back to the file inside a container" {
         try testing.expectEqualDeep(case[3], try p.lexicalBinding(.{ .owner = other, .scope = .file }, path));
         try testing.expectEqualDeep(case[4], p.lexicalBinding(.{ .owner = shadow, .scope = .file }, path));
     }
+}
+
+pub fn integerLiteral(p: *const Program, arena: Allocator, ref: Inst.Ref) !wide_literal.Number {
+    if (ref.toIndex()) |i| {
+        const negative = p.tag(i) == .negate;
+        const magnitude = if (negative) p.data(i).un_node.operand.toIndex() orelse return error.UnsupportedExpression else i;
+        if (p.tag(magnitude) == .int_big) {
+            const str = p.data(magnitude).str;
+            const bytes = p.zir.string_bytes[@backingInt(str.start)..][0 .. @as(usize, str.len) * @sizeOf(std.math.big.Limb)];
+            const n = try wide_literal.Number.fromBytes(arena, bytes);
+            return if (negative) n.negate(arena) else n;
+        }
+    }
+    return .{ .small = try p.integer(ref) };
 }
 
 pub fn integer(p: *const Program, ref: Inst.Ref) !i128 {

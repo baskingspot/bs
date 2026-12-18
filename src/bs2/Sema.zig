@@ -4696,6 +4696,10 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 if (aligned) |a| {
                     if (try s.enumTarget(ty)) |e| {
                         try s.bindEnumSlot(ref, e, rhs, a);
+                    } else if (ty == .void_type) {
+                        const address = try s.zeroScalarAddress(.void_value, !a.is_const, a.alignment);
+                        try s.storeScalar(address.field_address.ptr, 0, .void_value, rhs, 0);
+                        try s.locals.put(s.arena, ref, address);
                     } else {
                         const scalar = try s.localScalar(try s.boundType(ty));
                         try s.bindAlignedScalar(ref, a, .{ .ty = scalar, .ref = try s.initialScalar(scalar, rhs) });
@@ -6938,7 +6942,7 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
             const n = try s.tagInitializer(file, ty, initializer, &walk, null);
             break :blk .{ .integer = .{ .number = n, .ty = tag.ty } };
         },
-        .record, .packed_record, .tagged, .error_union, .optional_many, .many_z => return error.UnsupportedBody,
+        .wide, .record, .packed_record, .tagged, .error_union, .optional_many, .many_z => return error.UnsupportedBody,
         .record_pointer, .context, .optional_context, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .callback, .optional_error, .layout_only => unreachable,
     };
     return .{ .read = .{ .target = .decl(record.name), .source = .{ .default_field = read }, .value = value, .order = order }, .reached = walk.reached.items };
@@ -11877,7 +11881,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (tag == .float_from_int) return .{ .float = try s.floatFromInteger(value, width, true) };
             return .{ .float = if (tag == .bitcast) try s.bitCast(value, @backingInt(width)) else try s.castFloat(value, width, true) };
         },
-        .int_big => return s.bigLiteral(i),
+        .int_big => return numberLocal(try p.integerLiteral(s.arena, ref)),
         .int_from_float, .truncate, .int_cast => |tag| blk: {
             const cast = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
             const target = try s.boundType(cast.lhs);
@@ -14488,7 +14492,7 @@ fn derefBase(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
         .array_pointer => |a| return arrayAddress(try s.zeroArray(.{ .ty = a.ty, .sentinel = a.sentinel }) orelse return error.Uninitialized),
         .single_pointer => |one| {
             if (one.optional or one.child != .scalar or !one.child.scalar.zeroBit()) return error.Uninitialized;
-            return try s.zeroScalarAddress(one.child.scalar, one.writable);
+            return try s.zeroScalarAddress(one.child.scalar, one.writable, one.alignment);
         },
         else => return error.Uninitialized,
     };
@@ -16704,13 +16708,14 @@ fn zeroStorage(s: *Sema, target: Inst.Ref, ref: Inst.Ref) !?Local {
     }
     const child: Program.Scalar = if (ty.is(.void_type)) .void_value else ty.scalar() catch return null;
     if (!child.zeroBit()) return null;
-    const address = try s.zeroScalarAddress(child, true);
+    const address = try s.zeroScalarAddress(child, true, null);
     return address;
 }
 
-fn zeroScalarAddress(s: *Sema, child: Program.Scalar, writable: bool) !Local {
+fn zeroScalarAddress(s: *Sema, child: Program.Scalar, writable: bool, alignment: ?std.mem.Alignment) !Local {
     assert(child.zeroBit());
-    return .{ .field_address = .{ .elem = .{ .scalar = child }, .ptr = try s.stackSpace(child.layout()), .writable = writable, .local = true } };
+    const ptr = try s.stackScalar(child, null, @intCast(alignmentBytes(.{ .scalar = child }, alignment)));
+    return .{ .field_address = .{ .elem = .{ .scalar = child }, .ptr = ptr, .alignment = alignment, .writable = writable, .local = true } };
 }
 
 fn arrayStorage(s: *Sema, elem: Program.Element, len: u64, sentinel: ?u64) !Sequence {
@@ -19130,6 +19135,11 @@ fn storeField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record
             try s.storePair(ptr, offset, value.process.ptr, value.process.len);
         },
         .scalar => |scalar| try s.storeScalar(ptr, offset, scalar, operand, depth),
+        .wide => |int| {
+            if (operand == .undef) return s.poison(try s.fieldPtr(ptr, offset), try s.coerce(.{ .literal = Program.Record.wide_layout.size }, usize_type));
+            const value = try s.wideValue(operand, depth + 1, int);
+            try s.storePair(ptr, offset, value.lo, value.hi);
+        },
         .many_z => {
             const address = (try s.manyArgument(operand, .{ .elem = .byte, .passing = .many_z }, depth)).slice_ptr;
             if (address.local_storage) return error.UnsupportedBody;
@@ -19526,7 +19536,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 borrows_local = borrows_local or value.borrows_local;
                 try s.copyRecordFields(try s.fieldPtr(ptr, offset + field.offset), value);
             },
-            .scalar, .optional, .optional_many, .many_z, .optional_error, .tag, .slice_string, .callback => try s.storeField(ptr, offset + field.offset, record, field.ty, init_field.operand, depth),
+            .scalar, .wide, .optional, .optional_many, .many_z, .optional_error, .tag, .slice_string, .callback => try s.storeField(ptr, offset + field.offset, record, field.ty, init_field.operand, depth),
             .array => |a| if (init_field.operand != .undef) {
                 const p = &s.file.program;
                 const rhs = init_field.operand.toIndex() orelse return error.TypeMismatch;
@@ -21572,7 +21582,7 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
             continue;
         }
         if (field.ty == .void_value or (field.ty == .scalar and field.ty.scalar.zeroBit())) continue;
-        if (field.ty == .slice or field.ty == .slice_string or field.ty == .sentinel_slice) {
+        if (field.ty == .wide or field.ty == .slice or field.ty == .slice_string or field.ty == .sentinel_slice) {
             try s.snapshotArray(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), .{ .integer = usize_type }, 2);
             continue;
         }
@@ -28022,13 +28032,6 @@ fn literalNumber(local: Local) ?Number {
     return null;
 }
 
-fn bigLiteral(s: *Sema, i: Inst.Index) !Local {
-    const p = &s.file.program;
-    const str = p.data(i).str;
-    const bytes = p.zir.string_bytes[@backingInt(str.start)..][0 .. @as(usize, str.len) * @sizeOf(std.math.big.Limb)];
-    return numberLocal(try Number.fromBytes(s.arena, bytes));
-}
-
 fn comptimeInteger(s: *const Sema, local: Local) !Number {
     return switch (local) {
         .spill => |v| .{ .spill = v.number },
@@ -30582,8 +30585,18 @@ fn fieldParentPtr(s: *Sema, i: Inst.Index, depth: u32) !Local {
         result.initialization = value.packed_ptr.initialization;
         return .{ .packed_ptr = result };
     }
-    var address = try FieldAddress.fromLocal(value);
+    // Recover the parent from the array's address, but keep the extent and
+    // sentinel until we have checked them against the declared field.
+    const array = if (value == .sequence) value.sequence else null;
+    var address: FieldAddress = if (array) |seq| .{
+        .elem = seq.elem,
+        .ptr = seq.ptr,
+        .alignment = seq.alignment,
+        .writable = seq.writer != .none,
+        .local = seq.local_storage,
+    } else try FieldAddress.fromLocal(value);
     if (try s.tupleParent(args.parent_ptr_type, address.ptr, depth)) |parent| {
+        if (array != null) return error.TypeMismatch;
         var obj = parent;
         const t = if (obj == .tuple_storage) &obj.tuple_storage else &obj.anonymous_storage.slots;
         // The type witness need not own the field. Never borrow its slice
@@ -30604,6 +30617,7 @@ fn fieldParentPtr(s: *Sema, i: Inst.Index, depth: u32) !Local {
     const dest = try s.addressType(args.parent_ptr_type) orelse return error.TypeMismatch;
     const elem = dest.elem;
     const expected, const offset, const alignment, const field_alignment = if (dest.union_type) |u| blk: {
+        if (array != null) return error.TypeMismatch;
         const storage = try s.unionStorage(u);
         const member = try s.unionMemberType(u, name);
         break :blk .{ member.addressElement() orelse return error.TypeMismatch, storage.payload_offset, storage.layout.alignment, u.fieldAlignment(storage) };
@@ -30615,7 +30629,13 @@ fn fieldParentPtr(s: *Sema, i: Inst.Index, depth: u32) !Local {
         if (parent.kind == .auto) if (s.localProjection(args.field_ptr)) |source| {
             if (source.obj != .record or !source.obj.record.ty.sameType(parent) or !std.mem.eql(u8, source.name, name)) return error.TypeMismatch;
         };
-        break :blk .{ field.ty.addressElement() orelse return error.TypeMismatch, field.offset, alignmentBytes(elem, dest.alignment), parent.fieldPointer(null, field) };
+        const child = if (array) |seq| blk_child: {
+            if (!seq.array_ptr or seq.allow_zero or seq.elem != .scalar or field.fixed or field.ty != .array) return error.TypeMismatch;
+            const a = field.ty.array;
+            if (a.len != try seq.fixedLen(s) or a.sentinel != seq.exactSentinel(s)) return error.TypeMismatch;
+            break :blk_child a.elem;
+        } else field.ty.addressElement() orelse return error.TypeMismatch;
+        break :blk .{ child, field.offset, alignmentBytes(elem, dest.alignment), parent.fieldPointer(null, field) };
     };
     address.ptr = try s.recoverParent(address, .{ .elem = expected, .alignment = field_alignment, .writable = dest.writable }, offset, alignment, ext.small != 0);
     if (elem == .record and address.elem == .scalar and address.local) address.borrows_local = elem.record.hasBorrow(.any);
@@ -34765,6 +34785,7 @@ fn recordField(s: *Sema, record: RecordValue, f: Program.Record.Field, base: Ins
             .local_storage = record.borrow == .none or record.local_projection,
         } },
         .tag => try s.loadTag(record.ptr, f.offset, try s.fieldEnum(record.ty, f.ty)),
+        .wide => |int| s.loadWide(try s.fieldPtr(record.ptr, f.offset), int),
         .optional => |payload| try s.loadOptional(record.ptr, f.offset, payload),
         .optional_error => |codes| try s.loadOptionalError(record.ptr, f.offset, codes),
         .scalar => |ty| .typed(ty, if (ty.zeroBit()) try s.add(try s.constant(0, Program.zero_bit)) else try s.add(.{ .width = ty.storage(), .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } })),
@@ -35431,7 +35452,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
         },
         .int => return .{ .literal = d.int },
         .int_big => {
-            const value = try s.bigLiteral(i);
+            const value = numberLocal(try p.integerLiteral(s.arena, ref));
             return if (value == .integer) value.integer else error.Overflow;
         },
         .int_from_ptr => {
@@ -35451,6 +35472,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
                     if (local == .record) return Operand.typed(usize_type, local.record.ptr);
                     if (local == .union_slot) return Operand.typed(usize_type, local.union_slot.ptr);
                     if (local == .union_value) return Operand.typed(usize_type, (local.union_value.address orelse return error.TypeMismatch).ptr);
+                    if (local == .field_address) return Operand.typed(usize_type, local.field_address.ptr);
                     if (local == .scalar_ptr) return Operand.typed(usize_type, local.scalar_ptr.ptr);
                 }
                 return Operand.typed(usize_type, (try s.pointerValue(operand, depth + 1, false)).ptr);

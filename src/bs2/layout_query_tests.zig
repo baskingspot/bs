@@ -266,6 +266,31 @@ test "record field alignment changes borrow type even when offsets and stride st
     try tests.checkSource(&s, head ++ " align(2)" ++ body, "start", 42);
 }
 
+test "a defaulted empty array shares its padded extern offset with the next field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\export fn start() u8 {
+        \\    const R = extern struct { x: u8, pad: [0]u32 = .{}, y: u16 };
+    ;
+    try tests.checkSource(&s, head ++
+        \\    var r: R = .{ .x = 13, .y = 29 };
+        \\    var v: void align(32) = {};
+        \\    if (@intFromPtr(&v) % 32 != 0 or @sizeOf(R) != 8) return 1;
+        \\    if (@intFromPtr(&r.pad) - @intFromPtr(&r) != 4) return 2;
+        \\    if (@intFromPtr(&r.y) != @intFromPtr(&r.pad)) return 3;
+        \\    if (@as(*R, @fieldParentPtr("pad", &r.pad)) != &r) return 4;
+        \\    return r.x + @as(u8, @intCast(r.y));
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++
+        \\    var other: [1]u32 = .{0};
+        \\    const p: *R = @fieldParentPtr("pad", &other);
+        \\    return p.x;
+        \\}
+    , "start"));
+}
+
 test "copying a nested unaligned field preserves bytes without strengthening its borrow" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

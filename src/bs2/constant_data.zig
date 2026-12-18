@@ -599,6 +599,7 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
         // consumes its whole layout without visiting any of its fields.
         switch (field.ty) {
             .scalar => |ty| if (ty != .integer and ty != .boolean) return error.UnsupportedSignature,
+            .wide => {},
             .record, .record_pointer, .context, .optional_context, .slice, .sentinel_slice => if (global == null) return error.UnsupportedSignature,
             else => return error.UnsupportedSignature,
         }
@@ -643,6 +644,15 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
             try writeVariant(p, row, field, item.operand, null);
         } else if (field.ty == .scalar) {
             try writeField(global, p, row[field.offset..], field, try p.globalOperand(item.operand), null);
+        } else if (field.ty == .wide) {
+            const bytes = row[field.offset..][0..Program.Record.wide_layout.size];
+            const operand = try p.globalOperand(item.operand);
+            if (operand == .undef) {
+                @memset(bytes, 0xaa);
+                continue;
+            }
+            const n = try p.integerLiteral(scratch, operand);
+            try n.writeField(bytes, 0, field.ty.wide);
         } else if (field.ty == .slice or field.ty == .sentinel_slice) {
             const writer = global orelse return error.UnsupportedSignature;
             if (item.operand == .undef) {
@@ -734,6 +744,8 @@ test "constant data matches little-endian fields, row stride and zero padding wi
         \\const Row = extern struct { tag: u8, n: u32, v: u16 };
         \\const rows: [2]Row = .{ .{ .v = 0x4321, .n = 0x87654321, .tag = 1 }, Row{ .tag = 2, .v = 0, .n = 3 } };
         \\const wide = [_]u64{0xfedcba9876543210};
+        \\const Pair = struct { tag: u8, n: u128 };
+        \\const pairs = [_]Pair{.{ .tag = 42, .n = 0xfedcba9876543210_0123456789abcdef }};
         \\const signed = [_]i16{ -32768, -1, 32767 };
         \\const flags = [3]bool{true, false, true};
         \\const empty: [0]u64 = .{};
@@ -742,6 +754,7 @@ test "constant data matches little-endian fields, row stride and zero padding wi
     const cases = [_]struct { []const u8, usize, []const u8 }{
         .{ "rows", 4, &.{ 1, 0, 0, 0, 0x21, 0x43, 0x65, 0x87, 0x21, 0x43, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0 } },
         .{ "wide", 8, &.{ 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe } },
+        .{ "pairs", 16, &.{ 0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } },
         .{ "signed", 2, &.{ 0, 128, 255, 255, 255, 127 } },
         .{ "flags", 1, &.{ 1, 0, 1 } },
         .{ "empty", 8, &.{0} },
