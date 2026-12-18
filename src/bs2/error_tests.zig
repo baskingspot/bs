@@ -8,6 +8,20 @@ const ir = @import("ir");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a fixed anyerror parameter keeps its identity across calls to one generic instance" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(expected: anyerror, n: anytype) u8 {
+        \\    if (expected != error.Empty) return 7;
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    return check(error.Empty, @as(u8, 3)) * 10 + check(error.Short, @as(u8, 5));
+        \\}
+    , "start", 37);
+}
+
 test "error union if evaluates once and continues a while with the success arm's writes" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -208,6 +222,51 @@ test "a comptime enum selects the errors escaping a statement switch" {
     try testing.expectEqualStrings("'error.Reserved' not a member of destination error set", s.diagnostic.?.reason.lowering);
 }
 
+test "private error identity follows names across relinks and reused callees" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const lib =
+        \\pub fn same(a: anyerror, b: anyerror) bool { return a == b; }
+        \\pub fn other(a: anyerror) bool { return a != error.AnError; }
+    ;
+    const names = [_][]const u8{ "AnError", "SecondError", "AnError2", "@\"AnError\"" };
+    const model = [_]u8{ 0, 1, 2, 0 };
+    var buf: [512]u8 = undefined;
+    for (names, 0..) |a, i| for (names, 0..) |b, j| {
+        const root = try std.mem.printSentinel(&buf,
+            \\const lib = @import("lib.zig");
+            \\export fn main() u8 {{
+            \\    if (lib.same(error.{s}, error.{s})) return 1;
+            \\    if (lib.other(error.{s})) return 2;
+            \\    return 3;
+            \\}}
+        , .{ a, b, a }, 0);
+        const expected: u8 = if (model[i] == model[j]) 1 else if (model[i] != 0) 2 else 3;
+        try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "lib.zig", .bytes = lib } }, "main", expected);
+        if (i != 0 or j != 0) try testing.expectEqual(2, s.committed.?.reused);
+    };
+}
+
+test "an integer argument cannot replay as an error identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root = "export fn main() u8 { return check(42); }";
+    const check = "fn check(a: anyerror) u8 { if (a == error.A) return 42; return 1; }";
+    try tests.checkSource(&s, root ++ "fn check(a: usize) u8 { return @truncate(a); }", "main", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(root ++ check, "main"));
+    try tests.checkSource(&s, "export fn main() u8 { return comptime check(error.A); }" ++ check, "main", 42);
+    try tests.checkSource(&s, check ++
+        \\inline fn same(a: anyerror) bool { return check(a) == 42; }
+        \\export fn main() u8 {
+        \\    if (comptime !same(error.A)) return 1;
+        \\    if (comptime check(error.B) == check(error.A)) return 2;
+        \\    return 42;
+        \\}
+    , "main", 42);
+}
+
 test "only narrowing observes the imported inferred body across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -319,6 +378,35 @@ test "catch unreachable checks void and discarded calls exactly once" {
     try tests.checkSource(&s, source ++ "_ = read(true) catch unreachable; return n; }", "main", 2);
     try tests.checkSource(&s, source ++ "_ = read(false) catch unreachable; return n; }", "main", error.ReachedUnreachable);
     try tests.checkSource(&s, source ++ "bump(&n) catch unreachable; return n; }", "main", error.ReachedUnreachable);
+}
+
+test "caught error switches dispatch by name and cover the declared set" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\!u8 {
+        \\    if (x == 0) return error.Hot;
+        \\    if (x == 1) return error.Cold;
+        \\    return x;
+        \\}
+        \\fn forward(x: u8) !u8 { return try read(x); }
+        \\fn decode(x: u8) u8 {
+        \\    const n = forward(x) catch |e| switch (e) {
+        \\        error.Cold => return 2,
+        \\        error.Hot => return 1,
+    ;
+    const source = "fn read(x: u8) error{Cold, Hot, Idle}" ++ body;
+    const tail = "}; return n; } export fn main() u8 { return decode(0) * 100 + decode(1) * 10 + decode(7); }";
+    try tests.checkSource(&s, source ++ "error.Idle => return 3," ++ tail, "main", 127);
+    try tests.checkSource(&s, source ++ "else => return 3," ++ tail, "main", 127);
+    try testing.expectError(error.MissingSwitchCase, s.begin(source ++ tail, "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "error.Other => return 3," ++ tail, "main"));
+    try testing.expectEqualStrings("'error.Other' not a member of destination error set", s.diagnostic.?.reason.lowering);
+    try testing.expectError(error.DuplicateSwitchValue, s.begin(source ++ "error.Hot => return 3," ++ tail, "main"));
+    try tests.checkSource(&s, "fn read(x: u8) " ++ body ++ tail, "main", 127);
+    const open = "fn read(x: u8) anyerror" ++ body;
+    try testing.expectError(error.MissingSwitchCase, s.begin(open ++ tail, "main"));
+    try tests.checkSource(&s, open ++ "error.Other => return 4, else => return 3," ++ tail, "main", 127);
 }
 
 test "captured errors distinguish propagated names across edits" {

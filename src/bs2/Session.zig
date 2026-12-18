@@ -11,6 +11,7 @@ const TextReloc = @import("atom").TextReloc;
 const Diagnostic = @import("diagnostic").Diagnostic;
 const elf = @import("elf");
 const elf_relocatable = @import("elf_relocatable");
+const error_flow = @import("error_flow");
 const frontend = @import("frontend");
 const import_path = @import("import_path");
 const ir = @import("ir");
@@ -394,7 +395,14 @@ const Snapshot = struct {
             for (sema.bindings.items, 0..) |binding, index| {
                 bindings[index] = binding.dependency;
                 if (binding.dependency.target) |target| bindings[index].target = try target.clone(a);
-                const symbol = if (binding.dependency.target != null) binding.decl.symbol else try a.print(":str:{d}:{s}:{d}", .{ key.len, key, index });
+                const symbol = if (binding.dependency.target != null) binding.decl.symbol else switch (binding.dependency.kind) {
+                    .error_name => |name| blk: {
+                        const id = try error_flow.identity(a, name);
+                        bindings[index].kind.error_name = id.name;
+                        break :blk id.symbol;
+                    },
+                    else => try a.print(":str:{d}:{s}:{d}", .{ key.len, key, index }),
+                };
                 relocations[index] = .{
                     .target = symbol,
                     .kind = if (binding.dependency.kind == .call) .call else .data,
@@ -404,6 +412,10 @@ const Snapshot = struct {
                 };
                 switch (binding.dependency.kind) {
                     .call => try queue.demand(binding.decl),
+                    .error_name => {
+                        const slot = try s.data.getOrPut(a, symbol);
+                        if (!slot.found_existing) slot.value_ptr.* = .rodata(symbol, &.{0}, 1);
+                    },
                     .string => |str| {
                         // Inline replay borrows the previous snapshot only until
                         // publication. Keep the new dependency on our own bytes.
@@ -434,6 +446,7 @@ const Snapshot = struct {
                 query.* = binding.dependency;
                 if (query.target) |target| query.target = try target.clone(a);
                 if (query.kind == .call) try queue.demand(binding.decl);
+                if (query.kind == .error_name) query.kind.error_name = try a.dupe(u8, query.kind.error_name);
                 if (query.kind == .string and query.kind.string == .literal) {
                     const bytes = &query.kind.string.literal;
                     bytes.* = try a.dupe(u8, bytes.*);

@@ -94,9 +94,9 @@ pub fn decode(tree: Ast, zir: Zir, expr: Ast.Node.Index, result: Inst.Index) err
     };
 }
 
-/// Arithmetic operands form one expression tree. Reject statement effects
+/// Scalar operands form one expression tree. Reject statement effects
 /// that walking the result alone would leave unevaluated.
-pub fn arithmetic(zir: Zir, block: Inst.Index) error{UnsupportedBody}!?Inst.Index {
+pub fn scalarExpression(zir: Zir, block: Inst.Index) error{UnsupportedBody}!?Inst.Index {
     const inst = zir.instructions.get(@backingInt(block));
     const extra = zir.extraData(Inst.BlockComptime, inst.data.pl_node.payload_index);
     const body = zir.bodySlice(extra.end, extra.data.body_len);
@@ -104,6 +104,7 @@ pub fn arithmetic(zir: Zir, block: Inst.Index) error{UnsupportedBody}!?Inst.Inde
     const root = body[body.len - 2];
     const tags = zir.instructions.items(.tag);
     switch (tags[@backingInt(root)]) {
+        .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
         .abs, .negate, .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .sqrt, .floor, .ceil, .trunc, .round => {},
         .extended => if (zir.instructions.items(.data)[@backingInt(root)].extended.opcode != .round_op) return null,
         else => return null,
@@ -113,6 +114,7 @@ pub fn arithmetic(zir: Zir, block: Inst.Index) error{UnsupportedBody}!?Inst.Inde
         zir.extraData(Inst.Break, end.data.@"break".payload_index).data.block_inst != block) return error.UnsupportedBody;
     for (body[0 .. body.len - 2]) |i| switch (tags[@backingInt(i)]) {
         .dbg_stmt, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
+        .error_value, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
         .int, .float, .float128, .abs, .negate, .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => {},
         .int_type, .as_node, .bitcast, .float_cast, .float_from_int => {},
         .sqrt, .floor, .ceil, .trunc, .round => {},

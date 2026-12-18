@@ -118,6 +118,7 @@ const Graph = struct {
     instances: std.array_hash_map.Auto(Key, ir.Program.Definition) = .empty,
     failures: std.AutoHashMapUnmanaged(*const ir.Block, Diagnostic) = .empty,
     mem: memory.Memory = .init(&.{}),
+    errors: std.array_hash_map.String(u64) = .empty,
     targets: std.ArrayList(Sema.Target) = .empty,
     reached: std.ArrayList(Files.Namespace) = .empty,
 
@@ -176,6 +177,11 @@ const Graph = struct {
                 if (data.len == 0) data = try a.alloc(u64, sema.bindings.items.len);
                 data[cursor] = switch (kind) {
                     .call, .global => unreachable,
+                    .error_name => |name| blk: {
+                        const slot = try g.errors.getOrPut(a, name);
+                        if (!slot.found_existing) slot.value_ptr.* = try g.mem.input(&.{0}, 1);
+                        break :blk slot.value_ptr.*;
+                    },
                     .data => |array| blk: {
                         const input = try constant_data.encode(a, a, &decl.file.program, decl.symbol, .rodata, array);
                         break :blk try g.mem.input(input.bytes, input.alignment);

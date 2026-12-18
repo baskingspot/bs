@@ -134,9 +134,8 @@ const NumericInfo = struct {
         };
     }
 };
-// A capture and the fallible bodies expanded into it share one namespace.
-// Zero remains success. These private codes never cross a call boundary.
-const ErrorNames = std.array_hash_map.String(void);
+
+const ErrorNames = error_flow.Capture;
 
 const Local = union(enum) {
     type_value: Program.TypeValue,
@@ -150,6 +149,7 @@ const Local = union(enum) {
     union_value: struct { fields: *const switch_cases.UnionFields, active: usize, payload: *const Local },
     enum_literal: []const u8,
     error_literal: []const u8,
+    error_identity: ir.Ref,
     captured_error: struct { names: *const ErrorNames, ref: ir.Ref },
     enum_value: struct { ty: *const Enum, ref: ir.Ref },
     type_info: std.lang.TypeId,
@@ -237,7 +237,7 @@ const Callback = union(enum) { parameter: u8, capture: u16, returned: *const Pro
 const CallScope = union(enum) { lexical, local: usize, callback: Callback, producer: usize, factory: *const Files.Decl.Enclosing };
 
 pub const Dependency = struct {
-    // An inline string has no declaration. An embedded string still needs
+    // Inline strings and error names have no declaration. An embedded string needs
     // its file name to request this revision's bytes on replay.
     target: ?names.Path,
     scope: CallScope,
@@ -245,7 +245,9 @@ pub const Dependency = struct {
     exact_bytes: bool,
     string_slice: bool,
     inferred_source: ?[]const u8,
-    kind: union(enum) { call: Program.Signature, data: Program.Array, string: String, global: Program.Global },
+    kind: Kind,
+
+    const Kind = union(enum) { call: Program.Signature, data: Program.Array, string: String, global: Program.Global, error_name: []const u8 };
 };
 const Binding = struct { dependency: Dependency, decl: Files.Decl, reached: Target = &.{} };
 
@@ -592,15 +594,14 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, result: *Comptime
         },
         else => {},
     }
-    const call: CallResult = switch (p.tag(root)) {
-        .block, .switch_block, .abs, .negate, .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .sqrt, .floor, .ceil, .trunc, .round, .extended => blk: {
-            const value = if (initializer) try s.initializerValue(root) else try s.infer(root.toRef(), 0, null);
-            if (value == .float_literal) break :blk .{ .float_literal = value.float_literal };
-            if (value == .integer and value.integer == .literal) break :blk .{ .literal = value.integer.literal };
-            const ty, const ref = try s.localWord(value);
-            break :blk .{ .emitted = .{ .ty = .{ .scalar = ty }, .value = ref } };
-        },
-        else => try s.callResult(root, 0, .{ .names = parent.error_names }),
+    const call: CallResult = if (error_flow.isCall(p.tag(root)))
+        try s.callResult(root, 0, .{ .names = parent.error_names })
+    else blk: {
+        const value = if (initializer) try s.initializerValue(root) else try s.infer(root.toRef(), 0, null);
+        if (value == .float_literal) break :blk .{ .float_literal = value.float_literal };
+        if (value == .integer and value.integer == .literal) break :blk .{ .literal = value.integer.literal };
+        const ty, const ref = try s.localWord(value);
+        break :blk .{ .emitted = .{ .ty = .{ .scalar = ty }, .value = ref } };
     };
     if (call != .emitted) {
         result.* = switch (call) {
@@ -1264,6 +1265,7 @@ fn replayBindings(s: *Sema, previous: []const Dependency, dest: *std.ArrayList(B
         // Relocations put nested calls first. Only fresh analysis can
         // diagnose an invalid binding in source evaluation order.
         const binding = switch (old.kind) {
+            .error_name => Binding{ .dependency = old, .decl = s.caller },
             .call => |sig| blk: {
                 var origin: Files.Origin = .empty;
                 var reached: std.ArrayList(Files.Namespace) = .empty;
@@ -1319,7 +1321,7 @@ fn replayBindings(s: *Sema, previous: []const Dependency, dest: *std.ArrayList(B
                         current.dependency.exact_bytes = old.exact_bytes;
                     },
                     .global => |global| if (next != .global or global.ty != next.global.ty) break,
-                    .call => unreachable,
+                    .call, .error_name => unreachable,
                 }
                 break :blk current;
             },
@@ -1370,7 +1372,9 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         if (!info.signature.runtime(index)) continue;
         const ty = info.signature.parameter(index);
         try s.observeElement(ty.elem);
-        const local: Local = if (named.enums[index]) |e|
+        const local: Local = if (info.signature.error_params.isSet(index))
+            .{ .error_identity = try s.parameter(.qword) }
+        else if (named.enums[index]) |e|
             .{ .enum_value = .{ .ty = e, .ref = try s.parameter(Program.storageWidth(e.tag)) } }
         else if (named.records[index]) |ty_info|
             .{ .packed_value = .{ .ty = ty_info, .ref = try s.parameter(Program.storageWidth(ty_info.carrier)) } }
@@ -2567,7 +2571,7 @@ fn discardCall(s: *Sema, inst: Inst.Index) !void {
 fn bindDiscard(s: *Sema, ref: Inst.Ref) !void {
     try s.bindLocal(ref);
     if (s.locals.get(ref)) |value| {
-        if (value == .error_literal or value == .captured_error) return error.TypeMismatch;
+        if (value == .error_literal or value == .captured_error or value == .error_identity) return error.TypeMismatch;
     }
 }
 
@@ -2626,7 +2630,7 @@ fn comptimeResult(s: *Sema, i: Inst.Index) !CallResult {
     const p = &s.file.program;
     const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
     var unwrapped: ?Ast.Node.Index = null;
-    const root = try comptime_call.arithmetic(p.zir, i) orelse blk: {
+    const root = try comptime_call.scalarExpression(p.zir, i) orelse blk: {
         const call = try s.comptimeCall(node, i);
         if (call.propagation != .none) return error.UnsupportedExpression;
         unwrapped = call.unwrap;
@@ -3574,16 +3578,28 @@ fn comptimeBytes(s: *Sema, bytes: []const u8) !Local {
     return local;
 }
 
-fn inlineString(s: *Sema, str: String) !Local {
-    return s.dataLocal(.{ .decl = s.caller, .dependency = .{
+fn inlineData(s: *const Sema, kind: Dependency.Kind) Binding {
+    return .{ .decl = s.caller, .dependency = .{
         .scope = .lexical,
         .target = null,
         .order = s.next_order,
         .exact_bytes = false,
         .string_slice = false,
         .inferred_source = null,
-        .kind = .{ .string = str },
-    } });
+        .kind = kind,
+    } };
+}
+
+fn inlineString(s: *Sema, str: String) !Local {
+    return s.dataLocal(s.inlineData(.{ .string = str }));
+}
+
+fn errorIdentity(s: *Sema, value: Local) !ir.Ref {
+    return switch (value) {
+        .error_identity => |ref| ref,
+        .error_literal => |name| s.dataAddress(s.inlineData(.{ .error_name = name })),
+        else => error.TypeMismatch,
+    };
 }
 
 fn dataAddress(s: *Sema, binding: Binding) !ir.Ref {
@@ -4941,22 +4957,51 @@ fn isCapture(tree: Ast, node: Ast.Node.Index) bool {
     return tree.nodeTag(node) == .@"catch" and tree.tokenTag(tree.nodeMainToken(node) + 1) == .pipe;
 }
 
+fn capturedCall(s: *Sema, i: Inst.Index, depth: u32) !struct { Emitted, *ErrorNames, ir.Ref, Edge } {
+    const codes = try s.arena.create(ErrorNames);
+    codes.* = .empty;
+    const returned = try s.callResult(i, depth + 1, .{ .names = codes });
+    if (returned != .emitted or !returned.emitted.ty.fallible()) return error.TypeMismatch;
+    const call = returned.emitted;
+    const status = try s.errorStatus(call);
+    const edge = try s.compare(.neq, status, try s.coerce(.{ .literal = 0 }, byte), byte);
+    return .{ call, codes, status, edge };
+}
+
 fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.Result, depth: u32, discard: bool) !bool {
     const p = &s.file.program;
     const block = ref.toIndex() orelse return error.UnsupportedBody;
+    if (p.tag(block) == .switch_block_err_union) {
+        const sw = p.zir.getSwitchBlock(block);
+        const success = sw.non_err_case.?;
+        const lhs, const handler = p.tree.nodeData(node).node_and_node;
+        if (sw.catch_or_if_src_node_offset.unwrap().?.toAbsolute(s.baseline) != node or
+            !error_flow.callSyntax(p.tree, lhs) or success.operand_is_ref or success.capture != .by_val or
+            success.body.len != 1 or try p.breakTarget(success.body[0]) != block or try p.result(success.body) != ref) return error.UnsupportedBody;
+        const i = sw.main_operand.toIndex() orelse return error.UnsupportedBody;
+        if (!error_flow.isCall(p.tag(i)) or result != .scalar) return error.UnsupportedBody;
+        const call, const codes, const status, const edge = try s.capturedCall(i, depth);
+        if (call.ty == .error_void) return error.TypeMismatch;
+        const labels: SwitchLabels = .{ .sema = s, .owner = block, .ty = .{ .errors = codes } };
+        const cases = try labels.decode(depth, .returns);
+        if (cases.fallback.result == .void_value) return error.UnsupportedBody;
+        for (cases.cases) |case| if (case.arm.result == .void_value) return error.UnsupportedBody;
+        if (edge == .runtime or edge.known) {
+            try s.returnSwitch(block, .typed(byte, status), cases, result, handler, depth, null);
+            if (edge == .known) return true;
+            try s.afterGuard(edge.runtime);
+        }
+        try s.bindPayload(ref, call);
+        try s.borrowConst(ref);
+        return false;
+    }
     if (p.tag(block) != .block) return error.UnsupportedBody;
     const cond = try p.conditional(block);
     const unwrap = try error_flow.catchCall(p.tree, p.zir, s.baseline, cond.condition, cond.yes) orelse return error.UnsupportedBody;
     var body = cond.no;
     if (p.tag(body[0]) == .save_err_ret_index) body = body[1..];
     if (!unwrap.capture or body.len < 2 or p.tag(body[0]) != .err_union_code or p.data(body[0]).un_node.operand != unwrap.call.toRef()) return error.UnsupportedBody;
-    const codes = try s.arena.create(ErrorNames);
-    codes.* = .empty;
-    const returned = try s.callResult(unwrap.call, depth + 1, .{ .names = codes });
-    if (returned != .emitted or !returned.emitted.ty.fallible()) return error.TypeMismatch;
-    const call = returned.emitted;
-    const status = try s.errorStatus(call);
-    const edge = try s.compare(.neq, status, try s.coerce(.{ .literal = 0 }, byte), byte);
+    const call, const codes, const status, const edge = try s.capturedCall(unwrap.call, depth);
     if (edge == .runtime or edge.known) {
         s.runtime_depth += @intFromBool(edge == .runtime);
         defer s.runtime_depth -= @intFromBool(edge == .runtime);
@@ -6192,8 +6237,7 @@ fn returnError(s: *Sema, inst: Inst.Index, result: Program.Result) !void {
     }
     const status: u8 = if (s.error_names) |codes| blk: {
         // A nested comptime evaluation releases its own arena before the catch.
-        const entry = try codes.getOrPut(s.evaluation.scratch, name);
-        break :blk std.math.cast(u8, entry.index + 1) orelse return error.BudgetExceeded;
+        break :blk try codes.code(s.evaluation.scratch, name);
     } else if (std.mem.eql(u8, name, "SkipZigTest")) 2 else 1;
     try s.endExit(try s.coerce(.{ .literal = status }, result.storage().integer()), s.error_defers orelse s.exit_defers);
 }
@@ -6808,13 +6852,15 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         if (left == .type_id or right == .type_id) return s.compare(op, try s.typeIdentity(left), try s.typeIdentity(right), usize_type);
         if (left == .enum_type and right == .enum_type) return .{ .known = (left.enum_type == right.enum_type) == (op == .eq) };
         if (left == .enum_literal and right == .enum_literal) return .{ .known = std.mem.eql(u8, left.enum_literal, right.enum_literal) == (op == .eq) };
+        if (left == .error_literal and right == .error_literal) return .{ .known = std.mem.eql(u8, left.error_literal, right.error_literal) == (op == .eq) };
+        if (left == .error_identity or right == .error_identity) return s.compare(op, try s.errorIdentity(left), try s.errorIdentity(right), usize_type);
         if (left == .captured_error or right == .captured_error) {
             const capture = if (left == .captured_error) left.captured_error else right.captured_error;
             const literal = if (left == .captured_error) right else left;
             if (literal != .error_literal) return error.TypeMismatch;
             // Zero cannot match on the failure edge. An absent name still
             // requires both branches of a runtime comparison to type-check.
-            const code = if (capture.names.getIndex(literal.error_literal)) |index| index + 1 else 0;
+            const code = capture.names.lookup(literal.error_literal) orelse 0;
             return s.compare(op, capture.ref, try s.coerce(.{ .literal = code }, byte), byte);
         }
         inline for (.{ .type_info, .signedness }) |kind| if (left == kind or right == kind) {
@@ -7609,7 +7655,8 @@ fn inferredCallback(s: *Sema, arg: Inst.Ref) !?*const Program.Argument.Callback 
 }
 
 fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Emitted {
-    const result = try s.callResult(i, depth, .{ .names = s.error_names });
+    // Only propagation edges contribute names to the enclosing error set.
+    const result = try s.callResult(i, depth, .{});
     return if (result == .emitted) result.emitted else error.TypeMismatch;
 }
 
@@ -7872,7 +7919,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             continue;
         }
         const ty = sig.parameter(index);
-        if (ty.elem == .record and (ty.passing == .writable or ty.passing == .read_only)) {
+        if (sig.error_params.isSet(index)) {
+            inputs[slots] = try s.errorIdentity(try s.infer(arg, depth + 1, null));
+        } else if (ty.elem == .record and (ty.passing == .writable or ty.passing == .read_only)) {
             const address = arg.toIndex() orelse return error.TypeMismatch;
             const base = switch (p.tag(address)) {
                 .alloc_mut, .resolve_inferred_alloc => arg,
@@ -8020,6 +8069,13 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             else => unreachable,
         };
         var expanded = try s.expand(decl, expansion.?, &sig, &named, inputs[0..slots], kind, &tuples, codes, computed);
+        // An inferred caller also propagates declared errors that the expanded
+        // body never emits. Explicit anyerror cannot be exhausted by name.
+        if (codes) |set| if (!expansion.?.inferred_error_set) {
+            if (sig.result.errors()) |declared| {
+                for (declared.members) |field| _ = try set.code(s.evaluation.scratch, declared.zir.nullTerminatedString(@fromBackingInt(field)));
+            } else set.open = true;
+        };
         if (runtime_call) expanded.emitted.value = try s.runtimeValue(expanded.emitted.value);
         if (expanded == .emitted) {
             expanded.emitted.borrows_local = borrows_local;
@@ -8097,7 +8153,9 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             continue;
         }
         if (ty.elem != .scalar and !ty.passing.isMany()) return error.UnsupportedSignature;
-        const local: Local = if (named.enums[index]) |e|
+        const local: Local = if (sig.error_params.isSet(index))
+            .{ .error_identity = inputs[slot] }
+        else if (named.enums[index]) |e|
             .{ .enum_value = .{ .ty = e, .ref = inputs[slot] } }
         else if (named.records[index]) |record|
             .{ .packed_value = .{ .ty = record, .ref = inputs[slot] } }
@@ -9013,23 +9071,61 @@ fn endSelection(s: *Sema, i: Inst.Index, sel: switch_cases.Selection) void {
     _ = s.locals.remove(capture.toRef());
 }
 
-const EnumLabels = struct {
+const SwitchLabels = struct {
     sema: *Sema,
-    ty: *const Enum,
+    ty: union(enum) { enumeration: *const Enum, errors: *ErrorNames },
     owner: Inst.Index,
-    count: usize,
 
-    pub fn member(labels: EnumLabels, name: []const u8) !i128 {
-        return labels.ty.fields.get(name) orelse {
+    pub fn count(labels: SwitchLabels) ?usize {
+        return switch (labels.ty) {
+            .enumeration => |e| e.fields.count(),
+            .errors => |set| set.count(),
+        };
+    }
+
+    pub fn errorValue(labels: SwitchLabels, name: []const u8) !i128 {
+        if (labels.ty != .errors) return error.TypeMismatch;
+        const set = labels.ty.errors;
+        const s = labels.sema;
+        const code = if (set.open) try set.code(s.evaluation.scratch, name) else set.lookup(name);
+        if (code) |value| return value;
+        const p = &s.file.program;
+        const node = p.data(labels.owner).pl_node.src_node.toAbsolute(s.baseline);
+        try s.missingError(p.tree.nodeToSpan(node), name);
+        unreachable;
+    }
+
+    pub fn member(labels: SwitchLabels, name: []const u8) !i128 {
+        if (labels.ty != .enumeration) return error.TypeMismatch;
+        return labels.ty.enumeration.fields.get(name) orelse {
             try labels.sema.enumDiagnostic(labels.owner, "enum has no member named '{s}'", .{name});
             return error.MissingMember;
         };
     }
 
-    pub fn qualified(labels: EnumLabels, ref: Inst.Ref) anyerror!i128 {
+    pub fn qualified(labels: SwitchLabels, ref: Inst.Ref) anyerror!i128 {
+        if (labels.ty != .enumeration) return error.TypeMismatch;
         const s = labels.sema;
-        const value = try s.enumValue(labels.owner, labels.ty, try s.infer(ref, 0, null));
-        return s.knownInt(Operand.typed(labels.ty.tag, value.enum_value.ref)) orelse error.RuntimeArgument;
+        const ty = labels.ty.enumeration;
+        const value = try s.enumValue(labels.owner, ty, try s.infer(ref, 0, null));
+        return s.knownInt(Operand.typed(ty.tag, value.enum_value.ref)) orelse error.RuntimeArgument;
+    }
+
+    fn decode(labels: SwitchLabels, depth: u32, mode: switch_cases.Mode) !switch_cases.Switch {
+        const s = labels.sema;
+        const i = labels.owner;
+        return switch_cases.decodeCases(s.arena, s.file.program.zir, i, 63 - depth, labels, mode) catch |err| {
+            switch (err) {
+                error.DuplicateSwitchValue => try s.enumDiagnostic(i, "duplicate switch value", .{}),
+                error.MissingSwitchCase => if (labels.count() == null)
+                    try s.enumDiagnostic(i, "else prong required when switching on type 'anyerror'", .{})
+                else
+                    try s.enumDiagnostic(i, "switch must handle all possibilities", .{}),
+                error.UnreachableElse => try s.enumDiagnostic(i, "unreachable else prong; all cases already handled", .{}),
+                else => {},
+            }
+            return err;
+        };
     }
 };
 
@@ -9049,16 +9145,8 @@ fn typedSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode, ope
     if (key != .value) return error.UnsupportedExpression;
     const sw = if (operand == .enum_value) blk: {
         const e = operand.enum_value.ty;
-        const labels: EnumLabels = .{ .sema = s, .ty = e, .owner = i, .count = e.fields.count() };
-        break :blk switch_cases.decodeCases(s.arena, zir, i, 63 - depth, labels, mode) catch |err| {
-            switch (err) {
-                error.DuplicateSwitchValue => try s.enumDiagnostic(i, "duplicate switch value", .{}),
-                error.MissingSwitchCase => try s.enumDiagnostic(i, "switch must handle all possibilities", .{}),
-                error.UnreachableElse => try s.enumDiagnostic(i, "unreachable else prong; all cases already handled", .{}),
-                else => {},
-            }
-            return err;
-        };
+        const labels: SwitchLabels = .{ .sema = s, .ty = .{ .enumeration = e }, .owner = i };
+        break :blk try labels.decode(depth, mode);
     } else try switch_cases.decodeCases(s.arena, zir, i, 63 - depth, null, mode);
     return .{ key, sw };
 }

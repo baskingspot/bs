@@ -1,4 +1,4 @@
-//! Integer, enum and type info switches in successful Zig 0.17 AstGen output.
+//! Integer, enum, error set and type info switches in successful Zig 0.17 AstGen output.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -182,20 +182,21 @@ pub fn directExit(zir: Zir, body: []const Inst.Index, tag: Inst.Tag) ?Inst.Index
 pub const Mode = enum { expression, literal_expression, returns, statement };
 
 pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, labels: anytype, mode: Mode) !Switch {
-    const is_enum = @TypeOf(labels) != @TypeOf(null);
-    if (zir.instructions.items(.tag)[@backingInt(i)] != .switch_block) return error.UnsupportedExpression;
+    const named = @TypeOf(labels) != @TypeOf(null);
+    const tag = zir.instructions.items(.tag)[@backingInt(i)];
+    if (tag != .switch_block and !(named and tag == .switch_block_err_union)) return error.UnsupportedExpression;
     const block = zir.getSwitchBlock(i);
     if (block.has_continue or block.has_under) return error.UnsupportedExpression;
     const count = block.totalItemsLen();
     if (count > max_items) return error.ExpressionTooDeep;
-    if (is_enum and block.anyRanges()) return error.UnsupportedExpression;
+    if (named and block.anyRanges()) return error.UnsupportedExpression;
     var reader: Reader = .{ .zir = zir, .target = i, .offset = block.end, .mode = mode };
     const other: ?Arm = if (block.else_case) |fallback| blk: {
         if (fallback.capture != .none and !(mode == .literal_expression and fallback.capture == .by_val)) return error.UnsupportedExpression;
         if (fallback.is_inline or fallback.has_tag_capture) return error.UnsupportedExpression;
-        if (!is_enum and mode == .expression) if (errorFallback(zir, block)) |ret| break :blk .{ .body = fallback.body, .result = ret.toRef(), .index = .@"else" };
+        if (!named and mode == .expression) if (errorFallback(zir, block)) |ret| break :blk .{ .body = fallback.body, .result = ret.toRef(), .index = .@"else" };
         break :blk try reader.arm(fallback.body, .@"else");
-    } else if (is_enum) null else return error.UnsupportedExpression;
+    } else if (named) null else return error.UnsupportedExpression;
     const cases = try arena.alloc(Case, block.prong_infos.len);
     const ranges = try arena.alloc(Range, count);
     var used: usize = 0;
@@ -209,7 +210,8 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
         const items = ranges[used..][0 .. c.item_infos.len + c.range_infos.len];
         // The payload follows the arm with all singletons, then endpoint pairs.
         for (c.item_infos, 0..) |item, n| {
-            const value = if (is_enum) switch (item.unwrap()) {
+            const value = if (named) switch (item.unwrap()) {
+                .error_value => |name| try labels.errorValue(zir.nullTerminatedString(name)),
                 .enum_literal => |name| try labels.member(zir.nullTerminatedString(name)),
                 .body_len => |len| blk: {
                     const body = reader.take(len);
@@ -233,17 +235,18 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
             if (item.first > item.last) return error.UnsupportedExpression;
             for (ranges[0..used]) |prev| {
                 if (item.first <= prev.last and prev.first <= item.last)
-                    return if (is_enum) error.DuplicateSwitchValue else error.UnsupportedExpression;
+                    return if (named) error.DuplicateSwitchValue else error.UnsupportedExpression;
             }
             used += 1;
         }
         case.* = .{ .ranges = items, .arm = arm };
     }
-    if (is_enum) {
+    if (named) {
         // All labels are distinct members. Only after proving coverage can
         // the final arm serve as the default without a redundant comparison.
-        if (used == labels.count) {
+        if (used == labels.count()) {
             if (other != null) return error.UnreachableElse;
+            if (cases.len == 0) return error.UnsupportedExpression;
             const last = cases.len - 1;
             return .{ .operand = block.main_operand, .cases = cases[0..last], .fallback = cases[last].arm, .ranges = ranges };
         }
@@ -273,7 +276,9 @@ const Reader = struct {
         return br.operand;
     }
 
-    fn arm(r: Reader, body: []const Inst.Index, index: Zir.UnwrappedSwitchBlock.Case.Index) !Arm {
+    fn arm(r: Reader, raw: []const Inst.Index, index: Zir.UnwrappedSwitchBlock.Case.Index) !Arm {
+        // AstGen saves the error trace at entry to each catch switch prong.
+        const body = if (raw.len != 0 and r.zir.instructions.items(.tag)[@backingInt(raw[0])] == .save_err_ret_index) raw[1..] else raw;
         if (directExit(r.zir, body, .@"unreachable")) |trap|
             return .{ .body = body, .result = trap.toRef(), .index = index };
         // Statement lowering visits the whole body, including its stores.

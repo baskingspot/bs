@@ -1157,7 +1157,7 @@ fn resolveType(p: *const Program, ty: generic.Type, sig: *const Signature) !Scal
         .parameter => |i| if (args[i] == .type_arg) args[i].type_arg.scalar() else error.UnsupportedSignature,
         .type_of => |i| switch (args[i]) {
             .target_cpu, .type_arg, .literal, .string, .options, .inline_tuple, .inline_mask, .enum_arg, .tuple, .void_value, .function, .inferred_record => error.UnsupportedSignature,
-            else => if (sig.passing[i] == .value) sig.scalars[i] else error.UnsupportedSignature,
+            else => if (sig.passing[i] == .value and !sig.error_params.isSet(i)) sig.scalars[i] else error.UnsupportedSignature,
         },
         .peers => |query| blk: {
             var it = query;
@@ -1165,7 +1165,7 @@ fn resolveType(p: *const Program, ty: generic.Type, sig: *const Signature) !Scal
             while (it.next()) |i| switch (args[i]) {
                 .literal => try peers.add(null, true),
                 .fixed, .inferred, .value_arg => {
-                    if (sig.passing[i] != .value) return error.UnsupportedSignature;
+                    if (sig.passing[i] != .value or sig.error_params.isSet(i)) return error.UnsupportedSignature;
                     try peers.add(sig.scalars[i], args[i] == .value_arg);
                 },
                 else => return error.UnsupportedSignature,
@@ -1191,6 +1191,7 @@ pub const Signature = struct {
     scalars: [ir.max_arguments]Scalar,
     passing: [ir.max_arguments]pointer.Passing,
     void_params: std.bit_set.Static(ir.max_arguments),
+    error_params: std.bit_set.Static(ir.max_arguments),
     type_slices: std.bit_set.Static(ir.max_arguments),
     floats: ir.FloatAbi,
     count: u8,
@@ -1203,6 +1204,7 @@ pub const Signature = struct {
             .scalars = undefined,
             .passing = undefined,
             .void_params = .empty,
+            .error_params = .empty,
             .type_slices = .empty,
             .floats = .empty,
             .count = @intCast(count),
@@ -1241,7 +1243,7 @@ pub const Signature = struct {
             const ty = try proto.parameter(zir, param);
             if (sig.isVoid(ty) != actual.void_params.isSet(i)) return error.TypeMismatch;
             if (actual.void_params.isSet(i)) continue;
-            if (actual.passing[i] != .value or actual.aggregate_info[i].record != null or
+            if (actual.error_params.isSet(i) or actual.passing[i] != .value or actual.aggregate_info[i].record != null or
                 !std.meta.eql(try p.resolveType(ty, sig), actual.scalars[i])) return error.TypeMismatch;
         }
         const ret = try proto.result(zir);
@@ -1318,6 +1320,11 @@ pub const Signature = struct {
     pub fn namedComptime(p: *const Program, param: generic.Parameter) bool {
         if (!param.is_comptime or param.ty != .ref) return false;
         return p.tag(param.ty.ref.toIndex() orelse return false) == .decl_val;
+    }
+
+    fn errorParameter(sig: *Signature, index: usize) Scalar {
+        sig.error_params.set(index);
+        return .{ .integer = .usize };
     }
 
     // Resolve from left to right, both while emitting arguments and when
@@ -1418,6 +1425,7 @@ pub const Signature = struct {
             break :blk arg.inferred;
         } else blk: {
             if (arg != .fixed) return error.UnsupportedSignature;
+            if (param.ty == .ref and param.ty.ref == .anyerror_type) break :blk sig.errorParameter(index);
             if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .ref) {
                 if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .decl_val) {
                     break :blk .{ .integer = try resolver.resolve(index, param.ty.ref) };
@@ -1505,6 +1513,7 @@ pub const Signature = struct {
     pub fn eql(a: *const Signature, b: *const Signature) bool {
         if (a.count != b.count or a.instance.len != b.instance.len or !a.result.same(b.result)) return false;
         if (!a.void_params.eql(b.void_params)) return false;
+        if (!a.error_params.eql(b.error_params)) return false;
         if (a.floats.result != b.floats.result or !a.floats.args.eql(b.floats.args)) return false;
         for (0..a.count) |index| {
             if (a.void_params.isSet(index)) continue;
@@ -1780,7 +1789,9 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
         if (slots > ir.max_arguments) return error.UnsupportedSignature;
         if (decl.linkage != .normal and (passing.isSlice() or passing.isMany())) return error.UnsupportedSignature;
         const self = if (context) |c| try c.factory.selfType(c.arena, p, ref) else null;
-        const elem: Element = if (external)
+        const elem: Element = if (ref == .anyerror_type and passing == .value and decl.linkage == .normal)
+            .{ .scalar = sig.errorParameter(index) }
+        else if (external)
             try p.externType(ref, passing)
         else if (self) |r| blk: {
             if (index != 0 or passing.isSlice() or passing.isMany()) return error.UnsupportedSignature;

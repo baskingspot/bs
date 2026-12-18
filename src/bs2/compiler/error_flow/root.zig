@@ -3,12 +3,66 @@
 //! payload types and lowers the call and its arguments in evaluation order.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
 const frontend = @import("frontend");
 const Ast = frontend.Ast;
 const Zir = frontend.Zir;
 const Inst = Zir.Inst;
+
+/// Private calls pass the address of one byte per distinct error. Own
+/// the decoded name for replay and let each link assign fresh addresses.
+pub fn identity(arena: Allocator, name: []const u8) !struct { symbol: []const u8, name: []const u8 } {
+    const prefix = ":error:";
+    const symbol = try arena.print(prefix ++ "{s}", .{name});
+    return .{ .symbol = symbol, .name = symbol[prefix.len..] };
+}
+
+/// One catch and the calls expanded into it borrow names from their ZIR.
+/// Code zero means success. No code escapes the expansion.
+pub const Capture = struct {
+    names: std.array_hash_map.String(void),
+    open: bool,
+
+    pub const empty: Capture = .{ .names = .empty, .open = false };
+
+    pub fn lookup(set: *const Capture, name: []const u8) ?u8 {
+        const index = set.names.getIndex(name) orelse return null;
+        return @intCast(index + 1);
+    }
+
+    pub fn code(set: *Capture, arena: Allocator, name: []const u8) !u8 {
+        if (set.names.count() == std.math.maxInt(u8)) return set.lookup(name) orelse error.BudgetExceeded;
+        const entry = try set.names.getOrPut(arena, name);
+        return @intCast(entry.index + 1);
+    }
+
+    pub fn count(set: *const Capture) ?usize {
+        return if (set.open) null else set.names.count();
+    }
+};
+
+test "a full capture keeps every old code and reserves zero for success" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var set: Capture = .empty;
+    var seen = std.bit_set.Static(256).empty;
+    seen.set(0);
+    var codes: [255]u8 = undefined;
+    for (&codes, 0..) |*code, i| {
+        code.* = try set.code(a, try a.print("E{d}", .{i}));
+        try testing.expect(!seen.isSet(code.*));
+        seen.set(code.*);
+    }
+    try testing.expectError(error.BudgetExceeded, set.code(a, "Extra"));
+    try testing.expectEqual(null, set.lookup("Extra"));
+    try testing.expectEqual(255, set.count().?);
+    set.open = true;
+    try testing.expectEqual(null, set.count());
+    for (codes, 0..) |code, i| try testing.expectEqual(code, try set.code(a, try a.print("E{d}", .{i})));
+}
 
 /// File-local interned identifiers in first occurrence order. Discard the
 /// builder on overflow; a partial set must never reach a signature.
