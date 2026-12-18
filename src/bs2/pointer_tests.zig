@@ -2171,7 +2171,9 @@ test "callback binding checks array lengths, elements and both words of u128" {
         try testing.expectError(error.TypeMismatch, s.begin(prefix ++ params ++ suffix, "start"));
     }
     const nine = "[]u8, []u8, []u8, []u8, []u8, []u8, []u8, []u8, []u8, ";
-    try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ nine ++ "u8, [0]u8, u128" ++ suffix, "start"));
+    // The empty array fits in 21 words, so binding reaches the type check.
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ nine ++ "u8, [0]u8, u128" ++ suffix, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ nine ++ "u8, [1]u8, u128" ++ suffix, "start"));
 }
 
 test "callbacks check parameter identity, argument mutability and expanded slot limits" {

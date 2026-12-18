@@ -3130,6 +3130,15 @@ fn minimalParameter(s: *Sema, start: u8) !Local {
     return .minimal(words);
 }
 
+fn zeroParameter(s: *Sema, ty: Program.Parameter, named: *const NamedParams, index: usize) !Local {
+    if (ty.passing == .array_value) return .{ .sequence = try s.arrayStorage(ty.elem, ty.array_len, ty.array_sentinel) };
+    if (ty.elem == .record) return .{ .record = .{ .ty = ty.elem.record, .ptr = try s.stackSpace(ty.elem.record.layout) } };
+    const zero = try s.add(try s.constant(0, Program.zero_bit));
+    if (named.enums[index]) |e| return .{ .enum_value = .{ .ty = e, .ref = zero } };
+    if (named.records[index]) |record| return record.local(zero);
+    return .typed(ty.elem.scalar, zero);
+}
+
 pub fn analyzeMain(s: *Sema, main: Program.Main) !ir.Function {
     s.beginFunction();
     try s.locals.put(s.arena, main.param.toRef(), try s.minimalParameter(0));
@@ -3147,7 +3156,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     s.beginFunction();
     var tuples: [Program.max_parameters][]Local = undefined;
     var vector_slots: [Program.max_parameters]ir.Ref = undefined;
-    var empty_records: std.bit_set.Static(Program.max_parameters) = .empty;
+    var erased: std.bit_set.Static(Program.max_parameters) = .empty;
     var layout: Program.CallLayout = .empty;
     for (info.params, 0..) |param, index| {
         if (s.caller.instance.len != 0 and s.caller.instance[index] == .tuple) {
@@ -3199,6 +3208,10 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         }
         const ty = info.signature.parameter(index);
         try s.observeElement(ty.elem);
+        if (span.len == 0) {
+            erased.set(index);
+            continue;
+        }
         const local: Local = if (info.signature.error_params.isSet(index))
             .{ .error_identity = try s.parameter(slot, .qword) }
         else if (info.signature.optional_records.isSet(index))
@@ -3224,10 +3237,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
                 .ref = try s.parameter(slot, .qword),
                 .status = try s.parameter(slot + 1, .byte),
             } } else Local.typed(scalar, try s.parameter(slot, scalar.storage())),
-            .record => |record| if (span.len == 0) {
-                empty_records.set(index);
-                continue;
-            } else .{ .record = .{ .ty = record, .ptr = try s.parameter(slot, .qword) } },
+            .record => |record| .{ .record = .{ .ty = record, .ptr = try s.parameter(slot, .qword) } },
         };
         try s.locals.put(s.arena, param.toRef(), local);
     }
@@ -3263,9 +3273,9 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         if (info.signature.vector_lens[index] != 0) {
             try s.locals.put(s.arena, param.toRef(), try s.vectorParameter(vector_slots[index], info.signature.scalars[index], info.signature.vector_lens[index]));
         }
-        if (empty_records.isSet(index)) {
-            const record = info.signature.parameter(index).elem.record;
-            try s.locals.put(s.arena, param.toRef(), .{ .record = .{ .ty = record, .ptr = try s.stackSpace(record.layout) } });
+        if (erased.isSet(index)) {
+            try s.locals.put(s.arena, param.toRef(), try s.zeroParameter(info.signature.parameter(index), &named, index));
+            continue;
         }
         if (s.caller.instance.len != 0 and s.caller.instance[index] == .tuple) {
             for (s.caller.instance[index].tuple, tuples[index]) |field, *element| {
@@ -21190,7 +21200,9 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
     }
     if (result == .optional_error) return s.endReturn(try s.optionalErrorWord(result.optional_error, try s.infer(ref, depth + 1, null)));
     if (result == .error_void or result == .plain_void) {
-        if (ref != .void_value) {
+        if (try s.findLocal(ref)) |local| {
+            if (local != .void_value) return error.TypeMismatch;
+        } else if (ref != .void_value) {
             const call = ref.toIndex() orelse return error.TypeMismatch;
             const value = if (p.tag(call) == .block_comptime)
                 try s.comptimeResult(call)
@@ -24654,6 +24666,14 @@ const CallArguments = struct {
         return a.inputs[0..a.layout.count];
     }
 
+    // Evaluate and type-check even when this argument has no ABI word.
+    fn putWord(a: *CallArguments, span: Program.CallLayout.Span, word: ir.Ref, signed: bool) void {
+        if (span.len == 0) return;
+        assert(span.len == 1);
+        a.inputs[span.start] = word;
+        if (signed) a.signed.set(span.start);
+    }
+
     fn rememberRecord(a: *CallArguments, record: RecordPointer) void {
         a.records[a.record_count] = record;
         a.record_count += 1;
@@ -24807,7 +24827,7 @@ const CallArguments = struct {
                 a.table_count += 1;
             }
             s.includeSequence(&a.local, arg, seq);
-            a.inputs[slot] = seq.ptr;
+            if (span.len != 0) a.inputs[slot] = seq.ptr;
             if (ty.passing.isSlice()) {
                 a.inputs[slot + 1] = seq.len;
                 if (ty.elem == .slice) return seq.descriptorTable();
@@ -24819,22 +24839,22 @@ const CallArguments = struct {
                 a.inputs[slot] = try s.recordArgument(record);
             }
         } else if (op.enum_type) |e| {
-            a.inputs[slot] = if (op.inferred != .none) op.inferred.word else blk: {
+            const word = if (op.inferred != .none) op.inferred.word else blk: {
                 const value = if (op.value) |v| v.* else try s.enumArgument(op.call, arg, depth + 1, e);
                 break :blk (try s.enumValue(op.call, e, value)).enum_value.ref;
             };
-            if (e.tag.signedness() == .signed) a.signed.set(slot);
+            a.putWord(span, word, e.tag.signedness() == .signed);
         } else if (ty.elem.scalar.wideOptional()) {
             const opt = try s.wideOptionalValue(ty.elem.scalar.optional, arg, depth + 1);
             a.inputs[slot..][0..2].* = .{ opt.ref, opt.status.? };
         } else {
             const scalar = ty.elem.scalar;
             // Only a known declaration can prove a literal undefined is ignored.
-            a.inputs[slot] = if (arg == .undef and sig.discarded.isSet(index)) blk: {
+            const word = if (arg == .undef and sig.discarded.isSet(index)) blk: {
                 a.placeholders.set(index);
                 break :blk try s.add(.{ .width = scalar.storage(), .kind = .{ .constant = 0 } });
             } else try op.scalar(s, scalar, depth);
-            if (scalar == .integer and scalar.integer.signedness() == .signed) a.signed.set(slot);
+            a.putWord(span, word, scalar == .integer and scalar.integer.signedness() == .signed);
         }
         return null;
     }
@@ -25220,8 +25240,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         } else {
             const expected = named.enums[0] orelse return error.TypeMismatch;
             const span = try sig.place(&frame.layout, 0);
-            frame.inputs[span.start] = (try s.enumValue(i, expected, obj)).enum_value.ref;
-            if (expected.tag.signedness() == .signed) frame.signed.set(span.start);
+            const word = (try s.enumValue(i, expected, obj)).enum_value.ref;
+            frame.putWord(span, word, expected.tag.signedness() == .signed);
         }
     }
     if (receiver) |obj| {
@@ -25551,7 +25571,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             frame.inputs[span.start] = operand.ref;
             inline_only = true;
         } else if (named.records[index]) |record| {
-            frame.inputs[span.start] = try s.packedArgument(i, arg, record, depth + 1);
+            frame.putWord(span, try s.packedArgument(i, arg, record, depth + 1), false);
         } else if (instance.len != 0 and instance[index] == .inferred_packed_pointer) {
             frame.inputs[span.start] = op.inferred.word;
             frame.local.data = true;
@@ -25906,6 +25926,10 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             continue;
         }
         const ty = sig.parameter(index);
+        if (span.len == 0) {
+            try child.locals.put(s.arena, param.toRef(), try child.zeroParameter(ty, named, index));
+            continue;
+        }
         if (sig.optional_records.isSet(index)) {
             try child.locals.put(s.arena, param.toRef(), .{ .optional_record = .{ .ty = ty.elem.record, .ptr = inputs[slot] } });
             continue;
@@ -25925,8 +25949,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             continue;
         }
         if (ty.elem == .record and ty.passing == .value) {
-            const ptr = if (span.len == 0) try child.stackSpace(ty.elem.record.layout) else inputs[slot];
-            try child.locals.put(s.arena, param.toRef(), .{ .record = .{ .ty = ty.elem.record, .ptr = ptr } });
+            try child.locals.put(s.arena, param.toRef(), .{ .record = .{ .ty = ty.elem.record, .ptr = inputs[slot] } });
             continue;
         }
         if (ty.elem != .scalar and !ty.passing.isMany() and ty.passing != .read_only and ty.passing != .writable) return error.UnsupportedSignature;
@@ -29466,6 +29489,16 @@ fn joinValues(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: Inst.Ref, else
         std.mem.swap(Inst.Ref, &then_ref, &else_ref);
     }
     var arm_value = try s.conditionalOperand(then_ref, depth + 1, arg_type, slice);
+    if (arm_value == .void_value) {
+        // Keep the control flow for effects, using the branch operand as
+        // the IR join value just as for a pair of memory stores.
+        const operand = s.blocks.items[split].exit.branch.lhs;
+        const yes = try s.endArm(operand);
+        try s.beginElse(split);
+        if (try s.conditionalOperand(else_ref, depth + 1, arg_type, slice) != .void_value) return error.TypeMismatch;
+        _ = try s.merge(split, yes, try s.endArm(operand), s.values.items[operand].width);
+        return .void_value;
+    }
     if (else_ref == .undef) {
         const ty, const ref = try s.localWord(arm_value);
         const yes = try s.endArm(ref);

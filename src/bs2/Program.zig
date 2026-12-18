@@ -1639,7 +1639,10 @@ pub const Parameter = struct {
     }
 
     fn shape(param: Parameter) CallLayout.Shape {
-        if (param.passing == .value and param.elem == .record and param.elem.record.fields.len == 0) return .erased;
+        if (param.passing == .value and param.elem == .record and param.elem.record.layout.size == 0) return .erased;
+        if (param.passing == .value and param.elem == .scalar and param.elem.scalar.zeroBit()) return .erased;
+        if (param.passing == .array_value and (param.elem.scalar.zeroBit() or
+            (param.array_len == 0 and param.array_sentinel == null))) return .erased;
         if (param.wideInteger() != null or param.tagged_optional) return .wide;
         if (param.passing == .value and param.elem == .scalar and param.elem.scalar.wideOptional()) return .wide;
         return .{ .passing = param.passing };
@@ -3644,6 +3647,18 @@ pub const Signature = struct {
         return .{ .elem = scalar, .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature };
     }
 
+    fn fixedArrayParameter(sig: *Signature, index: usize, p: *const Program, array: generic.Array) !void {
+        const elem = try arrayTypeValue(sig.instance, p, array.params, array.elem);
+        if (array.mode == .value and (elem.is(.void_type) or (elem == .small and elem.small == zero_bit))) {
+            const len = try dimension(sig.instance, p, array.params, array.len, 0);
+            return sig.arrayParameter(index, .{
+                .elem = if (elem.is(.void_type)) .void_value else .{ .integer = zero_bit },
+                .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature,
+            }, .value);
+        }
+        sig.arrayParameter(index, try fixedArray(sig.instance, p, array), array.mode);
+    }
+
     fn arrayParameter(sig: *Signature, index: usize, ty: FixedArray, mode: generic.Array.Mode) void {
         sig.aggregate_info[index] = .{ .array_len = ty.len };
         sig.passing[index] = switch (mode) {
@@ -3863,8 +3878,7 @@ pub const Signature = struct {
         }
         if (param.ty == .array) {
             if (param.is_comptime or arg != .fixed) return error.UnsupportedSignature;
-            const array = param.ty.array;
-            return sig.arrayParameter(index, try fixedArray(sig.instance, p, array), array.mode);
+            return sig.fixedArrayParameter(index, p, param.ty.array);
         }
         if (param.ty == .callback) {
             if (param.is_comptime or arg != .fixed or @TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
@@ -4869,7 +4883,7 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
     for (proto.params, 0..) |param, i| {
         if (param == .array) {
             if (param.array.mode != .value) return error.UnsupportedSignature;
-            sig.arrayParameter(i, try Signature.fixedArray(sig.instance, p, param.array), .value);
+            try sig.fixedArrayParameter(i, p, param.array);
             _ = try sig.place(&layout, i);
             continue;
         }
@@ -5014,7 +5028,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
         };
         if (try generic.fixedArray(p.zir, param_body[0 .. param_body.len - 1], ref, &.{})) |array| {
             if (decl.linkage != .normal) return error.UnsupportedSignature;
-            sig.arrayParameter(index, try Signature.fixedArray(sig.instance, p, array), array.mode);
+            try sig.fixedArrayParameter(index, p, array);
             _ = try sig.place(&layout, index);
             continue;
         }

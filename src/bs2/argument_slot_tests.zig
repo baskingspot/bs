@@ -57,6 +57,70 @@ test "empty records need neither storage nor argument or result pointer slots" {
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
 }
 
+test "zero-bit parameters keep their types but only the byte and signed word cross the call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\const Z = struct { marker: void };
+        \\const E = enum { only };
+        \\fn pick(a: u8, b: void, c: u0, d: i16, e: [0]u8, z: Z, f: [2]void, g: E) !void {
+        \\    const v = b;
+        \\    const vv: void = if (a == 2) v else {};
+        \\    if (c != 0 or e.len != 0 or f.len != 2 or g != .only or z.marker != {}) unreachable;
+        \\    if (a != 2 or d != -6) unreachable;
+        \\    return vv;
+        \\}
+        \\export fn start() u8 {
+        \\    pick(2, {}, 0, -6, .{}, .{ .marker = {} }, .{ {}, {} }, .only) catch unreachable;
+        \\    return 42;
+        \\}
+    , "start");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var params: usize = 0;
+    var calls: usize = 0;
+    while (try s.next(arena.allocator())) |job| {
+        for (job.input.values) |v| switch (v.kind) {
+            .parameter => {
+                try testing.expect(if (params == 0) v.width == .byte else v.width == .word);
+                params += 1;
+            },
+            .call => |call| {
+                try testing.expectEqual(2, call.len);
+                try testing.expect(!call.signed.isSet(0) and call.signed.isSet(1));
+                calls += 1;
+            },
+            else => {},
+        };
+        try testing.expect(try s.accept(try job.run()));
+    }
+    try testing.expectEqual(2, params);
+    try testing.expectEqual(1, calls);
+    const image = try s.finish();
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "erased arguments run between live reads and only the selected void arm runs" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn bump(p: *u8) void { p.* += 1; }
+        \\fn zero(p: *u8) u0 { p.* *= 2; return 0; }
+        \\fn choose(a: u8, b: void, c: u0, d: u8, p: *u8) void {
+        \\    const vv: void = if (a == 2) b else bump(p);
+        \\    if (c != 0 or d != (a + 1) * 2) unreachable;
+        \\    return vv;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 2;
+        \\    choose(n, bump(&n), zero(&n), n, &n);
+        \\    choose(n, bump(&n), zero(&n), n, &n);
+        \\    return n;
+        \\}
+    , "start", 15);
+}
+
 test "empty records preserve argument effects and nominal types across signature edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
