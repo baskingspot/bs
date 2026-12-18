@@ -97,7 +97,7 @@ fn execute(io: Io, image: []const u8) !Outcome {
 
 const Outcomes = std.EnumArray(Outcome, usize);
 
-// One range owns these immutable copies. Reread every dependency: only exact
+// One worker owns these immutable copies. Reread every dependency: only exact
 // bytes can share syntax. Paths, imports and diagnostics stay session-local.
 const DependencySyntax = struct {
     entries: [32]Session.Syntax = undefined,
@@ -412,35 +412,52 @@ fn lessThan(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
 
-fn measureRange(io: Io, dir: Dir, paths: []const []const u8, mode: Mode, jsonl: bool, out: *Io.Writer) anyerror!void {
+const Ranges = struct {
+    next: std.atomic.Value(usize) = .init(0),
+    buffered: []Io.Writer.Allocating,
+};
+
+fn measureRanges(io: Io, dir: Dir, paths: []const []const u8, mode: Mode, ranges: ?*Ranges, out: *Io.Writer) anyerror!void {
     const gpa = std.heap.smp_allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    var report: Report = .{ .mode = mode, .jsonl = if (jsonl) out else null };
+    var report: Report = .{ .mode = mode };
     defer report.dependencies.deinit(gpa);
+    if (ranges) |queue| {
+        const n = queue.buffered.len + 1;
+        while (true) {
+            const ticket = queue.next.fetchAdd(1, .monotonic);
+            if (ticket >= n) return;
+            // Start both ends early so a costly suffix can't strand the other workers.
+            const i = if (ticket % 2 == 0) ticket / 2 else n - 1 - ticket / 2;
+            report.jsonl = if (i == 0) out else &queue.buffered[i - 1].writer;
+            const range = paths[i * paths.len / n .. (i + 1) * paths.len / n];
+            for (range) |path| try report.measure(arena.allocator(), gpa, io, dir, path);
+        }
+    }
     for (paths) |path| try report.measure(arena.allocator(), gpa, io, dir, path);
-    if (!jsonl) try report.write(out);
+    try report.write(out);
 }
 
 // Only JSONL concatenates without merging counters and blocker examples.
 // Stream the first range and buffer the rest in path order. Cap the number
 // of independent syntax caches and keep neighboring roots together for reuse.
 fn sweep(io: Io, dir: Dir, paths: []const []const u8, mode: Mode, jsonl: bool, out: *Io.Writer) !void {
-    var storage: [3]struct { rows: Io.Writer.Allocating, task: Io.Future(anyerror!void) } = undefined;
-    const count = if (jsonl) @min(paths.len, std.Thread.getCpuCount() catch 1, storage.len + 1) else 1;
+    if (!jsonl) return measureRanges(io, dir, paths, mode, null, out);
+    var storage: [3]Io.Future(anyerror!void) = undefined;
+    const count: usize = @min(paths.len, std.Thread.getCpuCount() catch 1, storage.len + 1);
+    const per_worker = 4;
+    var buffers: [(storage.len + 1) * per_worker - 1]Io.Writer.Allocating = undefined;
+    const ranges = if (count == 1) 1 else @min(paths.len, count * per_worker);
+    var queue: Ranges = .{ .buffered = buffers[0 .. ranges - 1] };
+    for (queue.buffered) |*rows| rows.* = .init(std.heap.smp_allocator);
+    defer for (queue.buffered) |*rows| rows.deinit();
     const workers = storage[0 .. count - 1];
-    for (workers, 1..) |*worker, i| {
-        worker.rows = .init(std.heap.smp_allocator);
-        const range = paths[i * paths.len / count .. (i + 1) * paths.len / count];
-        worker.task = io.async(measureRange, .{ io, dir, range, mode, jsonl, &worker.rows.writer });
-    }
-    defer for (workers) |*worker| worker.rows.deinit();
-    errdefer for (workers) |*worker| worker.task.cancel(io) catch continue;
-    try measureRange(io, dir, paths[0 .. paths.len / count], mode, jsonl, out);
-    for (workers) |*worker| {
-        try worker.task.await(io);
-        try out.writeAll(worker.rows.written());
-    }
+    for (workers) |*worker| worker.* = io.async(measureRanges, .{ io, dir, paths, mode, &queue, out });
+    errdefer for (workers) |*worker| worker.cancel(io) catch continue;
+    try measureRanges(io, dir, paths, mode, &queue, out);
+    for (workers) |*worker| try worker.await(io);
+    for (queue.buffered) |*rows| try out.writeAll(rows.written());
 }
 
 pub fn main(init: std.process.Init) !void {
