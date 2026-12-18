@@ -32,6 +32,84 @@ test "pointer type equality preserves qualifiers, child identity and array senti
     try testing.expectError(error.TypeMismatch, s.begin("export fn answer() u8 { return if (*u8 < *u16) 1 else 0; }", "answer"));
 }
 
+test "typed pointer locals snapshot addresses across reassignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var a = [_]u16{ 4, 17, 30 };
+        \\    var p: [*]u16 = &a;
+        \\    const first = p;
+        \\    p += 2;
+        \\    p[0] += first[0];
+        \\    p -= 1;
+        \\    return @intCast(p[0] + a[2]);
+        \\}
+    , "start", 51);
+    try tests.checkSource(&s,
+        \\fn read(p: *const u8) u8 { return p.*; }
+        \\export fn start() u8 {
+        \\    var a: u8 = 3;
+        \\    var b: u8 = 11;
+        \\    var p: *u8 = &a;
+        \\    const first = p;
+        \\    p = &b;
+        \\    p.* = first.* + 5;
+        \\    return a + read(p);
+        \\}
+    , "start", 11);
+}
+
+test "loop-local pointer uses the bound type argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn sum(comptime P: type, n: usize) u8 {
+        \\    var result: u8 = 0;
+        \\    var i: usize = 0;
+        \\    while (i < n) : (i += 1) {
+        \\        var p: P = "1234";
+        \\        p += i;
+        \\        result += p[0];
+        \\    }
+        \\    return result;
+        \\}
+        \\export fn start() u8 { return sum([*]const u8, 3); }
+    , "start", '1' + '2' + '3');
+}
+
+test "typed pointer slots retain const, sentinel and storage lifetime" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(p: [*:0]const u8) u8 { return p[1]; }
+        \\export fn start() u8 {
+        \\    var p: [*:0]const u8 = undefined;
+        \\    p = "abc";
+        \\    const c: [*c]const u8 = p;
+        \\    return read(p) + read(c);
+        \\}
+    , "start", 'b' * 2);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn start() u8 {
+        \\    var a: u8 = 4;
+        \\    var p: *const u8 = &a;
+        \\    _ = &p;
+        \\    p.* = 3;
+        \\    return a;
+        \\}
+    , "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn leak() [*c]u8 {
+        \\    var a = [_]u8{ 9 };
+        \\    var p: [*]u8 = undefined;
+        \\    p = &a;
+        \\    return p;
+        \\}
+        \\export fn start() u8 { return leak()[0]; }
+    , "start"));
+}
+
 test "integer array pointers retain address and length on slice return" {
     const source =
         \\fn view(comptime P: type, comptime n: usize, addr: usize) error{Full}![]u16 {

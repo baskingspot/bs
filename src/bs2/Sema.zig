@@ -2980,37 +2980,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 .alloc_mut => blk: {
                     if (init_store.lhs != ref) return unsupported;
                     const type_ref = p.data(ptr).un_node.operand;
-                    const operand = try p.typeOperand(type_ref);
-                    if (p.optionalPointer(operand) catch |err| return s.localTypeFailure(local, err)) |opt| {
-                        switch (opt) {
-                            .optional_single => |ty| try s.bindOptionalSingle(ref, try s.optionalSingleValue(ty, init_store.rhs, 0)),
-                            .optional_slice => |slice| try s.bindCursor(ref, try s.optionalSliceValue(slice, init_store.rhs, 0), true),
-                            else => return error.UnsupportedSignature,
-                        }
-                        continue;
-                    }
-                    const ptr_type = pointer.decode(&p.zir, operand) catch |err| return s.localTypeFailure(local, err);
-                    if (ptr_type) |dest| {
-                        if (dest.passing.isC()) {
-                            const initial = try s.manyArgument(init_store.rhs, try p.element(dest.elem), dest.passing, null, 0);
-                            try s.bindCPointer(ref, initial.slice_ptr);
-                            continue;
-                        }
-                        if (dest.passing.isSlice()) {
-                            const query: LayoutQuery = .{ .sema = s, .file = s.file };
-                            const elem = query.element(dest.elem) catch |err| return s.localTypeFailure(local, err);
-                            const seq = try s.sequenceArgument(init_store.rhs, elem, dest.passing, 0);
-                            try s.bindCursor(ref, seq, false);
-                            continue;
-                        }
-                    }
-                    const bound = s.boundType(type_ref) catch |err| return s.localTypeFailure(local, err);
-                    if (bound == .pointer and bound.pointer.size == .slice) {
-                        const info = bound.pointer;
-                        const elem: Program.Element = .{ .scalar = .{ .integer = info.child } };
-                        try s.bindCursor(ref, try s.sequenceAs(init_store.rhs, elem, info.passing(), info.attrs.alignment, 0), false);
-                        continue;
-                    }
+                    const bound = (s.bindTypedPointer(type_ref, init_store) catch |err| return s.localTypeFailure(local, err)) orelse continue;
                     if (bound == .layout_int and bound.layout_int.isWideUnsigned()) {
                         try s.bindWide(ref, try s.wideOperand(try s.infer(init_store.rhs, 0, null), bound.layout_int));
                         continue;
@@ -5960,7 +5930,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 result.operand = .{ .kind = .address, .ref = ptr };
                 return .{ .byte_vector = result };
             }
-            if ((tag == .add or (tag == .sub and lhs.isC())) and lhs == .slice_ptr and rhs == .integer) {
+            if ((tag == .add or tag == .sub) and lhs == .slice_ptr and rhs == .integer) {
                 var ptr = lhs.slice_ptr;
                 // An offset can change explicit alignment and the remaining extent.
                 if (ptr.alignment != null or ptr.extent != null) return error.UnsupportedExpression;
@@ -7052,7 +7022,11 @@ fn inferVariable(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref) !?Variable {
         return null;
     }
     if (value.isC()) {
-        try s.bindCPointer(dest, value.slice_ptr);
+        const ptr = value.slice_ptr;
+        if (ptr.alignment != null) return error.UnsupportedSignature;
+        const cursor = try s.newCursor(ptr.elem, if (ptr.writable) .mutable_c else .c, false);
+        try s.storeCursorAddress(cursor, ptr.ptr, ptr.local_storage);
+        try s.locals.put(s.arena, dest, .{ .cursor = cursor });
         return null;
     }
     if (value == .optional_single) {
@@ -7171,28 +7145,70 @@ fn bindWideOptional(s: *Sema, ref: Inst.Ref, opt: Local.Optional) !void {
     try s.locals.put(s.arena, ref, .{ .wide_slot = .{ .ptr = ptr, .ty = opt.ty.integer } });
 }
 
-fn bindCPointer(s: *Sema, ref: Inst.Ref, ptr: Many) !void {
-    if (ptr.alignment != null) return error.UnsupportedSignature;
+// Return the resolved type to the scalar path only when no pointer was bound.
+fn bindTypedPointer(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeValue {
+    const p = &s.file.program;
+    const operand = try p.typeOperand(target);
+    if (try p.optionalPointer(operand)) |opt| {
+        switch (opt) {
+            .optional_single => |ty| try s.bindOptionalSingle(store.lhs, try s.optionalSingleValue(ty, store.rhs, 0)),
+            .optional_slice => |slice| try s.bindCursor(store.lhs, try s.optionalSliceValue(slice, store.rhs, 0), true),
+            else => return error.UnsupportedSignature,
+        }
+        return null;
+    }
+    const cursor = if (try pointer.decode(&p.zir, operand)) |ptr| blk: {
+        if (ptr.passing.isSlice()) {
+            const query: LayoutQuery = .{ .sema = s, .file = s.file };
+            break :blk try s.newCursor(try query.element(ptr.elem), ptr.passing, false);
+        }
+        const child = try s.boundType(ptr.elem);
+        if (child != .ref) return error.UnsupportedSignature;
+        break :blk try s.newCursor(.{ .scalar = .{ .integer = try child.integer() } }, ptr.passing, false);
+    } else blk: {
+        const bound = try s.boundType(target);
+        if (bound != .pointer) return bound;
+        const info = bound.pointer;
+        if (info.attrs.alignment != null) return error.UnsupportedSignature;
+        break :blk try s.newCursor(.{ .scalar = .{ .integer = info.child } }, info.passing(), false);
+    };
+    try s.storePointer(cursor, store.rhs);
+    try s.locals.put(s.arena, store.lhs, .{ .cursor = cursor });
+    return null;
+}
+
+fn storePointer(s: *Sema, cursor: *Cursor, rhs: Inst.Ref) !void {
+    if (cursor.passing.isSlice()) {
+        const seq = if (cursor.optional)
+            try s.optionalSliceValue(.{ .elem = cursor.elem, .passing = cursor.passing }, rhs, 0)
+        else
+            try s.sequenceArgument(rhs, cursor.elem, cursor.passing, 0);
+        return s.storeCursor(cursor, seq);
+    }
+    if (rhs == .undef) return s.poison(cursor.slot, try s.coerce(.{ .literal = 8 }, usize_type));
+    if (cursor.passing.isMany()) {
+        const ptr = (try s.manyArgument(rhs, cursor.elem, cursor.passing, null, 0)).slice_ptr;
+        return s.storeCursorAddress(cursor, ptr.ptr, ptr.local_storage);
+    }
+    const source = try s.pointerValue(rhs, 0);
+    const ptr = try source.coerceTo(cursor.elem.scalar.integer, cursor.passing == .writable);
+    try s.storeCursorAddress(cursor, ptr.ptr, ptr.local_storage);
+}
+
+fn newCursor(s: *Sema, elem: Program.Element, passing: pointer.Passing, optional: bool) !*Cursor {
     const cursor = try s.arena.create(Cursor);
     cursor.* = .{
-        .slot = try s.stackSpace(.{ .size = 8, .alignment = 8 }),
-        .elem = ptr.elem,
-        .passing = if (ptr.writable) .mutable_c else .c,
-        .optional = false,
+        .slot = try s.stackSpace(.{ .size = if (passing.isSlice()) 16 else 8, .alignment = 8 }),
+        .elem = elem,
+        .passing = passing,
+        .optional = optional,
     };
-    try s.storeCursorAddress(cursor, ptr.ptr, ptr.local_storage);
-    try s.locals.put(s.arena, ref, .{ .cursor = cursor });
+    return cursor;
 }
 
 fn bindCursor(s: *Sema, ref: Inst.Ref, seq: Sequence, optional: bool) !void {
     if (seq.alignment != null) return error.UnsupportedSignature;
-    const cursor = try s.arena.create(Cursor);
-    cursor.* = .{
-        .slot = try s.stackSpace(.{ .size = 16, .alignment = 8 }),
-        .elem = seq.elem,
-        .passing = try seq.slicePassing(),
-        .optional = optional,
-    };
+    const cursor = try s.newCursor(seq.elem, try seq.slicePassing(), optional);
     try s.storeCursor(cursor, seq);
     try s.locals.put(s.arena, ref, .{ .cursor = cursor });
 }
@@ -7214,10 +7230,17 @@ fn storeCursor(s: *Sema, cursor: *Cursor, seq: Sequence) !void {
 
 fn loadCursor(s: *Sema, ref: Inst.Ref, cursor: *const Cursor) !Local {
     const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = cursor.slot, .offset = 0 } } });
-    if (cursor.passing.isC()) return .{ .slice_ptr = .{
+    if (cursor.passing == .writable or cursor.passing == .read_only) return .{ .pointer = .{
+        .ty = cursor.elem.scalar.integer,
+        .ptr = ptr,
+        .writable = cursor.passing == .writable,
+        .local_storage = cursor.local_storage,
+    } };
+    if (cursor.passing.isMany()) return .{ .slice_ptr = .{
         .elem = cursor.elem,
         .ptr = ptr,
-        .is_c = true,
+        .is_c = cursor.passing.isC(),
+        .terminated = cursor.passing.terminated(),
         .writable = cursor.passing.isMutableMany(),
         .local_storage = cursor.local_storage,
     } };
@@ -7407,8 +7430,9 @@ fn cSingle(s: *Sema, ptr: Many) !Pointer {
 
 fn pointerValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Pointer {
     if (s.pointerLocal(ref)) |local| if (local.isC()) return s.cSingle(local.slice_ptr);
-    if (ref.toIndex()) |i| if (s.file.program.tag(i) == .field_ptr) {
+    if (ref.toIndex()) |i| if (s.file.program.tag(i) == .field_ptr or s.file.program.tag(i) == .load) {
         const address = try s.infer(ref, depth + 1, null);
+        if (address.isC()) return s.cSingle(address.slice_ptr);
         if (address != .pointer) return error.TypeMismatch;
         return address.pointer;
     };
@@ -10209,17 +10233,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             return;
         };
     };
-    if (s.cursorAt(store.lhs)) |cursor| {
-        if (cursor.passing.isC()) {
-            const ptr = (try s.manyArgument(store.rhs, cursor.elem, cursor.passing, null, 0)).slice_ptr;
-            return s.storeCursorAddress(cursor, ptr.ptr, ptr.local_storage);
-        }
-        const seq = if (cursor.optional)
-            try s.optionalSliceValue(.{ .elem = cursor.elem, .passing = cursor.passing }, store.rhs, 0)
-        else
-            try s.sequenceArgument(store.rhs, cursor.elem, cursor.passing, 0);
-        return s.storeCursor(cursor, seq);
-    }
+    if (s.cursorAt(store.lhs)) |cursor| return s.storePointer(cursor, store.rhs);
     if (s.locals.get(store.lhs)) |dest| if (dest == .integer_slot) {
         const slot = dest.integer_slot;
         const value = try s.wideOperand(try s.infer(store.rhs, 0, null), slot.ty);
@@ -11434,7 +11448,10 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                         s.variables.putAssumeCapacityNoClobber(store.lhs, try s.inlineVariable(alloc, store.rhs));
                         continue;
                     }
-                    const bound = try s.boundType(target);
+                    const bound = if (p.tag(alloc) == .alloc_mut)
+                        try s.bindTypedPointer(target, store) orelse continue
+                    else
+                        try s.boundType(target);
                     if (bound == .layout_int and bound.layout_int.isWideUnsigned() and p.tag(alloc) == .alloc_mut) {
                         try s.bindWide(store.lhs, try s.wideOperand(try s.infer(store.rhs, 0, null), bound.layout_int));
                         continue;
@@ -13870,7 +13887,7 @@ fn resultLocationType(s: *Sema, dest: Inst.Index, array_elem: ?Int) !Program.Sca
     const p = &s.file.program;
     const ptr = try s.resultLocationPtr(dest);
     if (p.tag(dest) == .extended) if (s.cursorAt(ptr)) |cursor| {
-        if (cursor.passing.isC()) return .{ .integer = usize_type };
+        if (cursor.passing.isMany()) return .{ .integer = usize_type };
     };
     if (try s.returnField(ptr)) |field| return if (field.ty == .scalar) field.ty.scalar else error.UnsupportedBody;
     if (s.pointerLocal(ptr)) |v| if (v == .comptime_element) return .{ .integer = v.comptime_element.lane };
@@ -15975,7 +15992,9 @@ fn manyArgument(s: *Sema, arg: Inst.Ref, elem: Program.Element, passing: pointer
         },
         else => return error.TypeMismatch,
     };
-    if (!ptr.elem.same(elem) or (writable and !ptr.writable) or (terminated and !ptr.terminated)) return error.TypeMismatch;
+    if (!ptr.elem.same(elem) or (writable and !ptr.writable)) return error.TypeMismatch;
+    // Zig accepts a C pointer as a sentinel pointer after the non-null check below.
+    if (terminated and !ptr.terminated and !ptr.is_c) return error.TypeMismatch;
     if (aligned != null) try s.requireAlignment(ptr.ptr, required) else try checkAlignment(elem, ptr.alignment, alignment);
     ptr.alignment = alignment;
     ptr.writable = writable;
