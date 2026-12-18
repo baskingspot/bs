@@ -1718,6 +1718,42 @@ test "an empty optional slice has a relocation while null has none" {
     for (state.pointers, [_]u32{ 0, 32, 64 }) |ptr, offset| try testing.expectEqual(offset, ptr.offset);
 }
 
+test "a comptime constructor preserves callback table targets across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Table = struct { inc: *const fn (usize) usize, scale: *const fn (usize) usize };
+        \\const Handle = struct { vtable: *const Table };
+        \\fn add(n: usize) usize { return n + 4; }
+        \\fn triple(n: usize) usize { return n * 3; }
+        \\fn wrong() usize { return 1; }
+        \\fn relay() Handle { const result = comptime make(); return result; }
+        \\const handle: Handle = relay();
+        \\export fn start() usize {
+        \\    const h = handle;
+        \\    const vt = h.vtable;
+        \\    const again = handle;
+        \\    if (vt != again.vtable or vt.scale != triple) return 0;
+        \\    return vt.scale(vt.inc(5));
+        \\}
+        \\fn make() Handle { return .{ .vtable = &.{ .scale = triple, .inc =
+    ;
+    const suffix = " } }; }";
+    try tests.checkSource(&s, prefix ++ "add" ++ suffix, "start", 27);
+    const table = s.committed.?.data.values()[0];
+    try testing.expectEqual(.rodata, table.kind);
+    try testing.expectEqual(2, table.pointers.len);
+    for (table.pointers, [_][]const u8{ "root.zig:add", "root.zig:triple" }, 0..) |ptr, target, i| {
+        try testing.expectEqual(i * 8, ptr.offset);
+        try testing.expectEqual(.callback64, ptr.encoding);
+        try testing.expectEqualStrings(target, ptr.target);
+    }
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "wrong" ++ suffix, "start"));
+    try tests.checkSource(&s, prefix ++ "triple" ++ suffix, "start", 45);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try tests.checkSource(&s, prefix ++ "add" ++ suffix, "start", 27);
+}
+
 test "a copied file constant owns its callback table across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

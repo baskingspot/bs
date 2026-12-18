@@ -13878,9 +13878,13 @@ fn callbackArgument(s: *Sema, arg: Inst.Ref, expected: *const Program.Signature,
 }
 
 fn functionBinding(s: *Sema, ref: Inst.Ref, expected: ?*const Program.Signature) !?Binding {
+    return s.resolveFunctionBinding(ref, expected, .address);
+}
+
+fn resolveFunctionBinding(s: *Sema, ref: Inst.Ref, expected: ?*const Program.Signature, use: enum { address, table }) !?Binding {
     const p = &s.file.program;
     if (expected) |sig| if (namespace.projection(&p.zir, ref)) |method| {
-        if (s.evaluation.depth != 0) return error.RuntimeArgument;
+        if (use == .address and s.evaluation.depth != 0) return error.RuntimeArgument;
         const binding = try s.bindFunctionAddress(.decl(method.name), .{ .local = try s.localOrdinal(method.owner) }, .{ .check = sig });
         return binding;
     };
@@ -13896,7 +13900,7 @@ fn functionBinding(s: *Sema, ref: Inst.Ref, expected: ?*const Program.Signature)
         else => return err,
     };
     target.fields = try s.arena.dupe([]const u8, target.fields);
-    if (s.evaluation.depth != 0) return error.RuntimeArgument;
+    if (use == .address and s.evaluation.depth != 0) return error.RuntimeArgument;
     const binding = try s.bindFunctionAddress(target, .lexical, if (expected) |sig| .{ .check = sig } else .address);
     return binding;
 }
@@ -18744,13 +18748,12 @@ fn recordTable(s: *Sema, child: *const Program.Record, literal: aggregate.Struct
             try constant_data.write(p, bytes[field.offset..], field.ty.scalar, item.operand);
             continue;
         }
-        const binding = try s.functionBinding(item.operand, try s.fieldSignature(child, field.ty.callback)) orelse return error.TypeMismatch;
+        const binding = try s.resolveFunctionBinding(item.operand, try s.fieldSignature(child, field.ty.callback), .table) orelse return error.TypeMismatch;
         try slots.append(s.arena, .{ .offset = field.offset, .target = .{ .callback = try s.functionQuery(binding) } });
     }
     var initialized = literal.fields.len;
     for (child.fields) |field| {
         if (field.ty != .callback or field.default_body == null) continue;
-        if (s.evaluation.depth != 0) return error.RuntimeArgument;
         const query = try s.functionQuery(try s.callbackDefault(layout, field));
         for (literal.fields) |item| {
             if (std.mem.eql(u8, item.name, field.name)) break;

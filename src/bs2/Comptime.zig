@@ -112,7 +112,12 @@ pub const RecordOutput = struct {
             if (ty == .record_pointer or ty == .context or ty == .optional_context or ty == .optional_many or ty == .many_z) {
                 const ptr = try mem.load(address + base, 8);
                 const nullable = ty == .optional_context or ty == .optional_many or (ty == .record_pointer and ty.record_pointer.optional);
-                const global = if (ptr == 0 and nullable) null else try graph.freezeGlobal(parent, ptr);
+                const global = if (ptr == 0 and nullable)
+                    null
+                else if (ty == .record_pointer and !ty.record_pointer.writable and ptr >= Graph.table_base)
+                    try graph.freezeTable(parent, ptr)
+                else
+                    try graph.freezeGlobal(parent, ptr);
                 try out.words.append(arena, .{ .offset = base, .width = .qword, .bits = 0, .bytes = null, .global = global });
                 continue;
             }
@@ -187,7 +192,7 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
     var arena = std.heap.ArenaAllocator.init(ctx.gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    var graph: Graph = .{ .arena = a };
+    var graph: Graph = .{ .arena = a, .file_initializer = if (receiver != null) .{ .path = owner.file.path, .root = root } else null };
     const wrapper = try graph.lower(parent, owner, .{ .wrapper = .{ .root = root, .initializer = initializer } });
     const frames = try a.alloc(ir.Frame, 4);
     const scratch = try a.alloc(u64, @min(max_values, @max(64, wrapper.body.values.len + ir.max_arguments)));
@@ -297,20 +302,53 @@ const Graph = struct {
     };
 
     arena: Allocator,
+    file_initializer: ?struct { path: []const u8, root: Inst.Index },
     outputs: Outputs = .{},
     decls: std.array_hash_map.String(Files.Decl) = .empty,
     instances: std.array_hash_map.Auto(Key, ir.Program.Definition) = .empty,
     failures: std.AutoHashMapUnmanaged(*const ir.Block, Sema.DeferredError) = .empty,
     mem: memory.Memory = .init(&.{}),
     error_strings: ?u64 = null,
-    arrays: std.array_hash_map.String(u64) = .empty,
+    inputs: std.array_hash_map.String(u64) = .empty,
     globals: std.array_hash_map.String(*const Sema.Binding) = .empty,
+    tables: std.ArrayList(struct { binding: *const Sema.Binding, queries: []const Sema.Binding }) = .empty,
     targets: std.ArrayList(Sema.Target) = .empty,
     reached: std.ArrayList(Files.Namespace) = .empty,
 
     // Keep a full u32 offset between identities. Only the exact base can
     // escape, never a projected address or a pointer into interpreter cells.
     const global_base = memory.Memory.runtime_start;
+    const table_base = global_base + (1 << 62);
+
+    fn freezeTable(g: *const Graph, parent: *Sema, ptr: u64) !*const Sema.Binding {
+        const index = (ptr - table_base) >> 32;
+        if (@as(u32, @truncate(ptr)) != 0 or index >= g.tables.items.len) return error.UnsupportedBody;
+        const entry = g.tables.items[index];
+        const binding = try parent.arena.create(Sema.Binding);
+        binding.* = entry.binding.*;
+        binding.reached = &.{};
+        if (binding.dependency.target) |target| {
+            binding.dependency.target = try target.clone(parent.arena);
+            binding.decl.symbol = try parent.symbols.dupe(u8, binding.decl.symbol);
+        } else binding.decl = parent.caller;
+        const table = &binding.dependency.kind.literal_aggregate;
+        if (binding.dependency.target == null and table.symbol == null) {
+            if (g.file_initializer) |file| {
+                table.symbol = try parent.evaluation.symbols.print(":table:{d}:{s}:{d}:{d}", .{ file.path.len, file.path, @backingInt(file.root), index });
+            }
+        }
+        table.bytes = try parent.arena.dupe(u8, table.bytes);
+        const slots = try parent.arena.dupe(constant_data.Table.Slot, table.slots);
+        // Query indices belong to the lowering function, not the caller.
+        // Nested evaluations have already resolved their own indices.
+        for (slots) |*slot| switch (slot.target) {
+            .callback => |i| slot.target = .{ .evaluated = entry.queries[i].decl.symbol },
+            .evaluated => {},
+            .interior => return error.UnsupportedBody,
+        };
+        table.slots = slots;
+        return binding;
+    }
 
     fn freezeGlobal(g: *const Graph, parent: *Sema, ptr: u64) !*const Sema.Binding {
         const index = (ptr -% global_base) >> 32;
@@ -353,16 +391,17 @@ const Graph = struct {
         for (sema.failures.items) |failure| try g.failures.put(a, &body.blocks[failure.block], failure);
         try sema.orderedTargets(&g.targets);
         for (g.targets.items) |target| try g.reached.appendSlice(a, target);
-        // @TypeOf demands the callee's body without executing a call. Its
-        // instance and generated name must outlive this temporary graph.
-        for (sema.queries.items) |binding| {
+        // @TypeOf and table slots demand bodies without executing a call.
+        // Keep the snapshot symbol on the query for escaping tables too.
+        for (sema.queries.items) |*binding| {
             if (binding.dependency.kind != .call or binding.decl.decl.linkage == .@"extern") continue;
-            var decl = binding.decl;
+            const decl = &binding.decl;
             // Captured factory caches belong to this graph, not the queued unit.
             if (decl.enclosing) |e| if (e.factory != null and e.factory.?.scope == .checked) return error.UnsupportedSignature;
+            if (decl.enclosing) |*e| e.prefix = try ctx.symbols.dupe(u8, e.prefix);
             decl.symbol = try ctx.symbols.dupe(u8, decl.symbol);
             decl.instance = try Program.Argument.clone(ctx.symbols, decl.instance);
-            try ctx.queries.append(ctx.scratch, decl);
+            try ctx.queries.append(ctx.scratch, decl.*);
         }
         var calls: std.ArrayList(ir.Program.Target) = .empty;
         var data: []u64 = &.{};
@@ -391,7 +430,21 @@ const Graph = struct {
                         if (!slot.found_existing) slot.value_ptr.* = &sema.bindings.items[cursor];
                         break :blk global_base + (@as(u64, slot.index) << 32);
                     },
-                    .literal_aggregate => |literal| try g.mem.input(literal.bytes, literal.alignment),
+                    .literal_aggregate => |literal| if (literal.slots.len == 0 or literal.slots[0].target == .interior)
+                        try g.mem.input(literal.bytes, literal.alignment)
+                    else blk: {
+                        // Opaque like globals: never read zero relocation placeholders.
+                        const index = g.tables.items.len;
+                        const address = table_base + (@as(u64, index) << 32);
+                        const symbol = if (binding.dependency.target != null) decl.symbol else literal.symbol;
+                        if (symbol) |name| {
+                            const slot = try g.inputs.getOrPut(a, name);
+                            if (slot.found_existing) break :blk slot.value_ptr.*;
+                            slot.value_ptr.* = address;
+                        }
+                        try g.tables.append(a, .{ .binding = &sema.bindings.items[cursor], .queries = sema.queries.items });
+                        break :blk address;
+                    },
                     // Identities are opaque, never dereferenced. The virtual
                     // table can start at zero since no error has offset zero.
                     .error_base => 0,
@@ -402,7 +455,7 @@ const Graph = struct {
                         break :blk g.error_strings.?;
                     },
                     .data => |array| blk: {
-                        const slot = try g.arrays.getOrPut(a, decl.symbol);
+                        const slot = try g.inputs.getOrPut(a, decl.symbol);
                         if (slot.found_existing) break :blk slot.value_ptr.*;
                         const input = try constant_data.encode(a, a, &decl.file.program, decl.symbol, .rodata, array);
                         slot.value_ptr.* = try g.mem.input(input.bytes, input.alignment);

@@ -297,6 +297,7 @@ const Snapshot = struct {
                         try q.demand(decl, 0);
                         break :blk .{ .offset = field.offset, .target = decl.symbol, .target_offset = 0, .encoding = .callback64 };
                     },
+                    .evaluated => |target| .{ .offset = field.offset, .target = target, .target_offset = 0, .encoding = .callback64 },
                     .interior => |offset| .{ .offset = field.offset, .target = symbol, .target_offset = offset, .encoding = .abs64 },
                 };
             }
@@ -529,13 +530,15 @@ const Snapshot = struct {
             for (sema.bindings.items, 0..) |binding, index| {
                 bindings[index] = binding.dependency;
                 if (binding.dependency.target) |target| bindings[index].target = try target.clone(a);
-                const symbol = if (binding.dependency.target != null) binding.decl.symbol else switch (binding.dependency.kind) {
+                const named: ?[]const u8 = if (binding.dependency.target != null) binding.decl.symbol else switch (binding.dependency.kind) {
                     .extern_address => |name| try a.dupe(u8, name),
                     .math => |name| name,
                     .error_name, .error_base => error_flow.Codes.symbol,
                     .error_strings => error_flow.Codes.names_symbol,
-                    else => try a.print(":str:{d}:{s}:{d}", .{ key.len, key, index }),
+                    .literal_aggregate => |t| t.symbol,
+                    else => null,
                 };
+                const symbol = named orelse try a.print(":str:{d}:{s}:{d}", .{ key.len, key, index });
                 relocations[index] = .{
                     .target = symbol,
                     .kind = if (binding.dependency.function_address) .code_address else if (binding.dependency.kind == .call or binding.dependency.kind == .math) .call else .data,

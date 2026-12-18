@@ -16,14 +16,16 @@ const Files = @import("Files.zig");
 const Program = @import("Program.zig");
 const Sema = @import("Sema.zig");
 
-/// Slots retain only offsets and query indices across revisions. The
-/// session resolves callbacks against the current declarations on replay.
+/// Replay resolves callback queries against the current declarations.
+/// Evaluated units always rebuild, so their slots can name snapshot symbols.
 pub const Table = struct {
-    pub const Slot = struct { offset: u32, target: union(enum) { callback: usize, interior: u32 } };
+    pub const Slot = struct { offset: u32, target: union(enum) { callback: usize, evaluated: []const u8, interior: u32 } };
 
     bytes: []const u8,
     alignment: u32,
     slots: []const Slot,
+    // Repeated reads of one file constant must address the same table.
+    symbol: ?[]const u8 = null,
 
     /// Place the strings after their pointers in a single read-only atom.
     /// Even the empty string has an addressable trailing zero.
