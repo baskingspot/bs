@@ -958,6 +958,95 @@ test "local union method captures survive replay after ZIR relocation" {
     try testing.expectEqual(2, session.committed.?.reused);
 }
 
+test "ordinary union assignment replaces the active field and preserves earlier reads" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const U = union { x: i32, y: f64 };
+        \\export fn start() i32 {
+        \\    var u = U{ .x = 39 };
+        \\    const first = u.x;
+        \\    u = U{ .y = 12.5 };
+        \\    if (u.y != 12.5) return 1;
+        \\    u = U{ .x = 3 };
+        \\    return first + u.x;
+        \\}
+    , "start", 42);
+}
+
+test "ordinary union snapshots keep the old tag and pointer replacement changes the live one" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head =
+        \\const U = union { a: u8, b: u8 };
+        \\fn replace(u: *U, n: u8) void { u.* = U{ .b = n }; }
+        \\fn update(u: *U) void { u.b = 35; }
+        \\fn stale(u: *U) void { u.a = 23; }
+        \\fn read(u: *const U) u8 { return u.b; }
+        \\export fn start() u8 {
+        \\    var u: U = .{ .a = 7 };
+        \\    const old = u;
+        \\    replace(&u, 11);
+        \\    update(&u);
+    ;
+    const good = head ++ "return old.a + read(&u); }";
+    try tests.checkSource(&session, good, "start", 42);
+    inline for (.{ "return old.a + u.a; }", "u.a = 23; return old.a; }", "stale(&u); return old.a; }", "return old.b; }" }) |tail| {
+        try tests.checkSource(&session, head ++ tail, "start", error.ReachedUnreachable);
+    }
+    if (tests.native) {
+        const image = try session.compile(good, "start");
+        defer gpa.free(image);
+        try tests.execute(image, .{ .exited = 42 });
+        const trap = try session.compile(head ++ "return old.a + u.a; }", "start");
+        defer gpa.free(trap);
+        try tests.execute(trap, .{ .signal = .ILL });
+    }
+}
+
+test "extern union field stores leave the rest of the shared bytes intact" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const body =
+        \\export fn start() u32 {
+        \\    const first = U{ .word = 0x12345678 };
+        \\    var u = first;
+        \\    u.low = 0x42;
+        \\    if (first.low != 0x78) return 0;
+        \\    return u.word;
+        \\}
+    ;
+    try tests.checkSource(&session, "const U = extern union { word: u32, low: u8 };" ++ body, "start", 0x12345642);
+    try testing.expectError(error.InactiveUnionField, session.compile("const U = union { word: u32, low: u8 };" ++ body, "start"));
+    try tests.checkSource(&session,
+        \\const U = extern union { n: u32, text: extern struct { ptr: [*:0]const u8 } };
+        \\export fn start() u8 {
+        \\    var u = U{ .n = 5 };
+        \\    u.text.ptr = "abc";
+        \\    if (u.text.ptr[3] != 0) return 0;
+        \\    return u.text.ptr[1];
+        \\}
+    , "start", 'b');
+}
+
+test "extern union checks all payloads even when the initializer selects an ABI field" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    inline for (.{ "u7", "[]const u8", "struct { n: u8 }" }) |payload| {
+        const source = "const U = extern union { a: u8, b: " ++ payload ++ " }; export fn start() u8 { const u = U{ .a = 3 }; return u.a; }";
+        try testing.expectError(error.UnsupportedUnionType, session.compile(source, "start"));
+    }
+}
+
+test "untagged unions reject language tags and preserve declaration identity" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head = "const U = union { a: u8, b: void }; export fn start() u8 { ";
+    try testing.expectError(error.TypeMismatch, session.compile(head ++ "const u: U = .b; _ = u; return 0; }", "start"));
+    try testing.expectError(error.TypeMismatch, session.compile(head ++ "const u = U{ .a = 1 }; if (u == .a) return 2; return 0; }", "start"));
+    try testing.expectError(error.TypeMismatch, session.compile(head ++ "const V = union { a: u8, b: void }; var u = U{ .a = 1 }; u = V{ .a = 2 }; return u.a; }", "start"));
+}
+
 test "tagged union constructs and projects only the active payload" {
     var session = Session.init(gpa);
     defer session.deinit();
@@ -1050,8 +1139,9 @@ test "type info distinguishes named, local and inline tagged unions and observes
         \\}
     ;
     const good = "const Root = union(enum) { a, b: u8 };";
+    try tests.checkSource(&session, "const Root = union { a: u8 };" ++ body, "start", 42);
+    try tests.checkSource(&session, "const Root = extern union { a: u8 };" ++ body, "start", 42);
     try tests.checkSource(&session, good ++ body, "start", 42);
-    try testing.expectError(error.UnsupportedUnionLayout, session.compile("const Root = union { a: u8 };" ++ body, "start"));
     try testing.expectError(error.UnsupportedUnionTag, session.compile("const Root = union(enum(u8)) { a = 1 };" ++ body, "start"));
     try testing.expectError(error.UnsupportedUnionType, session.compile("const Root = union(enum) { a: @compileError(\"bad\") };" ++ body, "start"));
     try testing.expectError(error.UnsupportedExpression, session.compile(good ++

@@ -207,6 +207,7 @@ fn sliceField(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?Reco
     if (body.len > 3 or (body.len > 1 and body[body.len - 2].toRef() != ref)) return null;
     const view = try pointer.decode(&p.zir, ref) orelse return null;
     if (body.len == 3 and view.elem != body[0].toRef()) return null;
+    if (view.passing == .many_z and view.elem == .u8_type) return .many_z;
     if (view.passing == .slice) {
         if (try pointer.decode(&p.zir, view.elem)) |child| {
             if (child.passing == .many_z and child.elem == .u8_type) return .slice_string;
@@ -464,15 +465,15 @@ fn taggedField(p: *const Program, name: []const u8, inst: Inst.Index) !*const Re
             payload.alignment = @max(payload.alignment, layout.alignment);
         }
     }
-    // The byte tag comes first on an alignment tie.
+    const storage = try Layout.unionStorage(payload, .{ .size = 1, .alignment = 1 });
     const tagged = try arena.create(Record.Tagged);
     tagged.* = .{
         .file = p.file_path,
         .name = name,
         .variants = variants,
         .has_slice = has_slice,
-        .tag_offset = if (payload.alignment == 1) 0 else payload.size,
-        .layout = .{ .size = std.mem.alignForward(u32, payload.size + 1, payload.alignment), .alignment = payload.alignment },
+        .tag_offset = storage.tag_offset.?,
+        .layout = storage.layout,
     };
     try p.local_records.tagged.put(arena, inst, tagged);
     return tagged;
@@ -565,12 +566,12 @@ fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst
                 error.OutOfMemory => return err,
                 else => return null,
             };
-        if (ty != .scalar and ty != .array and container.layout != .auto) return null;
+        if (ty != .scalar and ty != .array and container.layout != .auto and !(container.layout == .@"extern" and ty == .many_z)) return null;
         if (context != null and f.default_body != null and ty != .scalar and ty != .array and ty != .optional_many and ty != .record) return null;
         field.* = .{ .name = f.name, .ty = ty, .offset = undefined, .default_body = f.default_body };
         layout.* = switch (ty) {
             .record => |r| r.layout,
-            .record_pointer, .context, .optional_context, .callback, .optional_many => .{ .size = 8, .alignment = 8 },
+            .record_pointer, .context, .optional_context, .callback, .optional_many, .many_z => .{ .size = 8, .alignment = 8 },
             .tagged => |t| t.layout,
             .scalar => |scalar| scalar.layout(),
             .array => |a| try a.leaf.layout().array(a.rows orelse 1),
@@ -809,6 +810,7 @@ pub const Record = struct {
         array: FieldArray,
         optional: Int,
         optional_many,
+        many_z, // [*:0]const u8
         optional_error: *error_flow.Capture,
         tag: struct { name: []const u8, ty: Int, inst: Inst.Index },
         slice: struct { elem: Element, writable: bool, optional: bool = false },
@@ -856,7 +858,7 @@ pub const Record = struct {
             return switch (ty) {
                 .callback => .qword,
                 .scalar => |scalar| scalar.storage(),
-                .record_pointer, .context, .optional_context, .optional_many => .qword,
+                .record_pointer, .context, .optional_context, .optional_many, .many_z => .qword,
                 .optional_error => .word,
                 .tag => |backing| storageWidth(backing.ty),
                 .optional, .tagged, .record, .array, .slice, .slice_string, .record_slice, .void_value, .layout_only => error.UnsupportedBody,

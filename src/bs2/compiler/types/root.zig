@@ -47,6 +47,25 @@ pub const Layout = struct {
     pub const Order = enum { auto, @"extern" };
     const local_capacity = 32;
 
+    pub const Union = struct { layout: Layout, payload_offset: u32, tag_offset: ?u32 };
+
+    /// The largest field and the most aligned field may differ. Don't
+    /// round the payload until the Debug safety tag has been placed.
+    pub fn unionStorage(payload: Layout, tag: ?Layout) error{ Overflow, InvalidAlignment }!Union {
+        if (@popCount(payload.alignment) != 1) return error.InvalidAlignment;
+        const t = tag orelse Layout{ .size = 0, .alignment = 1 };
+        if (@popCount(t.alignment) != 1) return error.InvalidAlignment;
+        const alignment = @max(payload.alignment, t.alignment);
+        const end = @as(u64, payload.size) + t.size;
+        const size = std.math.cast(u32, std.mem.alignForward(u64, end, alignment)) orelse return error.Overflow;
+        const tag_first = t.alignment >= payload.alignment;
+        return .{
+            .layout = .{ .size = size, .alignment = alignment },
+            .payload_offset = if (tag_first) t.size else 0,
+            .tag_offset = if (tag == null) null else if (tag_first) 0 else payload.size,
+        };
+    }
+
     /// Number of u32 slots, including scratch for large auto structs.
     pub fn storageLen(order: Order, count: u32) usize {
         return if (order == .auto and count > local_capacity) 2 * @as(usize, count) else count;
@@ -88,6 +107,22 @@ pub const Layout = struct {
 
 fn native(comptime T: type) Layout {
     return .{ .size = @sizeOf(T), .alignment = @alignOf(T) };
+}
+
+test "Debug union tag placement and final stride" {
+    const payload: Layout = .{ .size = 9, .alignment = 4 };
+    const ordinary = try Layout.unionStorage(payload, native(u8));
+    try testing.expectEqual(native(union { a: [9]u8, b: u32 }), ordinary.layout);
+    try testing.expectEqual(9, ordinary.tag_offset.?);
+    try testing.expectEqual(0, ordinary.payload_offset);
+    const external = try Layout.unionStorage(payload, null);
+    try testing.expectEqual(native(extern union { a: [9]u8, b: u32 }), external.layout);
+    try testing.expectEqual(null, external.tag_offset);
+    const tie = try Layout.unionStorage(native(u8), native(u8));
+    try testing.expectEqual(native(union { a: u8, b: u8 }), tie.layout);
+    try testing.expectEqual(0, tie.tag_offset.?);
+    try testing.expectEqual(1, tie.payload_offset);
+    try testing.expectError(error.Overflow, Layout.unionStorage(.{ .size = std.math.maxInt(u32), .alignment = 1 }, native(u8)));
 }
 
 test "baseline Debug vector storage matches Zig at byte and register boundaries" {

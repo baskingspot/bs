@@ -261,6 +261,14 @@ test "union layout separates payload size, alignment and packed width" {
     try check(&s, "const U = extern union { a: [9]u8, b: *u8 };" ++ body, 32 * 10000 + 8000 + 213);
     try check(&s, "const U = union { a: u32, b: u16 };" ++ body, 16 * 10000 + 4000 + 213);
     try check(&s, "const U = union { a: void };" ++ body, 1000 + 213);
+    inline for (.{
+        .{ "union { a: i32, b: f64 }", union { a: i32, b: f64 } },
+        .{ "extern union { a: i32, b: f64 }", extern union { a: i32, b: f64 } },
+        .{ "union { a: i32, b: struct { data: []const u8 } }", union { a: i32, b: struct { data: []const u8 } } },
+        .{ "union { a: u64 }", union { a: u64 } },
+    }) |case| {
+        try check(&s, "const U = " ++ case[0] ++ ";" ++ body, @sizeOf([2]case[1]) * 10000 + @alignOf(case[1]) * 1000 + 213);
+    }
     try testing.expectError(error.TypeMismatch, s.begin("const U = packed union(u16) { a: i13, b: u13 };" ++ body, "start"));
 }
 

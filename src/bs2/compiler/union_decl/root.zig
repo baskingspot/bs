@@ -1,4 +1,4 @@
-//! Tagged union syntax in successful AstGen output. Names and unresolved
+//! Non-packed union syntax in successful AstGen output. Names and unresolved
 //! refs borrow this revision's ZIR. Consume through null to check every field.
 
 const std = @import("std");
@@ -14,7 +14,7 @@ pub const Declaration = struct {
     tag: Tag,
     fields: Zir.UnwrappedUnionDecl.FieldIterator,
 
-    pub const Tag = union(enum) { inferred, backing: Inst.Ref, explicit: Inst.Ref };
+    pub const Tag = union(enum) { ordinary, @"extern", inferred, backing: Inst.Ref, explicit: Inst.Ref };
 
     pub const Field = struct {
         name: []const u8,
@@ -24,6 +24,7 @@ pub const Declaration = struct {
 
     pub fn next(d: *Declaration) !?Field {
         const f = d.fields.next() orelse return null;
+        if (f.type_body == null and (d.tag == .ordinary or d.tag == .@"extern")) return error.UnsupportedUnionType;
         return .{
             .name = d.zir.nullTerminatedString(f.name),
             .payload = if (f.type_body) |body| try result(d.zir, d.owner, body, .type) else .void_type,
@@ -35,6 +36,8 @@ pub const Declaration = struct {
 pub fn read(zir: *const Zir, owner: Inst.Index) !Declaration {
     const decl = zir.getUnionDecl(owner);
     const tag: Declaration.Tag = switch (decl.kind) {
+        .auto => .ordinary,
+        .@"extern" => .@"extern",
         .tagged_enum => .inferred,
         .tagged_enum_explicit => .{ .backing = try result(zir, owner, decl.arg_type_body.?, .type) },
         .tagged_explicit => .{ .explicit = try result(zir, owner, decl.arg_type_body.?, .type) },
@@ -129,11 +132,21 @@ test "named enum and generated enum with backing integer stay distinct" {
     try testing.expectEqual(null, try d.next());
 }
 
+test "ordinary and extern unions have no language tag" {
+    inline for (.{ "", "extern " }, .{ .ordinary, .@"extern" }) |prefix, kind| {
+        var zir = try generate("const U = " ++ prefix ++ "union { a: u8, b: f64 };");
+        defer zir.deinit(testing.allocator);
+        var d = try firstUnion(&zir);
+        try testing.expect(d.tag == kind);
+        try testing.expectEqual(.u8_type, (try d.next()).?.payload);
+        try testing.expectEqual(.f64_type, (try d.next()).?.payload);
+        try testing.expectEqual(null, try d.next());
+    }
+}
+
 test "unsupported declarations and field bodies fail at their own boundary" {
     inline for (.{
-        .{ "const U = union { a: u8 };", error.UnsupportedUnionLayout },
         .{ "const U = packed union { a: u8 };", error.UnsupportedUnionLayout },
-        .{ "const U = extern union { a: u8 };", error.UnsupportedUnionLayout },
         .{ "const U = union(enum) { a: u8 align(8) };", error.UnsupportedUnionAlignment },
         .{ "fn tag() type { return u8; } const U = union(tag()) { a: u8 };", error.UnsupportedUnionType },
     }) |case| {
