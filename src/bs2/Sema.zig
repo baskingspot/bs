@@ -22525,8 +22525,14 @@ const PointerLayout = struct {
             else => return err,
         };
         if (ns) |n| {
-            const owner = &s.files.by_path.values()[n.file].program;
-            if (try owner.recordType(n.container)) |r| {
+            const owner = s.files.by_path.values()[n.file];
+            if (isPacked(&owner.program, n.container.toRef())) {
+                var walk: ScalarWalk = .{};
+                const record = try s.packedLayout(.{ .file = owner, .ref = n.container.toRef() }, &walk, depth + 1);
+                try reached.appendSlice(s.arena, walk.reached.items);
+                return payloadLayout(integerLayout(s, record.carrier), child != ref);
+            }
+            if (try owner.program.recordType(n.container)) |r| {
                 if (child == ref) field.value = .{ .record = r };
                 return payloadLayout(r.layout, child != ref);
             }

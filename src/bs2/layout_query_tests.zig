@@ -575,7 +575,7 @@ test "layout queries distinguish logical bits from ABI storage and fold before c
 test "imported union takes size and alignment from different sibling records" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    const files = [_]Session.Source{
+    var files = [_]Session.Source{
         .{ .path = "root.zig", .bytes =
         \\const api = @import("api.zig");
         \\export fn start() usize { return @sizeOf(api.U) * 100 + @alignOf(api.U); }
@@ -592,6 +592,11 @@ test "imported union takes size and alignment from different sibling records" {
     };
     const U = union(enum) { a: struct { bytes: [21]u8 }, b: struct { word: u64 } };
     try tests.checkFiles(&s, &files, "start", @sizeOf(U) * 100 + @alignOf(U));
+
+    files[2].bytes = "pub const Word = packed struct(u128) { active: bool = false, rest: u127 };";
+    const Flags = packed struct(u128) { active: bool = false, rest: u127 };
+    const V = union(enum) { a: struct { bytes: [21]u8 }, b: struct { word: Flags } };
+    try tests.checkFiles(&s, &files, "start", @sizeOf(V) * 100 + @alignOf(V));
 }
 
 test "union layout separates payload size, alignment and packed width" {
