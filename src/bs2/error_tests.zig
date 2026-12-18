@@ -9,6 +9,97 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "errorCast preserves packed payloads and remaps only active errors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Src = error{ Z, A, B };
+        \\const Dest = error{ B, Z };
+        \\fn narrow(x: Src!i32) Dest!i32 { return @errorCast(x); }
+        \\fn fail(x: Src) Dest!i32 { return @errorCast(x); }
+        \\fn read(x: Src!i32) Dest!i32 {
+        \\    const saved: Dest!i32 = @errorCast(x);
+        \\    return try saved;
+        \\}
+        \\fn check() u8 {
+        \\    if ((narrow(-123456) catch return 1) != -123456) return 2;
+        \\    if ((read(0) catch return 3) != 0) return 4;
+        \\    if (narrow(error.Z)) |_| return 5 else |e| if (e != error.Z) return 6;
+        \\    if (fail(error.B)) |_| return 7 else |e| if (e != error.B) return 8;
+        \\    if (read(error.B)) |_| return 9 else |e| if (e != error.B) return 10;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { if (check() != 42) return 11; return comptime check(); }
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    if (tests.native) {
+        const image = try s.compile(source, "start");
+        defer gpa.free(image);
+        try tests.execute(image, .{ .exited = 42 });
+    }
+}
+
+test "errorCast consumes a producer once and checks open error identities" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn get(count: *u8) error{ A, B }!u8 { count.* += 1; return error.B; }
+        \\fn check(err: anyerror) u8 {
+        \\    const x: error{ B, C } = @errorCast(err);
+        \\    if (x != error.B) return 1;
+        \\    var count: u8 = 0;
+        \\    const saved = get(&count);
+        \\    const cast: error{B}!u8 = @errorCast(saved);
+        \\    if (cast != error.B or error.B != cast) return 2;
+        \\    const n = cast catch 41;
+        \\    return n + count;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return check(error.B); }", "start", 42);
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return check(error.A); }", "start", error.ReachedUnreachable);
+}
+
+test "errorCast rejects mismatched payloads, disjoint bare sets and implicit narrowing" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const entry = "export fn start() u8 { return f(error.A) catch 1; }";
+    try testing.expectError(error.TypeMismatch, s.begin("fn f(x: error{A}!i8) error{A}!u8 { return @errorCast(x); }" ++ entry, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("fn f(x: error{A}) error{B}!u8 { return @errorCast(x); }" ++ entry, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("fn f(x: error{A,B}!u8) error{A}!u8 { const y: error{A}!u8 = x; return y; }" ++ entry, "start"));
+}
+
+test "errorCast guards follow edits to membership, including at comptime" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn narrow(x: error{ A, B }!u8) Dest!u8 { return @errorCast(x); }
+        \\fn check() u8 { return narrow(error.B) catch 42; }
+    ;
+    const run = body ++ "export fn start() u8 { return check(); }";
+    const fold = body ++ "export fn start() u8 { return comptime check(); }";
+    const yes = "const Dest = error{B};";
+    const no = "const Dest = error{A};";
+    try tests.checkSource(&s, yes ++ run, "start", 42);
+    try tests.checkSource(&s, no ++ run, "start", error.ReachedUnreachable);
+    try tests.checkSource(&s, yes ++ fold, "start", 42);
+    try testing.expectError(error.ReachedUnreachable, s.begin(no ++ fold, "start"));
+    try tests.checkSource(&s, yes ++ fold, "start", 42);
+}
+
+test "errorCast callers reuse reordered parameters but reencode changed ranks" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn narrow(x: Src!u8) error{B}!u8 { return @errorCast(x); }
+        \\export fn start() u8 { return narrow(error.B) catch 42; }
+    ;
+    try tests.checkSource(&s, "const Src = error{B,C};" ++ body, "start", 42);
+    try tests.checkSource(&s, "const Src = error{C,B};" ++ body, "start", 42);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try tests.checkSource(&s, "const Src = error{A,B};" ++ body, "start", 42);
+    try testing.expectEqual(0, s.committed.?.reused);
+}
+
 test "error set types compare by membership and fields retain the declaring set" {
     var s = Session.init(gpa);
     defer s.deinit();

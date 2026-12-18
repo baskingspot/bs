@@ -59,6 +59,7 @@ const LocalRecords = struct {
     tagged: std.AutoHashMapUnmanaged(Inst.Index, *const Record.Tagged) = .empty,
     nested: std.StringHashMapUnmanaged(Argument.RecordType) = .empty,
     sets: std.AutoHashMapUnmanaged(Inst.Index, ErrorSet) = .empty,
+    error_params: std.AutoHashMapUnmanaged(Inst.Index, *const Result) = .empty,
     callbacks: std.AutoHashMapUnmanaged(Inst.Index, *const Signature) = .empty,
 };
 
@@ -1626,7 +1627,7 @@ pub const Result = union(enum) {
         };
     }
 
-    fn errorScalar(payload: Scalar, set: ?ErrorSet) !Result {
+    pub fn errorScalar(payload: Scalar, set: ?ErrorSet) !Result {
         if (payload == .optional) return error.UnsupportedSignature;
         return .{ .error_scalar = .{ .payload = payload, .errors = set } };
     }
@@ -2681,7 +2682,7 @@ pub const Signature = struct {
     // Every cached call retains this column. Fixed arrays have scalar
     // elements, so their extent can occupy the record pointer's slot.
     const Named = struct { file: []const u8, ref: Inst.Ref };
-    aggregate_info: [max_parameters]extern union { record: ?*const Record, incomplete: ?*const Inst.Data, array_len: u32, callback: *const Signature, named: *const Named },
+    aggregate_info: [max_parameters]extern union { record: ?*const Record, incomplete: ?*const Inst.Data, array_len: u32, callback: *const Signature, named: *const Named, error_type: ?*const Result },
     incomplete: std.bit_set.Static(max_parameters),
     named_params: std.bit_set.Static(max_parameters),
     callbacks: std.bit_set.Static(max_parameters),
@@ -2866,6 +2867,7 @@ pub const Signature = struct {
 
     fn errorParameter(sig: *Signature, index: usize) Scalar {
         sig.error_params.set(index);
+        sig.aggregate_info[index] = .{ .error_type = null };
         return .{ .integer = .usize };
     }
 
@@ -3261,7 +3263,7 @@ pub const Signature = struct {
             .array_sentinel = if (sig.instance.len != 0 and sig.instance[index] == .inferred_array) sig.instance[index].inferred_array.sentinel else null,
         };
         return .{
-            .elem = if (sig.incomplete.isSet(index)) .{ .incomplete = info.incomplete } else if (info.record) |r| .{ .record = r } else .{ .scalar = sig.scalars[index] },
+            .elem = if (sig.error_params.isSet(index)) .{ .scalar = sig.scalars[index] } else if (sig.incomplete.isSet(index)) .{ .incomplete = info.incomplete } else if (info.record) |r| .{ .record = r } else .{ .scalar = sig.scalars[index] },
             .passing = sig.passing[index],
             .optional_c = sig.optional_pointers.isSet(index) and sig.passing[index].isC(),
             .alignment = sig.alignments[index],
@@ -3314,6 +3316,12 @@ pub const Signature = struct {
         if (a.floats.result != b.floats.result or !a.floats.args.eql(b.floats.args)) return false;
         for (0..a.count) |index| {
             if (a.void_params.isSet(index)) continue;
+            if (a.error_params.isSet(index)) {
+                const x = a.aggregate_info[index].error_type;
+                const y = b.aggregate_info[index].error_type;
+                if ((x == null) != (y == null) or (x != null and !x.?.same(y.?.*))) return false;
+                continue;
+            }
             if (a.callbacks.isSet(index)) {
                 if (!a.aggregate_info[index].callback.eql(b.aggregate_info[index].callback)) return false;
                 continue;
@@ -3863,6 +3871,32 @@ pub fn resolveCallback(p: *const Program, key: Inst.Index, body: ?[]const Inst.I
     return saved;
 }
 
+// Only file-local types can live in the source arena. Replaying a call
+// must not allocate another descriptor in an unchanged producer's file.
+fn closedErrorType(p: *const Program, i: Inst.Index) !?*const Result {
+    const cache = p.local_records;
+    if (cache.error_params.get(i)) |saved| return saved;
+    const ty: Result = switch (p.tag(i)) {
+        .error_set_decl => .{ .error_void = try ErrorSet.literal(p, i) },
+        .decl_val => .{ .error_void = (p.errorSet(i.toRef(), null) catch |err| switch (err) {
+            error.UnsupportedSignature => return null,
+            else => return err,
+        }) orelse return null },
+        .error_union_type => blk: {
+            const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+            const set = try p.errorSet(bin.lhs, null) orelse return error.UnsupportedSignature;
+            const payload = try p.typeValue(bin.rhs).scalar();
+            if (payload.storage() == .qword) return error.UnsupportedSignature;
+            break :blk try Result.errorScalar(payload, set);
+        },
+        else => return null,
+    };
+    const saved = try cache.arena.create(Result);
+    saved.* = ty;
+    try cache.error_params.put(cache.arena, i, saved);
+    return saved;
+}
+
 fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolver: anytype, context: ?Context, site: *generic.Site) !Function {
     const external = decl.linkage == .@"extern";
     var noalias_bits = bits;
@@ -3918,6 +3952,15 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
             sig.void_params.set(index);
             continue;
         }
+        // Closed errors use the same spelling-ranked codes as returns.
+        if (decl.linkage == .normal) if (ref.toIndex()) |i| if (try p.closedErrorType(i)) |saved| {
+            sig.passing[index] = .value;
+            sig.scalars[index] = sig.errorParameter(index);
+            sig.aggregate_info[index] = .{ .error_type = saved };
+            if (ty.data.name == .empty) sig.discarded.set(index);
+            _ = try sig.place(&layout, index);
+            continue;
+        };
         if (decl.linkage == .normal) if (try p.callbackType(param, param_body)) |callback| {
             sig.callbacks.set(index);
             sig.aggregate_info[index] = .{ .callback = callback };

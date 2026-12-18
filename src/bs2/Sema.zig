@@ -401,6 +401,7 @@ const Local = union(enum) {
     error_set: error_flow.Set,
     error_literal: error_flow.Value,
     error_identity: ir.Ref,
+    fallible: Emitted,
     captured_error: CapturedError,
     optional_error: CapturedError,
     enum_value: EnumValue,
@@ -2551,6 +2552,11 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     }
     if (result == .record and result.record.fields.len == 0) s.return_ptr = try s.stackSpace(result.record.layout);
     for (info.params, 0..) |param, index| {
+        if (info.signature.error_params.isSet(index)) if (info.signature.aggregate_info[index].error_type) |ty| {
+            for (ty.errors().?.owners) |owner| try s.reads.append(s.arena, .declSource(p, owner));
+            const local = s.locals.getPtr(param.toRef()).?;
+            local.* = try s.closedErrorParameter(ty.*, local.error_identity);
+        };
         if (empty_records.isSet(index)) {
             const record = info.signature.parameter(index).elem.record;
             try s.locals.put(s.arena, param.toRef(), .{ .record = .{ .ty = record, .ptr = try s.stackSpace(record.layout) } });
@@ -4959,7 +4965,7 @@ fn bindDiscard(s: *Sema, ref: Inst.Ref) !void {
     };
     try s.bindLocal(ref);
     if (s.locals.get(ref)) |value| {
-        if (value == .error_literal or value == .captured_error or value == .error_identity) return error.TypeMismatch;
+        if (value == .error_literal or value == .captured_error or value == .error_identity or value == .fallible) return error.TypeMismatch;
     }
 }
 
@@ -7609,6 +7615,15 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         .extended => blk: {
             const opcode = p.data(i).extended.opcode;
             if (isTupleDecl(p, i)) return s.tupleDecl(i, depth);
+            if (opcode == .error_cast) {
+                const cast = p.zir.extraData(Inst.BinNode, p.data(i).extended.operand).data;
+                const target = try Program.generic.castTarget(p.zir, cast.lhs);
+                if (target.toIndex()) |dest| if (p.tag(dest) == .ret_type) return s.convertUnion(s.body_result orelse return error.TypeMismatch, cast.rhs, depth + 1, .explicit);
+                if (try s.unionTarget(target)) |ty| return s.convertUnion(ty, cast.rhs, depth + 1, .explicit);
+                const binding = try s.typeBinding(target);
+                if (binding != .error_set) return error.TypeMismatch;
+                return s.convertError(try s.infer(cast.rhs, depth + 1, null), binding.error_set, .explicit);
+            }
             if (opcode == .field_parent_ptr) return s.fieldParentPtr(i, depth);
             if (opcode == .ptr_cast_no_dest) {
                 const ext = p.data(i).extended;
@@ -7641,6 +7656,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         .as_node => blk: {
             const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
             // resolveScalar coerces the selected result to the declaration type.
+            if (try s.unionTarget(cast.dest_type)) |ty| return s.convertUnion(ty, cast.operand, depth + 1, .implicit);
             if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .declaration)
                 return s.infer(cast.operand, depth + 1, expected);
             // An anytype parameter supplies no result type to a float operation.
@@ -7701,8 +7717,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             const binding = try s.typeBinding(cast.dest_type);
             if (binding == .error_set) {
                 const value = try s.infer(cast.operand, depth + 1, null);
-                if (value != .error_literal or !value.error_literal.fits(binding.error_set)) return error.TypeMismatch;
-                return .{ .error_literal = .{ .name = value.error_literal.name, .ty = binding.error_set } };
+                return s.convertError(value, binding.error_set, .implicit);
             }
             if (binding == .struct_type and binding.struct_type == .tuple) {
                 const fields = binding.struct_type.tuple.fields orelse return error.UnsupportedExpression;
@@ -12574,8 +12589,9 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, result: ?Program.R
         const ty = value.result.word;
         break :blk .{ .ty = ty, .value = try s.add(.{ .width = ty.storage(), .kind = .{ .constant = value.bits } }) };
     } else blk: {
-        const decoded = try error_flow.tryCall(p.tree, p.zir, node, inst);
+        const decoded = try error_flow.tryOperand(p.tree, p.zir, node, inst);
         defers = decoded.defers;
+        if (decoded.stored) break :blk try s.forwardLocal(try s.savedUnion(decoded.call));
         const returned = try s.callResult(decoded.call, if (use == .nested) use.nested else 0, .{ .names = s.error_names, .dest = result.?.errors() });
         if (returned != .emitted) return error.TypeMismatch;
         break :blk returned.emitted;
@@ -12649,6 +12665,25 @@ const ValueBranch = struct {
 
 fn isCapture(tree: Ast, node: Ast.Node.Index) bool {
     return tree.nodeTag(node) == .@"catch" and tree.tokenTag(tree.nodeMainToken(node) + 1) == .pipe;
+}
+
+fn savedUnion(s: *Sema, i: Inst.Index) !Emitted {
+    const p = &s.file.program;
+    if (p.tag(i) == .load) {
+        const variable = s.variables.get(p.data(i).un_node.operand) orelse return error.UnsupportedExpression;
+        const ty = variable.error_type orelse return error.TypeMismatch;
+        const value = try s.runtimeValue(variable.ref orelse return error.Uninitialized);
+        return .{ .ty = ty.*, .value = value };
+    }
+    const local = s.locals.get(i.toRef()) orelse return error.UnsupportedExpression;
+    return if (local == .fallible) local.fallible else error.TypeMismatch;
+}
+
+fn savedWithErrorNames(s: *Sema, i: Inst.Index) !struct { Emitted, *ErrorNames } {
+    var call = try s.savedUnion(i);
+    const codes = try call.ty.errors().?.fieldCodes(s.arena);
+    call.value = try s.translateErrors(call.ty, call.value, call.ty.storage(), .{ .names = codes });
+    return .{ call, codes };
 }
 
 fn callWithErrorNames(s: *Sema, i: Inst.Index, depth: u32) !struct { Emitted, *ErrorNames } {
@@ -12799,7 +12834,7 @@ fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.
     var body = cond.no;
     if (p.tag(body[0]) == .save_err_ret_index) body = body[1..];
     if (!unwrap.capture or body.len < 2 or p.tag(body[0]) != .err_union_code or p.data(body[0]).un_node.operand != unwrap.operand.toRef()) return error.UnsupportedBody;
-    const call, const codes = try s.callWithErrorNames(unwrap.operand, depth);
+    const call, const codes = if (unwrap.stored) try s.savedWithErrorNames(unwrap.operand) else try s.callWithErrorNames(unwrap.operand, depth);
     if (use == .statement and call.ty != .error_void) return error.TypeMismatch;
     const status = try s.errorStatus(call);
     const edge = try s.compare(.neq, status, try s.coerce(.{ .literal = 0 }, byte), byte);
@@ -12874,15 +12909,9 @@ fn valueBranch(s: *Sema, block: Inst.Index, condition: Inst.Ref, yes: []const In
     const p = &s.file.program;
     const unwrap = try error_flow.catchOperand(p.tree, p.zir, s.baseline, condition, yes) orelse return .{ .edge = try s.conditionBranch(block, condition, depth) };
     if (unwrap.capture) return error.UnsupportedExpression;
-    if (p.tag(unwrap.operand) == .load) {
-        const local = s.variables.get(p.data(unwrap.operand).un_node.operand) orelse return error.UnsupportedExpression;
-        const ty = local.error_type orelse return error.TypeMismatch;
-        const value = try s.runtimeValue(local.ref orelse return error.Uninitialized);
-        return s.catchBranch(unwrap.payload, unwrap.traps, .{ .ty = ty.*, .value = value });
-    }
     // A folded function has no runtime frame to execute the call or test
     // its status. Interpret it before selecting the catch arm.
-    const call: Emitted = if (s.folded_return != null) blk: {
+    const call: Emitted = if (unwrap.stored) try s.savedUnion(unwrap.operand) else if (s.folded_return != null) blk: {
         const value = try s.evaluate(s.caller, unwrap.operand, p.data(block).pl_node.src_node.toAbsolute(s.baseline));
         if (value.result != .word or value.result.word != .error_scalar) return error.TypeMismatch;
         if (unwrap.traps and @as(u8, @truncate(value.bits)) != 0) return error.ReachedUnreachable;
@@ -12921,9 +12950,8 @@ fn catchStatement(s: *Sema, block: Inst.Index, result: ?Program.Result, depth: u
     const p = &s.file.program;
     const cond = try p.conditional(block);
     const unwrap = try error_flow.catchOperand(p.tree, p.zir, s.baseline, cond.condition, cond.yes) orelse return error.UnsupportedBody;
-    if (!error_flow.isCall(p.tag(unwrap.operand))) return error.UnsupportedBody;
     if (!unwrap.traps and (unwrap.capture or result == null)) return error.UnsupportedBody;
-    const call = try s.emitCall(unwrap.operand, depth + 1);
+    const call = if (unwrap.stored) try s.savedUnion(unwrap.operand) else try s.emitCall(unwrap.operand, depth + 1);
     if (!call.ty.fallible() or (use == .statement and call.ty != .error_void)) return error.TypeMismatch;
     if (unwrap.traps) {
         try s.trapOnError(call);
@@ -14299,17 +14327,24 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
     if (p.tag(block) != .block) return unsupported;
     var cond = try p.conditional(block);
     const split: ValueBranch = if (branch_ast.error_token) |token| blk: {
-        if (result == null or !error_flow.callSyntax(p.tree, branch_ast.ast.cond_expr)) return unsupported;
+        if (result == null) return unsupported;
         const test_inst = cond.condition.toIndex() orelse return unsupported;
         if (p.tag(test_inst) != .is_non_err) return unsupported;
         const ref = p.data(test_inst).un_node.operand;
         const call_inst = ref.toIndex() orelse return unsupported;
         const payload = cond.yes[0];
         const check_void = p.tag(payload) == .ensure_err_union_payload_void;
-        if (!error_flow.isCall(p.tag(call_inst)) or (!check_void and p.tag(payload) != .err_union_payload_unsafe) or p.data(payload).un_node.operand != ref) return unsupported;
+        if ((!check_void and p.tag(payload) != .err_union_payload_unsafe) or p.data(payload).un_node.operand != ref) return unsupported;
         cond.yes = try p.afterCapture(cond.yes);
         const capture = !std.mem.eql(u8, p.tree.tokenSlice(token), "_");
-        const call, const codes = if (capture) try s.callWithErrorNames(call_inst, depth) else .{ try s.emitCall(call_inst, depth + 1), null };
+        const call, const codes = if (s.locals.contains(ref)) saved: {
+            if (capture) break :saved try s.savedWithErrorNames(call_inst);
+            break :saved .{ try s.savedUnion(call_inst), null };
+        } else direct: {
+            if (!error_flow.callSyntax(p.tree, branch_ast.ast.cond_expr) or !error_flow.isCall(p.tag(call_inst))) return unsupported;
+            if (capture) break :direct try s.callWithErrorNames(call_inst, depth);
+            break :direct .{ try s.emitCall(call_inst, depth + 1), null };
+        };
         if (!call.ty.fallible() or (check_void and call.ty != .error_void)) return error.TypeMismatch;
         const status = try s.errorStatus(call);
         if (codes) |nameset| {
@@ -14318,7 +14353,7 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
             try s.locals.put(s.arena, cond.no[0].toRef(), .{ .captured_error = .{ .names = nameset, .ref = status } });
             cond.no = try p.afterCapture(cond.no);
         }
-        const success = try s.compare(.eq, status, try s.coerce(.{ .literal = 0 }, byte), byte);
+        const success: Edge = if (call.ty.errors() != null and call.ty.errors().?.members.len == 0) .{ .known = true } else try s.compare(.eq, status, try s.coerce(.{ .literal = 0 }, byte), byte);
         break :blk .{ .edge = success, .payload = if (check_void) null else .{ .ref = payload.toRef(), .call = call } };
     } else .{ .edge = try s.conditionBranch(block, cond.condition, 0) };
     const edge = split.edge;
@@ -14563,6 +14598,125 @@ fn checkPropagation(s: *Sema, dest: Program.Result, call: Emitted, node: Ast.Nod
     if (missing) |name| return s.missingError(s.file.program.tree.nodeToSpan(node), name);
 }
 
+fn unionTarget(s: *Sema, ref: Inst.Ref) !?Program.Result {
+    const p = &s.file.program;
+    const i = ref.toIndex() orelse return null;
+    if (p.tag(i) != .error_union_type) return null;
+    const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+    const set = try s.typeBinding(bin.lhs);
+    if (set != .error_set) return error.TypeMismatch;
+    const errors: Program.ErrorSet = .{ .members = set.error_set.members orelse return error.UnsupportedExpression, .owners = &.{} };
+    if (bin.rhs == .void_type) return .{ .error_void = errors };
+    const result = try Program.Result.errorScalar(try (try s.boundType(bin.rhs)).scalar(), errors);
+    return result;
+}
+
+fn closedErrorParameter(s: *Sema, ty: Program.Result, word: ir.Ref) !Local {
+    if (ty == .error_scalar) return .{ .fallible = .{ .ty = ty, .value = word } };
+    const codes = try ty.errors().?.fieldCodes(s.arena);
+    const status = try s.intCast(.typed(usize_type, word), byte, false);
+    const mapped = try s.translateErrors(ty, status, .byte, .{ .names = codes });
+    return .{ .captured_error = .{ .names = codes, .ref = mapped } };
+}
+
+fn forwardLocal(s: *Sema, call: Emitted) !Emitted {
+    const names_out = s.error_names orelse return call;
+    var out = call;
+    out.value = try s.translateErrors(call.ty, call.value, call.ty.storage(), .{ .names = names_out });
+    return out;
+}
+
+fn convertError(s: *Sema, value: Local, dest: error_flow.Set, mode: error_flow.Conversion) !Local {
+    if (value == .error_literal) {
+        const v = value.error_literal;
+        if (mode == .implicit and !v.fits(dest)) return error.TypeMismatch;
+        if (!dest.contains(v.name)) return error.TypeMismatch;
+        return .{ .error_literal = .{ .name = v.name, .ty = dest } };
+    }
+    if (value == .error_identity and dest.members == null) return value;
+    const set: Program.ErrorSet = .{ .members = dest.members orelse return error.UnsupportedExpression, .owners = &.{} };
+    const codes = try set.fieldCodes(s.arena);
+    if (value == .error_identity) {
+        _ = try mode.needsGuard(.all, dest, .bare);
+        // anyerror parameters carry a symbol address, not a dense status.
+        var code = try s.coerce(.{ .literal = 0 }, byte);
+        for (set.members, 1..) |name, index| {
+            const address = try s.dataAddress(s.inlineData(.{ .error_name = name }));
+            const edge = try s.runtimeCompare(.eq, value.error_identity, address, usize_type);
+            const yes = try s.endArm(try s.coerce(.{ .literal = index }, byte));
+            try s.beginElse(edge.runtime);
+            code = try s.merge(edge.runtime, yes, try s.endArm(code), .byte);
+        }
+        const missing = try s.runtimeCompare(.eq, code, try s.coerce(.{ .literal = 0 }, byte), byte);
+        try s.endTrap();
+        try s.beginElse(missing.runtime);
+        return .{ .captured_error = .{ .names = codes, .ref = code } };
+    }
+    if (value != .captured_error) return error.TypeMismatch;
+    const from = value.captured_error;
+    const mapped = try s.convertCodes(from, null, set, codes, mode);
+    return .{ .captured_error = .{ .names = codes, .ref = mapped } };
+}
+
+// Compare the original byte, never a previously remapped code. The high
+// bytes belong to the success payload and must survive every comparison.
+fn convertCodes(s: *Sema, from: CapturedError, word: ?ir.Ref, dest: Program.ErrorSet, codes: ?*ErrorNames, mode: error_flow.Conversion) !ir.Ref {
+    const src: error_flow.Set = if (from.names.open) .all else .{ .members = from.names.names.keys() };
+    const narrow = try mode.needsGuard(src, dest.explicit(), if (word == null) .bare else .payload_or_error);
+    var mapped = word orelse from.ref;
+    for (from.names.names.keys(), 1..) |name, index| {
+        if (narrow and !dest.contains(name)) {
+            const split = try s.runtimeCompare(.eq, from.ref, try s.coerce(.{ .literal = index }, byte), byte);
+            try s.endTrap();
+            try s.beginElse(split.runtime);
+            continue;
+        }
+        const dst = if (codes) |table| table.lookup(name).? else try dest.status(name);
+        if (dst != index) mapped = try s.replaceStatus(from.ref, mapped, index, dst);
+    }
+    return mapped;
+}
+
+fn failureCode(s: *Sema, local: Local, dest: Program.ErrorSet, mode: error_flow.Conversion) !ir.Ref {
+    const value = if (local == .captured_error) local else try s.convertError(local, dest.explicit(), mode);
+    if (value == .error_literal) return s.coerce(.{ .literal = try dest.status(value.error_literal.name) }, byte);
+    return s.convertCodes(value.captured_error, null, dest, null, mode);
+}
+
+fn convertUnion(s: *Sema, target: Program.Result, ref: Inst.Ref, depth: u32, mode: error_flow.Conversion) anyerror!Local {
+    if (depth >= 64) return error.ExpressionTooDeep;
+    if ((target != .error_scalar and target != .error_void) or target.indirectLayout() != null) return error.UnsupportedExpression;
+    var names_in: ErrorNames = .empty;
+    const saved = try s.findLocal(ref);
+    const direct = saved == null and ref.toIndex() != null and error_flow.isCall(s.file.program.tag(ref.toIndex().?));
+    const local = saved orelse if (direct) blk: {
+        const call = try s.callResult(ref.toIndex().?, depth, .{ .names = &names_in });
+        if (call != .emitted or !call.emitted.ty.fallible()) return error.TypeMismatch;
+        break :blk Local{ .fallible = call.emitted };
+    } else try s.infer(ref, depth, null);
+    var ty = target;
+    const word = if (local == .fallible) blk: {
+        const call = local.fallible;
+        if (std.meta.activeTag(ty) != std.meta.activeTag(call.ty)) return error.TypeMismatch;
+        if (ty == .error_scalar and !std.meta.eql(ty.error_scalar.payload, call.ty.error_scalar.payload)) return error.TypeMismatch;
+        const raw = if (direct) call.value else try s.translateErrors(call.ty, call.value, ty.storage(), .{ .names = &names_in });
+        const status = try s.errorStatus(.{ .ty = ty, .value = raw });
+        if (ty.errors() == null) {
+            const set: Program.ErrorSet = .{ .members = try s.arena.dupe([]const u8, names_in.names.keys()), .owners = &.{} };
+            if (ty == .error_scalar) ty.error_scalar.errors = set else ty.error_void = set;
+        }
+        break :blk try s.convertCodes(.{ .names = &names_in, .ref = status }, raw, ty.errors().?, null, mode);
+    } else if (local == .error_literal or local == .captured_error or local == .error_identity) blk: {
+        const dest = ty.errors() orelse return local;
+        const mapped = try s.failureCode(local, dest, mode);
+        break :blk try s.coerce(.typed(byte, mapped), ty.storage().integer());
+    } else blk: {
+        if (mode == .explicit or ty != .error_scalar or ty.error_scalar.payload != .integer) return error.TypeMismatch;
+        break :blk try s.packPayload(try s.coerce(try s.integerOperand(ref, local), ty.error_scalar.payload.integer));
+    };
+    return .{ .fallible = .{ .ty = ty, .value = word } };
+}
+
 fn mapCapture(s: *Sema, capture: CapturedError, dest: union(enum) { field: *const ErrorNames, result: Program.Result }) !ir.Ref {
     if (capture.names.open) return error.UnsupportedBody;
     var mapped = capture.ref;
@@ -14594,7 +14748,7 @@ fn returnErrorValue(s: *Sema, i: Inst.Index, result: Program.Result, node: Ast.N
     const ref = i.toRef();
     const p = &s.file.program;
     const tag = p.tag(i);
-    if (!s.locals.contains(ref) and (tag == .optional_payload_unsafe or tag == .optional_payload_safe)) {
+    if (!s.locals.contains(ref) and (tag == .optional_payload_unsafe or tag == .optional_payload_safe or (tag == .extended and p.data(i).extended.opcode == .error_cast))) {
         const value = try s.infer(ref, depth + 1, null);
         try s.locals.put(s.arena, ref, value);
     }
@@ -14610,6 +14764,14 @@ fn returnErrorValue(s: *Sema, i: Inst.Index, result: Program.Result, node: Ast.N
         },
         else => return false,
     };
+    if (value == .fallible) {
+        const call = value.fallible;
+        if (std.meta.activeTag(result) != std.meta.activeTag(call.ty)) return error.TypeMismatch;
+        if (result == .error_scalar and !std.meta.eql(result.error_scalar.payload, call.ty.error_scalar.payload)) return error.TypeMismatch;
+        try s.checkPropagation(result, call, node);
+        try s.returnFallibleCall(try s.forwardLocal(call), result);
+        return true;
+    }
     if (value == .error_literal) {
         if (result.errors()) |dest| if (!value.error_literal.fits(dest.explicit())) return error.TypeMismatch;
         try s.returnNamedError(value.error_literal.name, result, p.tree.nodeToSpan(node));
@@ -15517,6 +15679,15 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             const equal = left == .error_set and right == .error_set and left.error_set.eql(right.error_set);
             return .{ .known = equal == (op == .eq) };
         }
+        if (left == .fallible or right == .fallible) {
+            const call = if (left == .fallible) left.fallible else right.fallible;
+            const literal = if (left == .fallible) right else left;
+            if (literal != .error_literal) return error.TypeMismatch;
+            const set = call.ty.errors().?;
+            const name = literal.error_literal.name;
+            if (!set.contains(name)) return .{ .known = op == .neq };
+            return s.compare(op, try s.errorStatus(call), try s.coerce(.{ .literal = try set.status(name) }, byte), byte);
+        }
         if (left == .error_literal and right == .error_literal) return .{ .known = std.mem.eql(u8, left.error_literal.name, right.error_literal.name) == (op == .eq) };
         if (left == .error_identity or right == .error_identity) return s.compare(op, try s.errorIdentity(left), try s.errorIdentity(right), usize_type);
         if (left == .captured_error or right == .captured_error) {
@@ -16075,11 +16246,12 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             const len: u32 = if (local == .bool_lanes) @intCast(local.bool_lanes.len) else @backingInt(s.values.items[local.bool_vector].width);
             return .{ .type_value = .{ .vector = .{ .len = len, .lane = .{ .ref = .bool_type } } } };
         }
-        if (local == .error_literal or local == .error_identity or local == .undef_error or error_peer != null) {
+        if (local == .error_literal or local == .error_identity or local == .captured_error or local == .undef_error or error_peer != null) {
             if (index != 0 and error_peer == null) return error.TypeMismatch;
             const ty: error_flow.Set = switch (local) {
                 .error_literal => |v| try v.typeOf(s.arena),
                 .error_identity => .all,
+                .captured_error => |v| if (v.names.open) .all else .{ .members = v.names.names.keys() },
                 .undef_error => |set| set,
                 else => return error.TypeMismatch,
             };
@@ -16537,6 +16709,7 @@ fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) any
     if (result == .optional_enum) return .{ .optional_enum = result.optional_enum };
     const call = result.emitted;
     if (call.ty == .plain_void) return .void_value;
+    if ((call.ty == .error_scalar or call.ty == .error_void) and call.ty.errors() != null and call.result_ptr == null) return .{ .fallible = call };
     if (call.ty == .wide) return s.wideResult(call);
     if (call.ty == .array) return .{ .sequence = .{
         .elem = .{ .scalar = call.ty.array.elem },
@@ -17485,7 +17658,11 @@ const CallArguments = struct {
             const value = try s.wideValue(arg, depth + 1, int);
             a.inputs[slot..][0..2].* = .{ value.lo, value.hi };
         } else if (sig.error_params.isSet(index)) {
-            a.inputs[slot] = try s.errorIdentity(try s.infer(arg, depth + 1, null));
+            a.inputs[slot] = if (sig.aggregate_info[index].error_type) |dest| blk: {
+                if (dest.* == .error_scalar) break :blk (try s.convertUnion(dest.*, arg, depth + 1, .implicit)).fallible.value;
+                const code = try s.failureCode(try s.infer(arg, depth + 1, null), dest.errors().?, .implicit);
+                break :blk try s.coerce(.typed(byte, code), usize_type);
+            } else try s.errorIdentity(try s.infer(arg, depth + 1, null));
         } else if (sig.optional_pointers.isSet(index)) {
             if (ty.passing.isSlice()) {
                 const seq = try s.optionalSliceValue(.{ .elem = ty.elem, .passing = ty.passing }, arg, depth + 1);
@@ -18424,7 +18601,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
         else if (named.vectors[index]) |width|
             .{ .byte_vector = .{ .mask_width = width, .operand = .{ .kind = if (named.splats.isSet(index)) .splat else .address, .ref = inputs[slot] } } }
         else if (sig.error_params.isSet(index))
-            .{ .error_identity = inputs[slot] }
+            if (sig.aggregate_info[index].error_type) |dest| try child.closedErrorParameter(dest.*, inputs[slot]) else .{ .error_identity = inputs[slot] }
         else if (named.enums[index]) |e|
             .{ .enum_value = .{ .ty = e, .ref = inputs[slot] } }
         else if (named.records[index]) |record|

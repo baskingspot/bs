@@ -115,6 +115,46 @@ pub const Set = struct {
     }
 };
 
+/// A coercion checks the whole type. An explicit cast checks only the
+/// active failure. Zero is always the success path, even for error{}.
+pub const Conversion = enum {
+    implicit,
+    explicit,
+
+    pub const Source = enum { bare, payload_or_error };
+
+    pub fn needsGuard(mode: Conversion, src: Set, dest: Set, source: Source) !bool {
+        if (mode == .explicit and source == .bare) {
+            // Disjoint unions still share a success path. Bare errors don't.
+            if (dest.members) |fields| {
+                for (fields) |name| {
+                    if (src.contains(name)) break;
+                } else return error.TypeMismatch;
+            } else if (src.members != null and src.members.?.len == 0) return error.TypeMismatch;
+        }
+        if (src.subsetOf(dest)) return false;
+        if (mode == .implicit) return error.TypeMismatch;
+        return true;
+    }
+};
+
+test "only explicit narrowing needs a membership guard" {
+    const a: Set = .{ .members = &.{"A"} };
+    const ab: Set = .{ .members = &.{ "B", "A" } };
+    const empty: Set = .{ .members = &.{} };
+    for ([_]Set{ empty, a, ab, .all }, 0..) |src, i| {
+        for ([_]Set{ empty, a, ab, .all }, 0..) |dest, j| {
+            try testing.expectEqual(i > j, try Conversion.explicit.needsGuard(src, dest, .payload_or_error));
+            if (i > j) try testing.expectError(error.TypeMismatch, Conversion.implicit.needsGuard(src, dest, .payload_or_error)) else try testing.expect(!try Conversion.implicit.needsGuard(src, dest, .payload_or_error));
+            if (i == 0 or j == 0) try testing.expectError(error.TypeMismatch, Conversion.explicit.needsGuard(src, dest, .bare)) else try testing.expectEqual(i > j, try Conversion.explicit.needsGuard(src, dest, .bare));
+        }
+    }
+    try testing.expect(try Conversion.explicit.needsGuard(ab, .{ .members = &.{ "A", "C" } }, .bare));
+    const c: Set = .{ .members = &.{"C"} };
+    try testing.expectError(error.TypeMismatch, Conversion.explicit.needsGuard(ab, c, .bare));
+    try testing.expect(try Conversion.explicit.needsGuard(ab, c, .payload_or_error));
+}
+
 /// A bare error or a field of anyerror has a singleton type. Delay
 /// allocating that list until a type query actually needs it.
 pub const Value = struct {
@@ -272,13 +312,14 @@ pub fn isCall(tag: Inst.Tag) bool {
     return tag == .call or tag == .field_call or tag == .builtin_call;
 }
 
-pub const TryCall = struct { call: Inst.Index, defers: []const Inst.Index };
+pub const TryCall = struct { call: Inst.Index, stored: bool, defers: []const Inst.Index };
 
 /// Pass the `try` syntax node and its ZIR result (the operand of
 /// ensure_result_used for a statement or dbg_var_val for a const binding).
-pub fn tryCall(tree: Ast, zir: Zir, node: Ast.Node.Index, i: Inst.Index) error{UnsupportedBody}!TryCall {
+pub fn tryOperand(tree: Ast, zir: Zir, node: Ast.Node.Index, i: Inst.Index) error{UnsupportedBody}!TryCall {
     if (tree.language != .zig_0_17 or tree.nodeTag(node) != .@"try") return error.UnsupportedBody;
-    if (!callSyntax(tree, tree.nodeData(node).node)) return error.UnsupportedBody;
+    const stored = tree.nodeTag(tree.nodeData(node).node) == .identifier;
+    if (!stored and !callSyntax(tree, tree.nodeData(node).node)) return error.UnsupportedBody;
     const inst = zir.instructions.get(@backingInt(i));
     if (inst.tag != .@"try" and inst.tag != .try_ptr) return error.UnsupportedBody;
     const unwrap = zir.extraData(Inst.Try, inst.data.pl_node.payload_index);
@@ -289,7 +330,7 @@ pub fn tryCall(tree: Ast, zir: Zir, node: Ast.Node.Index, i: Inst.Index) error{U
         if (ref.tag != .ref) return error.UnsupportedBody;
         break :blk ref.data.un_tok.operand.toIndex() orelse return error.UnsupportedBody;
     } else operand;
-    if (!isCall(tags[@backingInt(call)])) return error.UnsupportedBody;
+    if (!stored and !isCall(tags[@backingInt(call)])) return error.UnsupportedBody;
 
     if (unwrap.data.body_len < 3) return error.UnsupportedBody;
     const body = zir.bodySlice(unwrap.end, unwrap.data.body_len);
@@ -301,11 +342,11 @@ pub fn tryCall(tree: Ast, zir: Zir, node: Ast.Node.Index, i: Inst.Index) error{U
         ret.tag != .ret_node or ret.data.un_node.operand != body[0].toRef()) return error.UnsupportedBody;
     const defers = body[1 .. body.len - 2];
     for (defers) |d| if (tags[@backingInt(d)] != .@"defer") return error.UnsupportedBody;
-    return .{ .call = call, .defers = defers };
+    return .{ .call = call, .stored = stored, .defers = defers };
 }
 
-/// Match the status test and success projection of a direct catch.
-pub fn catchOperand(tree: Ast, zir: Zir, baseline: Ast.Node.Index, condition: Inst.Ref, yes: []const Inst.Index) error{UnsupportedExpression}!?struct { operand: Inst.Index, payload: Inst.Ref, traps: bool, capture: bool } {
+/// A stored operand retains its initializer's ZIR tag. Never repeat it.
+pub fn catchOperand(tree: Ast, zir: Zir, baseline: Ast.Node.Index, condition: Inst.Ref, yes: []const Inst.Index) error{UnsupportedExpression}!?struct { operand: Inst.Index, stored: bool, payload: Inst.Ref, traps: bool, capture: bool } {
     const i = condition.toIndex() orelse return null;
     const test_inst = zir.instructions.get(@backingInt(i));
     if (test_inst.tag != .is_non_err) return null;
@@ -315,13 +356,13 @@ pub fn catchOperand(tree: Ast, zir: Zir, baseline: Ast.Node.Index, condition: In
     const operand = test_data.operand.toIndex() orelse return error.UnsupportedExpression;
     const tag = zir.instructions.items(.tag)[@backingInt(operand)];
     const lhs = tree.nodeData(node).node_and_node[0];
-    if (tag == .load) {
-        if (tree.nodeTag(lhs) != .identifier) return error.UnsupportedExpression;
-    } else if (!isCall(tag) or !callSyntax(tree, lhs)) return error.UnsupportedExpression;
+    const stored = tree.nodeTag(lhs) == .identifier;
+    if (!stored and (!isCall(tag) or !callSyntax(tree, lhs))) return error.UnsupportedExpression;
     const payload = zir.instructions.get(@backingInt(yes[0]));
     if (payload.tag != .err_union_payload_unsafe or payload.data.un_node.operand != test_data.operand) return error.UnsupportedExpression;
     return .{
         .operand = operand,
+        .stored = stored,
         .payload = yes[0].toRef(),
         .traps = tree.nodeTag(tree.nodeData(node).node_and_node[1]) == .unreachable_literal,
         .capture = tree.tokenTag(tree.nodeMainToken(node) + 1) == .pipe,
@@ -366,7 +407,7 @@ const Fixture = struct {
                 const ref = if (op == .dbg_var_val) data.str_op.operand else data.un_node.operand;
                 const i = ref.toIndex() orelse continue;
                 if (f.zir.instructions.items(.tag)[@backingInt(i)] != .@"try") continue;
-                return tryCall(f.tree, f.zir, @fromBackingInt(@intCast(n)), i);
+                return tryOperand(f.tree, f.zir, @fromBackingInt(@intCast(n)), i);
             }
         }
         return error.MissingTry;
@@ -455,5 +496,5 @@ test "do not discard deferred work or repeat a stored call" {
     }
     var f = try Fixture.init("fn run() !void {} test { const saved = run(); try saved; }");
     defer f.deinit();
-    try testing.expectError(error.UnsupportedBody, f.readTry(.ensure_result_used));
+    try testing.expect((try f.readTry(.ensure_result_used)).stored);
 }
