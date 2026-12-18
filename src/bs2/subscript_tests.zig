@@ -1669,6 +1669,75 @@ test "integer concatenation widens each side and owns the converted sentinel" {
     , "main"));
 }
 
+test "array peers snapshot union tuple payloads in order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const U = union { n: u8, flag: bool, text: []const u8 };
+        \\fn read() u8 {
+        \\    var x: U = .{ .n = 7 };
+        \\    const t = .{ x, U{ .flag = true }, U{ .text = "AB" } };
+        \\    x.n = 9;
+        \\    const a: [3]U = t;
+        \\    if (!a[1].flag) return 1;
+        \\    return a[0].n + a[2].text[1];
+        \\}
+        \\export fn main() u8 { return read() + comptime read(); }
+    ;
+    try tests.checkSource(&s, source, "main", 146);
+    try run(&s, source, .{ .exited = 146 });
+}
+
+test "array peers preserve slice order and snapshot runtime storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\export fn main() u8 {
+        \\    var a = [1]u8{7};
+        \\    const b = (comptime @as([]const u8, &.{2, 3})) ++ &a;
+        \\    const c = &a ++ (comptime @as([]const u8, &.{4}));
+        \\    a[0] = 9;
+        \\    return b[0] + b[1]*2 + b[2]*3 + c[0]*4 + c[1]*5;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "main", 77);
+    try run(&s, source, .{ .exited = 77 });
+}
+
+test "array peers widen undefined tuple fields without reading them" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read() u64 {
+        \\    var a = @as(struct { u16, u32 }, undefined) ++ [1]u64{7} ++ @as(struct { u8 }, undefined);
+        \\    a[0] = 1;
+        \\    a[1] = 2;
+        \\    a[3] = 4;
+        \\    return a[0] + a[1]*2 + a[2]*3 + a[3]*4;
+        \\}
+        \\export fn main() u64 { return read() + comptime read(); }
+    , "main", 84);
+    try testing.expectError(error.Uninitialized, s.begin(
+        \\fn read() u64 {
+        \\    const a = [1]u64{7} ++ @as(struct { u8 }, undefined);
+        \\    return a[1] + 1;
+        \\}
+        \\export fn main() u64 { return comptime read(); }
+    , "main"));
+}
+
+test "array peers distinguish present zero from null on either side" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    const a = [1]u8{0} ++ [1]?u16{null} ++ [1]u16{37};
+        \\    if (a[0].? != 0 or a[1] != null) return 1;
+        \\    return @intCast(a[2].?);
+        \\}
+    , "main", 37);
+}
+
 test "typed concatenation checks length and owns its initializer" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -578,6 +578,12 @@ const UnionType = struct {
         return ty.file.program.tag(field.toIndex() orelse return false) == .array_type;
     }
 
+    fn slicePayload(ty: *const UnionType, field: Inst.Ref) !?Program.Element {
+        const ptr = try pointer.decode(&ty.file.program.zir, field) orelse return null;
+        if (ptr.passing != .slice) return error.UnsupportedUnionType;
+        return .{ .scalar = .{ .integer = try Program.intType(ptr.elem) } };
+    }
+
     fn singleValue(ty: *const UnionType, field: Inst.Ref) bool {
         if (field == .void_type or field == .u0_type) return true;
         const p = &ty.file.program;
@@ -8326,6 +8332,21 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
         const last = body[body.len - 1];
         if (block.data.reason == .comptime_keyword and p.tag(last) == .break_inline and try p.exitTarget(last, .break_inline) == i) {
             const result = p.data(last).@"break".operand;
+            // Keep the backing allocation of a literal slice in this frame.
+            if (result.toIndex()) |root| if (p.tag(root) == .as_node) literal: {
+                const cast = p.zir.extraData(Inst.As, p.data(root).pl_node.payload_index).data;
+                if (p.tag(cast.operand.toIndex() orelse break :literal) != .array_init_ref) break :literal;
+                if (try pointer.decode(&p.zir, cast.dest_type)) |ptr| if (ptr.passing == .slice) {
+                    for (body[0 .. body.len - 1]) |step| switch (p.tag(step)) {
+                        .ptr_type, .int, .str, .validate_ref_ty, .validate_array_init_ref_ty, .array_init_elem_type, .array_init_ref, .as_node, .validate_const => {},
+                        else => break :literal,
+                    };
+                    const value = try s.infer(result, 0, null);
+                    if (value != .sequence) return error.TypeMismatch;
+                    _ = try s.knownStorage(value.sequence);
+                    return value;
+                };
+            };
             // Keep the reflection payload in this analysis. The interpreter
             // has no scalar representation for a type or its metadata.
             if (body.len >= 2 and body[body.len - 2].toRef() == result and p.tag(body[body.len - 2]) == .type_info) {
@@ -10703,6 +10724,10 @@ fn unionInit(s: *Sema, owner: *const UnionType, items: []const aggregate.InitFie
         payload.* = .{ .type_value = literalType(p, operand) orelse return error.UnsupportedUnionType };
     } else if (value_type == .layout_int and value_type.layout_int.isWordPair()) {
         payload.* = .{ .wide = try s.wideValue(operand, depth + 1, value_type.layout_int) };
+    } else if (try owner.slicePayload(ty)) |elem| {
+        const seq = try s.sequenceArgument(operand, elem, .slice, depth + 1);
+        if (seq.local_storage) return error.UnsupportedUnionType;
+        payload.* = .{ .sequence = seq };
     } else if (owner.arrayPayload(ty)) {
         const array = (try s.unionMemberType(owner, items[0].name)).array;
         payload.* = init: {
@@ -10830,7 +10855,10 @@ fn storeUnion(s: *Sema, slot: UnionSlot, value: Local) !void {
         .void_value => {},
         .undef => if (!v.ty.arrayPayload(v.ty.fields.values()[v.active])) return error.UnsupportedUnionType,
         .wide => |pair| try s.storePair(slot.ptr, offset, pair.lo, pair.hi),
-        .sequence => |seq| try s.copyToFreshArray(try s.fieldPtr(slot.ptr, offset), seq.ptr, (try seq.elem.layout().array(try seq.fixedLen(s))).size),
+        .sequence => |seq| if (seq.array)
+            try s.copyToFreshArray(try s.fieldPtr(slot.ptr, offset), seq.ptr, (try seq.elem.layout().array(try seq.fixedLen(s))).size)
+        else
+            try s.storePair(slot.ptr, offset, seq.ptr, seq.len),
         .union_value => |nested| try s.storeUnion(.{
             .ty = nested.ty,
             .ptr = try s.fieldPtr(slot.ptr, offset),
@@ -13431,6 +13459,11 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             }
             if (binding == .struct_type and binding.struct_type == .tuple) {
                 const fields = binding.struct_type.tuple.fields orelse return error.UnsupportedExpression;
+                if (cast.operand == .undef) {
+                    const values = try s.arena.alloc(Local, fields.len);
+                    for (fields, values) |field, *value| value.* = if (field.fixed != null) try s.tupleDefault(field) else .{ .undef = field.ty };
+                    return .{ .tuple = .{ .fields = fields, .values = values } };
+                }
                 return s.coerceTuple(fields, try s.infer(cast.operand, depth + 1, null));
             }
             if (binding == .info_type) {
@@ -17752,6 +17785,12 @@ fn undefinedVector(s: *Sema, v: Program.Vector) !Local {
     return .{ .vector_storage = try s.arrayStorage(.{ .scalar = try vectorScalar(v) }, v.len, null) };
 }
 
+fn unionArray(s: *Sema, u: *const UnionType, len: u64) !Local {
+    const storage = try s.unionStorage(u);
+    const ptr = try s.stackSpace(try storage.layout.array(len));
+    return .{ .union_array = .{ .first = .{ .ty = u, .storage = storage, .ptr = ptr }, .len = len } };
+}
+
 fn undefinedAggregate(s: *Sema, ty: Inst.Ref) !?Local {
     const p = &s.file.program;
     const i = (try p.typeOperand(ty)).toIndex() orelse return null;
@@ -17774,10 +17813,8 @@ fn undefinedAggregate(s: *Sema, ty: Inst.Ref) !?Local {
     if (p.tag(i) == .array_type) {
         const array = try p.arrayType(i.toRef());
         if (try s.localUnion(array.elem_type)) |u| if (u.kind == .tagged and u.fields.count() <= 256 and !u.reified() and u.file.program.zir.getUnionDecl(u.owner).kind == .tagged_enum) {
-            const len = try query.length(array.len, 0);
-            const storage = try s.unionStorage(u);
-            const ptr = try s.stackSpace(try storage.layout.array(len));
-            return .{ .union_array = .{ .first = .{ .ty = u, .storage = storage, .ptr = ptr }, .len = len } };
+            const value = try s.unionArray(u, try query.length(array.len, 0));
+            return value;
         };
     }
     const spec = try query.arraySpec(i.toRef());
@@ -18216,12 +18253,28 @@ fn arrayInitializer(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref) !Local {
     else
         try s.infer(rhs, 0, null);
     const array = try s.checkArrayValue(ty, value);
+    if (array == .union_array) return array;
     if (bound == null and p.tag(i) != .deref and p.tag(i) != .as_node and array.sequence.local_storage) return array;
     return s.arrayCopy(array.sequence);
 }
 
 fn checkArrayValue(s: *Sema, ty: Inst.Ref, input: Local) !Local {
     const query: LayoutQuery = .{ .sema = s, .file = s.file };
+    if (input == .tuple and ty.toIndex() != null and s.file.program.tag(ty.toIndex().?) == .array_type) {
+        const array = try s.file.program.arrayType(ty);
+        if (try s.localUnion(array.elem_type)) |u| {
+            const len = try query.length(array.len, 0);
+            if (len != input.tuple.values.len) return error.ArrayLengthMismatch;
+            const result = try s.unionArray(u, len);
+            const first = result.union_array.first;
+            for (input.tuple.values, 0..) |item, index| {
+                var slot = first;
+                slot.ptr = try s.fieldPtr(first.ptr, @intCast(index * first.storage.layout.size));
+                try s.storeUnion(slot, item);
+            }
+            return result;
+        }
+    }
     const spec = try query.arraySpec(ty);
     const value = try s.loadBooleanLanes(input);
     if (value == .tuple or value == .tuple_storage) {
@@ -18232,8 +18285,7 @@ fn checkArrayValue(s: *Sema, ty: Inst.Ref, input: Local) !Local {
         const seq = try s.arrayStorage(spec.elem, len, spec.sentinel);
         for (0..len) |index| {
             const item = try s.tupleElement(value, index);
-            const ref = if (elem == .optional) try s.optionalOperand(elem.optional, item) else try s.payloadBits(try .fromScalar(elem), item);
-            if (!elem.zeroBit()) _ = try s.add(.{ .width = elem.storage(), .kind = .{ .store = .{ .ptr = seq.ptr, .offset = @intCast(index * elem.layout().size), .value = ref } } });
+            try s.initArrayScalar(seq.ptr, @intCast(index * elem.layout().size), elem, item);
         }
         if (spec.sentinel) |bits| try s.storeSentinel(seq.ptr, elem, @intCast(len), bits);
         return .{ .sequence = seq };
@@ -22999,6 +23051,18 @@ fn snapshotElements(s: *Sema, dst: ir.Ref, src: ir.Ref, elem: Program.Element, l
     }
 }
 
+fn initArrayScalar(s: *Sema, ptr: ir.Ref, offset: u32, elem: Program.Scalar, value: Local) !void {
+    if (value == .undef) {
+        const src = try value.undef.scalar();
+        const dest = if (elem == .optional and src != .optional) elem.optional.scalar() else elem;
+        if (!std.meta.eql(src, dest)) try checkUndefinedCast(src, dest);
+        // Fresh storage is already undefined, including after widening.
+        return;
+    }
+    const ref = if (elem == .optional) try s.optionalOperand(elem.optional, value) else try s.payloadBits(try .fromScalar(elem), value);
+    if (!elem.zeroBit()) _ = try s.add(.{ .width = elem.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = ref } } });
+}
+
 fn arrayCat(s: *Sema, bin: Inst.Bin, depth: u32) !Local {
     const left = try s.infer(bin.lhs, depth, null);
     const right = try s.infer(bin.rhs, depth, null);
@@ -23019,21 +23083,29 @@ fn arrayCat(s: *Sema, bin: Inst.Bin, depth: u32) !Local {
         if (right == .sequence and (right.sequence.elem != .record or !elem.record.sameType(right.sequence.elem.record))) return error.TypeMismatch;
     } else if (right == .sequence and !elem.same(right.sequence.elem)) {
         const other = right.sequence.elem;
-        if (elem.scalar != .integer or other != .scalar or other.scalar != .integer) return error.UnsupportedExpression;
-        elem.scalar.integer = try elem.scalar.integer.peer(other.scalar.integer);
+        if (other != .scalar) return error.TypeMismatch;
+        if (elem.scalar == .integer and other.scalar == .integer) {
+            elem.scalar.integer = try elem.scalar.integer.peer(other.scalar.integer);
+        } else {
+            const plain = if (elem.scalar == .optional) other.scalar else elem.scalar;
+            if (other.scalar == .optional) elem = other;
+            if (elem.scalar != .optional or elem.scalar.wideOptional()) return error.UnsupportedExpression;
+            const child = elem.scalar.optional.scalar();
+            if (!std.meta.eql(child, plain) and !(child == .integer and plain == .integer and plain.integer.canCoerceTo(child.integer))) return error.TypeMismatch;
+        }
     }
     const parts = [_]Local{ left, right };
     var len: u32 = 0;
     var by_ptr = false;
-    var slice = false;
     var sentinel: ?u64 = null;
     for (parts) |part| switch (part) {
         .tuple => |t| len = try std.math.add(u32, len, @intCast(t.values.len)),
         .sequence => |seq| {
             len = try std.math.add(u32, len, try seq.fixedLen(s));
-            by_ptr = by_ptr or seq.array_ptr;
-            slice = slice or (!seq.array and !seq.array_ptr);
+            if (!try seq.knownExtent(s)) return error.RuntimeArgument;
+            by_ptr = by_ptr or !seq.array;
             if (seq.exactSentinel(s)) |raw| {
+                if (elem != .scalar or elem.scalar == .optional) return error.UnsupportedExpression;
                 const bits = if (elem.same(seq.elem)) raw else blk: {
                     const n = decode(seq.elem.scalar.integer, raw);
                     break :blk (try s.constant(n, elem.scalar.integer)).kind.constant;
@@ -23043,20 +23115,17 @@ fn arrayCat(s: *Sema, bin: Inst.Bin, depth: u32) !Local {
         },
         else => return error.UnsupportedExpression,
     };
-    if (elem == .record and (slice or sentinel != null)) return error.UnsupportedExpression;
     // Keep known pointer concatenations in static storage for subsequent
     // comptime arguments. Fixed-size runtime operands still need a copy.
     const sequences = left == .sequence and right == .sequence and (sentinel orelse 0) == 0;
-    if (slice and !sequences) return error.UnsupportedExpression;
-    if (slice or (by_ptr and sequences and len <= Comptime.max_values and elem.same(.{ .scalar = .{ .integer = byte } }))) fold: {
+    if (by_ptr and sequences and len <= Comptime.max_values and elem.same(.{ .scalar = .{ .integer = byte } })) fold: {
         var bytes: [2][]const u8 = undefined;
         for (parts, &bytes) |part, *out| {
             out.* = s.knownBytes(part.sequence) catch |err| switch (err) {
-                error.RuntimeArgument, error.TypeMismatch => if (slice) return err else break :fold,
+                error.RuntimeArgument, error.TypeMismatch => break :fold,
                 else => return err,
             };
         }
-        if (len > Comptime.max_values) return error.NoSpaceLeft;
         var result = try s.inlineString(.{ .literal = try std.mem.concat(s.arena, u8, &bytes) });
         result.sequence.sentinel = sentinel;
         return result;
@@ -23066,7 +23135,7 @@ fn arrayCat(s: *Sema, bin: Inst.Bin, depth: u32) !Local {
     for (parts) |part| {
         const count = if (part == .sequence) try part.sequence.fixedLen(s) else part.tuple.values.len;
         // Lossless integer coercions within a storage width preserve the bytes.
-        if (part == .sequence and part.sequence.elem.layout().size == elem.layout().size) {
+        if (part == .sequence and (elem == .record or part.sequence.elem.same(elem) or (elem.scalar == .integer and part.sequence.elem.layout().size == elem.layout().size))) {
             const bytes = (try elem.layout().array(count)).size;
             try s.copyToFreshArray(try s.fieldPtr(result.ptr, offset), part.sequence.ptr, bytes);
             offset += bytes;
@@ -23083,8 +23152,7 @@ fn arrayCat(s: *Sema, bin: Inst.Bin, depth: u32) !Local {
                 if (value != .record or !elem.record.sameType(value.record.ty)) return error.TypeMismatch;
                 try s.copyToFreshArray(try s.fieldPtr(result.ptr, offset), value.record.ptr, elem.layout().size);
             } else {
-                const ref = try s.payloadBits(try .fromScalar(elem.scalar), value);
-                _ = try s.add(.{ .width = elem.scalar.storage(), .kind = .{ .store = .{ .ptr = result.ptr, .offset = offset, .value = ref } } });
+                try s.initArrayScalar(result.ptr, offset, elem.scalar, value);
             }
             offset += elem.layout().size;
         }
@@ -31646,6 +31714,8 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
             if ((try seq.sliceInfo(s)).child == byte) continue;
         }
         switch (element.*) {
+            .union_value => |v| element.* = try v.snapshot(s),
+            .union_slot => {},
             .integer, .wide_int, .spill, .boolean, .float, .float_literal, .type_value, .enum_value, .tuple, .void_value, .anonymous, .null_value, .enum_literal, .optional_slice => {},
             .record => |r| if (r.borrow != .none or r.ty.hasBorrow(.any)) return error.UnsupportedExpression,
             else => return error.UnsupportedExpression,
@@ -36931,6 +37001,7 @@ fn unionMemberType(s: *Sema, owner: *const UnionType, name: []const u8) !Program
     const ty = owner.fields.get(name) orelse return error.MissingMember;
     if (ty == .void_type) return .{ .scalar = .void_value };
     if (try owner.qualifiedRecord(s, ty)) |record| return .{ .record = record };
+    if (try owner.slicePayload(ty)) |elem| return .{ .slice = .{ .elem = elem, .writable = false } };
     const p = &s.file.program;
     if (owner.arrayPayload(ty)) {
         const query: LayoutQuery = .{ .sema = s, .file = s.file };
@@ -36951,6 +37022,10 @@ fn loadVariant(s: *Sema, obj: Local, name: []const u8) !Local {
         const offset = slot.storage.payload_offset;
         if (ty == .record) return s.recordCopy(.{ .ptr = try s.fieldPtr(slot.ptr, offset), .ty = ty.record });
         if (ty == .array) return s.arrayCopy(try slot.arrayView(s, ty));
+        if (ty == .slice) return s.loadDescriptor(.{
+            .ptr = try s.fieldPtr(slot.ptr, offset),
+            .child = .{ .elem = ty.slice.elem.scalar.integer, .writable = false, .nested = false },
+        }, .none);
         return s.loadScalar(try s.fieldPtr(slot.ptr, offset), ty.scalar);
     }
     if (obj == .union_value) {
