@@ -459,6 +459,7 @@ const Function = struct {
 pub const Namespace = struct {
     file: usize,
     container: Inst.Index,
+    parent: Inst.Index = .main_struct_inst,
     name: ?[]const u8,
 
     // Only a non-generic declaration identifies a type without its captures.
@@ -820,14 +821,17 @@ pub fn bind(files: *Files, comptime kind: enum { call, factory, scalar, projecti
             if (kind == .alias or kind == .scalar or kind == .projection or (kind == .call and rest < fields.len)) {
                 const first = rest;
                 const owner = if (body.len == 2 and ref == body[0].toRef()) blk: {
-                    if (kind == .alias) break :blk namespace.structIndex(&p.zir, ref);
+                    // Only the final record must be a struct. Other containers
+                    // can own the declaration along the way.
+                    if (kind == .alias and rest == fields.len) break :blk namespace.structIndex(&p.zir, ref);
                     if (p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .enum_decl) break :blk body[0];
                     break :blk namespace.ownerIndex(&p.zir, ref);
                 } else null;
                 var container = owner;
+                var parent: Inst.Index = .main_struct_inst;
                 var prefix = p.decls.keys()[index];
                 while (container) |i| {
-                    const ns: Namespace = .{ .file = files.by_path.getIndex(file.path).?, .container = i, .name = prefix };
+                    const ns: Namespace = .{ .file = files.by_path.getIndex(file.path).?, .container = i, .parent = parent, .name = prefix };
                     try reached.append(scratch, ns);
                     if (kind == .alias and rest == fields.len) return ns;
                     origin.* = origins[rest];
@@ -869,7 +873,11 @@ pub fn bind(files: *Files, comptime kind: enum { call, factory, scalar, projecti
                         continue :aliases;
                     }
                     if (nested.len != 2 or try p.result(nested) != nested[0].toRef()) return error.ExpectedNamespace;
-                    container = namespace.structIndex(&p.zir, nested[0].toRef()) orelse return error.ExpectedNamespace;
+                    parent = i;
+                    container = if (rest + 1 == fields.len)
+                        namespace.structIndex(&p.zir, nested[0].toRef()) orelse return error.ExpectedNamespace
+                    else
+                        namespace.containerIndex(&p.zir, nested[0].toRef()) orelse return error.ExpectedNamespace;
                     prefix = try scratch.print("{s}.{s}", .{ prefix, fields[rest] });
                     rest += 1;
                 }

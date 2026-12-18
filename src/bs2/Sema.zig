@@ -9666,7 +9666,7 @@ const NamedParams = struct {
             else => error.UnsupportedSignature,
         };
         switch (p.data(owner).extended.opcode) {
-            .struct_decl, .opaque_decl => {},
+            .struct_decl, .opaque_decl, .union_decl => {},
             else => return error.UnsupportedSignature,
         }
         try s.visit(reached.items);
@@ -9713,7 +9713,6 @@ const NamedParams = struct {
             const owner = &params.file.program;
             if (params.file == s.file and owner.tag(i) == .decl_val) {
                 if (try s.localUnion(ref)) |u| {
-                    if (u.kind == .tagged) return error.UnsupportedSignature;
                     const elem = try params.incompleteType(.{ .file = s.files.by_path.getIndex(params.file.path).?, .container = u.owner, .name = try owner.declName(ref) });
                     return elem;
                 }
@@ -10454,14 +10453,14 @@ const NamedParams = struct {
                 break :blk usize_type;
             },
             .record => |record| return .{ .record = record },
-            .file_record => {
-                const record = try params.fileRecord(ref, .value) orelse return error.UnsupportedDeclaration;
-                // A parameter needs a snapshot of every field, unlike a result slot.
-                for (record.fields) |field| if (field.ty == .layout_only) return error.UnsupportedSignature;
-                return .{ .record = record };
-            },
+            // Immutable arguments already have stable storage. Only a mutable
+            // argument needs copyRecordFields to check every field's storage.
+            .file_record => return .{ .record = try params.fileRecord(ref, .value) orelse return error.UnsupportedDeclaration },
             .vector => |v| return .{ .scalar = try sig.vectorLane(index, v) },
-            .parameter_scalar => |ty| return .{ .scalar = ty },
+            .parameter_scalar => |ty| {
+                if (ty == .void_value) sig.void_params.set(index);
+                return .{ .scalar = ty };
+            },
             .integer => |ty| if (ty.bits() <= 64) ty else blk: {
                 params.records[index] = .{ .integer = ty };
                 break :blk usize_type;
@@ -10703,6 +10702,8 @@ fn resolveType(s: *Sema, owner: *const Files.File, target: names.Path, call: ?*s
         .{ .vector = try p.literalVector(def.ref.toIndex().?) }
     else if (try sliceAlias(p, def.ref)) |info|
         .{ .slice = info }
+    else if (def.ref == .void_type)
+        .{ .parameter_scalar = .void_value }
     else if (Program.intType(def.ref)) |int|
         .{ .integer = int }
     else |_|
@@ -22319,6 +22320,7 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
     for (record.fields, 0..) |field, index| {
         const reified_default = if (record.reified) |r| r.fields[index].default else null;
         if (field.default_body == null and reified_default == null) continue;
+        if (field.ty == .layout_only) return error.UnsupportedBody;
         const overridden = for (fields) |explicit| {
             if (std.mem.eql(u8, field.name, explicit.name)) break true;
         } else false;
@@ -24522,6 +24524,7 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
     // Padding is not initialized. Copy only the declared fields.
     for (record.ty.fields) |field| {
         if (field.fixed) continue;
+        if (field.ty == .layout_only) return error.UnsupportedSignature;
         if (field.ty == .optional_storage) {
             try s.copyVariant(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), field.ty.optional_storage.layout);
             continue;
@@ -24664,12 +24667,6 @@ const PointerLayout = struct {
         const decl = p.zir.getStructDecl(ns.container);
         if (decl.layout == .@"packed" or decl.field_names.len == 0) return null;
         const layout = try PointerLayout.resolve(s, ns, 0);
-        for (layout.fields) |field| {
-            if (field.raw.default_body) |body| {
-                if (field.value == .tag or field.value == .tagged or field.value == .scalar) continue;
-                if ((field.value != .optional_error and field.value != .optional_storage) or body.len != 1 or try p.result(body) != .null_value) return null;
-            }
-        }
         if (reached) |path| try path.appendSlice(s.arena, layout.reached);
         return layout.materialize(s, ns, .value);
     }
@@ -24724,6 +24721,16 @@ const PointerLayout = struct {
             } else if (ty == .error_union) {
                 // We can freeze a failure, but cannot snapshot a live payload.
                 ty = .layout_only;
+            } else if (f.raw.default_body) |body| {
+                // Binding a signature does not construct the record. Keep
+                // unsupported defaults opaque until an initializer needs them.
+                switch (ty) {
+                    .tag, .tagged, .scalar => {},
+                    .optional_error, .optional_storage => if (body.len != 1 or try p.result(body) != .null_value) {
+                        ty = .layout_only;
+                    },
+                    else => ty = .layout_only,
+                }
             } else if (ty == .layout_only) {
                 // A value copy needs the address, not the pointee's layout.
                 if (f.raw.ty.toIndex()) |idx| if (p.tag(idx) == .ptr_type and p.data(idx).ptr_type.size == .one) {
@@ -24902,9 +24909,9 @@ const PointerLayout = struct {
             if (field) |f| f.value = .void_value;
             return .{ .size = 0, .alignment = 1 };
         }
-        if (child.toIndex() == null) {
+        if (child.toIndex() == null or ty == .small) {
             if (child != ref) if (try p.optionalPayload(ref)) |payload| return payload.optionalLayout();
-            const scalar = try Program.Scalar.fromRef(child);
+            const scalar = if (ty == .small) try ty.scalar() else try Program.Scalar.fromRef(child);
             if (field != null and child == ref) field.?.value = .{ .scalar = scalar };
             return payloadLayout(scalar.layout(), child != ref);
         }
@@ -24960,6 +24967,11 @@ const PointerLayout = struct {
             const set = fieldErrors(s, p, scope, path, reached) catch |err| {
                 if (err != error.UnsupportedSignature) return err;
                 const member = try s.files.memberType(s.arena, file, scope, path, reached, &origin);
+                if (namespace.containerIndex(&member.file.program.zir, member.ref)) |index| {
+                    if (member.file.program.data(index).extended.opcode != .enum_decl) return err;
+                    const e = try s.fileEnum(member.file, index, null);
+                    return optionalStorage(integerLayout(s, e.tag), field);
+                }
                 const payload: Program.Payload = switch (member.ref) {
                     .void_type => .void_value,
                     .noreturn_type => .never,
@@ -24970,7 +24982,11 @@ const PointerLayout = struct {
             if (field != null and set.members.len <= 255) field.?.value = .{ .optional_error = try set.fieldCodes(s.evaluation.symbols) };
             return Program.ErrorSet.layout;
         }
-        const def = try s.typeDefinition(file, path, reached);
+        const def = s.typeDefinition(file, path, reached) catch |err| {
+            if (err != error.UnsupportedSignature or path.fields.len == 0) return err;
+            const bound = try s.files.bind(.scalar, s.arena, file, path, reached, &origin);
+            return try reflectedTag(s, bound) orelse return err;
+        };
         if (def.ref.toIndex()) |idx| if (def.file.program.tag(idx) == .array_type) {
             var walk: ScalarWalk = .{};
             const query: LayoutQuery = .{ .sema = s, .file = def.file, .scalar = .{ .walk = &walk, .baseline = def.baseline } };
@@ -25313,7 +25329,12 @@ const PointerLayout = struct {
                     if (f.type_body.len != 1) return error.UnsupportedDeclaration;
                     try checkExternField(p, f.ty);
                 }
-                layout.* = try storage(s, file, walk.container, f.ty, field, depth, &reached);
+                var scope = walk.container;
+                if (ns.parent != .main_struct_inst) if (f.ty.toIndex()) |idx| {
+                    if (p.tag(idx) == .decl_val and try siblingDecl(p, scope, .decl(try p.declName(f.ty))) == null)
+                        scope = .{ .owner = ns.parent, .scope = .file };
+                };
+                layout.* = try storage(s, file, scope, f.ty, field, depth, &reached);
                 // A sibling enum needs the record's qualified name for replay.
                 if (field.enumeration) |e| if (field.value == .layout_only and e.tag.bits() <= 64 and ns.name != null and p.tag(f.ty.toIndex().?) == .decl_val) {
                     const nested = p.nestedField(decl.decls, ns.name.?, try p.declName(f.ty)) catch |err| switch (err) {

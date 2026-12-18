@@ -2481,6 +2481,45 @@ test "indirect calls snapshot tagged defaults across same-size payload edits" {
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "callback binding resolves union-owned records without constructing their defaults" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const api =
+        \\pub const Address = union(enum) {
+        \\    a: u32, b: u64,
+        \\    pub const Kind = @typeInfo(Address).@"union".tag_type.?;
+        \\    pub const Mode = enum { first, second };
+        \\    pub const Options = struct {
+        \\        count: u31,
+        \\        kind: Address.Kind = .a,
+        \\        mode: Mode = .first,
+        \\        code: ?Code = null,
+        \\        items: []const []const u8 = &.{},
+        \\    };
+        \\};
+        \\const Code = enum(u16) { a, b };
+        \\pub const Other = union(enum) { a: u32, b: u64 };
+        \\pub const Empty = void;
+        \\pub const Table = struct { check: *const fn (*const Address, Address.Options) u8, add: *const fn (u8, Empty, u8) u8 };
+    ;
+    const root =
+        \\const api = @import("api.zig");
+        \\fn check(_: *const api.Input, _: api.Address.Options) u8 { return 1; }
+        \\fn add(a: u8, _: api.Empty, b: u8) u8 { return a + b; }
+        \\export fn start() u8 {
+        \\    const table = api.Table{ .check = check, .add = add };
+        \\    return table.add(13, {}, 29);
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = api ++ "pub const Input = Address;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = api ++ "pub const Input = Other;";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "indirect calls snapshot imported tagged unions and check nominal parameter identity" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
