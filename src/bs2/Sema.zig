@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 
 const aggregate = @import("aggregate");
 const backend = @import("backend");
+const cleanups = @import("cleanups");
 const comptime_call = @import("comptime_call");
 const Diagnostic = @import("diagnostic").Diagnostic;
 const LookupError = @import("diagnostic").LookupError;
@@ -1386,7 +1387,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
         switch (p.tag(inst)) {
             .@"defer" => {
                 if (s.exit_defers.len != 0) return unsupported;
-                s.exit_defers = cleanupList(p, body[index..]);
+                s.exit_defers = cleanups.firstRun(p.zir, body[index..]);
                 index += s.exit_defers.len - 1;
                 continue;
             },
@@ -1581,7 +1582,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     const edge = try s.conditionBranch(block, guard.condition, 0);
                     if (edge != .known) return unsupported;
                     if (edge.known) {
-                        s.exit_defers = cleanupList(p, guard.yes);
+                        s.exit_defers = cleanups.firstRun(p.zir, guard.yes);
                         return false;
                     }
                     continue;
@@ -4526,7 +4527,7 @@ fn guardPayload(s: *Sema, block: Inst.Index, result: Program.Result, depth: u32)
             s.exit_defers = outer;
             s.error_defers = errors;
         }
-        s.exit_defers = cleanupList(p, cond.no);
+        s.exit_defers = cleanups.firstRun(p.zir, cond.no);
         s.error_defers = null;
         try s.lowerReturn(cond.no[cond.no.len - 1], result);
         if (edge == .known) return true;
@@ -4932,7 +4933,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         }
         switch (p.tag(inst)) {
             .@"defer" => if (cleanup.len == 0) {
-                cleanup = cleanupList(p, parts[0][pos..]);
+                cleanup = cleanups.firstRun(p.zir, parts[0][pos..]);
             },
             .call, .field_call, .builtin_call => if (p.callStatement(inst)) {
                 count += 1;
@@ -5009,7 +5010,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 }
                 const exits = try p.breakTarget(cond.action) == block;
                 const test_edge = try s.conditionBranch(inst, cond.condition, 0);
-                const actions = if (base == s.deferred.items.len) &.{} else cleanupList(p, cond.yes);
+                const actions = if (base == s.deferred.items.len) &.{} else cleanups.firstRun(p.zir, cond.yes);
                 if (test_edge == .known) {
                     if (!test_edge.known) continue;
                     cleanup = actions;
@@ -5199,16 +5200,6 @@ fn scopedDiscard(tree: Ast, stmt: Ast.Node.Index) bool {
     return error_flow.callSyntax(tree, discardRhs(tree, tree.nodeData(stmt).node) orelse return false);
 }
 
-fn cleanupList(p: *const Program, body: []const Inst.Index) []const Inst.Index {
-    for (body, 0..) |inst, first| {
-        if (p.tag(inst) != .@"defer") continue;
-        var end = first + 1;
-        while (end < body.len and p.tag(body[end]) == .@"defer") end += 1;
-        return body[first..end];
-    }
-    return &.{};
-}
-
 fn leaveScope(s: *Sema, base: usize) !void {
     try s.emitActions(base, s.exit_defers, false);
     s.exit_defers = &.{};
@@ -5226,21 +5217,10 @@ fn emitActions(s: *Sema, base: usize, actions: []const Inst.Index, failure: bool
     defer s.locals = locals;
     const p = &s.file.program;
     const location = s.location;
-    var pending = std.mem.reverseIterator(s.deferred.items[base..]);
-    var i: usize = 0;
-    while (pending.next()) |stmt| {
-        if (!failure and p.tree.nodeTag(stmt) == .@"errdefer") continue;
-        if (i == actions.len) return error.UnsupportedBody;
-        const inst = actions[i];
-        i += 1;
-        const d = p.data(inst).@"defer";
-        const body = p.zir.bodySlice(d.index, d.len);
-        const last = body[body.len - 1];
-        if (p.tag(last) != .break_inline or p.data(last).@"break".operand != .void_value) return error.UnsupportedBody;
-        const action = p.tree.nodeData(stmt).node;
-        if (try s.statementsBeforeReturn(&.{action}, body, .plain_void, 1, null)) return error.UnsupportedBody;
+    var pending: cleanups.Actions = .{ .pending = s.deferred.items[base..], .emitted = actions, .failure = failure };
+    while (try pending.next(p.tree, p.zir)) |action| {
+        if (try s.statementsBeforeReturn(&.{action.node}, action.body, .plain_void, 1, null)) return error.UnsupportedBody;
     }
-    if (i != actions.len) return error.UnsupportedBody;
     s.location = location;
 }
 
@@ -5545,28 +5525,6 @@ fn returnError(s: *Sema, inst: Inst.Index, result: Program.Result) !void {
     try s.endExit(try s.coerce(.{ .literal = status }, result.storage().integer()), s.error_defers orelse s.exit_defers);
 }
 
-// AstGen branches on a possibly fallible operand. Both arms return the
-// same value, so lower it once and select the cleanup at the actual exit.
-fn conditionalReturn(s: *Sema, inst: Inst.Index) !Inst.Index {
-    const p = &s.file.program;
-    const cond = p.zir.extraData(Inst.CondBr, p.data(inst).pl_node.payload_index);
-    const test_inst = cond.data.condition.toIndex() orelse return error.UnsupportedBody;
-    if (p.tag(test_inst) != .ret_is_non_err or s.exit_defers.len != 0) return error.UnsupportedBody;
-    const yes = p.zir.bodySlice(cond.end, cond.data.then_body_len);
-    const no = p.zir.bodySlice(cond.end + cond.data.then_body_len, cond.data.else_body_len);
-    if (yes.len < 3 or no.len < 3 or p.tag(yes[yes.len - 3]) != .restore_err_ret_index_unconditional) return error.UnsupportedBody;
-    for ([_][]const Inst.Index{ yes, no }) |arm| {
-        const last = arm[arm.len - 1];
-        if (p.tag(arm[arm.len - 2]) != .dbg_stmt or p.tag(last) != .ret_node or
-            p.data(last).un_node.operand != p.data(test_inst).un_node.operand) return error.UnsupportedBody;
-    }
-    s.exit_defers = yes[0 .. yes.len - 3];
-    s.error_defers = no[0 .. no.len - 2];
-    for (s.exit_defers) |d| if (p.tag(d) != .@"defer") return error.UnsupportedBody;
-    for (s.error_defers.?) |d| if (p.tag(d) != .@"defer") return error.UnsupportedBody;
-    return yes[yes.len - 1];
-}
-
 fn returnFallibleCall(s: *Sema, call: Emitted) !void {
     if (s.error_defers) |actions| {
         const status = try s.errorStatus(call);
@@ -5582,7 +5540,14 @@ fn returnFallibleCall(s: *Sema, call: Emitted) !void {
 
 fn lowerReturn(s: *Sema, last: Inst.Index, result: Program.Result) !void {
     const p = &s.file.program;
-    const inst = if (p.tag(last) == .condbr) try s.conditionalReturn(last) else last;
+    // Lower the shared operand once and select the cleanup at the actual exit.
+    const inst = if (p.tag(last) == .condbr) blk: {
+        if (s.exit_defers.len != 0) return error.UnsupportedBody;
+        const paths = try cleanups.conditionalReturn(p.zir, last);
+        s.exit_defers = paths.success;
+        s.error_defers = paths.failure;
+        break :blk paths.inst;
+    } else last;
     if (s.folded_return) |dest| {
         if (p.tag(inst) != .ret_node) return error.UnsupportedBody;
         dest.* = inst.toRef();
