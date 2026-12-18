@@ -103,6 +103,16 @@ const Local = union(enum) {
         return .{ .pointer = .{ .ty = ty.elem.scalar.integer, .ptr = ptr, .writable = ty.passing == .writable } };
     }
 
+    fn sliceParameter(ty: Program.Parameter, param: Inst.Index, ptr: ir.Ref, len: ir.Ref) Local {
+        return .{ .sequence = .{
+            .elem = ty.elem,
+            .ptr = ptr,
+            .len = len,
+            .array = false,
+            .writer = if (ty.passing == .mutable_slice) param.toRef() else .none,
+        } };
+    }
+
     fn typed(ty: Program.Scalar, ref: ir.Ref) Local {
         return switch (ty) {
             .boolean => .{ .boolean = ref },
@@ -806,12 +816,9 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         try s.observeElement(ty.elem);
         const local: Local = if (ty.passing == .read_only or ty.passing == .writable)
             .borrowed(ty, try s.parameter(.qword))
-        else if (ty.passing == .slice) .{ .sequence = .{
-            .elem = ty.elem,
-            .ptr = try s.parameter(.qword),
-            .len = try s.parameter(.qword),
-            .array = false,
-        } } else switch (ty.elem) {
+        else if (ty.passing.isSlice())
+            .sliceParameter(ty, param, try s.parameter(.qword), try s.parameter(.qword))
+        else switch (ty.elem) {
             .scalar => |scalar| Local.typed(scalar, try s.parameter(scalar.storage())),
             .record => |record| .{ .record = .{ .ty = record, .ptr = try s.parameter(.qword) } },
         };
@@ -1926,7 +1933,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 return if (value == .type_value or value == .enum_type) value else error.TypeMismatch;
             }
             if (try pointer.decode(&p.zir, dest)) |ty| {
-                if (ty.passing == .slice) return .{ .sequence = try s.sliceArgument(cast.operand, try p.element(ty.elem), depth + 1) };
+                if (ty.passing.isSlice()) return .{ .sequence = try s.sliceArgument(cast.operand, try p.element(ty.elem), ty.passing == .mutable_slice, depth + 1) };
                 const ptr = try s.pointerValue(cast.operand, depth);
                 return .{ .pointer = try ptr.coerceTo(try Program.intType(ty.elem), ty.passing == .writable) };
             }
@@ -2469,7 +2476,7 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
     const ty = seq.elem.scalar;
     // Snapshot both operands before entering the loop, even for an empty range.
     const input: union(enum) { fill: ir.Ref, copy: Sequence } = if (p.tag(inst) == .memcpy) blk: {
-        const src = try s.sliceArgument(bin.rhs, seq.elem, 0);
+        const src = try s.sliceArgument(bin.rhs, seq.elem, false, 0);
         try s.checkCopy(seq, src);
         break :blk .{ .copy = src };
     } else .{ .fill = try s.scalarValue(ty, bin.rhs, 0) };
@@ -2493,8 +2500,17 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
 }
 
 fn elementTarget(s: *Sema, lhs: Inst.Ref) ?Inst.Bin {
-    const op = subscript.read(&s.file.program.zir, lhs.toIndex() orelse return null) orelse return null;
-    return if (op == .elem_ptr_node) op.elem_ptr_node else null;
+    const p = &s.file.program;
+    const op = subscript.read(&p.zir, lhs.toIndex() orelse return null) orelse return null;
+    if (op != .elem_ptr_node) return null;
+    var target = op.elem_ptr_node;
+    // AstGen takes the address of a slice parameter for an indexed store.
+    const base = target.lhs.toIndex() orelse return target;
+    if (p.tag(base) == .ref) {
+        const operand = p.data(base).un_tok.operand;
+        if (p.tag(operand.toIndex() orelse return target) == .param) target.lhs = operand;
+    }
+    return target;
 }
 
 fn loadVariable(s: *Sema, ptr: Inst.Ref) !Local {
@@ -2573,8 +2589,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
         return s.storeScalar(addr.ptr, 0, addr.ty, store.rhs, 0);
     }
     if (s.elementTarget(store.lhs)) |target| {
-        // Only the allocation bound by `var` owns writable storage. Never
-        // follow references or slice aliases as localAt does for reads.
+        // Only the original allocation or a writable parameter can store.
         if (conditional != null) return error.UnsupportedBody;
         const base = s.locals.get(target.lhs) orelse return error.UnsupportedBody;
         if (base != .sequence or base.sequence.writer != target.lhs) return error.UnsupportedBody;
@@ -3007,7 +3022,9 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         if (binding.dependency.kind != .call) continue;
         const sig = &binding.dependency.kind.call;
         for (0..sig.count) |arg| {
-            if (sig.runtime(arg) and sig.parameter(arg).passing == .writable) return error.UnsupportedBody;
+            if (!sig.runtime(arg)) continue;
+            const passing = sig.parameter(arg).passing;
+            if (passing == .writable or passing == .mutable_slice) return error.UnsupportedBody;
         }
     };
     for (carried[0..len], end..) |current, param| {
@@ -4287,8 +4304,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32) anyerror!CallResult {
         if (ty.passing == .writable or ty.passing == .read_only) {
             const ptr = try s.pointerValue(arg, depth);
             inputs[slots] = (try ptr.coerceTo(ty.elem.scalar.integer, ty.passing == .writable)).ptr;
-        } else if (ty.passing == .slice) {
-            const seq = try s.sliceArgument(arg, ty.elem, depth + 1);
+        } else if (ty.passing.isSlice()) {
+            const seq = try s.sliceArgument(arg, ty.elem, ty.passing == .mutable_slice, depth + 1);
             inputs[slots] = seq.ptr;
             slots += 1;
             inputs[slots] = seq.len;
@@ -4403,8 +4420,8 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *const Pro
     for (params, 0..) |param, index| {
         if (!sig.runtime(index)) continue;
         const ty = sig.parameter(index);
-        if (ty.passing == .slice) {
-            try child.locals.put(s.arena, param.toRef(), .{ .sequence = .{ .elem = ty.elem, .ptr = inputs[slot], .len = inputs[slot + 1], .array = false } });
+        if (ty.passing.isSlice()) {
+            try child.locals.put(s.arena, param.toRef(), .sliceParameter(ty, param, inputs[slot], inputs[slot + 1]));
             slot += 2;
             continue;
         }
@@ -4459,7 +4476,7 @@ fn stringArgument(s: *Sema, arg: Inst.Ref, depth: u32) ![]const u8 {
         s.next_order += 1;
         return binding.dependency.kind.string.bytes();
     }
-    const seq = try s.sliceArgument(arg, .{ .scalar = .{ .integer = byte } }, depth);
+    const seq = try s.sliceArgument(arg, .{ .scalar = .{ .integer = byte } }, false, depth);
     const ptr = s.values.items[seq.ptr].kind;
     if (ptr != .data) return error.RuntimeArgument;
     const dep = &s.bindings.items[ptr.data].dependency;
@@ -4468,7 +4485,7 @@ fn stringArgument(s: *Sema, arg: Inst.Ref, depth: u32) ![]const u8 {
     return dep.kind.string.bytes();
 }
 
-fn sliceArgument(s: *Sema, arg: Inst.Ref, elem: Program.Element, depth: u32) !Sequence {
+fn sliceArgument(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool, depth: u32) !Sequence {
     const p = &s.file.program;
     const i = arg.toIndex() orelse return error.TypeMismatch;
     const address = switch (p.tag(i)) {
@@ -4486,7 +4503,8 @@ fn sliceArgument(s: *Sema, arg: Inst.Ref, elem: Program.Element, depth: u32) !Se
     else
         try s.localAt(base, depth) orelse return error.TypeMismatch;
     if (value != .sequence or value.sequence.array != address or !std.meta.eql(value.sequence.elem, elem)) return error.TypeMismatch;
-    return .{ .elem = elem, .ptr = value.sequence.ptr, .len = value.sequence.len, .array = false };
+    if (writable and value.sequence.writer == .none) return error.TypeMismatch;
+    return .{ .elem = elem, .ptr = value.sequence.ptr, .len = value.sequence.len, .array = false, .writer = if (writable) value.sequence.writer else .none };
 }
 
 fn diagnosticInt(ty: Int) Reason.Integer {

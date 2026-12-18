@@ -686,7 +686,7 @@ fn resolveType(p: *const Program, ty: generic.Type, sig: *const Signature) !Scal
             };
             break :blk try peers.result() orelse error.UnsupportedSignature;
         },
-        .any_type, .const_slice, .pointer, .prototype => error.UnsupportedSignature,
+        .any_type, .slice, .pointer, .prototype => error.UnsupportedSignature,
     };
 }
 
@@ -723,7 +723,7 @@ pub const Signature = struct {
                 while (it.next()) |i| if (sig.instance[i] != .literal) break :blk false;
                 break :blk true;
             },
-            .any_type, .const_slice, .pointer, .prototype => false,
+            .any_type, .slice, .pointer, .prototype => false,
         };
     }
 
@@ -785,11 +785,11 @@ pub const Signature = struct {
         }
         sig.records[index] = null;
         sig.passing[index] = .value;
-        if (param.ty == .const_slice or (param.ty == .ref and param.ty.ref == .slice_const_u8_type)) {
+        if (param.ty == .slice) {
             if (param.is_comptime or arg != .fixed or slots + 2 > ir.max_arguments) return error.UnsupportedSignature;
-            const elem = if (param.ty == .const_slice) sig.instance[param.ty.const_slice] else Argument{ .type_arg = .{ .ref = .u8_type } };
+            const elem = if (param.ty.slice.parameter) |i| sig.instance[i] else Argument{ .type_arg = .{ .ref = .u8_type } };
             if (elem != .type_arg or elem.type_arg != .ref) return error.UnsupportedSignature;
-            sig.passing[index] = .slice;
+            sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
             sig.scalars[index] = .{ .integer = try intType(elem.type_arg.ref) };
             return;
         }
@@ -960,7 +960,7 @@ pub fn functionInfo(p: *const Program, decl: Decl, instance: []const Argument, i
                 for (arg.tuple) |field| slots += @intFromBool(field == .runtime);
                 if (slots > ir.max_arguments) return error.UnsupportedSignature;
             }
-            if (sig.runtime(index)) slots += if (sig.passing[index] == .slice) @as(usize, 2) else 1;
+            if (sig.runtime(index)) slots += if (sig.passing[index].isSlice()) @as(usize, 2) else 1;
             // A changed parameter type requires coercing the original expression again.
             if (arg == .value_arg and !std.meta.eql(arg.value_arg.ty, sig.scalars[index])) return error.UnsupportedSignature;
         }
@@ -996,18 +996,18 @@ pub fn functionInfo(p: *const Program, decl: Decl, instance: []const Argument, i
         var passing: pointer.Passing = .value;
         if (try pointer.decode(&p.zir, ref)) |ptr| {
             passing = ptr.passing;
-            if (passing == .slice) slots += 1;
+            if (passing.isSlice()) slots += 1;
             ref = ptr.elem;
         }
         slots += 1;
         if (slots > ir.max_arguments) return error.UnsupportedSignature;
-        const elem: Element = if (passing == .read_only or passing == .writable)
+        const elem: Element = if (passing == .read_only or passing == .writable or passing == .mutable_slice)
             .{ .scalar = .{ .integer = try intType(ref) } }
         else if (try p.privateScalar(ref)) |scalar| blk: {
             if (passing != .value or decl.linkage != .normal) return error.UnsupportedSignature;
             break :blk .{ .scalar = scalar };
         } else try p.element(ref);
-        if (decl.linkage != .normal and (passing == .slice or elem == .record)) return error.UnsupportedSignature;
+        if (decl.linkage != .normal and (passing.isSlice() or elem == .record)) return error.UnsupportedSignature;
         if (external and elem.scalar != .integer) return error.UnsupportedSignature;
         sig.passing[index] = passing;
         sig.records[index] = if (elem == .record) elem.record else null;

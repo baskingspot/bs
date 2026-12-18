@@ -298,6 +298,27 @@ test "known empty iterables skip unsupported statements" {
     , "main"));
 }
 
+test "slice parameters cannot regain write access after a read-only borrow" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const set = "fn set(xs: []u8) void { xs[0] = 42; } ";
+    const call = "export fn main() u8 { var a = [_]u8{7}; relay(&a); return a[0]; }";
+    try tests.checkSource(&s, set ++ "fn relay(xs: []u8) void { set(xs); } " ++ call, "main", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(set ++ "fn relay(xs: []const u8) void { set(xs); } " ++ call, "main"));
+    try testing.expectError(error.UnsupportedBody, s.begin("fn relay(xs: []const u8) void { xs[0] = 42; } " ++ call, "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(set ++ "export fn main() u8 { const a = [_]u8{7}; set(&a); return a[0]; }", "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(set ++ "export fn main() u8 { var a = [_]i8{7}; set(&a); return 0; }", "main"));
+}
+
+test "mutable slice stores check the borrowed length, not the backing array" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "fn set(xs: []u8, i: usize) void { xs[i] = 42; } export fn main() u8 { var a = [_]u8{1,2,3}; ";
+    try testing.expectError(error.IndexOutOfBounds, s.begin(prefix ++ "set(a[1..4], 0); return a[1]; }", "main"));
+    try tests.checkSource(&s, prefix ++ "set(a[1..2], 1); return a[2]; }", "main", error.OutOfBounds);
+    try tests.checkSource(&s, prefix ++ "set(a[1..2], 0); return a[1]; }", "main", 42);
+}
+
 test "element stores enforce bounds, integer range and ownership" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -13,7 +13,7 @@ pub const Type = union(enum) {
     ref: Inst.Ref,
     any_type,
     parameter: usize,
-    const_slice: usize,
+    slice: struct { parameter: ?usize, writable: bool }, // null denotes u8
     pointer: struct { parameter: usize, writable: bool },
     type_of: usize,
     prototype: Prototype,
@@ -62,7 +62,7 @@ pub const Parameter = struct {
     }
 
     pub fn isStringArgument(param: Parameter) bool {
-        return param.is_comptime and param.ty == .ref and param.ty.ref == .slice_const_u8_type;
+        return param.is_comptime and param.ty == .slice and param.ty.slice.parameter == null and !param.ty.slice.writable;
     }
 };
 
@@ -125,8 +125,7 @@ pub fn decode(zir: Zir, func: Inst.Index, buf: []Parameter) Error!Signature {
             else => return error.UnsupportedSignature,
         };
         if (noalias_bits & 1 != 0) switch (ty) {
-            .pointer, .const_slice => {},
-            .ref => |ref| if (ref != .slice_const_u8_type) return error.UnsupportedSignature,
+            .pointer, .slice => {},
             else => return error.UnsupportedSignature,
         };
         noalias_bits >>= 1;
@@ -175,6 +174,7 @@ pub fn decode(zir: Zir, func: Inst.Index, buf: []Parameter) Error!Signature {
 }
 
 fn direct(ref: Inst.Ref, params: []const Inst.Index) Error!Type {
+    if (ref == .slice_const_u8_type) return .{ .slice = .{ .parameter = null, .writable = false } };
     const index = ref.toIndex() orelse return .{ .ref = ref };
     return .{ .parameter = std.mem.findScalar(Inst.Index, params, index) orelse return error.UnsupportedSignature };
 }
@@ -201,20 +201,20 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
         .ptr_type => {
             const ptr = inst.data.ptr_type;
             const elem = zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type;
+            var flags = ptr.flags;
+            flags.is_mutable = false;
+            if (@as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
             if (ptr.size == .one) {
-                var flags = ptr.flags;
-                flags.is_mutable = false;
-                if (@as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
                 const child = try direct(elem, params);
                 if (child != .parameter) return error.UnsupportedSignature;
                 return .{ .pointer = .{ .parameter = child.parameter, .writable = ptr.flags.is_mutable } };
             }
-            if (ptr.size != .slice or @as(u8, @bitCast(ptr.flags)) != 0) return error.UnsupportedSignature;
-            if (elem == .u8_type) return .{ .ref = .slice_const_u8_type };
-            return switch (try direct(elem, params)) {
-                .parameter => |i| .{ .const_slice = i },
-                else => error.UnsupportedSignature,
+            if (ptr.size != .slice) return error.UnsupportedSignature;
+            const parameter = if (elem == .u8_type) null else switch (try direct(elem, params)) {
+                .parameter => |i| i,
+                else => return error.UnsupportedSignature,
             };
+            return .{ .slice = .{ .parameter = parameter, .writable = ptr.flags.is_mutable } };
         },
         .typeof_builtin => {
             // @TypeOf evaluates a separate block. Only a bare parameter

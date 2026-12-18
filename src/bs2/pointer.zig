@@ -8,7 +8,17 @@ const Inst = Zir.Inst;
 const ir = @import("ir");
 const Int = @import("types").Int;
 
-pub const Passing = enum { value, slice, read_only, writable };
+pub const Passing = enum {
+    value,
+    slice,
+    mutable_slice,
+    read_only,
+    writable,
+
+    pub fn isSlice(self: Passing) bool {
+        return self == .slice or self == .mutable_slice;
+    }
+};
 
 /// Only the address crosses a call. Zig cannot store or return it. Foreign
 /// callees must respect the borrow and cannot retain it after returning.
@@ -34,7 +44,7 @@ pub fn decode(zir: *const Zir, ref: Inst.Ref) !?Type {
     if (@as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
     const passing: Passing = switch (ptr.size) {
         .one => if (ptr.flags.is_mutable) .writable else .read_only,
-        .slice => if (!ptr.flags.is_mutable) .slice else return error.UnsupportedSignature,
+        .slice => if (ptr.flags.is_mutable) .mutable_slice else .slice,
         else => return error.UnsupportedSignature,
     };
     return .{ .passing = passing, .elem = zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type };

@@ -691,6 +691,27 @@ test "generic slices share an instance per element type across edits" {
     });
 }
 
+test "mutable slice calls write into the caller's array across edits" {
+    const head = "fn bump(comptime T: type, xs: []T, i: usize) void { xs[i] += ";
+    const calls =
+        \\fn change(bytes: []u8) void {
+        \\    bytes[0] = 12;
+        \\    bump(u8, bytes[1..], 1);
+        \\}
+        \\export fn start() u16 {
+        \\    var a = [_]u8{ 1, 3, 23 };
+        \\    var b: [2]u16 = .{ 2, 501 };
+        \\    change(&a);
+        \\    bump(u16, &b, 1);
+        \\    return b[1] - 500 + a[0] + a[2];
+        \\}
+    ;
+    try checkRevisions(&.{
+        .{ head ++ "7; }\n" ++ calls, 50, 4, 0 },
+        .{ head ++ "9; }\n" ++ calls, 54, 4, 2 },
+    });
+}
+
 test "generic slices require matching integer elements and runtime storage" {
     var session = Session.init(gpa);
     defer session.deinit();
@@ -700,7 +721,7 @@ test "generic slices require matching integer elements and runtime storage" {
     defer gpa.free(image);
     try testing.expectError(error.UnsupportedSignature, session.compile(size ++ "export fn start() usize { return size(u5, \"abc\"); }", "start"));
     try testing.expectError(error.TypeMismatch, session.compile(size ++ "export fn start() usize { return size(i8, \"abc\"); }", "start"));
-    try testing.expectError(error.UnsupportedSignature, session.compile("fn size(comptime T: type, xs: []T) usize { return xs.len; }\n" ++ call, "start"));
+    try testing.expectError(error.TypeMismatch, session.begin("fn size(comptime T: type, xs: []T) usize { return xs.len; }\n" ++ call, "start"));
     try testing.expectError(error.UnsupportedSignature, session.compile("fn size(comptime T: type, comptime xs: []const T) usize { return xs.len; }\n" ++ call, "start"));
     try testing.expectError(error.UnsupportedSignature, session.compile("fn size(comptime T: type, xs: []const T) @TypeOf(xs) { return xs[0]; }\n" ++ call, "start"));
 }

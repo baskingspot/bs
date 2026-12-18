@@ -137,9 +137,7 @@ test "borrowing an indexed typed local keeps its address and checks mutability" 
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const xs:[2]u8=.{2,3}; set(&xs[1]); return xs[1]; }", "start"));
     try testing.expectError(error.IndexOutOfBounds, s.begin(prefix ++ "var xs:[2]u8=.{2,3}; set(&xs[2]); return xs[1]; }", "start"));
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "var xs:[2]i8=.{2,3}; set(&xs[1]); return 0; }", "start"));
-    inline for (.{ "*[2]u8", "[]u8" }) |ty| {
-        try testing.expectError(error.UnsupportedSignature, s.begin("fn set(p:" ++ ty ++ ") void { p[1]=4; } export fn start() u8 { var xs:[2]u8=.{2,3}; set(&xs); return xs[1]; }", "start"));
-    }
+    try testing.expectError(error.UnsupportedSignature, s.begin("fn set(p:*[2]u8) void { p[1]=4; } export fn start() u8 { var xs:[2]u8=.{2,3}; set(&xs); return xs[1]; }", "start"));
     try testing.expectError(error.UnsupportedSignature, s.begin("const R=struct{x:u8}; fn set(p:*R) void { p.x=4; } export fn start() u8 { var r:R=.{.x=2}; set(&r); return r.x; }", "start"));
 }
 
