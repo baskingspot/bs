@@ -772,7 +772,7 @@ const Reader = struct {
             const end = r.zir.instructions.get(@backingInt(body[body.len - 1]));
             // Only forwarding needs the return operand for error remapping.
             // Other exits must visit every statement before the return.
-            if (!forwarding and (end.tag == .ret_node or end.tag == .ret_err_value or end.tag == .@"unreachable" or end.tag == .panic or (catching and end.tag == .condbr)))
+            if (!forwarding and (end.tag == .ret_node or end.tag == .ret_load or end.tag == .ret_err_value or end.tag == .@"unreachable" or end.tag == .panic or (catching and end.tag == .condbr)))
                 return .{ .body = body, .result = body[body.len - 1].toRef(), .index = index, .terminal_statements = true, .forwarded_error = null };
             if (end.tag == .@"break" and r.mode == .catch_return) break :blk try r.result(body, .@"break");
             if (end.tag == .condbr and catching) {

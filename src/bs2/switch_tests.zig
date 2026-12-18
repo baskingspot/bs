@@ -7,6 +7,37 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "switch prongs initialize the return slot before leaving the arm" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum { skip, read, fail };
+        \\const Result = struct { value: u8 };
+        \\fn bump(n: *u8) void { n.* += 11; }
+        \\fn read(mode: Mode, n: *u8) error{Failed}!Result {
+        \\    switch (mode) {
+        \\        .skip => return .{ .value = 3 },
+        \\        else => {},
+        \\    }
+        \\    switch (mode) {
+        \\        .read => {
+        \\            n.* += 5;
+        \\            defer bump(n);
+        \\            return .{ .value = n.* };
+        \\        },
+        \\        else => return error.Failed,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 7;
+        \\    const a = read(.skip, &n) catch return 1;
+        \\    const b = read(.read, &n) catch return 2;
+        \\    _ = read(.fail, &n) catch return a.value * 2 + b.value + n;
+        \\    return 0;
+        \\}
+    , "start", 41);
+}
+
 test "wide switch items call integer limit functions with the generic type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
