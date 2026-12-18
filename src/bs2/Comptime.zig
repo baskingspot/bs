@@ -133,6 +133,7 @@ const Graph = struct {
         }) catch |err| {
             // Locations and diagnostic names borrow the revision's source.
             parent.diagnostic = sema.diagnostic;
+            parent.failed_decl = sema.failedDeclaration();
             if (sema.reason) |reason| {
                 parent.reason = reason;
                 parent.location = sema.location;

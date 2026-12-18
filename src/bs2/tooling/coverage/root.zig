@@ -148,14 +148,44 @@ const Root = struct {
     outcomes: ?*Outcomes = null,
     jsonl: ?*Io.Writer = null,
 
+    const Site = struct {
+        path: []const u8,
+        line: u32,
+        column: u32,
+        kind: enum { diagnostic, declaration },
+    };
+
+    fn site(root: Root, buf: []u8) ?Site {
+        const file, const loc = if (root.session.failed_decl) |d|
+            .{ d.file, d.location }
+        else if (root.session.diagnostic) |d|
+            if (d.span.end != 0) .{ d.file, d.location } else return null
+        else
+            return null;
+        // Session paths are relative to the root file, except std: paths.
+        const path = if (Session.stdRelative(file) != null) file else if (Dir.path.dirname(root.path)) |dir|
+            std.mem.print(buf, "{s}/{s}", .{ dir, file }) catch return null
+        else
+            file;
+        return .{
+            .path = path,
+            .line = loc.line,
+            .column = loc.column,
+            .kind = if (root.session.failed_decl != null) .declaration else .diagnostic,
+        };
+    }
+
     fn record(root: Root, name: []const u8, result: []const u8, blocker: ?anyerror) !void {
         const out = root.jsonl orelse return;
+        var buf: [Dir.max_path_bytes]u8 = undefined;
+        const reason: std.json.Value = if (blocker) |err| .{ .string = @errorName(err) } else .null;
         try std.json.Stringify.value(.{
             .path = root.path,
             .name = name,
             .result = result,
-            .blocker = if (blocker) |err| @errorName(err) else null,
-        }, .{}, out);
+            .blocker = reason,
+            .site = if (std.mem.eql(u8, result, "blocked")) root.site(&buf) else null,
+        }, .{ .emit_null_optional_fields = false }, out);
         try out.writeByte('\n');
     }
 
@@ -293,8 +323,10 @@ const Report = struct {
 
         var zir = if (cached) |p| p.zir else try frontend.AstGen.generate(gpa, tree);
         defer if (cached == null) zir.deinit(gpa);
+        var failure_path: [Dir.max_path_bytes]u8 = undefined;
         var session = Session.init(gpa);
         defer session.deinit();
+        if (r.jsonl != null) session.failure_path = &failure_path;
         const root: Root = .{
             .gpa = gpa,
             .session = &session,
@@ -627,7 +659,38 @@ test "execute isolates linked siblings across traps and retries blocked files" {
         \\{"path":"sub/single.zig","name":"single.test.fail\n\"","result":"fail","blocker":null}
         \\{"path":"mixed.zig","name":"mixed.test.prefix","result":"pass","blocker":null}
         \\{"path":"mixed.zig","name":"mixed.test.prefix longer","result":"pass","blocker":null}
-        \\{"path":"mixed.zig","name":"mixed.test.blocked","result":"blocked","blocker":"ComptimeError"}
+        \\{"path":"mixed.zig","name":"mixed.test.blocked","result":"blocked","blocker":"ComptimeError","site":{"path":"mixed.zig","line":4,"column":18,"kind":"diagnostic"}}
+        \\
+    , rows.written());
+}
+
+test "isolated blockers follow the failing declaration across files and reset between retries" {
+    if (!native) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "sub", .default_dir);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "sub/dep.zig", .data =
+        \\// header
+        \\pub fn bad() void {
+        \\    @compileError("first");
+        \\}
+        \\pub fn wide(x: u256) void { _ = x; }
+    });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "sub/a.zig", .data =
+        \\const dep = @import("dep.zig");
+        \\test "import" { dep.bad(); }
+        \\test "signature" { dep.wide(1); }
+        \\test "local" { @compileError("next"); }
+        \\test "ok" {}
+    });
+    var rows = Io.Writer.Allocating.init(testing.allocator);
+    defer rows.deinit();
+    try sweep(testing.io, tmp.dir, &.{"sub/a.zig"}, .execute, true, &rows.writer);
+    try testing.expectEqualStrings(
+        \\{"path":"sub/a.zig","name":"a.test.import","result":"blocked","blocker":"ComptimeError","site":{"path":"sub/dep.zig","line":3,"column":5,"kind":"diagnostic"}}
+        \\{"path":"sub/a.zig","name":"a.test.signature","result":"blocked","blocker":"UnsupportedSignature","site":{"path":"sub/dep.zig","line":5,"column":1,"kind":"declaration"}}
+        \\{"path":"sub/a.zig","name":"a.test.local","result":"blocked","blocker":"ComptimeError","site":{"path":"sub/a.zig","line":4,"column":16,"kind":"diagnostic"}}
+        \\{"path":"sub/a.zig","name":"a.test.ok","result":"pass","blocker":null}
         \\
     , rows.written());
 }

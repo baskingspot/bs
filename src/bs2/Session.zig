@@ -16,6 +16,7 @@ const import_path = @import("import_path");
 const ir = @import("ir");
 const objects = @import("objects");
 const scheduler = @import("scheduler");
+const Location = @import("source").Location;
 const runner = @import("test_runner");
 
 const Comptime = @import("Comptime.zig");
@@ -54,9 +55,22 @@ state: union(enum) {
 },
 /// Owned until the next request, explicit cancel or deinit.
 diagnostic: ?Diagnostic,
+/// Optional caller storage for the declaration under analysis when no
+/// precise span exists. An empty or short buffer leaves failed_decl null.
+/// The result borrows this buffer until the next request or cancellation.
+failure_path: []u8,
+failed_decl: ?struct { file: []const u8, location: Location },
 
 pub fn init(gpa: Allocator) Session {
-    return .{ .gpa = gpa, .jobs = .empty, .committed = null, .state = .idle, .diagnostic = null };
+    return .{
+        .gpa = gpa,
+        .jobs = .empty,
+        .committed = null,
+        .state = .idle,
+        .diagnostic = null,
+        .failure_path = &.{},
+        .failed_decl = null,
+    };
 }
 
 const Unit = struct {
@@ -570,10 +584,20 @@ pub fn cancel(s: *Session) void {
 
 fn saveFailure(s: *Session, sema: *const Sema) !void {
     if (sema.diagnostic) |d| {
-        try s.saveDiagnostic(d);
+        return s.saveDiagnostic(d);
     } else if (sema.reason) |reason| {
         try s.saveDiagnostic(.at((sema.error_file orelse sema.file).path, sema.location, reason));
     }
+    if (s.failure_path.len == 0) return;
+    const decl = sema.failedDeclaration();
+    const p = &decl.file.program;
+    if (decl.file.path.len > s.failure_path.len) return;
+    const file = s.failure_path[0..decl.file.path.len];
+    @memcpy(file, decl.file.path);
+    s.failed_decl = .{
+        .file = file,
+        .location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(decl.node))).?,
+    };
 }
 
 fn saveDiagnostic(s: *Session, borrowed: Diagnostic) !void {
@@ -586,6 +610,7 @@ fn saveDiagnostic(s: *Session, borrowed: Diagnostic) !void {
 }
 
 fn clearDiagnostic(s: *Session) void {
+    s.failed_decl = null;
     const d = s.diagnostic orelse return;
     s.gpa.free(d.file);
     switch (d.reason) {

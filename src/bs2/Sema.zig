@@ -221,7 +221,28 @@ location: Location,
 reason: ?Reason,
 baseline: Ast.Node.Index,
 diagnostic: ?Diagnostic,
+failed_decl: ?Failure,
 rejected: ?struct { ref: Inst.Ref, value: Local },
+
+// Unlike location (the lowering cursor), this identifies a declaration
+// even when signature checking fails before the body starts.
+pub const Failure = struct {
+    file: *const Files.File,
+    node: Ast.Node.Index,
+
+    fn init(decl: Files.Decl) Failure {
+        return .{ .file = decl.file, .node = decl.decl.src_node };
+    }
+};
+
+pub fn failedDeclaration(s: *const Sema) Failure {
+    return s.failed_decl orelse .init(s.caller);
+}
+
+fn signatureFailure(s: *Sema, decl: Files.Decl, err: anyerror) anyerror {
+    s.failed_decl = .init(decl);
+    return err;
+}
 
 pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.Decl, evaluation: *Comptime) Sema {
     return .{
@@ -257,6 +278,7 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .reason = null,
         .baseline = undefined,
         .diagnostic = null,
+        .failed_decl = null,
         .rejected = null,
     };
 }
@@ -1319,6 +1341,7 @@ fn resolveScalar(s: *Sema, file: *const Files.File, path: names.Path, walk: *Sca
     const node = if (p.tree.fullVarDecl(bound.decl.src_node)) |v| v.ast.init_node.unwrap() orelse bound.decl.src_node else bound.decl.src_node;
     errdefer if (s.error_file == null) {
         s.error_file = bound.file;
+        s.failed_decl = .{ .file = bound.file, .node = bound.decl.src_node };
         s.conversionFailure(bound.file, node);
         s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(node))).?;
     };
@@ -4583,15 +4606,15 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32) anyerror!CallResult {
     const callee = &decl.file.program;
     var expansion = callee.inlineBody(decl.decl);
     var params: [ir.max_arguments]Program.generic.Parameter = undefined;
-    const spec = try callee.genericSignature(decl.decl, &params);
+    const spec = callee.genericSignature(decl.decl, &params) catch |err| return s.signatureFailure(decl, err);
     if (spec != null and receiver != null) return error.UnsupportedSignature;
     const instance = try s.symbols.alloc(Program.Argument, if (spec) |g| g.params.len else 0);
     var sig: Program.Signature = if (spec != null)
         .init(instance.len, undefined, instance)
     else if (expansion) |info|
-        (try callee.functionInfo(decl.decl, &.{}, info)).signature
+        (callee.functionInfo(decl.decl, &.{}, info) catch |err| return s.signatureFailure(decl, err)).signature
     else
-        (try callee.function(decl.decl, &.{})).signature;
+        (callee.function(decl.decl, &.{}) catch |err| return s.signatureFailure(decl, err)).signature;
     // Force only after normal signature checks, including generic noalias.
     if (forced and expansion == null) {
         if (decl.decl.linkage != .normal) return error.UnsupportedSignature;
@@ -4640,7 +4663,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32) anyerror!CallResult {
             else if (param.ty == .prototype) blk: {
                 const key = try s.functionArgument(arg);
                 const callback_decl = s.callback(key);
-                const actual = try callback_decl.file.program.function(callback_decl.decl, &.{});
+                const actual = callback_decl.file.program.function(callback_decl.decl, &.{}) catch |err| return s.signatureFailure(callback_decl, err);
                 try sig.checkCallback(callee, param.ty.prototype, &actual.signature);
                 break :blk .{ .function = key };
             } else if (param.ty == .options) blk: {
@@ -4804,6 +4827,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *const Pro
     child.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(node))).?;
     errdefer {
         s.diagnostic = child.diagnostic;
+        s.failed_decl = child.failedDeclaration();
         s.reason = child.reason;
         s.location = child.location;
         s.error_file = child.error_file orelse decl.file;
