@@ -2290,8 +2290,10 @@ test "long diamond chains can reuse distant joins but not their arm values" {
         const earlier: Ref = @intCast(2 * (i / 2));
         blocks[split] = branches(current + 1, current, .eq, earlier, split + 1, split + 2);
         values[current + 1] = .{ .width = .byte, .kind = .{ .constant = 1 } };
-        blocks[split + 1] = jumps(current + 2, split + 3, current + 1);
-        blocks[split + 2] = jumps(current + 2, split + 3, earlier);
+        // Alternate which arm defines the odd ref. The other path skips it.
+        const yes = i % 2 == 0;
+        blocks[split + 1] = jumps(if (yes) current + 2 else current + 1, split + 3, if (yes) current + 1 else earlier);
+        blocks[split + 2] = jumps(current + 2, split + 3, if (yes) earlier else current + 1);
         values[current + 2] = .{ .width = .byte, .kind = .{ .merge = .{ .branch = split, .yes = split + 1, .no = split + 2 } } };
     }
     const last = blocks.len - 1;
