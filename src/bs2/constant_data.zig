@@ -172,7 +172,7 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, kind
     @memset(bytes, 0);
     const record = global.ty.record;
     const init = global.evaluated orelse try p.recordFields(global.ty, global.operand, try scratch.alloc(aggregate.InitField, record.fields.len), null);
-    try writeRecord(scratch, p, p, bytes, record, init, .{ .files = files, .file = cell.decl.file, .addresses = addresses, .tags = global.tags, .sema = cell.sema });
+    try writeRecord(scratch, p, p, bytes, record, init, .{ .files = files, .file = cell.decl.file, .addresses = addresses, .tags = .{ .root = global.tags }, .sema = cell.sema });
     return .initialized(symbol, kind, bytes, layout.alignment, &.{});
 }
 
@@ -247,7 +247,7 @@ const GlobalWriter = struct {
     file: *const Files.File,
     sema: ?*Sema,
     addresses: ?*std.ArrayList(Address),
-    tags: []const u64,
+    tags: union(enum) { root: []const u64, nested: ?Inst.Index },
     source: ?Source = null,
     offset: u32 = 0,
 
@@ -267,6 +267,7 @@ const GlobalWriter = struct {
         const defaults = &owner.program;
         var next = w;
         next.addresses = null;
+        next.tags = .{ .nested = default_owner };
         next.offset += offset;
         const source = &w.file.program;
         var value = try source.globalOperand(operand);
@@ -302,11 +303,11 @@ const GlobalWriter = struct {
             const ty = decl.type_body orelse return error.UnsupportedDeclaration;
             try w.checkType(scratch, owner, .{ .owner = child.inst, .scope = .file }, try defaults.scalarBody(ty), child);
             next.file = owner;
+            next.tags = .{ .nested = child.inst };
             value = (try defaults.globalInit(decl.value_body orelse return error.UnsupportedDeclaration, null, child)).operand;
             if (child.inst == .main_struct_inst) {
                 next.addresses = w.addresses;
                 next.source = .{ .file = owner, .index = defaults.decls.getIndex(name) orelse return error.MissingMember };
-                next.tags = &.{};
             }
         }
         if (child.factory != null and child.factory.?.nominal != null) return error.TypeMismatch;
@@ -398,6 +399,70 @@ fn constructorFields(scratch: Allocator, p: *const Program, body: []const Inst.I
     return items;
 }
 
+fn writeFailure(p: *const Program, row: []u8, field: Program.Record.Field, operand: Ref) !void {
+    if (field.ty == .optional_error and operand == .null_value) return;
+    if (operand == .undef) {
+        const size = if (field.ty == .error_union) field.ty.error_union.layout.size else Program.ErrorSet.layout.size;
+        @memset(row[field.offset..][0..size], 0xaa);
+        return;
+    }
+    const codes = switch (field.ty) {
+        .optional_error => |codes| codes,
+        .error_union => |eu| eu.codes,
+        else => unreachable,
+    };
+    const i = operand.toIndex() orelse return error.TypeMismatch;
+    if (p.tag(i) != .error_value) return error.TypeMismatch;
+    const code = codes.lookup(p.data(i).str_tok.get(p.zir)) orelse return error.TypeMismatch;
+    const offset = field.offset + if (field.ty == .error_union) field.ty.error_union.error_offset else 0;
+    writeBits(row[offset..][0..Program.ErrorSet.layout.size], code);
+}
+
+// AstGen pushes the field coercion into the selected arm. Accept only
+// the literal and that coercion, even when the field occupies no bytes.
+fn fieldLiteral(p: *const Program, owner: Inst.Index, body: []const Inst.Index) !Ref {
+    const result = try p.result(body);
+    if (body.len == 1) return result;
+    if (body.len != 2 or body[0].toRef() != result) return error.UnsupportedExpression;
+    if (p.tag(body[0]) != .block) return result;
+    const arm = try p.invariantBody(body);
+    if (arm.len < 2 or try p.breakTarget(arm[arm.len - 1]) != body[0]) return error.UnsupportedExpression;
+    const i = (try p.result(arm)).toIndex() orelse return error.UnsupportedExpression;
+    if (p.tag(i) != .as_node or arm[arm.len - 2] != i) return error.UnsupportedExpression;
+    const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+    if (cast.dest_type != owner.toRef()) return error.TypeMismatch;
+    if (arm.len != 2 and (arm.len != 3 or arm[0].toRef() != cast.operand)) return error.UnsupportedExpression;
+    return cast.operand;
+}
+
+fn writeVariant(p: *const Program, row: []u8, field: Program.Record.Field, value: Ref, owner: ?Inst.Index) !void {
+    if (field.ty == .error_union or field.ty == .optional_error) return writeFailure(p, row, field, value);
+    if (field.ty == .void_value) {
+        if (value != .void_value and value != .undef) return error.TypeMismatch;
+        return;
+    }
+    const tagged = field.ty.tagged;
+    const bytes = row[field.offset..][0..tagged.layout.size];
+    if (value == .undef) {
+        @memset(bytes, 0xaa);
+        return;
+    }
+    const i = value.toIndex() orelse return error.TypeMismatch;
+    const name = switch (p.tag(i)) {
+        .enum_literal => p.data(i).str_tok.get(p.zir),
+        .decl_literal => blk: {
+            const literal = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+            const lhs = literal.lhs.toIndex() orelse return error.TypeMismatch;
+            if (lhs != owner and p.tag(lhs) != .struct_init_field_type) return error.TypeMismatch;
+            break :blk p.zir.nullTerminatedString(literal.field_name_start);
+        },
+        else => return error.TypeMismatch,
+    };
+    const index = try tagged.index(name);
+    if (tagged.variants[index].ty != .void_type) return error.TypeMismatch;
+    bytes[tagged.tag_offset] = @intCast(index);
+}
+
 // A literal can supply operands from the caller while omitted fields still
 // refer to instructions in the record's defining file.
 fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, row: []u8, record: *const Program.Record, init: []const aggregate.InitField, global: ?GlobalWriter) !void {
@@ -406,16 +471,28 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
     var tag_index: usize = 0;
     for (record.fields) |field| {
         if (field.fixed) return error.UnsupportedSignature;
+        if (field.ty.globalVariant()) {
+            if (field.default_body) |body| {
+                try writeVariant(defaults, row, field, try fieldLiteral(defaults, record.inst, body), record.inst);
+            } else missing += 1;
+            continue;
+        }
         if (field.ty == .tag) {
-            const tags = (global orelse return error.UnsupportedSignature).tags;
-            if (tag_index == tags.len) return error.UnsupportedSignature;
+            const writer = global orelse return error.UnsupportedSignature;
+            const bits = switch (writer.tags) {
+                .root => |tags| if (tag_index < tags.len) tags[tag_index] else return error.UnsupportedSignature,
+                .nested => |owner| blk: {
+                    const sema = writer.sema orelse return error.UnsupportedSignature;
+                    break :blk try sema.globalTagBits(record, writer.file, field, init, .{ .nested = owner });
+                },
+            };
             const size = (Program.Scalar{ .integer = field.ty.tag.ty }).layout().size;
-            writeBits(row[field.offset..][0..size], tags[tag_index]);
+            writeBits(row[field.offset..][0..size], bits);
             tag_index += 1;
             continue;
         }
         // A checked null default is already present in the zeroed row.
-        if (field.ty == .optional_error or (field.ty == .record_pointer and field.ty.record_pointer.optional)) {
+        if (field.ty == .record_pointer and field.ty.record_pointer.optional) {
             if (field.default_body == null) missing += 1;
             continue;
         }
@@ -438,19 +515,10 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
         const field = try record.initField(init, j);
         if (field.ty == .tag) continue;
         if (field.default_body == null) missing -= 1;
-        if (field.ty == .scalar) {
+        if (field.ty.globalVariant()) {
+            try writeVariant(p, row, field, item.operand, null);
+        } else if (field.ty == .scalar) {
             try write(p, row[field.offset..], field.ty.scalar, try p.globalOperand(item.operand));
-        } else if (field.ty == .optional_error) {
-            if (item.operand == .null_value) continue;
-            const bytes = row[field.offset..][0..Program.ErrorSet.layout.size];
-            if (item.operand == .undef) {
-                @memset(bytes, 0xaa);
-                continue;
-            }
-            const i = item.operand.toIndex() orelse return error.TypeMismatch;
-            if (p.tag(i) != .error_value) return error.TypeMismatch;
-            const code = field.ty.optional_error.lookup(p.data(i).str_tok.get(p.zir)) orelse return error.TypeMismatch;
-            writeBits(bytes, code);
         } else if (field.ty == .record) {
             const child = field.ty.record;
             const bytes = row[field.offset..][0..child.layout.size];

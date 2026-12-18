@@ -557,7 +557,7 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
         return .{ .record = try p.pointedRecord(f.ty) };
     if (f.default_body == null) if (try p.sliceField(body, try p.result(body))) |slice| return slice;
     if (body.len == 1) return .{ .scalar = try Scalar.fromRef(try p.result(body)) };
-    if (f.default_body == null and body.len == 2 and try p.result(body) == body[0].toRef() and p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .union_decl)
+    if (body.len == 2 and try p.result(body) == body[0].toRef() and p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .union_decl)
         return .{ .tagged = try p.taggedField(name, body[0]) };
     if (@TypeOf(resolver) != @TypeOf(null) and container == .main_struct_inst)
         return resolver.namedField(arena, f);
@@ -826,6 +826,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             .array => |a| try a.elem.layout().array(try Array.storageCount(a.len, a.sentinel)),
             .optional => |payload| try payload.optionalLayout(),
             .optional_error => ErrorSet.layout,
+            .error_union => |eu| eu.layout,
             .tag => |backing| (Scalar{ .integer = backing.ty }).layout(),
             .slice, .slice_string, .record_slice => .{ .size = 16, .alignment = 8 },
             .void_value => .{ .size = 0, .alignment = 1 },
@@ -1117,12 +1118,24 @@ pub const Record = struct {
         optional_many,
         many_z, // [*:0]const u8
         optional_error: *error_flow.Capture,
+        error_union: struct { codes: *error_flow.Capture, layout: Layout, error_offset: u32 },
         tag: struct { file: []const u8, name: []const u8, ty: Int, inst: Inst.Index },
         slice: struct { elem: Element, writable: bool, optional: bool = false },
         slice_string,
         record_slice: bool, // Writable. Storage only, no element layout.
         void_value,
         layout_only,
+
+        pub fn globalVariant(ty: FieldType) bool {
+            return ty == .tagged or ty == .void_value or ty == .error_union or ty == .optional_error;
+        }
+
+        // Member order determines the stored code even when layout is unchanged.
+        fn sameCodes(a: *const error_flow.Capture, b: *const error_flow.Capture) bool {
+            if (a.count() != b.count()) return false;
+            for (a.names.keys(), b.names.keys()) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+            return true;
+        }
 
         fn same(a: FieldType, b: FieldType) bool {
             if (a == .tagged) {
@@ -1133,12 +1146,13 @@ pub const Record = struct {
             if (a == .record) return b == .record and a.record.same(b.record);
             if (a == .array) return b == .array and a.array.len == b.array.len and a.array.sentinel == b.array.sentinel and a.array.elem.same(b.array.elem);
             if (a == .slice) return b == .slice and a.slice.writable == b.slice.writable and a.slice.optional == b.slice.optional and a.slice.elem.same(b.slice.elem);
-            if (a == .optional_error) {
-                // Member order determines the stored code even when layout is unchanged.
-                if (b != .optional_error or a.optional_error.count() != b.optional_error.count()) return false;
-                for (a.optional_error.names.keys(), b.optional_error.names.keys()) |x, y| if (!std.mem.eql(u8, x, y)) return false;
-                return true;
+            if (a == .error_union) {
+                if (b != .error_union) return false;
+                const x = a.error_union;
+                const y = b.error_union;
+                return x.error_offset == y.error_offset and std.meta.eql(x.layout, y.layout) and sameCodes(x.codes, y.codes);
             }
+            if (a == .optional_error) return b == .optional_error and sameCodes(a.optional_error, b.optional_error);
             if (a == .record_pointer) {
                 if (b != .record_pointer or a.record_pointer.writable != b.record_pointer.writable or a.record_pointer.optional != b.record_pointer.optional) return false;
                 const x = a.record_pointer.target orelse return b.record_pointer.target == null;
@@ -1176,7 +1190,7 @@ pub const Record = struct {
                 .record_pointer, .context, .optional_context, .optional_many, .many_z => .qword,
                 .optional_error => .word,
                 .tag => |backing| storageWidth(backing.ty),
-                .optional, .tagged, .record, .array, .slice, .slice_string, .record_slice, .void_value, .layout_only => error.UnsupportedBody,
+                .optional, .tagged, .record, .array, .slice, .slice_string, .record_slice, .void_value, .error_union, .layout_only => error.UnsupportedBody,
             };
         }
     };
@@ -1841,9 +1855,12 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
             tag_count += 1;
             continue;
         }
+        if (field.ty.globalVariant()) continue;
         if (field.ty == .record) {
             const child = field.ty.record;
             for (child.fields) |member| {
+                if (@TypeOf(resolver) != @TypeOf(null) and member.ty == .tag) continue;
+                if (member.ty.globalVariant()) continue;
                 if (member.ty == .record and member.ty.record.factory != null) continue;
                 if (child.factory != null and member.ty == .layout_only) continue;
                 if (member.ty == .record_pointer and member.ty.record_pointer.optional) continue;
@@ -1852,7 +1869,7 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
             }
             continue;
         }
-        if (field.ty == .record_pointer or field.ty == .context or field.ty == .optional_context or field.ty == .optional_error) continue;
+        if (field.ty == .record_pointer or field.ty == .context or field.ty == .optional_context) continue;
         if (field.ty != .scalar or (field.ty.scalar != .integer and field.ty.scalar != .boolean)) return error.UnsupportedSignature;
     }
     const tags = if (@TypeOf(resolver) != @TypeOf(null) and tag_count != 0) try resolver.globalTags(record, value.operand, tag_count) else &.{};

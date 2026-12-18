@@ -4,6 +4,54 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "global error union defaults and overrides keep the error slot and member identity" {
+    const E = error{ Busy, Missing, Invalid };
+    const File = struct { handle: i32, flag: bool };
+    const Mode = union(enum) { escape_codes, no_color, windows_api: noreturn };
+    const Event = enum(u16) { idle = 300, set = 501 };
+    const Model = struct { file: E!File, small: E!u8, tie: E!u16, err: ?E, mode: Mode, mutex: void, event: Event, tag: u8 };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const File = struct { handle: i32, flag: bool };
+        \\const Mode = union(enum) { escape_codes, no_color, windows_api: noreturn };
+        \\const Event = enum(u16) { idle = 300, set = 501 };
+        \\const Environ = struct {
+        \\    file: api.E!File = error.Missing,
+        \\    small: api.E!u8 = error.Busy,
+        \\    tie: api.E!u16,
+        \\    err: ?api.E = null,
+        \\    mode: Mode = .no_color,
+        \\    mutex: void = {},
+        \\    event: Event = .idle,
+        \\    tag: u8 = 42,
+        \\    pub const empty: Environ = .{ .small = error.Invalid, .tie = error.Invalid, .event = .set };
+        \\};
+        \\const State = struct { env: Environ = .empty };
+        \\var state: State = .{};
+        \\export fn start() u8 { return state.env.tag; }
+        },
+        .{ .path = "api.zig", .bytes = "pub const E = error{ Busy, Missing, Invalid };" },
+    };
+    for ([_]u8{ 2, 3 }, [_]u8{ 3, 1 }) |missing, invalid| {
+        try tests.checkFiles(&s, &files, "start", 42);
+        const atom = s.committed.?.data.get("root.zig:state").?;
+        try testing.expectEqual(@sizeOf(Model), atom.bytes.len);
+        try testing.expectEqual(@alignOf(Model), atom.alignment);
+        try testing.expectEqual(1, atom.bytes[@offsetOf(Model, "mode")]);
+        try testing.expectEqualSlices(u8, &.{ 0, 0 }, atom.bytes[@offsetOf(Model, "err")..][0..2]);
+        try testing.expectEqualSlices(u8, &.{ 0xf5, 1 }, atom.bytes[@offsetOf(Model, "event")..][0..2]);
+        try testing.expectEqualSlices(u8, &.{ missing, 0 }, atom.bytes[@offsetOf(Model, "file") + @sizeOf(File) ..][0..2]);
+        try testing.expectEqualSlices(u8, &.{ invalid, 0 }, atom.bytes[@offsetOf(Model, "small")..][0..2]);
+        try testing.expectEqualSlices(u8, &.{ invalid, 0 }, atom.bytes[@offsetOf(Model, "tie") + 2 ..][0..2]);
+        files[1].bytes = "pub const E = error{ Invalid, Busy, Missing };";
+    }
+    files[1].bytes = "pub const E = error{ Invalid, Missing };";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "local namespace statics survive calls and stay distinct across declarations" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1070,6 +1118,47 @@ test "a file singleton follows imported field layout changes" {
     try testing.expectError(error.MissingMember, s.compileFiles(&files, "start"));
 }
 
+test "nested global enum defaults and overrides use their own files on replay" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const Self = @This();
+        \\const lib = @import("lib.zig");
+        \\const selected: lib.Event = .set;
+        \\mode: lib.Event = .idle,
+        \\first: lib.Group = .init,
+        \\second: lib.Group,
+        \\marker: u32 = 42,
+        \\var state: Self = .{ .second = .{ .event = selected } };
+        \\export fn start() u32 { return state.marker; }
+    ;
+    const prefix =
+        \\pub const Event = enum(u32) { idle = 3, unset = 11, set = 19 };
+        \\pub const Group = struct {
+        \\    const selected: Event = .unset;
+        \\    const ready: Event = .set;
+        \\    event: Event
+    ;
+    const init = ", pub const init: Group = .{";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = "" },
+    };
+    inline for (.{ init ++ ".event = .unset }; };", " = selected" ++ init ++ "}; };" }) |suffix| {
+        files[1].bytes = prefix ++ suffix;
+        try tests.checkFiles(&s, &files, "start", 42);
+        try testing.expectEqualSlices(u8, std.mem.asBytes(&[4]u32{ 3, 11, 19, 42 }), s.committed.?.data.get("root.zig:state").?.bytes);
+    }
+    inline for (.{ init ++ "}; };", init ++ ".event = .absent }; };", " = .absent" ++ init ++ ".event = ready }; };" }) |suffix| {
+        files[1].bytes = prefix ++ suffix;
+        try testing.expectError(error.MissingMember, s.beginFiles(&files, "start"));
+    }
+    files[1].bytes = prefix ++ " = selected" ++ init ++ ".event = ready }; };";
+    try tests.checkFiles(&s, &files, "start", 42);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try testing.expectEqualSlices(u8, std.mem.asBytes(&[4]u32{ 3, 19, 19, 42 }), s.committed.?.data.get("root.zig:state").?.bytes);
+}
+
 test "global record defaults construct captured enum and packed values across files" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1273,6 +1362,42 @@ test "a file record singleton copies a named initializer and relinks its opaque 
     try tests.checkSource(&s, prefix ++ "storage" ++ body, "start", 42);
     try tests.checkSource(&s, prefix ++ "other" ++ body, "start", 1);
     try testing.expectEqual(1, s.committed.?.reused);
+}
+
+test "singleton data checks void defaults and stores only instantiable payloadless tags" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Self = @This();
+        \\const Mode = union(enum) { escape_codes, no_color, windows_api: noreturn, count: u32 };
+        \\const native_os = @import("builtin").os.tag;
+        \\const is_windows = native_os == .windows;
+        \\n: u8,
+        \\stderr_mode: Mode =
+    ;
+    const mutex = ", process_spawn_mutex: if (is_windows) u32 else void = if (is_windows) 1 else ";
+    const suffix =
+        \\,
+        \\var state: Self = .initial;
+        \\export fn start() u8 { return state.n; }
+        \\fn fail() void { @compileError("effect"); }
+        \\pub const initial: Self = .{ .n = 42,
+    ;
+    const valid = prefix ++ ".no_color" ++ mutex ++ "{}" ++ suffix;
+    const override = ".stderr_mode = .escape_codes, .process_spawn_mutex = {} };";
+    try tests.checkSource(&s, valid ++ "};", "start", 42);
+    // Zig places the discriminant after the aligned u32 payload.
+    try testing.expectEqual(1, s.committed.?.data.values()[0].bytes[4]);
+    try tests.checkSource(&s, valid ++ override, "start", 42);
+    try testing.expectEqual(0, s.committed.?.data.values()[0].bytes[4]);
+    try tests.checkSource(&s, valid ++ ".process_spawn_mutex = undefined };", "start", 42);
+    try testing.expectError(error.MissingMember, s.begin(prefix ++ ".no_color, process_spawn_mutex: void" ++ suffix ++ "};", "start"));
+    try testing.expectError(error.MissingMember, s.begin(prefix ++ ".bad" ++ mutex ++ "{}" ++ suffix ++ override, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(valid ++ ".stderr_mode = .count };", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(valid ++ ".stderr_mode = .windows_api };", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(valid ++ ".process_spawn_mutex = 1 };", "start"));
+    try testing.expectError(error.UnsupportedExpression, s.begin(prefix ++ "blk: { fail(); break :blk .no_color; }" ++ mutex ++ "{}" ++ suffix ++ override, "start"));
+    try testing.expectError(error.UnsupportedExpression, s.begin(prefix ++ ".no_color" ++ mutex ++ "blk: { fail(); break :blk {}; }" ++ suffix ++ override, "start"));
 }
 
 test "singleton block bindings follow the defining file across edits and failed revisions" {
