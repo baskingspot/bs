@@ -9091,6 +9091,18 @@ fn bindMath(s: *Sema, name: []const u8) !void {
     s.next_order += 1;
 }
 
+fn floatBinary(s: *Sema, op: ir.FloatOp, width: ir.Width, lhs: Local, rhs: Local) !ir.Ref {
+    const l = try s.coerceFloat(lhs, width);
+    const r = try s.coerceFloat(rhs, width);
+    const a = s.values.items[l].kind;
+    const b = s.values.items[r].kind;
+    if (a == .constant and b == .constant) {
+        const bits = ir.evalFloat(width, op, a.constant, b.constant, true);
+        return s.add(.{ .width = width, .kind = .{ .constant = bits } });
+    }
+    return s.add(.{ .width = width, .kind = .{ .float_binary = .{ .op = op, .lhs = l, .rhs = r } } });
+}
+
 fn floatUnary(s: *Sema, op: ir.FloatUnary, operand: ir.Ref) !ir.Ref {
     const input = s.values.items[operand];
     if (input.kind == .constant) return s.add(.{ .width = input.width, .kind = .{ .constant = op.bits(input.width, input.kind.constant, true) } });
@@ -9467,6 +9479,26 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 return .{ .byte_vector = result };
             }
             if (lhs == .int_vector and rhs == .int_vector) return s.vectorArithmetic(tag, lhs.int_vector, rhs.int_vector);
+            if (lhs == .float_vector and rhs == .float_vector) {
+                if (lhs.float_vector.len != rhs.float_vector.len) return error.TypeMismatch;
+                const op: ir.FloatOp = switch (tag) {
+                    inline .add, .sub, .mul => |op| @field(ir.FloatOp, @tagName(op)),
+                    .div, .div_floor, .div_trunc, .div_ceil => .div,
+                    else => return error.UnsupportedVectorValue,
+                };
+                const refs = try s.arena.alloc(ir.Ref, lhs.float_vector.len);
+                for (lhs.float_vector, rhs.float_vector, refs) |a, b, *lane| {
+                    const width = widerFloat(s.values.items[a].width, s.values.items[b].width);
+                    const result = try s.floatBinary(op, width, .{ .float = a }, .{ .float = b });
+                    lane.* = switch (tag) {
+                        .div_floor => try s.floatUnary(.floor, result),
+                        .div_trunc => try s.floatUnary(.trunc, result),
+                        .div_ceil => try s.floatUnary(.ceil, result),
+                        else => result,
+                    };
+                }
+                return .{ .float_vector = refs };
+            }
             if ((tag == .add or tag == .sub) and lhs == .slice_ptr and rhs == .integer) {
                 var ptr = lhs.slice_ptr;
                 // An offset can change explicit alignment and the remaining extent.
@@ -9494,15 +9526,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 const b = try floatLiteral(rhs);
                 return .{ .float_literal = try literalArithmetic(op, a, b) };
             };
-            const l = try s.coerceFloat(lhs, width);
-            const r = try s.coerceFloat(rhs, width);
-            const a = s.values.items[l].kind;
-            const b = s.values.items[r].kind;
-            if (a == .constant and b == .constant) {
-                const bits = ir.evalFloat(width, op, a.constant, b.constant, true);
-                return .{ .float = try s.add(.{ .width = width, .kind = .{ .constant = bits } }) };
-            }
-            return .{ .float = try s.add(.{ .width = width, .kind = .{ .float_binary = .{ .op = op, .lhs = l, .rhs = r } } }) };
+            return .{ .float = try s.floatBinary(op, width, lhs, rhs) };
         },
         .type_info => {
             const ty = try s.arena.create(Local);
@@ -10417,6 +10441,11 @@ fn vectorAbs(s: *Sema, value: Local) !Local {
 
 fn vectorArithmetic(s: *Sema, tag: Inst.Tag, a: Program.IntVector, b: Program.IntVector) !Local {
     if (a.lane != b.lane or a.refs.len != b.refs.len) return error.TypeMismatch;
+    if (tag == .add_sat or tag == .sub_sat or tag == .mul_sat) {
+        const refs = try s.arena.alloc(ir.Ref, a.refs.len);
+        for (a.refs, b.refs, refs) |l, r, *out| out.* = (try s.arithmetic(null, tag, .typed(a.lane, l), .typed(b.lane, r))).value.ref;
+        return .{ .int_vector = .{ .lane = a.lane, .refs = refs } };
+    }
     if (a.lane.bits() != 32) return error.UnsupportedVectorValue;
     const signed = a.lane.signedness() == .signed;
     const op: ir.Op = switch (tag) {
@@ -15145,7 +15174,18 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         .elem_ptr_load, .elem_ptr_node => |bin| .{ bin.lhs, bin.rhs },
         inline .slice_start, .slice_end, .slice_sentinel, .slice_length => |slice| .{ slice.lhs, slice.start },
     };
-    const storage = try s.localAt(lhs, depth + 1) orelse return error.UnsupportedExpression;
+    const storage = try s.localAt(lhs, depth + 1) orelse blk: {
+        // AstGen requests a reference even for a read of a temporary. Keep
+        // the computed lanes as values, never as addressable vector storage.
+        const p = &s.file.program;
+        const ref = lhs.toIndex() orelse return error.UnsupportedExpression;
+        if (op != .elem_ptr_load or p.tag(ref) != .ref) return error.UnsupportedExpression;
+        const operand = p.data(ref).un_tok.operand;
+        switch (p.tag(operand.toIndex() orelse return error.UnsupportedExpression)) {
+            .add, .sub, .mul, .div, .div_trunc, .div_floor, .div_ceil, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .negate, .bit_and, .bit_or, .xor => break :blk try s.infer(operand, depth + 1, null),
+            else => return error.UnsupportedExpression,
+        }
+    };
     const base = if (storage == .descriptor) try s.loadDescriptor(storage.descriptor, lhs) else storage;
     if (base == .function_array and op == .elem_ptr_load) {
         const index = try s.tupleIndex(start_ref, depth, base.function_array.len);
@@ -15181,9 +15221,20 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         return .{ .wide = v.lanes[if (v.lanes.len == 1) 0 else index] };
     }
     if (base.hasLanes() and op == .elem_ptr_load) {
-        const index = s.knownInt(try s.expression(start_ref, depth + 1, usize_type)) orelse return error.RuntimeArgument;
-        if (index < 0 or index >= vectorLen(base)) return error.IndexOutOfBounds;
-        return .typed(s.vectorElement(base).scalar, try s.vectorLane(base, @intCast(index)));
+        const operand = try s.expression(start_ref, depth + 1, usize_type);
+        if (s.knownInt(operand)) |index| {
+            if (index < 0 or index >= vectorLen(base)) return error.IndexOutOfBounds;
+            return .typed(s.vectorElement(base).scalar, try s.vectorLane(base, @intCast(index)));
+        }
+        // Zig permits a runtime index only when the entire value is known.
+        for (0..vectorLen(base)) |n| {
+            const lane = try s.vectorLane(base, @intCast(n));
+            if (s.values.items[lane].kind != .constant) return error.RuntimeArgument;
+        }
+        const index = try s.coerce(operand, usize_type);
+        const seq = try s.vectorArray(base);
+        try s.checkBound(index, .lt, seq.len);
+        return s.loadScalar(try s.elementPtr(seq, index), seq.elem.scalar);
     }
     if (base == .overflow and op == .elem_ptr_load) {
         const index = try s.expression(start_ref, depth + 1, usize_type);

@@ -8,6 +8,38 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "indexing vector arithmetic evaluates both operands once without creating a writable lane" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn next(p: *u32) u32 {
+        \\    p.* += 1;
+        \\    return p.*;
+        \\}
+        \\export fn main() u8 {
+        \\    var left: u32 = 0;
+        \\    var right: u32 = 1;
+        \\    const x = (@Vector(3, u32){ 9, next(&left), 4 } + @Vector(3, u32){ 7, next(&right), 6 })[1];
+        \\    if (left != 1 or right != 2 or x != 3) return 1;
+        \\    const a: @Vector(3, f32) = .{ 2, 9, -7 };
+        \\    const b: @Vector(3, f32) = .{ 3, 4, 2 };
+        \\    if (@divTrunc(a, b)[2] != -3 or @divFloor(a, b)[2] != -4) return 2;
+        \\    return @intFromFloat((a * b)[1]);
+        \\}
+    , "main", 36);
+
+    const start = "export fn main() u32 { const v: @Vector(2, u32) = .{ 1, 2 }; ";
+    try testing.expectError(error.IndexOutOfBounds, s.compile(start ++ "return (v + v)[2]; }", "main"));
+    try testing.expectError(error.TypeMismatch, s.compile(start ++ "(v + v)[0] = 3; return 0; }", "main"));
+    try testing.expectError(error.RuntimeArgument, s.begin("fn pick(i: usize) u32 { const v: @Vector(2, u32) = .{ @intCast(i), 2 }; return (v + v)[i]; } export fn main() u32 { return pick(1); }", "main"));
+
+    const pick = "fn pick(i: usize) u32 { const v: @Vector(2, u32) = .{ 1, 2 }; return (v + v)[i]; }";
+    try tests.checkSource(&s, pick ++ "export fn main() u32 { return pick(1); }", "main", 4);
+    const image = try s.compile(pick ++ "export fn main() u32 { return pick(2); }", "main");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .signal = .ILL });
+}
+
 test "a moved vector keeps its reflected shape and uses the scalar float peer for each lane" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -569,14 +601,15 @@ fn checkLane(comptime i: usize) !void {
     return error.MissingProbe;
 }
 
-test "vector indices must be constant and in range; literals check every operand" {
+test "runtime vectors require a constant index; literals check every operand" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const prefix = "export fn main() u8 { const v = @Vector(2, u8)";
     try testing.expectError(error.IndexOutOfBounds, s.begin(prefix ++ "{1, 2}; return v[2]; }", "main"));
     try testing.expectError(error.ArrayLengthMismatch, s.begin(prefix ++ "{1}; return v[0]; }", "main"));
     try testing.expectError(error.OutOfRange, s.begin(prefix ++ "{1, 256}; return v[0]; }", "main"));
-    try testing.expectError(error.RuntimeArgument, s.begin("fn pick(i: usize) u8 { const v = @Vector(2, u8){1, 2}; return v[i]; } export fn main() u8 { return pick(1); }", "main"));
+    try tests.checkSource(&s, "fn pick(i: usize) u8 { const v = @Vector(2, u8){1, 2}; return v[i]; } export fn main() u8 { return pick(1); }", "main", 2);
+    try testing.expectError(error.RuntimeArgument, s.begin("fn pick(i: usize) u8 { const v = @Vector(2, u8){@intCast(i), 2}; return v[i]; } export fn main() u8 { return pick(1); }", "main"));
     try testing.expectError(error.UnsupportedVectorValue, s.begin("export fn main() u64 { const v: @Vector(257, u64) = @splat(1); return v[0]; }", "main"));
     try testing.expectError(error.UnsupportedVectorValue, s.begin("export fn main() u8 { var a = [_]u8{1, 2, 3}; const v: @Vector(3, u8) = &a; return v[0]; }", "main"));
 }
