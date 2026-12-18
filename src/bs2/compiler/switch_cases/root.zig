@@ -339,7 +339,6 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
         break :blk labels.openTags() orelse return error.UnsupportedExpression;
     } else null;
     const scalar = !named and @TypeOf(labels) != @TypeOf(null);
-    const by_value = mode == .dispatch or (scalar and mode != .inline_loop);
     const boolean = scalar and labels.boolean;
     const record = scalar and labels.record != null;
     var captured = false;
@@ -349,13 +348,15 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
     var reader: Reader = .{ .zir = zir, .target = i, .offset = block.end, .mode = mode };
     const catching = tag == .switch_block_err_union or mode == .error_statement;
     const closed_tags: ?[]const i130 = if (named and !catching) labels.closedTags() else null;
+    const value_operand = scalar or closed_tags != null or (named and labels.openTags() != null);
+    const by_value = mode == .dispatch or (value_operand and mode != .inline_loop);
     const specialize = (scalar or closed_tags != null) and mode != .dispatch;
     const inline_else = (specialize or (open_tags != null and mode != .dispatch)) and block.else_case != null and block.else_case.?.is_inline;
     const recovery = tag == .switch_block_err_union and mode == .catch_return;
     const residual = if (block.else_case) |fallback| catching and fallback.capture == .by_val and
         !(recovery and zir.instructions.items(.tag)[@backingInt(fallback.body[fallback.body.len - 1])] == .@"break") else false;
     const other: ?Arm = if (block.else_case) |fallback| blk: {
-        const bind = by_value or recovery or (inline_else and mode != .inline_loop);
+        const bind = by_value or recovery;
         if (!residual and fallback.capture != .none and !(bind and fallback.capture == .by_val)) return error.UnsupportedExpression;
         if (fallback.is_inline and !recovery and !inline_else) return error.UnsupportedExpression;
         if (fallback.has_tag_capture) return error.UnsupportedExpression;
@@ -382,8 +383,7 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
     while (it.next()) |c| {
         const info = c.prong_info;
         const capture = catching and info.capture == .by_val;
-        const bind = by_value or (specialize and info.is_inline and mode != .inline_loop);
-        if (info.capture != .none and !capture and !(bind and info.capture == .by_val)) return error.UnsupportedExpression;
+        if (info.capture != .none and !capture and !(by_value and info.capture == .by_val)) return error.UnsupportedExpression;
         if (info.has_tag_capture or (info.is_inline and !recovery and !specialize)) return error.UnsupportedExpression;
         captured = captured or info.capture == .by_val;
         const raw = reader.take(info.body_len);
@@ -450,14 +450,15 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
             }
         } else {
             storage[n_cases] = .{ .ranges = items, .arm = arm };
-            if (scalar and info.capture == .by_val and c.item_infos.len == 1 and c.range_infos.len == 0)
+            if (value_operand and info.capture == .by_val and c.item_infos.len == 1 and c.range_infos.len == 0)
                 storage[n_cases].arm.capture_item = &items[0];
             n_cases += 1;
         }
     }
     const bits = if (scalar) try labels.validate(ranges[0..used]) else null;
     const covered = coversDomain(ranges[0..used], bits) catch |err| return if (named or boolean or record) err else error.UnsupportedExpression;
-    if (!named or closed_tags != null) {
+    // Without `_`, an open enum uses the ordinary fallback for unnamed tags.
+    if (!named or (value_operand and open_tags == null)) {
         const complete = if (closed_tags) |values| used == values.len else covered;
         if (complete != (other == null)) {
             if (!named and !boolean and !record) return error.UnsupportedExpression;

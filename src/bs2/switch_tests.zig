@@ -1619,6 +1619,28 @@ test "inline union captures preserve the selected payload, tag and address" {
     , "answer", 42);
 }
 
+test "ordinary enum captures keep the enum and only single labels specialize" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u8) { a = 90, b = 3, c = 47, d = 1 };
+        \\fn pick(x: E) u8 {
+        \\    switch (x) {
+        \\        .a => |v| comptime if (v != .a) @compileError("wrong tag"),
+        \\        else => {},
+        \\    }
+        \\    return switch (x) {
+        \\        .b, .d => |v| @backingInt(v) + 10,
+        \\        else => |v| @backingInt(v),
+        \\    };
+        \\}
+        \\export fn answer() u8 {
+        \\    if (pick(.a) != 90 or pick(.b) != 13 or pick(.c) != 47 or pick(.d) != 11) return 1;
+        \\    return 42;
+        \\}
+    , "answer", 42);
+}
+
 test "inline else captures sparse enum tags and the signed gaps at runtime" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1693,6 +1715,7 @@ test "unnamed enum items match their bits without covering missing named tags" {
         \\    @as(E, @fromBackingInt(@intCast(5))) => 3,
         \\    _ => 4,
     ++ tail, "start", 49);
+    try tests.checkSource(&s, head ++ ".a => 1, else => |tag| @backingInt(tag)" ++ tail, "start", 83);
     try tests.checkSource(&s, head ++ ".a => 1, .b => 2, @fromBackingInt(@intCast(5)) => 3, _ => 4" ++ tail, "start", 49);
     try testing.expectError(error.MissingSwitchCase, s.begin(head ++ ".a => 1, @fromBackingInt(5) => 3, _ => 4" ++ tail, "start"));
     try testing.expectError(error.DuplicateSwitchValue, s.begin(head ++ ".a => 1, @fromBackingInt(3) => 2, else => 4" ++ tail, "start"));
