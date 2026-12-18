@@ -17973,12 +17973,6 @@ fn recordElement(s: *Sema, ty: Inst.Ref) anyerror!Program.Element {
     const p = &s.file.program;
     if (try s.localRecord(ty)) |record| return .{ .record = record };
     const ref = try s.localTypeOperand(ty);
-    if (ref.toIndex()) |i| if (p.tag(i) == .call or p.tag(i) == .field_call) {
-        // Keep the cast wrapper: a bare call can be its own argument's result location.
-        const owner = try s.typeBinding(ty);
-        if (owner == .struct_type and owner.struct_type == .reified) return .{ .record = recordIdentity(owner) orelse return error.UnsupportedSignature };
-        if (owner == .factory) return .{ .record = try s.factoryLayout(owner.factory) };
-    };
     if (ref.toIndex()) |owner| if (p.tag(owner) == .extended) {
         if (try s.bodyRecord(owner)) |record| return .{ .record = record };
     };
@@ -18806,9 +18800,19 @@ fn emptyAggregate(s: *Sema, ty: Inst.Ref, declared: ?Inst.Ref, depth: u32) !Loca
 
 fn localRecord(s: *Sema, ty: Inst.Ref) !?*const Program.Record {
     const p = &s.file.program;
+    const owner = (try p.typeOperand(ty)).toIndex() orelse return null;
+    if (p.tag(owner) == .call or p.tag(owner) == .field_call) {
+        // Keep the cast wrapper: a bare call can be its own argument's result location.
+        const result = try s.typeBinding(ty);
+        if (result == .factory) {
+            const record = try s.factoryLayout(result.factory);
+            return record;
+        }
+        if (result == .struct_type and result.struct_type == .reified) return recordIdentity(result) orelse return error.UnsupportedSignature;
+        return null;
+    }
     if (s.caller.context(s.symbols)) |c| return c.factory.selfType(c.arena, p, ty, null);
     if (s.caller.instance.len == 0) return null;
-    const owner = (try p.typeOperand(ty)).toIndex() orelse return null;
     if (p.tag(owner) != .extended or p.data(owner).extended.opcode != .struct_decl or p.zir.getStructDecl(owner).captures.len == 0) return null;
     const factory = (try s.localScope(try s.localOrdinal(owner))).factory.?;
     const record = try factory.layout(s.symbols, p);

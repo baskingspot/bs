@@ -8,6 +8,40 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory result captures a type read from a mutable local" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Buffer(comptime n: usize) type {
+        \\    var element = u8;
+        \\    _ = &element;
+        \\    const T = element;
+        \\    return struct { data: [n]T };
+        \\}
+        \\export fn start() u8 {
+        \\    var b: Buffer(5) = undefined;
+        \\    b.data[4] = 42;
+        \\    return b.data[4];
+        \\}
+    , "start", 42);
+}
+
+test "factory result forwards a specialized record with an array field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn List(comptime T: type) type { return Buffer(T, 7); }
+        \\fn Buffer(comptime T: type, comptime n: usize) type {
+        \\    return struct { items: []T, length: usize, data: [n]T };
+        \\}
+        \\export fn start() usize {
+        \\    var b: List(i32) = undefined;
+        \\    b.length = 3;
+        \\    return b.length + b.data.len;
+        \\}
+    , "start", 10);
+}
+
 test "computed result follows the scalar or vector shape of a runtime argument" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
