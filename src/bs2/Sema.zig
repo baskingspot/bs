@@ -4635,7 +4635,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(node))).?;
                     const edge = try s.conditionBranch(inst, cond.condition, depth);
                     if (fallbackTag(p.tree, node) == .@"return") {
-                        if (try s.guardReturn(edge, cond.no, result, false)) return true;
+                        if (try s.guardReturn(edge, cond.no, result, false, depth)) return true;
                     } else if (edge == .runtime or !edge.known) {
                         if (edge == .runtime) s.invertBranch(edge.runtime);
                         if (try s.catchArm(inst, edge, cond.no, result, depth, true)) return true;
@@ -26578,7 +26578,7 @@ fn catchBinding(s: *Sema, block: Inst.Index, call: *const Emitted, status: ir.Re
         const no = try s.endArm(try s.coerce(.{ .literal = 0 }, byte));
         const exit = try s.merge(split, yes, no, .byte);
         const edge = try s.compare(.neq, exit, try s.coerce(.{ .literal = 0 }, byte), byte);
-        _ = try s.guardReturn(edge, cond.yes, result, true);
+        _ = try s.guardReturn(edge, cond.yes, result, true, depth);
         arm.result = try p.result(cond.no);
     }
     try s.bindConst(ref, try s.switchArms(key, sw, depth, context));
@@ -26868,7 +26868,7 @@ fn guardPayload(s: *Sema, block: Inst.Index, result: Program.Result, depth: u32)
     const p = &s.file.program;
     const cond = try p.conditional(block);
     const split = try s.valueBranch(block, cond, depth);
-    if (try s.guardReturn(split.edge, cond.no, result, false)) return true;
+    if (try s.guardReturn(split.edge, cond.no, result, false, depth)) return true;
     try split.bindSuccess(s);
     var payload = try p.result(cond.yes);
     // The enclosing call checks the parameter coercion after the guard.
@@ -26882,7 +26882,7 @@ fn guardPayload(s: *Sema, block: Inst.Index, result: Program.Result, depth: u32)
     return false;
 }
 
-fn guardReturn(s: *Sema, edge: Edge, failure: []const Inst.Index, result: Program.Result, on_true: bool) !bool {
+fn guardReturn(s: *Sema, edge: Edge, failure: []const Inst.Index, result: Program.Result, on_true: bool, depth: u32) !bool {
     if (edge == .runtime or edge.known == on_true) {
         if (edge == .runtime and !on_true) s.invertBranch(edge.runtime);
         const location = s.location;
@@ -26893,9 +26893,17 @@ fn guardReturn(s: *Sema, edge: Edge, failure: []const Inst.Index, result: Progra
             s.exit_defers = outer;
             s.error_defers = errors;
         }
-        s.exit_defers = cleanups.firstRun(s.file.program.zir, failure);
+        const p = &s.file.program;
+        const last = failure[failure.len - 1];
         s.error_defers = null;
-        try s.lowerReturn(failure[failure.len - 1], result);
+        if (p.tag(last) == .ret_load) {
+            // The arm initializes the return slot before running its cleanups.
+            s.exit_defers = &.{};
+            if (!try s.statementsBeforeReturn(&.{}, failure, result, depth + 1, null)) return error.UnsupportedBody;
+        } else {
+            s.exit_defers = cleanups.firstRun(p.zir, failure);
+            try s.lowerReturn(last, result);
+        }
         if (edge == .known) return true;
         try s.afterGuard(edge.runtime);
     }
@@ -27025,7 +27033,7 @@ fn catchStatement(s: *Sema, block: Inst.Index, result: ?Program.Result, depth: u
         return false;
     }
     const failed = try s.failureEdge(status.ty, status.ref);
-    if (s.returnGuard(block.toRef()) != null) return s.guardReturn(failed, cond.no, result.?, true);
+    if (s.returnGuard(block.toRef()) != null) return s.guardReturn(failed, cond.no, result.?, true, depth);
     if (failed == .known and !failed.known) return false;
     return s.catchArm(block, failed, cond.no, result.?, depth, true);
 }
@@ -42073,7 +42081,7 @@ fn valueExit(s: *Sema, block: Inst.Index, node: Ast.Node.Index, edge: Edge, body
     if (try s.errorArm(edge, body, on_true)) return;
     const p = &s.file.program;
     if (!on_true and s.returnGuard(block.toRef()) != null) {
-        _ = try s.guardReturn(edge, body, s.body_result orelse return error.UnsupportedExpression, false);
+        _ = try s.guardReturn(edge, body, s.body_result orelse return error.UnsupportedExpression, false, depth);
         return;
     }
     const target = if (p.tree.fullIf(node)) |stmt|

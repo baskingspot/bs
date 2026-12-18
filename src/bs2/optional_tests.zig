@@ -9,6 +9,33 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "orelse returns a contextual record before later cleanups" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { ptr: ?*u8 };
+        \\fn get(input: ?*u8, trace: *u8) error{Empty}!R {
+        \\    defer trace.* += 1;
+        \\    errdefer trace.* += 100;
+        \\    const ptr = input orelse return .{ .ptr = null };
+        \\    defer trace.* += 10;
+        \\    if (ptr.* == 0) return error.Empty;
+        \\    return .{ .ptr = ptr };
+        \\}
+        \\export fn start() u8 {
+        \\    var trace: u8 = 0;
+        \\    var x: u8 = 42;
+        \\    const a = get(null, &trace) catch return 1;
+        \\    if (a.ptr != null or trace != 1) return 2;
+        \\    const b = get(&x, &trace) catch return 3;
+        \\    if (b.ptr != &x or trace != 12) return 4;
+        \\    x = 0;
+        \\    _ = get(&x, &trace) catch return trace;
+        \\    return 5;
+        \\}
+    , "start", 123);
+}
+
 test "optional qualified integer parameters through callbacks" {
     var s = Session.init(gpa);
     defer s.deinit();
