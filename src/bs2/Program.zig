@@ -1215,7 +1215,11 @@ pub fn voidTarget(p: *const Program, inst: Inst.Index) !Inst.Index {
 }
 
 pub fn breakTarget(p: *const Program, inst: Inst.Index) !Inst.Index {
-    if (p.tag(inst) != .@"break") return error.UnsupportedBody;
+    return p.exitTarget(inst, .@"break");
+}
+
+fn exitTarget(p: *const Program, inst: Inst.Index, expected: Inst.Tag) !Inst.Index {
+    if (p.tag(inst) != expected) return error.UnsupportedBody;
     const br = p.data(inst).@"break";
     return p.zir.extraData(Inst.Break, br.payload_index).data.block_inst;
 }
@@ -1245,7 +1249,10 @@ pub fn ifBlock(p: *const Program, block: Inst.Index) !IfStatement {
 pub fn nestedLoop(p: *const Program, inst: Inst.Index) ?Inst.Index {
     if (p.tag(inst) != .ensure_result_used) return null;
     const operand = p.data(inst).un_node.operand.toIndex() orelse return null;
-    return if (p.tag(operand) == .loop) operand else null;
+    return switch (p.tag(operand)) {
+        .loop, .block_inline => operand,
+        else => null,
+    };
 }
 
 pub const LoopUpdates = struct {
@@ -1260,15 +1267,19 @@ pub const LoopUpdates = struct {
 
 pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, baseline: Ast.Node.Index, produces_value: bool) !LoopUpdates {
     const loop = p.tree.fullWhile(stmt) orelse return error.UnsupportedBody;
-    if (loop.inline_token != null or loop.label_token != null or loop.payload_token != null) return error.UnsupportedBody;
+    if (loop.label_token != null or loop.payload_token != null) return error.UnsupportedBody;
+    const unroll = loop.inline_token != null;
+    const block_tag: Inst.Tag = if (unroll) .block_inline else .block;
+    const repeat_tag: Inst.Tag = if (unroll) .repeat_inline else .repeat;
+    const exit_tag: Inst.Tag = if (unroll) .break_inline else .@"break";
     var buf: [2]Ast.Node.Index = undefined;
     const expr = loop.ast.then_expr;
     const cont = loop.ast.cont_expr.unwrap();
     const stmts = p.tree.blockStatements(&buf, expr) orelse &.{expr};
     const body = p.blockBody(i);
-    if (body.len != 2 or p.tag(body[0]) != .block or p.tag(body[1]) != .repeat) return error.UnsupportedBody;
+    if (body.len != 2 or p.tag(body[0]) != block_tag or p.tag(body[1]) != repeat_tag) return error.UnsupportedBody;
     const cond = try p.conditional(body[0]);
-    if (cond.yes.len == 0 or p.tag(cond.yes[0]) != .block or cond.no.len == 0 or try p.breakTarget(cond.no[cond.no.len - 1]) != i) return error.UnsupportedBody;
+    if (p.tag(cond.yes[0]) != block_tag or try p.exitTarget(cond.no[cond.no.len - 1], exit_tag) != i) return error.UnsupportedBody;
     const fallback = if (loop.ast.else_expr != .none) try p.result(cond.no) else null;
     if (produces_value) {
         // With an explicit result type AstGen can coerce even the implicit
@@ -1284,10 +1295,12 @@ pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, basel
     const ends_break = terminal and p.tree.nodeTag(stmts[stmts.len - 1]) == .@"break";
     if (parts[0].len == 0) return error.UnsupportedBody;
     const last = parts[0][parts[0].len - 1];
-    const target = if (ends_break and produces_value) try p.breakTarget(last) else try p.voidTarget(last);
+    const target = try p.exitTarget(last, exit_tag);
+    if (!(ends_break and produces_value) and p.data(last).@"break".operand != .void_value) return error.UnsupportedBody;
     if (target != (if (ends_break) i else cond.yes[0])) return error.UnsupportedBody;
-    try iteration.validateStatements(p.tree, p.zir, parts[0], stmts[0 .. stmts.len - @intFromBool(terminal)], .{ .while_body = baseline });
-    try iteration.validateStatements(p.tree, p.zir, parts[1], if (cont) |step| &.{step} else &.{}, .step);
+    if (unroll and (produces_value or terminal)) return error.UnsupportedBody;
+    try iteration.validateStatements(p.tree, p.zir, parts[0], stmts[0 .. stmts.len - @intFromBool(terminal)], if (unroll) .inline_assignments else .{ .while_body = baseline });
+    try iteration.validateStatements(p.tree, p.zir, parts[1], if (cont) |step| &.{step} else &.{}, if (unroll) .inline_assignments else .step);
     return .{ .block = i, .condition_ref = cond.condition, .parts = parts, .continue_block = cond.yes[0], .ends_break = ends_break, .produces_value = produces_value, .fallback = fallback };
 }
 
@@ -1295,7 +1308,8 @@ pub fn conditional(p: *const Program, i: Inst.Index) !struct { condition: Inst.R
     const body = p.blockBody(i);
     if (body.len == 0) return error.UnsupportedExpression;
     const branch = body[body.len - 1];
-    if (p.tag(branch) != .condbr) return error.UnsupportedExpression;
+    const expected: Inst.Tag = if (p.tag(i) == .block_inline) .condbr_inline else .condbr;
+    if (p.tag(branch) != expected) return error.UnsupportedExpression;
     const cond = p.zir.extraData(Inst.CondBr, p.data(branch).pl_node.payload_index);
     var yes = p.zir.bodySlice(cond.end, cond.data.then_body_len);
     // A capture's debug binding isn't a source statement. Uses still

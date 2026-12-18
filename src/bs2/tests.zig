@@ -2244,6 +2244,62 @@ test "indexed slices advance past skipped elements and array breaks bypass the s
     if (native) try execute(image, .{ .exited = 19 });
 }
 
+test "nested loops seed fresh counters from each row and expand inline updates in order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\export fn sum(rows: usize, cols: usize) usize {
+        \\    var row: usize = 0;
+        \\    var a: usize = 1;
+        \\    var b: usize = 0;
+        \\    while (row < rows) : (row += 1) {
+        \\        var col: usize = row;
+        \\        while (col < cols) : (col += 1) {
+        \\            comptime var lane: usize = 1;
+        \\            inline while (lane < 7) : (lane += 2) {
+        \\                a += col + lane;
+        \\                b += a;
+        \\            }
+        \\        }
+        \\    }
+        \\    return b;
+        \\}
+        \\export fn answer() usize { return sum(3, 4); }
+    , "answer");
+    const replay = try s.state.building.units.get("sum").?.state.ready.prepareReplay();
+    var scratch: [128]u64 = undefined;
+    for (0..6) |rows| for (0..6) |cols| {
+        var prefix: usize = 1;
+        var expected: usize = 0;
+        // The three prefixes add 1, 1+3 and 1+3+5, plus 1+2+3 columns.
+        for (0..@min(rows, cols)) |row| for (row..cols) |col| {
+            expected += 3 * prefix + 6 * col + 14;
+            prefix += 3 * col + 9;
+        };
+        try testing.expectEqual(expected, try replay.execute(&.{ rows, cols }, &.{}, &scratch, 256));
+    };
+}
+
+test "inline while needs a known condition and charges the backwards branch quota" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\export fn answer() usize {
+        \\    var total: usize = 0;
+        \\    while (total < 3) {
+        \\        comptime var j: usize = 0;
+        \\        inline while (
+    ;
+    const suffix =
+        \\) : (j += 1) { total += j; }
+        \\    }
+        \\    return total;
+        \\}
+    ;
+    try testing.expectError(error.UnsupportedCondition, s.begin(prefix ++ "j < total" ++ suffix, "answer"));
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(prefix ++ "j < 1001" ++ suffix, "answer"));
+}
+
 test "nested while carries inner writes through outer steps and keeps exits local" {
     var s = Session.init(gpa);
     defer s.deinit();

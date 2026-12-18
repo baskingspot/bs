@@ -119,12 +119,14 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
     };
 }
 
-pub const Scope = union(enum) { for_body, while_body: Node, step };
+pub const Scope = union(enum) { for_body, while_body: Node, step, inline_assignments };
 
 pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, statements: []const Node, scope: Scope) error{UnsupportedBody}!void {
     const z: Reader = .{ .zir = zir };
     var n: usize = 0;
-    for (body) |inst| {
+    var pos: usize = 0;
+    while (pos < body.len) : (pos += 1) {
+        const inst = body[pos];
         const tag = z.tag(inst);
         switch (tag) {
             .store_node, .dbg_var_val, .ensure_result_used, .ensure_result_non_error => {},
@@ -133,9 +135,19 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
         }
         if (n == statements.len) return error.UnsupportedBody;
         const stmt = statements[n];
-        if (tag == .ensure_result_used and scope == .while_body and tree.fullWhile(stmt) != null) {
+        if (scope == .inline_assignments) {
+            if (tag != .store_node or !assignment(tree, stmt)) return error.UnsupportedBody;
+        } else if (tag == .store_node and scope != .step and tree.nodeTag(stmt) == .simple_var_decl) {
+            const local = tree.simpleVarDecl(stmt);
+            if (tree.tokenTag(local.ast.mut_token) != .keyword_var) return error.UnsupportedBody;
+            const ptr = z.bin(inst).lhs.toIndex() orelse return error.UnsupportedBody;
+            const expected: Inst.Tag = if (local.comptime_token == null) .alloc_mut else .alloc_comptime_mut;
+            pos += 1;
+            if (z.tag(ptr) != expected or pos == body.len or z.tag(body[pos]) != .dbg_var_ptr or z.data(body[pos]).str_op.operand != ptr.toRef()) return error.UnsupportedBody;
+        } else if (tag == .ensure_result_used and scope == .while_body and tree.fullWhile(stmt) != null) {
             const inner = z.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
-            if (z.tag(inner) != .loop or z.data(inner).pl_node.src_node.toAbsolute(scope.while_body) != stmt) return error.UnsupportedBody;
+            const expected: Inst.Tag = if (tree.fullWhile(stmt).?.inline_token == null) .loop else .block_inline;
+            if (z.tag(inner) != expected or z.data(inner).pl_node.src_node.toAbsolute(scope.while_body) != stmt) return error.UnsupportedBody;
         } else if (!matches(tree, stmt, tag, scope != .step)) return error.UnsupportedBody;
         n += 1;
     }
