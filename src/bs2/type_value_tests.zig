@@ -57,6 +57,52 @@ test "@Struct reflects packed defaults and the exact slice of a field name" {
     , "start", 42);
 }
 
+test "@Struct snapshots comptime slice captures across iterator edits" {
+    const body =
+        \\fn Names(comptime T: type) type {
+        \\    return struct {
+        \\        text: []const T,
+        \\        index: usize,
+        \\        fn take(self: *@This()) ?[]const T {
+        \\            if (self.index == self.text.len) return null;
+        \\            const begin = self.index;
+        \\            while (self.text[self.index] != ':') self.index += 1;
+        \\            self.index += 1;
+        \\            return self.text[begin..self.index - 1];
+        \\        }
+        \\    };
+        \\}
+        \\fn names(comptime T: type) Names(T) { return .{ .text = text, .index = 1 }; }
+        \\fn answer() u8 { return 42; }
+        \\export fn start() u8 {
+        \\    comptime {
+        \\        var it = names(u8);
+        \\        var labels: []const []const u8 = &.{};
+        \\        while (it.take()) |name| {
+        \\            labels = labels ++ @as([]const []const u8, &.{name});
+        \\        }
+        \\        if (it.index != text.len) unreachable;
+        \\        const T = @Struct(.auto, null, labels, &@splat(usize), &@splat(.{}));
+        \\        const fields = @typeInfo(T).@"struct".field_names;
+        \\        if (fields.len != 3 or fields[0].len != 1 or fields[1].len != 3 or fields[2].len != 2) unreachable;
+        \\        if (fields[0][0] != 'a' or fields[1][0] != 'b' or fields[1][1] != 'c' or fields[1][2] != 'd') unreachable;
+        \\        if (fields[2][0] != 'e' or fields[2][1] != 'f') unreachable;
+        \\    }
+        \\    return answer();
+        \\}
+    ;
+    const good = "const text = \"!a:bcd:ef:\";\n" ++ body;
+    const bad = "const text = \"!a:bXd:ef:\";\n" ++ body;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, good, "start", 42);
+    try testing.expectError(error.ReachedUnreachable, s.compile(bad, "start"));
+    try testing.expectError(error.ReachedUnreachable, s.compile("const text = \"!ab:cd:ef:\";\n" ++ body, "start"));
+    try testing.expectError(error.TypeMismatch, s.compile("const text = \"!a:bcd:a:\";\n" ++ body, "start"));
+    try tests.checkSource(&s, "const text = \"?a:bcd:ef:\";\n" ++ body, "start", 42);
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
 test "returned types compare by declaration and captures across alias edits" {
     const body =
         \\const A = struct { x: u8 };

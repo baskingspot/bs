@@ -41,6 +41,7 @@ pub const Result = union(enum) {
     null_value,
     optional_literal: ?Number,
     optional_int: OptionalInt,
+    optional_bytes: ?[]const u8,
     type_value: Program.TypeValue,
     field_names: Program.StructFields,
     aggregate: Aggregate,
@@ -111,13 +112,16 @@ pub const RecordOutput = struct {
     words: std.ArrayList(Word),
 
     pub fn wordAt(out: *const RecordOutput, offset: u32) Word {
-        for (out.words.items) |word| if (word.offset == offset) return word;
+        return out.wordPtr(offset).*;
+    }
+
+    pub fn wordPtr(out: *const RecordOutput, offset: u32) *Word {
+        for (out.words.items) |*word| if (word.offset == offset) return word;
         unreachable;
     }
 
     // Extract initialized words only, never padding or virtual addresses.
-    fn read(out: *RecordOutput, parent: *Sema, graph: *const Graph, address: u64) !void {
-        const arena = parent.arena;
+    fn read(out: *RecordOutput, arena: Allocator, parent: *Sema, graph: *const Graph, address: u64) !void {
         const mem = &graph.mem;
         var remaining: usize = max_values;
         for (out.ty.fields) |field| {
@@ -192,6 +196,7 @@ pub const Outputs = struct {
         direct: Result,
         words: Int,
         wide: struct { ty: Int, status: ir.Ref },
+        optional_bytes: ir.Ref,
         record: *const Program.Record,
         aggregate: struct { shape: Aggregate, refs: []const ?ir.Ref },
         array: struct { lane: Int, size: usize },
@@ -241,6 +246,7 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
                 var diagnostic = failure.diagnostic;
                 diagnostic.reason = .{ .lowering = switch (failure.message) {
                     .literal => diagnostic.reason.lowering,
+                    .computed => "reached @compileError (computed message unsupported)",
                     .capture => |capture| capture.names.names.keys()[slots[capture.ref] - 1],
                     .bytes => |bytes| try readBytes(ctx.scratch, &graph.mem, slots[bytes.ptr], bytes.len),
                 } };
@@ -286,6 +292,12 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
             break :blk .{ .result = ty, .bits = bits };
         },
         .words => |ty| .{ .result = .{ .words = .{ .ty = ty, .bytes = try readBytes(parent.symbols, &graph.mem, bits, Program.wordBytes(ty)) } }, .bits = 0 },
+        .optional_bytes => |slot| blk: {
+            if (bits == 0) break :blk .{ .result = .{ .optional_bytes = null }, .bits = 0 };
+            const len = try graph.mem.load(machine.scratch[slot], 8);
+            if (len > max_values) return error.NoSpaceLeft;
+            break :blk .{ .result = .{ .optional_bytes = try readBytes(parent.arena, &graph.mem, bits, len) }, .bits = 0 };
+        },
         .wide => |w| blk: {
             const absent = try graph.mem.load(machine.scratch[w.status], 1) != 0;
             break :blk .{ .result = .{ .optional_int = .{ .ty = w.ty, .bits = if (absent) null else bits } }, .bits = 0 };
@@ -312,20 +324,21 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
         .record => |ty| blk: {
             const out = try parent.arena.create(RecordOutput);
             out.* = .{ .ty = ty, .words = .empty };
-            try out.read(parent, &graph, bits);
+            try out.read(parent.arena, parent, &graph, bits);
             break :blk .{ .result = .{ .record = out }, .bits = 0 };
         },
     };
     if (graph.outputs.receiver) |r| {
-        // Only scalar locals admit writeback. Stage every load before changing
-        // the caller, and never copy a graph-owned descriptor into it.
-        const words = r.state.words.items;
-        const updates = try a.alloc(u64, words.len);
-        for (words, updates) |word, *update| {
-            assert(word.bytes == null);
-            update.* = try graph.mem.load(machine.scratch[r.ptr] + word.offset, @backingInt(word.width) / 8);
+        // Stage writeback in scratch. Keep only changed bytes in the caller:
+        // an iterator often retains its entire input across every poll.
+        var next: RecordOutput = .{ .ty = r.state.ty, .words = .empty };
+        try next.read(a, parent, &graph, machine.scratch[r.ptr]);
+        for (r.state.words.items, next.words.items) |old, *word| {
+            const bytes = word.bytes orelse continue;
+            word.bytes = if (std.mem.eql(u8, old.bytes.?, bytes)) old.bytes else try parent.arena.dupe(u8, bytes);
         }
-        for (words, updates) |*word, update| word.bits = update;
+        // Existing field aliases point into this array.
+        @memcpy(r.state.words.items, next.words.items);
     }
     return result;
 }

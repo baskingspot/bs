@@ -292,6 +292,21 @@ pub const Branch = struct {
     }
 };
 
+/// Identify the local polled by `while (it.method(...)) |value|` before
+/// its initializer is lowered. The capture still has to match in whileCaptures.
+pub fn pollReceiver(zir: Zir, loop: Inst.Index) ?Inst.Ref {
+    const z: Reader = .{ .zir = zir };
+    if (z.tag(loop) != .loop) return null;
+    const body = z.block(loop);
+    if (body.len != 2 or z.tag(body[0]) != .block) return null;
+    const branch = Branch.read(zir, body[0]) catch return null;
+    const check = branch.condition.toIndex() orelse return null;
+    if (z.tag(check) != .is_non_null) return null;
+    const call = z.data(check).un_node.operand.toIndex() orelse return null;
+    if (z.tag(call) != .field_call) return null;
+    return zir.extraData(Inst.FieldCall, z.data(call).pl_node.payload_index).data.obj_ptr;
+}
+
 pub fn isCounter(zir: Zir, store: Inst.Bin) bool {
     const z: Reader = .{ .zir = zir };
     const alloc = store.lhs.toIndex() orelse return false;
@@ -584,7 +599,11 @@ const Reader = struct {
         if (arm.len < 2) return error.UnsupportedBody;
         const inst = arm.*[0];
         if (z.tag(inst) != expected or z.data(inst).un_node.operand != source) return error.UnsupportedBody;
-        const start = if (std.mem.eql(u8, name, "_")) 1 else try z.afterCapture(arm.*, 1, inst.toRef());
+        // A comptime scope omits the debug binding, even for named captures.
+        var start = z.afterRef(arm.*, 1, inst.toRef());
+        if (start < arm.len and z.tag(arm.*[start]) != .block and !std.mem.eql(u8, name, "_")) {
+            start = try z.afterCapture(arm.*, 1, inst.toRef());
+        }
         if (start == arm.len) return error.UnsupportedBody;
         arm.* = arm.*[start..];
         return inst.toRef();
