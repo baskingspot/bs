@@ -11,6 +11,66 @@ const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
+test "returned types compare by declaration and captures across alias edits" {
+    const body =
+        \\const A = struct { x: u8 };
+        \\const B = struct { x: u8 };
+        \\fn Box(comptime T: type) type { return struct { value: T }; }
+        \\fn Other(comptime T: type) type { return struct { value: T }; }
+        \\fn Width(comptime T: type) type {
+        \\    const bits = @typeInfo(T).int.bits;
+        \\    return struct { x: @Int(.unsigned, bits) };
+        \\}
+        \\fn isBox(comptime T: type) bool { return T == Box(u8); }
+        \\export fn start() u8 {
+        \\    const X = Box(A);
+        \\    const Alias = X;
+        \\    if (Alias != Box(A) or X == Other(A)) return 1;
+        \\    if (Box(u64) == Box(c_ulong)) return 2;
+        \\    if (Width(i8) != Width(u8) or Width(i8) == Width(i16)) return 3;
+        \\    if (!isBox(Box(u8)) or isBox(Other(u8))) return 4;
+        \\    return if (Box(Selected) == X) 42 else 17;
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, "const Selected = A;\n" ++ body, "start", 42);
+    try tests.checkSource(&s, "const Selected = B;\n" ++ body, "start", 17);
+    try tests.checkSource(&s, "const Selected = A;\n" ++ body, "start", 42);
+}
+
+test "identical factory files own distinct declarations" {
+    const factory = "pub fn Box(comptime T: type) type { return struct { value: T }; }";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const a = @import("a.zig");
+        \\const b = @import("b.zig");
+        \\export fn start() u8 { return if (a.Box(u8) == b.Box(u8)) 1 else 42; }
+        },
+        .{ .path = "a.zig", .bytes = factory },
+        .{ .path = "b.zig", .bytes = factory },
+    }, "start", 42);
+}
+
+test "a typed function alias checks the prototype and calls the original declaration" {
+    const body =
+        \\export fn start() u8 {
+        \\    const F = fn (comptime type) u8;
+        \\    const f: F = choose;
+        \\    return f(u8) + f(u16);
+        \\}
+    ;
+    const good = "fn choose(comptime T: type) u8 { return if (T == u8) 40 else 2; }\n" ++ body;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, good, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin("fn choose(comptime _: type) u16 { return 3; }\n" ++ body, "start"));
+    try tests.checkSource(&s, good, "start", 42);
+    try testing.expect(s.committed.?.reused != 0);
+}
+
 test "function reflection reads prototypes without analyzing bodies" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -1221,17 +1221,7 @@ pub const Record = struct {
         const y = right_factory.parent orelse right_factory;
         if (x.origin == .local or y.origin == .local or a.inst != b.inst or !a.same(b)) return false;
         if (x.origin.file != y.origin.file or x.args.len != y.args.len) return false;
-        for (x.args, y.args) |left, right| {
-            if (left == .enum_arg) {
-                if (right != .enum_arg or !std.mem.eql(u8, left.enum_arg, right.enum_arg)) return false;
-            } else if (left == .options) {
-                if (!left.sameOptions(right)) return false;
-            } else if (left == .function) {
-                if (!left.sameFunction(right)) return false;
-            } else if (left == .record_type) {
-                if (!left.sameRecordType(right)) return false;
-            } else if (!std.meta.eql(left, right)) return false;
-        }
+        for (x.args, y.args) |left, right| if (!left.sameCapture(right)) return false;
         return true;
     }
 
@@ -2831,6 +2821,16 @@ pub const Argument = union(enum) {
         }
     };
 
+    fn sameCapture(a: Argument, b: Argument) bool {
+        return switch (a) {
+            .enum_arg => b == .enum_arg and std.mem.eql(u8, a.enum_arg, b.enum_arg),
+            .options => a.sameOptions(b),
+            .function => a.sameFunction(b),
+            .record_type => a.sameRecordType(b),
+            else => std.meta.eql(a, b),
+        };
+    }
+
     fn sameRecordType(a: Argument, b: Argument) bool {
         return b == .record_type and std.mem.eql(u8, a.record_type.symbol, b.record_type.symbol);
     }
@@ -3341,6 +3341,20 @@ pub const Factory = struct {
             .value_arg => |v| .{ .inferred = v.ty },
             else => error.UnsupportedSignature,
         };
+    }
+
+    // Within one file snapshot the declaration and its actual captures
+    // identify the type. Uncaptured call arguments only specialize the call.
+    pub fn sameType(a: *const Factory, b: *const Factory, p: *const Program) !bool {
+        if (a == b) return true;
+        if (a.owner != b.owner) return false;
+        for (0..p.zir.getStructDecl(a.owner).captures.len) |i| {
+            const x = try a.capture(p, @intCast(i));
+            const y = try b.capture(p, @intCast(i));
+            if (x == .fixed or y == .fixed) return error.UnsupportedCapture;
+            if (!x.sameCapture(y)) return false;
+        }
+        return true;
     }
 
     pub fn capture(f: *const Factory, p: *const Program, slot: u16) !Argument {

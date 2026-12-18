@@ -11087,6 +11087,13 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             };
             const binding = try s.typeBinding(cast.dest_type);
             if (binding == .enum_type) return s.enumValue(i, binding.enum_type, try s.infer(cast.operand, depth + 1, null));
+            if (binding == .function_type) {
+                const value = try s.infer(cast.operand, depth + 1, null);
+                if (value != .function) return error.TypeMismatch;
+                const actual = try s.functionType(value.function);
+                if (!try binding.function_type.same(actual.*, s, i)) return error.TypeMismatch;
+                return value;
+            }
             if (binding == .optional_error_type) {
                 const ty: Program.Result = .{ .optional_error = closedSet(binding.optional_error_type) };
                 return s.decodeErrorWord(ty, try s.optionalErrorWord(ty.optional_error, try s.infer(cast.operand, depth + 1, null)));
@@ -23077,6 +23084,10 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             const b = right.struct_type.tuple.fields orelse return error.UnsupportedExpression;
             return .{ .known = TupleField.same(a, b) == (op == .eq) };
         }
+        if (s.generatedType(left)) |a| if (s.generatedType(right)) |b| {
+            const equal = a.file == b.file and try a.factory.sameType(b.factory, &a.file.program);
+            return .{ .known = equal == (op == .eq) };
+        };
         if (left == .nominal_type or right == .nominal_type) {
             if (left == .type_value or right == .type_value) return .{ .known = op == .neq };
             const a = s.nominalIdentity(left) orelse return error.TypeMismatch;
@@ -24119,6 +24130,13 @@ fn typeIdentity(s: *Sema, value: Local) !ir.Ref {
         .type_value => |ty| s.add(.{ .width = .qword, .kind = .{ .constant = try ty.identity() } }),
         else => error.TypeMismatch,
     };
+}
+
+fn generatedType(s: *const Sema, local: Local) ?struct { file: *const Files.File, factory: *const Program.Factory } {
+    if (local == .factory) return .{ .file = local.factory.factory_file.?, .factory = local.factory.factory.? };
+    const record = recordIdentity(local) orelse return null;
+    const factory = record.factory orelse return null;
+    return .{ .file = s.files.by_path.get(record.file).?, .factory = factory };
 }
 
 fn recordIdentity(local: Local) ?*const Program.Record {
@@ -27141,8 +27159,7 @@ fn resumeOutput(s: *Sema, from: *const Sema) void {
 }
 
 // Freeze local constants before expansion discards its IR. Keep the formal
-// bindings first: even an uncaptured argument distinguishes two types. The
-// extra values also distinguish edits to dependencies outside the factory.
+// bindings first for call replay, even when the type captures only a local.
 fn freezeCaptures(s: *Sema, factory: *Program.Factory) !void {
     const params = factory.params;
     const p = &s.file.program;
