@@ -8,6 +8,81 @@ const relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a missing re-export rolls back the namespace gate and its reader together" {
+    const root =
+        \\const lib = @import("std");
+        \\fn read() u8 { return lib.api.value; }
+        \\export fn main() u8 { return if (@hasDecl(lib, "enabled")) read() else 3; }
+    ;
+    const Edit = struct {
+        enabled: bool = true,
+        right: bool = false,
+        value: ?u8 = null,
+    };
+    const edits = [_]Edit{
+        .{ .value = 17 },
+        .{ .right = true },
+        .{ .right = true, .value = 17 },
+        .{ .right = true },
+        .{ .right = true, .value = 41 },
+        .{ .enabled = false },
+        .{},
+        .{ .enabled = false, .right = true },
+        .{ .right = true },
+        .{ .right = true, .value = 41 },
+    };
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    var last_gate: ?bool = null;
+    var last_read: ?u8 = null;
+    for (edits, 0..) |edit, step| {
+        errdefer print("step {d}: {any}\n", .{ step, edit });
+        var lib: [96]u8 = undefined;
+        var leaf: [48]u8 = undefined;
+        const files = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "std:std.zig", .bytes = try std.mem.printSentinel(&lib,
+                \\{s}const enabled = true;
+                \\pub const api = @import("{s}");
+            , .{ if (edit.enabled) "pub " else "", if (edit.right) "b.zig" else "a.zig" }, 0) },
+            .{ .path = if (edit.right) "std:b.zig" else "std:a.zig", .bytes = if (edit.value) |v| try std.mem.printSentinel(&leaf, "pub const value: u8 = {d};", .{v}, 0) else "" },
+        };
+        const sources = if (edit.value == null) files[0..2] else &files;
+        if (edit.enabled and edit.value == null) {
+            try testing.expectError(error.MissingFile, s.beginFiles(sources, "main"));
+            try testing.expect(s.state == .idle);
+            continue;
+        }
+
+        try s.beginFiles(sources, "main");
+        const snapshot = &s.state.building;
+        const reader = "root.zig:read";
+        const units: usize = if (edit.enabled) 2 else 1;
+        try testing.expectEqual(units, snapshot.units.count());
+        try testing.expectEqual(edit.enabled, snapshot.units.contains(reader));
+        try testing.expectEqual(edit.enabled, snapshot.files.by_path.contains(files[2].path));
+        try testing.expectEqual(units + 1, snapshot.files.by_path.count());
+        const main_hit = snapshot.units.get("main").?.state == .done;
+        const read_hit = edit.enabled and snapshot.units.get(reader).?.state == .done;
+        try s.generate();
+        const image = try s.finish();
+        defer s.gpa.free(image);
+        var fresh = Session.init(s.gpa);
+        defer fresh.deinit();
+        try fresh.beginFiles(sources, "main");
+        try tests.checkScalarRevision(&fresh, image, if (edit.enabled) edit.value.? else 3, if (edit.enabled) reader else null);
+
+        // Only the last successful gate and its live value can supply code.
+        // An equal redirect changes file demand without changing either unit.
+        try testing.expectEqual(last_gate == edit.enabled, main_hit);
+        try testing.expectEqual(edit.enabled and last_read == edit.value, read_hit);
+        last_gate = edit.enabled;
+        last_read = if (edit.enabled) edit.value else null;
+    }
+}
+
 const Generic = struct {
     right: bool,
     wide: bool = false,
