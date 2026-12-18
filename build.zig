@@ -204,7 +204,9 @@ pub fn build(b: *std.Build) void {
     const syntax = domains.group("syntax_tests");
     syntax.addImport(frontend.name, frontend.module);
     syntax.addImport("names", names);
-    bs2_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = bs2 })).step);
+    // Keep fixture edits out of the driver and host tests' input graphs.
+    const session_tests = domains.group("session_tests");
+    for (bs2.import_table.keys(), bs2.import_table.values()) |name, dep| session_tests.addImport(name, dep);
     unit_step.dependOn(bs2_step);
     const coverage = domains.add("tooling/coverage");
     coverage.addImport("session", bs2);
