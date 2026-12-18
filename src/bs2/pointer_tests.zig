@@ -2773,6 +2773,44 @@ test "callbacks mutate the same receiver, integer and slice as direct calls" {
     }
 }
 
+test "record slice callbacks preserve both descriptors and require compatible element access" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Item = struct { n: u8 };
+        \\const Other = struct { n: u8 };
+        \\const Table = struct { put: *const fn ([]const Item, []Item, u8) u8 };
+        \\fn relay(t: *const Table, src: []const Item, dst: []Item) u8 {
+        \\    return t.put(src, dst, 3);
+        \\}
+        \\export fn start() u8 {
+        \\    const t = Table{ .put = &put };
+        \\    const src = [_]Item{ .{ .n = 7 }, .{ .n = 32 } };
+        \\    var dst = [_]Item{.{ .n = 1 }};
+        \\    const n = relay(&t, &src, &dst);
+        \\    return n + dst[0].n;
+        \\}
+        \\fn put(src:
+    ;
+    const body =
+        \\, bias: u8) u8 {
+        \\    if (src.len != 2 or dst.len != 1) return 0;
+        \\    dst[0].n = src[1].n + bias;
+        \\    return src[0].n;
+        \\}
+    ;
+    const source = prefix ++ "[]const Item, dst: []Item" ++ body;
+    try tests.checkSource(&s, source, "start", 42);
+    if (tests.native) {
+        const image = try s.compile(source, "start");
+        defer testing.allocator.free(image);
+        try tests.execute(image, .{ .exited = 42 });
+    }
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "[]const Other, dst: []Item" ++ body, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "[]Item, dst: []Item" ++ body, "start"));
+    try tests.checkSource(&s, prefix ++ "[]const Item, dst: []const Item, bias: u8) u8 { return src[1].n + dst[0].n + bias; }", "start", 37);
+}
+
 test "callback setters cannot retain a stack slice beyond its owner" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

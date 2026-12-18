@@ -15318,11 +15318,15 @@ fn callbackParams(s: *Sema, proto: *const Program.Signature) !CallbackParams {
         const file = s.files.by_path.get(named.file).?;
         var reached: std.ArrayList(Files.Namespace) = .empty;
         var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null, .call = &reached };
-        if (sig.passing[index] != .value) {
+        if (sig.passing[index].isSingle()) {
             sig.setElement(index, try params.fileRecord(named.ref, .callback) orelse return error.UnsupportedSignature);
             continue;
         }
-        const elem = try params.resolve(sig, index, named.ref, &sig.passing[index]);
+        // Indexing a slice needs the record layout, not just pointer identity.
+        const elem: Program.Element = if (sig.passing[index].isSlice())
+            .{ .record = try params.fileRecord(named.ref, .value) orelse return error.UnsupportedSignature }
+        else
+            try params.resolve(sig, index, named.ref, &sig.passing[index]);
         if (elem != .record and params.enums[index] == null and params.unions[index] == null) return error.UnsupportedSignature;
         if (reached.items.len != 0) try s.visit(reached.items);
         result.enums[index] = params.enums[index];

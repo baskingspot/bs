@@ -5667,7 +5667,8 @@ pub const Signature = struct {
             const y = b.parameter(index);
             if (mode == .callback and (x.elem == .record or x.elem == .incomplete)) {
                 // A callback may read a writable argument, never the reverse.
-                if (x.passing != y.passing and !(x.passing == .writable and y.passing == .read_only)) return false;
+                if (x.passing != y.passing and !(x.passing == .writable and y.passing == .read_only) and
+                    !(x.passing == .mutable_slice and y.passing == .slice)) return false;
                 if (!std.meta.eql(x.elem, y.elem)) return false;
                 continue;
             }
@@ -6398,6 +6399,8 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
             },
             .slice, .mutable_slice => if (try pointer.decode(&p.zir, operand)) |child|
                 try Element.sliceType(child)
+            else if (is_named)
+                null
             else
                 .{ .scalar = .{ .integer = try intType(operand) } },
             .value => if (is_named) null else .{ .scalar = try p.callbackScalar(ref, .parameter) },
@@ -6634,6 +6637,8 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             .{ .scalar = sig.errorParameter(index) }
         else if (external or (decl.linkage == .@"export" and passing.isC()))
             try p.externType(ref, passing)
+        else if ((passing == .slice or passing == .mutable_slice) and ref.toIndex() != null)
+            .{ .record = self orelse try p.resultRecord(ref, resolver, context) orelse return error.UnsupportedSignature }
         else if (self) |r| blk: {
             if ((index != 0 and passing == .value) or passing.isSlice() or passing.isMany()) return error.UnsupportedSignature;
             break :blk .{ .record = r };
