@@ -559,3 +559,67 @@ test "listener retries publication after an edit, independent of earlier diagnos
     try testing.expectEqual(failed, retry);
     try testing.expectEqual(first, reverted);
 }
+
+test "check-only listener watches a dependency's embedded file and hashes bytes after NUL" {
+    const testing = std.testing;
+    const Replay = struct {
+        const Self = @This();
+
+        blob: ?[]const u8,
+
+        fn readSource(h: Self, gpa: Allocator, path: []const u8) ![:0]const u8 {
+            if (std.mem.eql(u8, path, "src/app.zig"))
+                return gpa.dupeSentinel(u8, "pub fn main() u8 { return @import(\"lib\").first(); }", 0);
+            if (std.mem.eql(u8, path, "vendor/lib.zig")) return gpa.dupeSentinel(u8,
+                \\const data = @embedFile("assets/data.bin");
+                \\pub fn first() u8 { return data[0]; }
+            , 0);
+            try testing.expectEqualStrings("vendor/assets/data.bin", path);
+            return gpa.dupeSentinel(u8, h.blob orelse return error.FileNotFound, 0);
+        }
+
+        fn publishCache(_: Self, _: []const u8, _: []const u8, _: std.builtin.OutputMode) !void {
+            unreachable;
+        }
+
+        fn library(_: Self, _: *Revision, _: ?[]const u8) ![]const u8 {
+            unreachable;
+        }
+
+        fn linkInputs(_: Self, _: *Revision, _: *const cli.Build) !void {
+            unreachable;
+        }
+    };
+    var args = std.heap.ArenaAllocator.init(testing.allocator);
+    defer args.deinit();
+    const command = try cli.parse(args.allocator(), &.{
+        "build-exe", "--dep", "lib", "-Mapp=src/app.zig", "-Mlib=vendor/lib.zig", "--listen=-", "-fno-emit-bin",
+    });
+    try command.build_exe.graph.locate(args.allocator(), "/work");
+    var session = Session.init(testing.allocator);
+    defer session.deinit();
+    // Only the first byte is used, so hashing just the return value would miss this edit.
+    const original = "\x00\xff";
+    var digests: std.ArrayList(std.Build.Cache.BinDigest) = .empty;
+    for ([_]?[]const u8{ original, null, "\x00\xfe", original }) |blob| {
+        var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+        defer scratch.deinit();
+        var revision: Revision = .init(scratch.allocator(), command.build_exe.root);
+        const result = try revision.update(Replay{ .blob = blob }, &session, command);
+        try testing.expect(session.state == .idle);
+        try testing.expectEqualStrings("\x01src/app.zig\x00\x01vendor/lib.zig\x00\x01vendor/assets/data.bin", result.file_system_inputs);
+        const errors = result.errors;
+        if (blob == null) {
+            try testing.expect(result.artifact == null);
+            try testing.expectEqual(1, errors.errorMessageCount());
+            const err = errors.getErrorMessage(errors.getMessages()[0]);
+            try testing.expectEqualStrings("cannot read vendor/assets/data.bin: FileNotFound", errors.nullTerminatedString(err.msg));
+            continue;
+        }
+        try testing.expectEqual(0, errors.errorMessageCount());
+        try digests.append(args.allocator(), result.artifact.?.digest);
+    }
+    const first, const edited, const reverted = digests.items[0..3].*;
+    try testing.expect(!std.mem.eql(u8, &first, &edited));
+    try testing.expectEqual(first, reverted);
+}

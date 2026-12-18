@@ -177,9 +177,9 @@ const Graph = struct {
                         const input = try constant_data.encode(a, a, &decl.file.program, decl.symbol, array);
                         break :blk try g.mem.input(input.bytes, input.alignment);
                     },
-                    .string => |bytes| blk: {
-                        const terminated = try a.dupeSentinel(u8, bytes, 0);
-                        break :blk try g.mem.input(terminated[0 .. bytes.len + 1], 1);
+                    .string => |str| blk: {
+                        const terminated = try str.terminated(a);
+                        break :blk try g.mem.input(terminated[0 .. terminated.len + 1], 1);
                     },
                 };
             }

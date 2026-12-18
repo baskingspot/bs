@@ -399,11 +399,17 @@ pub fn global(p: *const Program, decl: Decl) !Global {
     return .{ .ty = try intType(try p.result(ty)), .operand = try p.result(body) };
 }
 
-pub fn constantString(p: *const Program, decl: Decl) !?[]const u8 {
+pub const StringInit = union(enum) { literal: []const u8, embed: []const u8 };
+
+pub fn constantString(p: *const Program, decl: Decl) !?StringInit {
     if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
     const body = decl.value_body orelse return null;
-    if (body.len != 2 or p.tag(body[0]) != .str or try p.result(body) != body[0].toRef()) return null;
-    return p.data(body[0]).str.get(p.zir);
+    if (body.len < 2 or p.tag(body[0]) != .str) return null;
+    const bytes = p.data(body[0]).str.get(p.zir);
+    if (body.len == 2 and try p.result(body) == body[0].toRef()) return .{ .literal = bytes };
+    if (body.len == 3 and p.tag(body[1]) == .embed_file and p.data(body[1]).un_node.operand == body[0].toRef() and
+        try p.result(body) == body[1].toRef()) return .{ .embed = bytes };
+    return null;
 }
 
 pub fn constantArray(p: *const Program, decl: Decl) !?aggregate.ArrayInit {

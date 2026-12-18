@@ -107,6 +107,8 @@ Generic instances distinguish explicit types, inferred `anytype` arguments and c
 
 For `comptime` byte strings and `anytype` tuples, the instance owns the bytes, tuple boundaries, literal values and runtime field types. Only runtime fields take argument slots. A string used as data can change its contents without changing the reader. A string used to specialize code requires an exact byte match on replay, including embedded zeros.
 
+`@embedFile` with a relative string literal requests bytes from the driver only when analysis reaches the expression. The declaring module bounds the path. A revision observes each file once, even if it is also Zig source. A byte request alone never parses it. The snapshot owns the zero-terminated data until replacement or rollback. A same-length edit can reuse a runtime reader, but it must invalidate a specialization that used the old contents. In the compiler server, even a missing file stays on the watch list.
+
 Scalar enums retain declaration identity across aliases. A use depends on the entire definition: adding a field can change both implicit numbering and which backing integers are valid. `@fromBackingInt` checks sparse tags before a switch can treat its last arm as exhaustive. A C caller checked all 65,536 values of a `u16` for each of three tags through two string-specialized tuple calls, against both bs2 and Zig 0.17.1 objects.
 
 Grow frames and scratch at suspension rather than reserving the maximum on every invocation. Building an object with 1,024 exports folding one call each took 200 ms instead of 410 ms with the full reservation (nine interleaved Debug runs, medians, byte-identical output).

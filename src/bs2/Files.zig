@@ -26,10 +26,23 @@ by_path: std.array_hash_map.String(*File),
 observed: usize,
 owners: std.StringHashMapUnmanaged(usize),
 parsed: usize,
-/// Borrowed from the importing file until the next observation or rollback.
-missing: ?[]const u8,
+/// Borrowed only during discovery.
+modules: import_path.Modules,
+/// Snapshot-owned, indexed by logical path independently of source parsing.
+embeds: Inputs,
+missing: ?Need,
 
-pub const empty: Files = .{ .by_path = .empty, .observed = 0, .owners = .empty, .parsed = 0, .missing = null };
+pub const Need = struct { path: []const u8, kind: enum { source, bytes } };
+
+pub const empty: Files = .{
+    .by_path = .empty,
+    .observed = 0,
+    .owners = .empty,
+    .parsed = 0,
+    .modules = .empty,
+    .embeds = .empty,
+    .missing = null,
+};
 
 pub const Input = union(enum) { bytes: [:0]const u8, syntax: *const Program.Syntax };
 
@@ -77,20 +90,18 @@ pub const File = struct {
         file.named = .empty;
         try file.imports.ensureTotalCapacity(a, file.program.imports.len);
         const std_file = import_path.stdRelative(path);
-        const relative = if (import_path.named(path)) |n| n.relative else std_file orelse path;
-        const prefix = path[0 .. path.len - relative.len];
         for (file.program.imports) |literal| {
-            if (std.mem.eql(u8, literal, "builtin") or std.mem.eql(u8, literal, "std") or std.mem.eql(u8, literal, "root")) continue;
+            if (specialModule(literal)) continue;
             if (import_path.lookup(modules, path, literal)) |target| {
                 try file.named.put(a, literal, try a.dupe(u8, target));
                 continue;
             }
-            const resolved = import_path.resolve(a, relative, literal) catch |err| switch (err) {
+            const resolved = import_path.resolve(a, path, literal) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.NamedModule => if (std_file != null) continue else return error.UnsupportedImport,
                 else => return error.UnsupportedImport,
             };
-            file.imports.putAssumeCapacity(literal, if (prefix.len != 0) try std.mem.concat(a, u8, &.{ prefix, resolved }) else resolved);
+            file.imports.putAssumeCapacity(literal, resolved);
         }
         const decls = &file.program.decls;
         const symbols = try a.alloc([]const u8, decls.count());
@@ -223,7 +234,7 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, alias }, scratch:
             else
                 file.named.get(literal) orelse file.imports.get(literal) orelse return error.UnsupportedImport;
             const index = files.by_path.getIndex(path) orelse {
-                files.missing = path;
+                files.missing = .{ .path = path, .kind = .source };
                 return error.MissingFile;
             };
             const imported = files.by_path.values()[index];
@@ -299,6 +310,26 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, alias }, scratch:
     return error.NameTooDeep;
 }
 
+fn specialModule(name: []const u8) bool {
+    return std.mem.eql(u8, name, "builtin") or std.mem.eql(u8, name, "std") or std.mem.eql(u8, name, "root");
+}
+
+pub fn embed(files: *Files, arena: Allocator, importer: []const u8, literal: []const u8) ![:0]const u8 {
+    // A module name denotes its root file, never a same-named sibling.
+    if (specialModule(literal) or import_path.lookup(&files.modules, importer, literal) != null) return error.UnsupportedImport;
+    const path = import_path.embed(arena, importer, literal) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.UnsupportedImport,
+    };
+    if (files.embeds.get(path)) |bytes| return bytes;
+    if (files.by_path.get(path)) |file| {
+        try files.embeds.put(arena, file.path, file.program.tree.source);
+        return file.program.tree.source;
+    }
+    files.missing = .{ .path = path, .kind = .bytes };
+    return error.MissingFile;
+}
+
 pub fn checkPath(path: []const u8) !void {
     if (std.mem.findAny(u8, path, "/\\:\x00") != null or !std.mem.endsWith(u8, path, ".zig")) return error.UnsupportedImport;
 }
@@ -335,7 +366,16 @@ fn lookup(files: *const Files, path: []const u8, index: usize) ?*File {
     return files.by_path.get(path);
 }
 
-pub fn observe(files: *Files, gpa: Allocator, arena: Allocator, input: Input, modules: *const import_path.Modules, previous: *const Files, failure: *?Diagnostic) !void {
+pub fn observe(files: *Files, gpa: Allocator, arena: Allocator, input: Input, previous: *const Files, failure: *?Diagnostic) !void {
+    if (files.missing) |need| {
+        files.missing = null;
+        if (need.kind == .bytes) {
+            if (input != .bytes) return error.ExpectedBytes;
+            try files.embeds.put(arena, need.path, try arena.dupeSentinel(u8, input.bytes, 0));
+            return;
+        }
+    }
+    const modules = &files.modules;
     const path = files.by_path.keys()[files.observed];
     const file = reuse: {
         if (previous.lookup(path, files.observed)) |prev| {
@@ -351,7 +391,6 @@ pub fn observe(files: *Files, gpa: Allocator, arena: Allocator, input: Input, mo
     files.by_path.keys()[files.observed] = file.path;
     files.by_path.values()[files.observed] = file;
     files.observed += 1;
-    files.missing = null;
     // Ownership follows syntactic imports, even unused ones. A new graph can
     // move a module without changing any cached logical import targets.
     if (modules.count() > 1 and import_path.stdRelative(path) == null) {

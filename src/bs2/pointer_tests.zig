@@ -29,11 +29,11 @@ test "empty arrays and contextual slice borrows have no elements" {
         var s = Session.init(testing.allocator);
         defer s.deinit();
         try s.begin(prefix ++ arg ++ "); }", "probe");
-        const program = try tests.prepareGraph(&s, "probe");
         var stack: [2]ir.Frame = undefined;
         var scratch: [128]u64 = undefined;
         var cells: [4]memory.Cell = undefined;
         var mem = memory.Memory.init(&cells);
+        const program = try tests.prepareGraph(&s, "probe", &mem);
         try testing.expectEqual(19, try program.execute(&.{}, &stack, &scratch, .{ .blocks = 32 }, &mem));
     }
 }
@@ -84,12 +84,13 @@ test "both branches define the borrowed integer and later writes keep its addres
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try s.begin(source, "start");
-    const program = try tests.prepareGraph(&s, "probe");
     var stack: [2]ir.Frame = undefined;
     var scratch: [128]u64 = undefined;
     var cells: [8]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const program = try tests.prepareGraph(&s, "probe", &mem);
     for ([_]u64{ 16, 6 }, 0..) |expected, b| {
-        var mem = memory.Memory.init(&cells);
+        mem.reset();
         try testing.expectEqual(expected, try program.execute(&.{b}, &stack, &scratch, .{ .blocks = 16 }, &mem));
     }
     try s.generate();
@@ -199,11 +200,11 @@ test "aliased arguments and the original variable share storage across calls" {
         \\}
         \\export fn start() u16 { return probe(4); }
     , "start");
-    const replay = try tests.prepareGraph(&s, "probe");
     var stack: [2]ir.Frame = undefined;
     var scratch: [64]u64 = undefined;
     var cells: [2]memory.Cell = undefined;
     var mem = memory.Memory.init(&cells);
+    const replay = try tests.prepareGraph(&s, "probe", &mem);
     for (0..65536) |x| {
         mem.reset();
         try testing.expectEqual((3 * x + 39) % 65536, try replay.execute(&.{x}, &stack, &scratch, .{ .blocks = 2 }, &mem));

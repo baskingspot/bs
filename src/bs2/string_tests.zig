@@ -5,6 +5,90 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "local embedFile rebinds the path when its source moves and checks specialized bytes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\fn read(comptime bytes: []const u8) u8 { return bytes[0]; }
+        \\export fn main() u8 {
+        \\    const local = @embedFile("binary");
+        \\    return read(local) + @embedFile("binary")[1];
+        \\}
+    ;
+    for ([_]struct { [:0]const u8, [:0]const u8, usize }{
+        .{ body, "\x02\x06", 0 },
+        .{ "const earlier = 42;\n" ++ body, "\x02\x06", 2 },
+        .{ body, "\x03\x06", 0 },
+        .{ body, "\x03\x06", 2 },
+    }) |edit| {
+        const inputs = [_]Session.Source{ .{ .path = "root.zig", .bytes = edit[0] }, .{ .path = "binary", .bytes = edit[1] } };
+        try tests.checkFiles(&s, &inputs, "main", edit[1][0] + edit[1][1]);
+        try testing.expectEqual(edit[2], s.committed.?.reused);
+    }
+}
+
+test "embedFile reobserves binary data after edits and a missing file" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const unused = @embedFile("absent");
+        \\const data = @embedFile("assets/blob.bin");
+        \\export fn main() usize { return data.len + data[1] + data[2] + data[data.len]; }
+    };
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ "\xff\x00\x19", 28, 0 },
+        .{ "\xff\x03\x1a", 32, 1 },
+        .{ "\xff\x03\x1a\x07", 33, 0 },
+    }, 0..) |edit, i| {
+        if (i == 1) try testing.expectError(error.MissingFile, s.compileFiles(&.{root}, "main"));
+        const inputs = [_]Session.Source{ root, .{ .path = "assets/blob.bin", .bytes = edit[0] } };
+        try tests.checkFiles(&s, &inputs, "main", edit[1]);
+        try testing.expectEqual(edit[2], s.committed.?.reused);
+        try testing.expectEqual(@as(usize, @intFromBool(i == 0)), s.committed.?.files.parsed);
+    }
+}
+
+test "embedFile resolves relative to the declaring file and never parses byte demands" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", "main");
+    try testing.expectEqualStrings("sub/lib.zig", (try s.supply(
+        \\const data = @embedFile("blob.zig");
+        \\export fn main() usize { return data.len + @import("sub/lib.zig").read(); }
+    )).?);
+    try testing.expect(!s.wantsBytes());
+    try testing.expectEqualStrings("blob.zig", (try s.supply(
+        \\const data = @embedFile("./blob.zig");
+        \\const other = @embedFile("../blob.zig");
+        \\pub fn read() usize { return data.len + data[0] + other[0]; }
+    )).?);
+    try testing.expect(s.wantsBytes());
+    try testing.expectEqualStrings("sub/blob.zig", (try s.supply("")).?);
+    try testing.expect(s.wantsBytes());
+    try testing.expectEqual(null, try s.supply("\x11\xff"));
+    try s.generate();
+    const image = try s.finish();
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 19 });
+}
+
+test "an import and embedFile share one observation in either demand order" {
+    const read = "@import(\"dep.zig\").value()";
+    const size = "@embedFile(\"dep.zig\").len";
+    inline for (.{ false, true }) |bytes_first| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        _ = try s.request("root.zig", "main");
+        try testing.expectEqualStrings("std:std.zig", (try s.supply("export fn main() usize { return @import(\"std\").read(); }")).?);
+        const expr = if (bytes_first) size ++ " + " ++ read else read ++ " + " ++ size;
+        try testing.expectEqualStrings("std:dep.zig", (try s.supply("pub fn read() usize { return " ++ expr ++ "; }")).?);
+        try testing.expectEqual(bytes_first, s.wantsBytes());
+        try testing.expectEqual(null, try s.supply("pub fn value() usize { return 17; }"));
+        try testing.expectEqual(3, s.state.building.files.parsed);
+        try testing.expectEqual(1, s.state.building.files.embeds.count());
+    }
+}
+
 test "string bytes match every hex escape, embedded zero and UTF-8 before codegen" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -47,10 +131,8 @@ test "string bindings replay across new files and recheck named lengths" {
         .{ "const word = \"D\";" ++ body, 149, 2 },
         .{ "const word = \"DE\";" ++ body, 219, 1 },
     }) |case| {
-        const image = try s.compile(case[0], "main");
-        defer testing.allocator.free(image);
+        try tests.checkSource(&s, case[0], "main", case[1]);
         try testing.expectEqual(case[2], s.committed.?.reused);
-        if (tests.native) try tests.execute(image, .{ .exited = case[1] });
     }
 }
 

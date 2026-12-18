@@ -174,7 +174,7 @@ const Root = struct {
         while (next) |dep| {
             const source = try root.dependency(dep);
             defer root.gpa.free(source);
-            const parsed = try root.dependencies.get(root.gpa, source);
+            const parsed = if (session.wantsBytes()) null else try root.dependencies.get(root.gpa, source);
             next = (if (parsed) |p| session.supplySyntax(p) else session.supply(source)) catch |err| return .{ .blocked = err };
         }
         session.generate() catch |err| return .{ .blocked = err };

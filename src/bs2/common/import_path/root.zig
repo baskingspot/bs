@@ -65,6 +65,25 @@ pub fn resolve(arena: mem.Allocator, importer: []const u8, literal: []const u8) 
     if (mem.findAny(u8, literal, ":\x00") != null) return error.ForbiddenSeparator;
     if (mem.endsWith(u8, literal, ".zon")) return error.UnsupportedZon;
     if (!mem.endsWith(u8, literal, ".zig")) return error.NamedModule;
+    return packageFile(arena, importer, literal);
+}
+
+/// Unlike imports, embedded files have no required extension.
+pub fn embed(arena: mem.Allocator, importer: []const u8, literal: []const u8) Error![]const u8 {
+    if (mem.findAny(u8, literal, ":\x00") != null) return error.ForbiddenSeparator;
+    const leaf = path.basenamePosix(literal);
+    if (literal.len == 0 or literal[literal.len - 1] == '/' or mem.eql(u8, leaf, ".") or mem.eql(u8, leaf, "..")) return error.OutsidePackage;
+    return packageFile(arena, importer, literal);
+}
+
+fn packageFile(arena: mem.Allocator, importer: []const u8, literal: []const u8) Error![]const u8 {
+    const relative = if (named(importer)) |n| n.relative else stdRelative(importer) orelse importer;
+    const resolved = try relativeFile(arena, relative, literal);
+    if (relative.len == importer.len) return resolved;
+    return mem.concat(arena, u8, &.{ importer[0 .. importer.len - relative.len], resolved });
+}
+
+fn relativeFile(arena: mem.Allocator, importer: []const u8, literal: []const u8) Error![]const u8 {
     if (path.isAbsolutePosix(literal)) return error.OutsidePackage;
 
     const dir = path.dirnamePosix(importer) orelse "";
@@ -99,6 +118,18 @@ test "classify the literal before normalization" {
     try testing.expectError(error.OutsidePackage, resolve(a, "sub/a.zig", "//x.zig"));
     try testing.expectError(error.ForbiddenSeparator, resolve(a, "root.zig", "a:b/../x.zig"));
     try testing.expectError(error.ForbiddenSeparator, resolve(a, "root.zig", "a\x00b.zig"));
+}
+
+test "embedded paths stay within the declaring module" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source = "mod:left:sub/lib.zig";
+    try testing.expectEqualStrings("mod:left:blob", try embed(a, source, "../blob"));
+    for ([_][]const u8{ "", ".", "..", "dir/", "sub/..", "/blob", "../../blob" }) |literal|
+        try testing.expectError(error.OutsidePackage, embed(a, source, literal));
+    try testing.expectError(error.ForbiddenSeparator, embed(a, source, "mod:right:blob"));
+    try testing.expectError(error.ForbiddenSeparator, embed(a, source, "x\x00y"));
 }
 
 test "all short component walks agree with a directory stack" {

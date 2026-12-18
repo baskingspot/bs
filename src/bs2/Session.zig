@@ -47,7 +47,6 @@ state: union(enum) {
     discovering: struct {
         snapshot: Snapshot,
         selection: ?TestSelection = null,
-        modules: import_path.Modules = .empty,
         queue: ?Snapshot.Queue = null,
     },
     relink,
@@ -246,7 +245,7 @@ const Snapshot = struct {
         return true;
     }
 
-    fn prepare(s: *Snapshot, session: *Session, queue: *Queue, scratch: Allocator) !?[]const u8 {
+    fn prepare(s: *Snapshot, session: *Session, queue: *Queue, scratch: Allocator) !?Files.Need {
         const a = s.arena.allocator();
         var targets: std.ArrayList(Sema.Target) = .empty;
         while (true) {
@@ -339,7 +338,10 @@ const Snapshot = struct {
                 bindings[index] = binding.dependency;
                 if (binding.dependency.target) |target| bindings[index].target = try target.clone(a);
                 if (index >= runtime_count and binding.dependency.kind != .call) {
-                    if (binding.dependency.kind == .string) bindings[index].kind = .{ .string = try a.dupe(u8, binding.dependency.kind.string) };
+                    if (bindings[index].kind == .string and bindings[index].kind.string == .literal) {
+                        const bytes = &bindings[index].kind.string.literal;
+                        bytes.* = try a.dupe(u8, bytes.*);
+                    }
                     continue;
                 }
                 const symbol = if (binding.dependency.target != null) binding.decl.symbol else try a.print(":str:{d}:{s}:{d}", .{ key.len, key, index });
@@ -352,15 +354,15 @@ const Snapshot = struct {
                 };
                 switch (binding.dependency.kind) {
                     .call => try queue.demand(binding.decl),
-                    .string => |bytes| {
+                    .string => |str| {
                         // Inline replay borrows the previous snapshot only until
                         // publication. Keep the new dependency on our own bytes.
                         const slot = try s.data.getOrPut(a, symbol);
                         if (!slot.found_existing) {
-                            const storage = try a.dupeSentinel(u8, bytes, 0);
-                            slot.value_ptr.* = .rodata(symbol, storage[0 .. bytes.len + 1], 1);
+                            const storage = try str.terminated(a);
+                            slot.value_ptr.* = .rodata(symbol, storage[0 .. storage.len + 1], 1);
                         }
-                        bindings[index].kind = .{ .string = slot.value_ptr.bytes[0..bytes.len] };
+                        if (str == .literal) bindings[index].kind.string.literal = slot.value_ptr.bytes[0..str.literal.len];
                     },
                     .data, .global => {
                         // Code depends on shape alone. Always link this revision's bytes.
@@ -500,7 +502,13 @@ pub fn requestSelectedTests(s: *Session, root: []const u8, selection: TestSelect
 pub fn setModules(s: *Session, modules: import_path.Modules) void {
     const d = &s.state.discovering;
     assert(d.snapshot.files.observed == 0);
-    d.modules = modules;
+    d.snapshot.files.modules = modules;
+}
+
+/// Syntax caches must skip byte demands, even for a file named *.zig.
+pub fn wantsBytes(s: *const Session) bool {
+    const need = s.state.discovering.snapshot.files.missing orelse return false;
+    return need.kind == .bytes;
 }
 
 /// Null means discovery is complete and lowering can start.
@@ -523,9 +531,10 @@ fn supplyInput(s: *Session, input: Files.Input) !?[]const u8 {
     const arena = d.snapshot.arena.allocator();
     const files = &d.snapshot.files;
     const previous = if (s.committed) |*prev| &prev.files else &Files.empty;
-    try files.observe(s.gpa, arena, input, &d.modules, previous, &s.diagnostic);
+    try files.observe(s.gpa, arena, input, previous, &s.diagnostic);
     if (files.observed < files.by_path.count()) return files.by_path.keys()[files.observed];
-    if (d.selection == null and files.parsed == 0 and files.by_path.count() == previous.by_path.count() and
+    // Unchanged Zig sources say nothing about this revision's embedded bytes.
+    if (d.selection == null and previous.embeds.count() == 0 and files.parsed == 0 and files.by_path.count() == previous.by_path.count() and
         s.committed.?.tests == null and std.mem.eql(u8, files.by_path.keys()[0], previous.by_path.keys()[0]) and
         sameEntry(&d.snapshot, &s.committed.?))
     {
@@ -536,10 +545,13 @@ fn supplyInput(s: *Session, input: Files.Input) !?[]const u8 {
     if (d.queue == null) d.queue = try d.snapshot.roots(d.selection);
     var scratch = std.heap.ArenaAllocator.init(s.gpa);
     defer scratch.deinit();
-    if (try d.snapshot.prepare(s, &d.queue.?, scratch.allocator())) |needed| {
-        try files.enqueue(arena, needed);
-        return needed;
+    while (try d.snapshot.prepare(s, &d.queue.?, scratch.allocator())) |needed| {
+        if (needed.kind == .bytes) return needed.path;
+        try files.enqueue(arena, needed.path);
+        const bytes = files.embeds.get(needed.path) orelse return needed.path;
+        try files.observe(s.gpa, arena, .{ .bytes = bytes }, previous, &s.diagnostic);
     }
+    files.modules = .empty;
     s.state = .{ .building = d.snapshot };
     try s.jobs.begin();
     return null;

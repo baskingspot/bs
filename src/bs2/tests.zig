@@ -62,26 +62,45 @@ pub fn checkSource(s: *Session, source: [:0]const u8, entry: []const u8, expecte
     try checkFiles(s, &.{.{ .path = "root.zig", .bytes = source }}, entry, expected);
 }
 
-/// Borrow a fresh attempt's ready bodies before codegen. Only direct calls
-/// are bound here; programs with static data need a memory image too.
-pub fn prepareGraph(fresh: *Session, entry: []const u8) !ir.Program.Replay {
+/// Borrow a fresh attempt's ready bodies before codegen. Replay with the
+/// same memory, without resetting it while static data is bound.
+pub fn prepareGraph(fresh: *Session, entry: []const u8, mem: *memory.Memory) !ir.Program.Replay {
     const arena = fresh.state.building.arena.allocator();
     const units = &fresh.state.building.units;
+    const data = &fresh.state.building.data;
+    const addresses = try arena.alloc(u64, data.count());
+    for (data.values(), addresses) |atom, *address| {
+        if (atom.kind != .rodata or atom.pointers.len != 0) return error.UnsupportedData;
+        address.* = try mem.input(atom.bytes, atom.alignment);
+    }
     const defs = try arena.alloc(ir.Program.Definition, units.count());
     for (units.values(), defs) |unit, *def| {
         const body = unit.state.ready.*;
         const calls = try arena.alloc(ir.Program.Target, unit.relocations.len);
+        // A .data slot counts all preceding relocations, including calls.
+        const slots = try arena.alloc(u64, if (addresses.len == 0) 0 else unit.relocations.len);
+        var call_count: usize = 0;
         var n: usize = 0;
         for (body.values, 0..) |v, site| {
-            if (v.kind != .call) continue;
-            if (n == calls.len) return error.CallMismatch;
+            if (v.kind != .call and v.kind != .data) continue;
+            if (n == unit.relocations.len) return error.RelocationMismatch;
             const rel = unit.relocations[n];
-            if (rel.kind != .call) return error.UnsupportedData;
-            calls[n] = .{ .site = @intCast(site), .function = @intCast(units.getIndex(rel.target) orelse return error.MissingCallee) };
+            switch (rel.kind) {
+                .call => {
+                    if (v.kind != .call) return error.CallMismatch;
+                    calls[call_count] = .{ .site = @intCast(site), .function = @intCast(units.getIndex(rel.target) orelse return error.MissingCallee) };
+                    call_count += 1;
+                },
+                .data => {
+                    if (v.kind != .data or v.kind.data != n) return error.DataMismatch;
+                    const index = data.getIndex(rel.target) orelse return error.MissingData;
+                    slots[n] = addresses[index] + rel.target_offset;
+                },
+            }
             n += 1;
         }
-        try testing.expectEqual(calls.len, n);
-        def.* = .{ .body = body, .calls = calls, .data = &.{} };
+        try testing.expectEqual(unit.relocations.len, n);
+        def.* = .{ .body = body, .calls = calls[0..call_count], .data = slots };
     }
     const graph: ir.Program = .{ .functions = defs };
     return graph.prepareReplay(@intCast(units.getIndex(entry) orelse return error.MissingEntry));
@@ -95,11 +114,11 @@ pub fn checkFiles(s: *Session, files: []const Session.Source, entry: []const u8,
     var fresh = Session.init(s.gpa);
     defer fresh.deinit();
     try fresh.beginFiles(files, entry);
-    const graph = try prepareGraph(&fresh, entry);
     var frames: [8]ir.Frame = undefined;
     var scratch: [256]u64 = undefined;
-    var cells: [16]memory.Cell = undefined;
+    var cells: [256]memory.Cell = undefined;
     var mem = memory.Memory.init(&cells);
+    const graph = try prepareGraph(&fresh, entry, &mem);
     const actual = graph.execute(&.{}, &frames, &scratch, .{ .blocks = 64 }, &mem);
     if (expected) |value| try testing.expectEqual(value, try actual) else |err| try testing.expectError(err, actual);
     try fresh.generate();

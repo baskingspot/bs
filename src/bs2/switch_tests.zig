@@ -60,11 +60,11 @@ test "switch error fallback skips checked arms and the continuation" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try s.begin(source, "answer");
-    const graph = try tests.prepareGraph(&s, "read");
     var frames: [4]ir.Frame = undefined;
     var scratch: [128]u64 = undefined;
     var cells: [4]memory.Cell = undefined;
     var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "read", &mem);
     for (0..256) |c| for ([_]u8{ 10, 16, 36 }) |base| {
         const expected = std.fmt.charToDigit(@intCast(c), base) catch 255;
         try testing.expectEqual(expected, try graph.execute(&.{ c, base }, &frames, &scratch, .{ .blocks = 32 }, &mem));
