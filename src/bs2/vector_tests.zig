@@ -795,6 +795,28 @@ test "a comptime vector result can use a scalar runtime parameter" {
     , "main", 42);
 }
 
+test "indirect extended float vectors preserve signed zero and the last significand bit across calls" {
+    inline for (.{ f80, f128 }, .{ "0x1.0000000000000002p0", "0x1.0000000000000000000000000001p0" }) |F, next| {
+        const U = @Int(.unsigned, @bitSizeOf(F));
+        const zero: U = @bitCast(@as(F, -0.0));
+        const expected: U = @bitCast(@as(F, 1.0 + std.math.floatEps(F)));
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try tests.checkSource(&s, std.fmt.comptimePrint(
+            \\noinline fn read(comptime T: type, v: T) u8 {{
+            \\    const a: {1s} = @bitCast(v[0]);
+            \\    const b: {1s} = @bitCast(v[2]);
+            \\    if (a != 0x{2x}) return 1;
+            \\    if (b != 0x{4x}) return 2;
+            \\    return 42;
+            \\}}
+            \\fn forward(comptime T: type, v: T) u8 {{ return read(T, v); }}
+            \\fn known(comptime T: type, comptime x: T) u8 {{ return forward(T, x); }}
+            \\export fn start() u8 {{ return known(@Vector(3, {0s}), .{{ -0.0, 2.0, {3s} }}); }}
+        , .{ @typeName(F), @typeName(U), zero, next, expected }), "start", 42);
+    }
+}
+
 test "ordinary anytype vector lanes remain runtime arguments" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

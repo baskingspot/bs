@@ -1747,6 +1747,7 @@ pub const ArrayType = struct {
 pub const Result = union(enum) {
     scalar: Scalar,
     wide: Int,
+    extended: Inst.Ref,
     record: *const Record,
     optional_record: *const Record,
     array: FixedArray,
@@ -1857,6 +1858,7 @@ pub const Result = union(enum) {
         if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
         if (a == .scalar) return std.meta.eql(a.scalar, b.scalar);
         if (a == .wide) return a.wide == b.wide;
+        if (a == .extended) return a.extended == b.extended;
         if (a == .error_wide and a.error_wide.payload != b.error_wide.payload) return false;
         if (a == .array) return std.meta.eql(a.array, b.array);
         if (a.singlePayload()) |ty| if (!std.meta.eql(ty, b.singlePayload().?)) return false;
@@ -1888,7 +1890,7 @@ pub const Result = union(enum) {
         if (r == .record and r.record.fields.len == 0) return null;
         if (r.recordPayload()) |record| return record.layout;
         return switch (r) {
-            .wide => .{ .size = 8, .alignment = 8 }, // high word
+            .wide, .extended => .{ .size = 8, .alignment = 8 }, // high word
             .error_wide => .{ .size = 16, .alignment = 8 }, // status occupies the return register
             .error_single => .{ .size = 8, .alignment = 8 },
             .array => |a| a.layout(),
@@ -1911,7 +1913,7 @@ pub const Result = union(enum) {
             .scalar => |ty| ty.storage(),
             // Records and arrays return the caller's address, slices the borrowed pointer.
             // An absent optional returns zero without initializing the payload.
-            .wide, .record, .optional_record, .array, .slice, .optional_slice, .single, .optional_single, .descriptor_ptr, .optional_many, .optional_error => .qword,
+            .wide, .extended, .record, .optional_record, .array, .slice, .optional_slice, .single, .optional_single, .descriptor_ptr, .optional_many, .optional_error => .qword,
             // Only narrow payloads fit above the low status byte.
             .error_scalar => if (r.indirectLayout() != null) .byte else .qword,
         };
@@ -2238,6 +2240,10 @@ pub const ScalarArgument = struct { ty: Scalar, bits: ?u64 };
 pub const ExtendedFloat = union(enum) {
     binary80: f80,
     binary128: f128,
+
+    pub fn carrier(target: Inst.Ref) Int {
+        return Int.init(.unsigned, if (target == .f80_type) 80 else 128) catch unreachable;
+    }
 
     pub fn ref(x: ExtendedFloat) Inst.Ref {
         return if (x == .binary80) .f80_type else .f128_type;
@@ -3183,6 +3189,8 @@ pub const Signature = struct {
     nested_slices: std.bit_set.Static(max_parameters),
     writable_children: std.bit_set.Static(max_parameters),
     floats: ir.FloatAbi,
+    // Two integer slots carry the bits, never an integer source type.
+    extended: std.bit_set.Static(max_parameters),
     // Source positions, before erasure and multi-word expansion. scalars holds the lane.
     vector_lens: [max_parameters]u16,
     // A dependent value outside the scalar and SIMD ABIs travels by immutable
@@ -3211,6 +3219,7 @@ pub const Signature = struct {
             .nested_slices = .empty,
             .writable_children = .empty,
             .floats = .empty,
+            .extended = .empty,
             .vector_lens = @splat(0),
             .indirect = @splat(null),
             .count = @intCast(count),
@@ -3652,11 +3661,15 @@ pub const Signature = struct {
                 const source = sig.instance[param.ty.type_of];
                 if (source == .inferred_vector) break :blk try sig.vectorLane(index, source.inferred_vector);
             }
+            if (sig.constantFloatType(p, param.ty)) |ref| {
+                if (ref == .comptime_float_type or param.optional) return error.UnsupportedSignature;
+                break :blk sig.extendedParameter(index, ref);
+            }
             if (param.ty == .parameter) {
                 const ty = sig.instance[param.ty.parameter];
                 if (ty == .type_arg and switch (ty.type_arg) {
                     .layout_int => |int| int.bits() > 128,
-                    .vector => |v| v.len != 0 and (v.lane == .layout_int or v.lane.child().is(.bool_type)),
+                    .vector => |v| v.len != 0 and (v.lane == .layout_int or v.lane.child().is(.bool_type) or v.lane.child().extendedFloat()),
                     else => false,
                 }) {
                     sig.indirect[index] = @intCast(param.ty.parameter);
@@ -3708,6 +3721,11 @@ pub const Signature = struct {
     }
 
     pub fn specializeResult(sig: *Signature, p: *const Program, decl: Decl, spec: generic.Signature, resolver: anytype, context: ?Context) !void {
+        if (spec.wrapper == .plain) if (sig.constantFloatType(p, spec.result)) |ref| {
+            if (ref == .comptime_float_type) return error.UnsupportedSignature;
+            sig.result = .{ .extended = ref };
+            return;
+        };
         if (spec.result == .array) {
             const array = spec.result.array;
             const ty = try fixedArray(sig.instance, p, array);
@@ -3867,8 +3885,14 @@ pub const Signature = struct {
     }
 
     fn scalarParameter(sig: *const Signature, index: usize) !Scalar {
+        if (sig.extended.isSet(index)) return error.UnsupportedSignature;
         if (sig.passing[index] != .value or sig.callbacks.isSet(index) or sig.error_params.isSet(index) or sig.vector_lens[index] != 0 or sig.indirect[index] != null) return error.UnsupportedSignature;
         return sig.scalars[index];
+    }
+
+    fn extendedParameter(sig: *Signature, index: usize, ref: Inst.Ref) Scalar {
+        sig.extended.set(index);
+        return .{ .integer = ExtendedFloat.carrier(ref) };
     }
 
     pub fn parameter(sig: *const Signature, index: usize) Parameter {
@@ -3944,6 +3968,7 @@ pub const Signature = struct {
         if (!a.callbacks.eql(b.callbacks)) return false;
         if (!a.discarded.eql(b.discarded)) return false;
         if (!std.mem.eql(u16, &a.vector_lens, &b.vector_lens)) return false;
+        if (!a.extended.eql(b.extended)) return false;
         if (!std.mem.eql(?u8, &a.indirect, &b.indirect)) return false;
         if (a.floats.result != b.floats.result or !a.floats.args.eql(b.floats.args)) return false;
         for (0..a.count) |index| {
@@ -4354,6 +4379,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
     }
     if (decl.linkage == .normal and !info.inferred_error_set and !info.ret_ty_is_generic) {
         if (p.typeValue(result_ref).wordPair()) |int| return .{ .wide = int };
+        if (p.typeValue(result_ref).extendedFloat()) return .{ .extended = result_ref };
     }
     if (body.len >= 2 and decl.linkage == .normal and !info.inferred_error_set and !info.ret_ty_is_generic) {
         const last = body[body.len - 2];
@@ -4730,6 +4756,8 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             try p.element(ref)
         else if (passing.isSingle() or passing.isMutableSlice() or (decl.linkage == .@"export" and passing.isMany()))
             .{ .scalar = .{ .integer = try intType(ref) } }
+        else if (passing == .value and decl.linkage == .normal and p.typeValue(ref).extendedFloat())
+            .{ .scalar = sig.extendedParameter(index, ref) }
         else if (try p.parameterScalar(ref)) |scalar| blk: {
             if (passing != .value or (decl.linkage != .normal and scalar != .float)) return error.UnsupportedSignature;
             break :blk .{ .scalar = scalar };

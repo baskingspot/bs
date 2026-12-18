@@ -4951,10 +4951,12 @@ test "forwarded type arguments and unsupported generic work" {
         \\export fn start() u8 { return @intCast(bits(i5) + bits(u65) + bits(u128)); }
     , "start", 198);
     inline for (.{ "f80", "f128" }) |ty| {
-        try testing.expectError(error.UnsupportedSignature, session.compile(
-            "fn ignore(comptime T: type, _: T) u8 { return 1; } export fn start() u8 { return ignore(" ++ ty ++ ", 1.0); }",
+        try tests.checkSource(
+            &session,
+            "fn ignore(comptime T: type, _: T) u8 { return 1; } export fn start() u8 { return ignore(" ++ ty ++ ", 1.0) + ignore(" ++ ty ++ ", undefined); }",
             "start",
-        ));
+            2,
+        );
     }
     try checkRevisions(&.{.{ "fn f(x: anytype) @TypeOf(x) { return x; } export fn start() u8 { return f(3); }", 3, 1, 0 }});
     try testing.expectError(error.ArgumentOutOfRange, session.compile(id ++

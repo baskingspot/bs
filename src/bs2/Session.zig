@@ -329,7 +329,7 @@ const Snapshot = struct {
         queue.main = try root.program.mainParameter(main.decl);
         const result = if (queue.main) |m| m.result else (try root.program.function(main.decl, &.{})).signature.result;
         switch (result) {
-            .wide, .record, .optional_record, .array, .slice, .optional_slice, .single, .optional_single, .descriptor_ptr, .optional_many, .optional_error, .error_wide, .error_single, .error_slice, .error_record, .error_tagged => return error.UnsupportedEntry,
+            .wide, .extended, .record, .optional_record, .array, .slice, .optional_slice, .single, .optional_single, .descriptor_ptr, .optional_many, .optional_error, .error_wide, .error_single, .error_slice, .error_record, .error_tagged => return error.UnsupportedEntry,
             .never, .plain_void => {}, // Only void reaches startup again, with zero.
             .error_void => s.startup.result = .error_void,
             .scalar, .error_scalar => {

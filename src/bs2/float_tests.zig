@@ -2,6 +2,8 @@ const std = @import("std");
 const assert = std.debug.assert;
 const testing = std.testing;
 
+const memory = @import("memory");
+
 const numeric = @import("numeric_tests.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
@@ -135,6 +137,119 @@ fn checkFloatProgram(source: [:0]const u8) !void {
     defer testing.allocator.free(image);
     try tests.checkImage(&.{.{ .path = "root.zig", .bytes = source }}, "main", 42, image);
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "rounding an integer converted to f80 keeps the rounded value" {
+    try checkFloatProgram(
+        \\fn rounded(x: u128) u80 {
+        \\    const f: f80 = @floatFromInt(x);
+        \\    return @bitCast(@as(f80, @ceil(@floor(f))));
+        \\}
+        \\export fn main() u8 {
+        \\    if (rounded(0x1_0000000000000003) != 0x403f_8000000000000002) return 1;
+        \\    return 42;
+        \\}
+    );
+}
+
+test "runtime integer conversion preserves sticky bits, even ties and signed minima" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn ext(x: u128) u80 { return @bitCast(@as(f80, @floatFromInt(x))); }
+        \\fn quad(x: i128) f128 { return @floatFromInt(x); }
+        \\fn small(x: i31) f80 { return @floatFromInt(x); }
+        \\export fn main() u8 {
+        \\    if (small(-2) != -2.0 or small(0) != 0.0) return 1;
+        \\    if (ext(0x8000000000000000_8000000000000000) != 0x407e_8000000000000000) return 2;
+        \\    if (ext(0x8000000000000000_8000000000000001) != 0x407e_8000000000000001) return 3;
+        \\    if (ext(0x8000000000000001_8000000000000000) != 0x407e_8000000000000002) return 4;
+        \\    if (ext(0xffffffffffffffff_ffffffffffffffff) != 0x407f_8000000000000000) return 5;
+        \\    if (quad(-1 << 127) != -0x1p127 or quad((1 << 127) - 1) != 0x1p127) return 6;
+        \\    if (quad(-0x4000000000000000_0000000000002001) != -0x1.0000000000000000000000000001p126) return 7;
+        \\    var n: u200 = (1 << 190) + (1 << 77);
+        \\    _ = &n;
+        \\    if (@as(f128, @floatFromInt(n)) != 0x1p190) return 8;
+        \\    n = (1 << 190) + (1 << 77) + 1;
+        \\    if (@as(f128, @floatFromInt(n)) != 0x1.0000000000000000000000000001p190) return 9;
+        \\    var m: i200 = -1 << 199;
+        \\    _ = &m;
+        \\    if (@as(f80, @floatFromInt(m)) != -0x1p199) return 10;
+        \\    if (@as(f64, @floatFromInt(m)) != -0x1p199) return 11;
+        \\    if (@as(u32, @bitCast(@as(f32, @floatFromInt(m)))) != 0xff800000) return 12;
+        \\    m = -65520;
+        \\    if (@as(u16, @bitCast(@as(f16, @floatFromInt(m)))) != 0xfc00) return 13;
+        \\    n = (1 << 190) + (1 << 137) + 1;
+        \\    if (@as(f64, @floatFromInt(n)) != 0x1.0000000000001p190) return 14;
+        \\    m = 0;
+        \\    if (@as(f128, @floatFromInt(m)) != 0.0) return 15;
+        \\    return 42;
+        \\}
+    , "main");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "private extended float calls keep both words through comparisons and integer casts" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\noinline fn identity(comptime T: type, x: T) T { return x; }
+        \\fn bits(x: f128) u128 { return @bitCast(x); }
+        \\fn check(x: f80, y: f128, z: f128, nan: f128) u8 {
+        \\    if (@as(u200, @intFromFloat(identity(f80, x))) != 0x8000000000000001) return 1;
+        \\    if (@as(i200, @intFromFloat(y)) != -0x10000000000000000000000000001) return 2;
+        \\    if (!(y < -0x1p112) or x <= 0x1p63 or z != 0.0) return 3;
+        \\    if (nan == nan or nan < z or z >= nan) return 4;
+        \\    if (bits(identity(f128, nan)) != 0x7fff400000000011_123456789abcdef0) return 5;
+        \\    return 42;
+        \\}
+        \\export fn main() u8 {
+        \\    return check(0x1.0000000000000002p63, -0x1.0000000000000000000000000001p112, -0.0, @bitCast(@as(u128, 0x7fff400000000011_123456789abcdef0)));
+        \\}
+    , "main");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+    try testing.expectError(error.UnsupportedExpression, s.begin("fn add(x: f128) f128 { return x + 1.0; } export fn main() u8 { return @intFromFloat(add(1.0)); }", "main"));
+}
+
+test "binary128 truncates before checking signed integer bounds" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn cast(x: f128) i8 { return @intFromFloat(x); }
+        \\export fn main() u8 { return @bitCast(cast(@bitCast(@as(u128, 0x7fff0000000000000000000000000001)))); }
+    ;
+    try s.begin(source, "main");
+    var arena = std.heap.ArenaAllocator.init(s.gpa);
+    defer arena.deinit();
+    const job = while (try s.next(arena.allocator())) |job| {
+        if (job.input.values[0].kind == .parameter) break job;
+    } else return error.MissingFunction;
+    const replay = try job.input.prepareReplay();
+    const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+    var cells: [128]memory.Cell = undefined;
+    for (0..521) |i| {
+        const n = @as(i16, @intCast(i)) - 260;
+        const input = @as(f128, @floatFromInt(n)) / 2;
+        const args: [2]u64 = @bitCast(input);
+        var mem = memory.Memory.init(&cells);
+        const result = replay.executeMemory(&args, &.{}, scratch, 16, &mem, &.{});
+        if (std.math.cast(i8, @divTrunc(n, 2))) |value| {
+            try testing.expectEqual(@as(u8, @bitCast(value)), try result);
+        } else try testing.expectError(error.OutOfRange, result);
+    }
+    for ([_]f128{ 0x1p191, std.math.inf(f128), @bitCast(@as(u128, 0x7fff0000000000000000000000000001)) }) |input| {
+        const args: [2]u64 = @bitCast(input);
+        var mem = memory.Memory.init(&cells);
+        try testing.expectError(error.Overflow, replay.executeMemory(&args, &.{}, scratch, 16, &mem, &.{}));
+    }
+    s.cancel();
+    if (tests.native) {
+        const trap = try s.compile(source, "main");
+        defer testing.allocator.free(trap);
+        try tests.execute(trap, .{ .signal = .ILL });
+    }
 }
 
 test "extended float locals preserve payloads and snapshot both words before assignment" {
