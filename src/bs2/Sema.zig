@@ -24880,15 +24880,14 @@ const PointerLayout = struct {
             error.UnsupportedExpression => if (child == ref) null else return err,
             else => return err,
         };
-        if (ns) |n| return payloadLayout(try recordStorage(s, n, if (child == ref) field else null, depth, reached), child != ref);
+        if (ns) |n| {
+            const payload = try recordStorage(s, n, if (child == ref) field else null, depth, reached);
+            return if (child == ref) payload else optionalStorage(payload, field);
+        }
         if (child != ref) {
             if (path.fields.len != 0 and try siblingDecl(p, scope, path) == null) {
                 const bound = try s.files.bind(.scalar, s.arena, file, path, reached, &origin);
-                if (try reflectedTag(s, bound)) |tag| {
-                    const layout = try payloadLayout(tag, true);
-                    if (field) |f| f.value = .{ .optional_storage = .{ .layout = layout, .presence = tag.size } };
-                    return layout;
-                }
+                if (try reflectedTag(s, bound)) |tag| return optionalStorage(tag, field);
             }
             // Only proven error sets use the reserved zero error code for null.
             const set = fieldErrors(s, p, scope, path, reached) catch |err| {
@@ -24939,6 +24938,12 @@ const PointerLayout = struct {
         }
         if (def.ref.toIndex() != null) return error.UnsupportedSignature;
         return storage(s, def.file, null, def.ref, field, depth, reached);
+    }
+
+    fn optionalStorage(payload: Layout, field: ?*Field) !Layout {
+        const layout = try payloadLayout(payload, true);
+        if (field) |f| f.value = .{ .optional_storage = .{ .layout = layout, .presence = payload.size } };
+        return layout;
     }
 
     fn recordStorage(s: *Sema, ns: Files.Namespace, field: ?*Field, depth: u32, reached: *std.ArrayList(Files.Namespace)) anyerror!Layout {

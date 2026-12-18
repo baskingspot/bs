@@ -5,6 +5,28 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an imported config snapshots a null optional record beside a scalar" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\export fn start() u8 { return api.run(.{ .size = 40 }, 2); }
+        },
+        .{ .path = "api.zig", .bytes =
+        \\const Config = struct {
+        \\    size: u8 = 1,
+        \\    handle: ?@import("handle.zig") = null,
+        \\};
+        \\pub fn run(config: Config, comptime extra: u8) u8 { return config.size + extra; }
+        },
+        .{ .path = "handle.zig", .bytes = "word: usize," },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[2].bytes = "word: usize, other: usize,";
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "nested record parameters preserve padded integers and their file defaults" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
