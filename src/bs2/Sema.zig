@@ -419,8 +419,8 @@ const Local = union(enum) {
 
     fn borrowedParameter(ty: Program.Parameter, param: Inst.Index, ptr: ir.Ref, result: Program.Result) Local {
         var value = borrowed(ty, param, ptr);
-        // Direct calls returning ?*T propagate a scalar argument's lifetime at the call site.
-        if (value == .pointer and result == .optional_single) value.pointer.local_storage = false;
+        // A pointer result takes the lifetime of its inputs at the call site.
+        if (value == .pointer and result.borrowsScalar()) value.pointer.local_storage = false;
         return value;
     }
 
@@ -6446,13 +6446,13 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     const query: LayoutQuery = .{ .sema = s, .file = s.file };
                     const len = try query.length(array.len, depth + 1);
                     const elem = try p.element(array.elem_type);
-                    const value = try s.borrowSource(cast.operand, elem, depth + 1);
-                    if (value != .sequence or s.knownInt(.typed(usize_type, value.sequence.len)) != len) return error.TypeMismatch;
-                    // A folded IR length alone doesn't make a runtime slice comptime-known.
-                    if (!value.sequence.array_ptr and s.evaluation.depth == 0) return error.TypeMismatch;
                     const sentinel = try query.sentinel(array, depth + 1);
-                    if (sentinel != null and value.sequence.exactSentinel(s) != sentinel) return error.TypeMismatch;
-                    const ptr = arrayAddress(value.sequence).sequence;
+                    const source = try s.arrayPointerSource(cast.operand, elem, sentinel, depth + 1);
+                    if (s.knownInt(.typed(usize_type, source.len)) != len) return error.TypeMismatch;
+                    // A folded IR length alone doesn't make a runtime slice comptime-known.
+                    if (!source.array_ptr and s.evaluation.depth == 0) return error.TypeMismatch;
+                    if (sentinel != null and source.exactSentinel(s) != sentinel) return error.TypeMismatch;
+                    const ptr = arrayAddress(source).sequence;
                     var seq = try s.coerceSequence(cast.operand, ptr, elem, if (ty.passing == .writable) .mutable_array else .const_array, null);
                     seq.sentinel = sentinel;
                     return .{ .sequence = seq };
@@ -7488,7 +7488,10 @@ fn cSingle(s: *Sema, ptr: Many) !Pointer {
 
 fn pointerValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Pointer {
     if (s.pointerLocal(ref)) |local| if (local.isC()) return s.cSingle(local.slice_ptr);
-    if (ref.toIndex()) |i| if (s.file.program.tag(i) == .field_ptr or s.file.program.tag(i) == .load) {
+    if (ref.toIndex()) |i| if (switch (s.file.program.tag(i)) {
+        .field_ptr, .load, .as_node, .call, .field_call, .builtin_call => true,
+        else => false,
+    }) {
         const address = try s.infer(ref, depth + 1, null);
         if (address.isC()) return s.cSingle(address.slice_ptr);
         if (address != .pointer) return error.TypeMismatch;
@@ -14836,7 +14839,7 @@ const CallArguments = struct {
                 },
                 .scalar => |child| {
                     const ptr = try s.pointerValue(arg, depth);
-                    if (sig.instance.len == 0 and sig.result == .optional_single) a.local.data = a.local.data or ptr.local_storage;
+                    if (sig.result.borrowsScalar()) a.local.data = a.local.data or ptr.local_storage;
                     a.inputs[slot] = (try ptr.coerceTo(child.integer, writable)).ptr;
                 },
                 .record, .incomplete => {
@@ -15937,9 +15940,30 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, elem: Program.Element, depth: u32) !Loc
         try s.infer(arg, depth, null)
     else
         try s.localAt(arg, depth) orelse return error.TypeMismatch;
-    if ((value == .slice_ptr or value == .optional_slice or value == .optional_single or value == .optional_many) and !address) return value;
+    if ((value == .pointer or value == .slice_ptr or value == .optional_slice or value == .optional_single or value == .optional_many) and !address) return value;
     if (value != .sequence or value.sequence.array != address) return error.TypeMismatch;
     return if (address) arrayAddress(value.sequence) else value;
+}
+
+fn arrayPointerSource(s: *Sema, arg: Inst.Ref, elem: Program.Element, sentinel: ?u64, depth: u32) !Sequence {
+    const single = if (elem == .scalar and elem.scalar == .integer) try s.scalarBorrow(arg, depth) else null;
+    const value: Local = if (single) |ptr| .{ .pointer = ptr } else try s.borrowSource(arg, elem, depth);
+    if (value == .sequence) return value.sequence;
+    if (value != .pointer) return error.TypeMismatch;
+    // Only a pointer-to-array destination permits *T to denote one element.
+    // Zig checks the length and element type here. A sentinel on the
+    // destination describes the same memory, never a new allocation.
+    const ptr = value.pointer;
+    return .{
+        .elem = .{ .scalar = .{ .integer = ptr.ty } },
+        .array = false,
+        .array_ptr = true,
+        .ptr = ptr.ptr,
+        .len = try s.coerce(.{ .literal = 1 }, usize_type),
+        .sentinel = sentinel,
+        .writer = if (ptr.writable) arg else .none,
+        .local_storage = ptr.local_storage,
+    };
 }
 
 fn alignmentBytes(elem: Program.Element, alignment: ?std.mem.Alignment) usize {
@@ -16162,6 +16186,7 @@ fn sequenceAs(s: *Sema, arg: Inst.Ref, elem: Program.Element, passing: pointer.P
         return s.coerceSequence(arg, value.sequence, elem, passing, alignment);
     };
     if (PointerCast.read(p, arg)) |cast| return (try cast.contextual(s, arg, elem, passing, alignment, depth)).sequence;
+    if (passing.isArray()) return s.coerceSequence(arg, try s.arrayPointerSource(arg, elem, null, depth), elem, passing, alignment);
     const aligned = if (passing.isSlice()) PointerCast.alignOperand(p, arg) else null;
     var value = try s.borrowSource(aligned orelse arg, elem, depth);
     if (value != .sequence) return error.TypeMismatch;

@@ -1419,9 +1419,13 @@ pub const Result = union(enum) {
     pub const OptionalSingle = struct { child: Element, writable: bool, is_c: bool };
     pub const Slice = struct { elem: Element, passing: pointer.Passing, alignment: ?std.mem.Alignment = null };
 
-    fn arrayPointer(ty: FixedArray, mode: generic.Array.Mode, set: ?ErrorSet) Result {
+    fn arrayPointer(ty: FixedArray, mode: generic.Array.Mode) Single {
         assert(mode != .value);
-        return .{ .error_single = .{ .payload = .{ .child = ty.elem.integer, .writable = mode == .writable, .array_len = ty.len }, .errors = set } };
+        return .{ .child = ty.elem.integer, .writable = mode == .writable, .array_len = ty.len };
+    }
+
+    pub fn borrowsScalar(r: Result) bool {
+        return r == .single or r == .error_single or r == .optional_single;
     }
 
     pub fn singlePayload(r: Result) ?Single {
@@ -2943,8 +2947,12 @@ pub const Signature = struct {
                 if (spec.wrapper != .plain) return error.UnsupportedSignature;
                 sig.result = .{ .array = ty };
             } else {
-                if (spec.wrapper != .fallible) return error.UnsupportedSignature;
-                sig.result = .arrayPointer(ty, array.mode, try p.errorSet(spec.error_set, resolver));
+                const ptr = Result.arrayPointer(ty, array.mode);
+                sig.result = switch (spec.wrapper) {
+                    .plain => .{ .single = ptr },
+                    .fallible => .{ .error_single = .{ .payload = ptr, .errors = try p.errorSet(spec.error_set, resolver) } },
+                    .optional => return error.UnsupportedSignature,
+                };
             }
             return;
         }
@@ -3492,10 +3500,12 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if (decl.linkage != .normal or info.inferred_error_set or info.ret_ty_is_generic or p.data(body[2]).un_node.operand != body[1].toRef()) return error.UnsupportedSignature;
         return .{ .optional_slice = try c.factory.capturedSlice(p, body[0], body[1].toRef()) };
     };
-    if (body.len >= 2 and p.tag(body[body.len - 2]) == .array_type) {
-        if (decl.linkage != .normal or info.inferred_error_set or info.ret_ty_is_generic) return error.UnsupportedSignature;
-        const array = try generic.fixedArray(p.zir, body[0 .. body.len - 1], try p.result(body), &.{}) orelse return error.UnsupportedSignature;
-        return .{ .array = try Signature.fixedArray(&.{}, p, array) };
+    if (body.len >= 2 and !info.inferred_error_set) {
+        if (try generic.fixedArray(p.zir, body[0 .. body.len - 1], try p.result(body), &.{})) |array| {
+            if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
+            const ty = try Signature.fixedArray(&.{}, p, array);
+            return if (array.mode == .value) .{ .array = ty } else .{ .single = Result.arrayPointer(ty, array.mode) };
+        }
     }
     if (!info.inferred_error_set and (body.len == 2 or body.len == 3)) {
         const last = body[body.len - 2];
@@ -3538,6 +3548,8 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
     } else if (if (info.inferred_error_set) null else try pointer.decode(&p.zir, result_ref)) |ptr| blk: {
         if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
         if (ptr.passing.isC()) break :blk .{ .slice = .{ .elem = .{ .scalar = .{ .integer = try intType(ptr.elem) } }, .passing = ptr.passing } };
+        if (ptr.passing == .writable or ptr.passing == .read_only)
+            break :blk .{ .single = .{ .child = try intType(ptr.elem), .writable = ptr.passing == .writable } };
         if (!ptr.passing.isSlice()) return error.UnsupportedSignature;
         if (nested and ptr.elem != body[0].toRef()) return error.UnsupportedSignature;
         const elem = if (try pointer.decode(&p.zir, ptr.elem)) |child| try Element.sliceType(child) else try p.element(ptr.elem);
@@ -3547,7 +3559,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         const set = try p.errorSet(ty.error_set, resolver);
         if (ty.array_body.len != 0) {
             const array = try generic.fixedArray(p.zir, ty.array_body, ty.payload, &.{}) orelse return error.UnsupportedSignature;
-            break :blk .arrayPointer(try Signature.fixedArray(&.{}, p, array), array.mode, set);
+            break :blk .{ .error_single = .{ .payload = Result.arrayPointer(try Signature.fixedArray(&.{}, p, array), array.mode), .errors = set } };
         }
         if (ty.payload == .void_type) break :blk .{ .error_void = set };
         if (ty.payload == .u128_type) break :blk .{ .error_wide = .{ .payload = try Int.init(.unsigned, 128), .errors = set } };

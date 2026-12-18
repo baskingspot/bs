@@ -110,6 +110,44 @@ test "typed pointer slots retain const, sentinel and storage lifetime" {
     , "start"));
 }
 
+test "single-item pointers borrow one array element without copying or changing permissions" {
+    const head =
+        \\fn increment(p: *[1]u16) void { p[0] += 11; }
+        \\fn view(p: *const u16) *const [1]u16 { return p; }
+        \\fn one(comptime T: type, p: *T) *[1]T { return p; }
+        \\export fn start() u16 {
+        \\    var x: u16 = 19;
+        \\    const p = &x;
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++
+        \\    increment(p);
+        \\    const a = @as(*[1]u16, &x);
+        \\    a[0] += 7;
+        \\    return x + view(p)[0];
+        \\}
+    , "start", 74);
+    try tests.checkSource(&s, head ++
+        \\    const a = one(u16, p);
+        \\    var data = [_]u16{ 11, 0 };
+        \\    const b = @as(*[1:0]u16, &data[0]);
+        \\    a[0] += b[0];
+        \\    return x + b[1];
+        \\}
+    , "start", 30);
+    inline for (.{ "*[0]u16", "*[2]u16", "*[1]i16", "*[1]u8", "[]u16" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.begin(head ++ "_ = @as(" ++ ty ++ ", p); return x; }", "start"));
+    }
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "_ = @as(*[1:0]u16, @as(*[1]u16, p)); return x; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const c: *const u16 = p; increment(c); return x; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn id(p: *u16) *u16 { return p; }
+        \\fn escape() *[1]u16 { var x: u16 = 1; const p = id(&x); return p; }
+        \\export fn start() u16 { return escape()[0]; }
+    , "start"));
+}
+
 test "integer array pointers retain address and length on slice return" {
     const source =
         \\fn view(comptime P: type, comptime n: usize, addr: usize) error{Full}![]u16 {
@@ -3029,7 +3067,7 @@ test "private pointers cannot write through const or escape a frame" {
     try testing.expectError(error.TypeMismatch, s.begin("fn f(p: *const u8) void { p.* = 9; }" ++ body, "start"));
     try testing.expectError(error.TypeMismatch, s.begin("fn f(p: *u8) void { const view: *const u8 = p; view.* += 1; }" ++ body, "start"));
     try testing.expectError(error.TypeMismatch, s.begin("fn f(p: *const u8) void { g(p); } fn g(p: *u8) void { p.* = 9; }" ++ body, "start"));
-    try testing.expectError(error.UnsupportedSignature, s.begin("fn f() *u8 { var x: u8 = 1; const ptr = &x; return ptr; } export fn start() u8 { _ = f(); return 0; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin("fn f() *u8 { var x: u8 = 1; const ptr = &x; return ptr; } export fn start() u8 { _ = f(); return 0; }", "start"));
 }
 
 test "extern calls borrow the same live object in a register and a stack slot" {

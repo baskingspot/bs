@@ -282,7 +282,7 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
         }
         break :result try typeBody(zir, func, body, params);
     };
-    if (result == .pointer or (result == .array and result.array.mode != .value and !info.inferred_error_set)) return error.UnsupportedSignature;
+    if (result == .pointer) return error.UnsupportedSignature;
     return .{
         .params = buf[0..params.len],
         .result = result,
