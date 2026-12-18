@@ -11,6 +11,62 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "select preserves each float's bits for every two-lane mask" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\fn probe(bits: u8, yes: u64, no: u64) u64 {
+        \\    const mask = @Vector(2, bool){ bits & 1 != 0, bits & 2 != 0 };
+        \\    const a: @Vector(2, f32) = @bitCast(yes);
+        \\    const b: @Vector(2, f32) = @bitCast(no);
+        \\    return @bitCast(@select(f32, mask, a, b));
+        \\}
+        \\export fn main() u64 { return probe(0, 1, 2); }
+    , "main");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    while (try s.next(arena.allocator())) |job| {
+        if (!std.mem.eql(u8, s.state.building.units.keys()[job.ticket.index], "root.zig:probe")) continue;
+        const replay = try job.input.prepareReplay();
+        const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+        const yes = 0x7fc12345_80000000;
+        const no = 0xff800000_00000001;
+        for ([_]u64{ no, 0xff800000_80000000, 0x7fc12345_00000001, yes }, 0..) |expected, bits| {
+            try testing.expectEqual(expected, try replay.execute(&.{ bits, yes, no }, &.{}, scratch, 16));
+        }
+        return;
+    }
+    return error.MissingProbe;
+}
+
+test "select chooses each lane after coercing both arms" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var mask = [3]bool{ false, true, false };
+        \\    _ = &mask;
+        \\    const a = @Vector(3, i8){ 1, -7, 3 };
+        \\    const b = [3]i16{ 300, 400, 500 };
+        \\    const v = @select(i16, mask, a, b);
+        \\    if (v[0] != 300 or v[1] != -7 or v[2] != 500) return 1;
+        \\    const x = @Vector(2, f64){ 1, -2 };
+        \\    const y = @Vector(2, f64){ -3, 4 };
+        \\    if (@select(f64, x < y, x, y)[1] != -2) return 2;
+        \\    const zeros = @select(u0, mask, undefined, undefined);
+        \\    comptime if (zeros[2] != 0) unreachable;
+        \\    var empty = @Vector(0, i32){};
+        \\    _ = &empty;
+        \\    const none = @select(i32, empty, empty, undefined);
+        \\    comptime if (@as(u0, @bitCast(none)) != 0) unreachable;
+        \\    return 0;
+        \\}
+    , "start", 0);
+    const prefix = "export fn start() u8 { const a = @Vector(2, u8){ 1, 2 }; return @select(u8, ";
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "a, a, a)[0]; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "@Vector(2, bool){ true, true }, a, [1]u8{ 0 })[0]; }", "start"));
+}
+
 test "record vector fields preserve alignment, snapshots and neighboring bytes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -2048,22 +2104,30 @@ test "comptime vector stores check each lane and invalidate a previous mask scan
         \\}
     ;
     try tests.checkSource(&s, prefix ++ "i" ++ suffix, "main", 0);
-    try testing.expectError(error.UnsupportedVectorValue, s.begin(prefix ++ "7 - i" ++ suffix, "main"));
+    try tests.checkSource(&s, prefix ++ "7 - i" ++ suffix, "main", 0);
     try testing.expectError(error.OutOfRange, s.begin(prefix ++ "i + 1" ++ suffix, "main"));
 }
 
-test "index reductions require ascending indices and a noncompeting broadcast" {
+test "select falls back to lane values for reordered indices and competing broadcasts" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const prefix =
-        \\export fn main() u8 {
-        \\    const v: @Vector(16, u8) = @splat(1);
-        \\    const lanes = @Vector(16, u8){ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+        \\fn probe(bytes: []const u8) u8 {
+        \\    const V = @Vector(8, u8);
+        \\    const mask = @as(V, bytes[0..8].*) == @as(V, @splat('x'));
+        \\    const lanes = V{ 0, 1, 2, 3, 4, 5,
     ;
-    const suffix = "); return @reduce(.Min, @select(u8, v == v, lanes, missing)); }";
-    try testing.expectError(error.UnsupportedVectorValue, s.begin(prefix ++ "15, 14 }; const missing: @Vector(16, u8) = @splat(255" ++ suffix, "main"));
-    try testing.expectError(error.UnsupportedVectorValue, s.begin(prefix ++ "14, 15 }; const missing: @Vector(16, u8) = @splat(14" ++ suffix, "main"));
-    try testing.expectError(error.UnsupportedVectorValue, s.begin(prefix ++ "14, 15 }; const missing: @Vector(16, u8) = @splat(1); return @reduce(.Max, @select(u8, v == v, lanes, missing)); }", "main"));
+    const suffix = "} export fn main() u8 { return probe(\".......x\"); }";
+    const min = "); return @reduce(.Min, @select(u8, mask, lanes, missing)); " ++ suffix;
+    try tests.checkSource(&s, prefix ++ "7, 6 }; const missing: V = @splat(255" ++ min, "main", 6);
+    try tests.checkSource(&s, prefix ++ "6, 7 }; const missing: V = @splat(6" ++ min, "main", 6);
+    try tests.checkSource(&s, prefix ++
+        \\6, 7 };
+        \\    const high: V = @splat(255);
+        \\    const selected = @select(u8, mask, lanes, high);
+        \\    if (selected[6] != 255 or selected[7] != 7) return 1;
+        \\    return @reduce(.Max, selected);
+    ++ suffix, "main", 255);
 }
 
 test "inline local methods compare byte snapshots and splats in lane order" {
