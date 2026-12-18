@@ -1348,6 +1348,24 @@ test "tuple type identity and layout follow edits to the declaration" {
     try tests.checkSource(&s, "const T = struct { u8, u64 };" ++ source, "main", 16);
 }
 
+test "concatenated type fields preserve the runtime field snapshot and address" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(t: anytype) u8 {
+        \\    if (t.len != 4 or t[0] != u8 or t[2] != noreturn or !t[3]) return 0;
+        \\    return t[1];
+        \\}
+        \\export fn main() u8 {
+        \\    var n: u8 = 42;
+        \\    const t = .{u8} ++ .{n} ++ .{ noreturn, true };
+        \\    if (&t.@"1" == &n) return 0;
+        \\    n = 7;
+        \\    return read(t);
+        \\}
+    , "main", 42);
+}
+
 test "tuple coercion widens runtime fields and retains comptime defaults" {
     var s = Session.init(gpa);
     defer s.deinit();

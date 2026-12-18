@@ -2945,11 +2945,13 @@ pub const TupleField = struct {
     pub const Constant = union(enum) {
         bits: Int.Literal,
         bytes: []const u8,
+        type_value: TypeValue,
 
         pub fn eql(a: Constant, b: Constant) bool {
             return switch (a) {
                 .bits => |bits| b == .bits and bits == b.bits,
                 .bytes => |bytes| b == .bytes and std.mem.eql(u8, bytes, b.bytes),
+                .type_value => |ty| b == .type_value and std.meta.eql(ty, b.type_value),
             };
         }
     };

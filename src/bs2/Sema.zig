@@ -29833,9 +29833,10 @@ fn storeFields(s: *Sema, fields: []const TupleField, values: []const Local, orde
     return t;
 }
 
-// A comptime_int keeps its mathematical value; other constants keep the
+// A comptime_int keeps its mathematical value; other numbers keep the
 // carrier bits of the coerced field (including the sign of floating zero).
 fn tupleConstant(s: *Sema, value: Local) !?TupleField.Constant {
+    if (value == .type_value) return .{ .type_value = value.type_value };
     if (value == .void_value) return .{ .bits = 0 };
     if (value == .sequence) return .{ .bytes = try s.knownBytes(value.sequence) };
     if (value == .integer and value.integer == .literal) return .{ .bits = value.integer.literal };
@@ -29884,6 +29885,7 @@ fn checkTupleField(s: *Sema, field: TupleField, value: Local) !void {
 
 fn tupleDefault(s: *Sema, field: TupleField) !Local {
     const fixed = field.fixed orelse return error.ArrayLengthMismatch;
+    if (fixed == .type_value) return .{ .type_value = fixed.type_value };
     if (fixed == .bytes) return s.comptimeBytes(fixed.bytes);
     if (field.ty.is(.void_type)) return .void_value;
     if (field.ty.is(.comptime_int_type)) return .{ .integer = .{ .literal = fixed.bits } };
@@ -29941,6 +29943,7 @@ fn inferredTupleFields(s: *Sema, elements: []const Local) !?[]const TupleField {
     const fields = try s.evaluation.scratch.alloc(TupleField, elements.len);
     for (elements, fields) |element, *field| {
         const ty: Program.TypeValue = switch (element) {
+            .type_value => .{ .ref = .type_type },
             .void_value => .{ .ref = .void_type },
             .sequence => |seq| {
                 if (!seq.constStringPointer()) return null;
@@ -30022,7 +30025,8 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, borrows_loca
             if (dep.kind != .string) return error.RuntimeArgument;
             dep.observed = .string_bytes;
         },
-        .type_value, .float_literal, .wide_int, .spill => {},
+        .type_value => needs_expansion = true,
+        .float_literal, .wide_int, .spill => {},
         else => {
             if (!is_comptime or literalNumber(element) != null) continue;
             _, const ref = try s.localWord(element);
