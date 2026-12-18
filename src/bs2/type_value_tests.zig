@@ -375,7 +375,8 @@ test "comptime integer results keep their precision and reject runtime work" {
     defer session.deinit();
     const shift = "fn power(comptime n: u8) comptime_int { return 1 << n; }\n";
     try testing.expectError(error.OutOfRange, session.begin(shift ++ "export fn start() u64 { return comptime power(64); }", "start"));
-    try testing.expectError(error.Overflow, session.begin(shift ++ "export fn start() u8 { return power(127); }", "start"));
+    try testing.expectError(error.OutOfRange, session.begin(shift ++ "export fn start() u8 { return power(127); }", "start"));
+    try testing.expectError(error.Overflow, session.begin(shift ++ "export fn start() u8 { return power(129); }", "start"));
     try testing.expectError(error.RuntimeArgument, session.begin(
         \\extern fn read() u8;
         \\fn value(comptime _: type) comptime_int { return read(); }

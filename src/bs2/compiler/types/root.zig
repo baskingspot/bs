@@ -227,11 +227,14 @@ pub const Int = enum(i18) {
         return Int.init(.unsigned, std.math.log2_int_ceil(u16, @max(1, t.bits()))) catch unreachable;
     }
 
-    pub fn fits(t: Int, value: i128) bool {
+    // A sign and one guard bit beyond u128 let 1 << 128 reach the range check.
+    pub const Literal = i130;
+
+    pub fn fits(t: Int, value: Literal) bool {
         if (value < 0 and t.signedness() == .unsigned) return false;
         // Complement negatives to count only the bits below the sign extension.
-        const payload: u128 = @intCast(if (value < 0) ~value else value);
-        return 128 - @clz(payload) + @intFromBool(t.signedness() == .signed) <= t.bits();
+        const payload = if (value < 0) ~value else value;
+        return @bitSizeOf(Literal) - @clz(payload) + @intFromBool(t.signedness() == .signed) <= t.bits();
     }
 
     /// True when every source value is representable without a runtime check.

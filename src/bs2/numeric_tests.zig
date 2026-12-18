@@ -340,6 +340,10 @@ test "padded integers cannot inherit overflow flags or external ABI from their c
     try tests.checkSource(&s, "fn f(x: i21) u32 { return @intCast(x); }" ++ call, "start", 1);
     try testing.expectError(error.NarrowingReturn, s.begin("fn f(x: u22) u21 { return x; }" ++ call, "start"));
     try testing.expectError(error.ArgumentOutOfRange, s.begin("fn f(x: u21) u32 { return x; } export fn start() u32 { return f(0x200000); }", "start"));
+    const dependent = "fn f(comptime n: usize, x: @Int(.unsigned, n * 7)) u64 { return x; } export fn start() u64 { return f(";
+    inline for (.{ "0, 1", "1, -1", "1, 128", "3, 0x200000", "9, 0x8000000000000000" }) |args| {
+        try testing.expectError(error.ArgumentOutOfRange, s.begin(dependent ++ args ++ "); }", "start"));
+    }
     const trap = try s.compile("fn f(x: u32) u21 { return @intCast(x); } export fn start() u32 { return f(0x200000); }", "start");
     defer testing.allocator.free(trap);
     if (tests.native) try tests.execute(trap, .{ .signal = .ILL });

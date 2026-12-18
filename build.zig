@@ -597,6 +597,18 @@ pub fn build(b: *std.Build) void {
             \\    }
             \\    if (alias[0] != 99 or alias[1+n] != 1+n) unreachable;
             \\}
+            \\fn checkLeb(comptime n: usize, x: @Int(.unsigned, n * 7)) !void {
+            \\    var bytes: [n]u8 = undefined;
+            \\    @import("std").leb.writeUnsignedFixed(n, &bytes, x);
+            \\    var decoded: u64 = 0;
+            \\    var i: usize = n;
+            \\    while (i != 0) {
+            \\        i -= 1;
+            \\        try expect((bytes[i] >= 128) == (i + 1 < n));
+            \\        decoded = decoded * 128 + bytes[i] % 128;
+            \\    }
+            \\    try expect(decoded == x);
+            \\}
             \\fn next(x: u8) u8 { return x + 1; }
             \\test "selected pass" {
             \\    comptime {
@@ -611,6 +623,10 @@ pub fn build(b: *std.Build) void {
             \\    const bytes = [_]u8{ 0xb6, 0x19, 0xa3, 0x52 };
             \\    try expect(mem.readPackedInt(i12, &bytes, 5, .little) == -1843);
             \\    try expect(mem.readPackedInt(i12, &bytes, 5, .big) == -742);
+            \\    try checkLeb(1, 127);
+            \\    try checkLeb(3, 0);
+            \\    try checkLeb(3, 624485);
+            \\    try checkLeb(9, 0x7fff_ffff_ffff_ffff);
             \\    const x = lib.leaf();
             \\    if (x != 40) return error.Wrong;
             \\    try expect(next(x) == 41);

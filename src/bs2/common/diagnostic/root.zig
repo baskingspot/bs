@@ -7,7 +7,7 @@ const Location = @import("source").Location;
 pub const LookupError = error{ PrivateFunction, UnknownFunction, UnknownNamespace, ExpectedNamespace, ExpectedFunction, MissingMember, NameTooDeep };
 
 pub const Reason = union(enum) {
-    out_of_range: struct { value: i128, bits: u8, signed: bool = false },
+    out_of_range: struct { value: i130, bits: u8, signed: bool = false },
     overflow: struct { bits: u16, signed: bool },
     untyped_bit_not,
     expected_fixed_integer,

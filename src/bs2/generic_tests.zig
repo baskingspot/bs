@@ -1356,6 +1356,76 @@ test "dependent comptime integers specialize by type and both values across edit
     });
 }
 
+test "dependent comptime arguments share instances with equivalent helper results" {
+    const calls =
+        \\noinline fn score(comptime T: type, comptime a: T, comptime b: T) u8 {
+        \\    if (@inComptime()) return 100;
+        \\    return if (a == b) 1 else 3;
+        \\}
+        \\fn bias(comptime n: comptime_int) u8 { return n + 5; }
+        \\export fn start() u8 {
+        \\    return score(bool, @inComptime(), false) + score(bool, true, false) +
+        \\        score(i3, -4, -4) + score(i3, number(), -4) +
+        \\        score(u64, 0xffffffffffffffff, 0) + score(u64, 0x7fffffffffffffff, 0) +
+        \\        bias(number()) + bias(-4);
+        \\}
+    ;
+    const same = "fn number() i8 { return if (@inComptime()) -4 else 0; }\n" ++ calls;
+    const changed = "fn number() i8 { return if (@inComptime()) -3 else 0; }\n" ++ calls;
+    try checkRevisions(&.{
+        .{ same, 16, 6, 0 },
+        .{ changed, 19, 8, 5 },
+        .{ same, 16, 6, 5 },
+    });
+}
+
+test "wide comptime integers retain high bits across helper edits and failed conversions" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const calls =
+        \\noinline fn rank(comptime T: type, comptime a: T, comptime b: T) u8 {
+        \\    if (a < b) return 1;
+        \\    return if (a == b) 2 else 3;
+        \\}
+        \\export fn start() u8 {
+        \\    return rank(i65, -1 << 64, 0) * 10 + rank(u65, 0, 0) +
+        \\        rank(u65, 1 << shift(), 1 << 64) + rank(u65, 18446744073709551616, 1 << 64);
+        \\}
+    ;
+    try tests.checkSource(&s, "fn shift() u8 { return 64; }\n" ++ calls, "start", 16);
+    try testing.expectEqual(4, s.committed.?.units.count());
+    try testing.expectError(error.ArgumentOutOfRange, s.begin("fn shift() u8 { return 65; }\n" ++ calls, "start"));
+    try tests.checkSource(&s, "fn shift() u8 { return 63; }\n" ++ calls, "start", 15);
+    try testing.expectEqual(5, s.committed.?.units.count());
+    try testing.expectEqual(3, s.committed.?.reused);
+}
+
+test "u128 comptime arguments distinguish the high bit and reuse equivalent literals" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const calls =
+        \\noinline fn high(comptime n: u128) u8 {
+        \\    if (n == 0xffffffffffffffffffffffffffffffff) return 4;
+        \\    return if (n >= 1 << 127) 2 else 1;
+        \\}
+        \\fn relay(comptime T: type, comptime n: T) u8 { return high(n); }
+        \\export fn start() u8 {
+        \\    return relay(u128, 1 << shift()) + relay(u128, 0x80000000000000000000000000000000) +
+        \\        high(0) + high(0xffffffffffffffffffffffffffffffff);
+        \\}
+    ;
+    try tests.checkSource(&s, "fn shift() u8 { return 127; }\n" ++ calls, "start", 9);
+    try testing.expectEqual(5, s.committed.?.units.count());
+    try testing.expectError(error.ArgumentOutOfRange, s.begin("fn shift() u8 { return 128; }\n" ++ calls, "start"));
+    try tests.checkSource(&s, "fn shift() u8 { return 126; }\n" ++ calls, "start", 8);
+    try testing.expectEqual(7, s.committed.?.units.count());
+    try testing.expectEqual(4, s.committed.?.reused);
+}
+
 test "dependent comptime integers check the logical range before padding" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -1368,7 +1438,7 @@ test "dependent comptime integers check the logical range before padding" {
         \\test { try check(
     ;
     const suffix = "); }";
-    inline for (.{ "i1, 0, 1", "i3, -5, 0", "i3, 0, 4", "u3, -1, 0", "u3, 0, 8" }) |args| {
+    inline for (.{ "i1, 0, 1", "i3, -5, 0", "i3, 0, 4", "u3, -1, 0", "u3, 0, 8", "u64, 0, 18446744073709551616" }) |args| {
         _ = try s.requestTests("root.zig", &.{});
         try testing.expectError(error.ArgumentOutOfRange, s.supply(prefix ++ args ++ suffix));
     }

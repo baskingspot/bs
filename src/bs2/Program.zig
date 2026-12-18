@@ -860,6 +860,7 @@ pub const Argument = union(enum) {
     target_cpu,
     type_arg: TypeValue,
     value_arg: struct { ty: Scalar, bits: u64 },
+    wide_int: WideInt,
     void_value,
     function: *const Callback,
     string: []const u8,
@@ -868,12 +869,14 @@ pub const Argument = union(enum) {
     inline_mask: ir.Ref,
     enum_arg: []const u8,
     tuple: []const Field,
-    literal: i128,
+    literal: Int.Literal,
     inferred: Scalar,
     inferred_record: *const Record,
     inferred_slice: struct { elem: Int, writable: bool },
 
-    pub const Field = union(enum) { literal: i128, runtime: Scalar };
+    // Keep the declared type and mathematical value without an IR carrier.
+    pub const WideInt = struct { ty: Int, number: Int.Literal };
+    pub const Field = union(enum) { literal: Int.Literal, runtime: Scalar };
     // A factory identifies its returned method by the outer declaration
     // and its type argument. Re-read the member from this revision's ZIR.
     pub const Callback = struct { file: []const u8, name: []const u8, factory_type: ?TypeValue = null };
@@ -1156,7 +1159,7 @@ fn resolveType(p: *const Program, ty: generic.Type, sig: *const Signature) !Scal
         },
         .parameter => |i| if (args[i] == .type_arg) args[i].type_arg.scalar() else error.UnsupportedSignature,
         .type_of => |i| switch (args[i]) {
-            .target_cpu, .type_arg, .literal, .string, .options, .inline_tuple, .inline_mask, .enum_arg, .tuple, .void_value, .function, .inferred_record => error.UnsupportedSignature,
+            .target_cpu, .type_arg, .literal, .wide_int, .string, .options, .inline_tuple, .inline_mask, .enum_arg, .tuple, .void_value, .function, .inferred_record => error.UnsupportedSignature,
             else => if (sig.passing[i] == .value and !sig.error_params.isSet(i)) sig.scalars[i] else error.UnsupportedSignature,
         },
         .peers => |query| blk: {
@@ -1327,10 +1330,25 @@ pub const Signature = struct {
         return .{ .integer = .usize };
     }
 
+    pub fn wideInt(sig: *const Signature, p: *const Program, param: generic.Parameter) ?Int {
+        if (!param.is_comptime) return null;
+        const ty = switch (param.ty) {
+            .ref => |ref| p.typeValue(ref),
+            .parameter => |i| if (sig.instance[i] == .type_arg) sig.instance[i].type_arg else return null,
+            else => return null,
+        };
+        if (ty != .layout_int or ty.layout_int.bits() > 128) return null;
+        return ty.layout_int;
+    }
+
     // Resolve from left to right, both while emitting arguments and when
     // replaying their saved type choices against a new declaration.
     pub fn specialize(sig: *Signature, p: *const Program, param: generic.Parameter, index: usize, slots: usize, resolver: anytype) !void {
         const arg = sig.instance[index];
+        if (arg == .wide_int) {
+            if (sig.wideInt(p, param) != arg.wide_int.ty) return error.UnsupportedSignature;
+            return;
+        }
         if (arg == .enum_arg) {
             // Named enums are resolved and observed when binding the instance.
             if (namedComptime(p, param)) return;
@@ -1490,7 +1508,7 @@ pub const Signature = struct {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
             .fixed, .inferred, .inferred_slice, .inferred_record => true,
-            .target_cpu, .type_arg, .literal, .value_arg, .string, .options, .inline_tuple, .inline_mask, .enum_arg, .tuple, .void_value, .function => false,
+            .target_cpu, .type_arg, .literal, .value_arg, .wide_int, .string, .options, .inline_tuple, .inline_mask, .enum_arg, .tuple, .void_value, .function => false,
         };
     }
 
