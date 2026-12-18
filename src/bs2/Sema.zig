@@ -108,6 +108,7 @@ const Local = union(enum) {
     comptime_record: *ComptimeRecord,
     options: []const Program.Option,
     optional_bytes: ?[]const u8,
+    process: struct { field: enum { minimal, args, vector }, ptr: ir.Ref, len: ir.Ref },
     sequence: Sequence,
     tuple: []const Local,
 
@@ -843,17 +844,30 @@ pub fn replay(s: *Sema, previous: []const Dependency, scalars: []const ScalarRea
     return false;
 }
 
+fn beginFunction(s: *Sema) void {
+    const p = &s.file.program;
+    const node = s.caller.decl.src_node;
+    s.baseline = p.tree.nodeData(node).node_and_node[0];
+    s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(node))).?;
+}
+
+pub fn analyzeMain(s: *Sema, main: Program.Main) !ir.Function {
+    s.beginFunction();
+    try s.locals.put(s.arena, main.param.toRef(), .{ .process = .{
+        .field = .minimal,
+        .ptr = try s.parameter(.qword),
+        .len = try s.parameter(.qword),
+    } });
+    return s.functionBody(main.body, main.result);
+}
+
 pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     const p = &s.file.program;
     const decl = s.caller.decl;
     const inline_body = if (known != null) p.inlineBody(decl) else null;
     var named: NamedParams = .{ .sema = s, .file = s.file };
     const info = try p.resolveFunction(decl, s.caller.instance, inline_body, &named);
-    const node = decl.src_node;
-    s.baseline = p.tree.nodeData(node).node_and_node[0];
-    var buf: [2]Ast.Node.Index = undefined;
-    const statements = p.tree.blockStatements(&buf, p.tree.nodeData(node).node_and_node[1]) orelse return error.UnsupportedBody;
-    s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(node))).?;
+    s.beginFunction();
     var tuples: [ir.max_arguments][]Local = undefined;
     for (info.params, 0..) |param, index| {
         if (s.caller.instance.len != 0 and s.caller.instance[index] == .tuple) {
@@ -907,13 +921,22 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     }
     try s.bindInstance(info.params, &info.signature, &tuples);
     try s.borrowParameters(info.params);
+    return s.functionBody(info.body, result);
+}
+
+fn functionBody(s: *Sema, body: []const Inst.Index, result: Program.Result) !ir.Function {
+    const p = &s.file.program;
+    const decl = s.caller.decl;
+    const node = decl.src_node;
+    var buf: [2]Ast.Node.Index = undefined;
+    const statements = p.tree.blockStatements(&buf, p.tree.nodeData(node).node_and_node[1]) orelse return error.UnsupportedBody;
 
     // Callers replay the signature, but even a leaf must recheck its
     // return statements when a separately declared set changes.
     if (result.errors()) |set| {
         if (set.owner) |index| try s.reads.append(s.arena, .declSource(p, index));
     }
-    var input = s.lowerBody(statements, info.body, result) catch |err| return switch (err) {
+    var input = s.lowerBody(statements, body, result) catch |err| return switch (err) {
         error.UnsupportedTest => error.UnsupportedBody,
         else => err,
     };
@@ -2297,6 +2320,13 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             break :blk local;
         },
         .optional_payload_safe, .optional_payload_unsafe => try s.infer(base, depth + 1, null),
+        .field_ptr => blk: {
+            if (depth >= 64) return error.ExpressionTooDeep;
+            const field = p.zir.extraData(Inst.Field, p.data(inst).pl_node.payload_index).data;
+            const obj = try s.localAt(field.lhs, depth + 1) orelse return null;
+            if (obj != .process) return null;
+            break :blk try processField(obj, p.zir.nullTerminatedString(field.field_name_start));
+        },
         .str, .embed_file => try s.stringLocal(inst),
         .decl_val, .decl_ref => try s.dataLocal(try s.bindData(try p.declName(base), s.next_order) orelse return null),
         .elem_ptr_node, .slice_start, .slice_end, .slice_length => try s.lowerSubscript(inst, depth),
@@ -2603,8 +2633,12 @@ fn storeScalar(s: *Sema, ptr: ir.Ref, offset: u32, ty: Program.Scalar, operand: 
 }
 
 fn elementPtr(s: *Sema, seq: Sequence, index: ir.Ref) !ir.Ref {
-    const offset = try s.binary(.mul, usize_type, Operand.typed(usize_type, index), .{ .literal = seq.elem.layout().size });
-    return (try s.binary(.add, usize_type, Operand.typed(usize_type, seq.ptr), offset)).value.ref;
+    return s.indexPtr(seq.ptr, index, seq.elem.layout().size);
+}
+
+fn indexPtr(s: *Sema, ptr: ir.Ref, index: ir.Ref, size: u64) !ir.Ref {
+    const offset = try s.binary(.mul, usize_type, Operand.typed(usize_type, index), .{ .literal = size });
+    return (try s.binary(.add, usize_type, Operand.typed(usize_type, ptr), offset)).value.ref;
 }
 
 fn borrowElement(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) !Pointer {
@@ -2707,6 +2741,18 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         const index = s.knownInt(try s.expression(start_ref, depth + 1, usize_type)) orelse return error.RuntimeArgument;
         if (index < 0 or index >= base.tuple.len) return error.IndexOutOfBounds;
         return base.tuple[@intCast(index)];
+    }
+    if (base == .process and base.process.field == .vector and (op == .elem_ptr_load or op == .elem_ptr_node)) {
+        const index = try s.coerce(try s.expression(start_ref, depth + 1, usize_type), usize_type);
+        try s.checkBound(index, .lt, base.process.len);
+        const slot = try s.indexPtr(base.process.ptr, index, 8);
+        const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = slot, .offset = 0 } } });
+        return .{ .slice_ptr = .{ .ptr = ptr, .elem = .{ .scalar = .{ .integer = byte } }, .writable = false } };
+    }
+    if (base == .slice_ptr and base.slice_ptr.elem == .scalar and op == .elem_ptr_load) {
+        const index = try s.coerce(try s.expression(start_ref, depth + 1, usize_type), usize_type);
+        const ptr = try s.indexPtr(base.slice_ptr.ptr, index, base.slice_ptr.elem.layout().size);
+        return s.loadScalar(ptr, base.slice_ptr.elem.scalar);
     }
     if (base != .sequence) return error.TypeMismatch;
     const seq = base.sequence;
@@ -5246,6 +5292,16 @@ fn infoOwner(s: *Sema, ref: Inst.Ref) !?Int {
     return if (value == .int_info) value.int_info else null;
 }
 
+fn processField(obj: Local, name: []const u8) !Local {
+    var value = obj.process;
+    value.field = switch (value.field) {
+        .minimal => if (std.mem.eql(u8, name, "args")) .args else return error.UnsupportedExpression,
+        .args => if (std.mem.eql(u8, name, "vector")) .vector else return error.UnsupportedExpression,
+        .vector => if (std.mem.eql(u8, name, "len")) return .typed(.{ .integer = usize_type }, value.len) else return error.UnsupportedExpression,
+    };
+    return .{ .process = value };
+}
+
 fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     const p = &s.file.program;
     const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
@@ -5259,6 +5315,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     }
     if (try s.enumTarget(field.lhs)) |ty| return s.enumValue(i, ty, .{ .enum_literal = name });
     const obj = try s.localAt(field.lhs, depth + 1) orelse return s.rootLocal(i);
+    if (obj == .process) return processField(obj, name);
     if (obj == .tuple and std.mem.eql(u8, name, "len")) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.tuple.len, usize_type)));
     if (obj == .enum_type) return s.enumValue(i, obj.enum_type, .{ .enum_literal = name });
     if (obj == .sequence) {

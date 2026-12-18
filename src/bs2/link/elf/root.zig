@@ -15,22 +15,32 @@ const Data = @import("atom").Data;
 const TextReloc = @import("atom").TextReloc;
 const Dwarf = @import("dwarf").Dwarf;
 
-pub const Startup = enum {
-    status,
-    error_void,
-    error_status,
+pub const Startup = struct {
+    result: enum { status, error_void, error_status },
+    /// Pass Args.Vector in bs2 slice order (RDI pointer, RSI length).
+    /// The vector and strings borrow Linux's initial stack until process exit.
+    args: bool,
 
-    /// The initial call has a rel32 displacement at byte one.
+    pub const plain: Startup = .{ .result = .status, .args = false };
+    pub const with_args: Startup = .{ .result = .status, .args = true };
+
+    const argv = "\x48\x8d\x7c\x24\x08\x48\x8b\x34\x24"; // lea 8(%rsp),%rdi; mov (%rsp),%rsi
+
+    pub fn callOffset(mode: Startup) u32 {
+        return if (mode.args) argv.len + 1 else 1;
+    }
+
     pub fn bytes(mode: Startup) []const u8 {
-        const call = "\xe8\x00\x00\x00\x00";
+        const call = argv ++ "\xe8\x00\x00\x00\x00";
         const exit = "\xb8\x3c\x00\x00\x00\x0f\x05";
-        return switch (mode) {
+        const code: []const u8 = switch (mode.result) {
             .status => call ++ "\x0f\xb6\xf8" ++ exit, // movzbl %al, %edi
             // Every error, including the test runner's skip code, exits 1.
             .error_void => call ++ "\x31\xff\x84\xc0\x40\x0f\x95\xc7" ++ exit, // xor edi,edi; test al,al; setne dil
             // !u8 returns the status in AL and the successful payload in AH.
             .error_status => call ++ "\xbf\x01\x00\x00\x00\x84\xc0\x75\x03\x0f\xb6\xfc" ++ exit, // mov edi,1; test al,al; jnz +3; movzx edi,ah
         };
+        return if (mode.args) code else code[argv.len..];
     }
 };
 const base = 0x400000;
@@ -45,7 +55,7 @@ pub fn link(gpa: Allocator, atoms: []const Atom, entry: []const u8) ![]u8 {
 
 /// The caller owns the returned image. All inputs remain borrowed and symbolic.
 pub fn linkWithData(gpa: Allocator, atoms: []const Atom, data: []const Data, entry: []const u8) ![]u8 {
-    return linkExecutable(gpa, atoms, data, entry, .status);
+    return linkExecutable(gpa, atoms, data, entry, .plain);
 }
 
 pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, entry: []const u8, startup: Startup) ![]u8 {
@@ -183,7 +193,8 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     }), .little);
 
     try w.writeAll(start);
-    std.mem.writeInt(i32, image[text + 1 ..][0..4], entry_offset - @as(i32, @intCast(text + 5)), .little);
+    const displacement = text + startup.callOffset();
+    std.mem.writeInt(i32, image[displacement..][0..4], entry_offset - @as(i32, @intCast(displacement + 4)), .little);
     for (atoms) |atom| {
         const at = w.end;
         try w.writeAll(atom.code);
@@ -375,14 +386,21 @@ test "generated calls reach the named function in shuffled ELF layouts" {
         }
         var shuffled = atoms;
         random.shuffle(Atom, &shuffled);
-        const image = try link(testing.allocator, &shuffled, labels[0]);
+        const startup: Startup = if (layout % 2 != 0) .with_args else .plain;
+        const image = try linkExecutable(testing.allocator, &shuffled, &.{}, labels[0], startup);
         defer testing.allocator.free(image);
 
         // Walk the loaded instructions, without using linker offsets or call.offset.
         const h = std.mem.bytesAsValue(Elf.Ehdr, image[0..@sizeOf(Elf.Ehdr)]);
         const load = std.mem.bytesAsValue(Elf.Phdr, image[h.phoff..][0..@sizeOf(Elf.Phdr)]);
         const bytes = image[load.offset..][0..load.filesz];
-        var pc = h.entry - load.vaddr + Startup.status.bytes().len;
+        const entry = h.entry - load.vaddr;
+        var call_pc = entry;
+        if (startup.args) {
+            try testing.expectEqualSlices(u8, &.{ 0x48, 0x8d, 0x7c, 0x24, 8, 0x48, 0x8b, 0x34, 0x24 }, bytes[entry..][0..9]);
+            call_pc += 9;
+        }
+        var pc = call_pc + 15;
         var addresses: [labels.len]i64 = undefined;
         for (shuffled) |atom| {
             try testing.expectEqual(0xb0, bytes[pc]);
@@ -392,7 +410,7 @@ test "generated calls reach the named function in shuffled ELF layouts" {
             pc += atom.code.len;
         }
         try testing.expectEqual(bytes.len, pc);
-        try testing.expectEqual(addresses[0], try callDestination(bytes, h.entry - load.vaddr));
+        try testing.expectEqual(addresses[0], try callDestination(bytes, call_pc));
         for (addresses, atoms) |address, atom| {
             pc = @intCast(address + 2);
             for (atom.calls, 0..) |edge, j| {

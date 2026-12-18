@@ -1142,11 +1142,32 @@ pub fn resolveFunction(p: *const Program, decl: Decl, instance: []const Argument
         try sig.specializeResult(p, spec);
         return .{ .body = info.body, .params = params, .signature = sig };
     }
+    return p.parameters(decl, info, noalias_bits, resolver);
+}
+
+pub const Main = struct { param: Inst.Index, ty: Inst.Ref, result: Result, body: []const Inst.Index };
+
+// The startup caller can supply a value that ordinary calls cannot yet pass.
+pub fn mainParameter(p: *const Program, decl: Decl) !?Main {
+    if (p.tree.nodeTag(decl.src_node) != .fn_decl) return error.ExpectedFunction;
+    const func = (try p.result(decl.value_body.?)).toIndex() orelse return error.ExpectedFunction;
+    if (!generic.isRegular(p.zir, func)) return error.UnsupportedEntry;
+    const info = p.zir.getFnInfo(func);
+    if (info.total_params_len == 0) return null;
+    if (info.total_params_len != 1 or p.tag(func) == .func_fancy) return error.UnsupportedEntry;
+    const param = info.param_body[0];
+    if (p.tag(param) != .param) return error.UnsupportedEntry;
+    const ty = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
+    const body = p.zir.bodySlice(ty.end, ty.data.type.body_len);
+    return .{ .param = param, .ty = try p.result(body), .result = try p.functionResult(decl, info), .body = info.body };
+}
+
+fn functionResult(p: *const Program, decl: Decl, info: Zir.FnInfo) !Result {
     // AstGen emits a type instruction and a break for ?T and non-builtin integers.
     const body = info.ret_ty_body;
     const result_ref = if (body.len == 2 and try p.result(body) == body[0].toRef()) body[0].toRef() else info.ret_ty_ref;
     const plain = if (info.inferred_error_set) null else try p.privateResult(result_ref);
-    const result_type: Result = if (plain) |scalar| blk: {
+    return if (plain) |scalar| blk: {
         if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
         break :blk .{ .scalar = scalar };
     } else if (body.len == 2 and result_ref == body[0].toRef() and p.tag(body[0]) == .decl_val) blk: {
@@ -1164,7 +1185,13 @@ pub fn resolveFunction(p: *const Program, decl: Decl, instance: []const Argument
         .void_type => .plain_void,
         else => .{ .scalar = try Scalar.fromRef(info.ret_ty_ref) },
     };
-    var sig: Signature = .init(info.total_params_len, result_type, &.{});
+}
+
+fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolver: anytype) !Function {
+    const external = decl.linkage == .@"extern";
+    var noalias_bits = bits;
+    const params = info.param_body[0..info.total_params_len];
+    var sig: Signature = .init(info.total_params_len, try p.functionResult(decl, info), &.{});
     if (external and sig.result == .scalar and sig.result.scalar != .integer) return error.UnsupportedSignature;
     var slots: usize = 0;
     for (params, 0..) |param, index| {

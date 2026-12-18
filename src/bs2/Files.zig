@@ -423,6 +423,35 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, alias }, scratch:
     return error.NameTooDeep;
 }
 
+/// Compare the actual struct declaration with the one Zig startup uses.
+/// Rebind on each discovery, including when only an imported alias changed.
+pub fn checkMinimal(files: *Files, scratch: Allocator, ref: Inst.Ref, reached: *std.ArrayList(Namespace)) !void {
+    const root_file = files.by_path.values()[0];
+    var file: *const File = root_file;
+    var fields: [names.max_fields][]const u8 = undefined;
+    var path = names.read(&file.program.zir, ref, null, &fields) catch return error.UnsupportedEntry;
+    var origin: Origin = .empty;
+    for (0..64) |_| {
+        const actual = try files.bind(.scalar, scratch, file, path, reached, &origin);
+        file = actual.file;
+        const decl = actual.decl;
+        if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.UnsupportedEntry;
+        const body = decl.value_body orelse return error.UnsupportedEntry;
+        const value = try file.program.result(body);
+        if (namespace.structIndex(&file.program.zir, value) != null) {
+            if (import_path.stdRelative(file.path) == null) return error.UnsupportedEntry;
+            const expected = try files.bind(.scalar, scratch, root_file, .{
+                .start = .{ .import = "std" },
+                .fields = &.{ "process", "Init", "Minimal" },
+            }, reached, &origin);
+            if (file != expected.file or decl.src_node != expected.decl.src_node) return error.UnsupportedEntry;
+            return;
+        }
+        path = names.read(&file.program.zir, value, null, &fields) catch return error.UnsupportedEntry;
+    }
+    return error.NameTooDeep;
+}
+
 fn specialModule(name: []const u8) bool {
     return std.mem.eql(u8, name, "builtin") or std.mem.eql(u8, name, "std") or std.mem.eql(u8, name, "root");
 }

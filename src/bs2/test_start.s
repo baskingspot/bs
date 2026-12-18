@@ -1,24 +1,24 @@
 # Called once by the ELF entry stub, which only uses the returned AL.
 # No external relocations: test_start.zig appends frames and rel32 jumps.
 .text
-    lea 24(%rsp), %rdi             # skip return address, argc, argv[0]
+    mov $1, %ecx                   # skip argv[0] in the borrowed slice (rdi, rsi)
     sub $40, %rsp                  # aligned calls; result and request scratch
     lea .Lmetadata(%rip), %r12
     mov 4(%r12), %r13d
     add $8, %r13                   # complete metadata frame length
     lea (%r12,%r13), %r14          # jump table
 .Larg:
-    mov (%rdi), %rsi
-    test %rsi, %rsi
-    jz .Lstandalone
-    add $8, %rdi
+    cmp %rsi, %rcx
+    jae .Lstandalone
+    mov (%rdi,%rcx,8), %r8
+    inc %rcx
     lea .Llisten(%rip), %rdx
 .Lcompare:
     mov (%rdx), %al
-    cmp (%rsi), %al
+    cmp (%r8), %al
     jne .Larg
     inc %rdx
-    inc %rsi
+    inc %r8
     test %al, %al
     jne .Lcompare
 

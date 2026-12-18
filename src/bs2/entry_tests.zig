@@ -3,6 +3,7 @@ const assert = std.debug.assert;
 const testing = std.testing;
 const gpa = testing.allocator;
 
+const memory = @import("memory");
 const objects = @import("objects");
 
 const Session = @import("Session.zig");
@@ -13,6 +14,65 @@ fn executable(s: *Session, source: [:0]const u8) ![]u8 {
     try testing.expectEqual(null, try s.supply(source));
     try s.generate();
     return s.finish();
+}
+
+fn supplyMain(s: *Session, source: [:0]const u8, alias: [:0]const u8) !void {
+    _ = try s.requestMain("tool.zig");
+    try testing.expectEqualStrings("std:std.zig", (try s.supply(source)).?);
+    try testing.expectEqualStrings("std:platform.zig", (try s.supply("pub const process = @import(\"platform.zig\");")).?);
+    try testing.expectEqual(null, try s.supply(alias));
+}
+
+test "main follows the Minimal declaration through aliases and rechecks it before reuse" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Context = @import("std").process.Selected;
+        \\pub fn main(ctx: Context) u8 { return @intCast(ctx.args.vector.len); }
+    ;
+    const types =
+        \\pub const Init = struct { pub const Minimal = struct {}; };
+        \\pub const Other = struct { pub const Minimal = struct {}; };
+        \\pub const Selected =
+    ;
+    try supplyMain(&s, source, types ++ " Init.Minimal;");
+    var worker = std.heap.ArenaAllocator.init(gpa);
+    defer worker.deinit();
+    const job = (try s.next(worker.allocator())).?;
+    var scratch: [32]u64 = undefined;
+    for ([_]u64{ 0, 1, 19, 255 }) |argc| {
+        try testing.expectEqual(argc, try job.input.execute(&.{ 0x1000, argc }, &.{}, &scratch, 8));
+    }
+    try testing.expectError(error.OutOfRange, job.input.execute(&.{ 0x1000, 256 }, &.{}, &scratch, 8));
+    try testing.expect(try s.accept(try job.run()));
+    const image = try s.finish();
+    defer gpa.free(image);
+    try testing.expectError(error.UnsupportedEntry, supplyMain(&s, source, types ++ " Other.Minimal;"));
+    try testing.expectError(error.UnsupportedEntry, executable(&s,
+        \\const Init = struct { pub const Minimal = struct {}; };
+        \\pub fn main(_: Init.Minimal) void {}
+    ));
+}
+
+test "argv checks the pointer index before reading a sentinel-terminated argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try supplyMain(&s,
+        \\pub fn main(input: @import("std").process.Init.Minimal) u8 {
+        \\    const argv = input.args.vector;
+        \\    return argv[1][1];
+        \\}
+    , "pub const Init = struct { pub const Minimal = struct {}; };");
+    var worker = std.heap.ArenaAllocator.init(gpa);
+    defer worker.deinit();
+    const job = (try s.next(worker.allocator())).?;
+    var scratch: [64]u64 = undefined;
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const argv = try mem.alloc(16, 8);
+    try mem.store(argv + 8, 8, try mem.input("az\x00", 1));
+    try testing.expectEqual('z', try job.input.executeMemory(&.{ argv, 2 }, &.{}, &scratch, 16, &mem, &.{}));
+    try testing.expectError(error.OutOfBounds, job.input.executeMemory(&.{ argv, 1 }, &.{}, &scratch, 16, &mem, &.{}));
 }
 
 test "main edits change startup without changing the status of other entries" {

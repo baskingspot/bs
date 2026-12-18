@@ -53,7 +53,7 @@ test "ELF runner reports every status in order and distinguishes test and write 
     }) |case| {
         const tests = try a.alloc(Test, case[0].len);
         for (tests, case[0]) |*t, name| t.* = .{ .name = name, .decl = .main_struct_inst, .file_index = 0, .container = .main_struct_inst };
-        const image = try elf.link(a, &.{
+        const image = try elf.linkExecutable(a, &.{
             try make(a, "t.zig", tests, case[0]),
             // Return (rsp & 15) ^ 8: zero only on a SysV-aligned call.
             .{ .name = "pass", .code = "\x89\xe0\x24\x0f\x34\x08\xc3", .calls = &.{}, .file = "t.zig", .line = 1 },
@@ -62,7 +62,7 @@ test "ELF runner reports every status in order and distinguishes test and write 
             // close(1); ret
             .{ .name = "close", .code = "\x6a\x03\x58\x6a\x01\x5f\x0f\x05\xc3", .calls = &.{}, .file = "t.zig", .line = 4 },
             .{ .name = "skip", .code = "\xb0\x02\xc3", .calls = &.{}, .file = "t.zig", .line = 5 },
-        }, ":tests");
+        }, &.{}, ":tests", .with_args);
         try tmp.dir.writeFile(testing.io, .{ .sub_path = "app", .data = image, .flags = .{ .permissions = .executable_file } });
         const result = try std.process.run(a, testing.io, .{ .argv = &.{"./app"}, .cwd = .{ .dir = tmp.dir } });
         try testing.expectEqualStrings(case[1], result.stdout);
@@ -82,11 +82,11 @@ test "listen accepts run before metadata and after failure, rejects incomplete o
         .{ .name = "ok", .decl = .main_struct_inst, .file_index = 0, .container = .main_struct_inst },
         .{ .name = "bad", .decl = .main_struct_inst, .file_index = 0, .container = .main_struct_inst },
     };
-    const image = try elf.link(a, &.{
+    const image = try elf.linkExecutable(a, &.{
         try make(a, "t.zig", &tests, &.{ "a", "b" }),
         .{ .name = "a", .code = "\x31\xc0\xc3", .calls = &.{}, .file = "t.zig", .line = 1 },
         .{ .name = "b", .code = "\xb0\x01\xc3", .calls = &.{}, .file = "t.zig", .line = 2 },
-    }, ":tests");
+    }, &.{}, ":tests", .with_args);
     try tmp.dir.writeFile(io, .{ .sub_path = "app", .data = image, .flags = .{ .permissions = .executable_file } });
     const run = protocol.run_test;
     const one = "\x01\x00\x00\x00".*;
@@ -105,7 +105,7 @@ test "listen accepts run before metadata and after failure, rejects incomplete o
         const out = try tmp.dir.createFile(io, "out", .{});
         defer out.close(io);
         var child = try std.process.spawn(io, .{
-            .argv = &.{ "./app", "--listen=-" },
+            .argv = &.{ "./app", "", "--listen=-x", "--listen=-" },
             .cwd = .{ .dir = tmp.dir },
             .stdin = .{ .file = in },
             .stdout = .{ .file = out },

@@ -102,7 +102,7 @@ const Snapshot = struct {
     data: std.array_hash_map.String(Data) = .empty,
     output: enum { object, library, explicit, implicit },
     entry: ?[]const u8,
-    startup: elf.Startup = .status,
+    startup: elf.Startup = .plain,
     tests: ?[]const runner.Test = null,
     test_symbols: []const []const u8 = &.{},
     reused: usize = 0,
@@ -117,6 +117,7 @@ const Snapshot = struct {
     const Queue = struct {
         scratch: Allocator,
         selection: ?TestSelection,
+        main: ?Program.Main = null,
         work: std.array_hash_map.String(Work) = .empty,
         roots: std.ArrayList(usize) = .empty,
         ready_root: ?usize = null,
@@ -245,18 +246,19 @@ const Snapshot = struct {
         if (root.program.decls.get("_start")) |start| if (start.is_pub) return false;
         if (queue.work.contains("_start")) return error.DuplicateSymbol;
         try root.program.checkDecl(main.decl);
-        const signature = (try root.program.function(main.decl, &.{})).signature;
-        if (signature.count != 0) return error.UnsupportedEntry;
-        switch (signature.result) {
+        queue.main = try root.program.mainParameter(main.decl);
+        const result = if (queue.main) |m| m.result else (try root.program.function(main.decl, &.{})).signature.result;
+        switch (result) {
             .record, .slice => return error.UnsupportedEntry,
             .plain_void => {}, // Sema returns zero for void.
-            .error_void => s.startup = .error_void,
+            .error_void => s.startup.result = .error_void,
             .scalar, .error_scalar => {
-                const ty = if (signature.result == .scalar) signature.result.scalar else signature.result.error_scalar.payload;
+                const ty = if (result == .scalar) result.scalar else result.error_scalar.payload;
                 if (ty != .integer or ty.integer != ir.Width.byte.integer()) return error.UnsupportedEntry;
-                if (signature.result == .error_scalar) s.startup = .error_status;
+                if (result == .error_scalar) s.startup.result = .error_status;
             },
         }
+        s.startup.args = queue.main != null;
         s.entry = main.symbol;
         try queue.demand(main);
         return true;
@@ -265,6 +267,14 @@ const Snapshot = struct {
     fn prepare(s: *Snapshot, session: *Session, queue: *Queue, scratch: Allocator) !?Files.Need {
         const a = s.arena.allocator();
         var targets: std.ArrayList(Sema.Target) = .empty;
+        if (queue.main) |m| {
+            var reached: std.ArrayList(Files.Namespace) = .empty;
+            s.files.checkMinimal(scratch, m.ty, &reached) catch |err| {
+                if (err == error.MissingFile) return s.files.missing.?;
+                return err;
+            };
+            for (reached.items) |ns| try queue.reach(s, ns.file, ns.container, ns.name);
+        }
         while (true) {
             // A file check may reach more files, but never emits a unit.
             // Advance only after success so a missing file retries this check.
@@ -318,7 +328,7 @@ const Snapshot = struct {
             } else {
                 if (valid) sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
                 const lowered = (switch (work) {
-                    .function => sema.analyze(null),
+                    .function => if (queue.main != null and std.mem.eql(u8, key, s.entry.?)) sema.analyzeMain(queue.main.?) else sema.analyze(null),
                     .test_root => sema.analyzeTest(decl),
                 }) catch |err| {
                     if (err == error.MissingFile) {
@@ -510,6 +520,7 @@ pub fn requestSelectedTests(s: *Session, root: []const u8, selection: TestSelect
     const path = try s.request(root, ":tests");
     errdefer s.cancel();
     const d = &s.state.discovering;
+    d.snapshot.startup = .with_args;
     d.selection = selection;
     if (selection == .filters) {
         const arena = d.snapshot.pending.allocator();
@@ -711,7 +722,7 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
     if (attempt.tests) |tests| atoms[count] = try test_start.make(scratch.allocator(), attempt.files.by_path.keys()[0], tests, attempt.test_symbols);
     var call: [1]TextReloc = undefined;
     if (object_start) {
-        call[0] = .call(attempt.entry.?, 1);
+        call[0] = .call(attempt.entry.?, attempt.startup.callOffset());
         atoms[count] = .{ .name = "_start", .file = attempt.files.by_path.keys()[0], .line = 1, .code = attempt.startup.bytes(), .calls = &call };
     }
     for (atoms[0..count], attempt.units.keys(), attempt.units.values()) |*atom, name, *u| {
