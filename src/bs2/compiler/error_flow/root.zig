@@ -455,7 +455,7 @@ pub fn optionalChild(zir: Zir, body: []const Inst.Index, child: Inst.Ref) error{
     };
     const leaf = ref.toIndex() orelse return if (prefix.len == 0) {} else error.UnsupportedSignature;
     switch (zir.instructions.items(.tag)[@backingInt(leaf)]) {
-        .extended => if (prefix.len != 1 or prefix[0] != leaf or !names.isThis(&zir, ref)) return error.UnsupportedSignature,
+        .extended => if (prefix.len != 1 or prefix[0] != leaf or (!names.isThis(&zir, ref) and zir.instructions.items(.data)[@backingInt(leaf)].extended.opcode != .closure_get)) return error.UnsupportedSignature,
         .int_type, .decl_val => if (prefix.len != 1 or prefix[0] != leaf) return error.UnsupportedSignature,
         .field_ptr_load => if ((try names.setPrefix(&zir, prefix, ref)).len != 0) return error.UnsupportedSignature,
         else => return error.UnsupportedSignature,

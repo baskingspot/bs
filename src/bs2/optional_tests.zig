@@ -9,6 +9,50 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional empty record capture follows the presence byte" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(clear: bool) u8 {
+        \\    const Empty = struct {
+        \\        fn read(_: *@This()) u8 { return 7; }
+        \\    };
+        \\    const Holder = struct { payload: ?Empty = .{} };
+        \\    var h: Holder = .{};
+        \\    if (h.payload == null) unreachable;
+        \\    if (clear) h.payload = null;
+        \\    if ((h.payload == null) != clear) unreachable;
+        \\    if (h.payload) |*p| return p.read();
+        \\    return 3;
+        \\}
+        \\export fn start() u8 { return check(true) * 10 + check(false); }
+    , "start", 37);
+}
+
+test "optional pointer preserves the identity of an empty record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Empty = struct {};
+        \\const Other = struct {};
+        \\export fn start() u8 {
+        \\    var e = Empty{};
+        \\    const absent: ?*Empty = null;
+        \\    if (absent != null) unreachable;
+    ;
+    try tests.checkSource(&s, source ++
+        \\    const present: ?*Empty = &e;
+        \\    if (present == null) unreachable;
+        \\    return 7;
+        \\}
+    , "start", 7);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++
+        \\    const wrong: ?*Other = &e;
+        \\    return @intFromBool(wrong != null);
+        \\}
+    , "start"));
+}
+
 test "cast result locations preserve the payload type through optional and error returns" {
     var s = Session.init(gpa);
     defer s.deinit();
