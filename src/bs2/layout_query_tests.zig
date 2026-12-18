@@ -993,6 +993,28 @@ test "scalar replay reevaluates record queries without a direct layout read" {
     }
 }
 
+test "comptime size assertions follow factory field layout edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const Job = struct { state: lib.Cell(u32), tag: u8 };
+        \\fn assert(ok: bool) void { if (!ok) unreachable; }
+        \\comptime { assert(@sizeOf(Job) == 8); }
+        \\export fn start() u8 { return @sizeOf(Job); }
+    ;
+    const cell = "pub fn Cell(comptime T: type) type { return extern struct { raw: T";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = cell ++ " }; }" },
+    };
+    try tests.checkFiles(&s, &files, "start", 8);
+    files[1].bytes = cell ++ ", extra: u32 }; }";
+    try testing.expectError(error.ReachedUnreachable, s.beginFiles(&files, "start"));
+    files[1].bytes = cell ++ " }; }";
+    try tests.checkFiles(&s, &files, "start", 8);
+}
+
 test "file checks and replay follow nested extern layouts without runtime records" {
     const body =
         \\const Outer = extern struct { tag: u8, flags: Flags, pairs: [2]Pair, tail: [1]u32 };

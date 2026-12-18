@@ -6131,7 +6131,10 @@ const LayoutQuery = struct {
         var fields = decl.iterateFields();
         while (fields.next()) |field| {
             const i = (try p.result(field.type_body)).toIndex() orelse continue;
-            if (p.tag(i) == .block or p.tag(i) == .switch_block or p.tag(i) == .typeof_builtin or p.tag(i) == .array_type_sentinel) return true;
+            switch (p.tag(i)) {
+                .block, .switch_block, .typeof_builtin, .array_type_sentinel, .field_call => return true,
+                else => {},
+            }
             if (alignedSlice(p, i)) return true;
             if (mode == .global) continue;
             if (p.tag(i) != .decl_val and p.tag(i) != .field_ptr_load) continue;
