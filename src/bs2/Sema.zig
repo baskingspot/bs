@@ -12161,7 +12161,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 const input = try s.bitCastInput(cast.rhs, depth + 1);
                 if (v.lane == .layout_int and (input == .vector_arg or input == .indirect_vector)) {
                     const src = if (input == .vector_arg) input.vector_arg.ty else input.indirect_vector.ty;
-                    if (src.len != v.len or src.lane != .layout_int or src.lane.layout_int.bits() != v.lane.layout_int.bits()) return error.InvalidBitCast;
+                    if (src.len != v.len or try src.lane.bits() != v.lane.layout_int.bits()) return error.InvalidBitCast;
                     if (input == .vector_arg) {
                         const lanes = try s.arena.alloc(Number, v.len);
                         for (lanes, input.vector_arg.lanes) |*out, n| out.* = try n.truncated(s.arena, v.lane.layout_int);
@@ -12172,7 +12172,8 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     const out = try IndirectVector.init(s, v);
                     for (0..v.len) |j| {
                         const lane = try input.indirect_vector.read(s, j);
-                        try out.write(s, j, .{ .wide = try s.reinterpretPair(lane.wide, v.lane.layout_int) });
+                        const bits = if (lane == .extended_pair) lane.extended_pair.bits else lane.wide;
+                        try out.write(s, j, .{ .wide = try s.reinterpretPair(bits, v.lane.layout_int) });
                     }
                     return .{ .indirect_vector = out };
                 }
@@ -31690,6 +31691,12 @@ const IndirectVector = struct {
 
 fn runtimeVector(s: *Sema, value: Local) !IndirectVector {
     if (value == .indirect_vector) return value.indirect_vector;
+    if (value == .wide_vector) {
+        const v = value.wide_vector;
+        const out = try IndirectVector.init(s, .{ .len = v.len, .lane = .{ .layout_int = v.lanes[0].ty } });
+        for (0..v.len) |j| try out.write(s, j, .{ .wide = v.lanes[if (v.lanes.len == 1) 0 else j] });
+        return out;
+    }
     if (value != .vector_arg) return error.TypeMismatch;
     const ty = value.vector_arg.ty;
     if (!ty.indirect()) return error.TypeMismatch;

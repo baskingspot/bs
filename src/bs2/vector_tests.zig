@@ -1285,6 +1285,28 @@ test "indirect extended float vectors preserve signed zero and the last signific
     }
 }
 
+test "bitcasting extended float vectors to signed lanes preserves negative zero" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn splat(comptime T: type, x: @typeInfo(T).vector.child) T { return @splat(x); }
+        \\fn signs(x: anytype) @Vector(3, bool) {
+        \\    const F = @typeInfo(@TypeOf(x)).vector.child;
+        \\    const I = @Vector(3, @Int(.signed, @typeInfo(F).float.bits));
+        \\    return @as(I, @bitCast(x)) < splat(I, 0);
+        \\}
+        \\fn check(comptime T: type, comptime a: T) bool {
+        \\    const m = signs(a);
+        \\    return m[0] and m[1] and !m[2];
+        \\}
+        \\export fn start() u8 {
+        \\    if (!check(@Vector(3, f80), .{ -0.0, -1.5, 0.0 })) return 1;
+        \\    if (!check(@Vector(3, f128), .{ -0.0, -1.5, 0.0 })) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "extended vector predicates preserve unordered lanes, signed zeros and adjacent values" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
