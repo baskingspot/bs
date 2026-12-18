@@ -41,6 +41,27 @@ pub fn discoverNamespace(
     owner: ?[]const u8,
     filters: []const []const u8,
 ) Allocator.Error![]const Test {
+    return discover(arena, zir, file_index, path, container, owner, filters, null);
+}
+
+pub fn discoverRoot(arena: Allocator, zir: *const Zir, path: []const u8, index: Zir.Inst.Index) ![]const Test {
+    const decls = zir.getStructDecl(.main_struct_inst).decls;
+    if (std.mem.findScalar(Zir.Inst.Index, decls, index) == null) return error.TestNotFound;
+    const tests = try discover(arena, zir, 0, path, .main_struct_inst, null, &.{}, index);
+    if (tests.len == 0) return error.TestNotFound;
+    return tests;
+}
+
+fn discover(
+    arena: Allocator,
+    zir: *const Zir,
+    file_index: usize,
+    path: []const u8,
+    container: Zir.Inst.Index,
+    owner: ?[]const u8,
+    filters: []const []const u8,
+    exact: ?Zir.Inst.Index,
+) Allocator.Error![]const Test {
     var namespace = path[0 .. path.len - Io.Dir.path.extension(path).len];
     if (std.mem.findAny(u8, namespace, "/\\") != null) {
         const dotted = try arena.dupe(u8, namespace);
@@ -62,6 +83,16 @@ pub fn discoverNamespace(
         }
     }
 
+    const target = if (exact) |i| zir.getDeclaration(i) else null;
+    // Renaming appends _0, then _1 and so on. Even indirect collisions
+    // preserve the prefix before the first _0: z_0 can push z onto z_0_1.
+    const prefix = if (target) |t| switch (t.kind) {
+        .@"test", .decltest => blk: {
+            const raw = zir.nullTerminatedString(t.name);
+            break :blk raw[0 .. std.mem.find(u8, raw, "_0") orelse raw.len];
+        },
+        else => "",
+    } else "";
     var selected: std.ArrayList(Test) = .empty;
     var unnamed: usize = 0;
     for (decls) |i| {
@@ -70,23 +101,30 @@ pub fn discoverNamespace(
             .unnamed_test => blk: {
                 const n = unnamed;
                 unnamed += 1;
+                if (exact != null and exact != i) continue;
                 break :blk try arena.print("{s}.test_{d}", .{ namespace, n });
             },
-            .@"test", .decltest => |kind| try arena.print("{s}.{s}.{s}", .{
-                namespace, @tagName(kind), zir.nullTerminatedString(decl.name),
-            }),
+            .@"test", .decltest => |kind| blk: {
+                const raw = zir.nullTerminatedString(decl.name);
+                if (target) |t| {
+                    if (kind != t.kind or !std.mem.startsWith(u8, raw, prefix)) continue;
+                }
+                break :blk try arena.print("{s}.{s}.{s}", .{ namespace, @tagName(kind), raw });
+            },
             else => continue,
         };
         var suffix: usize = 0;
         while ((try seen.getOrPut(arena, name[namespace.len + 1 ..])).found_existing) : (suffix += 1) {
             name = try arena.print("{s}_{d}", .{ name, suffix });
         }
+        if (exact != null and exact != i) continue;
         if (decl.kind != .unnamed_test and filters.len != 0) {
             for (filters) |filter| {
                 if (std.mem.find(u8, name, filter) != null) break;
             } else continue;
         }
         try selected.append(arena, .{ .name = name, .decl = i, .file_index = @intCast(file_index), .container = container });
+        if (exact != null) break;
     }
     return selected.items;
 }
@@ -180,6 +218,17 @@ test "Zig 0.17.1 Debug names, source order and --test-filter selection" {
         topLevel("sample.test_1", decls[5], 0),
         topLevel("sample.test.zebra_0_0", decls[9], 0),
     };
+    for (expected) |item| {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const exact = try discoverRoot(arena.allocator(), &zir, "sample.zig", item.decl);
+        try testing.expectEqualDeep(@as([]const Test, &.{item}), exact);
+    }
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    for ([_]Zir.Inst.Index{ decls[2], .main_struct_inst }) |invalid| {
+        try testing.expectError(error.TestNotFound, discoverRoot(scratch.allocator(), &zir, "sample.zig", invalid));
+    }
     const Case = struct { filters: []const []const u8, indices: []const usize };
     for ([_]Case{
         .{ .filters = &.{}, .indices = &.{ 0, 1, 2, 3, 4, 5 } },
@@ -198,6 +247,24 @@ test "Zig 0.17.1 Debug names, source order and --test-filter selection" {
             try testing.expectEqual(0, item.file_index);
         }
     }
+}
+
+test "exact selection accounts for collisions caused by another renamed test" {
+    const source =
+        \\const @"test.z" = 0;
+        \\test "z_0" {}
+        \\test "z" {}
+        \\test "z_0_1" {}
+    ;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tree = try frontend.Ast.parse(a, source, .{ .language = .newest });
+    const zir = try frontend.AstGen.generate(a, tree);
+    try testing.expect(!zir.hasCompileErrors());
+    const decls = zir.getStructDecl(.main_struct_inst).decls;
+    const exact = try discoverRoot(a, &zir, "chain.zig", decls[3]);
+    try testing.expectEqualStrings("chain.test.z_0_1_0", exact[0].name);
 }
 
 test "reached files filter on dotted paths and keep their own ZIR indices" {

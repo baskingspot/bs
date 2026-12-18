@@ -111,7 +111,8 @@ const Snapshot = struct {
         functions: std.ArrayList(usize) = .empty,
         tests: std.ArrayList(runner.Test) = .empty,
         symbols: std.ArrayList([]const u8) = .empty,
-        seen: std.AutoHashMapUnmanaged(struct { usize, frontend.Zir.Inst.Index }, void) = .empty,
+        seen_files: std.ArrayList(bool) = .empty,
+        seen_nested: std.AutoHashMapUnmanaged(struct { usize, frontend.Zir.Inst.Index }, void) = .empty,
         checks: std.ArrayList(struct { file: *const Files.File, index: frontend.Zir.Inst.Index }) = .empty,
         checked: usize = 0,
 
@@ -125,7 +126,15 @@ const Snapshot = struct {
         }
 
         fn reach(q: *Queue, s: *Snapshot, index: usize, container: frontend.Zir.Inst.Index, owner: ?[]const u8) !void {
-            if ((try q.seen.getOrPut(q.scratch, .{ index, container })).found_existing) return;
+            // File indices stay dense as discovery resumes. Only nested
+            // namespaces need a lookup by both file and ZIR instruction.
+            if (container == .main_struct_inst) {
+                if (index >= q.seen_files.items.len) {
+                    try q.seen_files.appendNTimes(q.scratch, false, s.files.by_path.count() - q.seen_files.items.len);
+                }
+                if (q.seen_files.items[index]) return;
+                q.seen_files.items[index] = true;
+            } else if ((try q.seen_nested.getOrPut(q.scratch, .{ index, container })).found_existing) return;
             const file = s.files.by_path.values()[index];
             const zir = &file.program.zir;
             if (owner == null) {
@@ -146,9 +155,7 @@ const Snapshot = struct {
                 .filters => |filters| try runner.discoverNamespace(a, zir, index, file.path, container, owner, filters),
                 .root_decl => |decl| blk: {
                     if (index != 0 or owner != null) return;
-                    const all = try runner.discoverFile(a, zir, index, file.path, &.{});
-                    for (all, 0..) |t, i| if (t.decl == decl) break :blk all[i..][0..1];
-                    return error.TestNotFound;
+                    break :blk try runner.discoverRoot(a, zir, file.path, decl);
                 },
             };
             for (tests) |t| {
