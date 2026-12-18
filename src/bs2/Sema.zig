@@ -28717,6 +28717,10 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
     }
     if (left == .wide or right == .wide) {
         const ty = widePeer(left, right);
+        // A literal outside the peer's range orders against every value as it does against zero.
+        if (literalNumber(if (left == .wide) right else left)) |n| {
+            if (!n.fits(ty)) return .{ .known = n.order(.{ .small = 0 }).compare(if (left == .wide) op.reverse() else op) };
+        }
         const a = try s.wideOperand(left, ty);
         const b = try s.wideOperand(right, ty);
         const zero = try s.add(try s.constant(0, usize_type));

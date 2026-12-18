@@ -114,6 +114,21 @@ test "private unsigned parameters and results preserve logical widths across car
     if (tests.native) try tests.execute(image, .{ .exited = 0 });
 }
 
+test "two-word comparisons accept literals outside the runtime type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn result(ok: bool) u8 { return @intFromBool(!ok); }
+        \\fn check(x: u65, y: i128) u8 {
+        \\    return result(x != -123 and -123 <= x and !(x < -123) and
+        \\        y < 1 << 127 and (1 << 127) > y and !(y == 1 << 127));
+        \\}
+        \\export fn start() u8 {
+        \\    return check(0, (1 << 127) - 1);
+        \\}
+    , "start", 0);
+}
+
 test "mixed comparisons need no signed carrier wider than a machine word" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
