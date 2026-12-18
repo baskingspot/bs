@@ -81,6 +81,77 @@ test "static union payload follows a leading tag at each array stride" {
     try tests.checkSource(&s, prefix ++ "undefined; export fn start() u8 { cells[1] = U{ .a = 19 }; cells[0] = U{ .b = 42 };" ++ reader, "start", 61);
 }
 
+test "a pointer capture updates only the mutable optional record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct { n: u8 };
+        \\fn update(input: S) u8 {
+        \\    var value: ?S = input;
+        \\    const old = value;
+        \\    if (value) |*p| p.n += 2;
+        \\    if (old.?.n != 40 or input.n != 40) return 1;
+        \\    if (value) |v| return v.n;
+        \\    return 2;
+        \\}
+        \\export fn start() u8 { return update(S{ .n = 40 }); }
+    , "start", 42);
+}
+
+test "comptime optional type fields retain null and type identity" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct { t: ?type };
+        \\export fn start() u8 {
+        \\    comptime {
+        \\        const empty = S{ .t = null };
+        \\        const full = S{ .t = u16 };
+        \\        if (empty.t != null or full.t == null or full.t.? != u16) unreachable;
+        \\    }
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "constant record fields distinguish null from a present zero" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct { n: ?i32 };
+        \\const absent = S{ .n = null };
+        \\const zero = S{ .n = 0 };
+        \\export fn start() u8 {
+        \\    if (absent.n != null) return 1;
+        \\    if (zero.n == null) return 2;
+        \\    return if (zero.n.? == 0) 42 else 3;
+        \\}
+    , "start", 42);
+}
+
+test "mutable global optional field reads follow stores and captures snapshot the payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct { n: ?i32 };
+        \\var state: S = undefined;
+        \\export fn start() u8 {
+        \\    state.n = null;
+        \\    if (state.n) |_| return 1;
+        \\    state.n = 0;
+        \\    if (state.n) |n| {
+        \\        state.n = -1234;
+        \\        if (n != 0) return 2;
+        \\        if (state.n) |m| {
+        \\            state.n = null;
+        \\            if (m == -1234 and state.n == null) return 42;
+        \\        }
+        \\    }
+        \\    return 3;
+        \\}
+    , "start", 42);
+}
+
 test "global error union defaults and overrides keep the error slot and member identity" {
     const E = error{ Busy, Missing, Invalid };
     const File = struct { handle: i32, flag: bool };

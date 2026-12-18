@@ -2742,8 +2742,8 @@ fn frozenReceiver(s: *Sema, root: Files.Decl, value: Inst.Index, ty: ?*const Pro
 }
 
 // Walk the declared fields without requiring a runtime layout for the
-// enclosing constants. Only the method receiver needs addressable storage.
-fn constantRecord(s: *Sema, root: Files.Decl, initializer: Inst.Index, path: []const []const u8, reached: *std.ArrayList(Files.Namespace), origin: *Files.Origin) !RecordValue {
+// enclosing constants. Only the receiver or final field's owner needs storage.
+fn constantRecord(s: *Sema, root: Files.Decl, initializer: Inst.Index, path: []const []const u8, reached: *std.ArrayList(Files.Namespace), origin: *Files.Origin) !Local {
     const file = root.file;
     const p = &file.program;
     if (p.tag(initializer) != .struct_init) {
@@ -2755,7 +2755,7 @@ fn constantRecord(s: *Sema, root: Files.Decl, initializer: Inst.Index, path: []c
             break :blk ty;
         } else null;
         const frozen = try s.frozenReceiver(root, initializer, expected);
-        return .{ .ptr = try s.materializeRecord(frozen), .ty = frozen.ty };
+        return .{ .record = .{ .ptr = try s.materializeRecord(frozen), .ty = frozen.ty } };
     }
     var value = initializer;
     const first = try s.readStruct(p, initializer);
@@ -2767,15 +2767,22 @@ fn constantRecord(s: *Sema, root: Files.Decl, initializer: Inst.Index, path: []c
         const owner_name = ns.name orelse return error.UnsupportedSignature;
         const container = p.zir.getStructDecl(owner);
         origin.* = .{ .alias = null, .trailing = path.len - index };
-        if (index == path.len) {
-            const record = p.records.get(owner_name) orelse return error.UnsupportedSignature;
+        const layout = p.records.get(owner_name);
+        const leaf = if (index + 1 == path.len and layout != null)
+            layout.?.fields[try layout.?.fieldIndex(path[index])]
+        else
+            null;
+        if (index == path.len or (leaf != null and leaf.?.ty == .optional)) {
+            const record = layout orelse return error.UnsupportedSignature;
             errdefer s.expressionFailure(file, root.decl.src_node, value.toRef());
             if (record.hasBorrow(.any)) return error.UnsupportedSignature;
             // Visit the receiver's namespace before its initializer's imports.
             try s.visit(reached.items);
             reached.* = .empty;
             const frozen = try s.frozenReceiver(root, value, record);
-            return .{ .ptr = try s.materializeRecord(frozen), .ty = record };
+            const ptr = try s.materializeRecord(frozen);
+            if (leaf) |field| return s.loadOptional(ptr, field.offset, field.ty.optional);
+            return .{ .record = .{ .ptr = ptr, .ty = record } };
         }
         const part = path[index];
         const literal = if (index == 0) first else try s.readStruct(p, value);
@@ -2902,7 +2909,9 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
     if (function.receiver) |r| {
         const out = receiver orelse return error.ExpectedNamespace;
         const last = r.path.len - 1;
-        const record = try s.constantRecord(function.file.declaration(function.index), r.initializer, r.path[0..last], reached, origin);
+        const local = try s.constantRecord(function.file.declaration(function.index), r.initializer, r.path[0..last], reached, origin);
+        if (local != .record) return error.TypeMismatch;
+        const record = local.record;
         out.* = record;
         origin.* = .empty;
         return s.resolve(.decl(r.path[last]), .{ .file_record = try s.observeRecord(record.ty) }, reached, origin, null);
@@ -7361,7 +7370,7 @@ fn rootLocal(s: *Sema, i: Inst.Index) !Local {
     if (try s.fileLiteral(bound, walk.reached.items)) |local| return local;
     if (bound.receiver) |r| {
         var origin: Files.Origin = .empty;
-        return .{ .record = try s.constantRecord(bound.file.declaration(bound.index.?), r.initializer, r.path, &walk.reached, &origin) };
+        return s.constantRecord(bound.file.declaration(bound.index.?), r.initializer, r.path, &walk.reached, &origin);
     }
     if (bound.decl.value_body) |body| {
         const owner = &bound.file.program;
@@ -12426,6 +12435,11 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         .block_comptime => return s.comptimeValue(i),
         .optional_payload_unsafe_ptr => {
             const slot = s.locals.get(referenceBase(p, p.data(i).un_node.operand)) orelse return error.UnsupportedExpression;
+            if (slot == .optional_record_slot) {
+                var record = (try slot.optional_record_slot.load(s)).optional_record;
+                record.borrow = .writable;
+                return .{ .record = record };
+            }
             if (slot != .optional_array) return error.UnsupportedExpression;
             return arrayAddress(slot.optional_array.payload);
         },
@@ -18270,6 +18284,11 @@ fn structLiteral(s: *Sema, literal: aggregate.StructInit, declared: ?Inst.Ref, s
             var walk: ScalarWalk = .{};
             const def = try s.packedDefinition(s.file, try s.localTypeOperand(literal.ty), &walk);
             if (declared) |dest| if (!std.meta.eql(def, try s.packedDefinition(s.file, try s.localTypeOperand(dest), &walk))) return error.TypeMismatch;
+            if (def.extended()) |owner| if (namespace.structIndex(&def.file.program.zir, owner.toRef()) != null and !isPacked(&def.file.program, def.ref)) {
+                const value = try s.typeRecord(&def.file.program, owner, literal.fields, depth);
+                try s.visit(walk.reached.items);
+                return value;
+            };
             const layout = try s.packedLayout(def, &walk, depth);
             // A packed value has one carrier. It is wholly undefined only
             // when no initializer or omitted default contributes bits.
@@ -22705,9 +22724,11 @@ fn fieldRoot(s: *const Sema, ref: Inst.Ref) Inst.Ref {
 // Bind the checked address for the entire assignment. The implicit load
 // and result type queries must not evaluate the subscript again.
 fn bindFieldElement(s: *Sema, ref: Inst.Ref) !?Inst.Ref {
-    const root = s.fieldRoot(ref);
-    if (root == ref or s.locals.contains(root)) return null;
     const p = &s.file.program;
+    const address = s.fieldRoot(ref);
+    if (address == ref) return null;
+    const root = referenceBase(p, address);
+    if (s.locals.contains(root)) return null;
     const i = root.toIndex() orelse return null;
     if (p.tag(i) == .field_ptr) {
         const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
@@ -22729,10 +22750,10 @@ fn bindFieldElement(s: *Sema, ref: Inst.Ref) !?Inst.Ref {
         try s.locals.put(s.arena, root, value);
         return root;
     }
-    const record = if (p.tag(i) == .optional_payload_safe_ptr) blk: {
-        const dest = s.locals.get(p.data(i).un_node.operand) orelse return null;
+    const record = if (p.tag(i) == .optional_payload_safe_ptr or p.tag(i) == .optional_payload_unsafe_ptr) blk: {
+        const dest = s.locals.get(referenceBase(p, p.data(i).un_node.operand)) orelse return null;
         if (dest != .optional_record_slot) return null;
-        // Earlier loads still own the old snapshot. Check presence before copying.
+        // A pointer capture already checked presence on the taken edge.
         const payload = try s.infer(root, 0, null);
         var copy = (try s.recordCopy(payload.record)).record;
         try dest.optional_record_slot.store(s, copy);
@@ -23049,7 +23070,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         }
     };
     if (try s.fieldTarget(store.lhs, false)) |field| {
-        if (element != null and field.ty != .scalar and field.ty != .optional_error) return error.UnsupportedBody;
+        if (element != null and field.ty != .scalar and field.ty != .optional and field.ty != .optional_error) return error.UnsupportedBody;
         if (field.enumeration) |e| return s.storeTag(field.ptr, field.offset, e, store.rhs, 0);
         if (field.ty == .record_pointer and store.rhs != .null_value) {
             // A store through another pointer cannot attach the borrow to its owner.
@@ -27499,6 +27520,7 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
             const ptr = p.data(cmp).un_node.operand;
             const slot = s.locals.get(ptr) orelse s.locals.get(referenceBase(p, ptr)) orelse return error.UnsupportedCondition;
             if (slot == .optional_array) return s.optionalCompare(.neq, slot);
+            if (slot == .optional_record_slot) return s.optionalCompare(.neq, try slot.optional_record_slot.load(s));
             if (slot == .optional_slot) return slot.optional_slot.present(s);
             if (slot != .optional_noreturn) return error.UnsupportedCondition;
             return .{ .known = false };
@@ -34257,6 +34279,39 @@ fn fnOperand(p: *const Program, ref: Inst.Ref) !Inst.Ref {
 }
 
 const Reified = Program.StructFields.Reified;
+
+// Type fields have no runtime layout. Keep their bindings for field access.
+fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const aggregate.InitField, depth: u32) !Local {
+    const decl = p.zir.getStructDecl(owner);
+    if (decl.layout != .auto or decl.field_names.len != fields.len) return error.UnsupportedDeclaration;
+    const schema = try aggregate.fields(&p.zir, owner, try s.arena.alloc(aggregate.Field, fields.len));
+    const labels = try s.arena.alloc([]const u8, fields.len);
+    const values = try s.arena.alloc(Local, fields.len);
+    for (schema, labels, values) |field, *label, *value| {
+        const optional = field.type_body.len == 2 and p.tag(field.type_body[0]) == .optional_type and
+            field.ty == field.type_body[0].toRef() and p.data(field.type_body[0]).un_node.operand == .type_type;
+        if (!optional and (field.type_body.len != 1 or field.ty != .type_type)) return error.UnsupportedDeclaration;
+        label.* = field.name;
+        const ref = for (fields) |item| {
+            if (std.mem.eql(u8, item.name, field.name)) break item.operand;
+        } else return error.MissingMember;
+        if (optional and ref == .null_value) {
+            value.* = .{ .reflected_type = null };
+            continue;
+        }
+        const ty = try s.bindingValue(ref, depth + 1);
+        switch (ty) {
+            .type_value, .nominal_type, .record_type, .struct_type, .enum_type, .union_type, .error_set => {},
+            else => return error.TypeMismatch,
+        }
+        if (optional) {
+            const slot = try s.arena.create(Local);
+            slot.* = ty;
+            value.* = .{ .reflected_type = slot };
+        } else value.* = ty;
+    }
+    return .{ .anonymous = .{ .ty = .{ .labels = labels }, .values = values } };
+}
 
 // A comptime anytype literal can carry nested types into an inline factory.
 // Keep only type bindings here: no caller IR addresses cross the call.
