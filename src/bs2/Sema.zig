@@ -780,6 +780,7 @@ const Local = union(enum) {
     undef_error: error_flow.Set,
     undef_union: Program.Result,
     function_pointer: FunctionPointer,
+    optional_callback: FunctionPointer,
     function_slot: FunctionPointer,
     incomplete_pointer: struct { ptr: ir.Ref, identity: ?*const Inst.Data, writable: bool, optional: bool = false, local: bool = false, base: ?Inst.Ref = null },
     wide: Wide,
@@ -2945,7 +2946,7 @@ fn localMember(s: *Sema, ordinal: usize, name: []const u8) !Program.Decl {
     const index = try names.findMember(&p.zir, .checked, s.namespaces.items[ordinal].decls, name) orelse return error.MissingMember;
     const decl = p.zir.getDeclaration(index);
     try p.checkDecl(decl);
-    if (decl.is_threadlocal or decl.linkage != .normal) return error.UnsupportedDeclaration;
+    if (decl.is_threadlocal or decl.linkage == .@"export") return error.UnsupportedDeclaration;
     // A folded member leaves no storage binding to recheck on replay.
     if (!s.replaying and decl.kind == .@"const" and decl.linksection_body != null)
         try s.reads.append(s.arena, .localSection(index, s.caller.decl));
@@ -3008,9 +3009,18 @@ fn bindLocalStorage(s: *Sema, ordinal: usize, decl: Program.Decl, order: u32) !s
     return .{ .binding = binding };
 }
 
+fn localFunction(s: *Sema, ordinal: usize, decl: Program.Decl) !Local {
+    const scope = try s.symbols.create(Program.Enclosing);
+    scope.* = try s.localScope(ordinal);
+    const key = try s.symbols.create(Program.Argument.Callback);
+    key.* = .{ .file = s.file.path, .name = s.file.program.zir.nullTerminatedString(decl.name), .factory_args = &.{}, .local = scope };
+    return .{ .function = .{ .returned = key } };
+}
+
 fn localConstant(s: *Sema, ordinal: usize, decl: Program.Decl, depth: u32) anyerror!Local {
     if (depth >= 64) return error.ExpressionTooDeep;
     if (decl.kind != .@"const") return error.UnsupportedDeclaration;
+    if (decl.linkage == .@"extern") return s.localFunction(ordinal, decl);
     const p = &s.file.program;
     const body = decl.value_body orelse return error.UnsupportedDeclaration;
     try s.checkConstantError(s.file, decl);
@@ -3066,13 +3076,7 @@ fn localConstant(s: *Sema, ordinal: usize, decl: Program.Decl, depth: u32) anyer
             defer s.resumeOutput(&child);
             return child.lowerCall(idx, depth + 1);
         },
-        .func, .func_inferred, .func_fancy => {
-            const scope = try s.symbols.create(Program.Enclosing);
-            scope.* = try s.localScope(ordinal);
-            const key = try s.symbols.create(Program.Argument.Callback);
-            key.* = .{ .file = s.file.path, .name = p.zir.nullTerminatedString(decl.name), .factory_args = &.{}, .local = scope };
-            return .{ .function = .{ .returned = key } };
-        },
+        .func, .func_inferred, .func_fancy => return s.localFunction(ordinal, decl),
         .extended => if (namespace.container(&p.zir, decl) != null) switch (p.data(idx).extended.opcode) {
             .enum_decl => return .{ .enum_type = try s.fileEnum(s.file, idx, null) },
             .struct_decl => {
@@ -3181,6 +3185,10 @@ fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
     if (try s.anonymousOptional(i, owner, p.zir.nullTerminatedString(field.field_name_start))) |value| return value;
     const ordinal = try s.localOrdinal(owner);
     var decl = try s.localMember(ordinal, p.zir.nullTerminatedString(field.field_name_start));
+    if (decl.linkage == .@"extern") {
+        const value = try s.localFunction(ordinal, decl);
+        return value;
+    }
     if (decl.kind == .@"const") {
         if (p.tag(i) == .field_ptr_load) if (try s.selfRecordConstant(owner, decl)) |value| return value;
         if (try p.constantArray(decl) != null) {
@@ -12468,6 +12476,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 ptr.optional = false;
                 return .{ .incomplete_pointer = ptr };
             }
+            if (value == .optional_callback) return .{ .function_pointer = value.optional_callback };
             if (value == .optional_single) {
                 var ptr = value.optional_single;
                 if (ptr.ty.nested) {
@@ -26685,7 +26694,7 @@ fn returnArm(s: *Sema, body: []const Inst.Index, result: Program.Result, node: A
     // AstGen materializes the function return coercion on each branch.
     // returnExpr needs the unwrapped operand before it packs the result.
     var ref = try p.result(body);
-    if (result.slicePayload() != null or result == .single or result == .descriptor_ptr or result == .optional_single or result == .bare_error or result == .bare_status or result == .optional_error or result == .optional_union or result == .wide or result == .extended or result.fallible() or (result == .scalar and result.scalar == .optional)) {
+    if (result.slicePayload() != null or result == .single or result == .descriptor_ptr or result == .optional_single or result == .optional_callback or result == .bare_error or result == .bare_status or result == .optional_error or result == .optional_union or result == .wide or result == .extended or result.fallible() or (result == .scalar and result.scalar == .optional)) {
         if (ref.toIndex()) |i| if (p.tag(i) == .as_node) {
             const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
             if (cast.dest_type.toIndex()) |dest| {
@@ -27018,6 +27027,10 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         };
         if (result == .single) return s.endReturn(address);
         return s.returnIndirectWord(address);
+    }
+    if (result == .optional_callback) {
+        const ptr = if (ref == .null_value) try s.coerce(.{ .literal = 0 }, usize_type) else try s.callbackArgument(ref, result.optional_callback, depth);
+        return s.endReturn(ptr);
     }
     if (result == .optional_single or result == .error_optional_single) {
         const ptr = try s.optionalSingleValue(if (result == .optional_single) result.optional_single else result.error_optional_single.payload, ref, depth);
@@ -28016,7 +28029,7 @@ fn compareFloatBound(s: *Sema, int: Typed, op: std.math.CompareOperator, x: f128
 fn optionalCompare(s: *Sema, op: std.math.CompareOperator, local: Local) !Edge {
     if (local == .null_value or local == .optional_noreturn) return .{ .known = op == .eq };
     if (local.isC() and s.values.items[local.slice_ptr.ptr].kind == .data) return .{ .known = op == .neq };
-    if (local == .default_ptr) return .{ .known = op == .neq };
+    if (local == .default_ptr or local == .optional_present) return .{ .known = op == .neq };
     if (local == .sentinel_ptr) return .{ .known = local.sentinel_ptr == (op == .neq) };
     if (local == .reflected_type) return .{ .known = (local.reflected_type == null) == (op == .eq) };
     if (local == .error_names) return .{ .known = (local.error_names == null) == (op == .eq) };
@@ -28030,6 +28043,7 @@ fn optionalCompare(s: *Sema, op: std.math.CompareOperator, local: Local) !Edge {
         .slice_ptr => |ptr| if (ptr.is_c) .{ .ref = ptr.ptr } else return error.TypeMismatch,
         .incomplete_pointer => |ptr| if (ptr.optional) .{ .ref = ptr.ptr } else return error.TypeMismatch,
         .optional_single => |ptr| .{ .ref = ptr.present orelse ptr.ptr },
+        .optional_callback => |fp| .{ .ref = fp.ptr },
         .optional_record => |record| .{ .ref = record.ptr },
         .optional_array => |array| .{ .ref = array.present, .ty = byte },
         .optional_error => |err| .{ .ref = err.ref, .ty = byte },
@@ -29667,6 +29681,7 @@ fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) any
     if (call.ty == .record) return .{ .record = call.recordValue() };
     if (call.ty == .const_record_ptr) return .{ .record = .{ .ty = call.ty.const_record_ptr, .ptr = call.value, .borrow = .immutable_data } };
     if (call.ty == .optional_record) return .{ .optional_record = call.recordValue() };
+    if (call.ty == .optional_callback) return .{ .optional_callback = .{ .ptr = call.value, .signature = call.ty.optional_callback } };
     if (call.ty == .slice or call.ty == .optional_slice) return s.sliceResult(i.toRef(), call);
     if (call.ty == .single or call.ty == .optional_single) return s.singleResult(i.toRef(), call);
     if (call.ty == .descriptor_ptr) return .{ .descriptor = .{
@@ -32075,6 +32090,12 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 // survives a missing file and the caller's analysis arena.
                 const bytes = try s.stringArgument(arg, depth + 1);
                 break :blk .{ .string = try s.symbols.dupe(u8, bytes) };
+            } else if (param.is_comptime and param.ty == .callback) blk: {
+                const expected = try sig.specializeCallback(callee, param.ty, &named);
+                if (param.optional and arg == .null_value) break :blk .{ .singleton = .null };
+                const key = try s.functionArgument(arg, depth + 1);
+                if (!try expected.acceptsCallback(&try s.callbackSignature(key))) return error.TypeMismatch;
+                break :blk .{ .function = key };
             } else if (param.ty == .prototype) blk: {
                 const key = try s.functionArgument(arg, depth + 1);
                 const proto = param.ty.prototype;
@@ -34198,7 +34219,7 @@ fn prototype(s: *Sema, func: Inst.Index) anyerror!*const FunctionType {
             f.convention = .@"inline";
         } else if (bits.has_cc_body or bits.has_cc_ref) {
             const ref = if (bits.has_cc_body) try p.result(p.zir.bodySlice(extra.end + 1, p.zir.extra[extra.end])) else p.zir.refSlice(extra.end, 1)[0];
-            f.convention = try convention(p, ref);
+            f.convention = try convention(p, try fnOperand(p, ref));
         }
     }
     var noalias_bits = Program.generic.noaliasBits(p.zir, func, info);

@@ -2479,6 +2479,7 @@ pub const Result = union(enum) {
     optional_slice: Slice,
     single: Single,
     optional_single: OptionalSingle,
+    optional_callback: *const Signature,
     descriptor_ptr: Element.Slice,
     error_single: struct { payload: Single, errors: ?ErrorSet },
     error_optional_single: struct { payload: OptionalSingle, errors: ?ErrorSet },
@@ -2660,6 +2661,7 @@ pub const Result = union(enum) {
         if (a == .descriptor_ptr) return std.meta.eql(a.descriptor_ptr, b.descriptor_ptr);
         if (a == .const_record_ptr) return a.const_record_ptr.same(b.const_record_ptr);
         if (a == .optional_single) return std.meta.eql(a.optional_single, b.optional_single);
+        if (a == .optional_callback) return a.optional_callback.eql(b.optional_callback);
         if (a == .error_optional_single and !std.meta.eql(a.error_optional_single.payload, b.error_optional_single.payload)) return false;
         if (a.recordPayload()) |record| if (!record.same(b.recordPayload().?)) return false;
         if (a.slicePayload()) |x| {
@@ -2715,7 +2717,7 @@ pub const Result = union(enum) {
             .scalar => |ty| ty.storage(),
             // Records and arrays return the caller's address, slices the borrowed pointer.
             // An absent optional returns zero without initializing the payload.
-            .wide, .extended, .record, .optional_record, .const_record_ptr, .array, .slice, .optional_slice, .single, .optional_single, .descriptor_ptr, .bare_error, .optional_error, .optional_union => .qword,
+            .wide, .extended, .record, .optional_record, .const_record_ptr, .array, .slice, .optional_slice, .single, .optional_single, .optional_callback, .descriptor_ptr, .bare_error, .optional_error, .optional_union => .qword,
             // Only narrow payloads fit above the low status byte.
             .error_scalar => if (r.indirectLayout() != null) .byte else .qword,
         };
@@ -4282,7 +4284,12 @@ pub const Signature = struct {
     }
 
     fn checkCScalars(sig: *const Signature) !void {
-        for (0..sig.count) |i| try checkCSlot(try sig.callbackScalarParameter(i));
+        for (0..sig.count) |i| {
+            // A nullable single pointer uses the address itself as its tag.
+            if (sig.optional_pointers.isSet(i) and !sig.nested_optional_pointers.isSet(i) and
+                (sig.passing[i] == .read_only or sig.passing[i] == .writable)) continue;
+            try checkCSlot(try sig.callbackScalarParameter(i));
+        }
         switch (sig.result) {
             .plain_void => {},
             .scalar => |ty| try checkCSlot(ty),
@@ -4364,8 +4371,9 @@ pub const Signature = struct {
     pub fn checkCallback(sig: *const Signature, p: *const Program, proto: generic.Prototype, actual: *const Signature) !void {
         const zir = p.zir;
         const info = zir.getFnInfo(proto.func);
-        // generic.Prototype only decodes ordinary fn types.
-        if (actual.c_abi or actual.variadic or info.total_params_len != actual.count) return error.TypeMismatch;
+        // The prototype decoder accepts only the default convention and .c.
+        const c_convention = !generic.isRegular(zir, proto.func);
+        if (actual.c_abi != c_convention or actual.variadic or info.total_params_len != actual.count) return error.TypeMismatch;
         for (info.param_body[0..actual.count], 0..) |param, i| {
             const ty = try proto.parameter(zir, param);
             if (sig.isVoid(ty) != actual.void_params.isSet(i)) return error.TypeMismatch;
@@ -4407,7 +4415,7 @@ pub const Signature = struct {
                 !std.meta.eql(try p.resolveType(ty, sig), actual.scalars[i])) return error.TypeMismatch;
         }
         if (info.ret_ty_ref.toIndex()) |i| if (p.tag(i) == .error_union_type) {
-            const expected = try p.callbackResult(info.ret_ty_ref, null, null);
+            const expected = try p.callbackResult(info.ret_ty_ref, null, null, &.{});
             // A comptime callback is called directly, so widening the error
             // set doesn't require matching indirect-call status codes.
             if (expected == .error_void and actual.result == .error_void) {
@@ -4684,10 +4692,12 @@ pub const Signature = struct {
             return;
         }
         if (arg == .function) {
+            if (param.is_comptime and param.ty == .callback) return;
             if (param.ty != .any_type and param.ty != .prototype) return error.UnsupportedSignature;
             return;
         }
         if (arg == .singleton) {
+            if (param.optional and param.ty == .callback and arg.singleton == .null) return;
             if (param.ty != .any_type and sig.singleton(param.ty) != arg.singleton) return error.UnsupportedSignature;
             return;
         }
@@ -4792,18 +4802,7 @@ pub const Signature = struct {
         }
         if (param.ty == .callback) {
             if (param.is_comptime or arg != .fixed or @TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
-            const cb = param.ty.callback;
-            var bindings: [max_parameters]generic.Callback.Binding = undefined;
-            var count: usize = 0;
-            for (cb.outer, sig.instance[0..index]) |inst, value| {
-                if (value != .type_arg or value.type_arg != .ref) continue;
-                bindings[count] = .{ .param = inst, .ty = value.type_arg.ref };
-                count += 1;
-            }
-            var params: [max_parameters]generic.Callback.Parameter = undefined;
-            const proto = (generic.Callback.decodePointer(p.zir, cb.ptr, &params, bindings[0..count]) catch return error.UnsupportedSignature) orelse return error.UnsupportedSignature;
-            // The same ZIR can produce a different ABI in each instance.
-            const callback = try p.finishCallback(proto, resolver, resolver.sema.symbols, null, 0);
+            const callback = try sig.specializeCallback(p, param.ty, resolver);
             sig.callbacks.set(index);
             sig.aggregate_info[index] = .{ .callback = callback };
             sig.passing[index] = .value;
@@ -4963,7 +4962,27 @@ pub const Signature = struct {
         return .{ .elem = .{ .scalar = child }, .passing = pointer.Passing.forSlice(!slice.writable, bits != null), .sentinel_bits = bits };
     }
 
+    // The same ZIR can produce a different ABI in each instance.
+    pub fn specializeCallback(sig: *const Signature, p: *const Program, ty: generic.Type, resolver: anytype) !*const Signature {
+        const cb = ty.callback;
+        var bindings: [max_parameters]generic.Callback.Binding = undefined;
+        var count: usize = 0;
+        for (cb.outer, sig.instance[0..cb.outer.len]) |inst, value| {
+            if (value != .type_arg or value.type_arg != .ref) continue;
+            bindings[count] = .{ .param = inst, .ty = value.type_arg.ref };
+            count += 1;
+        }
+        var params: [max_parameters]generic.Callback.Parameter = undefined;
+        const proto = (generic.Callback.decodePointer(p.zir, cb.ptr, &params, bindings[0..count]) catch return error.UnsupportedSignature) orelse return error.UnsupportedSignature;
+        return p.finishCallback(proto, resolver, resolver.sema.symbols, null, 0);
+    }
+
     pub fn specializeResult(sig: *Signature, p: *const Program, decl: Decl, spec: generic.Signature, resolver: anytype, context: ?Context) !void {
+        if (spec.wrapper == .optional and spec.result == .callback) {
+            if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
+            sig.result = .{ .optional_callback = try sig.specializeCallback(p, spec.result, resolver) };
+            return;
+        }
         if (spec.wrapper == .plain) if (sig.constantFloatType(p, spec.result)) |ref| {
             if (ref == .comptime_float_type) return error.UnsupportedSignature;
             sig.result = .{ .extended = ref };
@@ -5626,10 +5645,10 @@ fn optionalChild(p: *const Program, ref: Inst.Ref, resolver: anytype) !Element {
 }
 
 pub fn optionalPointer(p: *const Program, ref: Inst.Ref) !?Result {
-    return p.decodeOptionalPointer(ref, null, false);
+    return p.decodeOptionalPointer(ref, null, false, &.{});
 }
 
-fn decodeOptionalPointer(p: *const Program, ref: Inst.Ref, resolver: anytype, parameter: bool) !?Result {
+fn decodeOptionalPointer(p: *const Program, ref: Inst.Ref, resolver: anytype, parameter: bool, outer: []const generic.Callback.Binding) !?Result {
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) != .optional_type) return null;
     var child = p.data(i).un_node.operand;
@@ -5655,7 +5674,7 @@ fn decodeOptionalPointer(p: *const Program, ref: Inst.Ref, resolver: anytype, pa
     const elem: Element = if (ptr.passing.isMany() or ptr.passing.allowZero() or alignment != null)
         .{ .scalar = .{ .integer = try intType(ptr.elem) } }
     else
-        try p.optionalChild(try p.typeOperand(ptr.elem), resolver);
+        try p.optionalChild(try p.typeOperand(generic.Callback.Binding.substitute(outer, ptr.elem)), resolver);
     return .{ .optional_single = .{ .child = elem, .passing = ptr.passing, .alignment = alignment, .nested = nested } };
 }
 
@@ -5685,7 +5704,7 @@ fn optionalError(p: *const Program, i: Inst.Index, resolver: anytype) !?Result {
 
 fn optionalResult(p: *const Program, i: Inst.Index, resolver: anytype, context: ?Context) !Result {
     if (try p.optionalError(i, resolver)) |ty| return ty;
-    if (try p.decodeOptionalPointer(i.toRef(), resolver, false)) |ty| return ty;
+    if (try p.decodeOptionalPointer(i.toRef(), resolver, false, &.{})) |ty| return ty;
     const child = p.data(i).un_node.operand;
     if (try p.namedResult(child, true, resolver, context)) |ty| return ty;
     return .{ .scalar = .{ .optional = (try p.optionalPayload(i.toRef())).? } };
@@ -5928,21 +5947,22 @@ fn callbackRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?I
     return p.resultRecord(ref, resolver, null);
 }
 
-fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?Inst.Index) !Result {
+fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?Inst.Index, outer: []const generic.Callback.Binding) !Result {
     if (ref == .void_type) return .plain_void;
     if (try pointer.decode(&p.zir, ref)) |ptr| {
         if (!ptr.passing.isSlice()) return error.UnsupportedSignature;
         return .fromSlice(try pointer.Info.fromPassing(try intType(ptr.elem), ptr.passing, null));
     }
-    if (try p.decodeOptionalPointer(ref, resolver, false)) |ty| return if (ty == .optional_single and !ty.optional_single.tagged()) ty else error.UnsupportedSignature;
+    if (try p.decodeOptionalPointer(ref, resolver, false, outer)) |ty| return if (ty == .optional_single and !ty.optional_single.tagged()) ty else error.UnsupportedSignature;
     if (ref.toIndex()) |i| if (p.tag(i) == .error_union_type) {
         const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
-        const record = try p.callbackRecord(bin.rhs, resolver, owner);
+        const payload = generic.Callback.Binding.substitute(outer, bin.rhs);
+        const record = try p.callbackRecord(payload, resolver, owner);
         const set = try p.errorSet(bin.lhs, resolver);
-        if (bin.rhs == .void_type) return .{ .error_void = set };
-        if (try pointer.decode(&p.zir, bin.rhs)) |ptr| if (ptr.passing.isSingle()) return p.errorSingle(ptr, set, resolver, owner);
+        if (payload == .void_type) return .{ .error_void = set };
+        if (try pointer.decode(&p.zir, payload)) |ptr| if (ptr.passing.isSingle()) return p.errorSingle(ptr, set, resolver, owner);
         if (record) |r| return .{ .error_record = .{ .payload = r, .errors = set } };
-        return Result.errorScalar(try p.callbackScalar(bin.rhs, .result), set orelse return error.UnsupportedSignature);
+        return Result.errorScalar(try p.callbackScalar(payload, .result), set orelse return error.UnsupportedSignature);
     };
     return .{ .scalar = try p.callbackScalar(ref, .result) };
 }
@@ -5978,7 +5998,7 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
             named_result = try Signature.Named.create(arena, p, proto.result);
             break :result .plain_void;
         };
-        break :result try p.callbackResult(proto.result, resolver, owner);
+        break :result try p.callbackResult(proto.result, resolver, owner, proto.outer);
     };
     var sig: Signature = .init(proto.params.len, result_type, &.{});
     sig.named_result = named_result;
@@ -6018,7 +6038,7 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
             _ = try sig.place(&layout, i);
             continue;
         };
-        if (try p.decodeOptionalPointer(ref, resolver, true)) |opt| {
+        if (try p.decodeOptionalPointer(ref, resolver, true, proto.outer)) |opt| {
             if (opt != .optional_single or opt.optional_single.tagged()) return error.UnsupportedSignature;
             sig.optional_pointers.set(i);
             sig.passing[i] = opt.optional_single.passing;
@@ -6189,7 +6209,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
                 nested = .{ .record = record };
             }
         };
-        if (decl.linkage == .normal) if (try p.decodeOptionalPointer(ref, resolver, true)) |opt| {
+        if (decl.linkage == .normal) if (try p.decodeOptionalPointer(ref, resolver, true, &.{})) |opt| {
             sig.optional_pointers.set(index);
             switch (opt) {
                 .optional_single => |single| {

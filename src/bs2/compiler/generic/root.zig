@@ -191,7 +191,7 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
                     if (try operand(zir, param, body[body.len - 1]) != wrapper.toRef()) return error.UnsupportedSignature;
                     const child = zir.instructions.items(.data)[@backingInt(wrapper)].un_node.operand;
                     const ty = try typeExpr(zir, body[0 .. body.len - 2], child, params[0..i]);
-                    if (ty != .prototype) {
+                    if (ty != .prototype and ty != .callback) {
                         if (ty != .ref) return error.UnsupportedSignature;
                         const tag = tags[@backingInt(child.toIndex() orelse return error.UnsupportedSignature)];
                         if (tag != .decl_val and tag != .field_ptr_load) return error.UnsupportedSignature;
@@ -555,11 +555,13 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
             const block = zir.extraData(Inst.Block, inst.data.pl_node.payload_index);
             const inner = zir.bodySlice(block.end, block.data.body_len);
             const func = (try operand(zir, body[0], inner[inner.len - 1])).toIndex() orelse return error.UnsupportedSignature;
-            if (zir.instructions.items(.tag)[@backingInt(func)] != .func) return error.UnsupportedSignature;
+            const tag = zir.instructions.items(.tag)[@backingInt(func)];
+            if (tag != .func and tag != .func_fancy) return error.UnsupportedSignature;
             const info = zir.getFnInfo(func);
             if (info.param_body_inst != body[0] or info.body.len != 0 or inner[inner.len - 2] != func) return error.UnsupportedSignature;
             // Prototype return types are evaluated in the enclosing block.
-            const result_body = inner[info.total_params_len .. inner.len - 2];
+            const start = Callback.resultStart(zir, func, inner, info.total_params_len) catch return error.UnsupportedSignature;
+            const result_body = inner[start .. inner.len - 2];
             if (result_body.len != 0) _ = try Callback.checkType(zir, result_body, info.ret_ty_ref, &.{});
             return .{ .prototype = .{ .func = func, .outer = params } };
         },

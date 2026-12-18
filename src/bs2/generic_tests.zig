@@ -2885,6 +2885,69 @@ test "callback pointer parameters use the enclosing value type and preserve cons
     , "start"));
 }
 
+test "generic extern identity distinguishes declarations without calling them" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        extern fn first() void;
+        \\        extern fn second() void;
+        \\        inline fn Tag(comptime f: anytype) type {
+        \\            return struct { comptime { _ = f; } };
+        \\        }
+        \\    };
+        \\    return if (S.Tag(S.first) != S.Tag(S.second)) 42 else 1;
+        \\}
+    , "start", 42);
+}
+
+test "generic C supplier specializes its return type and checks the convention" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn get(comptime T: type, supplier: fn () callconv(.c) T) T { return supplier(); }
+        \\fn wide() callconv(.c) u16 { return 512; }
+        \\export fn start() u8 {
+        \\    if (get(u16, wide) != 512) return 1;
+        \\    return get(u8, small);
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "fn small() callconv(.c) u8 { return 42; }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ "fn small() u8 { return 42; }", "start"));
+}
+
+test "generic optional callback parameter binds the pointer child" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn absent(comptime T: type, comptime cb: ?*const fn (?*T) callconv(.c) void) bool { return cb == null; }
+        \\export fn start() u8 {
+        \\    if (absent(u32, destroy)) return 1;
+        \\    return if (absent(u32, null)) 42 else 2;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "fn destroy(p: ?*u32) callconv(.c) void { _ = p; }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(source ++ "fn destroy(p: ?*u8) callconv(.c) void { _ = p; }", "start"));
+}
+
+test "generic optional callback result specializes an error union payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read() error{}!u8 { return 42; }
+        \\fn lookup(comptime T: type) ?*const fn () error{}!T {
+        \\    if (T == void) return null;
+        \\    return read;
+        \\}
+        \\export fn start() u8 {
+        \\    if (null != lookup(void)) return 1;
+        \\    const cb = lookup(u8).?;
+        \\    return cb() catch 2;
+        \\}
+    , "start", 42);
+}
+
 test "runtime callback parameter and return types specialize independently at one declaration" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
