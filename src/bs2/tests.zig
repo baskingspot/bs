@@ -227,12 +227,15 @@ test "record fields, methods and slice strides survive independent layout and bo
         .{ resized ++ add ++ body, 42, 2 },
         .{ first ++ add ++ body, 42, 0 },
     };
-    for (cases) |case| {
-        const image = try s.compile(case[0], "main");
+    for (cases, 0..) |case, i| {
+        const source, const result, const reused = case;
+        const files = [_]Session.Source{.{ .path = "root.zig", .bytes = source }};
+        const image = try s.compileFiles(&files, "main");
         defer s.gpa.free(image);
-        try testing.expectEqual(case[2], s.committed.?.reused);
-        try compareFresh(s.gpa, case[0], "main", image);
-        if (native) try execute(image, .{ .exited = case[1] });
+        try testing.expectEqual(reused, s.committed.?.reused);
+        try checkImage(&files, "main", result, image);
+        // Exercise the resized record ABI with reused callers.
+        if (native and i == 3) try execute(image, .{ .exited = result });
     }
 }
 
@@ -265,13 +268,16 @@ test "one read-only array feeds indexing, iteration and slices across revisions"
         .{ external ++ edited ++ body, 33, 0 },
         .{ external ++ short ++ body, 7, 1 },
     };
-    for (cases) |case| {
-        const image = try s.compile(case[0], "main");
+    for (cases, 0..) |case, i| {
+        const source, const result, const reused = case;
+        const files = [_]Session.Source{.{ .path = "root.zig", .bytes = source }};
+        const image = try s.compileFiles(&files, "main");
         defer s.gpa.free(image);
         try testing.expectEqual(1, s.committed.?.data.count());
-        try testing.expectEqual(case[2], s.committed.?.reused);
-        try compareFresh(s.gpa, case[0], "main", image);
-        if (native) try execute(image, .{ .exited = case[1] });
+        try testing.expectEqual(reused, s.committed.?.reused);
+        try checkImage(&files, "main", result, image);
+        // Load the edited array through reused code on Linux.
+        if (native and i == 1) try execute(image, .{ .exited = result });
     }
 }
 
@@ -3226,7 +3232,19 @@ test "two exports, shared callees and cycles under reordered completions" {
         var reached: u8 = 0;
         for (s.committed.?.units.keys()) |name| reached |= @as(u8, 1) << @intCast(name[name.len - 1] - '0');
         try testing.expectEqual(live, reached);
-        try compareFresh(heap.allocator(), source, "f0", image);
+        // Share only immutable syntax. Recompute demand, code and link order
+        // from scratch while the committed file still owns the tree and ZIR.
+        const program = &s.committed.?.files.by_path.get("root.zig").?.program;
+        try testing.expectEqualStrings(source, program.tree.source);
+        const syntax: Session.Syntax = .{ .tree = program.tree, .zir = program.zir };
+        var fresh = Session.init(heap.allocator());
+        defer fresh.deinit();
+        _ = try fresh.request("root.zig", "f0");
+        try testing.expectEqual(null, try fresh.supplySyntax(&syntax));
+        try fresh.generate();
+        const clean = try fresh.finish();
+        defer heap.allocator().free(clean);
+        try testing.expectEqualSlices(u8, clean, image);
         previous = live;
     }
 }
