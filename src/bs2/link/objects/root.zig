@@ -439,6 +439,55 @@ test "both callers bind to the first selected weak COMDAT function" {
     }
 }
 
+test "only the selected COMDAT's RELA demands an archive provider" {
+    var a = fixture('a', 't', 'x') ++ @as([140]u8, @splat(0));
+    a[60] = 7;
+    a[132] = 0x22; // Weak t owns section 5, leaving a in section 1.
+    a[134] = 5;
+    a[136] = 0;
+    a[176] = 2;
+    @memcpy(a[520..584], a[264..328]);
+    a[296] = 1;
+    a[529] = 2; // AXG
+    a[544] = 65;
+    a[552] = 7;
+    @memcpy(a[584..648], a[456..520]);
+    a[592] = 0x40; // IG
+    a[593] = 2;
+    a[628] = 5;
+    a[460] = 17; // SHT_GROUP, linked to symtab 3, signature 2.
+    std.mem.writeInt(u64, a[480..488], 648, .little);
+    a[488] = 12;
+    a[500] = 2;
+    a[512] = 4;
+    a[648] = 1;
+    a[652] = 5;
+    a[656] = 6;
+    var b = a;
+    b[73] = 'b';
+    b[77] = 'z'; // No provider for the discarded call.
+    const lib = std.elf.ARMAG ++ header("x.o/") ++ fixture('x', 'y', 'a');
+    const inputs = [_]Input{ .{ .name = "a.o", .bytes = &a }, .{ .name = "b.o", .bytes = &b } };
+    var result = try resolve(testing.allocator, &.{}, &inputs, &.{.{ .name = "lib.a", .bytes = lib }}, "t");
+    defer result.deinit();
+    try testing.expectEqual(5, result.atoms.len);
+    try testing.expectEqualStrings("t", result.atoms[1].name);
+    try testing.expectEqualDeep(atom.Rel32.call("x", 2), result.atoms[1].calls[0]);
+    try testing.expectEqualStrings("x", result.atoms[3].name);
+
+    // Wrong target, missing SHF_GROUP, empty table or unsupported patch.
+    for ([_]usize{ 628, 593, 616, 184 }, [_]u8{ 2, 0, 0, 1 }) |at, value| {
+        var bad = a;
+        bad[at] = value;
+        try testing.expectError(error.UnsupportedRelocation, elf_object.Reader.init(&bad));
+    }
+    for ([_]u8{ 4, 5, 7 }) |index| {
+        var bad = a;
+        bad[656] = index;
+        try testing.expectError(error.UnsupportedObject, elf_object.Reader.init(&bad));
+    }
+}
+
 test "split text relocations call a private section which calls a global" {
     var b = fixture('h', 'a', 'a') ++ @as([160]u8, @splat(0));
     b[60] = 7;

@@ -122,22 +122,31 @@ pub const Reader = struct {
         var table: ?usize = null;
         var group: ?Elf.Shdr = null;
         var member: ?usize = null;
+        var member_rela: ?usize = null;
         var text_count: usize = 0;
         var rela_count: usize = 0;
         var adjacent_relas = true;
         for (sections, 0..) |s, i| {
             if (s.type != .NOBITS) _ = try range(bytes, s.offset, s.size);
-            // One COMDAT containing just its signature's text. The group
-            // precedes its member, and neither carries a relocation table.
+            // One COMDAT: its weak signature's text and optionally that
+            // text's RELA table, in that order. Both follow the group.
             if (s.type == .GROUP) {
-                if (group != null or @as(u64, @bitCast(s.flags)) != 0 or s.size != 8 or s.entsize != 4)
+                if (group != null or @as(u64, @bitCast(s.flags)) != 0 or (s.size != 8 and s.size != 12) or s.entsize != 4)
                     return error.UnsupportedObject;
-                const words = mem.bytesAsSlice(u32, bytes[s.offset..][0..8]);
+                const words = mem.bytesAsSlice(u32, bytes[s.offset..][0..s.size]);
                 if (words[0] != elf.GRP_COMDAT or words[1] <= i or words[1] >= sections.len) return error.UnsupportedObject;
                 group = s;
                 member = words[1];
+                if (words.len == 3) {
+                    if (words[2] <= i or words[2] == words[1] or words[2] >= sections.len) return error.UnsupportedObject;
+                    member_rela = words[2];
+                }
             }
-            if (s.flags.shf.GROUP or i == member) {
+            if (i == member_rela) {
+                if (s.type != .RELA or s.size == 0 or s.info != member or
+                    @as(u64, @bitCast(s.flags)) != elf.SHF_GROUP | elf.SHF_INFO_LINK) return error.UnsupportedRelocation;
+                // Fall through to the same validation and ownership checks as ordinary text.
+            } else if (s.flags.shf.GROUP or i == member) {
                 if (i != member or s.type != .PROGBITS or s.size == 0 or
                     @as(u64, @bitCast(s.flags)) != elf.SHF_ALLOC | elf.SHF_EXECINSTR | elf.SHF_GROUP) return error.UnsupportedObject;
                 text_count += 1;
@@ -166,7 +175,7 @@ pub const Reader = struct {
                     if (s.size == 0) continue;
                     if (s.info == 0) return error.UnsupportedRelocation;
                     const dest = sections[s.info];
-                    if (dest.type == .GROUP or dest.flags.shf.GROUP) return error.UnsupportedRelocation;
+                    if (dest.type == .GROUP or (dest.flags.shf.GROUP and i != member_rela)) return error.UnsupportedRelocation;
                     const data = try isData(bytes, sections, h.shstrndx, dest);
                     if (!data and !dest.flags.shf.EXECINSTR) continue;
                     if (s.type != .RELA or s.flags.shf.COMPRESSED or
