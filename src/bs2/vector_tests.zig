@@ -8,6 +8,49 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "vector bitcasts concatenate logical bits without scalar slot padding" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn probe(x: i5) u8 {
+        \\    const v: @Vector(4, i5) = .{ x, 6, -2, 11 };
+        \\    const n: u20 = @bitCast(v);
+        \\    if (n != 0x5f8d3) return 1;
+        \\    const a: [5]u4 = @bitCast(v);
+        \\    if (a[0] != 3 or a[1] != 13 or a[2] != 8 or a[3] != 15 or a[4] != 5) return 2;
+        \\    const back: @Vector(4, i5) = @bitCast(a);
+        \\    if (back[0] != -13 or back[2] != -2) return 3;
+        \\    return 0;
+        \\}
+        \\export fn main() u8 { return probe(-13); }
+    , "main", 0);
+    try tests.checkSource(&s,
+        \\fn probe(bits: u32) u8 {
+        \\    const bytes: @Vector(4, u8) = @bitCast(bits);
+        \\    if (bytes[0] != 0x45 or bytes[1] != 0x23 or bytes[2] != 0xc1 or bytes[3] != 0xff) return 4;
+        \\    const f: f32 = @bitCast(bytes);
+        \\    const words: @Vector(2, u16) = @bitCast(f);
+        \\    if (words[0] != 0x2345 or words[1] != 0xffc1) return 5;
+        \\    return 0;
+        \\}
+        \\export fn main() u8 { return probe(0xffc12345); }
+    , "main", 0);
+    // Little-endian bytes 1b 4f 88 2c d9 70 3a 5e b6 95. The last lane
+    // starts in the low word and ends in the high word.
+    try tests.checkSource(&s,
+        \\fn probe(top: u20) u8 {
+        \\    const v: @Vector(4, u20) = .{ 0x84f1b, 0xd92c8, 0xe3a70, top };
+        \\    const bits: u80 = @bitCast(v);
+        \\    if (bits != 0x95b65e3a70d92c884f1b) return 1;
+        \\    const back: @Vector(4, u20) = @bitCast(bits);
+        \\    if (back[3] != 0x95b65 or back[2] != 0xe3a70) return 2;
+        \\    return 0;
+        \\}
+        \\export fn main() u8 { return probe(0x95b65); }
+    , "main", 0);
+    try testing.expectError(error.InvalidBitCast, s.begin("export fn main() u16 { const v: @Vector(3, u5) = @splat(1); return @bitCast(v); }", "main"));
+}
+
 test "indexing vector arithmetic evaluates both operands once without creating a writable lane" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

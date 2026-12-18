@@ -6789,7 +6789,117 @@ fn negate(s: *Sema, operand: Operand, wrap: bool) !Operand {
     return s.binary(if (wrap) .sub_wrap else .sub, operand.value.ty, .{ .literal = 0 }, operand);
 }
 
+// Little-endian bitcasts consume the low bits of lane zero first. Array
+// slots and signed carriers can have padding that belongs to no lane.
+const CastBits = struct {
+    refs: []const ir.Ref,
+    stride: u16,
+    offset: u16 = 0,
+
+    fn laneBits(elem: Program.Scalar) !u16 {
+        return switch (elem) {
+            .boolean => 1,
+            .integer => |ty| if (ty.bits() > 0 and ty.bits() <= 64) ty.bits() else error.UnsupportedVectorValue,
+            .float => |width| @backingInt(width),
+            else => error.InvalidBitCast,
+        };
+    }
+
+    fn init(s: *Sema, input: Local, bits: u64) !CastBits {
+        const wide: ?Wide = switch (input) {
+            .wide => input.wide,
+            .wide_int => |v| if (v.ty.isWordPair()) try s.wideOperand(input, v.ty) else return error.UnsupportedVectorValue,
+            .extended_pair => input.extended_pair.bits,
+            .extended_float => |v| try s.extendedOperand(v.ref(), input),
+            else => null,
+        };
+        if (wide) |pair| {
+            if (bits != pair.ty.bits()) return error.InvalidBitCast;
+            return .{ .refs = try s.arena.dupe(ir.Ref, &.{ pair.lo, pair.hi }), .stride = 64 };
+        }
+        if (input.arrayValue()) {
+            const seq = input.sequence;
+            if (seq.elem != .scalar) return error.UnsupportedExpression;
+            const len = @as(u64, try seq.fixedLen(s)) + @intFromBool(seq.sentinel != null);
+            if (len * try laneBits(seq.elem.scalar) != bits) return error.InvalidBitCast;
+            return CastBits.init(s, try s.loadLanes(seq.ptr, seq.elem.scalar, @intCast(len), false), bits);
+        }
+        if (input.hasLanes()) {
+            const stride = try laneBits(s.vectorElement(input).scalar);
+            if (stride * vectorLen(input) != bits) return error.InvalidBitCast;
+            const refs = switch (input) {
+                .int_vector => input.int_vector.refs,
+                .float_vector => input.float_vector,
+                .bool_lanes => input.bool_lanes,
+                .byte_vector => blk: {
+                    const refs = try s.arena.alloc(ir.Ref, vectorLen(input));
+                    for (refs, 0..) |*r, i| r.* = try s.vectorLane(input, @intCast(i));
+                    break :blk refs;
+                },
+                else => unreachable,
+            };
+            return .{ .refs = refs, .stride = stride };
+        }
+        const r = switch (input) {
+            .integer => |op| if (op == .value and op.value.ty.bits() == bits) op.value.ref else return error.InvalidBitCast,
+            .float, .bool_vector => |ref| if (@backingInt(s.values.items[ref].width) == bits) ref else return error.InvalidBitCast,
+            else => return error.InvalidBitCast,
+        };
+        return .{ .refs = try s.arena.dupe(ir.Ref, &.{r}), .stride = @intCast(bits) };
+    }
+
+    fn take(src: *CastBits, s: *Sema, bits: u16) !ir.Ref {
+        var filled: u16 = 0;
+        var result: ir.Ref = undefined;
+        while (filled < bits) {
+            const n = @min(bits - filled, src.stride - src.offset);
+            const ref = src.refs[0];
+            const word = try s.coerce(.typed(s.values.items[ref].width.integer(), ref), usize_type);
+            var part = try s.shiftWord(word, .right, .{ .literal = src.offset });
+            // The destination truncates the last part. Only interior padding
+            // can overlap the next lane.
+            if (filled + n < bits and src.stride < @backingInt(s.values.items[ref].width)) {
+                part = try s.wordOp(.bit_and, part, try s.coerce(.{ .literal = ir.lowMask(@intCast(n)) }, usize_type));
+            }
+            result = if (filled == 0) part else try s.wordOp(.bit_or, result, try s.shiftWord(part, .left, .{ .literal = filled }));
+            filled += n;
+            src.offset += n;
+            if (src.offset == src.stride) {
+                src.refs = src.refs[1..];
+                src.offset = 0;
+            }
+        }
+        return result;
+    }
+
+    fn scalar(src: *CastBits, s: *Sema, ty: Int) !ir.Ref {
+        const word = try src.take(s, ty.bits());
+        const ref = try s.intCast(.typed(usize_type, word), Program.storageWidth(ty).integer(), false);
+        return s.restorePadding(ty, ref, .low);
+    }
+};
+
+fn castLanes(s: *Sema, input: Local, elem: Program.Scalar, len: u64) !Local {
+    const bits = try CastBits.laneBits(elem);
+    const total = std.math.mul(u64, len, bits) catch return error.InvalidBitCast;
+    var src = try CastBits.init(s, input, total);
+    const ty = if (elem == .integer) elem.integer else try Int.init(.unsigned, bits);
+    const refs = try s.arena.alloc(ir.Ref, @intCast(len));
+    for (refs) |*r| r.* = try src.scalar(s, ty);
+    return .lanes(elem, refs);
+}
+
+fn castVectorPair(s: *Sema, input: Local, ty: Int) !Wide {
+    var src = try CastBits.init(s, input, ty.bits());
+    const lo = try src.take(s, 64);
+    return s.maskPair(ty, lo, try src.take(s, ty.bits() - 64));
+}
+
 fn bitCast(s: *Sema, value: Local, bits: u16) !ir.Ref {
+    if (value.hasLanes() or value == .bool_vector) {
+        var src = try CastBits.init(s, value, bits);
+        return src.scalar(s, try Int.init(.unsigned, bits));
+    }
     switch (value) {
         .integer => |op| if (op == .value and op.value.ty.bits() == bits) return op.value.ref,
         .float => |ref| if (@backingInt(s.values.items[ref].width) == bits) return ref,
@@ -6836,6 +6946,7 @@ fn byteArray(s: *const Sema, value: Local, bits: u16) !Sequence {
 
 fn wideBitCast(s: *Sema, ref: Inst.Ref, to: Int, depth: u32) !Local {
     const input = try s.bitCastInput(ref, depth);
+    if (input.hasLanes()) return .{ .wide = try s.castVectorPair(input, to) };
     if (input == .extended_pair) return .{ .wide = try s.reinterpretPair(input.extended_pair.bits, to) };
     if (input == .extended_float) switch (input.extended_float) {
         inline else => |x| {
@@ -6861,6 +6972,10 @@ fn reinterpretPair(s: *Sema, w: Wide, to: Int) !Wide {
 
 fn integerBitCast(s: *Sema, ref: Inst.Ref, to: Int, depth: u32) !Operand {
     const input = try s.bitCastInput(ref, depth);
+    if (input.hasLanes()) {
+        var src = try CastBits.init(s, input, to.bits());
+        return .typed(to, try src.scalar(s, to));
+    }
     if (input == .wide) return error.InvalidBitCast;
     if (input == .packed_value) {
         const value = input.packed_value;
@@ -6868,7 +6983,7 @@ fn integerBitCast(s: *Sema, ref: Inst.Ref, to: Int, depth: u32) !Operand {
         return .typed(to, if (to.signedness() == .signed) try s.restorePadding(to, value.ref, .low) else value.ref);
     }
     if (input == .bool_vector) {
-        if (to != s.values.items[input.bool_vector].width.integer()) return error.InvalidBitCast;
+        if (to.bits() != @backingInt(s.values.items[input.bool_vector].width)) return error.InvalidBitCast;
         return .typed(to, input.bool_vector);
     }
     if (input == .sequence) {
@@ -6943,6 +7058,7 @@ fn pairLocal(extended: Inst.Ref, ty: Int, lo: ir.Ref, hi: ir.Ref) Local {
 
 fn extendedBits(s: *Sema, target: Inst.Ref, input: Local) !Local {
     const ty = extendedCarrier(target);
+    if (input.hasLanes()) return s.extendedBits(target, .{ .wide = try s.castVectorPair(input, ty) });
     const src = switch (input) {
         inline .wide, .wide_int => |v| v.ty,
         else => return error.InvalidBitCast,
@@ -9856,10 +9972,13 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             }
             if (tag == .bitcast and target == .vector) {
                 const v = target.vector;
-                if (!v.lane.child().is(.u8_type)) return error.UnsupportedVectorValue;
-                const width = try maskWidth(v.len);
-                const seq = try s.byteArray(try s.bitCastInput(cast.rhs, depth + 1), @intCast(v.len * 8));
-                return s.snapshotVector(seq.ptr, width);
+                const lane = try vectorScalar(v);
+                const input = try s.bitCastInput(cast.rhs, depth + 1);
+                if (input.arrayValue() and input.sequence.elem.same(.{ .scalar = .{ .integer = byte } }) and v.lane.child().is(.u8_type) and (v.len == 8 or v.len == 16)) {
+                    const seq = try s.byteArray(input, @intCast(v.len * 8));
+                    return s.snapshotVector(seq.ptr, try maskWidth(v.len));
+                }
+                return s.castLanes(input, lane, v.len);
             }
             if (target == .vector) return s.vectorCast(tag, target.vector, try s.infer(cast.rhs, depth + 1, null));
             if (target != .ref) break :blk false;
@@ -10276,7 +10395,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (s.variables.contains(ptr)) return s.loadVariable(ptr);
             if (try s.packedVariable(ptr)) |target| return target.load(s);
             if (s.outer) |outer| if (outer.locals.get(ptr)) |local| {
-                if (local == .packed_value or (s.query_depth != 0 and local == .cursor)) return (try s.findLocal(ptr)).?;
+                if (local == .packed_value or local == .int_vector or (s.query_depth != 0 and local == .cursor)) return (try s.findLocal(ptr)).?;
             };
             if (s.locals.get(ptr)) |local| {
                 if (local == .function_slot) return .{ .function_pointer = .{
@@ -12527,7 +12646,9 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
         if (bound.extendedFloat()) {
             // @bitCast in the initializer needs the destination type.
             const ptr = try s.bindExtended(store.lhs, bound.ref);
-            try s.storeExtended(ptr, bound.ref, try s.infer(store.rhs, 0, null));
+            if (store.rhs == .undef) {
+                try s.poison(ptr, try s.coerce(.{ .literal = 16 }, usize_type));
+            } else try s.storeExtended(ptr, bound.ref, try s.infer(store.rhs, 0, null));
             return null;
         }
         if (bound == .layout_int and bound.layout_int.bits() > 128) {
@@ -13750,10 +13871,15 @@ fn arrayBitCast(s: *Sema, ty: Inst.Ref, i: Inst.Index) !?Local {
     const array = try p.arrayType(target.toRef());
     const query: LayoutQuery = .{ .sema = s, .file = s.file };
     const elem = try query.element(array.elem_type);
-    if (elem != .scalar or elem.scalar != .integer or elem.scalar.integer.bits() != 8) return error.UnsupportedExpression;
     const len = try query.length(array.len, 0);
+    const input = try s.infer(cast.rhs, 0, null);
+    if (elem == .scalar and (input.hasLanes() or input == .bool_vector)) {
+        const lanes = try s.castLanes(input, elem.scalar, len);
+        return .{ .sequence = try s.vectorArray(lanes) };
+    }
+    if (elem != .scalar or elem.scalar != .integer or elem.scalar.integer.bits() != 8) return error.UnsupportedExpression;
     if (len > 8) return error.InvalidBitCast;
-    const value = try s.bitCast(try s.infer(cast.rhs, 0, null), @intCast(len * 8));
+    const value = try s.bitCast(input, @intCast(len * 8));
     // The private slot fits the entire carrier, but only the low
     // logical bytes belong to the array on little-endian x86.
     const width = s.values.items[value].width;
