@@ -2925,6 +2925,8 @@ fn mathRuntime(b: *std.Build, zig_lib_dir: []const u8) std.Build.LazyPath {
         .valgrind = false,
         .error_tracing = false,
     }) });
+    // Otherwise LLVM re-emits the unchanged runtime on each live Debug edit.
+    rt.incremental = false;
     rt.link_function_sections = true;
     rt.link_data_sections = true;
     rt.bundle_compiler_rt = false;
@@ -2933,11 +2935,13 @@ fn mathRuntime(b: *std.Build, zig_lib_dir: []const u8) std.Build.LazyPath {
     inline for (ops) |op| math.addArgs(&.{ "-u", op, "-u", op ++ "f" });
     math.addFileArg(rt.getEmittedBin());
     math.addArg("-o");
-    const trim = b.addRunArtifact(b.addExecutable(.{ .name = "math_object", .root_module = b.createModule(.{
+    const tool = b.addExecutable(.{ .name = "math_object", .root_module = b.createModule(.{
         .root_source_file = b.path("tools/math_object.zig"),
         .target = b.graph.host,
         .optimize = .debug,
-    }) }));
+    }) });
+    tool.incremental = false;
+    const trim = b.addRunArtifact(tool);
     trim.addFileArg(math.addOutputFileArg("exports.o"));
     return trim.addOutputFileArg("math.o");
 }
