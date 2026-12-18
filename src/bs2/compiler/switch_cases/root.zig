@@ -50,7 +50,7 @@ pub const Arm = struct {
 pub const Selection = struct {
     index: Zir.UnwrappedSwitchBlock.Case.Index,
     body: []const Inst.Index,
-    captures_payload: bool,
+    capture: Inst.SwitchBlock.ProngInfo.Capture,
     capture_items: []const Item,
 
     pub fn expression(sel: Selection, zir: Zir, target: Inst.Index) !Inst.Ref {
@@ -86,7 +86,7 @@ pub fn selectFallback(block: Zir.UnwrappedSwitchBlock) !Selection {
     if (block.prong_infos.len != 0 or block.has_continue or block.has_under) return error.UnsupportedExpression;
     const arm = block.else_case orelse return error.UnsupportedExpression;
     if (arm.is_inline or arm.has_tag_capture or arm.capture == .by_ref) return error.UnsupportedExpression;
-    return .{ .body = arm.body, .index = arm.index, .captures_payload = arm.capture == .by_val, .capture_items = &.{} };
+    return .{ .body = arm.body, .index = arm.index, .capture = arm.capture, .capture_items = &.{} };
 }
 
 /// Validate against the enum carried by the field, not the field tag.
@@ -113,7 +113,7 @@ pub fn selectUnion(arena: Allocator, zir: Zir, block: Zir.UnwrappedSwitchBlock, 
     defer seen.deinit(arena);
     var sel = try selectNamed(zir, block, fields, &seen, true, active);
     // Field access can put a ref before the payload's debug binding.
-    if (sel.captures_payload) {
+    if (sel.capture != .none) {
         const tags = zir.instructions.items(.tag);
         const n: usize = @intFromBool(sel.body.len != 0 and tags[@backingInt(sel.body[0])] == .ref);
         if (sel.body.len > n and tags[@backingInt(sel.body[n])] == .dbg_var_val)
@@ -137,7 +137,7 @@ fn selectNamed(zir: Zir, block: Zir.UnwrappedSwitchBlock, members: anytype, seen
             if (seen.isSet(index)) return error.UnsupportedExpression;
             seen.set(index);
             if (is_union) {
-                if (info.is_inline or info.has_tag_capture or info.capture == .by_ref) return error.UnsupportedExpression;
+                if (info.is_inline or info.has_tag_capture) return error.UnsupportedExpression;
                 if (info.capture != .none and members.values()[index] == .void_type) return error.UnsupportedExpression;
                 if (index != key) continue;
             } else {
@@ -146,7 +146,7 @@ fn selectNamed(zir: Zir, block: Zir.UnwrappedSwitchBlock, members: anytype, seen
                 if (info.capture != .none and (@TypeOf(key) != std.lang.TypeId or (key != .int and key != .vector and key != .float and key != .pointer and key != .@"struct") or
                     info.capture != .by_val or c.item_infos.len != 1)) return error.UnsupportedExpression;
             }
-            selected = .{ .index = c.index, .body = zir.bodySlice(offset, info.body_len), .captures_payload = info.capture == .by_val, .capture_items = c.item_infos };
+            selected = .{ .index = c.index, .body = zir.bodySlice(offset, info.body_len), .capture = info.capture, .capture_items = c.item_infos };
         }
         offset += info.body_len;
     }
@@ -158,7 +158,7 @@ fn selectNamed(zir: Zir, block: Zir.UnwrappedSwitchBlock, members: anytype, seen
     }
     if (selected) |sel| return sel;
     const other = block.else_case.?;
-    return .{ .index = other.index, .body = other.body, .captures_payload = false, .capture_items = &.{} };
+    return .{ .index = other.index, .body = other.body, .capture = .none, .capture_items = &.{} };
 }
 
 /// Primitive type labels are single breaks to the switch. Never skip
@@ -183,12 +183,12 @@ pub fn selectType(zir: Zir, i: Inst.Index, key: Inst.Ref) !Selection {
             seen.set(@backingInt(label));
             if (label != key) continue;
             if (info.has_tag_capture or info.capture == .by_ref) return error.UnsupportedExpression;
-            selected = .{ .index = c.index, .body = body, .captures_payload = info.capture == .by_val, .capture_items = c.item_infos };
+            selected = .{ .index = c.index, .body = body, .capture = info.capture, .capture_items = c.item_infos };
         }
     }
     if (selected) |sel| return sel;
     if (other.has_tag_capture or other.capture == .by_ref) return error.UnsupportedExpression;
-    return .{ .index = other.index, .body = other.body, .captures_payload = other.capture == .by_val, .capture_items = &.{} };
+    return .{ .index = other.index, .body = other.body, .capture = other.capture, .capture_items = &.{} };
 }
 
 /// Cases and ranges live in arena (including partial allocations on error).

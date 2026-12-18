@@ -1052,6 +1052,48 @@ test "local tagged union switch selects the active scalar payload" {
     , "start", 7);
 }
 
+test "local union captures a computed type and borrows only the selected payload" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\fn add(p: *c_int) void { p.* += 5; }
+        \\fn read(n: i32) i32 {
+        \\    const Tag = enum(i8) { a = 27, b = -3, c = 11 };
+        \\    const T = @Int(.signed, 32);
+        \\    const U = union(Tag) { a: c_int, b: T, c: T };
+        \\    var u = U{ .b = n };
+        \\    const old = u;
+        \\    const ptr = switch (u) { .c => unreachable, .a, .b => |*p| p };
+        \\    add(ptr);
+        \\    switch (u) {
+        \\        .b => |*p| { p.* += 1; },
+        \\        else => return 1,
+        \\    }
+        \\    if (@backingInt(u) != -3 or old.b != n or ptr.* != n + 6) return 2;
+        \\    return switch (u) { .a, .b => |v| v, .c => unreachable };
+        \\}
+        \\export fn start() i32 { return read(36); }
+    , "start", 42);
+}
+
+test "union pointer capture preserves constness and rejects widening or escaping stack borrows" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head = "export fn start() u8 { const U = union(enum) { a: u8, b: u16 }; ";
+    const read = head ++ "const u: U = .{ .a = 42 }; switch (u) { .a => |*p| ";
+    try tests.checkSource(&session, read ++ "return p.*, .b => unreachable } }", "start", 42);
+    try testing.expectError(error.TypeMismatch, session.compile(read ++ "{ p.* = 1; }, .b => unreachable } return u.a; }", "start"));
+    try testing.expectError(error.TypeMismatch, session.compile(head ++ "var u: U = .{ .a = 42 }; switch (u) { .a, .b => |*p| return p.* } }", "start"));
+    try testing.expectError(error.UnsupportedBody, session.compile(
+        \\fn leak() *u8 {
+        \\    const U = union(enum) { a: u8, b };
+        \\    var u: U = .{ .a = 42 };
+        \\    switch (u) { .a => |*p| return p, .b => unreachable }
+        \\}
+        \\export fn start() u8 { return leak().*; }
+    , "start"));
+}
+
 test "tagged union construction leaves namespace members cold until lookup" {
     var session = Session.init(gpa);
     defer session.deinit();

@@ -122,6 +122,11 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
             .atomic_load => &.{zir.extraData(Inst.AtomicLoad, data[i].pl_node.payload_index).data.ptr},
             .atomic_store => &.{zir.extraData(Inst.AtomicStore, data[i].pl_node.payload_index).data.ptr},
             .atomic_rmw => &.{zir.extraData(Inst.AtomicRmw, data[i].pl_node.payload_index).data.ptr},
+            .switch_block_ref => {
+                const block = zir.getSwitchBlock(@fromBackingInt(@intCast(i)));
+                try result.put(arena, block.main_operand, {});
+                continue;
+            },
             .ref => {
                 // Repeated &x on a const binding must name one object too.
                 try result.put(arena, data[i].un_tok.operand, {});
@@ -151,6 +156,10 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
                 // That write stays in the evaluator's shared cell.
                 .alloc_comptime_mut => if (tag != .optional_payload_safe_ptr and tag != .optional_payload_unsafe_ptr)
                     try result.put(arena, ref, {}),
+                .field_ptr => {
+                    const field = zir.extraData(Inst.Field, data[@backingInt(alloc)].pl_node.payload_index).data;
+                    try result.put(arena, field.lhs, {});
+                },
                 else => {},
             }
         }

@@ -61,8 +61,8 @@ fn result(zir: *const Zir, owner: Inst.Index, body: []const Inst.Index, comptime
     for (body[0 .. body.len - 1]) |i| switch (zir.instructions.items(.tag)[@backingInt(i)]) {
         .dbg_stmt => {},
         .extended => switch (zir.instructions.items(.data)[@backingInt(i)].extended.opcode) {
-            .closure_get => return error.UnsupportedUnionCapture,
-            .this, .struct_decl, .union_decl, .enum_decl => if (kind != .type) return unsupported,
+            .closure_get => if (kind != .type) return error.UnsupportedUnionCapture,
+            .this, .struct_decl, .tuple_decl, .union_decl, .enum_decl => if (kind != .type) return unsupported,
             else => return unsupported,
         },
         .decl_val, .int_type, .ptr_type, .array_type => if (kind != .type) return unsupported,
@@ -157,7 +157,8 @@ test "unsupported declarations and field bodies fail at their own boundary" {
     var captured = try generate("fn U(comptime T: type) type { return union(enum) { a: T }; }");
     defer captured.deinit(testing.allocator);
     var union_type = try firstUnion(&captured);
-    try testing.expectError(error.UnsupportedUnionCapture, union_type.next());
+    const payload = (try union_type.next()).?.payload.toIndex().?;
+    try testing.expectEqual(Inst.Extended.closure_get, captured.instructions.get(@backingInt(payload)).data.extended.opcode);
     inline for (.{
         .{ "union(enum) { a, b: blk: { run(); break :blk u8; } }", error.UnsupportedUnionType },
         .{ "union(enum(u8)) { a, b = tag() }", error.UnsupportedUnionValue },
