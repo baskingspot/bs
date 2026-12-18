@@ -1422,6 +1422,40 @@ test "dispatch pointers bind imported records independently of layout availabili
     try tests.checkFiles(&s, &files, "start", 37);
 }
 
+test "aligned slice pointee alignment does not change the following field offset" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const config =
+        \\const Options = struct { alignment: ?usize = null };
+        \\const fallback: ?usize = switch (@import("builtin").os.tag) { .linux => 4 << 10, else => null };
+        \\pub const page: usize = options.alignment orelse (fallback orelse @compileError("missing"));
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const R = @import("state.zig");
+        \\export fn start() usize {
+        \\    var r: R = undefined;
+        \\    r.pos = 43;
+        \\    return r.pos + @sizeOf(R) + @alignOf(R) + @offsetOf(R, "pos");
+        \\}
+        },
+        .{ .path = "state.zig", .bytes =
+        \\memory: []align(config.page) u8,
+        \\pos: usize,
+        \\section: ?Section,
+        \\const config = @import("config.zig");
+        \\const Section = if (@import("builtin").os.tag == .windows) u64 else void;
+        },
+        .{ .path = "config.zig", .bytes = config ++ "const options: Options = .{};" },
+    };
+    const R = struct { memory: []align(4096) u8, pos: usize, section: ?void };
+    try tests.checkFiles(&s, &files, "start", 43 + @sizeOf(R) + @alignOf(R) + @offsetOf(R, "pos"));
+    files[2].bytes = config ++ "const options: Options = .{ .alignment = 3 };";
+    try testing.expectError(error.OutOfRange, s.beginFiles(&files, "start"));
+    files[2].bytes = "const page: usize = 64;";
+    try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
+}
+
 test "imported pointer loads and stores follow edits to embedded storage" {
     const root =
         \\const R = @import("state.zig");

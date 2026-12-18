@@ -6100,8 +6100,13 @@ const LayoutQuery = struct {
         while (fields.next()) |field| {
             const i = (try p.result(field.type_body)).toIndex() orelse continue;
             if (p.tag(i) == .block or p.tag(i) == .switch_block) return true;
+            if (alignedSlice(p, i)) return true;
         }
         return false;
+    }
+
+    fn alignedSlice(p: *const Program, i: Inst.Index) bool {
+        return p.tag(i) == .ptr_type and p.data(i).ptr_type.size == .slice and p.data(i).ptr_type.flags.has_align;
     }
 
     fn conditionalLayout(q: LayoutQuery, ref: Inst.Ref, depth: u32) anyerror!?PointerLayout {
@@ -6114,9 +6119,6 @@ const LayoutQuery = struct {
             else => return err,
         } orelse return null;
         const p = &s.files.by_path.values()[ns.file].program;
-        const decl = p.zir.getStructDecl(ns.container);
-        // Imported records without defaults already went through valueRecord.
-        if (p != &q.file.program and decl.field_default_body_lens == null) return null;
         if (!try selectedFields(p, ns.container)) return null;
         const layout = try PointerLayout.resolve(s, ns, depth);
         try s.visit(reached.items);
@@ -6389,6 +6391,7 @@ const LayoutQuery = struct {
                         const ty = local.nominal_type;
                         if (try ty.file.program.recordType(ty.index)) |r| return q.recordLayout(r);
                         if (ty.file == q.file) if (try q.containerShape(ty.index, depth, shapes)) |info| return info;
+                        if (ty.file != q.file) if (try q.conditionalShape(ref, depth)) |info| return info;
                     }
                 }
             },
@@ -6603,7 +6606,7 @@ fn selectedOperand(s: *Sema, file: *const Files.File, operand: Inst.Ref, walk: *
 
 /// Follow the selected initializer without requiring a runtime layout for
 /// unrelated fields. Defaults live in the type's file, overrides in the caller's.
-fn projectedScalar(s: *Sema, bound: Files.ScalarDecl, name: []const u8, walk: *ScalarWalk, initial_depth: u32) !ScalarValue {
+fn projectedScalar(s: *Sema, bound: Files.ScalarDecl, name: []const u8, walk: *ScalarWalk, initial_depth: u32, unwrap: bool) !ScalarValue {
     var current = bound;
     const program = &bound.file.program;
     const annotation = try program.scalarBody(bound.decl.type_body orelse return error.UnsupportedExpression);
@@ -6657,18 +6660,17 @@ fn projectedScalar(s: *Sema, bound: Files.ScalarDecl, name: []const u8, walk: *S
             const selected = std.mem.eql(u8, key, name);
             if (!selected and !(field.is_comptime and input != null)) continue;
             var resolved: ?ScalarValue = null;
-            const ty = try source.scalarCastType(try source.scalarBody(field.type_body));
+            const ref = try source.scalarBody(field.type_body);
+            const ty = if (selected and unwrap) try optionalInteger(source, ref) else try source.scalarCastType(ref);
             // An override replaces the value, not Zig's check of the default.
             if (field.default_body) |body| {
                 const previous = walk.container;
                 walk.container = .{ .owner = index, .scope = .file };
                 defer walk.container = previous;
-                const value = try s.scalarExpr(def.file, try source.scalarBody(body), walk, depth + 1, record.fields_baseline_src_node);
-                resolved = try s.coerceScalar(value, ty);
+                resolved = try s.scalarInitializer(def.file, try source.scalarBody(body), ty, walk, depth + 1, record.fields_baseline_src_node);
             }
             if (input) |entry| {
-                const value = try s.scalarExpr(current.file, entry.value, walk, depth + 1, decl.src_node);
-                const actual = try s.coerceScalar(value, ty);
+                const actual = try s.scalarInitializer(current.file, entry.value, ty, walk, depth + 1, decl.src_node);
                 if (field.is_comptime and !std.meta.eql(resolved orelse return error.TypeMismatch, actual)) return error.TypeMismatch;
                 resolved = actual;
             }
@@ -6681,6 +6683,10 @@ fn projectedScalar(s: *Sema, bound: Files.ScalarDecl, name: []const u8, walk: *S
 }
 
 fn resolveScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u32) anyerror!ScalarValue {
+    return s.scalarBindingValue(bound, walk, depth, false);
+}
+
+fn scalarBindingValue(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u32, unwrap: bool) anyerror!ScalarValue {
     const p = &bound.file.program;
     var site: expression_site.Scalar = .declaration;
     errdefer if (s.error_file == null) {
@@ -6701,7 +6707,16 @@ fn resolveScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u3
         walk.captures = null;
         walk.container = if (bound.owner) |owner| .{ .owner = owner, .scope = .file } else null;
     }
-    if (bound.field) |name| return s.projectedScalar(bound, name, walk, depth);
+    if (bound.field) |name| return s.projectedScalar(bound, name, walk, depth, unwrap);
+    // Only an orelse consumes the payload. Ordinary scalar reads must still
+    // reject an optional, even when its initializer is non-null.
+    if (unwrap) {
+        const decl = bound.decl;
+        if (decl.kind != .@"const" or decl.linkage != .normal) return error.UnsupportedExpression;
+        const ty = try optionalInteger(p, try p.scalarBody(decl.type_body orelse return error.UnsupportedExpression));
+        const body = try s.files.selectedBody(s.arena, p, decl.value_body orelse return error.UnsupportedExpression, &walk.reached);
+        return s.scalarInitializer(bound.file, try p.scalarBody(body), ty, walk, depth, decl.src_node);
+    }
     if (bound.isTypeInfo()) return .info_type;
     if (bound.isTypeId()) return .info_tag;
     const init_value: Program.ScalarInit = p.scalarInit(bound.decl, &site) catch |err| init: {
@@ -6870,6 +6885,18 @@ fn literalType(p: *const Program, ref: Inst.Ref) ?Program.TypeValue {
     return null;
 }
 
+fn optionalInteger(p: *const Program, ref: Inst.Ref) !Program.Scalar {
+    const payload = try p.optionalPayload(ref) orelse return error.TypeMismatch;
+    if (payload != .integer) return error.UnsupportedExpression;
+    return .{ .optional = payload };
+}
+
+fn scalarInitializer(s: *Sema, file: *const Files.File, ref: Inst.Ref, ty: Program.Scalar, walk: *ScalarWalk, depth: u32, baseline: Ast.Node.Index) !ScalarValue {
+    if (ty == .optional and ref == .null_value) return .null_value;
+    const value = try s.scalarExpr(file, ref, walk, depth, baseline);
+    return s.coerceScalar(value, if (ty == .optional) ty.optional.scalar() else ty);
+}
+
 fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWalk, depth: u32, baseline: Ast.Node.Index) anyerror!ScalarValue {
     errdefer s.expressionFailure(file, baseline, ref);
     if (depth >= 64 or walk.remaining == 0) return error.ExpressionTooDeep;
@@ -7012,14 +7039,20 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
             value.integer.number ^= mask;
             return value;
         },
-        .shr => {
+        .shr, .shl => |tag| {
             const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
             var lhs = try s.scalarExpr(file, bin.lhs, walk, depth + 1, baseline);
             const rhs = try s.scalarExpr(file, shiftOperand(p, bin.rhs), walk, depth + 1, baseline);
             if (lhs != .integer or rhs != .integer) return error.TypeMismatch;
             const n = rhs.integer.number;
             if (lhs.integer.ty) |ty| if (n >= @max(1, ty.bits())) return error.OutOfRange;
-            lhs.integer.number = (try Number.shiftRight(.{ .small = lhs.integer.number }, s.arena, n)).small;
+            const x: Number = .{ .small = lhs.integer.number };
+            const result = if (tag == .shr) try x.shiftRight(s.arena, n) else if (lhs.integer.ty) |ty|
+                try x.shiftLeftFixed(s.arena, ty, std.math.cast(u16, n) orelse return error.OutOfRange, false)
+            else
+                try x.shiftLeft(s.arena, n);
+            if (result != .small) return error.UnsupportedExpression;
+            lhs.integer.number = result.small;
             return lhs;
         },
         .bool_br_and, .bool_br_or => |tag| {
@@ -7053,7 +7086,20 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
             return .{ .boolean = std.math.compare(lhs.integer.number, op, rhs.integer.number) };
         },
         .has_decl, .has_field, .field_type_ref => return (try types.memberQuery(i, depth)).scalar(),
-        .block => return s.scalarExpr(file, try s.selectedScalar(file, i, walk, depth, baseline), walk, depth + 1, baseline),
+        .block => {
+            if (p.tree.nodeTag(p.data(i).pl_node.src_node.toAbsolute(baseline)) == .@"orelse") {
+                const cond = try p.conditional(i);
+                const check = cond.condition.toIndex() orelse return error.UnsupportedExpression;
+                if (p.tag(check) != .is_non_null) return error.UnsupportedExpression;
+                try p.checkSelector(p.blockBody(i), check);
+                var fields: [names.max_fields][]const u8 = undefined;
+                const path = try names.readLexical(&p.zir, p.data(check).un_node.operand, null, &fields);
+                const value = try s.scalarBindingValue(try s.bindConstant(file, path, walk, null), walk, depth + 1, true);
+                if (value != .null_value) return value;
+                return s.scalarExpr(file, try p.scalarBody(cond.no), walk, depth + 1, baseline);
+            }
+            return s.scalarExpr(file, try s.selectedScalar(file, i, walk, depth, baseline), walk, depth + 1, baseline);
+        },
         .switch_block => {
             const operand = try p.unalias(p.zir.getSwitchBlock(i).main_operand, null);
             const body = if (literalType(p, operand)) |ty| blk: {
@@ -24320,6 +24366,7 @@ const PointerLayout = struct {
         if (child.toIndex()) |i| if (p.tag(i) == .optional_type) {
             child = p.data(i).un_node.operand;
         };
+        if (child.toIndex()) |i| if (LayoutQuery.alignedSlice(p, i)) return .layout_only;
         const ptr = try pointer.decode(&p.zir, child) orelse return .layout_only;
         if (!ptr.passing.isSlice()) return .layout_only;
         for (f.type_body) |i| switch (p.tag(i)) {
@@ -24366,12 +24413,13 @@ const PointerLayout = struct {
                 ty = .layout_only;
             } else if (ty == .layout_only) {
                 // A value copy needs the address, not the pointee's layout.
-                if (try pointer.decode(&p.zir, f.raw.ty)) |ptr| {
+                if (f.raw.ty.toIndex()) |idx| if (p.tag(idx) == .ptr_type and p.data(idx).ptr_type.size == .one) {
+                    const ptr = (try pointer.decode(&p.zir, f.raw.ty)).?;
                     ty = p.namedPointerField(arena, ns.container, ptr) catch |err| switch (err) {
                         error.OutOfMemory => return err,
                         else => .layout_only,
                     };
-                }
+                };
             }
             field.* = .{
                 .name = f.raw.name,
@@ -24474,10 +24522,29 @@ const PointerLayout = struct {
         };
         // Non-allowzero pointers and slices use their null pointer as the
         // optional discriminator. Their pointees need no layout here.
-        if (try pointer.decode(&p.zir, child)) |ptr| {
+        const passing = blk: {
+            if (child.toIndex()) |i| if (LayoutQuery.alignedSlice(p, i)) {
+                const ptr = try pointer.aligned(&p.zir, p.data(i).ptr_type);
+                // Validate the pointee alignment in the field's namespace. The
+                // slice itself still occupies two naturally aligned words.
+                const owner = if (scope) |ns| ns.owner else Inst.Index.main_struct_inst;
+                const baseline = switch (p.data(owner).extended.opcode) {
+                    .struct_decl => p.zir.getStructDecl(owner).fields_baseline_src_node,
+                    .union_decl => p.zir.getUnionDecl(owner).fields_baseline_src_node,
+                    else => return error.UnsupportedSignature,
+                };
+                var walk: ScalarWalk = .{ .container = scope };
+                const q: LayoutQuery = .{ .sema = s, .file = file, .scalar = .{ .walk = &walk, .baseline = baseline } };
+                _ = try pointer.byteAlignment(try q.length(ptr.alignment, depth + 1));
+                try reached.appendSlice(s.arena, walk.reached.items);
+                break :blk ptr.passing();
+            };
+            break :blk if (try pointer.decode(&p.zir, child)) |ptr| ptr.passing else null;
+        };
+        if (passing) |mode| {
             const word = (Program.Scalar{ .integer = usize_type }).layout();
-            const layout = if (ptr.passing.isSlice()) try word.array(2) else word;
-            return payloadLayout(layout, child != ref and ptr.passing.acceptsZero());
+            const layout = if (mode.isSlice()) try word.array(2) else word;
+            return payloadLayout(layout, child != ref and mode.acceptsZero());
         }
         const ty = p.typeValue(child);
         if (ty == .layout_int) return payloadLayout(integerLayout(s, ty.layout_int), child != ref);
@@ -24516,7 +24583,16 @@ const PointerLayout = struct {
         if (ns) |n| return payloadLayout(try recordStorage(s, n, if (child == ref) field else null, depth, reached), child != ref);
         if (child != ref) {
             // Only proven error sets use the reserved zero error code for null.
-            const set = try fieldErrors(s, p, scope, path, reached);
+            const set = fieldErrors(s, p, scope, path, reached) catch |err| {
+                if (err != error.UnsupportedSignature) return err;
+                const member = try s.files.memberType(s.arena, file, scope, path, reached, &origin);
+                const payload: Program.Payload = switch (member.ref) {
+                    .void_type => .void_value,
+                    .noreturn_type => .never,
+                    else => try .fromScalar(try member.file.program.typeValue(member.ref).scalar()),
+                };
+                return payload.optionalLayout();
+            };
             if (field != null and set.members.len <= 255) field.?.value = .{ .optional_error = try set.fieldCodes(s.evaluation.symbols) };
             return Program.ErrorSet.layout;
         }
