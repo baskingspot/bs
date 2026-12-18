@@ -2835,6 +2835,16 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
     };
 }
 
+pub fn typeInfoMember(p: *const Program, i: Inst.Index, kind: []const u8, name: []const u8) ?Inst.Ref {
+    if (p.tag(i) != .field_ptr_load) return null;
+    const member = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+    const owner = member.lhs.toIndex() orelse return null;
+    if (p.tag(owner) != .field_ptr or !std.mem.eql(u8, p.zir.nullTerminatedString(member.field_name_start), name)) return null;
+    const field = p.zir.extraData(Inst.Field, p.data(owner).pl_node.payload_index).data;
+    if (!std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), kind)) return null;
+    return p.typeInfoOperand(field);
+}
+
 pub fn typeInfoOperand(p: *const Program, field: Inst.Field) ?Inst.Ref {
     const ptr = field.lhs.toIndex() orelse return null;
     if (p.tag(ptr) != .ref) return null;
@@ -2978,12 +2988,7 @@ pub const Signature = struct {
     }
 
     fn infoInt(instance: []const Argument, p: *const Program, params: []const Inst.Index, i: Inst.Index, name: []const u8) !Int {
-        const member = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
-        const owner = member.lhs.toIndex() orelse return error.UnsupportedSignature;
-        if (p.tag(owner) != .field_ptr or !std.mem.eql(u8, p.zir.nullTerminatedString(member.field_name_start), name)) return error.UnsupportedSignature;
-        const field = p.zir.extraData(Inst.Field, p.data(owner).pl_node.payload_index).data;
-        if (!std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "int")) return error.UnsupportedSignature;
-        const ty = try arrayTypeValue(instance, p, params, p.typeInfoOperand(field) orelse return error.UnsupportedSignature);
+        const ty = try arrayTypeValue(instance, p, params, p.typeInfoMember(i, "int", name) orelse return error.UnsupportedSignature);
         return if (ty == .layout_int) ty.layout_int else ty.integer();
     }
 
@@ -4487,7 +4492,7 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
         .reify_int => {},
         .float, .float128, .bitcast, .int_cast, .float_cast, .float_from_int, .abs => {},
         .int, .negate, .bool_not, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
-        .bit_not, .shr, .typeof_log2_int_type, .as_shift_operand => {},
+        .bit_not, .shl, .shr, .typeof_log2_int_type, .as_shift_operand => {},
         .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
         .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => {},
         .size_of, .align_of, .bit_size_of, .offset_of, .bit_offset_of, .str, .array_type, .array_type_sentinel, .vector_type, .int_type, .ptr_type, .optional_type => {},

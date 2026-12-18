@@ -244,7 +244,7 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
     const block = zir.getSwitchBlock(i);
     if (block.has_continue != (mode == .dispatch)) return error.UnsupportedExpression;
     const open_tags = if (block.has_under) blk: {
-        if (!named or mode != .dispatch) return error.UnsupportedExpression;
+        if (!named) return error.UnsupportedExpression;
         break :blk labels.openTags() orelse return error.UnsupportedExpression;
     } else null;
     const by_value = mode == .literal_expression or mode == .dispatch;

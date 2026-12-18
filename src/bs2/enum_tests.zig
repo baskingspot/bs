@@ -972,6 +972,26 @@ test "inferred enum checks both tag width and membership, aliases retain identit
     }
 }
 
+test "reflected enum tags preserve signed ranks and unnamed values through calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(i20) { a = -5, b, c = 1 << 17, _ };
+        \\fn check(n: @typeInfo(E).@"enum".tag_type) u8 {
+        \\    const e: E = @fromBackingInt(n);
+        \\    if (@TypeOf(@backingInt(e)) != i20) return 1;
+        \\    if (@backingInt(e) != -524287) return 2;
+        \\    return switch (e) { .a, .b, .c => 3, _ => 42 };
+        \\}
+        \\export fn start() u8 {
+        \\    const info = @typeInfo(E).@"enum";
+        \\    if (info.mode != .nonexhaustive or info.field_names.len != 3) return 4;
+        \\    if (info.field_values[1] != -4 or @backingInt(E.c) != 131072) return 5;
+        \\    return check(-524287);
+        \\}
+    , "start", 42);
+}
+
 test "fromBackingInt validates sparse holes and signed interval endpoints in Debug" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -994,6 +1014,9 @@ test "fromBackingInt validates sparse holes and signed interval endpoints in Deb
         .{ "const E = enum(i8) { a = -2, b, c }; ", "i8", "0", true },
         .{ "const E = enum(i8) { a = -2, b, c }; ", "i8", "1", false },
         .{ "const E = enum(i8) { a = -2, b, c }; ", "i8", "-3", false },
+        .{ "const E = enum(i20) { a = -524288, b = 17 }; ", "i20", "-524288", true },
+        .{ "const E = enum(i20) { a = -524288, b = 17 }; ", "i20", "0", false },
+        .{ "const E = enum(u33) { _ }; ", "u33", "8589934591", true },
     }) |case| {
         const source = case[0] ++ "fn check(x: " ++ case[1] ++ ") u8 { const v: E = @fromBackingInt(x); return if (@backingInt(v) == x) 42 else 1; } export fn start() u8 { return check(" ++ case[2] ++ "); }";
         try tests.checkSource(&s, source, "start", if (case[3]) 42 else error.ReachedUnreachable);

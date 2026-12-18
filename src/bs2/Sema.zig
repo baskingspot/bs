@@ -316,7 +316,7 @@ pub const Enum = struct {
 
     // Layout queries need only the bit count. Values need an IR carrier.
     fn runtimeTag(e: *const Enum) !Int {
-        if (e.tag.bits() > 8 and !std.math.isPowerOfTwo(e.tag.bits())) return error.UnsupportedEnum;
+        if (ir.Width.forBits(e.tag.bits()) == null) return error.UnsupportedEnum;
         return e.tag;
     }
 };
@@ -430,6 +430,9 @@ const Local = union(enum) {
     type_info: *const Local,
     struct_type: Program.StructFields,
     struct_info: Program.StructFields,
+    enum_info: *const Enum,
+    enum_values: []const i128,
+    enum_mode: std.lang.Type.Enum.Mode,
     field_names: Program.StructFields,
     tuple_fields: struct { fields: []const TupleField, attrs: bool },
     tuple_attrs: TupleField,
@@ -1606,6 +1609,7 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
         try s.locals.put(s.arena, ref, captured);
         return captured;
     }
+    if (local == .enum_info or local == .enum_values or local == .enum_mode) return local;
     if (local == .record_type or local == .nominal_type or local == .struct_type or local == .struct_info or local == .field_names or local == .tuple_fields or local == .tuple_attrs or local == .error_set or local == .error_literal) return local;
     if (local == .wide_int or local == .spill or local == .extended_float) return local;
     if (local == .void_value or local == .null_value or local == .function or local == .options or local == .optional_bytes or local == .optional_literal or local == .float_literal or local == .target_cpu) return local;
@@ -5897,6 +5901,11 @@ const NamedParams = struct {
     fn signatureType(params: *NamedParams, ref: Inst.Ref) !NamedType {
         const p = &params.file.program;
         const s = params.sema;
+        if (ref.toIndex()) |i| if (p.typeInfoMember(i, "enum", "tag_type")) |target| {
+            const ty = try s.namedType(params.file, target, params.call);
+            if (ty != .enum_type) return error.TypeMismatch;
+            return .{ .integer = try ty.enum_type.runtimeTag() };
+        };
         if (!names.isThis(&p.zir, ref)) return s.namedType(params.file, ref, params.call);
         const scope = params.enclosing orelse return error.UnsupportedSignature;
         if (p.tag(scope.owner) != .extended) return error.UnsupportedSignature;
@@ -6759,9 +6768,15 @@ fn errorField(s: *Sema, target: Inst.Ref, name: []const u8, depth: u32) !?Local 
     return .{ .error_literal = try .field(set, name) };
 }
 
-fn enumTarget(s: *Sema, target: Inst.Ref) !?*const Enum {
+fn enumTarget(s: *Sema, target: Inst.Ref) anyerror!?*const Enum {
     const p = &s.file.program;
     const ref = Program.generic.castTarget(p.zir, target) catch return null;
+    if (names.isThis(&p.zir, ref)) {
+        const scope = s.caller.enclosing orelse return null;
+        if (p.tag(scope.owner) != .extended or p.data(scope.owner).extended.opcode != .enum_decl) return null;
+        var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = scope };
+        return (try params.signatureType(ref)).enum_type;
+    }
     if (s.argument_enum) |arg| if (ref == arg.call) return arg.ty;
     if (s.switch_loop) |loop| if (ref == loop.owner.toRef()) return loop.enumeration;
     if (ref.toIndex()) |i| if (p.tag(i) == .ret_type) return s.return_enum;
@@ -7891,6 +7906,10 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     return s.infer(cast.operand, depth + 1, null);
             }
             // AstGen applies the return coercion inside each if or switch arm.
+            if (expected != null and expected.? == .boolean) {
+                if (outer.toIndex()) |dest| if (p.tag(dest) == .call or p.tag(dest) == .field_call)
+                    return .{ .boolean = try s.boolValue(cast.operand, depth + 1) };
+            }
             if (s.field_names_result) {
                 if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .ret_type) return s.infer(cast.operand, depth + 1, null);
             }
@@ -7940,6 +7959,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 return .{ .sequence = try s.sequenceAs(cast.operand, dst, depth + 1) };
             }
             const binding = try s.typeBinding(cast.dest_type);
+            if (binding == .enum_type) return s.enumValue(i, binding.enum_type, try s.infer(cast.operand, depth + 1, null));
             if (binding == .error_set) {
                 const value = try s.infer(cast.operand, depth + 1, null);
                 return s.convertError(value, binding.error_set, .implicit);
@@ -8754,8 +8774,9 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             if (try s.localMemberValue(inst, field)) |value| break :blk value;
             if (p.tag(inst) == .field_ptr_load) break :blk try s.importedData(base);
             const name = p.zir.nullTerminatedString(field.field_name_start);
-            if (std.mem.eql(u8, name, "field_names") or std.mem.eql(u8, name, "field_types") or std.mem.eql(u8, name, "field_attrs")) {
+            if (std.mem.eql(u8, name, "field_names") or std.mem.eql(u8, name, "field_values") or std.mem.eql(u8, name, "decl_names") or std.mem.eql(u8, name, "field_types") or std.mem.eql(u8, name, "field_attrs")) {
                 if (try s.infoOwner(field.lhs)) |info| {
+                    if (info == .enum_info) break :blk try s.enumInfoField(info.enum_info, name);
                     if (info != .struct_info) return error.TypeMismatch;
                     break :blk try structInfoList(info.struct_info, name);
                 }
@@ -11647,6 +11668,10 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (v.ty.lane.child().extendedFloat()) return .{ .extended_float = .fromBits(v.ty.lane.ref, n.small) };
         const ty = try v.ty.lane.child().scalar();
         return .typed(ty, try s.add(.{ .width = ty.storage(), .kind = .{ .constant = @intCast(n.small) } }));
+    }
+    if (base == .enum_values and (op == .elem_ptr_load or op == .elem_ptr_node)) {
+        const index = try s.tupleIndex(start_ref, depth, base.enum_values.len);
+        return .{ .integer = .{ .literal = base.enum_values[index] } };
     }
     if (base == .field_names and (op == .elem_ptr_load or op == .elem_ptr_node)) {
         const index = try s.tupleIndex(start_ref, depth, base.field_names.len());
@@ -15702,7 +15727,7 @@ fn boolValue(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!ir.Ref {
             const previous = s.comptime_argument;
             defer s.comptime_argument = previous;
             if (s.folded_return != null and error_flow.isCall(s.file.program.tag(i))) s.comptime_argument = true;
-            const local = try s.infer(condition, depth, null);
+            const local = try s.infer(condition, depth, if (s.file.program.tag(i) == .switch_block) .boolean else null);
             if (local == .boolean) return local.boolean;
             s.rejected = .{ .ref = condition, .value = local };
             return error.UnsupportedCondition;
@@ -16085,7 +16110,7 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             const code = capture.names.lookup(literal.error_literal.name) orelse 0;
             return s.compare(op, capture.ref, try s.coerce(.{ .literal = code }, byte), byte);
         }
-        inline for (.{ .type_info, .signedness, .pointer_size }) |kind| if (left == kind or right == kind) {
+        inline for (.{ .type_info, .signedness, .pointer_size, .enum_mode }) |kind| if (left == kind or right == kind) {
             const raw = @field(if (left == kind) left else right, @tagName(kind));
             const value = if (kind == .type_info) try typeId(raw.*) else raw;
             const other = if (left == kind) right else left;
@@ -16964,7 +16989,6 @@ fn castType(s: *Sema, target: Program.TypeValue, arg_type: ?Int) !Int {
     if (ref.toIndex()) |dest| switch (s.file.program.tag(dest)) {
         .from_backing_int_arg_ty => {
             const ty = try s.enumTarget(s.file.program.data(dest).un_node.operand) orelse return error.UnsupportedEnum;
-            if (ty.tag.bits() < 8 and ty.tag.signedness() == .signed) return error.UnsupportedExpression;
             return ty.runtimeTag();
         },
         .call, .field_call, .typeof_log2_int_type, .ret_type, .splat_op_result_ty, .array_init_elem_type, .slice_sentinel_ty => return arg_type orelse error.UnsupportedExpression,
@@ -19900,6 +19924,7 @@ fn typeInfoField(s: *Sema, field: Inst.Field) !?Local {
 }
 
 fn infoPayload(binding: Local) !Local {
+    if (binding == .enum_type) return .{ .enum_info = binding.enum_type };
     if (binding == .struct_type) return .{ .struct_info = binding.struct_type };
     if (binding != .type_value) return error.UnsupportedExpression;
     return switch (binding.type_value) {
@@ -19909,6 +19934,21 @@ fn infoPayload(binding: Local) !Local {
         .array_pointer => |array| .{ .array_pointer_info = array },
         else => .{ .numeric_info = try NumericInfo.init(binding.type_value) },
     };
+}
+
+fn enumInfoField(s: *Sema, ty: *const Enum, name: []const u8) !Local {
+    if (std.mem.eql(u8, name, "tag_type")) return integerTypeValue(ty.tag);
+    if (std.mem.eql(u8, name, "mode")) return .{ .enum_mode = if (ty.nonexhaustive) .nonexhaustive else .exhaustive };
+    if (std.mem.eql(u8, name, "field_names")) return .{ .field_names = .{ .anonymous = ty.fields.keys() } };
+    if (std.mem.eql(u8, name, "field_values")) return .{ .enum_values = ty.fields.values() };
+    if (!std.mem.eql(u8, name, "decl_names")) return error.UnsupportedExpression;
+    const zir = &ty.key.file.program.zir;
+    var public: std.ArrayList([]const u8) = .empty;
+    for (zir.getEnumDecl(ty.key.index).decls) |i| {
+        const decl = zir.getDeclaration(i);
+        if (decl.is_pub) try public.append(s.arena, zir.nullTerminatedString(decl.name));
+    }
+    return .{ .field_names = .{ .anonymous = public.items } };
 }
 
 fn structInfoList(info: Program.StructFields, name: []const u8) !Local {
@@ -19924,7 +19964,7 @@ fn infoOwner(s: *Sema, ref: Inst.Ref) !?Local {
     if (p.tag(ptr) == .field_ptr) return s.typeInfoField(p.zir.extraData(Inst.Field, p.data(ptr).pl_node.payload_index).data);
     if (p.tag(ptr) != .ref) return null;
     const value = try s.findLocal(p.data(ptr).un_tok.operand) orelse return null;
-    return if (value == .numeric_info or value == .vector_info or value == .array_info or value == .pointer_info or value == .array_pointer_info or value == .struct_info) value else null;
+    return if (value == .numeric_info or value == .vector_info or value == .array_info or value == .pointer_info or value == .array_pointer_info or value == .struct_info or value == .enum_info) value else null;
 }
 
 // Startup passes the table in two words. Only a method call needs its
@@ -20004,6 +20044,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (std.mem.eql(u8, name, "cpu") and try s.targetCpu(i.toRef(), .value)) return .target_cpu;
     if (try s.typeInfoField(field)) |info| return info;
     if (try s.infoOwner(field.lhs)) |info| {
+        if (info == .enum_info) return s.enumInfoField(info.enum_info, name);
         if (info == .struct_info) {
             if (std.mem.eql(u8, name, "is_tuple")) return .{ .boolean = try s.add(try s.constant(@intFromBool(info.struct_info == .tuple), byte)) };
             return structInfoList(info.struct_info, name);
@@ -20061,6 +20102,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (obj == .tuple or obj == .tuple_storage) return s.tupleMember(obj, name);
     if (obj == .tuple_attrs and std.mem.eql(u8, name, "comptime")) return .{ .boolean = try s.coerce(.{ .literal = @intFromBool(obj.tuple_attrs.fixed != null) }, byte) };
     if (obj == .tuple_fields and std.mem.eql(u8, name, "len")) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.tuple_fields.fields.len, usize_type)));
+    if (obj == .enum_values and std.mem.eql(u8, name, "len")) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.enum_values.len, usize_type)));
     if (obj == .field_names and std.mem.eql(u8, name, "len")) {
         return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.field_names.len(), usize_type)));
     }
@@ -21129,6 +21171,7 @@ fn typeId(local: Local) !std.lang.TypeId {
     const ty = switch (local) {
         .error_set => return .error_set,
         .struct_type => return .@"struct",
+        .enum_type => return .@"enum",
         .union_type => return .@"union",
         .type_value => |value| value,
         else => return error.TypeMismatch,
