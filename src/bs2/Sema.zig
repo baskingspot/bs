@@ -13434,6 +13434,32 @@ fn reduceOp(s: *Sema, ref: Inst.Ref, depth: u32) !std.lang.ReduceOp {
     return std.meta.stringToEnum(std.lang.ReduceOp, name) orelse error.InvalidEnumTag;
 }
 
+fn foldWideReduction(s: *Sema, op: std.lang.ReduceOp, v: Program.Argument.VectorArg) !Local {
+    if (v.ty.len == 0 or v.ty.len > max_vector_lanes) return error.UnsupportedVectorValue;
+    const ty = v.ty.lane.layout_int;
+    var best = v.lanes[0];
+    for (v.lanes[1..]) |lane| {
+        best = switch (op) {
+            .Min => if (lane.order(best) == .lt) lane else best,
+            .Max => if (lane.order(best) == .gt) lane else best,
+            .And => try best.arithmetic(s.arena, .bit_and, lane),
+            .Or => try best.arithmetic(s.arena, .bit_or, lane),
+            .Xor => try best.arithmetic(s.arena, .xor, lane),
+            .Add => try (try best.arithmetic(s.arena, .add, lane)).truncated(s.arena, ty),
+            .Mul => try (try best.arithmetic(s.arena, .mul, lane)).truncated(s.arena, ty),
+        };
+    }
+    return s.integerResult(v.ty.lane.child(), null, best);
+}
+
+fn indirectExtremum(s: *Sema, ty: Int, a: Local, b: Local, minimum: bool) !Local {
+    if (a == .wide) return .{ .wide = try s.pairExtremum(a.wide, b.wide, minimum) };
+    const x = a.packed_words.ptr;
+    const y = b.packed_words.ptr;
+    const edge = try s.compareWords(if (minimum) .lt else .gt, x, y, ty);
+    return indirectLocal(.{ .layout_int = ty }, try s.choose(edge, x, y, .qword));
+}
+
 fn reduceVector(s: *Sema, i: Inst.Index, depth: u32) !Local {
     const p = &s.file.program;
     const args = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
@@ -13453,11 +13479,10 @@ fn reduceVector(s: *Sema, i: Inst.Index, depth: u32) !Local {
         matches = try s.unpackMask(matches.bool_vector);
     }
     if (matches.extendedVector() != null) return s.reduceFloat(op, matches);
-    if (matches == .vector_arg) matches = try s.argumentLanes(matches.vector_arg);
-    if (matches == .indirect_vector) {
-        const v = matches.indirect_vector;
-        if (try vectorScalar(v.ty) != .boolean) return error.UnsupportedVectorValue;
-        matches = try s.loadLanes(v.ptr, .boolean, v.ty.len, false);
+    if (matches == .vector_arg) {
+        const v = matches.vector_arg;
+        if (v.ty.lane == .layout_int) return s.foldWideReduction(op, v);
+        matches = try s.argumentLanes(v);
     }
     if (matches == .float_vector) return s.reduceFloat(op, matches);
     const tag: ?Inst.Tag = switch (op) {
@@ -13468,6 +13493,19 @@ fn reduceVector(s: *Sema, i: Inst.Index, depth: u32) !Local {
         .Xor => .xor,
         .Min, .Max => null,
     };
+    if (matches == .indirect_vector) {
+        const v = matches.indirect_vector;
+        if (v.ty.len == 0 or v.ty.len > max_vector_lanes) return error.UnsupportedVectorValue;
+        if (v.ty.lane == .layout_int) {
+            var best = try v.read(s, 0);
+            for (1..v.ty.len) |j| {
+                const lane = try v.read(s, j);
+                best = if (tag) |t| try s.binaryValue(i, t, best, lane) else try s.indirectExtremum(v.ty.lane.layout_int, best, lane, op == .Min);
+            }
+            return best;
+        }
+        matches = try s.loadLanes(v.ptr, .boolean, v.ty.len, false);
+    }
     if (matches == .wide_vector) {
         const lanes = matches.wide_vector.lanes;
         var best = lanes[0];
@@ -34259,14 +34297,7 @@ fn minMax(s: *Sema, op: Extrema, depth: u32) !Local {
                     for (0..v.ty.len) |j| {
                         const a = try best.read(s, j);
                         const b = try other.read(s, j);
-                        if (a == .wide) {
-                            try out.write(s, j, .{ .wide = try s.pairExtremum(a.wide, b.wide, op.minimum) });
-                        } else {
-                            const x = a.packed_words.ptr;
-                            const y = b.packed_words.ptr;
-                            const edge = try s.compareWords(if (op.minimum) .lt else .gt, x, y, v.ty.lane.layout_int);
-                            try out.write(s, j, indirectLocal(v.ty.lane.child(), try s.choose(edge, x, y, .qword)));
-                        }
+                        try out.write(s, j, try s.indirectExtremum(v.ty.lane.layout_int, a, b, op.minimum));
                     }
                     best = out;
                 }

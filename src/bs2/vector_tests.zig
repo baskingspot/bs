@@ -2057,6 +2057,28 @@ test "a generic reduction returns the reflected lane at comptime and runtime" {
     , "main", 42);
 }
 
+test "wide reductions order the sign bit and wrap at the lane width for constants and parameters" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(comptime V: type, comptime x: V, y: V, comptime W: type, comptime a: W, b: W) u8 {
+        \\    if (@reduce(.Min, x) != -3 or @reduce(.Min, y) != -3) return 1;
+        \\    if (@reduce(.Add, x) != -0xfffffffffffffffe or @reduce(.Add, y) != -0xfffffffffffffffe) return 2;
+        \\    const high = 0x100000000000000000000000000000001;
+        \\    if (@reduce(.Max, a) != high or @reduce(.Max, b) != high) return 3;
+        \\    if (@reduce(.Mul, a) != 6 or @reduce(.Mul, b) != 6) return 4;
+        \\    return 42;
+        \\}
+        \\fn run(comptime V: type, comptime x: V, comptime W: type, comptime a: W) u8 {
+        \\    return check(V, x, x, W, a, a);
+        \\}
+        \\export fn main() u8 {
+        \\    return run(@Vector(3, i65), .{ -3, 0xffffffffffffffff, 6 },
+        \\        @Vector(3, u129), .{ 2, 0x100000000000000000000000000000001, 3 });
+        \\}
+    , "main", 42);
+}
+
 test "signed reductions agree with Zig for every leading byte, including wraparound" {
     inline for (comptime std.meta.tags(std.lang.ReduceOp)) |op| {
         var s = Session.init(testing.allocator);
