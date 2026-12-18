@@ -2674,6 +2674,31 @@ test "inline while preserves comptime integers and emits each runtime call" {
     , "answer"));
 }
 
+test "comptime writes after a runtime join stay in the declaring scope" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    inline for (.{ "", ": usize" }) |ty| {
+        const prefix =
+            \\export fn answer() usize { return run(true); }
+            \\fn run(flag: bool) usize {
+            \\    comptime var i
+        ++ ty ++ " = 0;\n";
+        try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "if (flag) return 0 else { i += 1; } return i; }", "answer"));
+        try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "while (flag) { i += 1; } return i; }", "answer"));
+        try s.begin(prefix ++
+            \\    var x: usize = 0;
+            \\    inline while (i < 2) : (i += 1) {
+            \\        if (flag) x += 1;
+            \\    }
+            \\    return x + i;
+            \\}
+        , "answer");
+        s.cancel();
+    }
+}
+
 test "while restarts a string for and carries its writes across local exits" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -2716,6 +2741,37 @@ test "while restarts a string for and carries its writes across local exits" {
         }
         try testing.expectEqual(expected, try graph.execute(&.{ rows, stop }, &frames, &scratch, .{ .blocks = 256 }, &mem));
     };
+}
+
+test "a while break inside for resets the local but carries the total" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try s.begin(
+        \\export fn digits(x: usize, rows: usize) usize {
+        \\    var n: usize = 0;
+        \\    for (0..rows) |_| {
+        \\        var v = x;
+        \\        while (true) {
+        \\            n += 1;
+        \\            v /= 10;
+        \\            if (v == 0) break;
+        \\        }
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn answer() usize { return digits(100, 2); }
+    , "answer");
+    const replay = try s.state.building.units.get("digits").?.state.ready.prepareReplay();
+    var scratch: [64]u64 = undefined;
+    for ([_]usize{ 0, 9, 10, 99, 100, std.math.maxInt(usize) }) |x| {
+        var buf: [20]u8 = undefined;
+        const decimal = try std.mem.print(&buf, "{d}", .{x});
+        for (0..4) |rows| {
+            try testing.expectEqual(rows * decimal.len, try replay.execute(&.{ x, rows }, &.{}, &scratch, 256));
+        }
+    }
 }
 
 test "nested while carries inner writes through outer steps and keeps exits local" {

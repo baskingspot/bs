@@ -16,6 +16,30 @@ fn run(s: *Session, source: [:0]const u8, expected: std.process.Child.Term) !voi
     if (tests.native) try tests.execute(image, expected);
 }
 
+test "indexing a tuple literal evaluates even unselected fields once in source order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var trace: u16 = 0;
+        \\fn mark(x: u8) u8 { trace = trace * 10 + x; return x; }
+        \\export fn main() u16 {
+        \\    const i = 2;
+        \\    const x = .{ mark(3), false, @as(u16, mark(7)), mark(1) }[i];
+        \\    return trace + x;
+        \\}
+    , "main", 378);
+}
+
+test "tuple literal indices must be static and in range" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "export fn main() u8 { return .{ true, @as(u8, 9) }[";
+    try testing.expectError(error.IndexOutOfBounds, s.compile("export fn main() u8 { return .{}[0]; }", "main"));
+    try testing.expectError(error.IndexOutOfBounds, s.compile(prefix ++ "2]; }", "main"));
+    try testing.expectError(error.IndexOutOfBounds, s.compile(prefix ++ "-1]; }", "main"));
+    try testing.expectError(error.RuntimeArgument, s.compile("fn index() usize { return 1; }" ++ prefix ++ "index()]; }", "main"));
+}
+
 test "sentinel storage survives edits without extending iteration" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -813,6 +837,23 @@ test "paired slice values check lengths before iteration and return at the first
     try tests.checkSource(&s, raw ++ "\"a!\", \"a!\"); }", "main", error.ReachedUnreachable);
     try tests.checkSource(&s, raw ++ "\"a!\", \"b\"); }", "main", error.ReachedUnreachable);
     try tests.checkSource(&s, raw ++ "\"\", \"b\"); }", "main", error.ReachedUnreachable);
+}
+
+test "paired slice iteration offsets the captured index, not the element loads" {
+    const source =
+        \\fn first(a: []const u8, b: []const u8) u8 {
+        \\    for (a, b, 7..) |x, y, i| {
+        \\        if (x != y) return @intCast(i);
+        \\    }
+        \\    return 0;
+        \\}
+        \\export fn main() u8 { return first(
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, source ++ "\"abc\", \"abc\"); }", "main", 0);
+    try tests.checkSource(&s, source ++ "\"abc\", \"axy\"); }", "main", 8);
+    try tests.checkSource(&s, source ++ "\"abc\", \"x\"); }", "main", error.ReachedUnreachable);
 }
 
 test "paired values load before body writes and observe earlier iterations through aliases" {

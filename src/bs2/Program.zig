@@ -2132,7 +2132,7 @@ pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, basel
     if (!(ends_break and produces_value) and p.data(last).@"break".operand != .void_value) return error.UnsupportedBody;
     if (target != (if (ends_break) i else cond.yes[0])) return error.UnsupportedBody;
     if (unroll and produces_value) return error.UnsupportedBody;
-    const scope: iteration.Scope = if (unroll) .inline_body else .{ .while_body = baseline };
+    const scope: iteration.Scope = if (unroll) .inline_body else .{ .runtime_body = baseline };
     try iteration.validateStatements(p.tree, p.zir, parts[0], stmts[0 .. stmts.len - @intFromBool(terminal)], scope);
     try iteration.validateStatements(p.tree, p.zir, parts[1], if (cont) |step| &.{step} else &.{}, .step);
     return .{ .block = i, .condition_ref = cond.condition, .parts = parts, .continue_block = cond.yes[0], .ends_break = ends_break, .produces_value = produces_value, .fallback = fallback };

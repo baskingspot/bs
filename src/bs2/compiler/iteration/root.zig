@@ -38,9 +38,10 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
     const range = tree.nodeTag(inputs[0]) == .for_range;
     const unroll = syntax.inline_token != null;
     if (unroll and !range) return error.UnsupportedBody;
-    if (inputs.len > 2 or (range and inputs.len != 1)) return error.UnsupportedBody;
-    const indexed = inputs.len == 2 and tree.nodeTag(inputs[1]) == .for_range;
-    const paired = inputs.len == 2 and !indexed;
+    const indexed = inputs.len > 1 and tree.nodeTag(inputs[inputs.len - 1]) == .for_range;
+    const sources = inputs.len - @intFromBool(indexed);
+    if (sources > 2 or (range and inputs.len != 1)) return error.UnsupportedBody;
+    const paired = sources == 2;
 
     const z: Reader = .{ .zir = zir };
     const loop_tag: Inst.Tag = if (unroll) .block_inline else .loop;
@@ -64,7 +65,8 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
     if (lengths.data.operands_len != 2 * inputs.len) return error.UnsupportedBody;
     const refs = zir.refSlice(lengths.end, lengths.data.operands_len);
     if (refs[0] == .none or range != (refs[1] != .none)) return error.UnsupportedBody;
-    if (inputs.len == 2 and (paired != (refs[2] != .none) or refs[3] != .none)) return error.UnsupportedBody;
+    if (paired and (refs[2] == .none or refs[3] != .none)) return error.UnsupportedBody;
+    if (indexed and (refs[2 * sources] != .none or refs[2 * sources + 1] != .none)) return error.UnsupportedBody;
 
     const branch = zir.extraData(Inst.CondBr, z.data(check[1]).pl_node.payload_index);
     if (branch.data.condition != check[0].toRef() or branch.data.else_body_len != 1) return error.UnsupportedBody;
@@ -128,7 +130,7 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
     };
 }
 
-pub const Scope = union(enum) { for_body, inline_body, while_body: Node, step };
+pub const Scope = union(enum) { runtime_body: Node, inline_body, step };
 
 pub fn isCounter(zir: Zir, store: Inst.Bin) bool {
     const z: Reader = .{ .zir = zir };
@@ -185,16 +187,16 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
             const expected: Inst.Tag = if (local.comptime_token == null) .alloc_mut else .alloc_comptime_mut;
             pos += 1;
             if (z.tag(ptr) != expected or pos == body.len or z.tag(body[pos]) != .dbg_var_ptr or z.data(body[pos]).str_op.operand != ptr.toRef()) return error.UnsupportedBody;
-        } else if (tag == .store_node and scope == .while_body and tree.fullFor(stmt) != null) {
+        } else if (tag == .store_node and scope == .runtime_body and tree.fullFor(stmt) != null) {
             // AstGen initializes the private index before evaluating the inputs.
             if (counter or !isCounter(zir, z.bin(inst))) return error.UnsupportedBody;
             counter = true;
             continue;
-        } else if (tag == .ensure_result_used and scope == .while_body and (counter or tree.fullWhile(stmt) != null)) {
+        } else if (tag == .ensure_result_used and scope == .runtime_body and (counter or tree.fullWhile(stmt) != null)) {
             const inner = z.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
             const token = if (counter) tree.fullFor(stmt).?.inline_token else tree.fullWhile(stmt).?.inline_token;
             const expected: Inst.Tag = if (token == null) .loop else .block_inline;
-            if (z.tag(inner) != expected or z.data(inner).pl_node.src_node.toAbsolute(scope.while_body) != stmt) return error.UnsupportedBody;
+            if (z.tag(inner) != expected or z.data(inner).pl_node.src_node.toAbsolute(scope.runtime_body) != stmt) return error.UnsupportedBody;
             counter = false;
         } else if (scope == .inline_body and tag == .ensure_result_used and tree.nodeTag(stmt) == .@"comptime") {
             const guard = tree.nodeData(stmt).node;
@@ -320,12 +322,15 @@ const Fixture = struct {
     }
 
     fn read(f: *Fixture) !Loop {
+        const baseline = for (f.tree.rootDecls()) |decl| {
+            if (f.tree.nodeTag(decl) == .fn_decl) break f.tree.nodeData(decl).node_and_node[0];
+        } else return error.MissingFunction;
         for (f.tree.nodes.items(.tag), 0..) |tag, n| {
             if (tag != .for_simple and tag != .@"for") continue;
             for (f.zir.instructions.items(.tag), 0..) |op, i| {
                 if (op != .loop and op != .block_inline) continue;
                 const loop = try decode(f.tree, f.zir, @fromBackingInt(@intCast(n)), @fromBackingInt(@intCast(i)), &f.buf);
-                try validateStatements(f.tree, f.zir, loop.body, loop.statements, .for_body);
+                try validateStatements(f.tree, f.zir, loop.body, loop.statements, .{ .runtime_body = baseline });
                 return loop;
             }
         }
@@ -458,6 +463,8 @@ test "reject extra inputs, unsupported captures and unaccounted statements" {
         "for (xs, xs) |x, *y| s += x + y.*;",
         "for (xs, xs) |*x, y| s += x.* + y;",
         "for (xs, 0..3) |x, i| s += x + i;",
+        "for (xs, xs, 0..3) |x, y, i| s += x + y + i;",
+        "for (xs, xs, xs) |x, y, z| s += x + y + z;",
         "for (xs) |x| { defer touch(x); s += x; }",
     }) |stmt| {
         errdefer print("failed fixture: {s}\n", .{stmt});

@@ -97,7 +97,7 @@ const byte = ir.Width.byte.integer();
 const usize_type = Int.usize;
 const Typed = struct { ref: ir.Ref, ty: Int, address: ?ir.Ref = null };
 // Result locations have a type even before a store defines their SSA value.
-const Variable = struct { ty: Program.Scalar, ref: ?ir.Ref, comptime_block: ?usize = null };
+const Variable = struct { ty: Program.Scalar, ref: ?ir.Ref, comptime_depth: ?u32 = null };
 // Joins emit transfers in declaration order. Hash bucket order changes
 // when an edit before the function renumbers its ZIR instructions.
 const Variables = std.array_hash_map.Auto(Inst.Ref, Variable);
@@ -174,7 +174,7 @@ const Local = union(enum) {
     record: RecordValue,
     packed_value: struct { ty: PackedType, ref: ir.Ref },
     comptime_record: *ComptimeRecord,
-    comptime_integer: struct { value: *i128, block: usize },
+    comptime_integer: struct { value: *i128, runtime_depth: u32 },
     target_cpu,
     options: []const Program.Option,
     optional_bytes: ?[]const u8,
@@ -334,6 +334,9 @@ caller: Files.Decl,
 queries: std.ArrayList(Binding),
 query_depth: u32,
 inline_depth: u8,
+// Only enclosing runtime decisions restrict comptime writes. An inline
+// loop step is back at the body's entry depth even if it emitted joins.
+runtime_depth: u32,
 inline_line: ?u32,
 inline_result: ?ir.Ref,
 loop_return: ?struct { header: ir.Ref, carried: []const *ir.Ref, limit: ?ir.Ref, slot: u8 } = null,
@@ -460,6 +463,7 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .queries = .empty,
         .query_depth = 0,
         .inline_depth = 0,
+        .runtime_depth = 0,
         .inline_line = null,
         .inline_result = null,
         .optional_literal_result = false,
@@ -3628,6 +3632,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
     const p = &s.file.program;
     const base = if (p.tag(i) == .ref) p.data(i).un_tok.operand else ref;
     if (try s.findLocal(base)) |local| return local;
+    if (base == .empty_tuple) return .{ .tuple = &.{} };
     const inst = base.toIndex() orelse return null;
     return switch (p.tag(inst)) {
         .load => blk: {
@@ -3642,7 +3647,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             if (local != .sequence or !local.sequence.array_ptr) return null;
             break :blk local;
         },
-        .optional_payload_safe, .optional_payload_unsafe, .optional_payload_safe_ptr => try s.infer(base, depth + 1, null),
+        .array_init_anon, .optional_payload_safe, .optional_payload_unsafe, .optional_payload_safe_ptr => try s.infer(base, depth + 1, null),
         .field_ptr, .field_ptr_load => blk: {
             if (depth >= 64) return error.ExpressionTooDeep;
             const field = p.zir.extraData(Inst.Field, p.data(inst).pl_node.payload_index).data;
@@ -3677,7 +3682,7 @@ fn localWord(s: *const Sema, value: Local) !struct { Program.Scalar, ir.Ref } {
 fn bindComptimeInteger(s: *Sema, ref: Inst.Ref, literal: i128) !void {
     const cell = try s.arena.create(i128);
     cell.* = literal;
-    try s.locals.put(s.arena, ref, .{ .comptime_integer = .{ .value = cell, .block = s.blocks.items.len } });
+    try s.locals.put(s.arena, ref, .{ .comptime_integer = .{ .value = cell, .runtime_depth = s.runtime_depth } });
 }
 
 fn inferVariable(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref) !?Variable {
@@ -4641,14 +4646,14 @@ fn inlineVariable(s: *Sema, ptr: Inst.Index, rhs: Inst.Ref) !Variable {
     const ty = try s.localScalar(try s.boundType(s.file.program.data(ptr).un_node.operand));
     const ref = try s.scalarValue(ty, rhs, 0);
     if (s.values.items[ref].kind != .constant) return error.UnsupportedBody;
-    return .{ .ty = ty, .ref = ref, .comptime_block = s.blocks.items.len };
+    return .{ .ty = ty, .ref = ref, .comptime_depth = s.runtime_depth };
 }
 
 fn loadVariable(s: *Sema, ptr: Inst.Ref) !Local {
     if (s.locals.get(ptr)) |local| if (local == .comptime_integer) return .{ .integer = .{ .literal = local.comptime_integer.value.* } };
     const current = s.variables.get(ptr) orelse return if (s.outer != null) error.RuntimeArgument else error.UnsupportedExpression;
     const ref = current.ref orelse return error.Uninitialized;
-    if (current.comptime_block != null) return .typed(current.ty, ref);
+    if (current.comptime_depth != null) return .typed(current.ty, ref);
     // A mutable local is runtime even when its last store was a literal.
     return .typed(current.ty, try s.runtimeValue(ref));
 }
@@ -4802,7 +4807,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
             return;
         };
         if (s.locals.get(store.lhs)) |local| if (local == .comptime_integer) {
-            if (conditional != null or local.comptime_integer.block != s.blocks.items.len) return error.UnsupportedBody;
+            if (conditional != null or local.comptime_integer.runtime_depth != s.runtime_depth) return error.UnsupportedBody;
             const value = try s.expression(store.rhs, 0, null);
             local.comptime_integer.value.* = s.knownInt(value) orelse return error.RuntimeArgument;
             return;
@@ -4822,8 +4827,8 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
     };
     const updated = try s.scalarValue(current.ty, store.rhs, 0);
     // A runtime branch cannot conditionally change a comptime binding.
-    if (current.comptime_block) |block| {
-        if (conditional != null or block != s.blocks.items.len or s.values.items[updated].kind != .constant) return error.UnsupportedBody;
+    if (current.comptime_depth) |depth| {
+        if (conditional != null or depth != s.runtime_depth or s.values.items[updated].kind != .constant) return error.UnsupportedBody;
     }
     if (conditional) |cond| {
         const yes = try s.endArm(updated);
@@ -4953,6 +4958,8 @@ fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.
     const status = try s.errorStatus(call);
     const edge = try s.compare(.neq, status, try s.coerce(.{ .literal = 0 }, byte), byte);
     if (edge == .runtime or edge.known) {
+        s.runtime_depth += @intFromBool(edge == .runtime);
+        defer s.runtime_depth -= @intFromBool(edge == .runtime);
         try s.locals.put(s.arena, body[0].toRef(), .{ .captured_error = .{ .names = codes, .ref = status } });
         const handler = p.tree.nodeData(node).node_and_node[1];
         if (try s.statementArm(block, handler, body[1..], result, depth, null) != null) return error.UnsupportedBody;
@@ -5293,7 +5300,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             }
         }
         if (s.knownInt(.typed(usize_type, limit.?)) == 0) return false;
-        try iteration.validateStatements(p.tree, p.zir, e.body, e.statements, .for_body);
+        try iteration.validateStatements(p.tree, p.zir, e.body, e.statements, .{ .runtime_body = s.baseline });
         index = try s.coerce(.{ .literal = 0 }, usize_type);
         carried[0] = &index;
         len = 1;
@@ -5307,6 +5314,8 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             return s.unrollLoop(updates, result, body[0 .. body.len - @intFromBool(terminal)], loop.cont_expr.unwrap(), null);
         }
     }
+    s.runtime_depth += 1;
+    defer s.runtime_depth -= 1;
     const parts = updates.parts;
     const condition_ref = updates.condition_ref;
     const always = condition_ref == .bool_true;
@@ -5677,7 +5686,7 @@ const LoopWrites = struct {
             return;
         }
         if (s.variables.get(store.lhs)) |variable| {
-            if (variable.comptime_block != null or variable.ref == null) return error.UnsupportedBody;
+            if (variable.comptime_depth != null or variable.ref == null) return error.UnsupportedBody;
         } else if (s.cursorAt(store.lhs) == null) {
             if (iteration.isCounter(s.file.program.zir, store)) return;
             if (target_tag == .alloc_mut or target_tag == .alloc_comptime_mut or target_tag == .resolve_inferred_alloc) return;
@@ -5986,6 +5995,8 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
         const target = if (edge.known) branch_ast.ast.then_expr else branch_ast.ast.else_expr.unwrap() orelse return false;
         return s.selectedStatements(block, target, if (edge.known) cond.yes else cond.no, result, depth);
     }
+    s.runtime_depth += 1;
+    defer s.runtime_depth -= 1;
     const fallback_node = branch_ast.ast.else_expr.unwrap();
     if (branch_ast.error_token == null and p.tag(cond.yes[cond.yes.len - 1]) == .@"break") {
         if (fallback_node) |fallback| {
@@ -6324,6 +6335,8 @@ fn switchExit(s: *Sema, block: Inst.Index, arm: switch_cases.Arm, result: Progra
 fn returnSwitch(s: *Sema, i: Inst.Index, key: Operand, sw: switch_cases.Switch, result: Program.Result, node: Ast.Node.Index, depth: u32, tail: ?Inst.Index) !void {
     const p = &s.file.program;
     if (try s.selectedCase(key, sw)) |arm| return s.switchExit(i, arm, result, node, depth, tail);
+    s.runtime_depth += 1;
+    defer s.runtime_depth -= 1;
     const pending = s.early_returns.items.len;
     var cases = sw.cases;
     var fallback = sw.fallback;
@@ -9051,6 +9064,8 @@ fn typedSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode, ope
 }
 
 fn switchAssignments(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, key: Typed, sw: switch_cases.Switch, result: Program.Result, depth: u32) anyerror!void {
+    s.runtime_depth += 1;
+    defer s.runtime_depth -= 1;
     const tree = s.file.program.tree;
     const Pending = struct { split: ir.Ref, yes: ir.Ref, vars: Variables };
     const pending = try s.arena.alloc(Pending, sw.cases.len);
