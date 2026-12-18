@@ -9,6 +9,27 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "nested function calls distinguish owners and recheck visibility across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Group = @import("lib.zig").Group;
+        \\export fn main() u8 { return Group.Task.create() * 10 + Group.Other.create(); }
+    };
+    const group = "pub const Group = struct { pub const Other = struct { pub fn create() u8 { return 2; } }; ";
+    const task = "const Task = struct { ";
+    const create = "fn create() u8 { return 4; } }; };";
+    var lib: Session.Source = .{ .path = "lib.zig", .bytes = group ++ "pub " ++ task ++ "pub " ++ create };
+    try helpers.checkFiles(&s, &.{ root, lib }, "main", 42);
+    lib.bytes = group ++ task ++ "pub " ++ create;
+    try testing.expectError(error.PrivateFunction, s.compileFiles(&.{ root, lib }, "main"));
+    lib.bytes = group ++ "pub " ++ task ++ create;
+    try testing.expectError(error.PrivateFunction, s.compileFiles(&.{ root, lib }, "main"));
+    lib.bytes = group ++ "pub " ++ task ++ "pub fn create() u8 { return 7; } }; };";
+    try helpers.checkFiles(&s, &.{ root, lib }, "main", 72);
+    try testing.expectEqual(2, s.committed.?.reused);
+}
+
 test "calls through a local alias of a nested imported namespace" {
     var s = Session.init(gpa);
     defer s.deinit();

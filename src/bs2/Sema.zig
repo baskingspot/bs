@@ -3148,7 +3148,9 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
         return s.resolve(.decl(method.name), .{ .factory = &e }, reached, origin, null);
     }
     const member = function.member orelse return function.file.declaration(function.index);
-    return s.bindMethod(function.file, .{ .source = null, .prefix = function.file.symbols[function.index], .owner = member.owner, .factory = null }, member.index);
+    const root = function.file.symbols[function.index];
+    const prefix = if (member.nested) |path| try s.symbols.print("{s}:{s}", .{ root, path }) else root;
+    return s.bindMethod(function.file, .{ .source = null, .prefix = prefix, .owner = member.owner, .factory = null }, member.index);
 }
 
 fn embed(s: *Sema, file: *const Files.File, path: []const u8) !String {

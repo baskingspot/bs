@@ -450,7 +450,7 @@ pub const ScalarDecl = struct {
 const Function = struct {
     file: *const File,
     index: usize,
-    member: ?struct { owner: Inst.Index, index: Inst.Index },
+    member: ?struct { owner: Inst.Index, index: Inst.Index, nested: ?[]const u8 },
     factory_method: ?struct { factory: Program.Factory, name: []const u8 } = null,
     receiver: ?Receiver = null,
 };
@@ -817,7 +817,8 @@ pub fn bind(files: *Files, comptime kind: enum { call, factory, scalar, projecti
                 continue;
             }
             if ((kind == .alias or kind == .factory) and decl.linkage != .normal) return error.ExpectedNamespace;
-            if (kind == .alias or kind == .scalar or kind == .projection or (kind == .call and rest + 1 == fields.len)) {
+            if (kind == .alias or kind == .scalar or kind == .projection or (kind == .call and rest < fields.len)) {
+                const first = rest;
                 const owner = if (body.len == 2 and ref == body[0].toRef()) blk: {
                     if (kind == .alias) break :blk namespace.structIndex(&p.zir, ref);
                     if (p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .enum_decl) break :blk body[0];
@@ -835,9 +836,16 @@ pub fn bind(files: *Files, comptime kind: enum { call, factory, scalar, projecti
                     const found = p.zir.getDeclaration(member);
                     if (file != caller and !found.is_pub) return error.PrivateFunction;
                     try p.checkDecl(found);
-                    if (kind == .call) return .{ .file = file, .index = index, .member = .{ .owner = i, .index = member } };
-                    if (kind != .alias and rest + 1 == fields.len) return .{ .file = file, .decl = found, .index = null, .owner = i };
+                    if (kind != .alias and rest + 1 == fields.len) {
+                        if (kind == .call) return .{ .file = file, .index = index, .member = .{
+                            .owner = i,
+                            .index = member,
+                            .nested = if (rest == first) null else try std.mem.join(scratch, ":", fields[first..rest]),
+                        } };
+                        return .{ .file = file, .decl = found, .index = null, .owner = i };
+                    }
                     if (found.kind != .@"const" or found.linkage != .normal) return error.ExpectedNamespace;
+                    if (kind == .call and std.mem.findScalar(u8, fields[rest], ':') != null) return error.UnsupportedName;
                     if (found.type_body != null) {
                         if (kind == .projection and rest + 2 == fields.len)
                             return .{ .file = file, .decl = found, .index = null, .owner = i, .field = fields[rest + 1] };
