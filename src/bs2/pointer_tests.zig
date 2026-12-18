@@ -7,21 +7,6 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
-fn probeProgram(s: *Session) !ir.Program {
-    const arena = s.state.building.arena.allocator();
-    const units = &s.state.building.units;
-    const probe = units.get("probe").?;
-    const callee = units.get(probe.relocations[0].target).?;
-    const site = for (probe.state.ready.values, 0..) |value, i| {
-        if (value.kind == .call) break i;
-    } else return error.MissingCall;
-    const calls = try arena.dupe(ir.Program.Target, &.{.{ .site = @intCast(site), .function = 0 }});
-    return .{ .functions = try arena.dupe(ir.Program.Definition, &.{
-        .{ .body = callee.state.ready.*, .calls = &.{}, .data = &.{} },
-        .{ .body = probe.state.ready.*, .calls = calls, .data = &.{} },
-    }) };
-}
-
 test "empty arrays and contextual slice borrows have no elements" {
     const prefix =
         \\fn count(xs: []const u8) usize {
@@ -44,12 +29,12 @@ test "empty arrays and contextual slice borrows have no elements" {
         var s = Session.init(testing.allocator);
         defer s.deinit();
         try s.begin(prefix ++ arg ++ "); }", "probe");
-        const program = try probeProgram(&s);
+        const program = try tests.prepareGraph(&s, "probe");
         var stack: [2]ir.Frame = undefined;
         var scratch: [128]u64 = undefined;
         var cells: [4]memory.Cell = undefined;
         var mem = memory.Memory.init(&cells);
-        try testing.expectEqual(19, try program.execute(1, &.{}, &stack, &scratch, .{ .blocks = 32 }, &mem));
+        try testing.expectEqual(19, try program.execute(&.{}, &stack, &scratch, .{ .blocks = 32 }, &mem));
     }
 }
 
@@ -99,13 +84,13 @@ test "both branches define the borrowed integer and later writes keep its addres
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try s.begin(source, "start");
-    const program = try probeProgram(&s);
+    const program = try tests.prepareGraph(&s, "probe");
     var stack: [2]ir.Frame = undefined;
     var scratch: [128]u64 = undefined;
     var cells: [8]memory.Cell = undefined;
     for ([_]u64{ 16, 6 }, 0..) |expected, b| {
         var mem = memory.Memory.init(&cells);
-        try testing.expectEqual(expected, try program.execute(1, &.{b}, &stack, &scratch, .{ .blocks = 16 }, &mem));
+        try testing.expectEqual(expected, try program.execute(&.{b}, &stack, &scratch, .{ .blocks = 16 }, &mem));
     }
     try s.generate();
     const image = try s.finish();
@@ -214,12 +199,11 @@ test "aliased arguments and the original variable share storage across calls" {
         \\}
         \\export fn start() u16 { return probe(4); }
     , "start");
-    const program = try probeProgram(&s);
+    const replay = try tests.prepareGraph(&s, "probe");
     var stack: [2]ir.Frame = undefined;
     var scratch: [64]u64 = undefined;
     var cells: [2]memory.Cell = undefined;
     var mem = memory.Memory.init(&cells);
-    const replay = try program.prepareReplay(1);
     for (0..65536) |x| {
         mem.reset();
         try testing.expectEqual((3 * x + 39) % 65536, try replay.execute(&.{x}, &stack, &scratch, .{ .blocks = 2 }, &mem));

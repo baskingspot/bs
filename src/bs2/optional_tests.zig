@@ -26,11 +26,8 @@ test "nested orelse and catch stay lazy across payload and error edits" {
         .{ callers ++ wide ++ "fn read(x: u8) !u16 { if (x == 0) unreachable; return 17; }", 48, 3 },
     };
     for (edits) |edit| {
-        const image = try s.compile(edit[0], "main");
-        defer gpa.free(image);
+        try tests.checkSource(&s, edit[0], "main", edit[1]);
         try testing.expectEqual(edit[2], s.committed.?.reused);
-        try tests.compareFresh(gpa, edit[0], "main", image);
-        if (tests.native) try tests.execute(image, .{ .exited = edit[1] });
     }
     try testing.expectError(error.TypeMismatch, s.begin(callers ++ wide ++ "fn read(x: u8) u8 { return x; }", "main"));
 }

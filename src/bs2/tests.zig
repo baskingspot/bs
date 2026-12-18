@@ -9,6 +9,7 @@ const builtin = @import("builtin");
 
 const elf_relocatable = @import("elf_relocatable");
 const ir = @import("ir");
+const memory = @import("memory");
 
 const Session = @import("Session.zig");
 const x86 = @import("x86.zig");
@@ -51,6 +52,58 @@ pub fn compareFresh(allocator: Allocator, source: [:0]const u8, entry: []const u
     const image = try clean.compile(source, entry);
     defer allocator.free(image);
     try testing.expectEqualSlices(u8, image, actual);
+}
+
+const Outcome = error{ Overflow, OutOfRange, ReachedUnreachable }!u64;
+
+pub fn checkSource(s: *Session, source: [:0]const u8, entry: []const u8, expected: Outcome) !void {
+    try checkFiles(s, &.{.{ .path = "root.zig", .bytes = source }}, entry, expected);
+}
+
+/// Borrow a fresh attempt's ready bodies before codegen. Only direct calls
+/// are bound here; programs with static data need a memory image too.
+pub fn prepareGraph(fresh: *Session, entry: []const u8) !ir.Program.Replay {
+    const arena = fresh.state.building.arena.allocator();
+    const units = &fresh.state.building.units;
+    const defs = try arena.alloc(ir.Program.Definition, units.count());
+    for (units.values(), defs) |unit, *def| {
+        const body = unit.state.ready.*;
+        const calls = try arena.alloc(ir.Program.Target, unit.relocations.len);
+        var n: usize = 0;
+        for (body.values, 0..) |v, site| {
+            if (v.kind != .call) continue;
+            if (n == calls.len) return error.CallMismatch;
+            const rel = unit.relocations[n];
+            if (rel.kind != .call) return error.UnsupportedData;
+            calls[n] = .{ .site = @intCast(site), .function = @intCast(units.getIndex(rel.target) orelse return error.MissingCallee) };
+            n += 1;
+        }
+        try testing.expectEqual(calls.len, n);
+        def.* = .{ .body = body, .calls = calls, .data = &.{} };
+    }
+    const graph: ir.Program = .{ .functions = defs };
+    return graph.prepareReplay(@intCast(units.getIndex(entry) orelse return error.MissingEntry));
+}
+
+// Reused units retain machine code, not IR. Execute the clean graph before
+// codegen and require the incremental build to produce that exact image.
+fn checkFiles(s: *Session, files: []const Session.Source, entry: []const u8, expected: Outcome) !void {
+    const image = try s.compileFiles(files, entry);
+    defer s.gpa.free(image);
+    var fresh = Session.init(s.gpa);
+    defer fresh.deinit();
+    try fresh.beginFiles(files, entry);
+    const graph = try prepareGraph(&fresh, entry);
+    var frames: [8]ir.Frame = undefined;
+    var scratch: [256]u64 = undefined;
+    var cells: [16]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const actual = graph.execute(&.{}, &frames, &scratch, .{ .blocks = 64 }, &mem);
+    if (expected) |value| try testing.expectEqual(value, try actual) else |err| try testing.expectError(err, actual);
+    try fresh.generate();
+    const clean = try fresh.finish();
+    defer fresh.gpa.free(clean);
+    try testing.expectEqualSlices(u8, clean, image);
 }
 
 test "record fields, methods and slice strides survive independent layout and body edits" {
@@ -719,15 +772,10 @@ test "discard evaluates non-void calls and checks arithmetic on mutable locals" 
         \\    return 42;
         \\}
     ;
-    const cases = [_]struct { [:0]const u8, std.process.Child.Term }{
-        .{ "fn number() u8 { return 9; }", .{ .exited = 42 } },
-        .{ "fn number() u8 { return 10; }", .{ .signal = .ILL } },
-        .{ "fn number() u8 { return 11; }", .{ .signal = .ILL } },
-    };
-    inline for (cases) |case| {
-        const image = try s.compile(case[0] ++ body, "start");
-        defer gpa.free(image);
-        if (native) try execute(image, case[1]);
+    inline for (.{ 9, 10, 11 }) |n| {
+        const source = std.fmt.comptimePrint("fn number() u8 {{ return {d}; }}", .{n}) ++ body;
+        const expected: Outcome = if (n == 10) error.ReachedUnreachable else if (245 + n > 255) error.Overflow else 42;
+        try checkSource(&s, source, "start", expected);
     }
 }
 
@@ -741,19 +789,17 @@ test "discarded void calls retain only the demanded u0 checks across edits" {
         \\fn check() void { _ = enabled and checked(input) == zero; }
         \\export fn start() u8 { _ = check(); return 42; }
     ;
-    const steps = [_]struct { [:0]const u8, std.process.Child.Term, usize }{
-        .{ "const skip = true; const input: i8 = 128;", .{ .exited = 42 }, 0 },
-        .{ "const skip = true; const input: i8 = -1;", .{ .exited = 42 }, 2 },
-        .{ "const skip = false; const input: i8 = -1;", .{ .signal = .ILL }, 1 },
-        .{ "const skip = false; const input: i8 = 0;", .{ .exited = 42 }, 2 },
+    const steps = [_]struct { bool, i16, usize }{
+        .{ true, 128, 0 },
+        .{ true, -1, 2 },
+        .{ false, -1, 1 },
+        .{ false, 0, 2 },
     };
     inline for (steps) |step| {
-        const source = body ++ step[0];
-        const image = try s.compile(source, "start");
-        defer gpa.free(image);
-        try testing.expectEqual(step[2], s.committed.?.reused);
-        try compareFresh(gpa, source, "start", image);
-        if (native) try execute(image, step[1]);
+        const skip, const input, const hits = step;
+        const source = body ++ std.fmt.comptimePrint("const skip = {}; const input: i8 = {d};", .{ skip, input });
+        try checkSource(&s, source, "start", if (skip or input == 0) 42 else error.OutOfRange);
+        try testing.expectEqual(hits, s.committed.?.reused);
     }
     try testing.expectError(error.ArgumentOutOfRange, s.compile(body ++ "const skip = false; const input: i8 = 128;", "start"));
     try testing.expectEqual(128, s.diagnostic.?.reason.out_of_range.value);
@@ -894,25 +940,17 @@ test "signedness invalidates equal-width signatures and constants keep mathemati
     var s = Session.init(gpa);
     defer s.deinit();
     const root = "export fn start() u8 { return if (take(-1) < 0) 42 else 0; } ";
-    const image = try s.compile(root ++ "fn take(x: i8) i8 { return x; }", "start");
-    defer gpa.free(image);
+    try checkSource(&s, root ++ "fn take(x: i8) i8 { return x; }", "start", 42);
     try testing.expectError(error.ArgumentOutOfRange, s.compile(root ++ "fn take(x: u8) i8 { return @intCast(x); }", "start"));
-    const changed = try s.compile(root ++ "fn take(x: i8) u8 { return if (x < 0) 255 else 0; }", "start");
-    defer gpa.free(changed);
+    try checkSource(&s, root ++ "fn take(x: i8) u8 { return if (x < 0) 255 else 0; }", "start", 0);
     try testing.expectEqual(0, s.committed.?.reused);
-    const folded = try s.compile(
+    try checkSource(&s,
         \\const C = struct { pub const low: i8 = -128; };
         \\export fn start() u8 {
         \\    const n: i64 = C.low + 1;
         \\    return if (n < -126) 42 else 0;
         \\}
-    , "start");
-    defer gpa.free(folded);
-    if (native) {
-        try execute(image, .{ .exited = 42 });
-        try execute(changed, .{ .exited = 0 });
-        try execute(folded, .{ .exited = 42 });
-    }
+    , "start", 42);
     try testing.expectError(error.OutOfRange, s.compile("export fn start() i8 { return -129; }", "start"));
     try testing.expectEqual(-129, s.diagnostic.?.reason.out_of_range.value);
     try testing.expect(s.diagnostic.?.reason.out_of_range.signed);
@@ -978,15 +1016,11 @@ test "a narrowing argument follows its imported parameter across revisions" {
     };
     var s = Session.init(gpa);
     defer s.deinit();
-    const wide = try s.compileFiles(&.{ root, library("pub fn take(n: u16) u32 { return n; }") }, "start");
-    defer gpa.free(wide);
-    const narrow = try s.compileFiles(&.{ root, library("pub fn take(n: u8) u32 { return n; }") }, "start");
-    defer gpa.free(narrow);
-    try testing.expectEqual(1, s.committed.?.reused);
-    if (native) {
-        try execute(wide, .{ .exited = 42 });
-        try execute(narrow, .{ .signal = .ILL });
+    inline for (.{ u16, u8 }) |T| {
+        const lib = library("pub fn take(n: " ++ @typeName(T) ++ ") u32 { return n; }");
+        try checkFiles(&s, &.{ root, lib }, "start", if (std.math.cast(T, 298)) |n| @as(u8, @truncate(n)) else error.OutOfRange);
     }
+    try testing.expectEqual(1, s.committed.?.reused);
     try testing.expectError(error.OutOfRange, s.compile("export fn start() u8 { return @intCast(256); }", "start"));
 }
 
@@ -1346,27 +1380,16 @@ test "a signature edit changes checked arithmetic before a widening return" {
         \\const lib = @import("lib.zig");
         \\export fn answer() u32 { return lib.leaf() + 1; }
     };
-    const cases = [_]struct { [:0]const u8, usize, std.process.Child.Term }{
-        .{ "pub fn leaf() u8 { return 255; }", 0, .{ .signal = .ILL } },
-        .{ "pub fn leaf() u16 { return 255; }", 0, .{ .exited = 0 } },
-        .{ "pub fn leaf() u16 { return 65535; }", 1, .{ .signal = .ILL } },
-        .{ "pub fn leaf() u32 { return 65535; }", 0, .{ .exited = 0 } },
-        .{ "pub fn leaf() u32 { return 4294967295; }", 1, .{ .signal = .ILL } },
-    };
     var s = Session.init(gpa);
     defer s.deinit();
-    for (cases) |case| {
-        const body, const hits, const expected = case;
-        const files = [_]Session.Source{ root, library(body) };
-        const image = try s.compileFiles(&files, "answer");
-        defer gpa.free(image);
-        try testing.expectEqual(hits, s.committed.?.reused);
-        var fresh = Session.init(gpa);
-        defer fresh.deinit();
-        const clean = try fresh.compileFiles(&files, "answer");
-        defer gpa.free(clean);
-        try testing.expectEqualSlices(u8, clean, image);
-        if (native) try execute(image, expected);
+    comptime var previous: ?type = null;
+    inline for (.{ @as(u8, 255), @as(u16, 255), @as(u16, 65535), @as(u32, 65535), @as(u32, 4294967295) }) |n| {
+        const T = @TypeOf(n);
+        const body = std.fmt.comptimePrint("pub fn leaf() {s} {{ return {d}; }}", .{ @typeName(T), n });
+        const sum = @as(u64, n) + 1;
+        try checkFiles(&s, &.{ root, library(body) }, "answer", if (sum > std.math.maxInt(T)) error.Overflow else sum);
+        try testing.expectEqual(@as(usize, @intFromBool(previous == T)), s.committed.?.reused);
+        previous = T;
     }
 }
 
@@ -1402,24 +1425,15 @@ test "an imported parameter edit rechecks the argument even with the same result
     };
     var s = Session.init(gpa);
     defer s.deinit();
-    const first = try s.compileFiles(&.{ root, library("pub fn leaf(x: u16) u32 { return x + 2; }") }, "answer");
-    defer gpa.free(first);
-    if (native) try execute(first, .{ .exited = 42 });
+    try checkFiles(&s, &.{ root, library("pub fn leaf(x: u16) u32 { return x + 2; }") }, "answer", 300 + 2 - 260);
     try testing.expectError(error.ArgumentOutOfRange, s.compileFiles(&.{ root, library("pub fn leaf(x: u8) u32 { return x + 2; }") }, "answer"));
     try testing.expectEqualStrings("root.zig", s.diagnostic.?.file);
     try testing.expectEqual(300, s.diagnostic.?.reason.out_of_range.value);
     try testing.expectEqual(8, s.diagnostic.?.reason.out_of_range.bits);
     try testing.expectError(error.ArgumentCount, s.compileFiles(&.{ root, library("pub fn leaf() u32 { return 300; }") }, "answer"));
     const files = [_]Session.Source{ root, library("pub fn leaf(x: u16) u32 { return x - 3; }") };
-    const recovered = try s.compileFiles(&files, "answer");
-    defer gpa.free(recovered);
+    try checkFiles(&s, &files, "answer", 300 - 3 - 260);
     try testing.expectEqual(1, s.committed.?.reused);
-    var fresh = Session.init(gpa);
-    defer fresh.deinit();
-    const clean = try fresh.compileFiles(&files, "answer");
-    defer gpa.free(clean);
-    try testing.expectEqualSlices(u8, clean, recovered);
-    if (native) try execute(recovered, .{ .exited = 37 });
 }
 
 test "nested calls preserve earlier stack operands and reuse the outgoing area" {
@@ -2010,12 +2024,18 @@ test "loop assignments see earlier writes and transfer the final values together
         \\fn swap(n: u8) u8 {
         \\    var a: u8 = 3;
         \\    var b: u8 = 7;
+        \\    var lag: u8 = 0;
+        \\    var tail: u8 = 0;
         \\    var i: u8 = 0;
         \\    while (i < n) : (i += 1) {
         \\        const old = a;
         \\        a = b;
         \\        b = old;
+        \\        tail = lag;
+        \\        lag = old;
         \\    }
+        \\    if (lag != b) return 0;
+        \\    if (tail != a) return 0;
         \\    return a * 2 + b;
         \\}
         \\export fn answer() u8 {
@@ -2139,16 +2159,10 @@ test "a field width edit changes the operand type without changing its value" {
     const prefix = "const C = struct { pub const n: ";
     var s = Session.init(gpa);
     defer s.deinit();
-    const first = try s.compile(prefix ++ "u8" ++ body, "answer");
-    defer gpa.free(first);
-    const edited = try s.compile(prefix ++ "u16" ++ body, "answer");
-    defer gpa.free(edited);
-    try testing.expectEqual(1, s.committed.?.reused);
-    try compareFresh(gpa, prefix ++ "u16" ++ body, "answer", edited);
-    if (native) {
-        try execute(first, .{ .signal = .ILL });
-        try execute(edited, .{ .exited = 4 });
+    inline for (.{ u8, u16 }) |T| {
+        try checkSource(&s, prefix ++ @typeName(T) ++ body, "answer", if (250 + 10 > std.math.maxInt(T)) error.Overflow else 260);
     }
+    try testing.expectEqual(1, s.committed.?.reused);
 }
 
 test "nested arguments and repeated local uses evaluate each initializer once" {
@@ -2205,26 +2219,17 @@ test "ordered calls preserve locals and check both signatures across edits" {
     };
     var s = Session.init(gpa);
     defer s.deinit();
-    const cases = [_]struct { [:0]const u8, usize, std.process.Child.Term }{
-        .{ "pub fn right(x: u8) u8 { return x; }", 0, .{ .exited = 42 } },
-        .{ "pub fn right(x: u8) u8 { return x - 3; }", 2, .{ .exited = 45 } },
-        .{ "pub fn right(x: u32) u32 { return x + 43; }", 1, .{ .signal = .ILL } },
+    const cases = [_]struct { [:0]const u8, usize, u32 }{
+        .{ "pub fn right(x: u8) u8 { return x; }", 0, 228 },
+        .{ "pub fn right(x: u8) u8 { return x - 3; }", 2, 228 - 3 },
+        .{ "pub fn right(x: u32) u32 { return x + 43; }", 1, 228 + 43 },
     };
     for (cases) |case| {
-        const files = [_]Session.Source{ root, library(case[0]) };
-        const image = try s.compileFiles(&files, "answer");
-        defer gpa.free(image);
-        try testing.expectEqual(case[1], s.committed.?.reused);
-        var fresh = Session.init(gpa);
-        defer fresh.deinit();
-        const clean = try fresh.compileFiles(&files, "answer");
-        defer gpa.free(clean);
-        try testing.expectEqualSlices(u8, clean, image);
-        if (native) try execute(image, case[2]);
+        const body, const hits, const right = case;
+        try checkFiles(&s, &.{ root, library(body) }, "answer", if (right > 270) error.Overflow else 270 - right);
+        try testing.expectEqual(hits, s.committed.?.reused);
     }
-    const sum = try s.compile("fn f(x: u8) u8 { return x; } export fn answer() u16 { return f(201) + f(55); }", "answer");
-    defer gpa.free(sum);
-    if (native) try execute(sum, .{ .signal = .ILL });
+    try checkSource(&s, "fn f(x: u8) u8 { return x; } export fn answer() u16 { return f(201) + f(55); }", "answer", error.Overflow);
 }
 
 test "two exports, shared callees and cycles under reordered completions" {
