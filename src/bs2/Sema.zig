@@ -1074,10 +1074,11 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
     }
     // A declaration initializer has its own ZIR scope, even when the
     // requesting expression happens to live in the same file.
-    const initializer = (p.tag(root) == .block or p.tag(root) == .switch_block or error_flow.isCall(p.tag(root))) and
-        std.mem.findScalar(Inst.Index, s.caller.decl.value_body orelse &.{}, root) != null;
+    const in_value = std.mem.findScalar(Inst.Index, s.caller.decl.value_body orelse &.{}, root) != null;
+    const initializer = in_value and (p.tag(root) == .block or p.tag(root) == .switch_block or error_flow.isCall(p.tag(root)));
     const enum_field = p.tag(root) == .break_inline;
-    if (initializer or enum_field or p.tag(root) == .declaration) {
+    const in_decl = in_value or std.mem.findScalar(Inst.Index, s.caller.decl.type_body orelse &.{}, root) != null;
+    if (in_decl or enum_field or p.tag(root) == .declaration) {
         s.baseline = if (enum_field) blk: {
             const decl = p.zir.getEnumDecl(try p.exitTarget(root, .break_inline));
             if (decl.tag_type_body) |body| if (body[body.len - 1] == root) break :blk decl.arg_baseline_src_node;
@@ -1106,7 +1107,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
             return s.wrapBlock(statements, body);
         },
         .field_call, .block => |tag| receiver: {
-            if (initializer) break :receiver;
+            if (in_decl) break :receiver;
             // An orelse expression tests the call and unwraps its saved result.
             const method = if (tag == .field_call) root else blk: {
                 const test_inst = (try p.conditional(root)).condition.toIndex() orelse return error.UnsupportedBody;
@@ -2145,23 +2146,35 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
     const str = try p.constantString(decl);
     const block = if (scope == .lexical) p.arrayBlock(decl) else null;
     if (target.fields.len != 0 and decl.kind != .@"var" and str == null and block == null) return null;
-    const computed = if (block) |root| try s.blockArray(bound, root) else if (scope == .local and decl.kind == .@"var" and decl.type_body != null) blk: {
+    const query: LayoutQuery = .{ .sema = s, .file = bound.file, .scalar = .{ .walk = &walk, .baseline = decl.src_node, .owner = &bound } };
+    const computed = if (block) |root| try s.blockArray(bound, root) else if (decl.kind == .@"var" and decl.type_body != null) blk: {
         const body = decl.value_body orelse return error.UnsupportedDeclaration;
         if (body.len > 2 or (p.scalarBody(body) catch break :blk null) != .undef) break :blk null;
-        const query: LayoutQuery = .{ .sema = s, .file = bound.file, .scalar = .{ .walk = &walk, .baseline = decl.src_node } };
-        const spec = try query.arraySpec(try p.scalarBody(decl.type_body.?));
+        const ty = try p.scalarBody(decl.type_body.?);
+        if (scope != .local) {
+            if (p.tag(ty.toIndex() orelse break :blk null) != .array_type) break :blk null;
+            if (decl.is_threadlocal or decl.linkage != .normal) return error.UnsupportedDeclaration;
+            if (s.evaluation.depth != 0) return error.RuntimeArgument;
+        }
+        const key = .{ bound.file, ty.toIndex() orelse return error.UnsupportedExpression };
+        if (s.arrays.get(key)) |array| break :blk array;
+        const before = s.evaluations.items.len;
+        const spec = try query.arraySpec(ty);
         if (spec.sentinel != null) return error.UnsupportedSignature;
-        break :blk Program.Array{ .elem = spec.elem, .storage = .{ .uninitialized = std.math.cast(u32, spec.len) orelse return error.Overflow }, .sentinel = null };
+        const array: Program.Array = .{ .elem = spec.elem, .storage = .{ .uninitialized = std.math.cast(u32, spec.len) orelse return error.Overflow }, .sentinel = null };
+        if (s.evaluations.items.len != before) try s.arrays.put(s.arena, key, array);
+        break :blk array;
     } else null;
     const initializer = if (computed == null and str == null and (scope == .local or decl.kind != .@"var")) try p.constantArray(decl) else null;
     const global = computed == null and str == null and initializer == null;
     if (global and decl.kind != .@"var") return null;
+    const data = if (initializer) |literal| try query.array(literal.init, if (decl.type_body) |body| try p.result(body) else null) else computed;
     return .{
         .decl = bound,
         .dependency = .{
             .target = target,
             .scope = scope,
-            .order = if (block != null) s.next_order else order,
+            .order = if (s.replaying) order else s.next_order,
             .observed = .shape,
             .sequence_form = if (str) |value|
                 if (value == .array) .array else if (decl.type_body != null) .slice else .pointer
@@ -2172,18 +2185,13 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
             .check_retention = null,
             .kind = if (global)
                 .{ .global = try p.global(decl) }
-            else if (computed) |array|
+            else if (data) |array|
                 .{ .data = array }
-            else if (str) |value|
-                .{ .string = switch (value) {
+            else
+                .{ .string = switch (str.?) {
                     .literal, .array => |bytes| .{ .literal = bytes },
                     .embed => |path| try s.embed(bound.file, path),
-                } }
-            else blk: {
-                const query: LayoutQuery = .{ .sema = s, .file = s.file, .scalar = .{ .walk = &walk, .baseline = decl.src_node } };
-                const declared = if (decl.type_body) |body| try p.result(body) else null;
-                break :blk .{ .data = try query.array(initializer.?.init, declared) };
-            },
+                } },
         },
         .reached = walk.reached.items,
     };
@@ -3556,7 +3564,7 @@ fn observeMember(s: *Sema, path: ?names.Path, query: aggregate.Query, order: u32
 const LayoutQuery = struct {
     sema: *Sema,
     file: *const Files.File,
-    scalar: ?struct { walk: *ScalarWalk, baseline: Ast.Node.Index } = null,
+    scalar: ?struct { walk: *ScalarWalk, baseline: Ast.Node.Index, owner: ?*const Files.Decl = null } = null,
 
     const Shape = struct { layout: Layout, bits: ?u64, has_null_niche: bool = false };
 
@@ -3636,7 +3644,24 @@ const LayoutQuery = struct {
     }
 
     fn length(q: LayoutQuery, operand: Inst.Ref, depth: u32) !u64 {
-        const ref = try q.file.program.typeOperand(operand);
+        const p = &q.file.program;
+        const ref = try p.typeOperand(operand);
+        // Interpret the entire expression, including checked casts and
+        // arithmetic. A newly introduced call can't reuse a scalar replay.
+        if (ref.toIndex()) |root| calls: {
+            const owner = if (q.scalar) |ctx| ctx.owner orelse break :calls else &q.sema.caller;
+            const call = p.lengthCall(operand, root, if (q.scalar != null) &owner.decl else null) orelse break :calls;
+            if (q.sema.replaying) return error.UnsupportedExpression;
+            const baseline = if (q.scalar) |ctx| ctx.baseline else q.sema.baseline;
+            const node = p.data(call).pl_node.src_node.toAbsolute(baseline);
+            const value = try q.sema.evaluate(owner.*, root, node);
+            const number = switch (value.result) {
+                .literal => |n| if (n == .small) n.small else return error.Overflow,
+                .word => |w| if (w == .scalar and w.scalar == .integer) decode(w.scalar.integer, value.bits) else return error.TypeMismatch,
+                else => return error.TypeMismatch,
+            };
+            return std.math.cast(u64, number) orelse error.Overflow;
+        }
         const n = if (q.scalar) |ctx| blk: {
             const value = try q.sema.scalarExpr(q.file, ref, ctx.walk, depth, ctx.baseline);
             if (value != .integer) return error.TypeMismatch;
@@ -8416,7 +8441,9 @@ fn globalData(s: *Sema, target: names.Path, order: u32, bound: Files.ScalarDecl,
         const symbol = try s.symbols.print(":global:{d}:{s}:{d}:{s}", .{ file.path.len, file.path, @backingInt(owner), file.program.zir.nullTerminatedString(bound.decl.name) });
         break :member Files.Decl.init(file, bound.decl, symbol);
     };
-    return try s.dataBinding(target, .lexical, order, decl, reached) orelse unreachable;
+    const binding = try s.dataBinding(target, .lexical, order, decl, reached) orelse unreachable;
+    if (binding.dependency.kind != .global) return error.TypeMismatch;
+    return binding;
 }
 
 fn bindGlobal(s: *Sema, target: names.Path, order: u32) !?Binding {

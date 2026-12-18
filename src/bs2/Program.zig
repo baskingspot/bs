@@ -1101,12 +1101,34 @@ pub const Element = union(enum) {
     }
 };
 
-pub fn typeOperand(p: *const Program, ref: Inst.Ref) !Inst.Ref {
+fn comptimeBody(p: *const Program, ref: Inst.Ref) ?[]const Inst.Index {
     if (ref.toIndex()) |i| if (p.tag(i) == .block_comptime) {
         const block = p.zir.extraData(Inst.BlockComptime, p.data(i).pl_node.payload_index);
-        return p.result(p.zir.bodySlice(block.end, block.data.body_len));
+        return p.zir.bodySlice(block.end, block.data.body_len);
     };
+    return null;
+}
+
+pub fn typeOperand(p: *const Program, ref: Inst.Ref) !Inst.Ref {
+    if (p.comptimeBody(ref)) |body| return p.result(body);
     return ref;
+}
+
+// AstGen isolates local lengths in a comptime block. A file declaration
+// already runs at comptime, so its type or initializer contains the calls.
+pub fn lengthCall(p: *const Program, operand: Inst.Ref, root: Inst.Index, decl: ?*const Decl) ?Inst.Index {
+    const body = p.comptimeBody(operand) orelse blk: {
+        const owner = decl orelse return null;
+        const ty = owner.type_body orelse &.{};
+        if (std.mem.findScalar(Inst.Index, ty, root) != null) break :blk ty;
+        break :blk owner.value_body orelse return null;
+    };
+    var call: ?Inst.Index = null;
+    for (body) |step| {
+        if (error_flow.isCall(p.tag(step))) call = step;
+        if (step == root) return call;
+    }
+    return null;
 }
 
 pub fn argumentRecord(p: *const Program, name: []const u8) !?*const Record {
@@ -4336,7 +4358,7 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
             else => return error.UnsupportedExpression,
         },
         .reify_int => {},
-        .float, .float128, .bitcast, .float_cast, .float_from_int, .abs => {},
+        .float, .float128, .bitcast, .int_cast, .float_cast, .float_from_int, .abs => {},
         .int, .negate, .bool_not, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
         .bit_not, .shr, .typeof_log2_int_type, .as_shift_operand => {},
         .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},

@@ -3,6 +3,48 @@ const testing = @import("std").testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a global array length follows edits to the recursive comptime callee" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\var data: [@as(usize, @intCast(count(5)))]u8 = undefined;
+        \\export fn start() usize { return data.len; }
+        \\fn count(n: i32) i32 {
+        \\    if (n == 0) return 3;
+        \\    return count(n - 1) +
+    ;
+    try tests.checkSource(&s, source ++ " 2; }", "start", 13);
+    try testing.expectError(error.OutOfRange, s.begin(source ++ " -1; }", "start"));
+    try tests.checkSource(&s, source ++ " 4; }", "start", 23);
+}
+
+test "array length calls are lazy, charged once per declaration and retried after failure" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn size(n: usize) usize {
+        \\    var i: usize = 0;
+        \\    while (i < n) : (i += 1) {}
+        \\    return i;
+        \\}
+        \\fn spin() usize { return spin(); }
+        \\var unused: [spin()]u8 = undefined;
+        \\fn read() usize { return data.len + data.len; }
+        \\export fn start() usize {
+        \\    var local: [size(3) + 1]u8 = undefined;
+        \\    _ = &local;
+        \\    return read() + local.len;
+        \\}
+        \\var data: [
+    ;
+    const tail = "]u8 = undefined;";
+    try tests.checkSource(&s, prefix ++ "2" ++ tail, "start", 8);
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(prefix ++ "spin()" ++ tail, "start"));
+    try testing.expectEqual(1000, s.diagnostic.?.reason.branch_quota);
+    // Two evaluations of the global type would exceed the default quota.
+    try tests.checkSource(&s, prefix ++ "size(600) - 500" ++ tail, "start", 204);
+}
+
 test "deferred close reads the live handle on each exit, including split and inlined returns" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
