@@ -133,6 +133,41 @@ test "mutable array overwrites match every cell of a seeded trace" {
     try run(&s, buf[0..w.end :0], .{ .exited = 0 });
 }
 
+test "undefined arrays initialize only stored cells and check both subscripts" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.IndexOutOfBounds, s.begin("export fn main() u8 { var a: [2]u8 = undefined; a[2] = 1; return 0; }", "main"));
+    try testing.expectError(error.Overflow, s.begin("export fn main() u8 { var a: [536870912]u64 = undefined; a[0] = 1; return 0; }", "main"));
+    try s.begin(
+        \\extern fn index() usize;
+        \\export fn main() u16 {
+        \\    var a: [3]u16 = undefined;
+        \\    a[index()] = 0x1234;
+        \\    return a[index()];
+        \\}
+    , "main");
+    var worker = std.heap.ArenaAllocator.init(gpa);
+    defer worker.deinit();
+    const job = (try s.next(worker.allocator())).?;
+    const scratch = try worker.allocator().alloc(u64, job.input.values.len);
+    var cells: [6]memory.Cell = undefined;
+    var short = memory.Memory.init(cells[0..5]);
+    try testing.expectError(error.Exhausted, job.input.executeMemory(&.{}, &.{}, scratch, 1, &short, &.{}));
+    var mem = memory.Memory.init(&cells);
+    for (0..4) |dst| for (0..4) |src| {
+        mem.reset();
+        const result = job.input.executeMemory(&.{}, &.{
+            .{ .arguments = &.{}, .result = dst },
+            .{ .arguments = &.{}, .result = src },
+        }, scratch, 1, &mem, &.{});
+        if (dst == 3 or src == 3) {
+            try testing.expectError(error.OutOfBounds, result);
+        } else if (src != dst) {
+            try testing.expectError(error.Uninitialized, result);
+        } else try testing.expectEqual(0x1234, try result);
+    };
+}
+
 test "compound element assignment computes one address before the right hand side" {
     var s = Session.init(gpa);
     defer s.deinit();

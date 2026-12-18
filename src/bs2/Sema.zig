@@ -309,9 +309,7 @@ fn wrapStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const In
                 if (p.tag(ptr) != .alloc_inferred_comptime_mut or index + 1 >= body.len) return error.UnsupportedBody;
                 const resolved = body[index + 1];
                 if (p.tag(resolved) != .resolve_inferred_alloc or p.data(resolved).un_node.operand != store.lhs) return error.UnsupportedBody;
-                const value = try s.expression(store.rhs, 0, null);
-                if (value != .value) return error.UnsupportedBody;
-                try s.variables.put(s.arena, resolved.toRef(), .{ .ty = .{ .integer = value.value.ty }, .ref = value.value.ref });
+                try s.variables.put(s.arena, resolved.toRef(), try s.inferVariable(store.rhs));
             } else {
                 if (p.tag(i) != .store_node) return error.UnsupportedBody;
                 const store = p.storeOperands(i);
@@ -331,9 +329,9 @@ fn wrapStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const In
                     try s.locals.put(s.arena, store.lhs, .{ .comptime_record = record });
                     continue;
                 }
-                const ty = try Program.intType(target);
-                const value = try s.coerce(try s.expression(store.rhs, 0, null), ty);
-                try s.variables.put(s.arena, store.lhs, .{ .ty = .{ .integer = ty }, .ref = value });
+                const ty = try Program.Scalar.fromRef(target);
+                const value = try s.scalarValue(ty, store.rhs, 0);
+                try s.variables.put(s.arena, store.lhs, .{ .ty = ty, .ref = value });
             }
             continue;
         }
@@ -857,7 +855,12 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 if (!mutable and p.tag(alloc) != .alloc) return unsupported;
                 if (store) |assignment| if (assignment.lhs != alloc.toRef()) return unsupported;
                 const rhs = if (store) |assignment| assignment.rhs else try components.take(alloc.toRef());
-                if (try s.typedAggregate(p.data(alloc).un_node.operand, rhs, &components)) |initial| {
+                const ty = p.data(alloc).un_node.operand;
+                const initial_value = if (mutable and rhs == .undef)
+                    try s.undefinedArray(ty)
+                else
+                    try s.typedAggregate(ty, rhs, &components);
+                if (initial_value) |initial| {
                     var value = initial;
                     if (mutable and value == .sequence and value.sequence.elem == .scalar and value.sequence.elem.scalar == .integer)
                         value.sequence.writer = ref;
@@ -891,9 +894,8 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     break :blk .{ .ty = ty, .ref = if (init_store.rhs == .undef) null else try s.scalarValue(ty, init_store.rhs, 0) };
                 },
                 .resolve_inferred_alloc => blk: {
-                    const value = try s.expression(init_store.rhs, 0, null);
-                    if (init_store.lhs != p.data(ptr).un_node.operand or value != .value) return unsupported;
-                    break :blk .{ .ty = .{ .integer = value.value.ty }, .ref = value.value.ref };
+                    if (init_store.lhs != p.data(ptr).un_node.operand) return unsupported;
+                    break :blk try s.inferVariable(init_store.rhs);
                 },
                 else => return unsupported,
             };
@@ -1288,6 +1290,12 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
     };
 }
 
+fn inferVariable(s: *Sema, rhs: Inst.Ref) !Variable {
+    const initial = try s.infer(rhs, 0, null);
+    const ty, const ref = initial.scalarArgument() catch return error.UnsupportedBody;
+    return .{ .ty = ty, .ref = ref };
+}
+
 fn scalarValue(s: *Sema, ty: Program.Scalar, ref: Inst.Ref, depth: u32) anyerror!ir.Ref {
     if (ty == .boolean) return s.boolValue(ref, depth);
     return s.coerce(try s.expression(ref, depth, ty.integer), ty.integer);
@@ -1337,6 +1345,22 @@ fn pointerValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Pointer {
     if (local != .integer or local.integer != .value) return error.TypeMismatch;
     const value = local.integer.value;
     return .{ .ptr = value.address orelse return error.TypeMismatch, .ty = value.ty, .writable = false };
+}
+
+fn undefinedArray(s: *Sema, ty: Inst.Ref) !?Local {
+    const p = &s.file.program;
+    const i = ty.toIndex() orelse return null;
+    if (p.tag(i) != .array_type) return null;
+    const bin = p.storeOperands(i);
+    const len = std.math.cast(u64, try p.integer(bin.lhs)) orelse return error.Overflow;
+    const elem = try p.element(bin.rhs);
+    if (elem != .scalar or elem.scalar != .integer) return error.UnsupportedBody;
+    return .{ .sequence = .{
+        .ptr = try s.stackSpace(try elem.layout().array(len)),
+        .len = try s.coerce(.{ .literal = len }, usize_type),
+        .elem = elem,
+        .array = true,
+    } };
 }
 
 fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stores) !?Local {

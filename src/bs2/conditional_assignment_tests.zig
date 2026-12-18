@@ -5,6 +5,43 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "mutable booleans infer the same type as explicit bool" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn flip(input: bool) bool {
+        \\    var b = false;
+        \\    b = b != input;
+        \\    var result: bool = b;
+        \\    result = !result;
+        \\    return result;
+        \\}
+        \\export fn main() u8 {
+        \\    var flag = flip(false);
+        \\    flag = flag and !flip(true);
+        \\    return if (flag) 42 else 0;
+        \\}
+    , "main");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "comptime blocks infer and update mutable booleans" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\comptime {
+        \\    var b = true;
+        \\    b = !b;
+        \\    var other: bool = false;
+        \\    other = !b;
+        \\    if (!other) @compileError("wrong boolean");
+        \\}
+        \\export fn main() u8 { return 0; }
+    , "main");
+    defer testing.allocator.free(image);
+}
+
 test "first assignment uses the destination type without reading the destination" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
