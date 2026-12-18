@@ -42750,6 +42750,13 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
         for (prefix) |stmt| if (p.tree.nodeTag(stmt) != .simple_var_decl or p.tree.tokenTag(p.tree.simpleVarDecl(stmt).ast.mut_token) != .keyword_const) return error.UnsupportedExpression;
         for (body, 0..) |inst, pos| {
             switch (p.tag(inst)) {
+                .validate_ptr_array_init, .validate_ptr_struct_init => {
+                    // AstGen anchors the validation on the literal. Lower its
+                    // component stores together, before evaluating the break.
+                    if (p.tree.nodeTag(effect) != .assign or p.data(inst).pl_node.src_node.toAbsolute(s.baseline) != ungroup(p.tree, p.tree.nodeData(effect).node_and_node[1])) continue;
+                    if (try s.statementsBeforeReturn(stmts[0 .. stmts.len - 1], body[0 .. pos + 1], s.body_result orelse return error.UnsupportedExpression, depth + 1, null)) return error.UnsupportedExpression;
+                    return s.conditionalOperand(fallback, depth + 1, arg_type, slice);
+                },
                 .store_node => if (!iteration.assignment(p.tree, effect)) continue,
                 .memcpy, .memmove, .memset, .atomic_store => {},
                 else => continue,

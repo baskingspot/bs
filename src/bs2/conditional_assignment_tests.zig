@@ -7,6 +7,22 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a labeled arm assigns the array before yielding its address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(skip: bool, n: u8) u8 {
+        \\    var buf: [2]u8 = .{ 3, 4 };
+        \\    const data = if (skip) &buf else fill: {
+        \\        buf = .{ n, 9 };
+        \\        break :fill &buf;
+        \\    };
+        \\    return data[0] + data[1];
+        \\}
+        \\export fn start() u8 { return pick(true, 7) + pick(false, 26); }
+    , "start", 42);
+}
+
 test "branch hints leave short circuit and fallback effects on the selected edge" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
