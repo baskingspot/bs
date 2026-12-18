@@ -139,7 +139,7 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
             try Io.File.stdout().writeStreamingAll(io, if (command == .help) cli.usage else toolchain.version ++ "\n");
             return 0;
         },
-        .build_exe, .build_obj, .build_lib, .run => |b| .{ b.root, b.target, command == .run },
+        .build_exe, .build_obj, .build_lib, .run => |b| .{ b.root, b.target, command == .run and !command.checkOnly() },
         .translate_c => |t| .{ t.header, t.target, false },
         .@"test" => |t| .{ t.root, t.target, t.emit != .none and !t.no_exec },
     };
@@ -160,10 +160,11 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
         };
     }
 
-    const graph = switch (command) {
-        .build_exe, .build_obj, .build_lib, .run, .@"test" => |*b| &b.graph,
+    const opts = switch (command) {
+        .build_exe, .build_obj, .build_lib, .run, .@"test" => |*b| b,
         else => unreachable,
     };
+    const graph = &opts.graph;
     if (graph.modules.count() > 1) {
         const arena = init.arena.allocator();
         try graph.locate(arena, try std.process.currentPathAlloc(io, arena));
@@ -204,31 +205,31 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     };
     defer init.gpa.free(image);
 
-    const output: ?[]const u8 = switch (command) {
-        .build_exe, .build_obj, .build_lib => |b| b.emit.path,
-        .@"test" => |t| if (t.emit == .path) t.emit.path else null,
-        else => null,
-    };
-    const path = output orelse blk: {
+    const temporary = opts.emit == .temporary;
+    const path = if (temporary) blk: {
         if (!run) return 0;
         var nonce: [16]u8 = undefined;
         io.random(&nonce);
-        break :blk try init.arena.allocator().print(".zig-cache/bs2/run/{x}", .{&nonce});
+        break :blk try init.arena.allocator().print(".zig-cache/bs2/run/{x}/{s}", .{ &nonce, opts.emit.temporary });
+    } else opts.emit.path;
+    if (!temporary and (std.mem.endsWith(u8, path, ".zig") or
+        (opts.c_sources.len != 0 and c_sources.isSourceOrHeader(path)))) return error.InvalidOutput;
+    publish(io, path, image, if (temporary) .temporary else .explicit, outputMode(command)) catch |err| {
+        try errors.print("bs2: cannot write {f}: {t}\n", .{ std.zig.fmtString(path), err });
+        return 1;
     };
-    if (std.mem.endsWith(u8, path, ".zig")) return error.InvalidOutput;
-    switch (command) {
-        .build_exe, .@"test" => |b| if (b.c_sources.len != 0 and c_sources.isSourceOrHeader(path)) return error.InvalidOutput,
-        else => {},
-    }
-    try publish(io, path, image, if (output == null) .temporary else .explicit, outputMode(command));
-    defer if (output == null) cwd.deleteFile(io, path) catch |err| std.log.warn("cannot remove {s}: {t}", .{ path, err });
+    defer if (temporary) {
+        cwd.deleteFile(io, path) catch |err| std.log.warn("cannot remove {s}: {t}", .{ path, err });
+        const dir = Dir.path.dirname(path).?;
+        cwd.deleteDir(io, dir) catch |err| std.log.warn("cannot remove {s}: {t}", .{ dir, err });
+    };
     if (!run) return 0;
+    const exe = if (temporary or Dir.path.isAbsolute(path)) path else try init.arena.allocator().print("./{s}", .{path});
     if (command == .@"test") {
         const tests = session.committed.?.tests.?;
-        const exe = if (Dir.path.dirname(path) == null) try init.arena.allocator().print("./{s}", .{path}) else path;
         return runTests(io, exe, tests, interactive, errors);
     }
-    const argv = try command.run.runArgv(init.arena.allocator(), path);
+    const argv = try opts.runArgv(init.arena.allocator(), exe);
     var child = try std.process.spawn(io, .{ .argv = argv });
     return switch (try child.wait(io)) {
         .exited => |code| code,
