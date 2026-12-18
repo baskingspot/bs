@@ -71,6 +71,12 @@ pub const File = struct {
         return .init(file, file.program.decls.values()[index], file.symbols[index]);
     }
 
+    pub fn recordTypeArgument(file: *const File, name: []const u8) !?Program.Argument.RecordType {
+        const record = try file.program.argumentRecord(name) orelse return null;
+        const index = file.program.decls.getIndex(record.name) orelse return null;
+        return .{ .record = record, .symbol = file.symbols[index] };
+    }
+
     fn sameImports(file: *const File, modules: *const import_path.Modules) bool {
         if (modules.count() == 0) return file.named.count() == 0;
         for (file.program.imports) |literal| {
@@ -182,6 +188,7 @@ pub const Decl = struct {
                 try name.writer.writeByte(')');
             },
             .type_arg => |ty| try writeType(&name.writer, ty),
+            .record_type => |ty| try name.writer.print("C{d}:{s}", .{ ty.symbol.len, ty.symbol }),
             .literal => |n| try name.writer.print("l{d}", .{n}),
             .wide_int => |v| try name.writer.print("w{d}:{d}", .{ @backingInt(v.ty), v.number }),
             .vector_arg => |v| {
@@ -426,7 +433,7 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, projection, alias
             }
             const body = try files.selectedBody(p, decl.value_body orelse return error.ExpectedNamespace);
             const ref = try p.result(body);
-            const factory = if (direct_method and decl.type_body == null) try p.factory(scratch, body, files.abi) else null;
+            const factory = if (direct_method and decl.type_body == null) try Program.factory(file, scratch, body, files.abi) else null;
             if ((kind == .call or kind == .projection) and rest < fields.len and decl.linkage == .normal and factory == null) {
                 const value = if (decl.type_body != null) try p.scalarResult(body, ref) else ref;
                 if (value.toIndex()) |i| if ((decl.type_body == null and p.tag(i) == .struct_init) or

@@ -27,6 +27,154 @@ test "implicit type arguments specialize fallible calls without a runtime slot" 
     , "start"));
 }
 
+test "record type arguments retain nominal specializations across layout edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "const A = struct { x: ";
+    const suffix =
+        \\ };
+        \\const B = struct { x: u8 };
+        \\fn width(comptime C: type) u8 { return 2 + @sizeOf(C); }
+        \\export fn start() u8 { return width(A) * 10 + width(B); }
+    ;
+    try tests.checkSource(&s, prefix ++ "u8" ++ suffix, "start", 33);
+    try testing.expectEqual(3, s.committed.?.units.count());
+    try tests.checkSource(&s, prefix ++ "u32" ++ suffix, "start", 63);
+    try testing.expectEqual(2, s.committed.?.reused);
+    try tests.checkSource(&s, prefix ++ "u32" ++ suffix, "start", 63);
+    try testing.expectEqual(3, s.committed.?.reused);
+}
+
+test "type factories forward named and generated record arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Empty = struct {};
+        \\const Item = struct { x: u16 };
+        \\fn Context(comptime T: type) type { return struct { pub const Key = T; }; }
+        \\fn Box(comptime C: type) type { return struct { context: C, tag: u8 }; }
+        \\fn same(comptime A: type, comptime B: type) u8 { return if (A == B) 10 else 0; }
+        \\fn width(comptime C: type) u8 { return @sizeOf(Box(C)); }
+        \\export fn start() u8 {
+        \\    return width(Item) + width(Empty) + width(Context(u8)) +
+        \\        same(Context(u8), Context(u8)) + same(Context(u8), Context(u16)) + same(Empty, Context(u8));
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 16);
+    try tests.checkSource(&s, source, "start", 16);
+}
+
+test "generated field aliases follow the inner factory across edits and cycles" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\fn Wrap(comptime T: type) type {
+        \\    return struct {
+        \\        const Child = Inner(T);
+        \\        const Alias = Child;
+        \\        x: Alias, y: Child,
+        \\        comptime { if (@sizeOf(T) == 1) @compileError("small"); }
+        \\    };
+        \\}
+        \\fn same(comptime A: type, comptime B: type) u8 { return if (A == B) 1 else 0; }
+        \\export fn start() u8 {
+        \\    return @sizeOf(Wrap(u16)) + @sizeOf(Wrap(u32)) +
+        \\        same(Wrap(u16), Wrap(i16)) + same(Wrap(u16), Wrap(u16));
+        \\}
+        \\const Inner = Make;
+        \\fn Make(comptime C: type) type { return struct { data: C,
+    ;
+    try tests.checkSource(&s, root ++ " }; }", "start", 13);
+    try tests.checkSource(&s, root ++ " flag: u8 }; }", "start", 25);
+    try testing.expectError(error.DependencyLoop, s.compile(root ++ " next: Loop, const Loop = Wrap(C); }; }", "start"));
+    try testing.expectError(error.ComptimeError, s.compile(root ++ " comptime { @compileError(\"bad\"); } }; }", "start"));
+    try tests.checkSource(&s, root ++ " }; }", "start", 13);
+}
+
+test "factory checks run with each instance's captures across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        data: T,
+        \\        comptime { if (@sizeOf(Box(T)) != @sizeOf(@This())) @compileError("layout"); }
+        \\        comptime { if (@sizeOf(T) == 4) @compileError("wide"); }
+        \\        comptime { if (@sizeOf(T) == 1) @compileError("narrow"); }
+        \\    };
+        \\}
+        \\export fn start() u8 { return @sizeOf(Box(u16)) + @sizeOf(Box(
+    ;
+    const end = ")); }";
+    try tests.checkSource(&s, root ++ "i16" ++ end, "start", 4);
+    try testing.expectError(error.ComptimeError, s.compile(root ++ "u32" ++ end, "start"));
+    try testing.expectError(error.ComptimeError, s.compile(root ++ "u8" ++ end, "start"));
+    try tests.checkSource(&s, root ++ "u64" ++ end, "start", 10);
+}
+
+test "generated record checks observe nested packed types and imported edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 { return @sizeOf(lib.Table(u32)); }
+    ;
+    const lib =
+        \\const builtin = @import("builtin");
+        \\pub fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        ptr: ?[*]Entry = null,
+        \\        size: Size = 0,
+        \\        const Size = u32;
+        \\        const Pair = struct { key: T, value: u8 };
+        \\        comptime {
+        \\            if (!builtin.strip_debug_info) switch (builtin.zig_backend) {
+        \\                .stage2_x86_64 => _ = @as(Pair, undefined),
+        \\                else => @compileError("backend"),
+        \\            };
+        \\        }
+        \\        comptime { if (@sizeOf(Entry) != 1) @compileError("entry"); }
+        \\        const Entry = packed struct { bits: Bits, flag: u1, const Bits =
+    ;
+    const end = "; }; }; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = lib ++ " u7" ++ end },
+    };
+    try tests.checkFiles(&s, &files, "start", 16);
+    files[1].bytes = lib ++ " u8" ++ end;
+    try testing.expectError(error.ComptimeError, s.compileFiles(&files, "start"));
+    files[1].bytes = lib ++ " u7" ++ end;
+    try tests.checkFiles(&s, &files, "start", 16);
+}
+
+test "a named factory method forwards the current record across file edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const Item = struct { x: u8 };
+        \\export fn start() u8 { return lib.width(Item) * 10 + lib.width(lib.Item) + lib.Box.size(); }
+    ;
+    const lib =
+        \\pub fn width(comptime T: type) u8 { return @sizeOf(T); }
+        \\fn Make(comptime C: type) type {
+        \\    return struct { pub fn size() u8 { return width(C); } };
+        \\}
+        \\pub const Box = Make(Item);
+        \\pub const Item = struct { x:
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = lib ++ " u8 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 12);
+    files[1].bytes = lib ++ " u32 };";
+    try tests.checkFiles(&s, &files, "start", 18);
+    try tests.checkFiles(&s, &files, "start", 18);
+    try testing.expectEqual(4, s.committed.?.reused);
+}
+
 test "factory locals bind methods by specialization across imported member edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

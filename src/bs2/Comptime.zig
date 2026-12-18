@@ -31,6 +31,8 @@ gpa: Allocator,
 scratch: Allocator,
 symbols: Allocator,
 queries: std.ArrayList(Files.Decl),
+checked_factories: std.StringHashMapUnmanaged(void),
+active_layouts: std.ArrayList([]const u8),
 overflow_sites: std.ArrayList(Sema.OverflowSite),
 depth: usize,
 active_receivers: [8]?*const Inst.Data = undefined,
@@ -45,6 +47,8 @@ pub fn init(gpa: Allocator, scratch: Allocator, symbols: Allocator) Comptime {
         .scratch = scratch,
         .symbols = symbols,
         .queries = .empty,
+        .checked_factories = .empty,
+        .active_layouts = .empty,
         .overflow_sites = .empty,
         .depth = 0,
         .remaining = 1024,
@@ -290,6 +294,8 @@ const Graph = struct {
         for (sema.queries.items) |binding| {
             if (binding.dependency.kind != .call or binding.decl.decl.linkage == .@"extern") continue;
             var decl = binding.decl;
+            // Captured factory caches belong to this graph, not the queued unit.
+            if (decl.enclosing) |e| if (e.factory != null and e.factory.?.scope == .checked_factory) return error.UnsupportedSignature;
             decl.symbol = try ctx.symbols.dupe(u8, decl.symbol);
             decl.instance = try Program.Argument.clone(ctx.symbols, decl.instance);
             try ctx.queries.append(ctx.scratch, decl);

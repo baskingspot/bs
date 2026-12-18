@@ -164,6 +164,10 @@ pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *
         if (p.data(value).extended.opcode == .this) {
             // All aliases share the file's nominal type and cached layout.
             if (try p.recordType(.main_struct_inst)) |record| try p.records.put(arena, name, record);
+        } else if (zir.getStructDecl(value).field_names.len == 0) {
+            // Most fieldless declarations are namespaces. Only materialize
+            // their layout when passed as a comptime type argument.
+            continue;
         } else if (try p.namedRecord(name, value)) |record| {
             try p.records.put(arena, name, record);
         }
@@ -227,7 +231,7 @@ fn selectedSwitch(p: *const Program, body: []const Inst.Index, abi: ?std.Target.
 
 // Resolve aliases inside the declaring container, not in the file namespace.
 // The selected declaration, rather than the alias, owns the method symbols.
-pub fn nestedAlias(p: *const Program, decls: []const Inst.Index, first: Decl, abi: ?std.Target.Abi) !Decl {
+pub fn nestedAlias(p: *const Program, scope: Scope, decls: []const Inst.Index, first: Decl, abi: ?std.Target.Abi) !Decl {
     var decl = first;
     for (0..alias_limit) |_| {
         try p.checkDecl(decl);
@@ -235,7 +239,7 @@ pub fn nestedAlias(p: *const Program, decls: []const Inst.Index, first: Decl, ab
         const body = try p.selectedSwitch(decl.value_body orelse return error.UnsupportedSignature, abi);
         decl.value_body = body;
         if (body.len != 2 or p.tag(body[0]) != .decl_val or try p.result(body) != body[0].toRef()) return decl;
-        const member = try p.findMember(.local, decls, try p.declName(body[0].toRef())) orelse return decl;
+        const member = try p.findMember(scope, decls, try p.declName(body[0].toRef())) orelse return decl;
         decl = p.zir.getDeclaration(member);
     }
     return error.NameTooDeep;
@@ -263,7 +267,7 @@ pub fn invariantBody(p: *const Program, body: []const Inst.Index) ![]const Inst.
 fn nestedField(p: *const Program, decls: []const Inst.Index, prefix: []const u8, name: []const u8) anyerror!?Record.FieldType {
     const member = try p.findMember(.local, decls, name) orelse return null;
     if (std.mem.countScalar(u8, prefix, ':') >= alias_limit) return error.NameTooDeep;
-    const decl = try p.nestedAlias(decls, p.zir.getDeclaration(member), null);
+    const decl = try p.nestedAlias(.local, decls, p.zir.getDeclaration(member), null);
     const body = try p.invariantBody(decl.value_body.?);
     if (body.len != 2 or try p.result(body) != body[0].toRef()) return error.UnsupportedSignature;
     const child = body[0];
@@ -464,9 +468,7 @@ pub fn enumDecl(p: *const Program, ref: Inst.Ref) !struct { name: []const u8, in
 
 fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst.Index, context: ?*Factory, resolver: anytype) !?*const Record {
     const container = p.zir.getStructDecl(value);
-    // A local binding can need a zero-sized receiver. Keep fieldless
-    // namespace declarations out of record and signature lookup.
-    if (container.field_names.len == 0 and container.name_strategy != .dbg_var) return null;
+    if (container.field_names.len == 0 and container.name_strategy != .dbg_var and context == null and name.len == 0) return null;
     const count = container.field_names.len;
     const raw = aggregate.structFields(&p.zir, value, try arena.alloc(aggregate.Field, count), context != null) catch return null;
     const fields = try arena.alloc(Record.Field, count);
@@ -496,17 +498,18 @@ fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst
             const call = try generic.directCall(p.zir, f.type_body[0 .. f.type_body.len - 1], f.ty, &.{});
             break :blk .{ .scalar = try resolver.fieldScalar(call) };
         } else if (context) |c|
-            try c.fieldType(p, arena, f)
+            try c.fieldType(p, arena, f, resolver)
         else
             p.autoField(f, value, name) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return null,
             };
-        if (ty != .scalar and ty != .array and (container.layout != .auto or (context != null and f.default_body != null))) return null;
+        if (ty != .scalar and ty != .array and container.layout != .auto) return null;
+        if (context != null and f.default_body != null and ty != .scalar and ty != .array and ty != .optional_many and ty != .record) return null;
         field.* = .{ .name = f.name, .ty = ty, .offset = undefined, .default_body = f.default_body };
         layout.* = switch (ty) {
             .record => |r| r.layout,
-            .record_pointer, .context, .optional_context, .callback => .{ .size = 8, .alignment = 8 },
+            .record_pointer, .context, .optional_context, .callback, .optional_many => .{ .size = 8, .alignment = 8 },
             .tagged => |t| t.layout,
             .scalar => |scalar| scalar.layout(),
             .array => |a| try a.leaf.layout().array(a.rows orelse 1),
@@ -739,6 +742,7 @@ pub const Record = struct {
         scalar: Scalar,
         array: FieldArray,
         optional: Int,
+        optional_many,
         optional_error: *error_flow.Capture,
         tag: struct { name: []const u8, ty: Int, inst: Inst.Index },
         slice: struct { elem: Element, writable: bool, optional: bool = false },
@@ -784,7 +788,7 @@ pub const Record = struct {
                 .record_pointer, .context, .optional_context => .qword,
                 .optional_error => .word,
                 .tag => |backing| storageWidth(backing.ty),
-                .optional, .tagged, .record, .array, .slice, .slice_string, .record_slice, .void_value, .layout_only => error.UnsupportedBody,
+                .optional, .optional_many, .tagged, .record, .array, .slice, .slice_string, .record_slice, .void_value, .layout_only => error.UnsupportedBody,
             };
         }
     };
@@ -855,6 +859,8 @@ pub const Record = struct {
                 if (!left.sameOptions(right)) return false;
             } else if (left == .function) {
                 if (!left.sameFunction(right)) return false;
+            } else if (left == .record_type) {
+                if (!left.sameRecordType(right)) return false;
             } else if (!std.meta.eql(left, right)) return false;
         }
         return true;
@@ -925,9 +931,23 @@ pub fn typeOperand(p: *const Program, ref: Inst.Ref) !Inst.Ref {
     return ref;
 }
 
+pub fn argumentRecord(p: *const Program, name: []const u8) !?*const Record {
+    if (p.records.get(name)) |record| return record;
+    const decl = p.decls.get(name) orelse return null;
+    if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
+    const body = decl.value_body orelse return null;
+    if (body.len != 2 or p.tag(body[0]) != .extended or p.data(body[0]).extended.opcode != .struct_decl or
+        p.zir.getStructDecl(body[0]).field_names.len != 0 or try p.result(body) != body[0].toRef()) return null;
+    try p.checkDecl(decl);
+    return p.namedRecord(name, body[0]);
+}
+
 pub fn recordType(p: *const Program, i: Inst.Index) !?*const Record {
     if (p.tag(i) != .extended) return p.records.get(try p.declName(i.toRef()));
     if (p.data(i).extended.opcode != .struct_decl) return null;
+    // A type argument may have already cached a fieldless namespace.
+    const decl = p.zir.getStructDecl(i);
+    if (decl.field_names.len == 0 and decl.name_strategy != .dbg_var) return null;
     const cache = p.local_records;
     if (cache.types.get(i)) |record| return record;
     const record = try p.makeRecord(cache.arena, "", i, null, null);
@@ -1629,6 +1649,7 @@ pub const Argument = union(enum) {
     // The only CPU value currently constructible is the compilation target.
     target_cpu,
     type_arg: TypeValue,
+    record_type: RecordType,
     value_arg: struct { ty: Scalar, bits: u64 },
     vector_arg: VectorArg,
     wide_int: WideInt,
@@ -1650,6 +1671,8 @@ pub const Argument = union(enum) {
     inferred_array: ArrayInfo,
     inferred_pointer: pointer.Info,
 
+    pub const RecordType = struct { record: *const Record, symbol: []const u8 };
+
     // Keep the declared type and mathematical value without an IR carrier.
     pub const WideInt = struct { ty: Int, number: Int.Literal };
     pub const Spill = struct { ty: ?Int, number: wide_literal.Spill };
@@ -1663,6 +1686,10 @@ pub const Argument = union(enum) {
         factory_args: []const Argument,
         local: ?*const Enclosing,
     };
+
+    fn sameRecordType(a: Argument, b: Argument) bool {
+        return b == .record_type and std.mem.eql(u8, a.record_type.symbol, b.record_type.symbol);
+    }
 
     fn sameFunction(a: Argument, b: Argument) bool {
         if (b != .function) return false;
@@ -1683,11 +1710,12 @@ pub const Argument = union(enum) {
         return arg == .literal or (arg == .spill and arg.spill.ty == null);
     }
 
-    // Fresh instances borrow the revision's ZIR. Replay must not keep
-    // references into the previous snapshot, even for forwarded arguments.
-    pub fn clone(arena: Allocator, args: []const Argument) ![]const Argument {
+    // Named records borrow their file; replay rebinds them in the new
+    // snapshot. A generated layout cannot escape its evaluation arena.
+    pub fn clone(arena: Allocator, args: []const Argument) ![]Argument {
         const copy = try arena.dupe(Argument, args);
         for (copy) |*arg| {
+            if (arg.* == .record_type and arg.record_type.record.factory != null) return error.UnsupportedSignature;
             if (arg.* == .spill) arg.spill.number = try arg.spill.number.clone(arena);
             if (arg.* == .vector_arg) {
                 const lanes = try arena.dupe(wide_literal.Number, arg.vector_arg.lanes);
@@ -1837,6 +1865,7 @@ pub const Factory = struct {
     record: ?*const Record,
     parent: ?*const Factory,
     members: std.StringHashMapUnmanaged(*const Record),
+    scope: Scope,
 
     pub fn init(index: usize, owner: Inst.Index, params: []const Inst.Index, args: []const Argument) Factory {
         return .{
@@ -1848,22 +1877,32 @@ pub const Factory = struct {
             .record = null,
             .parent = null,
             .members = .empty,
+            .scope = .local,
         };
     }
 
-    fn memberRecord(f: *Factory, arena: Allocator, p: *const Program, name: []const u8) !?*const Record {
-        if (f.members.get(name)) |r| return r;
-        const idx = try p.findMember(.local, p.zir.getStructDecl(f.owner).decls, name) orelse return null;
+    pub fn memberStruct(f: *const Factory, p: *const Program, name: []const u8) !?Inst.Index {
+        const idx = try p.findMember(f.scope, p.zir.getStructDecl(f.owner).decls, name) orelse return null;
         const decl = p.zir.getDeclaration(idx);
         try p.checkDecl(decl);
         if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
         const body = decl.value_body orelse return null;
         if (body.len != 2 or try p.result(body) != body[0].toRef() or p.tag(body[0]) != .extended or p.data(body[0]).extended.opcode != .struct_decl) return null;
+        for (p.zir.getStructDecl(body[0]).decls) |i| {
+            const member = p.zir.getDeclaration(i);
+            if (member.kind == .@"comptime" or member.linkage == .@"export") return error.UnsupportedDeclaration;
+        }
+        return body[0];
+    }
+
+    pub fn memberRecord(f: *Factory, arena: Allocator, p: *const Program, name: []const u8) !?*const Record {
+        if (f.members.get(name)) |r| return r;
+        const inst = try f.memberStruct(p, name) orelse return null;
         // The child has its own capture indices, but nested slots refer to this specialization.
         const child = try arena.create(Factory);
-        child.* = .init(f.index, body[0], &.{}, &.{});
+        child.* = .init(f.index, inst, &.{}, &.{});
         child.parent = f;
-        const r = try p.makeRecord(arena, name, body[0], child, null) orelse return error.UnsupportedSignature;
+        const r = try p.makeRecord(arena, name, inst, child, null) orelse return error.UnsupportedSignature;
         try f.members.put(arena, name, r);
         return r;
     }
@@ -1902,7 +1941,7 @@ pub const Factory = struct {
         return .{ .slice = .{ .elem = .{ .scalar = .{ .integer = child } }, .passing = ptr.passing } };
     }
 
-    fn fieldType(f: *const Factory, p: *const Program, arena: Allocator, field: aggregate.Field) !Record.FieldType {
+    fn fieldType(f: *Factory, p: *const Program, arena: Allocator, field: aggregate.Field, resolver: anytype) !Record.FieldType {
         const body = field.type_body;
         if (try f.memberSlice(p, body)) |slice| return .{ .slice = .{ .elem = slice.elem, .writable = slice.passing == .mutable_slice } };
         if (body.len == 4 and p.tag(body[1]) == .dbg_stmt and p.tag(body[2]) == .switch_block and field.ty == body[2].toRef()) {
@@ -1922,10 +1961,36 @@ pub const Factory = struct {
             return .{ .scalar = try value.type_arg.scalar() };
         }
         if (body.len == 2) {
+            if (generic.captureSlot(p.zir, body[0])) |slot| {
+                const arg = try f.capture(p, slot);
+                if (arg == .record_type and field.ty == body[0].toRef()) return .{ .record = arg.record_type.record };
+            }
             if (try f.capturedType(p, body)) |ref| return .{ .scalar = try Scalar.fromRef(ref) };
             if (p.tag(body[0]) == .optional_type) return p.autoField(field, f.owner, "");
+            if (@TypeOf(resolver) != @TypeOf(null) and p.tag(body[0]) == .decl_val and field.ty == body[0].toRef()) {
+                const name = try p.declName(field.ty);
+                const decls = p.zir.getStructDecl(f.owner).decls;
+                const idx = try p.findMember(f.scope, decls, name) orelse
+                    return .{ .record = try resolver.fileRecord(field.ty, .value) orelse return error.UnsupportedSignature };
+                const decl = try p.nestedAlias(f.scope, decls, p.zir.getDeclaration(idx), resolver.sema.files.abi);
+                const expr = decl.value_body.?;
+                if (expr.len == 1) return .{ .scalar = try Scalar.fromRef(try p.result(expr)) };
+                const key = p.zir.nullTerminatedString(decl.name);
+                if (f.members.get(key)) |r| return .{ .record = r };
+                const call = try generic.directCall(p.zir, expr[0 .. expr.len - 1], try p.result(expr), &.{});
+                const record = try resolver.generatedRecord(decl, call);
+                try f.members.put(arena, key, record);
+                return .{ .record = record };
+            }
         }
         if (field.ty != body[body.len - 2].toRef()) return error.UnsupportedSignature;
+        if (body.len == 4 and p.tag(body[2]) == .optional_type and p.data(body[2]).un_node.operand == body[1].toRef()) {
+            const ptr = try pointer.decode(&p.zir, body[1].toRef()) orelse return error.UnsupportedSignature;
+            if (!ptr.passing.isMany() or ptr.passing.terminated() or ptr.elem != body[0].toRef()) return error.UnsupportedSignature;
+            _ = try f.memberStruct(p, try p.declName(ptr.elem)) orelse return error.UnsupportedSignature;
+            if (field.default_body) |default| if (default.len != 1 or try p.result(default) != .null_value) return error.UnsupportedSignature;
+            return .optional_many;
+        }
         if (body.len == 3) return f.sliceField(p, body[0], field.ty);
         if (f.local_prefix == null or body.len != 2 or p.tag(body[0]) != .typeof_builtin) return error.UnsupportedSignature;
         return switch (try f.capturedParameter(p, body) orelse return error.UnsupportedSignature) {
@@ -1957,7 +2022,7 @@ pub const Factory = struct {
         const ref = try p.typeOperand(operand);
         const i = ref.toIndex() orelse return false;
         if (p.tag(i) == .decl_val) {
-            const alias = try p.findMember(.local, p.zir.getStructDecl(f.owner).decls, try p.declName(ref)) orelse return false;
+            const alias = try p.findMember(f.scope, p.zir.getStructDecl(f.owner).decls, try p.declName(ref)) orelse return false;
             return p.isThisAlias(alias);
         }
         return p.tag(i) == .extended and p.data(i).extended.opcode == .this;
@@ -1981,7 +2046,7 @@ pub const Factory = struct {
     fn sliceAlias(f: *const Factory, p: *const Program, ref: Inst.Ref) !?Result.Slice {
         if (p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
         const name = try p.declName(ref);
-        const idx = try p.findMember(.local, p.zir.getStructDecl(f.owner).decls, name) orelse return null;
+        const idx = try p.findMember(f.scope, p.zir.getStructDecl(f.owner).decls, name) orelse return null;
         const decl = p.zir.getDeclaration(idx);
         if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
         var expr = decl.value_body orelse return null;
@@ -2012,7 +2077,7 @@ pub const Factory = struct {
     }
 
     pub fn memberType(f: *const Factory, p: *const Program, name: []const u8) !?Inst.Ref {
-        const idx = try p.findMember(.local, p.zir.getStructDecl(f.owner).decls, name) orelse return null;
+        const idx = try p.findMember(f.scope, p.zir.getStructDecl(f.owner).decls, name) orelse return null;
         const decl = p.zir.getDeclaration(idx);
         if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
         const body = decl.value_body orelse return null;
@@ -2168,7 +2233,8 @@ fn alignedPointer(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?
 
 /// A direct call with literal arguments (including target-selected enum
 /// tags) and an unconditional struct return. Check whole bodies for effects.
-pub fn factory(p: *const Program, arena: Allocator, body: []const Inst.Index, abi: ?std.Target.Abi) !?Factory {
+pub fn factory(file: *const Files.File, arena: Allocator, body: []const Inst.Index, abi: ?std.Target.Abi) !?Factory {
+    const p = &file.program;
     if (body.len != 4) return null;
     const call = generic.directCall(p.zir, body[0..3], try p.result(body), &.{}) catch return null;
     const index = p.decls.getIndex(call.name) orelse return null;
@@ -2205,6 +2271,10 @@ pub fn factory(p: *const Program, arena: Allocator, body: []const Inst.Index, ab
             if (try p.alignedPointer(expr, ref)) |ptr| {
                 if (ptr.size != .slice) return error.UnsupportedSignature;
                 arg.* = .{ .type_arg = .{ .pointer = ptr } };
+                continue;
+            }
+            if (expr.len == 2 and ref == expr[0].toRef() and p.tag(expr[0]) == .decl_val) {
+                arg.* = .{ .record_type = try file.recordTypeArgument(try p.declName(ref)) orelse return null };
                 continue;
             }
             if (expr.len == 1 or (expr.len == 2 and ref == expr[0].toRef())) if (try pointer.decode(&p.zir, ref)) |ptr| {
@@ -2309,7 +2379,7 @@ fn resolveType(p: *const Program, ty: generic.Type, sig: *const Signature) !Scal
         },
         .parameter => |i| if (args[i] == .type_arg) args[i].type_arg.scalar() else error.UnsupportedSignature,
         .type_of => |i| switch (args[i]) {
-            .target_cpu, .type_arg, .literal, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function, .inferred_record => error.UnsupportedSignature,
+            .target_cpu, .type_arg, .record_type, .literal, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function, .inferred_record => error.UnsupportedSignature,
             else => sig.scalarParameter(i),
         },
         .peers => |query| blk: {
@@ -2631,6 +2701,7 @@ pub const Signature = struct {
             return;
         }
         if (sig.typeArgument(param)) {
+            if (arg == .record_type) return;
             if (arg != .type_arg) return error.UnsupportedSignature;
             if (arg.type_arg == .ref) _ = try arg.type_arg.identity();
             return;
@@ -2869,7 +2940,7 @@ pub const Signature = struct {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
             .fixed, .shared_table, .inferred, .inferred_pointer, .inferred_array, .inferred_record => true,
-            .target_cpu, .type_arg, .literal, .value_arg, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function => false,
+            .target_cpu, .type_arg, .record_type, .literal, .value_arg, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function => false,
         };
     }
 
@@ -2982,6 +3053,8 @@ pub const Signature = struct {
             if (!a.runtime(index) or !b.runtime(index)) {
                 if (a.instance[index] == .function) {
                     if (!a.instance[index].sameFunction(b.instance[index])) return false;
+                } else if (a.instance[index] == .record_type) {
+                    if (!a.instance[index].sameRecordType(b.instance[index])) return false;
                 } else if (a.instance[index] == .spill) {
                     const x = a.instance[index].spill;
                     if (b.instance[index] != .spill or x.ty != b.instance[index].spill.ty or !x.number.eql(b.instance[index].spill.number)) return false;
@@ -3637,13 +3710,13 @@ fn isThisBody(p: *const Program, body: []const Inst.Index) !bool {
         p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .this;
 }
 
-pub const Scope = enum { file, local };
+pub const Scope = enum { file, local, checked_factory };
 
 pub fn findMember(p: *const Program, scope: Scope, decls: []const Inst.Index, name: []const u8) !?Inst.Index {
     var found: ?Inst.Index = null;
     for (decls) |idx| {
         const decl = p.zir.getDeclaration(idx);
-        // Queue.reach schedules file-scope struct checks, never local ones.
+        // Queue.reach checks files; Sema.factoryScope checks instantiated records.
         if (decl.linkage == .@"export" or (scope == .local and decl.kind == .@"comptime")) return error.UnsupportedDeclaration;
         if (decl.kind != .@"const" and decl.kind != .@"var") continue;
         if (!std.mem.eql(u8, p.zir.nullTerminatedString(decl.name), name)) continue;
@@ -3943,7 +4016,7 @@ pub const Read = struct {
         } else if (r.fact.record.inst == .main_struct_inst)
             try p.recordType(.main_struct_inst) orelse return false
         else
-            p.records.get(r.owner) orelse p.local_records.nested.get(r.owner) orelse return false;
+            try p.argumentRecord(r.owner) orelse p.local_records.nested.get(r.owner) orelse return false;
         if (!r.fact.record.same(record)) return false;
         r.* = layout(record, caller);
         return true;

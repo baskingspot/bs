@@ -114,7 +114,7 @@ pub const Query = struct {
                 .gnux32, .muslx32, .x32 => false,
                 else => true,
             });
-            if (!pathIs(path.fields, &.{"link_libc"}) and !pathIs(path.fields, &.{"fuzz"})) return null;
+            if (!pathIs(path.fields, &.{"link_libc"}) and !pathIs(path.fields, &.{"fuzz"}) and !pathIs(path.fields, &.{"strip_debug_info"})) return null;
             return Comparison.boolean(path.start, false);
         }
         const operand = readEnum(zir, q.subject, abi) orelse return null;
