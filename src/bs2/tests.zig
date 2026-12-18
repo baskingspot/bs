@@ -1422,28 +1422,36 @@ test "executable and object rows follow call instructions through line-only edit
 
 test "direct and archived text retain the same line program as in-memory functions" {
     const gpa = testing.allocator;
-    const Atom = @import("atom").Atom;
+    const atom = @import("atom");
     const elf = @import("elf");
-    const functions = [_]Atom{
+    const functions = [_]atom.Atom{
         .{ .name = "leaf", .file = "src/lib.zig", .line = 140, .code = "abc", .calls = &.{}, .rows = &.{.{ .offset = 2, .line_delta = 3 }} },
         .{ .name = "lib:helper", .file = "other.zig", .line = 7, .code = "de", .calls = &.{} },
         .{ .name = "last", .file = "src/lib.zig", .line = 23, .code = "f", .calls = &.{} },
     };
-    const obj = try elf_relocatable.link(gpa, &functions, &.{});
-    defer gpa.free(obj);
-    const lib = try Session.writeArchive(gpa, obj, &.{});
-    defer gpa.free(lib);
+    // Both optional data relocation sections follow the DWARF sections.
+    const pointers = &[_]atom.Pointer{.{ .offset = 0, .target = "leaf", .encoding = .abs64, .target_offset = 0 }};
+    const data = [_]atom.Data{
+        .initialized("table", .rodata, "........", 8, pointers),
+        .initialized("slot", .data, "........", 8, pointers),
+    };
     for ([_][]const u8{ "short", "a longer caller" }, 0..) |code, i| {
-        const caller: Atom = .{ .name = "main", .file = "app.zig", .line = 9, .code = code, .calls = &.{.call("leaf", 1)} };
+        const caller: atom.Atom = .{ .name = "main", .file = "app.zig", .line = 9, .code = code, .calls = &.{.call("leaf", 1)} };
         const expected = try elf.link(gpa, &(.{caller} ++ functions), "main");
         defer gpa.free(expected);
-        const direct: []const objects.Input = if (i == 0) &.{.{ .name = "part.o", .bytes = obj }} else &.{};
-        const archives: []const objects.Input = if (i == 1) &.{.{ .name = "part.a", .bytes = lib }} else &.{};
-        var result = try objects.resolve(gpa, &.{caller}, direct, archives, "main");
-        defer result.deinit();
-        const image = try elf.link(gpa, result.atoms, "main");
-        defer gpa.free(image);
-        try testing.expectEqualSlices(u8, lineSection(expected), lineSection(image));
+        for ([_][]const atom.Data{ &.{}, data[0..1], data[1..], &data }) |sections| {
+            const obj = try elf_relocatable.link(gpa, &functions, sections);
+            defer gpa.free(obj);
+            const lib = if (i == 1) try Session.writeArchive(gpa, obj, &.{}) else null;
+            defer if (lib) |bytes| gpa.free(bytes);
+            const direct: []const objects.Input = if (i == 0) &.{.{ .name = "part.o", .bytes = obj }} else &.{};
+            const archives: []const objects.Input = if (lib) |bytes| &.{.{ .name = "part.a", .bytes = bytes }} else &.{};
+            var result = try objects.resolve(gpa, &.{caller}, direct, archives, "main");
+            defer result.deinit();
+            const image = try elf.link(gpa, result.atoms, "main");
+            defer gpa.free(image);
+            try testing.expectEqualSlices(u8, lineSection(expected), lineSection(image));
+        }
     }
 }
 
