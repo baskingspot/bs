@@ -2,6 +2,8 @@ const std = @import("std");
 const Io = std.Io;
 const testing = std.testing;
 
+const paths = @import("import_path");
+
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
@@ -39,6 +41,71 @@ test "dereferenced strings initialize independent mutable byte arrays" {
     try testing.expectError(error.TypeMismatch, s.compile(
         \\export fn main() u8 { var a: [1:1]u8 = "x".*; _ = &a; return a[1]; }
     , "main"));
+}
+
+test "@src follows the declaration across line and column edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes = "export fn main() u32 { return @import(\"sub/site.zig\").where(); }" };
+    const body =
+        \\pub fn where() u32 { const loc = @src();
+        \\    if (@TypeOf(loc.line) != u32 or @TypeOf(loc.file) != [:0]const u8) return 4;
+        \\    if (loc.file.len != 12 or loc.file[3] != '/' or loc.file[loc.file.len] != 0) return 1;
+        \\    if (loc.fn_name.len != 5 or loc.fn_name[0] != 'w' or loc.fn_name[5] != 0) return 2;
+        \\    if (loc.module.len != 4 or loc.module[0] != 'r' or loc.module[4] != 0) return 3;
+        \\    return loc.line * 10 + loc.column;
+        \\}
+    ;
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ body, 44, 0 },
+        .{ "\n" ++ body, 54, 1 },
+        .{ "\n   " ++ body, 57, 1 },
+        .{ "\n   " ++ body ++ "\n", 57, 2 },
+        .{ body, 44, 1 },
+    }) |edit| {
+        try tests.checkFiles(&s, &.{ root, .{ .path = "sub/site.zig", .bytes = edit[0] } }, "main", edit[1]);
+        try testing.expectEqual(edit[2], s.committed.?.reused);
+    }
+}
+
+test "direct @src projections retain distinct columns" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, "export fn main() u32 { return @src().column + @src().column; }", "main", 78);
+}
+
+test "@src rebinds the root module even with identical files" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    for ([_][]const u8{ "first", "other" }) |name| {
+        var modules: paths.Modules = .empty;
+        defer modules.deinit(testing.allocator);
+        try modules.put(testing.allocator, name, .{ .root = "root.zig", .deps = .empty });
+        _ = try s.request("root.zig", "main");
+        s.setModules(modules);
+        try testing.expectEqual(null, try s.supply("export fn main() u8 { return @src().module[0]; }"));
+        try s.generate();
+        testing.allocator.free(try s.finish());
+        try testing.expectEqualStrings(name, s.committed.?.data.values()[0].bytes[0..name.len]);
+    }
+}
+
+test "@src uses the generated test function name without its namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.requestTests("site.zig", &.{});
+    try testing.expectEqual(null, try s.supply(
+        \\const test_0 = 1;
+        \\test { if (@src().fn_name.len == 0) unreachable; }
+        \\test "a.b" { if (@src().fn_name.len == 0) unreachable; }
+    ));
+    const data = s.state.building.data.values();
+    try testing.expectEqual(2, data.len);
+    for ([_][]const u8{ "test_0_0\x00", "test.a.b\x00" }) |expected| {
+        for (data) |item| {
+            if (std.mem.eql(u8, expected, item.bytes)) break;
+        } else return error.MissingTestName;
+    }
 }
 
 test "imported byte slices relink changed bytes and invalidate changed lengths" {
@@ -100,7 +167,6 @@ test "local embedFile rebinds the path when its source moves and checks speciali
 }
 
 test "a module can shadow an embedded sibling for one revision" {
-    const paths = @import("import_path");
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const named = "mod:asset:input.bin";

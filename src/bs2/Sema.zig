@@ -21,6 +21,7 @@ const expression_site = @import("expression_site");
 const frontend = @import("frontend");
 const Ast = frontend.Ast;
 const Inst = frontend.Zir.Inst;
+const import_path = @import("import_path");
 const ir = @import("ir");
 const iteration = @import("iteration");
 const namespace = @import("local_namespace");
@@ -442,6 +443,7 @@ const TupleStorage = struct {
 
 const Local = union(enum) {
     va_list: ir.Ref,
+    source_location: Inst.Src,
     undef: Program.TypeValue,
     undef_error: error_flow.Set,
     function_pointer: FunctionPointer,
@@ -922,6 +924,8 @@ scratch_tables: std.AutoHashMapUnmanaged(Table, call_borrow.ScratchTable),
 resolved_enums: std.AutoHashMapUnmanaged(Enum.Key, *const Enum),
 variables: Variables,
 location: Location,
+observed_position: bool,
+test_name: ?[]const u8,
 reason: ?Reason,
 baseline: Ast.Node.Index,
 diagnostic: ?Diagnostic,
@@ -1061,6 +1065,8 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .resolved_enums = .empty,
         .variables = .empty,
         .location = undefined,
+        .observed_position = false,
+        .test_name = null,
         .reason = null,
         .baseline = undefined,
         .diagnostic = null,
@@ -9443,6 +9449,10 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (opcode == .cmpxchg) return s.lowerCmpxchg(i, depth);
             if (opcode == .struct_decl and p.zir.getStructDecl(i).captures.len == 0)
                 return .{ .nominal_type = .{ .file = s.file, .index = i } };
+            if (opcode == .builtin_src) {
+                s.observed_position = true;
+                return .{ .source_location = p.zir.extraData(Inst.Src, p.data(i).extended.operand).data };
+            }
             if (isTupleDecl(p, i)) return s.tupleDecl(i, depth);
             if (opcode == .error_from_int) {
                 const operand = p.zir.extraData(Inst.UnNode, p.data(i).extended.operand).data.operand;
@@ -10603,6 +10613,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
                 }
             }
             const obj = if (s.variables.contains(field.lhs)) try s.loadVariable(field.lhs) else try s.localAt(field.lhs, depth + 1) orelse break :blk try s.importedData(base);
+            if (obj == .source_location) return try s.sourceField(obj.source_location, name);
             if (obj == .packed_value or obj == .packed_words) return try s.packedMember(obj, name);
             if (obj == .sequence and !obj.sequence.array and std.mem.eql(u8, name, "ptr")) break :blk .{ .slice_ptr = obj.sequence.many(s) };
             if (obj == .tagged_field or obj == .union_value or obj == .union_slot) return try s.loadVariant(obj, name);
@@ -10641,7 +10652,10 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             break :blk .{ .record = .{ .ptr = try s.dataAddress(binding), .ty = ty.record, .borrow = .writable } };
         },
         .elem_ptr_node, .elem_ptr_load, .slice_start, .slice_end, .slice_sentinel, .slice_length => try s.lowerSubscript(inst, depth),
-        .extended => if (p.data(inst).extended.opcode == .ptr_cast_no_dest) try s.infer(base, depth + 1, null) else try s.overflowPair(inst, depth),
+        .extended => switch (p.data(inst).extended.opcode) {
+            .builtin_src, .ptr_cast_no_dest => try s.infer(base, depth + 1, null),
+            else => try s.overflowPair(inst, depth),
+        },
         .array_init, .array_init_ref, .struct_init_empty => try s.aggregateInit(inst, depth, null),
         else => null,
     };
@@ -17517,8 +17531,9 @@ fn finish(s: *Sema, width: ir.Width) !ir.Function {
 
 // The first test ABI returns one status byte. Accept only complete test
 // bodies whose effects we can preserve, including the implicit void return.
-pub fn analyzeTest(s: *Sema, decl: Inst.Declaration.Unwrapped) !ir.Function {
+pub fn analyzeTest(s: *Sema, decl: Inst.Declaration.Unwrapped, name: []const u8) !ir.Function {
     const p = &s.file.program;
+    s.test_name = name;
     s.baseline = decl.src_node;
     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(decl.src_node))).?;
     const func = (try p.result(decl.value_body.?)).toIndex() orelse return error.UnsupportedTest;
@@ -23822,6 +23837,31 @@ fn importedData(s: *Sema, ref: Inst.Ref) !?Local {
     return value;
 }
 
+fn sourceField(s: *Sema, loc: Inst.Src, name: []const u8) !Local {
+    const line = std.mem.eql(u8, name, "line");
+    if (line or std.mem.eql(u8, name, "column")) {
+        const ty = try Program.intType(.u32_type);
+        const n = if (line) loc.line else loc.column;
+        return .{ .integer = .typed(ty, try s.add(try s.constant(n + 1, ty))) };
+    }
+    const path = s.file.path;
+    const owner: import_path.Named = import_path.named(path) orelse if (import_path.library(path)) |lib|
+        .{ .module = lib.directory, .relative = lib.relative }
+    else
+        .{ .module = s.files.root_module, .relative = path };
+    const bytes = if (std.mem.eql(u8, name, "file"))
+        owner.relative
+    else if (std.mem.eql(u8, name, "module"))
+        owner.module
+    else if (std.mem.eql(u8, name, "fn_name"))
+        s.test_name orelse s.file.program.zir.nullTerminatedString(s.caller.decl.name)
+    else
+        return error.MissingMember;
+    var value = try s.inlineString(.{ .literal = bytes });
+    value.sequence.array_ptr = false;
+    return value;
+}
+
 fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     const p = &s.file.program;
     const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
@@ -23893,6 +23933,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     }
     if (try s.enumTarget(field.lhs)) |ty| return s.enumValue(i, ty, .{ .enum_literal = name });
     const obj = if (s.variables.contains(field.lhs)) try s.loadVariable(field.lhs) else try s.localAt(field.lhs, depth + 1) orelse try s.staticReceiver(field.lhs) orelse return s.rootLocal(i);
+    if (obj == .source_location) return s.sourceField(obj.source_location, name);
     if (obj == .factory) {
         const file = obj.factory.factory_file.?;
         const f = obj.factory.factory.?;

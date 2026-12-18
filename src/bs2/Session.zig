@@ -89,6 +89,8 @@ const Unit = struct {
     scalars: []const Sema.ScalarRead,
     imports: []const Sema.ImportRead,
     line: u32,
+    // Only @src bakes the declaration's absolute position into the code.
+    observed_column: ?u32,
     rows: []const Atom.Row,
     // One runtime binding per relocation, followed by query-only dependencies.
     dependencies: []const Sema.Dependency,
@@ -107,7 +109,10 @@ const Unit = struct {
         return u.dependencies[u.relocations.len..];
     }
 
-    fn valid(u: Unit, source: []const u8) bool {
+    fn valid(u: Unit, source: []const u8, decl: Program.Decl) bool {
+        if (u.observed_column) |column| {
+            if (u.line != decl.src_line + 1 or column != decl.src_column) return false;
+        }
         // Runtime bindings record signatures, not the bodies read by comptime.
         return !u.evaluated and std.mem.eql(u8, u.source, source);
     }
@@ -388,7 +393,8 @@ const Snapshot = struct {
                 break :blk prev.units.getPtr(key);
             } else null;
             const valid = old != null and old.?.instance_quota == quota and session.committed.?.files.sameTarget(&s.files) and
-                std.mem.eql(u8, old.?.file, file.path) and old.?.valid(source) and
+                (old.?.observed_column == null or std.mem.eql(u8, session.committed.?.files.root_module, s.files.root_module)) and
+                std.mem.eql(u8, old.?.file, file.path) and old.?.valid(source, decl) and
                 (!old.?.reads_error_codes or session.committed.?.files.codes.sameMapping(try s.files.errorCodes(a)));
             if (valid and old.?.dependencies.len == 0 and old.?.scalars.len == 0 and old.?.imports.len == 0 and old.?.reads.len == 0) {
                 // A leaf has no demands to replay. Its code and line rows
@@ -416,7 +422,7 @@ const Snapshot = struct {
                 if (valid) sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
                 const lowered = (switch (work) {
                     .function => if (queue.main != null and std.mem.eql(u8, key, s.entry.?)) sema.analyzeMain(queue.main.?) else sema.analyze(null),
-                    .test_root => sema.analyzeTest(decl),
+                    .test_root => |t| sema.analyzeTest(decl, t.name[t.function_start..]),
                 }) catch |err| {
                     if (err == error.MissingFile) {
                         // Commit work only at a declaration boundary. Supply
@@ -534,6 +540,7 @@ const Snapshot = struct {
                 .source = source,
                 .instance_quota = quota,
                 .line = decl.src_line + 1,
+                .observed_column = if (reuse) old.?.observed_column else if (sema.observed_position) decl.src_column else null,
                 .rows = if (reuse) try a.dupe(Atom.Row, old.?.rows) else &.{},
                 .reads = reads,
                 .scalars = scalars,
@@ -744,11 +751,17 @@ fn supplyInput(s: *Session, input: Files.Input) !?[]const u8 {
     const arena = d.snapshot.arena.allocator();
     const files = &d.snapshot.files;
     const previous = if (s.committed) |*prev| &prev.files else &Files.empty;
+    if (files.observed == 0) {
+        if (files.modules.count() != 0) {
+            files.root_module = try arena.dupe(u8, files.modules.keys()[0]);
+        } else if (files.is_test) files.root_module = "test";
+    }
     try files.observe(s.gpa, arena, input, previous, &s.diagnostic);
     if (files.observed < files.by_path.count()) return files.by_path.keys()[files.observed];
     if (try files.nextZon(s.gpa, &s.diagnostic)) |path| return path;
     // Unchanged Zig sources say nothing about this revision's embedded or ZON bytes.
     if (d.selection == null and previous.sameTarget(files) and previous.embeds.count() == 0 and files.parsed == 0 and
+        std.mem.eql(u8, files.root_module, previous.root_module) and
         s.committed.?.tests == null and std.mem.eql(u8, files.by_path.keys()[0], previous.by_path.keys()[0]) and
         sameEntry(&d.snapshot, &s.committed.?))
     {

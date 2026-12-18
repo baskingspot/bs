@@ -10,6 +10,8 @@ const Zir = frontend.Zir;
 
 pub const Test = struct {
     name: []const u8,
+    /// Offset of the generated function name, including any collision suffix.
+    function_start: u32,
     decl: Zir.Inst.Index,
     /// Index in the snapshot's file table. ZIR indices are local to this file.
     file_index: u32,
@@ -123,7 +125,7 @@ fn discover(
                 if (std.mem.find(u8, name, filter) != null) break;
             } else continue;
         }
-        try selected.append(arena, .{ .name = name, .decl = i, .file_index = @intCast(file_index), .container = container });
+        try selected.append(arena, .{ .name = name, .function_start = @intCast(namespace.len + 1), .decl = i, .file_index = @intCast(file_index), .container = container });
         if (exact != null) break;
     }
     return selected.items;
@@ -183,7 +185,8 @@ fn report(out: *Io.Writer, tests: []const Test, statuses: []const u8, exit_code:
 }
 
 fn topLevel(name: []const u8, decl: Zir.Inst.Index, file: u32) Test {
-    return .{ .name = name, .decl = decl, .file_index = file, .container = .main_struct_inst };
+    const start = std.mem.find(u8, name, ".test") orelse std.mem.find(u8, name, ".decltest");
+    return .{ .name = name, .function_start = if (start) |i| @intCast(i + 1) else 0, .decl = decl, .file_index = file, .container = .main_struct_inst };
 }
 
 test "all passing includes an empty selection" {

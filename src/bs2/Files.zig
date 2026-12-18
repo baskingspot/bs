@@ -33,6 +33,7 @@ is_test: bool,
 observed: usize,
 owners: std.StringHashMapUnmanaged(usize),
 parsed: usize,
+root_module: []const u8,
 /// Borrowed only during discovery.
 modules: import_path.Modules,
 /// Snapshot-owned, indexed by logical path independently of source parsing.
@@ -92,6 +93,7 @@ pub const empty: Files = .{
     .observed = 0,
     .owners = .empty,
     .parsed = 0,
+    .root_module = "root",
     .modules = .empty,
     .embeds = .empty,
     .zon = .empty,
