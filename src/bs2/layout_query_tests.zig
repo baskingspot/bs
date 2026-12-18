@@ -264,6 +264,37 @@ test "layout-only records resolve sibling types and selected storage before assi
     }
 }
 
+test "labeled field type aliases select the first matching guard in their own scope" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 { return @sizeOf(lib.R) + @alignOf(lib.R); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\const config = @import("config.zig");
+        \\pub const R = struct {
+        \\    flag: u8 = 0,
+        \\    state: State,
+        \\    const Word = u16;
+        \\    const wide = config.wide;
+        \\    const State = pick: {
+        \\        if (wide) break :pick config.Word;
+        \\        if (config.enabled) break :pick Word;
+        \\        break :pick void;
+        \\    };
+        \\};
+        },
+        .{ .path = "config.zig", .bytes = "pub const wide = false; pub const enabled = false;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 2);
+    files[2].bytes = "pub const wide = false; pub const enabled = true;";
+    try tests.checkFiles(&s, &files, "start", 6);
+    files[2].bytes = "pub const wide = true; pub const Word = u64;";
+    try tests.checkFiles(&s, &files, "start", 24);
+}
+
 test "conditional field layout follows type and membership edits in the declaring file" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

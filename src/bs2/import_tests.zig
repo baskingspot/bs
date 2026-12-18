@@ -9,6 +9,22 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "calls through a local alias of a nested imported namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn main() u8 {
+        \\    const api = lib.api;
+        \\    const alias = lib;
+        \\    return api.add(alias.api.add(36));
+        \\}
+    };
+    const lib: Session.Source = .{ .path = "lib.zig", .bytes = "pub const api = @import(\"api.zig\");" };
+    const api: Session.Source = .{ .path = "api.zig", .bytes = "pub fn add(x: u8) u8 { return x + 3; }" };
+    try helpers.checkFiles(&s, &.{ root, lib, api }, "main", 42);
+}
+
 test "ZON floating fields and lanes round integers beyond the literal carrier" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -6610,10 +6610,30 @@ pub fn globalDefaultOperand(s: *Sema, file: *const Files.File, record: *const Pr
 
 fn selectedScalar(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *ScalarWalk, depth: u32, baseline: Ast.Node.Index) !Inst.Ref {
     const p = &file.program;
-    const cond = try p.conditional(i);
-    const condition = try p.scalarResult(p.blockBody(i), cond.condition);
-    const value = try s.scalarExpr(file, condition, walk, depth + 1, baseline);
-    const body = if ((try s.coerceScalar(value, .boolean)).boolean) cond.yes else cond.no;
+    var body = p.blockBody(i);
+    // A labeled expression can leave through a guarded break before its
+    // final value. Only the false edge may rejoin at the next statement.
+    const labeled = body.len != 0 and p.tag(body[body.len - 1]) == .@"break";
+    while (true) {
+        const guard = if (labeled) blk: {
+            if (body.len < 3 or p.tag(body[0]) != .block or p.tag(body[1]) != .ensure_result_used) break;
+            if (p.data(body[1]).un_node.operand != body[0].toRef()) return error.UnsupportedExpression;
+            break :blk body[0];
+        } else i;
+        const cond = try p.conditional(guard);
+        const condition = try p.scalarResult(p.blockBody(guard), cond.condition);
+        const value = try s.scalarExpr(file, condition, walk, depth + 1, baseline);
+        if ((try s.coerceScalar(value, .boolean)).boolean) {
+            body = cond.yes;
+            break;
+        }
+        if (!labeled) {
+            body = cond.no;
+            break;
+        }
+        if (cond.no.len != 1 or try p.voidTarget(cond.no[0]) != guard) return error.UnsupportedExpression;
+        body = body[2..];
+    }
     if (try p.breakTarget(body[body.len - 1]) != i) return error.UnsupportedExpression;
     const ref = try p.result(body);
     errdefer s.expressionFailure(file, baseline, ref);
@@ -24621,6 +24641,15 @@ const PointerLayout = struct {
         return names.findMember(&p.zir, .file, p.zir.typeDecls(container.owner), path.start.decl);
     }
 
+    fn conditionalAlias(p: *const Program, idx: Inst.Index) !?Program.Decl {
+        const alias = p.zir.getDeclaration(idx);
+        if (alias.kind != .@"const" or alias.linkage != .normal or alias.type_body != null) return null;
+        const root = (try p.result(alias.value_body orelse return null)).toIndex() orelse return null;
+        if (p.tag(root) != .block) return null;
+        try p.checkDecl(alias);
+        return alias;
+    }
+
     fn fieldErrors(s: *Sema, p: *const Program, scope: ?names.Container, path: names.Path, reached: *std.ArrayList(Files.Namespace)) !Program.ErrorSet {
         var walk: SetWalk = .{ .sema = s };
         var builder: Program.SetBuilder = .empty;
@@ -24717,6 +24746,8 @@ const PointerLayout = struct {
                 break :blk ptr.passing();
             };
             const ptr = try pointer.decode(&p.zir, child) orelse break :blk null;
+            if (field != null and child != ref and ptr.passing == .slice_z and ptr.elem == .u8_type)
+                field.?.value = try globalSlice(p, field.?.raw.*);
             if (field != null and child != ref and ptr.passing.isSingle() and !ptr.passing.acceptsZero()) {
                 field.?.value = if (ptr.elem == .anyopaque_type)
                     .{ .optional_context = ptr.passing == .writable }
@@ -24745,14 +24776,18 @@ const PointerLayout = struct {
         var fields: [names.max_fields][]const u8 = undefined;
         const path = try names.read(&p.zir, child, null, &fields);
         var origin: Files.Origin = .empty;
-        const ns: ?Files.Namespace = if (try siblingDecl(p, scope, path) != null) blk: {
+        const ns: ?Files.Namespace = if (try siblingDecl(p, scope, path)) |idx| blk: {
             if (child != ref) break :blk null;
+            if (path.fields.len == 0) if (try conditionalAlias(p, idx)) |alias| {
+                if (depth >= 64) return error.ExpressionTooDeep;
+                var walk: ScalarWalk = .{ .reached = reached.* };
+                var level = depth;
+                const selected = try s.selectedInitializer(.{ .file = file, .decl = alias, .index = null, .owner = scope.?.owner }, &walk, &level);
+                reached.* = walk.reached;
+                return storage(s, file, scope, selected, field, level, reached);
+            };
             const member = try s.files.memberType(s.arena, file, scope, path, reached, &origin);
-            if (member.ref.toIndex() == null) {
-                const scalar = try Program.Scalar.fromRef(member.ref);
-                if (field) |f| f.value = .{ .scalar = scalar };
-                return scalar.layout();
-            }
+            if (member.ref.toIndex() == null) return storage(s, member.file, null, member.ref, field, depth, reached);
             const index = namespace.containerIndex(&member.file.program.zir, member.ref) orelse return error.UnsupportedSignature;
             switch (member.file.program.data(index).extended.opcode) {
                 .struct_decl => break :blk .{
@@ -25213,15 +25248,18 @@ const PointerField = struct {
     value: Program.Record.FieldType,
     file: *const Files.File,
     enumeration: ?*const Enum,
-    embedded_record: bool,
+    nested: ?Files.Namespace,
+    embedded_record: ?*const Program.Record,
     underaligned: bool,
-    factory: ?*const Program.Record,
 
     fn embedded(f: PointerField, s: *Sema, ptr: @FieldType(Local, "incomplete_pointer")) !?Local {
-        if (!f.embedded_record or f.underaligned) return null;
-        var params: NamedParams = .{ .sema = s, .file = f.file, .enclosing = null };
-        // A factory call has no lexical type name. Layout already resolved its specialization.
-        const elem: Program.Element = if (f.factory) |record| .{ .record = record } else try params.fileRecord(f.ty, .field) orelse return null;
+        // Incomplete pointers cannot express a weakened alignment.
+        if (f.underaligned) return null;
+        // Layout resolved the field in its declaring container, not at file scope.
+        const elem: Program.Element = if (f.nested) |ns| blk: {
+            var params: NamedParams = .{ .sema = s, .file = f.file, .enclosing = null };
+            break :blk try params.incompleteType(ns);
+        } else .{ .record = f.embedded_record orelse return null };
         return recordBorrow(elem, try s.fieldPtr(ptr.ptr, f.offset), ptr.writable, ptr.local);
     }
 
@@ -25252,10 +25290,9 @@ fn pointerField(s: *Sema, identity: ?*const Inst.Data, name: []const u8) !Pointe
             } else try file.program.optionalRecordPointer(field.raw.*, ns.container) orelse field.value,
             .file = file,
             .enumeration = field.enumeration,
-            // Incomplete pointers cannot express a weakened alignment.
-            .embedded_record = field.nested != null or field.value == .record or field.factory != null,
+            .nested = field.nested,
+            .embedded_record = if (field.value == .record) field.value.record else field.factory,
             .underaligned = field.underaligned,
-            .factory = field.factory,
         };
     }
     return error.MissingMember;
@@ -25472,7 +25509,7 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Ins
             _ = try f.enumeration.?.runtimeTag();
             return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = f.value, .enumeration = f.enumeration };
         }
-        if (intermediate and f.embedded_record and f.value == .record) {
+        if (intermediate and f.value == .record) {
             return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = f.value };
         }
         return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = try f.valueType() };
@@ -38754,6 +38791,23 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         const f = try s.pointerField(ptr.identity, name);
         if (f.value == .record_pointer) return s.loadOptionalRecordPointer(f.owner, f.value.record_pointer, ptr.ptr, f.offset, ptr.local);
         if (f.value == .record) return s.recordCopy(.{ .ty = f.value.record, .ptr = try s.fieldPtr(ptr.ptr, f.offset) });
+        if (f.value == .sentinel_slice and f.value.sentinel_slice.optional and f.value.sentinel_slice.end == .zero_byte) {
+            // Null slices have no initialized length word.
+            const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset } } });
+            const zero = try s.coerce(.{ .literal = 0 }, usize_type);
+            const split = (try s.runtimeCompare(.neq, addr, zero, usize_type)).runtime;
+            const yes = try s.endArm(try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset + 8 } } }));
+            try s.beginElse(split);
+            const no = try s.endArm(zero);
+            return .{ .optional_slice = .{
+                .elem = .byte,
+                .array = false,
+                .ptr = addr,
+                .len = try s.merge(split, yes, no, .qword),
+                .sentinel = 0,
+                .local_storage = ptr.local,
+            } };
+        }
         if (f.enumeration) |e| return s.loadTag(ptr.ptr, f.offset, e);
         const field_type = try f.valueType();
         if (field_type == .optional_error) return s.loadOptionalError(ptr.ptr, f.offset, field_type.optional_error);

@@ -179,7 +179,13 @@ pub fn readLexical(zir: *const Zir, ref: Inst.Ref, field_name: ?[]const u8, scra
                     return .{ .start = .{ .decl = scratch[pos] }, .fields = &.{}, .explicit_container = true };
                 }
                 const base = current.toIndex() orelse return error.ExpectedName;
-                if (zir.instructions.items(.tag)[@backingInt(base)] != .import) return error.ExpectedName;
+                switch (zir.instructions.items(.tag)[@backingInt(base)]) {
+                    .import => {},
+                    // AstGen takes a ref to a local alias's initializer for
+                    // member access. A bare &name is still an address.
+                    .decl_val, .field_ptr_load => if (pos == scratch.len) return error.ExpectedName,
+                    else => return error.ExpectedName,
+                }
             },
             .field_ptr, .field_ptr_load => {
                 if (pos == 0) return error.NameTooDeep;

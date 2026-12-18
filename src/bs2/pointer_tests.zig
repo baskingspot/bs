@@ -1761,6 +1761,41 @@ test "generic qualified pointers follow the declaring alias and borrow the argum
     try tests.checkFiles(&s, &files, "start", 43);
 }
 
+test "an embedded record keeps its enclosing namespace when borrowed" {
+    const head =
+        \\const Outer = struct {
+        \\    stamp: i96,
+        \\    inner: Inner,
+        \\    const Inner = struct { pad: i96, text: ?[:0]const u8 = null };
+        \\};
+        \\const Ops = struct { read: *const fn (*const Outer) usize = read };
+        \\fn ops() Ops { return .{}; }
+        \\export fn start() u8 { const o = ops(); _ = o; return 37; }
+        \\fn read(p: *const Outer) usize { if (p.inner.
+    ;
+    const tail = ") |text| return text.len; return 42; }";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(head ++ "text" ++ tail, "start");
+    const Inner = struct { pad: i96, text: ?[:0]const u8 };
+    const Outer = struct { stamp: i96, inner: Inner };
+    var cells: [128]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "root.zig:read", &mem);
+    const ptr = try mem.alloc(@sizeOf(Outer), @alignOf(Outer));
+    const slot = ptr + @offsetOf(Outer, "inner") + @offsetOf(Inner, "text");
+    try mem.store(slot, 8, 0);
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [64]u64 = undefined;
+    try testing.expectEqual(42, try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 16 }, &mem));
+    try mem.store(slot, 8, try mem.input("abc\x00", 1));
+    try mem.store(slot + 8, 8, 3);
+    try testing.expectEqual(3, try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 16 }, &mem));
+    try s.generate();
+    testing.allocator.free(try s.finish());
+    try testing.expectError(error.MissingMember, s.begin(head ++ "missing" ++ tail, "start"));
+}
+
 test "a method borrows the generated record embedded in an incomplete pointee" {
     const files = [_]Session.Source{
         .{ .path = "root.zig", .bytes =
