@@ -1280,6 +1280,54 @@ test "a declaration shares the backwards branch quota and can only raise it" {
     try testing.expectError(error.BranchQuotaExceeded, s.begin(helpers ++ outer ++ "999" ++ inner, "start"));
 }
 
+test "comptime integer pointer views alias the original cell in both directions" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ "*", "[*]", "*[1]" }, .{ ".*", "[0]", "[0]" }) |shape, access| {
+        const head = "export fn start() u8 { comptime { var x: u32 = 0x80000001; const p = @as(" ++ shape ++ "i32, @ptrCast(&x)); ";
+        const tail = " } return 42; }";
+        try tests.checkSource(&s, head ++
+            "if (p" ++ access ++ " != -2147483647) unreachable; " ++
+            "p" ++ access ++ " = -3; if (x != 0xfffffffd) unreachable; " ++
+            "x = 37; if (p" ++ access ++ " != 37) unreachable;" ++ tail, "start", 42);
+        try testing.expectError(error.ReachedUnreachable, s.begin(head ++ "p" ++ access ++ " = -4; if (x != 0xfffffffd) unreachable;" ++ tail, "start"));
+    }
+}
+
+test "integer pointer casts keep the element offset and a single cell's bounds" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "export fn start() u8 { comptime { var a = [_]i16{ 11, 23, 47 }; const p = @as(";
+    const tail = "u16, @ptrCast(&a[1])); ";
+    const end = " } return 42; }";
+    inline for (.{ "[*]", "*[1]" }) |shape| {
+        try tests.checkSource(&s, head ++ shape ++ tail ++ "p[0] = 65534; if (a[0] != 11 or a[1] != -2 or a[2] != 47) unreachable;" ++ end, "start", 42);
+        const last = head ++ shape ++ "u16, @ptrCast(&a[2])); ";
+        try testing.expectError(error.IndexOutOfBounds, s.begin(last ++ "p[1] = 0;" ++ end, "start"));
+        try testing.expectError(error.IndexOutOfBounds, s.begin(last ++ "_ = p[1];" ++ end, "start"));
+    }
+}
+
+test "integer pointer views reject unsupported layouts and local escapes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "export fn start() u8 { comptime { var x: u32 = 0; const p = @as(";
+    const end = ", @ptrCast(&x)); _ = p; } return 42; }";
+    inline for (.{ "*i16", "*i64", "*[1]i31" }) |ty|
+        try testing.expectError(error.TypeMismatch, s.begin(head ++ ty ++ end, "start"));
+    try testing.expectError(error.UnsupportedExpression, s.begin(head ++ "*[2]i32" ++ end, "start"));
+    try testing.expectError(error.UnsupportedExpression, s.begin("export fn start() u8 { comptime { var x: u31 = 0; const p = @as(*i31" ++ end, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "*const i32, @ptrCast(&x)); p.* = -1; } return 42; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn leak() *i32 { var x: u32 = 0; const p = @as(*i32, @ptrCast(&x)); return p; }
+        \\export fn start() u8 { _ = leak(); return 1; }
+    , "start"));
+    try tests.checkSource(&s,
+        \\fn view(x: *u32) *i32 { const p = @as(*i32, @ptrCast(x)); return p; }
+        \\export fn start() u32 { var x: u32 = 7; const p = view(&x); p.* = 42; return x; }
+    , "start", 42);
+}
+
 test "each comptime call owns its storage and only the folded scalar survives" {
     var s = Session.init(gpa);
     defer s.deinit();

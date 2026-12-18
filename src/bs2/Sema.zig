@@ -1530,9 +1530,19 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
         return captured;
     }
     if (local == .record_type or local == .struct_type or local == .struct_info or local == .field_names or local == .tuple_fields or local == .tuple_attrs or local == .error_set or local == .error_literal) return local;
-    if (local == .void_value or local == .null_value or local == .function or local == .options or local == .optional_bytes or local == .optional_literal or local == .float_literal or local == .float128 or local == .target_cpu) return local;
+    if (local == .wide_int or local == .spill or local == .float128) return local;
+    if (local == .void_value or local == .null_value or local == .function or local == .options or local == .optional_bytes or local == .optional_literal or local == .float_literal or local == .target_cpu) return local;
     if (local == .pointer_info or local == .array_info or local == .array_pointer_info or local == .pointer_attrs or local == .pointer_size or local == .pointer_alignment or local == .sentinel_ptr) return local;
     if (local == .type_value or local == .enum_type or local == .union_type or local == .enum_literal or local == .info_type or local == .type_info or local == .numeric_info or local == .vector_info or local == .signedness or (local == .integer and local.integer == .literal)) return local;
+    if (s.query_depth != 0 and local == .tuple) {
+        const values = try s.arena.dupe(Local, local.tuple.values);
+        for (values) |*field| {
+            if (literalNumber(field.*) != null or field.* == .float_literal or field.* == .float128 or field.* == .type_value) continue;
+            const ty, const id = outer.localWord(field.*) catch return error.RuntimeArgument;
+            field.* = .typed(ty, try s.captureWord(outer.values.items[id]));
+        }
+        return .{ .tuple = .{ .values = values, .fields = local.tuple.fields } };
+    }
     if (s.query_depth != 0 and local == .sequence) {
         // Type queries can see the descriptor shape but cannot use the
         // parent frame's IR references in the interpreter.
@@ -1575,12 +1585,7 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
         .optional_enum => |e| .{ Program.Scalar{ .optional = .{ .integer = e.ty.tag } }, e.ref },
         else => outer.localWord(word) catch return error.RuntimeArgument,
     };
-    const value = outer.values.items[id];
-    // A type query can inspect a runtime capture. Its scratch IR only
-    // needs the distinction between a constant and an unknown input.
-    if (value.kind != .constant and s.query_depth == 0) return error.RuntimeArgument;
-    const input: ir.Value = if (value.kind == .constant) value else .{ .width = value.width, .kind = .{ .parameter = 0 } };
-    const captured_ref = try s.add(input);
+    const captured_ref = try s.captureWord(outer.values.items[id]);
     var captured: Local = switch (word) {
         .enum_value => |e| .{ .enum_value = .{ .ty = e.ty, .ref = captured_ref } },
         .optional_enum => |e| .{ .optional_enum = .{ .ty = e.ty, .ref = captured_ref } },
@@ -1594,6 +1599,14 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
     }
     if (s.query_depth == 0) try s.locals.put(s.arena, ref, captured);
     return captured;
+}
+
+fn captureWord(s: *Sema, value: ir.Value) !ir.Ref {
+    // A type query can inspect a runtime capture. Its scratch IR only
+    // needs the distinction between a constant and an unknown input.
+    if (value.kind == .constant) return s.add(value);
+    if (s.query_depth == 0) return error.RuntimeArgument;
+    return s.add(.{ .width = value.width, .kind = .{ .parameter = 0 } });
 }
 
 // Replay is gated by equality of the whole enclosing source. Keep a binding
@@ -4706,6 +4719,7 @@ fn undefinedValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
     }
     if (binding != .type_value) return error.TypeMismatch;
     const target = binding.type_value;
+    if (source == null and target.is(.comptime_int_type)) return .{ .undef = target };
     if (source) |from| {
         if (from != .undef) return error.TypeMismatch;
         try checkUndefinedCast(try from.undef.scalar(), try target.scalar());
@@ -4835,6 +4849,13 @@ fn comptimeResult(s: *Sema, i: Inst.Index) !CallResult {
         return .{ .emitted = .{ .ty = .{ .record = output.ty }, .value = try s.materializeRecord(output), .frozen = output } };
     }
     const ty = value.result.word;
+    // A nested call only reveals its value after the interpreter has run.
+    // The type of a comptime extremum fits the winner, not the call's range.
+    if (ty == .scalar and ty.scalar == .integer and Extrema.read(p, root) != null) {
+        const n = decode(ty.scalar.integer, value.bits);
+        const to = (try IntegerExtrema.known(n, false).resultType()).?;
+        return .{ .emitted = .{ .ty = .{ .scalar = .{ .integer = to } }, .value = try s.add(try s.constant(n, to)) } };
+    }
     return .{ .emitted = .{ .ty = ty, .value = try s.add(.{ .width = ty.storage(), .kind = .{ .constant = value.bits } }) } };
 }
 
@@ -5010,8 +5031,22 @@ fn byteArray(s: *const Sema, value: Local, bits: u16) !Sequence {
     return seq;
 }
 
+fn wideBitCast(s: *Sema, ref: Inst.Ref, to: Int, depth: u32) !Local {
+    const input = try s.bitCastInput(ref, depth);
+    if (input == .sequence and to.bits() == 128) {
+        const seq = try s.byteArray(input, 128);
+        return s.loadWide(seq.ptr, to);
+    }
+    if (input != .wide or input.wide.ty.bits() != to.bits()) return error.InvalidBitCast;
+    const w = input.wide;
+    if (w.ty == to) return input;
+    if (to.bits() == 128) return .{ .wide = .{ .ty = to, .lo = w.lo, .hi = w.hi } };
+    return .{ .wide = try s.maskPair(to, w.lo, w.hi) };
+}
+
 fn integerBitCast(s: *Sema, ref: Inst.Ref, to: Int, depth: u32) !Operand {
     const input = try s.bitCastInput(ref, depth);
+    if (input == .wide) return error.InvalidBitCast;
     if (input == .packed_value) {
         const value = input.packed_value;
         if (value.ty.carrier.bits() != to.bits()) return error.InvalidBitCast;
@@ -6712,9 +6747,9 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         .bitcast, .float_cast, .float_from_int => |tag| blk: {
             const cast = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
             const target = try s.boundType(cast.lhs);
-            if (tag == .bitcast and target.isU128()) {
-                const seq = try s.byteArray(try s.bitCastInput(cast.rhs, depth + 1), 128);
-                return s.loadWide(seq.ptr, target.layout_int);
+            if (tag == .bitcast) {
+                if (target.wordPair()) |to| return s.wideBitCast(cast.rhs, to, depth + 1);
+                if (target == .array) return try s.arrayBitCast(cast.lhs, i) orelse error.UnsupportedExpression;
             }
             if (tag == .bitcast and target == .vector) {
                 const v = target.vector;
@@ -7233,6 +7268,8 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     if (!ptr.flags.align_cast or ptr.flags.const_cast) return error.UnsupportedExpression;
                     return s.contextCast(i, ptr.dest, source);
                 }
+                if (try types.pointerOrOptionalType(ptr.dest, depth)) |target|
+                    return ptr.single(s, ref, source, target);
                 const dest = try s.boundType(ptr.dest);
                 if (dest != .pointer) return error.UnsupportedExpression;
                 return s.pointerCast(ref, dest.pointer, source, ptr.flags);
@@ -8491,6 +8528,7 @@ fn bindVariable(s: *Sema, ref: Inst.Ref, initial: Variable) !void {
 }
 
 fn borrowVariable(s: *Sema, ref: Inst.Ref, value: Variable) !void {
+    if (value.comptime_depth != null) return error.UnsupportedBody;
     if (value.ty == .optional) return s.bindOptionalSlot(ref, .{ .ty = value.ty.optional, .ref = value.ref.? });
     if (value.ty != .integer or value.enum_type != null or value.packed_type != null) return error.UnsupportedBody;
     const ptr = try s.stackInteger(.{ .ty = value.ty.integer, .ref = value.ref.? }, true);
@@ -8690,6 +8728,26 @@ const PointerCast = struct {
         const flags: Inst.FullPtrCastFlags = .{ .align_cast = true };
         if (ext.opcode != .ptr_cast_full or ext.small != @as(u5, @bitCast(flags))) return null;
         return p.zir.extraData(Inst.BinNode, ext.operand).data.rhs;
+    }
+
+    // A scalar borrow proves one cell, even when it came from an array.
+    // Reuse its address and lifetime; never infer an enclosing allocation.
+    fn single(cast: PointerCast, s: *Sema, owner: Inst.Ref, source: Local, target: Program.TypeValue) !Local {
+        if (source != .pointer or cast.flags.const_cast) return error.UnsupportedExpression;
+        var ptr = source.pointer;
+        const child = switch (target) {
+            .single_pointer => |one| if (!one.optional and one.alignment == null) one.child else return error.UnsupportedExpression,
+            .array_pointer => |a| if (a.ty.len == 1 and a.sentinel == null and a.alignment == null) a.ty.elem else return error.UnsupportedExpression,
+            else => return error.UnsupportedExpression,
+        };
+        if (child != .integer or child.integer.bits() != ptr.ty.bits()) return error.TypeMismatch;
+        if (child.integer.bits() != child.layout().size * 8) return error.UnsupportedExpression;
+        const writable = if (target == .single_pointer) target.single_pointer.writable else target.array_pointer.mode == .writable;
+        if (writable and !ptr.writable) return error.TypeMismatch;
+        ptr.ty = child.integer;
+        ptr.writable = writable;
+        if (target == .single_pointer) return .{ .pointer = ptr };
+        return .{ .sequence = try s.oneElement(owner, ptr, null) };
     }
 
     // A byte view of an erased address needs no alignment increase.
@@ -12610,6 +12668,7 @@ const ForInput = struct {
     capture: Inst.Ref,
     borrow: Inst.Ref = .none,
     len: ?ir.Ref = null,
+    initializer: ?[]const Inst.Ref = null,
     value: union(enum) {
         counter: ?ir.Ref,
         sequence: Sequence,
@@ -12658,6 +12717,11 @@ const ForInputs = struct {
                     if (elem.by_ref and seq.array and !isAddress(p, elem.iterable.toIndex().?)) return error.TypeMismatch;
                     item.len = seq.len;
                     item.value = .{ .sequence = seq };
+                    if (f.unroll and !elem.by_ref and item.capture != .none and seq.array and seq.writer == .none and seq.elem == .scalar and seq.elem.scalar == .integer) {
+                        if (base.toIndex()) |i| if (p.tag(i) == .array_init) {
+                            item.initializer = (try p.arrayInit(i)).operands;
+                        };
+                    }
                     if (f.unroll and !elem.by_ref and item.capture != .none and seq.elem.same(.{ .scalar = .{ .integer = byte } })) {
                         if (s.knownBytes(seq)) |bytes| {
                             item.value = .{ .bytes = bytes };
@@ -12749,6 +12813,15 @@ const ForInputs = struct {
                     break :blk .{ .integer = .typed(usize_type, try s.coerce(value, usize_type)) };
                 },
                 .sequence, .many => blk: {
+                    // Keep immutable literals known in the inline body. Load
+                    // everything else rather than replaying a side effect.
+                    if (item.initializer) |operands| {
+                        const ref = operands[@intCast(position.literal)];
+                        if (ref.toIndex() == null or s.file.program.tag(ref.toIndex().?) == .int) {
+                            const ty = item.value.sequence.elem.scalar;
+                            break :blk .typed(ty, try s.scalarValue(ty, ref, 0));
+                        }
+                    }
                     const index = try s.coerce(position, usize_type);
                     const seq = if (item.value == .sequence) item.value.sequence else view: {
                         // A cast's storage extent only guards reached accesses.
@@ -14505,7 +14578,16 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         return s.endReturn(try s.coerce(.{ .literal = 0 }, byte));
     }
     if (result == .wide) {
-        const value = try s.wideOperand(try s.infer(ref, depth + 1, null), result.wide);
+        const input = blk: {
+            if (ref.toIndex()) |i| if (p.tag(i) == .bitcast) {
+                errdefer s.expressionFailure(s.file, s.baseline, ref);
+                const cast = p.storeOperands(i);
+                if (cast.lhs.toIndex()) |dest| if (p.tag(dest) == .ret_type)
+                    break :blk try s.wideBitCast(cast.rhs, result.wide, depth + 1);
+            };
+            break :blk try s.infer(ref, depth + 1, null);
+        };
+        const value = try s.wideOperand(input, result.wide);
         _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = s.return_ptr.?, .offset = 0, .value = value.hi } } });
         return s.endReturn(value.lo);
     }
@@ -15387,8 +15469,11 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
     var optional_peer = false;
     var payload: ?Program.Payload = null;
     var has_null = false;
+    var type_peer = false;
+    var vector_len: ?u32 = null;
     for (args, 0..) |arg, index| {
         if (arg == .null_value) {
+            if (type_peer or vector_len != null) return error.UnsupportedSignature;
             has_null = true;
             continue;
         }
@@ -15396,12 +15481,14 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
         // belong to another frame and cannot enter comptime evaluation.
         if (args.len == 1) if (s.outer) |outer| if (outer.locals.get(arg)) |value| {
             if (try s.structType(value)) |ty| return ty;
+            if (value == .int_vector or value == .byte_vector) return integerVectorType(vectorLen(value), vectorInt(value));
         };
         if (arg.toIndex()) |load| if (p.tag(load) == .load) {
             const ptr_ref = p.data(load).un_node.operand;
             const variable = s.variables.get(ptr_ref) orelse if (s.outer) |outer| outer.variables.get(ptr_ref) else null;
             if (variable) |v| if (v.enum_type == null and v.packed_type == null and v.ty != .optional) {
                 if (args.len == 1) return .{ .type_value = try scalarTypeValue(v.ty) };
+                if (type_peer or vector_len != null) return error.TypeMismatch;
                 if (v.ty == .float) {
                     if (peers.boolean != null or enum_peer != null or optional_peer) return error.UnsupportedSignature;
                     float_peer = widerFloat(float_peer orelse v.ty.float, v.ty.float);
@@ -15415,7 +15502,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
         const shape = s.optionalBinding(arg) orelse if (s.outer) |outer| outer.optionalBinding(arg) else null;
         const inferred = if (shape == null) try s.bindingValue(arg, 0) else null;
         if (shape != null or inferred.? == .optional) {
-            if (enum_peer != null or optional_peer or error_peer != null) return error.TypeMismatch;
+            if (enum_peer != null or optional_peer or error_peer != null or type_peer or vector_len != null) return error.TypeMismatch;
             const child = shape orelse inferred.?.optional.ty;
             if (payload) |prev| if (!std.meta.eql(prev, child)) return error.TypeMismatch;
             payload = child;
@@ -15438,6 +15525,10 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             return .{ .type_value = .{ .ref = .void_type } };
         }
+        const is_type = local == .type_value or local == .error_set;
+        if (index == 0) type_peer = is_type;
+        if (type_peer != is_type) return error.TypeMismatch;
+        if (type_peer) continue;
         if (local == .undef and args.len == 1) {
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             return .{ .type_value = local.undef };
@@ -15455,6 +15546,15 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             const child = try scalarTypeValue(s.vectorElement(local).scalar);
             return .{ .type_value = .{ .vector = .{ .len = vectorLen(local), .lane = try child.vectorLane() } } };
         }
+        if (local == .int_vector or local == .byte_vector or vector_len != null) {
+            if (local != .int_vector and local != .byte_vector) return error.TypeMismatch;
+            if (index == 0) vector_len = vectorLen(local);
+            if (vector_len != vectorLen(local)) return error.TypeMismatch;
+            // Unlike a scalar constant, a known vector cannot resolve
+            // incompatible signed and unsigned lane types by value.
+            try peers.add(.{ .integer = vectorInt(local) }, false);
+            continue;
+        }
         if ((local == .bool_vector or local == .bool_lanes) and args.len == 1) {
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             const len: u32 = if (local == .bool_lanes) @intCast(local.bool_lanes.len) else @backingInt(s.values.items[local.bool_vector].width);
@@ -15470,10 +15570,6 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             };
             error_peer = if (error_peer) |prev| try prev.merge(ty, s.arena) else ty;
             continue;
-        }
-        if (args.len == 1 and (local == .type_value or local == .error_set)) {
-            try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
-            return .{ .type_value = .{ .ref = .type_type } };
         }
         if (args.len == 1 and local == .float128) {
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
@@ -15519,6 +15615,8 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             .undef => |ty| try peers.add(try ty.scalar(), true),
             .boolean => try peers.add(.boolean, false),
             .integer => |n| try peers.add(if (n == .literal) null else .{ .integer = n.value.ty }, s.knownInt(n) != null),
+            .wide_int => |v| try peers.add(.{ .integer = v.ty }, true),
+            .spill => |v| try peers.add(if (v.ty) |ty| .{ .integer = ty } else null, true),
             else => return error.UnsupportedSignature,
         }
     }
@@ -15535,6 +15633,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
         const child = try peers.result() orelse return .{ .type_value = .optional_comptime_int };
         return .{ .type_value = .{ .optional = try Program.Payload.fromScalar(child) } };
     }
+    if (type_peer) return .{ .type_value = .{ .ref = .type_type } };
     if (float_peer) |width| return .{ .type_value = try scalarTypeValue(.{ .float = width }) };
     if (optional_peer) return .{ .type_value = .optional_comptime_int };
     if (ptr) |info| return .{ .type_value = .{ .pointer = info } };
@@ -15542,7 +15641,14 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
     if (error_peer) |ty| return .{ .error_set = ty };
     const scalar = try peers.result() orelse return .{ .type_value = .{ .ref = .comptime_int_type } };
     if (scalar == .boolean) return .{ .type_value = .{ .ref = .bool_type } };
+    if (vector_len) |len| return integerVectorType(len, scalar.integer);
+    if (scalar.integer.bits() > 64) return .{ .type_value = .{ .layout_int = scalar.integer } };
     return integerTypeValue(scalar.integer);
+}
+
+fn integerVectorType(len: u32, lane: Int) !Local {
+    const child = (try integerTypeValue(lane)).type_value;
+    return .{ .type_value = .{ .vector = .{ .len = len, .lane = try child.vectorLane() } } };
 }
 
 fn scalarTypeValue(ty: Program.Scalar) !Program.TypeValue {
@@ -17373,6 +17479,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     .spill => |x| .{ .spill = .{ .ty = null, .number = try x.clone(s.symbols) } },
                 };
                 if (value == .void_value) break :blk .void_value;
+                if (value == .type_value) break :blk .{ .type_arg = value.type_value };
                 if (param.is_comptime and value != .tuple) return error.UnsupportedSignature;
                 if (value == .int_vector) {
                     inline_only = true;
@@ -17438,9 +17545,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                             frame.inputs[slot..][0..2].* = .{ seq.ptr, seq.len };
                             continue;
                         }
-                        if (element != .integer and element != .boolean) return error.UnsupportedExpression;
+                        if (element != .integer and element != .boolean and element != .float) return error.UnsupportedExpression;
                         const slot = (try frame.layout.field(.runtime)).start;
-                        const ty, const ref = try element.scalarArgument();
+                        const ty, const ref = try s.localWord(element);
                         field.* = .{ .runtime = ty };
                         if (ty == .integer and ty.integer.signedness() == .signed) frame.signed.set(slot);
                         frame.inputs[slot] = ref;
@@ -17994,10 +18101,13 @@ fn arrayPointerSource(s: *Sema, arg: Inst.Ref, elem: Program.Element, sentinel: 
     const value: Local = if (single) |ptr| .{ .pointer = ptr } else try s.borrowSource(arg, elem, depth);
     if (value == .sequence) return value.sequence;
     if (value != .pointer) return error.TypeMismatch;
+    return s.oneElement(arg, value.pointer, sentinel);
+}
+
+fn oneElement(s: *Sema, arg: Inst.Ref, ptr: Pointer, sentinel: ?u64) !Sequence {
     // Only a pointer-to-array destination permits *T to denote one element.
     // Zig checks the length and element type here. A sentinel on the
     // destination describes the same memory, never a new allocation.
-    const ptr = value.pointer;
     return .{
         .elem = .{ .scalar = .{ .integer = ptr.ty } },
         .array = false,
@@ -18844,10 +18954,6 @@ const Peer = union(enum) {
     float_literal: f128,
     float: ir.Ref,
 
-    fn range(arg: Peer, s: *const Sema) IntegerExtrema {
-        return if (arg == .undef) .runtime(arg.undef.integer) else s.extrema(arg.integer);
-    }
-
     fn known(arg: Peer, s: *const Sema) ?ScalarValue {
         return switch (arg) {
             .undef => null,
@@ -18878,20 +18984,33 @@ const Peer = union(enum) {
 fn minMax(s: *Sema, op: Extrema, depth: u32) !Local {
     // Evaluate once, in order, before branching. A later operand may change
     // both the comparison width and whether the final type is representable.
-    const args = try s.arena.alloc(Peer, op.refs.len);
+    var args = try s.arena.alloc(Peer, op.refs.len);
     var fold: ConstantExtrema = .{};
     var dynamic = false;
     var has_undef = false;
-    for (op.refs, args) |ref, *arg| {
-        arg.* = switch (try s.bindingValue(ref, depth + 1)) {
+    var integers = IntegerExtrema.Scalar.init(op.minimum);
+    var used: usize = 0;
+    for (op.refs, 0..) |ref, index| {
+        const value = try s.bindingValue(ref, depth + 1);
+        const arg = &args[used];
+        arg.* = switch (value) {
+            .int_vector, .byte_vector => return if (index == 0) s.vectorMinMax(op, value, args, depth) else error.TypeMismatch,
+            .spill => |v| {
+                integers.includeSpill(v.number.value, v.ty != null);
+                continue;
+            },
             .undef => |ty| blk: {
+                has_undef = true;
+                if (ty.is(.comptime_int_type)) continue;
                 const scalar = try ty.scalar();
                 switch (scalar) {
                     .float => |w| fold.width = widerFloat(fold.width orelse .word, w),
-                    .integer => |int| if (int.bits() > 64) return error.UnsupportedExpression,
+                    .integer => |int| {
+                        if (int.bits() > 64) return error.UnsupportedExpression;
+                        integers.include(.runtime(int));
+                    },
                     else => return error.TypeMismatch,
                 }
-                has_undef = true;
                 break :blk .{ .undef = scalar };
             },
             .float => |r| blk: {
@@ -18903,18 +19022,40 @@ fn minMax(s: *Sema, op: Extrema, depth: u32) !Local {
                 fold.has_float = true;
                 break :blk .{ .float_literal = x };
             },
-            .integer => |n| .{ .integer = n },
+            .wide_int, .wide => blk: {
+                const n = if (value == .wide_int) value.wide_int.number else wide: {
+                    const pair = value.wide;
+                    const upper: Int = if (pair.ty.signedness() == .signed) .isize else .usize;
+                    const hi = s.knownInt(.typed(upper, pair.hi)) orelse return error.UnsupportedExpression;
+                    const lo = s.knownInt(.typed(.usize, pair.lo)) orelse return error.UnsupportedExpression;
+                    break :wide (hi << 64) | lo;
+                };
+                integers.include(.known(n, false));
+                break :blk .{ .integer = .{ .literal = n } };
+            },
+            .integer => |n| blk: {
+                integers.include(s.extrema(n));
+                break :blk .{ .integer = n };
+            },
             else => return error.TypeMismatch,
         };
+        used += 1;
         if (s.evaluation.depth != 0 and arg.* != .undef and arg.known(s) == null) dynamic = true;
     }
+    args = args[0..used];
     if (fold.width == null and !fold.has_float) {
-        var ranges = args[0].range(s);
-        for (args[1..]) |arg| ranges = ranges.combine(arg.range(s), op.minimum);
-        // An undefined operand contributes its full range but no comparison bits.
-        if (has_undef) return .{ .undef = (try integerTypeValue((try ranges.resultType()).?)).type_value };
-        return .{ .integer = try s.integerMinMax(args, ranges, op.minimum) };
+        switch (try integers.resolve(has_undef)) {
+            .undef => |ty| return .{ .undef = if (ty) |t| try reifyInt(t.signedness(), t.bits()) else .{ .ref = .comptime_int_type } },
+            .spill => |v| return .{ .spill = .{ .ty = v.ty, .number = .{ .value = v.number } } },
+            .constant => |v| {
+                const to = v.ty orelse return .{ .integer = .{ .literal = v.number } };
+                if (to.bits() > 64) return .{ .wide_int = .{ .ty = to, .number = v.number } };
+                return .{ .integer = .typed(to, try s.add(try s.constant(v.number, to))) };
+            },
+            .select => |plan| return .{ .integer = .typed(plan.to, try s.integerMinMax(args, plan.carrier, plan.to, op.minimum)) },
+        }
     }
+    if (integers.spill != null) return error.UnsupportedExpression;
 
     // Zig reduces constants first, then uses that result as the left peer.
     // A nested call in the comptime interpreter is still a constant, so
@@ -18952,28 +19093,59 @@ fn minMax(s: *Sema, op: Extrema, depth: u32) !Local {
     return .{ .float = best.? };
 }
 
-fn integerMinMax(s: *Sema, args: []const Peer, ranges: IntegerExtrema, minimum: bool) !Operand {
-    const to = try ranges.resultType() orelse return .{ .literal = ranges.result.lo };
-    if (ranges.all_known or to == Program.zero_bit) return Operand.typed(to, try s.add(try s.constant(ranges.result.lo, to)));
-    const ty = try ranges.inputs.comparisonType();
-    const width = Program.storageWidth(ty);
-    var best = try s.coerce(args[0].integer, ty);
-    for (args[1..]) |arg| {
-        const next = try s.coerce(arg.integer, ty);
-        switch (try s.compare(if (minimum) .lt else .gt, best, next, ty)) {
-            .known => |keep| if (!keep) {
-                best = next;
-            },
-            .runtime => |split| {
-                const yes = try s.endArm(best);
-                try s.beginElse(split);
-                const no = try s.endArm(next);
-                best = try s.merge(split, yes, no, width);
-            },
-        }
+fn vectorMinMax(s: *Sema, op: Extrema, first: Local, args: []Peer, depth: u32) !Local {
+    const len = vectorLen(first);
+    const vectors = try s.arena.alloc(Program.IntVector, op.refs.len);
+    var ranges: IntegerExtrema = undefined;
+    for (vectors, op.refs, 0..) |*v, ref, index| {
+        const value = if (index == 0) first else try s.bindingValue(ref, depth + 1);
+        if ((value != .int_vector and value != .byte_vector) or vectorLen(value) != len) return error.TypeMismatch;
+        v.* = if (value == .int_vector) value.int_vector else blk: {
+            const refs = try s.arena.alloc(ir.Ref, len);
+            for (refs, 0..) |*r, n| r.* = try s.vectorLane(value, @intCast(n));
+            break :blk .{ .lane = vectorInt(value), .refs = refs };
+        };
+        var bounds = s.extrema(.typed(v.lane, v.refs[0]));
+        for (v.refs[1..]) |r| bounds = bounds.includeLane(s.extrema(.typed(v.lane, r)));
+        ranges = if (index == 0) bounds else ranges.combine(bounds, op.minimum);
     }
-    if (width == Program.storageWidth(to)) return Operand.typed(to, best);
-    return Operand.typed(to, try s.intCast(Operand.typed(ty, best), to, true));
+    const to = (try ranges.resultType()).?;
+    const ty = try ranges.carrier();
+    const refs = try s.arena.alloc(ir.Ref, len);
+    for (refs, 0..) |*r, n| {
+        for (args, vectors) |*arg, v| arg.* = .{ .integer = .typed(v.lane, v.refs[n]) };
+        r.* = try s.integerMinMax(args, ty, to, op.minimum);
+    }
+    return .{ .int_vector = .{ .lane = to, .refs = refs } };
+}
+
+fn chooseInt(s: *Sema, op: std.math.CompareOperator, lhs: ir.Ref, rhs: ir.Ref, ty: Int) !ir.Ref {
+    switch (try s.compare(op, lhs, rhs, ty)) {
+        .known => |keep| return if (keep) lhs else rhs,
+        .runtime => |split| {
+            const yes = try s.endArm(lhs);
+            try s.beginElse(split);
+            const no = try s.endArm(rhs);
+            return s.merge(split, yes, no, Program.storageWidth(ty));
+        },
+    }
+}
+
+fn extremaInput(s: *Sema, operand: Operand, ty: Int) !ir.Ref {
+    if (operand == .value and operand.value.ty == ty) return operand.value.ref;
+    if (s.knownInt(operand)) |n| return s.add(try s.constant(IntegerExtrema.project(ty, n), ty));
+    const c = IntegerExtrema.clamp(ty, operand.value.ty) orelse return s.coerce(operand, ty);
+    return s.chooseInt(c.keep, try s.coerce(operand, c.source), try s.add(try s.constant(c.limit, c.source)), c.source);
+}
+
+fn integerMinMax(s: *Sema, args: []const Peer, ty: Int, to: Int, minimum: bool) !ir.Ref {
+    var best = try s.extremaInput(args[0].integer, ty);
+    for (args[1..]) |arg| {
+        const next = try s.extremaInput(arg.integer, ty);
+        best = try s.chooseInt(if (minimum) .lt else .gt, best, next, ty);
+    }
+    if (Program.storageWidth(ty) == Program.storageWidth(to)) return best;
+    return s.intCast(Operand.typed(ty, best), to, true);
 }
 
 fn assembly(s: *Sema, i: Inst.Index, depth: u32) !Operand {
@@ -19552,6 +19724,7 @@ fn typeId(local: Local) !std.lang.TypeId {
     if (ty == .optional_comptime_int or ty == .optional) return .optional;
     if (ty == .single_pointer) return if (ty.single_pointer.optional) .optional else .pointer;
     if (ty == .pointer or ty == .array_pointer) return .pointer;
+    if (ty.is(.type_type)) return .type;
     if (ty.is(.comptime_int_type)) return .comptime_int;
     if (ty.is(.bool_type)) return .bool;
     if (ty == .ref and Program.floatWidth(ty.ref) != null) return .float;

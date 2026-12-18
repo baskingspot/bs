@@ -207,5 +207,89 @@ test "extrema refine all operands together and keep untyped results untyped" {
     try testing.expectError(error.UntypedBitCount, s.compile("export fn start() u8 { return @clz(@max(1,2)); }", "start"));
     try testing.expectError(error.NarrowingReturn, s.compile("fn f(x:u8) u2 { return @min(x,7); } export fn start() u8 { return f(1); }", "start"));
     try testing.expectError(error.NarrowingReturn, s.compile("fn f(x:u16) u8 { return @min(x,256); } export fn start() u8 { return f(1); }", "start"));
-    try testing.expectError(error.UnsupportedExpression, s.compile("fn f(x:i8,y:u64) u64 { return @max(x,y); } export fn start() u64 { return f(1,2); }", "start"));
+}
+
+test "extrema project only losing inputs when the common range needs more than a word" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\export fn check(x: i64, y: u64, low: i64, high: u64) u8 {
+        \\    if (@TypeOf(@min(x,y)) != i64 or @TypeOf(@max(y,x)) != u64) return 1;
+        \\    if (@min(x,y) != low or @max(x,y) != high) return 2;
+        \\    if (@min(1 << 100,y,x) != low or @max(y,x,-(1 << 100)) != high) return 3;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return check(0,0,0,0); }
+    , "start");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    const page = try mapLeaf(job);
+    defer std.posix.munmap(page);
+    const run: *const fn (i64, u64, i64, u64) callconv(.c) u8 = @ptrCast(page.ptr);
+    const replay = try job.input.prepareReplay();
+    const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+    for ([_]i64{ std.math.minInt(i64), -1, 0, 1, 127, std.math.maxInt(i64) }) |x| {
+        for ([_]u64{ 0, 1, 126, std.math.maxInt(i64), 1 << 63, std.math.maxInt(u64) }) |y| {
+            const lo = @min(x, y);
+            const hi = @max(x, y);
+            try testing.expectEqual(42, run(x, y, lo, hi));
+            try testing.expectEqual(42, try replay.execute(&.{ @bitCast(x), y, @bitCast(lo), hi }, &.{}, scratch, 64));
+        }
+    }
+}
+
+test "extrema keep spilled comptime integers and type arguments distinct" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn id(n: i8) i8 { return n; }
+        \\fn equal(a: anytype, b: anytype) bool {
+        \\    const T = @TypeOf(a,b);
+        \\    if (@typeInfo(T) != .type) return false;
+        \\    return a == b;
+        \\}
+        \\export fn start() u8 {
+        \\    const big = 1 << 200;
+        \\    const lo = @min(big, -1, -big, -big - 1);
+        \\    const hi = @max(big + 1, 0, big, -big);
+        \\    if (!equal(comptime_int, @TypeOf(lo)) or equal(u32, @TypeOf(hi))) return 1;
+        \\    if (lo != -big - 1 or hi != big + 1) return 2;
+        \\    const cap = @min(@as(u32, 7), big);
+        \\    if (!equal(u3, @TypeOf(cap)) or cap != 7) return 3;
+        \\    const typed = @max(big, @as(u8, 1));
+        \\    if (@TypeOf(typed) != u201 or typed != big) return 4;
+        \\    const wide = @min(@as(u128, 1 << 100), @as(i128, -(1 << 99)));
+        \\    if (@TypeOf(wide) != i100 or wide != -(1 << 99)) return 5;
+        \\    const folded = comptime @max(id(1), 0);
+        \\    if (@TypeOf(folded) != u1 or @TypeOf(@max(id(1), 0)) != u7) return 6;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "integer vectors share one extrema type but select separate winners" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var x: @Vector(2, u16) = .{140, 40};
+        \\    const y: @Vector(2, u64) = .{5, 100};
+        \\    var z: @Vector(2, u32) = .{10, 300};
+        \\    _ = .{ &x, &z };
+        \\    const lo = @min(x,y,z);
+        \\    const hi = @max(x,y,z);
+        \\    if (@TypeOf(lo) != @Vector(2, u7) or @TypeOf(hi) != @Vector(2, u32)) return 1;
+        \\    if (@TypeOf(lo, hi) != @Vector(2, u32)) return 2;
+        \\    if (lo[0] != 5 or lo[1] != 40 or hi[0] != 140 or hi[1] != 300) return 3;
+        \\    const a = @Vector(2, i32){ -1, 2147483647 };
+        \\    const b = @Vector(2, u32){ 4294967295, 0 };
+        \\    const left = @min(a, b);
+        \\    const right = @max(b, a);
+        \\    if (left[0] != -1 or left[1] != 0 or right[0] != 4294967295 or right[1] != 2147483647) return 4;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { const v = @min(@Vector(2,u8){1,2}, @Vector(3,u8){2,3,4}); return v[0]; }", "start"));
+    try testing.expectError(error.UnsupportedMixedSign, s.begin("export fn start() u8 { const T = @TypeOf(@Vector(2,u8){1,2}, @Vector(2,i8){2,3}); return @sizeOf(T); }", "start"));
 }

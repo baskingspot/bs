@@ -137,14 +137,17 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
             .dbg_var_val => &.{data[i].str_op.operand},
             .ref_deref, .deref, .int_from_ptr, .optional_payload_safe_ptr, .optional_payload_unsafe_ptr => &.{data[i].un_node.operand},
             .as_node => &.{zir.extraData(Inst.As, data[i].pl_node.payload_index).data.operand},
-            .store_node, .store_to_inferred_ptr => &.{zir.extraData(Inst.Bin, data[i].pl_node.payload_index).data.rhs},
+            .ptr_cast, .store_node, .store_to_inferred_ptr => &.{zir.extraData(Inst.Bin, data[i].pl_node.payload_index).data.rhs},
             else => continue,
         };
         for (refs) |ref| {
             const alloc = ref.toIndexAllowNone() orelse continue;
             switch (tags[@backingInt(alloc)]) {
                 .alloc_mut, .resolve_inferred_alloc => try result.put(arena, ref, {}),
-                .alloc_comptime_mut => if (tag == .atomic_load or tag == .atomic_store or tag == .atomic_rmw) try result.put(arena, ref, {}),
+                // AstGen also forms a payload pointer for `x.? = value`.
+                // That write stays in the evaluator's shared cell.
+                .alloc_comptime_mut => if (tag != .optional_payload_safe_ptr and tag != .optional_payload_unsafe_ptr)
+                    try result.put(arena, ref, {}),
                 else => {},
             }
         }

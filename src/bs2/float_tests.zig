@@ -598,10 +598,19 @@ test "root float constants reject lossy coercions and invalid operations" {
     try testing.expectError(error.DivisionByZero, s.begin("const n = 1.0 / -0.0;" ++ use, "answer"));
 }
 
-test "private float words stay out of generic tuples" {
+test "generic tuples preserve a bitcast's type and bits through private calls" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    try testing.expectError(error.UnsupportedExpression, s.begin("fn first(x: anytype) u8 { return @intFromFloat(x[0]); } export fn main() u8 { return first(.{@as(f32, 1)}); }", "main"));
+    try tests.checkSource(&s,
+        \\fn first(x: anytype) u8 {
+        \\    comptime { if (@TypeOf(x[0]) != f32 or @TypeOf(x[1]) != f64) @compileError("wrong field type"); }
+        \\    if (@as(u64, @bitCast(x[1])) != 0x8000000000000000) return 0;
+        \\    return @intFromFloat(x[0]);
+        \\}
+        \\export fn main() u8 {
+        \\    return first(.{ @as(f32, 1), @as(f64, @as(f32, @bitCast(@as(u32, 0x80000000)))) });
+        \\}
+    , "main", 1);
 }
 
 test "private calls carry float words through replay and native registers and stack" {

@@ -1690,10 +1690,6 @@ pub const TypeValue = union(enum) {
         return ty == .ref and ty.ref == ref;
     }
 
-    pub fn isU128(ty: TypeValue) bool {
-        return ty == .layout_int and ty.layout_int.bits() == 128 and ty.layout_int.signedness() == .unsigned;
-    }
-
     pub fn wordPair(ty: TypeValue) ?Int {
         return if (ty == .layout_int and ty.layout_int.isWordPair()) ty.layout_int else null;
     }
@@ -2919,7 +2915,7 @@ pub const Signature = struct {
             if (param.ty != .any_type and !sig.comptimeInt(param.ty)) return error.UnsupportedSignature;
             return;
         }
-        if (sig.typeArgument(param)) {
+        if (sig.typeArgument(param) or (param.ty == .any_type and arg == .type_arg)) {
             if (arg == .record_type) return;
             if (arg != .type_arg) return error.UnsupportedSignature;
             if (arg.type_arg == .ref) _ = try arg.type_arg.identity();
@@ -3019,6 +3015,7 @@ pub const Signature = struct {
                 }
             }
             if (param.ty == .ref) if (p.typeValue(param.ty.ref).wordPair()) |int| break :blk .{ .integer = int };
+            if (param.ty == .reify_int) break :blk .{ .integer = try p.reifiedInt(param.ty, sig) };
             if (param.ty == .ref and param.ty.ref == .anyerror_type) break :blk sig.errorParameter(index);
             if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .ref) {
                 if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load) {

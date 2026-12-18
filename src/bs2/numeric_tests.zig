@@ -134,6 +134,27 @@ test "dependent integer arithmetic agrees with Zig at both word and type limits"
     , "start", error.Overflow);
 }
 
+test "bitCast changes the sign padding without changing either logical word" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn bits(comptime n: usize, x: @Int(.signed, n)) @Int(.unsigned, n) { return @bitCast(x); }
+        \\fn signed(comptime n: usize, x: @Int(.unsigned, n)) @Int(.signed, n) { return @bitCast(x); }
+        \\export fn start() u8 {
+        \\    const widths = [_]usize{ 1, 27, 65, 73, 125, 128 };
+        \\    inline for (widths) |n| {
+        \\        if (bits(n, -1) != (1 << n) - 1) return 1;
+        \\        if (signed(n, 1 << (n - 1)) != -(1 << (n - 1))) return 2;
+        \\    }
+        \\    if (bits(73, -0x123456789abcdef01) != 0x1fedcba9876543210ff) return 3;
+        \\    if (signed(73, 0x1fedcba9876543210ff) != -0x123456789abcdef01) return 4;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.InvalidBitCast, s.begin("export fn start() u16 { return @as(u10, @bitCast(@as(i9, -1))); }", "start"));
+    try testing.expectError(error.InvalidBitCast, s.begin("fn bad(x: i73) u74 { return @bitCast(x); } export fn start() u8 { return @truncate(bad(-1)); }", "start"));
+}
+
 test "wide private returns preserve the sign and check every bit discarded by intCast" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
