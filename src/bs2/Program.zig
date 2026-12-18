@@ -265,8 +265,9 @@ pub fn countType(p: *const Program, ref: Inst.Ref) ?Int {
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) != .int_type) return null;
     const t = p.data(i).int_type;
-    if (t.signedness != .unsigned or t.bit_count < 2 or t.bit_count > 63) return null;
-    return Int.init(.unsigned, t.bit_count) catch unreachable;
+    if (t.bit_count < 2 or t.bit_count > 63) return null;
+    if (t.signedness == .signed and t.bit_count % 8 != 0) return null;
+    return Int.init(t.signedness, t.bit_count) catch unreachable;
 }
 
 pub fn storageWidth(ty: Int) ir.Width {

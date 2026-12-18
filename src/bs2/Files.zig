@@ -155,7 +155,7 @@ pub const Decl = struct {
             },
             .type_arg => |ty| switch (ty) {
                 .ref => |ref| try name.writer.print("t{d}", .{@backingInt(ref)}),
-                .small => |int| try name.writer.print("u{d}", .{int.bits()}),
+                .small => |int| try name.writer.print("p{d}", .{@backingInt(int)}),
             },
             .literal => |n| try name.writer.print("l{d}", .{n}),
             .string => |bytes| try name.writer.print("s{x}:", .{bytes}),

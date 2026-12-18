@@ -1655,19 +1655,22 @@ fn integerBitCast(s: *Sema, ref: Inst.Ref, to: Int, depth: u32) !Operand {
         if (to.bits() == @backingInt(width)) return (try s.loadScalar(seq.ptr, .{ .integer = to })).integer;
         // A carrier load would read past a 3, 5, 6 or 7 byte array. Load
         // half from either end; overlapping bytes agree after the shift.
+        // The high half already has the logical sign bit at its top.
         const half: ir.Width = if (width == .dword) .word else .dword;
         const offset = (to.bits() - @backingInt(half)) / 8;
         const low = (try s.loadScalar(seq.ptr, .{ .integer = half.integer() })).integer;
         const high = try s.add(.{ .width = half, .kind = .{ .load = .{ .ptr = seq.ptr, .offset = offset } } });
-        const upper = try s.add(.{ .width = width, .kind = .{ .widen = high } });
+        const upper = try s.add(.{ .width = width, .kind = if (to.signedness() == .signed) .{ .widen_signed = high } else .{ .widen = high } });
         const count = try s.add(try s.constant(offset * 8, byte));
         const shifted = try s.add(.{ .width = width, .kind = .{ .shift = .{ .op = .left, .operand = upper, .count = count } } });
         const merged = try s.binary(.bit_or, width.integer(), low, .typed(width.integer(), shifted));
         return .typed(to, merged.value.ref);
     }
     const ref_value = try s.bitCast(input, to.bits());
-    // Sub-byte signed tags are sign-extended in the IR carrier.
-    if (to.bits() < 8 and input.integer.value.ty.signedness() != to.signedness()) return error.UnsupportedExpression;
+    if (to.bits() != @backingInt(Program.storageWidth(to)) and input.integer.value.ty.signedness() != to.signedness()) {
+        if (to.bits() < 8) return error.UnsupportedExpression;
+        return .typed(to, try s.restorePadding(to, ref_value, .low));
+    }
     return Operand.typed(to, ref_value);
 }
 
@@ -4182,6 +4185,23 @@ fn knownInt(s: *const Sema, input: Operand) ?i128 {
     };
 }
 
+// Signed scalars fill their carrier with sign bits. Reversal already puts
+// the logical sign bit at the top; a change of signedness must align it first.
+fn restorePadding(s: *Sema, ty: Int, ref: ir.Ref, position: enum { high, low }) !ir.Ref {
+    const width = Program.storageWidth(ty);
+    const padding = @backingInt(width) - ty.bits();
+    if (padding == 0) return ref;
+    const right: ir.Shift = if (ty.signedness() == .signed) .right_signed else .right;
+    const input = s.values.items[ref].kind;
+    if (input == .constant) {
+        const high = if (position == .high) input.constant else try ir.Shift.left.eval(width, input.constant, padding);
+        return s.add(.{ .width = width, .kind = .{ .constant = try right.eval(width, high, padding) } });
+    }
+    const count = try s.add(try s.constant(padding, byte));
+    const high = if (position == .high) ref else try s.add(.{ .width = width, .kind = .{ .shift = .{ .op = .left, .operand = ref, .count = count } } });
+    return s.add(.{ .width = width, .kind = .{ .shift = .{ .op = right, .operand = high, .count = count } } });
+}
+
 fn intCast(s: *Sema, input: Operand, to: Int, checked: bool) !ir.Ref {
     const width = Program.storageWidth(to);
     if (!checked) {
@@ -4190,10 +4210,16 @@ fn intCast(s: *Sema, input: Operand, to: Int, checked: bool) !ir.Ref {
         if (input == .value and input.value.ty != Program.zero_bit and input.value.ty.bits() < to.bits()) return error.UnsupportedTruncate;
     }
     const bits: u8 = @intCast(to.bits());
-    if (s.knownInt(input)) |n| return s.add(try s.constant(if (checked) n else decode(to, @intCast(n & ir.lowMask(bits))), to));
+    if (s.knownInt(input)) |n| {
+        if (checked) return s.add(try s.constant(n, to));
+        const low = try s.add(.{ .width = width, .kind = .{ .constant = @intCast(n & ir.lowMask(bits)) } });
+        return if (to.signedness() == .signed) s.restorePadding(to, low, .low) else low;
+    }
     const from = input.value.ty;
     if (from.canCoerceTo(to)) return s.coerce(input, to);
     const ref = input.value.ref;
+    // narrow_signed checks the carrier's range, not the logical sign bit.
+    if (checked and to.signedness() == .signed and bits != @backingInt(width)) return error.UnsupportedExpression;
     if (from.bits() <= to.bits()) {
         const positive = try s.add(.{ .width = Program.storageWidth(from), .kind = .{ .nonnegative = ref } });
         if (Program.storageWidth(from) == width) return positive;
@@ -4204,7 +4230,7 @@ fn intCast(s: *Sema, input: Operand, to: Int, checked: bool) !ir.Ref {
     // unsigned source and signed destination also check the retained sign bit.
     const low = try s.add(.{ .width = width, .kind = .{ .narrow = .{ .operand = ref, .bits = bits, .checked = checked } } });
     if (checked and to.signedness() == .signed) return s.add(.{ .width = width, .kind = .{ .nonnegative = low } });
-    return low;
+    return if (to.signedness() == .signed) s.restorePadding(to, low, .low) else low;
 }
 
 fn endArm(s: *Sema, value: ir.Ref) !ir.Ref {
@@ -5336,17 +5362,16 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             if (ty == Program.zero_bit and tag != .bit_not) return operand;
             const input = s.values.items[operand.value.ref];
             const width = input.width;
-            if (ty.bits() != @backingInt(width) and tag != .bit_reverse) return error.UnsupportedExpression;
-            if (ty.bits() == 1) return operand;
+            if (tag == .byte_swap and ty.bits() % 8 != 0) return error.UnsupportedExpression;
+            if (tag == .bit_not and ty.bits() != @backingInt(width)) return error.UnsupportedExpression;
+            if (ty.bits() == 1 or (tag == .byte_swap and ty.bits() == 8)) return operand;
             if (tag == .bit_not) return s.binary(.xor, ty, operand, .{ .literal = decode(ty, width.mask()) });
             const op: ir.Unary = if (tag == .byte_swap) .byte_swap else .bit_reverse;
-            // Reversing the carrier moves its padding to the low end.
-            const padding: u6 = @intCast(@backingInt(width) - ty.bits());
-            if (input.kind == .constant) return Operand.typed(ty, try s.add(.{ .width = width, .kind = .{ .constant = op.eval(width, input.kind.constant) >> padding } }));
-            const reversed = try s.add(.{ .width = width, .kind = .{ .unary = .{ .op = op, .operand = operand.value.ref } } });
-            if (padding == 0) return Operand.typed(ty, reversed);
-            const count = try s.add(try s.constant(padding, byte));
-            return Operand.typed(ty, try s.add(.{ .width = width, .kind = .{ .shift = .{ .op = .right, .operand = reversed, .count = count } } }));
+            const reversed = try s.add(.{ .width = width, .kind = if (input.kind == .constant)
+                .{ .constant = op.eval(width, input.kind.constant) }
+            else
+                .{ .unary = .{ .op = op, .operand = operand.value.ref } } });
+            return Operand.typed(ty, try s.restorePadding(ty, reversed, .high));
         },
         .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .div_floor, .div_trunc, .mod_rem, .mod, .rem => {
             const bin = p.zir.extraData(Inst.Bin, d.pl_node.payload_index).data;

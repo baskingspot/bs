@@ -85,14 +85,86 @@ test "padded casts check and truncate at the logical boundary in IR and machine 
     }
 }
 
+test "byte swaps reverse only logical bytes and extend the new sign in IR and machine code" {
+    inline for (.{ u24, i24, u40, i40, u48, i48, u56, i56 }) |T| {
+        const bits = @bitSizeOf(T);
+        const signed = @typeInfo(T).int.signedness == .signed;
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try s.begin(comptime std.fmt.comptimePrint(
+            \\export fn f(input: u64) {0s} {{
+            \\    const x: u{1d} = @truncate(input);
+            \\    const y: {2s} = @bitCast(x);
+            \\    return @byteSwap(y);
+            \\}}
+            \\export fn start() {0s} {{ return f(0); }}
+        , .{ if (signed) "i64" else "u64", bits, @typeName(T) }), "start");
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const job = (try s.next(arena.allocator())).?;
+        const replay = try job.input.prepareReplay();
+        const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+        const page = try mapLeaf(job);
+        defer std.posix.munmap(page);
+        const run: *const fn (u64) callconv(.c) u64 = @ptrCast(page.ptr);
+        const edges = [_]u64{ 0, 0x7f, 0x80, 0xff, 0x8123456789abcdef, std.math.maxInt(u64) };
+        for (0..bits + edges.len) |i| {
+            const x = if (i < bits) @as(u64, 1) << @intCast(i) else edges[i - bits];
+            var expected: u64 = if (signed and x & 0x80 != 0) std.math.maxInt(u64) else 0;
+            for (0..bits / 8) |j| expected = expected *% 256 + ((x >> @intCast(j * 8)) & 255);
+            try testing.expectEqual(expected, try replay.execute(&.{x}, &.{}, scratch, 1));
+            try testing.expectEqual(expected, run(x));
+        }
+    }
+}
+
+test "equal-width signed and unsigned byte swaps have distinct specializations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn swap(comptime T: type, x: T) T { return @byteSwap(x); }
+        \\export fn start() u8 {
+        \\    if (swap(u24, 128) != 8388608) return 1;
+        \\    if (swap(i24, 128) != -8388608) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "signed byte swaps fold constants and preserve logical signs across private calls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn swap(x: i24) i24 { return @byteSwap(x); }
+        \\fn check(x: i32) u8 {
+        \\    const y: i24 = @truncate(x);
+        \\    if (y != -8388608) return 1;
+        \\    if (swap(y) != 128) return 2;
+        \\    if (@as(u24, @bitCast(swap(128))) != 0x800000) return 3;
+        \\    const folded: i8 = @byteSwap(@as(i48, -1));
+        \\    if (folded != -1) return 4;
+        \\    if (@byteSwap(@as(i24, 128)) != -8388608) return 5;
+        \\    return 0;
+        \\}
+        \\export fn start() u8 { return check(8388608); }
+    , "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 0 });
+}
+
 test "padded integers cannot inherit arithmetic or external ABI from their carrier" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const call = "export fn start() u32 { return f(1); }";
-    inline for (.{ "x + 1", "x -% 1", "x *| 2", "x << 1", "~x", "@byteSwap(x)", "@addWithOverflow(x, 1)[0]", "@intFromFloat(@as(f32, @floatFromInt(x)))" }) |expr| {
+    inline for (.{ "x + 1", "x -% 1", "x *| 2", "x << 1", "~x", "@addWithOverflow(x, 1)[0]", "@intFromFloat(@as(f32, @floatFromInt(x)))" }) |expr| {
         try testing.expectError(error.UnsupportedExpression, s.begin("fn f(x: u24) u24 { return " ++ expr ++ "; }" ++ call, "start"));
     }
+    inline for (.{ "u1", "u23", "u25", "u47", "u63" }) |ty| {
+        try testing.expectError(error.UnsupportedExpression, s.begin("fn f(x: " ++ ty ++ ") u64 { return @byteSwap(x); } export fn start() u64 { return f(1); }", "start"));
+    }
     try testing.expectError(error.UnsupportedSignature, s.begin("extern fn f(u21) u32;" ++ call, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("extern fn f(i24) u32;" ++ call, "start"));
+    try testing.expectError(error.UnsupportedExpression, s.begin("fn f(x: i32) i24 { return @intCast(x); } export fn start() i32 { return f(1); }", "start"));
     try testing.expectError(error.UnsupportedSignature, s.begin("export fn f(x: u32) u29 { return @truncate(x); }" ++ call, "start"));
     try testing.expectError(error.UnsupportedSignature, s.begin("fn f(x: u65) u32 { return @truncate(x); }" ++ call, "start"));
     try testing.expectError(error.UnsupportedSignature, s.begin("fn f(x: i21) u32 { return @intCast(x); }" ++ call, "start"));
@@ -252,12 +324,14 @@ test "padded integer bit casts load only the bytes in the array" {
     defer s.deinit();
     try tests.checkSource(&s,
         \\fn read(x: u8) u24 { return @bitCast([_]u8{x, 0x56, 0x34}); }
+        \\fn signed(x: u8) i24 { return @bitCast([_]u8{1, 0, x}); }
         \\fn wide(x: u8) u56 { return @bitCast([_]u8{1, 2, 3, 4, 5, 6, x}); }
         \\export fn start() u8 {
         \\    const small = comptime read(0x12);
         \\    const big = comptime wide(0xf7);
         \\    if (small != 0x345612 or read(0x12) != small) return 1;
         \\    if (big != 0xf7060504030201 or wide(0xf7) != big) return 2;
+        \\    if (signed(128) != -8388607 or signed(127) != 8323073) return 3;
         \\    return 42;
         \\}
     , "start", 42);
