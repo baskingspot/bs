@@ -2573,7 +2573,7 @@ pub const SetBuilder = struct {
     }
 };
 
-fn errorSet(p: *const Program, ref: Inst.Ref, resolver: anytype) !?ErrorSet {
+pub fn errorSet(p: *const Program, ref: Inst.Ref, resolver: anytype) !?ErrorSet {
     if (ref == .none or ref == .anyerror_type) return null;
     const index = ref.toIndex() orelse return error.UnsupportedSignature;
     if (p.tag(index) == .error_set_decl) {
@@ -4472,10 +4472,11 @@ pub const Signature = struct {
     const Named = struct {
         file: []const u8,
         ref: Inst.Ref,
+        error_set: ?Inst.Ref = null,
 
-        fn create(arena: Allocator, p: *const Program, ref: Inst.Ref) !*const Named {
+        fn create(arena: Allocator, value: Named) !*const Named {
             const named = try arena.create(Named);
-            named.* = .{ .file = p.file_path, .ref = ref };
+            named.* = value;
             return named;
         }
     };
@@ -4678,7 +4679,7 @@ pub const Signature = struct {
                 !std.meta.eql(try p.resolveType(ty, sig), actual.scalars[i])) return error.TypeMismatch;
         }
         if (info.ret_ty_ref.toIndex()) |i| if (p.tag(i) == .error_union_type) {
-            const expected = try p.callbackResult(info.ret_ty_ref, null, null, &.{});
+            const expected = try p.callbackResult(info.ret_ty_ref, null, null, &.{}, null);
             // A comptime callback is called directly, so widening the error
             // set doesn't require matching indirect-call status codes.
             if (expected == .error_void and actual.result == .error_void) {
@@ -5863,7 +5864,7 @@ pub fn mainParameter(p: *const Program, decl: Decl) !?Main {
     return .{ .param = param, .ty = try p.result(body), .result = try p.functionResult(decl, info, null, null), .body = info.body };
 }
 
-fn taggedResult(p: *const Program, ref: Inst.Ref, set: ?ErrorSet, resolver: anytype) !?Result {
+fn taggedResult(p: *const Program, ref: Inst.Ref, resolver: anytype) !?*const Record.Tagged {
     var i = ref.toIndex() orelse return null;
     if (p.tag(i) == .decl_val) {
         const name = try p.declName(ref);
@@ -5875,12 +5876,12 @@ fn taggedResult(p: *const Program, ref: Inst.Ref, set: ?ErrorSet, resolver: anyt
             _ = try p.fieldBody(decl);
             // The producer embeds tag ordinals even when the layout stays the same.
             if (@TypeOf(resolver) != @TypeOf(null)) try resolver.observeHelper(index);
-            return .{ .error_tagged = .{ .payload = try p.taggedField(name, i), .errors = set } };
+            const tagged = try p.taggedField(name, i);
+            return tagged;
         }
     }
     if (@TypeOf(resolver) == @TypeOf(null) or (p.tag(i) != .decl_val and p.tag(i) != .field_ptr_load and p.tag(i) != .block)) return null;
-    const tagged = try resolver.taggedResult(ref) orelse return null;
-    return .{ .error_tagged = .{ .payload = tagged, .errors = set } };
+    return resolver.taggedResult(ref);
 }
 
 fn resultRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, context: ?Context) !?*const Record {
@@ -5919,7 +5920,7 @@ fn namedSignatureType(p: *const Program, i: Inst.Index) bool {
 }
 
 fn namedErrorResult(p: *const Program, ref: Inst.Ref, set: ?ErrorSet, resolver: anytype, context: ?Context) !?Result {
-    if (try p.taggedResult(ref, set, resolver)) |tagged| return tagged;
+    if (try p.taggedResult(ref, resolver)) |tagged| return .{ .error_tagged = .{ .payload = tagged, .errors = set } };
     const payload = try p.namedResult(ref, false, resolver, context) orelse return null;
     return switch (payload) {
         .record => |record| .{ .error_record = .{ .payload = record, .errors = set } },
@@ -6279,7 +6280,12 @@ fn callbackRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?I
     return p.resultRecord(ref, resolver, null);
 }
 
-fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?Inst.Index, outer: []const generic.Callback.Binding) !Result {
+fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?Inst.Index, outer: []const generic.Callback.Binding, named: ?*?Signature.Named) !Result {
+    if (ref.toIndex()) |i| if (named != null and p.namedSignatureType(i)) {
+        if (try p.callbackRecord(ref, resolver, owner)) |r| return .{ .record = r };
+        named.?.* = .{ .file = p.file_path, .ref = ref };
+        return .plain_void;
+    };
     if (ref == .void_type) return .plain_void;
     if (try pointer.decode(&p.zir, ref)) |ptr| {
         if (!ptr.passing.isSlice()) return error.UnsupportedSignature;
@@ -6290,11 +6296,17 @@ fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?I
         const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
         const payload = generic.Callback.Binding.substitute(outer, bin.rhs);
         const record = try p.callbackRecord(payload, resolver, owner);
+        // Cache the spelling of both sides, never an imported set or enum.
+        if (payload.toIndex()) |index| if (record == null and p.namedSignatureType(index)) {
+            if (try p.taggedResult(payload, resolver)) |tagged| return .{ .error_tagged = .{ .payload = tagged, .errors = try p.errorSet(bin.lhs, resolver) } };
+            const deferred = named orelse return error.UnsupportedSignature;
+            deferred.* = .{ .file = p.file_path, .ref = payload, .error_set = bin.lhs };
+            return .plain_void;
+        };
         const set = try p.errorSet(bin.lhs, resolver);
         if (payload == .void_type) return .{ .error_void = set };
         if (try pointer.decode(&p.zir, payload)) |ptr| if (ptr.passing.isSingle()) return p.errorSingle(ptr, set, resolver, owner);
         if (record) |r| return .{ .error_record = .{ .payload = r, .errors = set } };
-        if (try p.taggedResult(payload, set, resolver)) |tagged| return tagged;
         return Result.errorScalar(try p.callbackScalar(payload, .result), set orelse return error.UnsupportedSignature);
     };
     return .{ .scalar = try p.callbackScalar(ref, .result) };
@@ -6323,18 +6335,10 @@ pub fn resolveCallback(p: *const Program, key: Inst.Index, body: ?[]const Inst.I
 
 fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype, arena: Allocator, owner: ?Inst.Index, depth: u32) anyerror!*const Signature {
     if (depth >= 64 or proto.noalias_bits != 0) return error.UnsupportedSignature;
-    var named_result: ?*const Signature.Named = null;
-    const result_type: Result = result: {
-        // Resolve enum identity in the current file graph, like named parameters.
-        if (proto.result.toIndex()) |i| if (!proto.c_convention and p.namedSignatureType(i)) {
-            if (try p.callbackRecord(proto.result, resolver, owner)) |r| break :result .{ .record = r };
-            named_result = try Signature.Named.create(arena, p, proto.result);
-            break :result .plain_void;
-        };
-        break :result try p.callbackResult(proto.result, resolver, owner, proto.outer);
-    };
+    var named_result: ?Signature.Named = null;
+    const result_type = try p.callbackResult(proto.result, resolver, owner, proto.outer, if (proto.c_convention) null else &named_result);
     var sig: Signature = .init(proto.params.len, result_type, &.{});
-    sig.named_result = named_result;
+    if (named_result) |named| sig.named_result = try Signature.Named.create(arena, named);
     if (proto.c_convention) sig.useCConvention();
     if (proto.alignment) |ref| sig.code_alignment = try p.codeAlignment(proto.alignment_body, ref);
     var layout: CallLayout = .empty;
@@ -6401,7 +6405,7 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
         };
         sig.setElement(i, elem orelse {
             sig.named_params.set(i);
-            sig.aggregate_info[i] = .{ .named = try Signature.Named.create(arena, p, operand) };
+            sig.aggregate_info[i] = .{ .named = try Signature.Named.create(arena, .{ .file = p.file_path, .ref = operand }) };
             // A named value may be an empty record. Charge its actual
             // width when the indirect call resolves the prototype.
             if (sig.passing[i] != .value) _ = try layout.place(.{ .passing = sig.passing[i] });

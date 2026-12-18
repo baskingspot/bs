@@ -3010,6 +3010,57 @@ test "callback try widens void errors and packed callback success retains its pa
     if (tests.native) try tests.execute(image, .{ .exited = 127 });
 }
 
+test "fallible callback fields retain qualified enum results across forwarding" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const Dir = @import("dir.zig");
+        \\const Table = struct { create: *const fn (bool) Dir.Failure!Dir.Status };
+        \\fn forward(t: *const Table, fail: bool) error{Busy,Denied}!Dir.Status {
+        \\    return t.create(fail);
+        \\}
+        \\export fn main() u8 {
+        \\    const t = Table{ .create = Dir.create };
+        \\    const status = forward(&t, false) catch return 1;
+        \\    if (status != .created) return 2;
+        \\    _ = forward(&t, true) catch |err| return if (err == error.Denied) 42 else 3;
+        \\    return 4;
+        \\}
+    ;
+    const dir =
+        \\pub const Failure = error{Denied};
+        \\pub fn create(fail: bool) Failure!Status {
+        \\    if (fail) return error.Denied;
+        \\    return .created;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "dir.zig", .bytes = dir ++ "pub const Status = enum { existed, created };" },
+    };
+    try tests.checkFiles(&s, &files, "main", 42);
+    files[1].bytes = dir ++ "pub const Status = enum(u64) { existed, created = 0x100000002 };";
+    try tests.checkFiles(&s, &files, "main", 42);
+}
+
+test "fallible callback fields reject distinct enum payloads and incompatible errors" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Status = enum { existed, created };
+        \\const Other = enum { existed, created };
+        \\const Table = struct { create: *const fn () error{Denied}!Status };
+        \\export fn start() u8 {
+        \\    const t = Table{ .create = create };
+        \\    const status = t.create() catch return 1;
+        \\    return if (status == .created) 42 else 2;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "fn create() error{Denied}!Status { return .created; }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "fn create() error{Denied}!Other { return .created; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "fn create() error{Busy}!Status { return error.Busy; }", "start"));
+}
+
 test "callback results require matching payloads and closed error sets" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
