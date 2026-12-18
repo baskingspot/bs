@@ -154,6 +154,8 @@ test "free constructor preserves the returned factory's captures across method c
     const root =
         \\const lib = @import("lib.zig");
         \\export fn start() u8 {
+        \\    const group = lib.group(u8, "abg", "ga");
+        \\    if (!group.contains('a') or group.contains('b')) return 9;
         \\    var it = lib.make(u8, "abg", 1);
         \\    const first = it.peek() orelse return 5;
         \\    const a = it.take() orelse return 1;
@@ -169,6 +171,9 @@ test "free constructor preserves the returned factory's captures across method c
     ;
     const lib =
         \\const Kind = enum { many, one, other };
+        \\pub fn group(comptime T: type, bytes: []const T, step: []const T) Cursor(T, .many) {
+        \\    return .{ .bytes = bytes, .pos = 0, .step = step };
+        \\}
         \\pub fn make(comptime T: type, bytes: []const T, step: T) Cursor(T, .one) {
         \\    return .{ .bytes = bytes, .pos = 0, .step = step };
         \\}
@@ -178,6 +183,12 @@ test "free constructor preserves the returned factory's captures across method c
         \\        pos: ?usize,
         \\        step: switch (kind) { .many => []const T, .one, .other => T },
         \\        const Self = @This();
+        \\        pub fn contains(self: Self, target: T) bool {
+        \\            for (self.step) |item| {
+        \\                if (item == target) return true;
+        \\            }
+        \\            return false;
+        \\        }
         \\        const Item = struct { value: switch (kind) { .many => []const T, .one, .other => T } };
         \\        pub fn peek(self: *Self) ?Item {
         \\            const pos = self.pos orelse return null;

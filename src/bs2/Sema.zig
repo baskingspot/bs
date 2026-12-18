@@ -6273,6 +6273,12 @@ fn forUpdates(block: Inst.Index, each: iteration.Loop) Program.LoopUpdates {
     };
 }
 
+fn loopInput(s: *Sema, ref: Inst.Ref) !Local {
+    const i = ref.toIndex() orelse return error.UnsupportedExpression;
+    if (s.file.program.tag(i) == .field_ptr_load) return s.infer(ref, 0, null);
+    return try s.localAt(ref, 0) orelse error.UnsupportedExpression;
+}
+
 fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.Result, candidate: ?*LoopValue) anyerror!bool {
     const p = &s.file.program;
     const outer_block = if (candidate) |v| v.outer else null;
@@ -6308,7 +6314,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         } else {
             const source = e.iterable.toIndex() orelse return error.UnsupportedExpression;
             const base = if (p.tag(source) == .load) p.data(source).un_node.operand else e.iterable;
-            const iterable = try s.localAt(base, 0) orelse return error.UnsupportedExpression;
+            const iterable = try s.loopInput(base);
             if (iterable == .comptime_array) {
                 if (value != null or !e.by_ref or e.paired != null or e.index_start != null or base != e.iterable) return error.UnsupportedBody;
                 try iteration.validateStatements(p.tree, p.zir, e.body, e.statements, .inline_body);
@@ -6332,7 +6338,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 limit = seq.len;
             }
             if (e.paired) |pair| {
-                const other = try s.localAt(pair.iterable, 0) orelse return error.UnsupportedExpression;
+                const other = try s.loopInput(pair.iterable);
                 if (other != .sequence or seq.array or other.sequence.array) return error.UnsupportedExpression;
                 second = other.sequence;
                 if (!e.by_ref and (seq.elem != .scalar or second.elem != .scalar)) return error.UnsupportedExpression;

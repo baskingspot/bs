@@ -1236,9 +1236,12 @@ pub const Factory = struct {
             const slot = generic.captureSlot(p.zir, body[0]) orelse return error.UnsupportedSignature;
             const selected = try f.enumArm(p, arena, block, slot) orelse return error.UnsupportedSignature;
             const arm = selected.body;
-            if (arm.len != 3 or p.tag(arm[1]) != .as_node or try p.breakTarget(arm[2]) != body[2] or try p.result(arm) != arm[1].toRef()) return error.UnsupportedSignature;
-            const cast = p.zir.extraData(Inst.As, p.data(arm[1]).pl_node.payload_index).data;
-            if (cast.dest_type != .type_type or cast.operand != arm[0].toRef()) return error.UnsupportedSignature;
+            if (arm.len != 3 and arm.len != 4) return error.UnsupportedSignature;
+            const as = arm[arm.len - 2];
+            if (p.tag(as) != .as_node or try p.breakTarget(arm[arm.len - 1]) != body[2] or try p.result(arm) != as.toRef()) return error.UnsupportedSignature;
+            const cast = p.zir.extraData(Inst.As, p.data(as).pl_node.payload_index).data;
+            if (cast.dest_type != .type_type or cast.operand != arm[arm.len - 3].toRef()) return error.UnsupportedSignature;
+            if (arm.len == 4) return f.sliceField(p, arm[0], cast.operand);
             const value = try f.capture(p, generic.captureSlot(p.zir, arm[0]) orelse return error.UnsupportedSignature);
             if (value != .type_arg) return error.UnsupportedSignature;
             return .{ .scalar = try value.type_arg.scalar() };
@@ -1248,10 +1251,7 @@ pub const Factory = struct {
             if (p.tag(body[0]) == .optional_type) return p.autoField(field);
         }
         if (field.ty != body[body.len - 2].toRef()) return error.UnsupportedSignature;
-        if (body.len == 3) {
-            const slice = try f.capturedSlice(p, body[0], field.ty);
-            return .{ .slice = .{ .elem = slice.elem.scalar.integer, .writable = slice.passing == .mutable_slice } };
-        }
+        if (body.len == 3) return f.sliceField(p, body[0], field.ty);
         if (f.local_prefix == null or body.len != 2 or p.tag(body[0]) != .typeof_builtin) return error.UnsupportedSignature;
         const block = p.zir.extraData(Inst.Block, p.data(body[0]).pl_node.payload_index);
         const expr = p.zir.bodySlice(block.end, block.data.body_len);
@@ -1262,6 +1262,11 @@ pub const Factory = struct {
             .inferred => |ty| .{ .scalar = ty },
             else => error.UnsupportedSignature,
         };
+    }
+
+    fn sliceField(f: *const Factory, p: *const Program, elem: Inst.Index, ref: Inst.Ref) !Record.FieldType {
+        const slice = try f.capturedSlice(p, elem, ref);
+        return .{ .slice = .{ .elem = slice.elem.scalar.integer, .writable = slice.passing == .mutable_slice } };
     }
 
     pub fn layout(f: *Factory, arena: Allocator, p: *const Program) !*const Record {
