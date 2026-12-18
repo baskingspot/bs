@@ -65,6 +65,60 @@ test "constCast cannot strengthen a slice, mutate its source type or extend its 
     , "main"));
 }
 
+test "constant record addresses survive returns, another call and snapshot replacement" {
+    const root =
+        \\const File = @import("file.zig");
+        \\export fn start() usize {
+        \\    const first = File.init();
+        \\    const second = File.other();
+        \\    return first.v.n * 10 + second.v.n;
+        \\}
+    ;
+    const header = "const Self = @This(); const V = struct { n: usize }; v: *const V, ";
+    const other = "pub fn other() Self { return .{ .v = &.{ .n = 3 } }; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "file.zig", .bytes = header ++ "pub fn init() Self { return .{ .v = &.{ .n = 1 } }; }" ++ other },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 13);
+    files[1].bytes = header ++ "pub fn init() Self { return .{ .v = &.{ .n = 7 } }; }" ++ other;
+    try tests.checkFiles(&s, &files, "start", 73);
+    try testing.expectEqual(2, s.committed.?.reused);
+    try tests.checkFiles(&s, &files, "start", 73);
+    try testing.expectEqual(3, s.committed.?.reused);
+    files[1].bytes = "const Self = @This(); const V = struct { pad: usize, n: usize }; v: *const V, " ++
+        "pub fn init() Self { return .{ .v = &.{ .n = 7, .pad = 81 } }; }" ++
+        "pub fn other() Self { return .{ .v = &.{ .pad = 42, .n = 3 } }; }";
+    try tests.checkFiles(&s, &files, "start", 73);
+}
+
+test "a projected constant pointer can be returned again but not written or replaced by a stack borrow" {
+    const header =
+        \\const R = struct { v: *const V };
+        \\const V = struct { n: usize };
+        \\fn make() R { return .{ .v = &V{ .n = 3 } }; }
+        \\fn relay() R { const r = make(); return .{ .v = r.v }; }
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, header ++
+        \\export fn start() usize {
+        \\    const p = relay().v;
+        \\    const copy = p.*;
+        \\    return copy.n + relay().v.*.n;
+        \\}
+    , "start", 6);
+    try testing.expectError(error.TypeMismatch, s.compile(header ++
+        \\export fn start() usize { const p = relay().v; p.n = 5; return p.n; }
+    , "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(header ++
+        \\fn escape() R { var x = V{ .n = 0 }; x.n = 9; return .{ .v = &x }; }
+        \\export fn start() usize { return escape().v.n; }
+    , "start"));
+}
+
 test "integer slice byte casts alias the selected words without changing their extent" {
     const source =
         \\fn bytes(xs: []u16) []align(2) u8 { return @ptrCast(xs); }

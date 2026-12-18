@@ -416,6 +416,11 @@ const Snapshot = struct {
                         const slot = try s.data.getOrPut(a, symbol);
                         if (!slot.found_existing) slot.value_ptr.* = .rodata(symbol, &.{0}, 1);
                     },
+                    .literal_record => |literal| {
+                        const bytes = try a.dupe(u8, literal.bytes);
+                        try s.data.putNoClobber(a, symbol, .rodata(symbol, bytes, literal.alignment));
+                        bindings[index].kind.literal_record.bytes = bytes;
+                    },
                     .string => |str| {
                         // Inline replay borrows the previous snapshot only until
                         // publication. Keep the new dependency on our own bytes.
@@ -447,6 +452,7 @@ const Snapshot = struct {
                 if (query.target) |target| query.target = try target.clone(a);
                 if (query.kind == .call) try queue.demand(binding.decl);
                 if (query.kind == .error_name) query.kind.error_name = try a.dupe(u8, query.kind.error_name);
+                if (query.kind == .literal_record) query.kind.literal_record.bytes = try a.dupe(u8, query.kind.literal_record.bytes);
                 if (query.kind == .string and query.kind.string == .literal) {
                     const bytes = &query.kind.string.literal;
                     bytes.* = try a.dupe(u8, bytes.*);

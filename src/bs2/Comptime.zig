@@ -211,6 +211,7 @@ const Graph = struct {
                 if (data.len == 0) data = try a.alloc(u64, sema.bindings.items.len);
                 data[cursor] = switch (kind) {
                     .call, .global => unreachable,
+                    .literal_record => |literal| try g.mem.input(literal.bytes, literal.alignment),
                     .error_name => |name| blk: {
                         const slot = try g.errors.getOrPut(a, name);
                         if (!slot.found_existing) slot.value_ptr.* = try g.mem.input(&.{0}, 1);

@@ -155,9 +155,8 @@ pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *
         if (p.data(value).extended.opcode == .this) {
             // All aliases share the file's nominal type and cached layout.
             if (try p.recordType(.main_struct_inst)) |record| try p.records.put(arena, name, record);
-        } else if (try p.makeRecord(arena, name, value, null)) |record| {
+        } else if (try p.namedRecord(name, value)) |record| {
             try p.records.put(arena, name, record);
-            try p.local_records.types.put(arena, value, record);
         }
     }
     p.checks = checks.items;
@@ -242,7 +241,29 @@ fn nestedField(p: *const Program, decls: []const Inst.Index, prefix: []const u8,
     return error.UnsupportedSignature;
 }
 
+// A pointer field can name a later declaration. Reserve its slot before
+// descending so recursive layouts stay unsupported rather than recursing.
+fn namedRecord(p: *const Program, name: []const u8, value: Inst.Index) anyerror!?*const Record {
+    const cache = p.local_records;
+    if (cache.types.get(value)) |record| return record;
+    try cache.types.put(cache.arena, value, null);
+    const record = try p.makeRecord(cache.arena, name, value, null);
+    cache.types.getPtr(value).?.* = record;
+    return record;
+}
+
 fn autoField(p: *const Program, f: aggregate.Field, container: Inst.Index, prefix: []const u8) !Record.FieldType {
+    if (f.type_body.len == 3 and f.type_body[1].toRef() == f.ty and f.default_body == null) {
+        if (try pointer.decode(&p.zir, f.ty)) |ptr| {
+            if (ptr.passing != .read_only or ptr.elem != f.type_body[0].toRef()) return error.UnsupportedSignature;
+            const name = try p.declName(ptr.elem);
+            const body = try p.fieldBody(p.decls.get(name) orelse return error.UnsupportedSignature);
+            if (body.len != 2 or try p.result(body) != body[0].toRef() or p.tag(body[0]) != .extended or p.data(body[0]).extended.opcode != .struct_decl) return error.UnsupportedSignature;
+            const child = try p.namedRecord(name, body[0]) orelse return error.UnsupportedSignature;
+            for (child.fields) |field| if (field.ty != .scalar) return error.UnsupportedSignature;
+            return .{ .const_pointer = child };
+        }
+    }
     if (f.type_body.len == 3 and f.type_body[1].toRef() == f.ty and p.tag(f.type_body[1]) == .optional_type and
         p.data(f.type_body[1]).un_node.operand == f.type_body[0].toRef())
     {
@@ -315,6 +336,7 @@ fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst
         field.* = .{ .name = f.name, .ty = ty, .offset = undefined, .default_body = f.default_body };
         layout.* = switch (ty) {
             .record => |r| r.layout,
+            .const_pointer => .{ .size = 8, .alignment = 8 },
             .scalar => |scalar| scalar.layout(),
             .array => |a| try a.elem.layout().array(a.len),
             .optional => |int| try (Scalar{ .integer = int }).layout().array(2),
@@ -484,6 +506,7 @@ pub const Record = struct {
 
     pub const FieldType = union(enum) {
         record: *const Record,
+        const_pointer: *const Record,
         scalar: Scalar,
         array: FixedArray,
         optional: Int,
@@ -494,6 +517,7 @@ pub const Record = struct {
 
         fn same(a: FieldType, b: FieldType) bool {
             if (a == .record) return b == .record and a.record.same(b.record);
+            if (a == .const_pointer) return b == .const_pointer and a.const_pointer.same(b.const_pointer);
             if (a == .tag) return b == .tag and a.tag.ty == b.tag.ty and std.mem.eql(u8, a.tag.name, b.tag.name);
             return std.meta.eql(a, b);
         }
@@ -501,6 +525,7 @@ pub const Record = struct {
         pub fn storage(ty: FieldType) !ir.Width {
             return switch (ty) {
                 .scalar => |scalar| scalar.storage(),
+                .const_pointer => .qword,
                 .optional => |int| ir.Width.forBits(int.bits() * 2) orelse .qword,
                 .tag => |backing| storageWidth(backing.ty),
                 .record, .array, .slice, .slice_string, .void_value => error.UnsupportedBody,

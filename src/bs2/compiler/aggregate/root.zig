@@ -94,9 +94,14 @@ pub const Stores = struct {
 /// A contextual .{ ... } can have a type just like T{ ... }. Only the
 /// untyped form returns .none. Preserve evaluation order, not layout order.
 pub fn structInit(zir: *const Zir, i: Inst.Index, scratch: []InitField) !StructInit {
+    if (zir.instructions.items(.tag)[@backingInt(i)] == .struct_init_ref) return error.UnsupportedExpression;
+    return structInitOrRef(zir, i, scratch);
+}
+
+pub fn structInitOrRef(zir: *const Zir, i: Inst.Index, scratch: []InitField) !StructInit {
     const inst = zir.instructions.get(@backingInt(i));
     switch (inst.tag) {
-        .struct_init => {
+        .struct_init, .struct_init_ref => {
             const header = zir.extraData(Inst.StructInit, inst.data.pl_node.payload_index);
             if (header.data.fields_len > scratch.len) return error.NoSpaceLeft;
             const out = scratch[0..header.data.fields_len];

@@ -35,6 +35,7 @@ const union_decl = @import("union_decl");
 const vector_scan = @import("vector_scan");
 
 const Comptime = @import("Comptime.zig");
+const constant_data = @import("constant_data.zig");
 const Files = @import("Files.zig");
 const pointer = @import("pointer.zig");
 const Pointer = pointer.Pointer;
@@ -48,7 +49,7 @@ const RecordValue = struct {
     producer: ?usize = null,
     // Even a read-only projection can observe later writes through this binding.
     writer: ?Inst.Ref = null,
-    borrow: enum { none, read_only, writable } = .none,
+    borrow: enum { none, read_only, writable, immutable_data } = .none,
     // A callee may project any slice, even after a descriptor assignment.
     borrows_local: bool = false,
 
@@ -62,7 +63,7 @@ const RecordValue = struct {
         // A const binding can still hold a mutable pointer, never a mutable copy.
         return switch (r.borrow) {
             .none => r.writer == base,
-            .read_only => false,
+            .read_only, .immutable_data => false,
             .writable => true,
         };
     }
@@ -356,7 +357,14 @@ pub const Dependency = struct {
     assigned_from: ?usize,
     kind: Kind,
 
-    const Kind = union(enum) { call: Program.Signature, data: Program.Array, string: String, global: Program.Global, error_name: []const u8 };
+    const Kind = union(enum) {
+        call: Program.Signature,
+        data: Program.Array,
+        string: String,
+        global: Program.Global,
+        error_name: []const u8,
+        literal_record: struct { bytes: []const u8, alignment: u32 },
+    };
 };
 const Binding = struct { dependency: Dependency, decl: Files.Decl, reached: Target = &.{} };
 
@@ -1594,7 +1602,7 @@ fn replayBindings(s: *Sema, previous: []const Dependency, dest: *std.ArrayList(B
         // Relocations put nested calls first. Only fresh analysis can
         // diagnose an invalid binding in source evaluation order.
         const binding = switch (old.kind) {
-            .error_name => Binding{ .dependency = old, .decl = s.caller },
+            .error_name, .literal_record => Binding{ .dependency = old, .decl = s.caller },
             .call => |sig| blk: {
                 var origin: Files.Origin = .empty;
                 var reached: std.ArrayList(Files.Namespace) = .empty;
@@ -1656,7 +1664,7 @@ fn replayBindings(s: *Sema, previous: []const Dependency, dest: *std.ArrayList(B
                         current.dependency.exact_bytes = old.exact_bytes;
                     },
                     .global => |global| if (next != .global or global.ty != next.global.ty) break,
-                    .call, .error_name => unreachable,
+                    .call, .error_name, .literal_record => unreachable,
                 }
                 break :blk current;
             },
@@ -2911,7 +2919,7 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
             } else try enumLiteral(p, ty, ref);
             break :blk .{ .integer = .{ .number = n, .ty = tag.ty } };
         },
-        .record, .array, .slice, .slice_string, .void_value => unreachable,
+        .record, .const_pointer, .array, .slice, .slice_string, .void_value => unreachable,
     };
     return .{ .read = .{ .target = .decl(record.name), .default_field = read, .value = value, .order = order }, .reached = walk.reached.items };
 }
@@ -4026,7 +4034,8 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         .deref => blk: {
             const operand = p.data(i).un_node.operand;
             if (s.pointerAt(operand) != null) break :blk false;
-            const base = try s.localAt(operand, depth + 1) orelse return error.TypeMismatch;
+            const base = try s.derefBase(operand, depth + 1) orelse return error.TypeMismatch;
+            if (base == .record and base.record.borrow == .immutable_data) return s.recordCopy(base.record);
             if (base != .sequence or !base.sequence.array_ptr or base.sequence.elem != .scalar) return error.TypeMismatch;
             return s.arrayCopy(base.sequence);
         },
@@ -4440,6 +4449,16 @@ fn dataLocal(s: *Sema, binding: Binding) !Local {
     } };
 }
 
+fn derefBase(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
+    if (ref.toIndex()) |i| {
+        if (s.file.program.tag(i) == .field_ptr_load and !s.locals.contains(ref)) {
+            const field = try s.fieldLocal(i, depth);
+            return field;
+        }
+    }
+    return s.localAt(ref, depth);
+}
+
 fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
     if (s.cursorAt(ref)) |cursor| {
         const local = try s.loadCursor(ref, cursor);
@@ -4461,7 +4480,8 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
         .call, .field_call, .builtin_call => try s.lowerCall(inst, depth),
         .ref_deref => blk: {
             if (depth >= 64) return error.ExpressionTooDeep;
-            const local = try s.localAt(p.data(inst).un_node.operand, depth + 1) orelse return null;
+            const local = try s.derefBase(p.data(inst).un_node.operand, depth + 1) orelse return null;
+            if (local == .record and local.record.borrow == .immutable_data) break :blk local;
             if (local != .sequence or !local.sequence.array_ptr) return null;
             break :blk local;
         },
@@ -4490,7 +4510,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             if (obj == .record) {
                 const ty = obj.record.ty;
                 const member = ty.fields[try ty.fieldIndex(name)];
-                if (member.ty != .record and member.ty != .slice and member.ty != .slice_string and member.ty != .array) return null;
+                if (member.ty != .record and member.ty != .const_pointer and member.ty != .slice and member.ty != .slice_string and member.ty != .array) return null;
                 return try s.recordField(obj.record, member, field.lhs, base);
             }
             if (obj != .process) return null;
@@ -5405,12 +5425,49 @@ fn storeSliceField(s: *Sema, ptr: ir.Ref, offset: u32, ty: Program.Record.FieldT
     return seq.local_storage;
 }
 
+fn constantRecordAddress(s: *Sema, child: *const Program.Record, operand: Inst.Ref, depth: u32) !ir.Ref {
+    const p = &s.file.program;
+    const i = operand.toIndex() orelse return error.TypeMismatch;
+    if (s.locals.contains(operand) or p.tag(i) == .field_ptr_load) {
+        const value = try s.infer(operand, depth + 1, null);
+        if (value != .record or value.record.borrow != .immutable_data or value.record.ty != child) return error.TypeMismatch;
+        return value.record.ptr;
+    }
+    const index = switch (p.tag(i)) {
+        .struct_init_ref => i,
+        .ref => blk: {
+            const cast = p.data(i).un_tok.operand.toIndex() orelse return error.TypeMismatch;
+            if (p.tag(cast) != .coerce_ptr_elem_ty) return error.TypeMismatch;
+            const ref = p.zir.extraData(Inst.Bin, p.data(cast).pl_node.payload_index).data.rhs;
+            const j = ref.toIndex() orelse return error.TypeMismatch;
+            if (s.locals.contains(ref) or p.tag(j) != .struct_init) return error.TypeMismatch;
+            break :blk j;
+        },
+        else => return error.TypeMismatch,
+    };
+    const literal = try aggregate.structInitOrRef(&p.zir, index, try s.arena.alloc(aggregate.InitField, child.fields.len));
+    if (p.tag(index) == .struct_init) {
+        const elem = try s.recordElement(literal.ty);
+        if (elem != .record or elem.record != child) return error.TypeMismatch;
+    } else if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .elem_type) return error.TypeMismatch;
+    // Only literal fields can outlive this frame. Never publish a stack
+    // address or keep initializer references across edits.
+    const bytes = try s.arena.alloc(u8, child.layout.size);
+    @memset(bytes, 0);
+    try constant_data.writeRecord(p, bytes, child, literal.fields);
+    return s.dataAddress(s.inlineData(.{ .literal_record = .{ .bytes = bytes, .alignment = child.layout.alignment } }));
+}
+
 fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, fields: []const aggregate.InitField, depth: u32) anyerror!bool {
     const layout = try s.observeRecord(record);
     var borrows_local = false;
     for (fields, 0..) |init_field, index| {
         const field = try record.initField(fields, index);
         switch (field.ty) {
+            .const_pointer => |child| {
+                const value = try s.constantRecordAddress(child, init_field.operand, depth);
+                _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + field.offset, .value = value } } });
+            },
             .record => |child| {
                 const value = try s.recordOperand(init_field.operand, child, depth + 1);
                 borrows_local = borrows_local or value.borrows_local;
@@ -10493,8 +10550,9 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     }
     if (obj != .record) return error.UnsupportedExpression;
     const ty = obj.record.ty;
-    const value = try s.recordField(obj.record, ty.fields[try ty.fieldIndex(name)], field.lhs, i.toRef());
-    if (value == .record) return s.recordCopy(value.record);
+    const member = ty.fields[try ty.fieldIndex(name)];
+    const value = try s.recordField(obj.record, member, field.lhs, i.toRef());
+    if (member.ty == .record) return s.recordCopy(value.record);
     if (value == .sequence and value.sequence.array) return s.arrayCopy(value.sequence);
     return value;
 }
@@ -10506,6 +10564,11 @@ fn fieldPtr(s: *Sema, ptr: ir.Ref, offset: u32) !ir.Ref {
 
 fn recordField(s: *Sema, record: RecordValue, f: Program.Record.Field, base: Inst.Ref, owner: Inst.Ref) !Local {
     return switch (f.ty) {
+        .const_pointer => |child| .{ .record = .{
+            .ty = child,
+            .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } }),
+            .borrow = .immutable_data,
+        } },
         .record => |child| .{
             .record = .{
                 .ty = child,

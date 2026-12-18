@@ -34,17 +34,21 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
             .scalar => |ty| try write(p, row, ty, operand),
             .record => |record| {
                 const init = try p.recordFields(elem, operand, fields);
-                if (init.len != record.fields.len) return error.MissingMember;
-                for (init, 0..) |item, j| {
-                    const field = try record.initField(init, j);
-                    if (field.ty != .scalar) return error.UnsupportedSignature;
-                    try write(p, row[field.offset..], field.ty.scalar, item.operand);
-                }
+                try writeRecord(p, row, record, init);
             },
         }
     }
     if (array.sentinel) |bits| writeBits(bytes[layout.size - stride.size ..], bits);
     return .initialized(symbol, kind, bytes, layout.alignment, &.{});
+}
+
+pub fn writeRecord(p: *const Program, row: []u8, record: *const Program.Record, init: []const aggregate.InitField) !void {
+    if (init.len != record.fields.len) return error.MissingMember;
+    for (init, 0..) |item, j| {
+        const field = try record.initField(init, j);
+        if (field.ty != .scalar) return error.UnsupportedSignature;
+        try write(p, row[field.offset..], field.ty.scalar, item.operand);
+    }
 }
 
 fn write(p: *const Program, dest: []u8, ty: Program.Scalar, operand: Ref) !void {
