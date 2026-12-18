@@ -10541,6 +10541,11 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         .optional_payload_safe, .optional_payload_unsafe, .optional_payload_safe_ptr => |tag| {
             if (try s.backingQuery(s.file, i)) |int| return integerTypeValue(int);
             const d = p.data(i);
+            if (try s.stringTable(d.un_node.operand, if (tag == .optional_payload_safe_ptr) .decl_ref else .decl_val)) |table| {
+                const elements = table.elements orelse return s.unwrapNull(d.un_node.src_node.toAbsolute(s.baseline));
+                const elem: Program.Element = .{ .slice = .{ .elem = byte, .writable = false } };
+                return s.initArray(.literal(elem, elements, null), null, depth);
+            }
             const value = if (tag == .optional_payload_safe_ptr) blk: {
                 const slot = try s.localAt(d.un_node.operand, depth + 1) orelse blk_slot: {
                     const source = d.un_node.operand.toIndex() orelse return error.UnsupportedExpression;
@@ -22485,20 +22490,28 @@ fn callbackPeer(s: *Sema, sig: *const Program.Signature) !*const Program.Signatu
     return peer;
 }
 
+fn stringTable(s: *Sema, ref: Inst.Ref, expected: Inst.Tag) !?Program.StringTable {
+    const p = &s.file.program;
+    const i = ref.toIndex() orelse return null;
+    if (p.tag(i) != expected) return null;
+    const found = try s.caller.lookup(try p.declName(ref));
+    if (found != .file) return null;
+    var buffer: [Program.alias_limit]usize = undefined;
+    var aliases: std.ArrayList(usize) = .initBuffer(&buffer);
+    const table = try p.optionalStrings(p.decls.values()[found.file], &aliases) orelse return null;
+    try s.reads.append(s.arena, .declSource(p, found.file));
+    for (aliases.items) |index| try s.reads.append(s.arena, .declSource(p, index));
+    if (table.namespace == .decl) try s.reads.append(s.arena, .{ .owner = "", .name = table.namespace.decl, .fact = .builtin });
+    return table;
+}
+
 fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, depth: u32) !Comparison {
     const p = &s.file.program;
     if (try s.platformCondition(cmp)) |yes| return .{ .scalar = .{ .known = yes } };
     const bin = p.zir.extraData(Inst.Bin, p.data(cmp).pl_node.payload_index).data;
     if ((op == .eq or op == .neq) and (bin.lhs == .null_value or bin.rhs == .null_value)) {
         const ref = if (bin.lhs == .null_value) bin.rhs else bin.lhs;
-        if (ref.toIndex()) |i| if (p.tag(i) == .decl_val) {
-            const found = try s.caller.lookup(try p.declName(ref));
-            if (found == .file) if (try p.optionalStrings(p.decls.values()[found.file])) |table| {
-                try s.reads.append(s.arena, .declSource(p, found.file));
-                if (table.namespace == .decl) try s.reads.append(s.arena, .{ .owner = "", .name = table.namespace.decl, .fact = .builtin });
-                return .{ .scalar = .{ .known = (table.elements == null) == (op == .eq) } };
-            };
-        };
+        if (try s.stringTable(ref, .decl_val)) |table| return .{ .scalar = .{ .known = (table.elements == null) == (op == .eq) } };
         const value = try s.infer(ref, depth + 1, null);
         if (value == .optional_bytes) return .{ .scalar = .{ .known = (value.optional_bytes == null) == (op == .eq) } };
         return .{ .scalar = try s.optionalCompare(op, value) };

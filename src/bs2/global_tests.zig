@@ -394,6 +394,27 @@ test "target-selected strings track the selected arm and its optional payload ac
     try tests.checkSource(&s, source ++ "null" ++ end, "start", 41);
 }
 
+test "placed globals recheck table length and index aliases on replay" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const b = @import("builtin");
+        \\const sections: ?[count][]const u8 = switch (b.target.ofmt) {
+        \\    .elf => .{ ".rodata", ".data" }, else => @compileError("unused"),
+        \\};
+        \\const section = sections.?[slot];
+        \\var counter: u8 linksection(section) = 19;
+        \\export fn main() u8 { counter += 3; return counter; }
+    ;
+    const valid = source ++ "const count = 2; const slot = 1;";
+    try tests.checkSource(&s, valid, "main", 22);
+    inline for (.{ "const count = 1; const slot = 1;", "const count = 2; const slot = 0;", "const count = 2; const slot = 2;" }) |edit| {
+        try testing.expectError(error.UnsupportedDeclaration, s.begin(source ++ edit, "main"));
+    }
+    try tests.checkSource(&s, valid, "main", 22);
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
 test "nested statics and callbacks honor target-selected sections through anytype" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

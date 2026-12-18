@@ -1651,7 +1651,7 @@ pub const StringTable = struct {
 
 /// Evaluate a target switch with a contextual ?[N][]const u8 result. Only
 /// the selected prong is live. Check every element before projecting one.
-pub fn optionalStrings(p: *const Program, decl: Decl) !?StringTable {
+pub fn optionalStrings(p: *const Program, decl: Decl, aliases: ?*std.ArrayList(usize)) !?StringTable {
     const annotation = decl.type_body orelse return null;
     const ty = (try p.result(annotation)).toIndex() orelse return null;
     if (p.tag(ty) != .optional_type) return null;
@@ -1663,17 +1663,16 @@ pub fn optionalStrings(p: *const Program, decl: Decl) !?StringTable {
     if (decl.kind != .@"const" or decl.linkage != .normal or decl.linksection_body != null) return error.UnsupportedDeclaration;
     try p.checkAttributes(decl);
     for (annotation[0 .. annotation.len - 1]) |inst| switch (p.tag(inst)) {
-        .int, .ptr_type, .array_type, .optional_type => {},
+        .int, .decl_val, .ptr_type, .array_type, .optional_type => {},
         else => return error.UnsupportedExpression,
     };
-    const len = std.math.cast(usize, try p.integer(array.lhs)) orelse return error.OutOfRange;
+    const len = std.math.cast(usize, try p.integer(try p.unalias(array.lhs, aliases))) orelse return error.OutOfRange;
     const init = decl.value_body orelse return error.UnsupportedExpression;
     const root = (try p.result(init)).toIndex() orelse return error.UnsupportedExpression;
     if (p.tag(root) != .switch_block) return error.UnsupportedExpression;
     try p.checkSelector(init, root);
     const block = p.zir.getSwitchBlock(root);
-    const target = backend.readEnum(&p.zir, block.main_operand, null) orelse return error.UnsupportedExpression;
-    if (!p.builtinNamespace(target.namespace)) return error.UnsupportedExpression;
+    const target = try p.platformOperand(null, block.main_operand, aliases) orelse return error.UnsupportedExpression;
     const selected = try switch_cases.selectEnumField(p.zir, block, target.field);
     if (selected.capture != .none) return error.UnsupportedExpression;
     const body = selected.body;
@@ -1696,11 +1695,11 @@ fn stringElement(p: *const Program, body: []const Inst.Index) !?[]const u8 {
     if (p.tag(i) != .elem_ptr_load or try p.result(body) != i.toRef()) return null;
     const bin = p.storeOperands(i);
     if (p.data(body[1]).un_node.operand != body[0].toRef() or bin.lhs != body[1].toRef() or
-        (body.len == 5 and p.tag(body[2]) != .int)) return null;
+        (body.len == 5 and p.tag(body[2]) != .int and p.tag(body[2]) != .decl_val)) return null;
     const decl = p.decls.get(try p.declName(body[0].toRef())) orelse return null;
-    const table = try p.optionalStrings(decl) orelse return null;
+    const table = try p.optionalStrings(decl, null) orelse return null;
     const elements = table.elements orelse return error.TypeMismatch;
-    const index = std.math.cast(usize, try p.integer(bin.rhs)) orelse return error.OutOfRange;
+    const index = std.math.cast(usize, try p.integer(try p.unalias(bin.rhs, null))) orelse return error.OutOfRange;
     if (index >= elements.len) return error.OutOfRange;
     return p.data(elements[index].toIndex().?).str.get(p.zir);
 }
@@ -5759,7 +5758,10 @@ pub fn unalias(p: *const Program, operand: Inst.Ref, aliases: ?*std.ArrayList(us
         if (p.tag(i) != .decl_val and p.tag(i) != .decl_ref) return ref;
         const index = p.decls.getIndex(p.data(i).str_tok.get(p.zir)) orelse return error.UnknownNamespace;
         const decl = p.decls.values()[index];
-        try p.checkDecl(decl);
+        // A section can itself depend on this alias. Only plain constants
+        // may participate, so never recurse into section resolution here.
+        if (decl.linksection_body != null) return error.UnsupportedDeclaration;
+        try p.checkAttributes(decl);
         if (decl.type_body != null) return error.UnsupportedExpression;
         ref = (try p.scalarInit(decl, null)).operand;
         // A receiver can start with an address. An address in the

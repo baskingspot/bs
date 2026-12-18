@@ -7,6 +7,30 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "target-selected optional string arrays and inferred slice aliases across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const start =
+        \\const platform = @import("builtin");
+        \\const format = platform.target.ofmt;
+        \\const count = 2;
+        \\const rows: ?[count][]const u8 = switch (format) {
+    ;
+    const end =
+        \\};
+        \\const index = 1;
+        \\const word = rows.?[index];
+        \\export fn main() usize {
+        \\    if (rows == null) return 9;
+        \\    return word.len + word[0] + rows.?[0].len;
+        \\}
+    ;
+    try tests.checkSource(&s, start ++ ".elf => .{\"a\", \"BC\"}, else => null," ++ end, "main", 69);
+    try tests.checkSource(&s, start ++ ".elf => .{\"a\", \"BC\"}, else => @compileError(\"unused\")," ++ end, "main", 69);
+    try tests.checkSource(&s, start ++ ".elf => .{\"\", \"xyz\"}, else => null," ++ end, "main", 123);
+    try tests.checkSource(&s, start ++ ".coff => .{\"a\", \"BC\"}, else => null," ++ end, "main", 9);
+}
+
 test "assignment into an undefined record initializes captured elements and snapshots string bytes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
