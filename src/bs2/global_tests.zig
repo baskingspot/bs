@@ -1375,6 +1375,55 @@ test "singleton predicates project a selected const in its own namespace across 
     try testing.expectEqual(1, s.committed.?.reused);
 }
 
+test "a copied file constant owns its callback table across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const Self = @This();
+        \\const Allocator = @import("alloc.zig");
+        \\cookie: usize,
+        \\allocator: Allocator,
+        \\var state: Self = .{ .cookie = 5, .allocator = .failing };
+        \\export fn start() usize {
+        \\    const vt = state.allocator.vtable;
+        \\    return vt.free(vt.alloc(state.cookie));
+        \\}
+    ;
+    const prefix =
+        \\const Allocator = @This();
+        \\ptr: *anyopaque,
+        \\vtable: *const VTable,
+        \\const VTable = struct { alloc: *const fn (usize) usize, free: *const fn (usize) usize };
+        \\fn add(n: usize) usize { return n + 4; }
+        \\fn triple(n: usize) usize { return n * 3; }
+        \\fn wrong() usize { return 1; }
+        \\pub const failing: Allocator = .{ .ptr = undefined, .vtable = &.{ .free = triple, .alloc =
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "alloc.zig", .bytes = prefix ++ "add } };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 27);
+    const data = s.committed.?.data;
+    const state = data.get("root.zig:state").?;
+    try testing.expectEqual(1, state.pointers.len);
+    try testing.expectEqual(16, state.pointers[0].offset);
+    try testing.expectEqual(.abs64, state.pointers[0].encoding);
+    const table = data.get(state.pointers[0].target).?;
+    try testing.expectEqual(.rodata, table.kind);
+    try testing.expectEqual(2, table.pointers.len);
+    for (table.pointers, [_][]const u8{ "alloc.zig:add", "alloc.zig:triple" }, 0..) |ptr, target, i| {
+        try testing.expectEqual(i * 8, ptr.offset);
+        try testing.expectEqual(.callback64, ptr.encoding);
+        try testing.expectEqualStrings(target, ptr.target);
+    }
+    files[1].bytes = prefix ++ "wrong } };";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[1].bytes = prefix ++ "triple } };";
+    try tests.checkFiles(&s, &files, "start", 45);
+    try testing.expectEqual(2, s.committed.?.reused);
+}
+
 test "global record edges follow edits independently of text reuse" {
     // Zig's own layout is the oracle. The initializer reverses both pointers,
     // and the backing cell is reachable only by following a relocation.

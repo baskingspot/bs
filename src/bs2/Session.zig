@@ -161,6 +161,7 @@ const Snapshot = struct {
         seen_nested: std.AutoHashMapUnmanaged(struct { usize, frontend.Zir.Inst.Index }, void) = .empty,
         checks: std.ArrayList(struct { file: *const Files.File, index: frontend.Zir.Inst.Index, enclosing: ?Files.Decl.Enclosing = null }) = .empty,
         checked: usize = 0,
+        tables: std.ArrayList(constant_data.GlobalTable) = .empty,
         assembly: module_asm.Symbols = .empty,
         needs_error_table: bool = false,
         needs_error_names: bool = false,
@@ -172,7 +173,7 @@ const Snapshot = struct {
                 if (root.enclosing != null) return error.UnsupportedDeclaration;
                 if (q.work.contains(root.symbol)) return error.DuplicateSymbol;
                 // References and unreferenced exports share the defining cell.
-                return constant_data.globals(s.arena.allocator(), q.scratch, &s.files, &s.data, .{
+                return constant_data.globals(s.arena.allocator(), q.scratch, &s.files, &s.data, &q.tables, .{
                     .decl = root,
                     .global = try p.global(root.decl, null, null),
                 });
@@ -401,6 +402,26 @@ const Snapshot = struct {
                 }
                 try queue.follow(s, &sema, &targets);
             }
+            // Global initializers own their callback queries, independently
+            // of whichever function first reached the data this revision.
+            if (queue.tables.items.len != 0) {
+                const table = queue.tables.items[queue.tables.items.len - 1];
+                if (s.data.contains(table.symbol)) {
+                    _ = queue.tables.pop();
+                    continue;
+                }
+                var evaluation = Comptime.init(session.gpa, scratch, a);
+                var sema = Sema.init(scratch, a, &s.files, table.owner, &evaluation);
+                const literal = sema.globalTable(table) catch |err| {
+                    if (err == error.MissingFile) return s.files.missing.?;
+                    try session.saveFailure(&sema, err);
+                    return err;
+                };
+                _ = queue.tables.pop();
+                try queue.follow(s, &sema, &targets);
+                try queue.table(s, table.symbol, literal, sema.queries.items);
+                continue;
+            }
             const i = queue.next(s.units.count()) orelse break;
             const key = queue.work.keys()[i];
             const work = queue.work.values()[i];
@@ -536,7 +557,7 @@ const Snapshot = struct {
                         }
                         if (str == .literal) bindings[index].kind.string.literal = slot.value_ptr.bytes[0..str.literal.len];
                     },
-                    .global => |global| try constant_data.globals(a, scratch, &s.files, &s.data, .{ .decl = binding.decl, .global = global, .sema = &sema }),
+                    .global => |global| try constant_data.globals(a, queue.scratch, &s.files, &s.data, &queue.tables, .{ .decl = binding.decl, .global = global, .sema = &sema }),
                     .data => |array| {
                         // Code depends on shape alone. Always link this revision's bytes.
                         const slot = try s.data.getOrPut(a, symbol);

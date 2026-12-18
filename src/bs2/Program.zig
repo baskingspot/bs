@@ -1618,7 +1618,7 @@ pub fn globalInit(p: *const Program, body: []const Inst.Index, resolver: anytype
                 cursor = item.end;
             } else return error.UnsupportedExpression;
         },
-        .enum_literal, .decl_literal, .field_ptr, .field_ptr_load, .error_value => {},
+        .enum_literal, .decl_literal, .field_ptr, .field_ptr_load, .error_value, .elem_type, .struct_init_ref => {},
         .decl_ref, .validate_ref_ty, .decl_val, .int, .negate, .validate_struct_init_result_ty, .validate_struct_init_ty, .struct_init_field_type, .struct_init, .struct_init_empty_result, .struct_init_empty => {},
         .validate_const, .save_err_ret_index => if (block == null) return error.UnsupportedExpression,
         .ref => {
@@ -1841,6 +1841,7 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
                 if (member.ty == .record and member.ty.record.factory != null) continue;
                 if (child.factory != null and member.ty == .layout_only) continue;
                 if (member.ty == .record_pointer and member.ty.record_pointer.optional) continue;
+                if (child.inst == .main_struct_inst and field.default_body == null and (member.ty == .record_pointer or member.ty == .context)) continue;
                 if (member.ty != .scalar or (member.ty.scalar != .integer and member.ty.scalar != .boolean)) return error.UnsupportedSignature;
             }
             continue;

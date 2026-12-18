@@ -16935,6 +16935,16 @@ fn staticRecordAddress(s: *Sema, child: *const Program.Record, writable: bool, o
     return s.dataAddress(try s.recordTable(child, literal));
 }
 
+pub fn globalTable(s: *Sema, table: constant_data.GlobalTable) !constant_data.Table {
+    const p = &s.file.program;
+    s.baseline = s.caller.decl.src_node;
+    s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(s.baseline))).?;
+    const fields = try s.arena.alloc(aggregate.InitField, table.record.fields.len);
+    const literal = try aggregate.structInitOrRef(&p.zir, table.literal, fields);
+    if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .elem_type) return error.TypeMismatch;
+    return (try s.recordTable(table.record, literal)).dependency.kind.literal_aggregate;
+}
+
 fn recordTable(s: *Sema, child: *const Program.Record, literal: aggregate.StructInit) !Binding {
     const p = &s.file.program;
     // Only literal fields can outlive this frame. Never publish a stack
