@@ -233,6 +233,7 @@ pub const Decl = struct {
             .shared_table => try name.writer.writeByte('S'),
             .target_cpu => try name.writer.writeByte('P'),
             .void_value => try name.writer.writeByte('z'),
+            .singleton => |kind| try name.writer.writeByte(if (kind == .null) 'n' else 'u'),
             .null_enum => try name.writer.writeByte('N'),
             .inline_tuple, .inline_struct, .inline_enum, .inline_union, .inline_mask, .inline_vector => unreachable,
             .enum_arg => |member| try name.writer.print("e{d}:{s}", .{ member.len, member }),

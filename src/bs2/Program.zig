@@ -2512,10 +2512,16 @@ pub const TypeValue = union(enum) {
         return wordBytes(ty.layout_int);
     }
 
+    pub fn singleton(ty: TypeValue) ?Argument.Singleton {
+        if (ty.is(.null_type)) return .null;
+        if (ty.is(.undefined_type)) return .undefined;
+        return null;
+    }
+
     // Interpreter words preserve the union tag and identity, including
     // distinct C types with identical storage. Never encode file-local refs.
     pub fn identity(ty: TypeValue) !u64 {
-        if (!ty.is(.comptime_int_type) and !ty.is(.comptime_float_type) and !ty.is(.type_type) and !ty.is(.void_type) and !ty.extendedFloat()) _ = try ty.scalar();
+        if (ty.singleton() == null and !ty.is(.comptime_int_type) and !ty.is(.comptime_float_type) and !ty.is(.type_type) and !ty.is(.void_type) and !ty.extendedFloat()) _ = try ty.scalar();
         return switch (ty) {
             .ref => |ref| @backingInt(ref),
             .small => |int| @as(u64, 1 << 32) | @as(u18, @bitCast(@backingInt(int))),
@@ -2861,6 +2867,7 @@ pub const Argument = union(enum) {
     wide_int: WideInt,
     spill: Spill,
     void_value,
+    singleton: Singleton,
     function: *const Callback,
     string: []const u8,
     options: struct { schema: []const u8, fields: []const Option },
@@ -2886,6 +2893,7 @@ pub const Argument = union(enum) {
     inferred_single: Element.Address,
     inferred_packed_pointer: PackedPointer,
 
+    pub const Singleton = enum { null, undefined };
     pub const PackedPointer = struct { carrier: Int, child: Int, offset: u16 };
     pub const RecordType = struct { record: *const Record, symbol: []const u8 };
 
@@ -3714,7 +3722,7 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
             else => error.UnsupportedSignature,
         },
         .type_of => |i| switch (args[i]) {
-            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .undef_arg, .string, .options, .inline_tuple, .inline_struct, .inline_enum, .inline_union, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function, .inferred_record => error.UnsupportedSignature,
+            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .undef_arg, .string, .options, .inline_tuple, .inline_struct, .inline_enum, .inline_union, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .singleton, .function, .inferred_record => error.UnsupportedSignature,
             else => sig.scalarParameter(i),
         },
         .peers => |query| blk: {
@@ -3888,6 +3896,15 @@ pub const Signature = struct {
                 break :blk true;
             },
             .any_type, .slice, .array, .pointer, .prototype, .callback, .options, .enum_decl, .type_call, .reify_int => false,
+        };
+    }
+
+    pub fn singleton(sig: *const Signature, ty: generic.Type) ?Argument.Singleton {
+        return switch (ty) {
+            .ref => |ref| (TypeValue{ .ref = ref }).singleton(),
+            .parameter => |i| if (sig.instance[i] == .type_arg) sig.instance[i].type_arg.singleton() else null,
+            .type_of => |i| if (sig.instance[i] == .singleton) sig.instance[i].singleton else null,
+            else => null,
         };
     }
 
@@ -4190,6 +4207,10 @@ pub const Signature = struct {
         }
         if (arg == .function) {
             if (param.ty != .any_type and !(param.is_comptime and param.ty == .prototype)) return error.UnsupportedSignature;
+            return;
+        }
+        if (arg == .singleton) {
+            if (param.ty != .any_type and sig.singleton(param.ty) != arg.singleton) return error.UnsupportedSignature;
             return;
         }
         if (arg == .void_value) {
@@ -4582,7 +4603,7 @@ pub const Signature = struct {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
             .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record => true,
-            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_enum, .inline_union, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function => false,
+            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_enum, .inline_union, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
         };
     }
 

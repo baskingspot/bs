@@ -86,6 +86,38 @@ test "global field constructors check the specialized parameter and replay the r
     try testing.expectEqual(39, s.committed.?.data.get("root.zig:state").?.bytes[8]);
 }
 
+test "singleton arguments retain their types across peer resolution and specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn classify(comptime T: type, a: T, b: T) u8 {
+        \\    if (@TypeOf(a) != @TypeOf(b)) return 9;
+        \\    switch (@typeInfo(@TypeOf(b))) {
+        \\        .null => return 1,
+        \\        .undefined => return 2,
+        \\        else => return 3,
+        \\    }
+        \\}
+        \\fn pair(a: anytype, b: anytype) u8 {
+        \\    return classify(@TypeOf(a, b), a, b);
+        \\}
+        \\export fn start() u8 {
+        \\    const none: ?u32 = null;
+        \\    const unknown: ?u32 = undefined;
+        \\    if (@TypeOf(unknown, null) != ?u32) return 8;
+        \\    if (@TypeOf(none, null) != ?u32) return 4;
+        \\    if (@TypeOf(undefined, none) != ?u32) return 5;
+        \\    if (@TypeOf(null, undefined) != @TypeOf(null)) return 6;
+        \\    if (@TypeOf(undefined, @as(u16, 1)) != u16) return 7;
+        \\    return
+    ;
+    const good = prefix ++ " pair(null, null) * 10 + pair(undefined, undefined) + pair(undefined, null); }";
+    try tests.checkSource(&s, good, "start", 13);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ " classify(@TypeOf(null), null, none); }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ " classify(@TypeOf(undefined), null, undefined); }", "start"));
+    try tests.checkSource(&s, good, "start", 13);
+}
+
 test "imported extern factories lay out lexical types again after edits on either side" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

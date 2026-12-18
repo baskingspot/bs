@@ -571,6 +571,7 @@ const Local = union(enum) {
     type_id: ir.Ref,
     void_value,
     null_value,
+    undefined_value,
     optional_noreturn,
     function: Callback,
     function_ref: Inst.Ref,
@@ -2100,7 +2101,7 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
     // Vector arguments contain only immutable numbers, including spill limbs.
     // The enclosing specialization outlives this nested evaluation.
     if (local == .wide_int or local == .spill or local == .extended_float or local == .vector_arg) return local;
-    if (local == .void_value or local == .null_value or local == .optional_noreturn or local == .function or local == .options or local == .optional_bytes or local == .optional_literal or local == .float_literal or local == .target_cpu) return local;
+    if (local == .void_value or local == .null_value or local == .undefined_value or local == .optional_noreturn or local == .function or local == .options or local == .optional_bytes or local == .optional_literal or local == .float_literal or local == .target_cpu) return local;
     if (local == .pointer_info or local == .array_info or local == .optional_info or local == .pointer_attrs or local == .pointer_size or local == .pointer_alignment or local == .sentinel_ptr) return local;
     if (local == .type_value or local == .enum_type or local == .union_type or local == .enum_literal or local == .info_type or local == .type_info or local == .numeric_info or local == .vector_info or local == .signedness or (local == .integer and local.integer == .literal)) return local;
     if (local == .tuple) {
@@ -3458,6 +3459,15 @@ fn bindKnown(s: *Sema, local: *Local, words: []const u64) !void {
     local.* = .typed(ty, ref);
 }
 
+fn singletonValue(kind: Program.Argument.Singleton) Local {
+    return if (kind == .null) .null_value else .undefined_value;
+}
+
+fn checkSingleton(kind: Program.Argument.Singleton, value: Local) !void {
+    if (value == .undefined_value) return;
+    if (kind != .null or value != .null_value) return error.TypeMismatch;
+}
+
 fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signature) !void {
     var voids = sig.void_params.iterator(.{});
     while (voids.next()) |index| try s.locals.put(s.arena, params[index].toRef(), .void_value);
@@ -3479,6 +3489,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             },
             .enum_arg => |name| try s.parameterEnum(params[index], name),
             .null_enum => try s.parameterEnum(params[index], null),
+            .singleton => |kind| singletonValue(kind),
             .type_arg => |ty| .{ .type_value = ty },
             .record_type => |ty| .{ .record_type = ty },
             .literal => |n| .{ .integer = .{ .literal = n } },
@@ -6701,6 +6712,7 @@ fn bindLocal(s: *Sema, ref: Inst.Ref) !void {
 // findLocal, just as a load of an unassigned variable goes through loadVariable.
 fn bindingValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!Local {
     errdefer s.expressionFailure(s.file, s.baseline, ref);
+    if (ref == .undef) return .undefined_value;
     if (try s.undefinedValue(ref, depth)) |value| return value;
     if (ref.toIndex()) |i| if (Extrema.read(&s.file.program, i)) |op| {
         if (try s.findLocal(ref)) |local| return local;
@@ -11388,9 +11400,9 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (try s.optionalAggregateValue(binding, cast.operand, null)) |value| return value;
             if (binding != .type_value) return error.TypeMismatch;
             const target = binding.type_value;
-            if (target.is(.null_type)) {
-                if (try s.infer(cast.operand, depth + 1, null) != .null_value) return error.TypeMismatch;
-                return .null_value;
+            if (target.singleton()) |kind| {
+                try checkSingleton(kind, try s.bindingValue(cast.operand, depth + 1));
+                return singletonValue(kind);
             }
             if (target.is(.comptime_float_type)) return .{ .float_literal = try s.constantFloat(try s.infer(cast.operand, depth + 1, null), f128, false) };
             if (target.extendedFloat()) {
@@ -24559,13 +24571,9 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
     var optional_peer = false;
     var payload: ?Program.Payload = null;
     var has_null = false;
+    var singletons: usize = 0;
     var type_peer = false;
     for (args, 0..) |arg, index| {
-        if (args.len > 1 and arg == .null_value) {
-            if (type_peer) return error.UnsupportedSignature;
-            has_null = true;
-            continue;
-        }
         // Only inspect a bare outer argument's shape. Its runtime operands
         // belong to another frame and cannot enter comptime evaluation.
         if (args.len == 1) if (s.outer) |outer| if (outer.locals.get(arg)) |value| {
@@ -24608,9 +24616,14 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
         };
         const shape = s.optionalBinding(arg) orelse if (s.outer) |outer| outer.optionalBinding(arg) else null;
         const inferred = if (shape == null) loaded_error orelse try s.queryOperand(arg) else null;
-        if (shape != null or inferred.? == .optional or inferred.? == .optional_noreturn) {
+        const optional: ?Program.Payload = shape orelse switch (inferred.?) {
+            .optional => |v| v.ty,
+            .optional_noreturn => .never,
+            .undef => |ty| if (ty == .optional) ty.optional else null,
+            else => null,
+        };
+        if (optional) |child| {
             if (enum_peer != null or optional_peer or error_peers.sets.items.len != 0 or type_peer) return error.TypeMismatch;
-            const child: Program.Payload = shape orelse if (inferred.? == .optional_noreturn) .never else inferred.?.optional.ty;
             if (payload) |prev| if (!std.meta.eql(prev, child)) return error.TypeMismatch;
             payload = child;
             if (args.len == 1) break;
@@ -24618,6 +24631,12 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             continue;
         }
         const local = inferred.?;
+        if (local == .null_value or local == .undefined_value) {
+            if (type_peer and local == .null_value) return error.UnsupportedSignature;
+            has_null = has_null or local == .null_value;
+            singletons += 1;
+            continue;
+        }
         if (index == 0 and local == .pointer and args.len > 1) {
             var peer = local.pointer;
             for (args[1..]) |other| {
@@ -24681,7 +24700,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             return .{ .function_type = ty };
         }
         const is_type = local == .function_type or local == .type_value or local == .error_set or local == .error_union_type or local == .optional_error_type or local == .nominal_type or local == .enum_type;
-        if (index == 0) type_peer = is_type;
+        if (index == singletons and !has_null) type_peer = is_type;
         if (type_peer != is_type) return error.TypeMismatch;
         if (type_peer) continue;
         if (args.len == 1 and local == .packed_words and local.packed_words.ty == .integer) {
@@ -24772,6 +24791,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
         slot.* = .{ .type_value = try scalarTypeValue(child) };
         return .{ .error_union_type = .{ .set = .{ .explicit = set }, .payload = slot } };
     }
+    if (singletons == args.len) return .{ .type_value = .{ .ref = if (has_null) .null_type else .undefined_type } };
     if (payload) |child| {
         if (args.len > 1 and !std.meta.eql(child.scalar(), (try peers.result()).?)) return error.TypeMismatch;
         return .{ .type_value = .{ .optional = child } };
@@ -24856,6 +24876,7 @@ fn localShape(s: *Sema, local: Local) !?Local {
         return shape;
     }
     if (local == .null_value) return .{ .type_value = .{ .ref = .null_type } };
+    if (local == .undefined_value) return .{ .type_value = .{ .ref = .undefined_type } };
     if (local.typeCell()) |cell| return .{ .type_value = .{ .single_pointer = .{ .child = .type_value, .writable = cell.writable, .is_volatile = false, .optional = false, .alignment = null } } };
     if (local == .optional_error) return .{ .optional_error_type = .{ .members = local.optional_error.names.names.keys() } };
     if (local == .optional_identity) return .{ .optional_error_type = .all };
@@ -27338,7 +27359,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         if (spec) |g| {
             const param = g.params[index];
             const undef_type = if (op.value == null) sig.nonScalarComptime(callee, param) else null;
-            instance[index] = if (op.value != null and param.ty != .any_type) blk: {
+            instance[index] = if (sig.singleton(param.ty)) |kind| blk: {
+                try checkSingleton(kind, if (op.value) |v| v.* else try s.bindingValue(arg, depth + 1));
+                break :blk .{ .singleton = kind };
+            } else if (op.value != null and param.ty != .any_type) blk: {
                 const value = op.value.?.*;
                 if (sig.typeArgument(param)) {
                     if (value != .type_value) return error.TypeMismatch;
@@ -27452,6 +27476,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     return err;
                 };
             } else if (param.ty == .any_type) blk: {
+                if (op.value == null and arg == .undef) break :blk .{ .singleton = .undefined };
                 if (param.is_comptime and op.value == null) {
                     if (arg.toIndex()) |idx| if (p.tag(idx) == .str) {
                         break :blk .{ .string = try s.symbols.dupe(u8, p.data(idx).str.get(p.zir)) };
@@ -27482,6 +27507,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     .spill => |x| .{ .spill = .{ .ty = null, .number = try x.clone(s.symbols) } },
                 };
                 if (value == .void_value) break :blk .void_value;
+                if (value == .null_value) break :blk .{ .singleton = .null };
+                if (value == .undefined_value) break :blk .{ .singleton = .undefined };
                 if (value == .type_value) break :blk .{ .type_arg = value.type_value };
                 if (param.is_comptime and value != .tuple) return error.UnsupportedSignature;
                 if (value == .enum_value) {
@@ -30808,6 +30835,8 @@ fn typeId(local: Local) !std.lang.TypeId {
     if (ty == .pointer or ty == .array_pointer) return .pointer;
     if (ty.is(.type_type)) return .type;
     if (ty.is(.void_type)) return .void;
+    if (ty.is(.null_type)) return .null;
+    if (ty.is(.undefined_type)) return .undefined;
     if (ty.is(.noreturn_type)) return .noreturn;
     if (ty.is(.comptime_int_type)) return .comptime_int;
     if (ty.is(.comptime_float_type)) return .comptime_float;
