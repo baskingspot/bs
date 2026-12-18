@@ -322,6 +322,22 @@ test "optional locals keep presence separate from payload writes" {
     , "start", error.ReachedUnreachable);
 }
 
+test "comptime assignment makes an optional integer payload writable" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    comptime {
+        \\        var x: ?i32 = null;
+        \\        x = 2;
+        \\        x.? *= 10;
+        \\        if (x.? != 20) @compileError("wrong payload");
+        \\    }
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
 test "inline iterations share the comptime optional but snapshot each load" {
     var s = Session.init(gpa);
     defer s.deinit();

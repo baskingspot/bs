@@ -251,12 +251,8 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
             const alloc = ref.toIndexAllowNone() orelse continue;
             switch (tags[@backingInt(alloc)]) {
                 .ref => try result.put(arena, data[@backingInt(alloc)].un_tok.operand, .explicit),
-                .alloc_mut, .resolve_inferred_alloc, .make_ptr_const => try result.put(arena, ref, .explicit),
+                .alloc_mut, .alloc_comptime_mut, .resolve_inferred_alloc, .make_ptr_const => try result.put(arena, ref, .explicit),
                 .extended => if (data[@backingInt(alloc)].extended.opcode == .alloc) try result.put(arena, ref, .explicit),
-                // AstGen also forms a payload pointer for `x.? = value`.
-                // That write stays in the evaluator's shared cell.
-                .alloc_comptime_mut => if (tag != .optional_payload_safe_ptr and tag != .optional_payload_unsafe_ptr)
-                    try result.put(arena, ref, .explicit),
                 .field_ptr => {
                     // A nested field borrows the root allocation too.
                     var parent = alloc;

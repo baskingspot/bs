@@ -2303,7 +2303,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                         try s.assignComptimeRecord(record, store.rhs);
                         continue;
                     },
-                    .comptime_integer, .comptime_strings, .comptime_optional, .comptime_address, .union_slot, .packed_ptr, .pointer, .cursor => {},
+                    .comptime_integer, .comptime_strings, .comptime_optional, .comptime_address, .optional_slot, .union_slot, .packed_ptr, .pointer, .cursor => {},
                     else => return error.TypeMismatch,
                 };
                 try s.assign(store, null);
@@ -4937,8 +4937,10 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                         try s.locals.put(s.arena, ref, .{ .comptime_slice = .{ .value = cell, .runtime_depth = s.runtime_depth } });
                         continue;
                     }
-                    if (addressed_comptime) _ = Program.intType(target) catch return unsupported;
+                    // A payload write takes an address even for ?comptime_int,
+                    // whose shared cell needs no scalar storage.
                     if (try s.bindComptimeOptional(target, init_store)) continue;
+                    if (addressed_comptime) _ = Program.intType(target) catch return unsupported;
                     break :blk try s.inlineVariable(ptr, init_store.rhs);
                 },
                 .alloc_mut => blk: {
