@@ -25,6 +25,46 @@ pub const Passing = enum {
     writable,
     volatile_read_only,
     volatile_writable,
+    zero_read_only,
+    zero_writable,
+    zero_many,
+    zero_mutable_many,
+    zero_slice,
+    zero_mutable_slice,
+
+    pub fn allowZero(self: Passing) bool {
+        return switch (self) {
+            .zero_read_only, .zero_writable, .zero_many, .zero_mutable_many, .zero_slice, .zero_mutable_slice => true,
+            else => false,
+        };
+    }
+
+    pub fn acceptsZero(self: Passing) bool {
+        return self.isC() or self.allowZero();
+    }
+
+    pub fn addressPeer(x: Passing, y: Passing) !Passing {
+        if (x.isSingle() != y.isSingle() or x.isC() != y.isC()) return error.TypeMismatch;
+        if (x.isC()) return if (x == y) x else .c;
+        const mode: Passing = if (x.isSingle())
+            .forSingle(x.writableSingle() and y.writableSingle(), x.isVolatile() or y.isVolatile())
+        else
+            .forMany(!x.isMutableMany() or !y.isMutableMany(), x.terminated() and y.terminated());
+        return mode.qualified(x.allowZero() or y.allowZero());
+    }
+
+    pub fn qualified(self: Passing, allow_zero: bool) !Passing {
+        if (!allow_zero or self.isC()) return self;
+        return switch (self) {
+            .read_only => .zero_read_only,
+            .writable => .zero_writable,
+            .many => .zero_many,
+            .mutable_many => .zero_mutable_many,
+            .slice => .zero_slice,
+            .mutable_slice => .zero_mutable_slice,
+            else => error.UnsupportedSignature,
+        };
+    }
 
     pub fn forSingle(writable: bool, is_volatile: bool) Passing {
         if (is_volatile) return if (writable) .volatile_writable else .volatile_read_only;
@@ -36,11 +76,11 @@ pub const Passing = enum {
     }
 
     pub fn isSingle(self: Passing) bool {
-        return self == .writable or self == .read_only or self.isVolatile();
+        return self.writableSingle() or self == .read_only or self == .zero_read_only or self.isVolatile();
     }
 
     pub fn writableSingle(self: Passing) bool {
-        return self == .writable or self == .volatile_writable;
+        return self == .writable or self == .volatile_writable or self == .zero_writable;
     }
 
     pub fn words(self: Passing) usize {
@@ -56,11 +96,11 @@ pub const Passing = enum {
     }
 
     pub fn isSlice(self: Passing) bool {
-        return self == .slice or self == .slice_z or self == .slice_string or self.isMutableSlice();
+        return self == .slice or self == .zero_slice or self == .slice_z or self == .slice_string or self.isMutableSlice();
     }
 
     pub fn isMutableSlice(self: Passing) bool {
-        return self == .mutable_slice or self == .mutable_slice_z;
+        return self == .mutable_slice or self == .zero_mutable_slice or self == .mutable_slice_z;
     }
 
     pub fn terminated(self: Passing) bool {
@@ -68,11 +108,11 @@ pub const Passing = enum {
     }
 
     pub fn isMany(self: Passing) bool {
-        return self == .many or self == .many_z or self == .c or self.isMutableMany();
+        return self == .many or self == .zero_many or self == .many_z or self == .c or self.isMutableMany();
     }
 
     pub fn isMutableMany(self: Passing) bool {
-        return self == .mutable_many or self == .mutable_many_z or self == .mutable_c;
+        return self == .mutable_many or self == .zero_mutable_many or self == .mutable_many_z or self == .mutable_c;
     }
 
     pub fn isC(self: Passing) bool {
@@ -111,30 +151,62 @@ pub const Info = struct {
     pub fn init(child: Int, size: Size, attrs: Attributes) !Info {
         if (size == .one or attrs.is_volatile) return error.UnsupportedSignature;
         if (child.bits() != 8 and child.bits() != 16 and child.bits() != 32 and child.bits() != 64) return error.UnsupportedSignature;
-        if (attrs.allow_zero and size != .c) return error.UnsupportedSignature;
         var resolved = attrs;
-        resolved.allow_zero = size == .c;
+        resolved.allow_zero = attrs.allow_zero or size == .c;
         return .{ .child = child, .size = size, .attrs = resolved, .terminated = false };
     }
 
     pub fn fromPassing(child: Int, mode: Passing, explicit: ?std.mem.Alignment) !Info {
         if (mode == .slice_string or (!mode.isSlice() and !mode.isMany())) return error.UnsupportedSignature;
         const size: Size = if (mode.isSlice()) .slice else if (mode.isC()) .c else .many;
-        var info = try init(child, size, .{ .is_const = !mode.isMutableSlice() and !mode.isMutableMany(), .is_volatile = false, .allow_zero = mode.isC(), .alignment = explicit });
+        var info = try init(child, size, .{ .is_const = !mode.isMutableSlice() and !mode.isMutableMany(), .is_volatile = false, .allow_zero = mode.allowZero(), .alignment = explicit });
         info.terminated = mode.terminated();
         return info;
     }
 
     pub fn passing(info: Info) Passing {
         if (info.size == .c) return if (info.attrs.is_const) .c else .mutable_c;
-        if (info.size == .slice) return .forSlice(info.attrs.is_const, info.terminated);
-        return .forMany(info.attrs.is_const, info.terminated);
+        const mode = if (info.size == .slice) Passing.forSlice(info.attrs.is_const, info.terminated) else Passing.forMany(info.attrs.is_const, info.terminated);
+        return mode.qualified(info.attrs.allow_zero) catch unreachable;
     }
 
     pub fn alignment(info: Info) usize {
         return if (info.attrs.alignment) |a| a.toByteUnits() else info.child.bits() / 8;
     }
 };
+
+/// A runtime index proves only the stride. A known positive offset also
+/// rules out address zero for valid, non-wrapping pointer arithmetic.
+pub const Offset = struct {
+    alignment: ?std.mem.Alignment,
+    allow_zero: bool,
+
+    pub fn at(base: Offset, stride: u32, index: ?Int.Literal) Offset {
+        if (index == 0 or stride == 0) return base;
+        return .{
+            .alignment = if (base.alignment) |a| @fromBackingInt(@intCast(@min(@backingInt(a), @ctz(index orelse 1) + @ctz(stride)))) else null,
+            .allow_zero = base.allow_zero and index == null,
+        };
+    }
+};
+
+test "address peers preserve zero and const independently of order" {
+    try testing.expectEqual(Passing.zero_read_only, try Passing.read_only.addressPeer(.zero_writable));
+    try testing.expectEqual(Passing.zero_read_only, try Passing.zero_writable.addressPeer(.read_only));
+    try testing.expectEqual(Passing.zero_many, try Passing.zero_mutable_many.addressPeer(.many_z));
+    try testing.expectError(error.TypeMismatch, Passing.zero_writable.addressPeer(.zero_many));
+}
+
+test "offset proofs match Zig element pointer types" {
+    const p: [*]allowzero align(16) u32 = @ptrFromInt(0);
+    var i: usize = 0;
+    _ = &i;
+    const base: Offset = .{ .alignment = .@"16", .allow_zero = true };
+    inline for (.{ @TypeOf(&p[0]), @TypeOf(&p[1]), @TypeOf(&p[2]), @TypeOf(&p[i]) }, .{ 0, 1, 2, null }) |T, index| {
+        const attrs = @typeInfo(T).pointer.attrs;
+        try testing.expectEqualDeep(Offset{ .alignment = .fromByteUnits(attrs.@"align".?), .allow_zero = attrs.@"allowzero" }, base.at(4, index));
+    }
+}
 
 test "only empty array views hide all writable storage" {
     try testing.expect(Passing.mutable_slice.emptyView(true, 0, 7));

@@ -234,6 +234,26 @@ test "optional results preserve imported nested enum identity through a static c
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "mutable optional enums preserve nominal identity and present zero" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const A = enum(u8) { zero, answer = 42 };
+        \\const B = enum(u8) { answer = 42 };
+        \\export fn start() u8 {
+        \\    var x: ?A = undefined;
+        \\    x = .zero;
+        \\    if (x.? != A.zero) return 1;
+        \\    x = null;
+        \\    if (x != null) return 2;
+        \\    x =
+    ;
+    const end = "; return @backingInt(x.?); }";
+    try tests.checkSource(&s, source ++ ".answer" ++ end, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "B.answer" ++ end, "start"));
+    try testing.expectError(error.MissingMember, s.begin(source ++ ".missing" ++ end, "start"));
+}
+
 test "optional enum returns reject another declaration with the same tags" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -245,6 +265,14 @@ test "optional enum returns reject another declaration with the same tags" {
     ;
     try tests.checkSource(&s, source ++ "fn forward() ?A { return pick(); }", "start", 42);
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "fn forward() ?B { return pick(); }", "start"));
+    const fallible =
+        \\const A = enum(u8) { ok = 42 };
+        \\const B = enum(u8) { ok = 42 };
+        \\fn pick() !?A { return .ok; }
+        \\export fn start() u8 { const x = forward() catch return 1; return @backingInt(x.?); }
+    ;
+    try tests.checkSource(&s, fallible ++ "fn forward() !?A { return pick(); }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(fallible ++ "fn forward() !?B { return pick(); }", "start"));
 }
 
 test "enum method @This() follows the declaring enum across same-width tag edits" {

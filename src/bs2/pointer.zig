@@ -12,6 +12,7 @@ const Program = @import("Program.zig");
 
 pub const Attributes = metadata.Attributes;
 pub const Info = metadata.Info;
+pub const Offset = metadata.Offset;
 pub const Passing = metadata.Passing;
 pub const Size = metadata.Size;
 
@@ -43,10 +44,21 @@ pub const Aligned = struct {
     child: Inst.Ref,
     size: Size,
     is_const: bool,
+    allow_zero: bool,
     alignment: Inst.Ref,
 
+    pub fn passing(ty: Aligned) Passing {
+        const mode: Passing = switch (ty.size) {
+            .one => .forSingle(!ty.is_const, false),
+            .slice => .forSlice(ty.is_const, false),
+            .many => .forMany(ty.is_const, false),
+            .c => if (ty.is_const) .c else .mutable_c,
+        };
+        return mode.qualified(ty.allow_zero) catch unreachable;
+    }
+
     pub fn resolve(ty: Aligned, child: Int, alignment: std.mem.Alignment) !Info {
-        return Info.init(child, ty.size, .{ .is_const = ty.is_const, .is_volatile = false, .allow_zero = ty.size == .c, .alignment = alignment });
+        return Info.init(child, ty.size, .{ .is_const = ty.is_const, .is_volatile = false, .allow_zero = ty.allow_zero, .alignment = alignment });
     }
 };
 
@@ -54,12 +66,14 @@ pub fn aligned(zir: *const Zir, ty: @FieldType(Inst.Data, "ptr_type")) !Aligned 
     var flags = ty.flags;
     flags.is_mutable = false;
     flags.has_align = false;
+    flags.is_allowzero = false;
     if (!ty.flags.has_align or @as(u8, @bitCast(flags)) != 0) return error.UnsupportedExpression;
     const extra = zir.extraData(Inst.PtrType, ty.payload_index);
     return .{
         .child = extra.data.elem_type,
         .size = ty.size,
         .is_const = !ty.flags.is_mutable,
+        .allow_zero = ty.flags.is_allowzero,
         .alignment = zir.refSlice(extra.end, 1)[0],
     };
 }
@@ -115,6 +129,7 @@ pub fn decode(zir: *const Zir, ref: Inst.Ref) !?Type {
     var flags = ptr.flags;
     flags.is_mutable = false;
     if (ptr.size == .one) flags.is_volatile = false;
+    flags.is_allowzero = false;
     if (@as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
     const info = zir.extraData(Inst.PtrType, ptr.payload_index);
     if (ptr.flags.is_volatile) _ = try Program.intType(info.data.elem_type);
@@ -124,7 +139,7 @@ pub fn decode(zir: *const Zir, ref: Inst.Ref) !?Type {
         .many => .forMany(!ptr.flags.is_mutable, false),
         .slice => .forSlice(!ptr.flags.is_mutable, false),
     };
-    return .{ .passing = passing, .elem = info.data.elem_type };
+    return .{ .passing = try passing.qualified(ptr.flags.is_allowzero), .elem = info.data.elem_type };
 }
 
 pub const Addresses = std.AutoHashMapUnmanaged(Inst.Ref, void);

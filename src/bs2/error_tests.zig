@@ -117,6 +117,69 @@ test "errorFromInt rejects zero and unassigned codes" {
     }
 }
 
+test "moving the optional inside the error union preserves null, zero and error identity across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn choose(n: u8) ?E!u32 {
+        \\    if (n == 0) return null;
+        \\    if (n == 1) return error.Z;
+        \\    return n - 2;
+        \\}
+        \\fn read(n: u8) error{ Bad, Extra, Z }!?u32 {
+        \\    const x = choose(n);
+        \\    if (x == null) return null;
+        \\    const v = try x.?;
+        \\    return v;
+        \\}
+        \\fn identity(e: anyerror) anyerror { return e; }
+        \\fn check(n: u8) u8 {
+        \\    const value = read(n) catch |err| return if (identity(err) == error.Z) 17 else 9;
+        \\    if (value == null) return 31;
+        \\    return @intCast(value.? + 42);
+        \\}
+        \\export fn start() u8 { return check(
+    ;
+    const set = "const E = error{ Z, Bad };";
+    inline for (.{ "0", "1", "2", "5", "1" }, .{ 31, 17, 42, 45, 17 }, 0..) |arg, expected, i| {
+        const files = &[_]Session.Source{.{ .path = "root.zig", .bytes = set ++ source ++ arg ++ "); }" }};
+        const image = try s.compileFiles(files, "start");
+        defer gpa.free(image);
+        try tests.checkImage(files, "start", expected, image);
+        if (i != 0) try testing.expectEqual(4, s.committed.?.reused);
+        if (tests.native) try tests.execute(image, .{ .exited = expected });
+    }
+    // Removing Bad changes Z's private status without changing the producer body.
+    try tests.checkSource(&s, "const E = error{ Z };" ++ source ++ "1); }", "start", 17);
+    try testing.expectEqual(3, s.committed.?.reused);
+    try testing.expectError(error.TypeMismatch, s.compile("const E = error{ Bad };" ++ source ++ "1); }", "start"));
+    try tests.checkSource(&s, set ++ source ++ "1); }", "start", 17);
+}
+
+test "try unwraps the optional before propagating the error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const E = error{ Bad, Other };
+        \\fn choose(n: u8) ?E!u32 {
+        \\    if (n == 0) return null;
+        \\    if (n == 1) return error.Other;
+        \\    return @as(E!u32, n - 2);
+        \\}
+        \\fn read(n: u8) error{ Bad, Other, Extra }!u32 {
+        \\    const x = try choose(n).?;
+        \\    return x + 42;
+        \\}
+        \\export fn start() u8 {
+        \\    const x = read(
+    ;
+    const tail = ") catch |err| return if (err == error.Other) 17 else 9; return @intCast(x); }";
+    try tests.checkSource(&s, source ++ "5" ++ tail, "start", 45);
+    try tests.checkSource(&s, source ++ "2" ++ tail, "start", 42);
+    try tests.checkSource(&s, source ++ "1" ++ tail, "start", 17);
+    try tests.checkSource(&s, source ++ "0" ++ tail, "start", error.ReachedUnreachable);
+}
+
 test "optional errors preserve null and names across private calls" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -263,6 +326,65 @@ test "typed error union locals use the same nonzero error number across function
     ;
     try tests.checkSource(&s, body ++ tail, "start", 42);
     try tests.checkSource(&s, body ++ "if (@intFromError(error.New) == 0) return 3;" ++ tail, "start", 42);
+}
+
+test "typed error locals compare names across private calls and union status changes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const E = error{ Z, A, SkipZigTest };
+        \\fn identity(x: anyerror) anyerror { return x; }
+        \\fn check(x: E) u8 {
+        \\    var closed: E = x;
+        \\    var open: anyerror = identity(closed);
+        \\    var result: anyerror!u32 = error.A;
+        \\    if (@TypeOf(closed) != E or @TypeOf(open) != anyerror) return 1;
+        \\    if (open == result or result == closed) return 2;
+        \\    result = error.Z;
+        \\    if (result != open or closed != result) return 3;
+        \\    closed = error.SkipZigTest;
+        \\    open = closed;
+        \\    if (open != error.SkipZigTest or closed == result) return 4;
+        \\    result = 0;
+        \\    if (result == open or closed == result) return 5;
+        \\    return switch (closed) { error.SkipZigTest => 42, else => 6 };
+        \\}
+        \\export fn start() u8 { if (check(error.Z) != 42) return 7; return comptime check(error.Z); }
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    const prefix = "export fn start() u8 { var x: error{A} = error.A; ";
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "x = error.B; return 0; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "x = error{A,B}.A; return 0; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "x = null; return 0; }", "start"));
+    try tests.checkSource(&s,
+        \\fn same(x: anyerror, y: error{Z,A}!u8) bool { return x == y; }
+        \\export fn start() u8 {
+        \\    if (same(error.Z, 0) or same(error.Z, error.A)) return 1;
+        \\    if (!same(error.Z, error.Z)) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "a bare anyerror call becomes a failure only in its enclosing union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(first: bool) anyerror { if (first) return error.Z; return error.A; }
+        \\fn wrap(first: bool, n: *u8) anyerror!u32 {
+        \\    errdefer n.* += 1;
+        \\    return pick(first);
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 40;
+        \\    if (wrap(false, &n)) |_| return 1 else |e| if (e != error.A) return 2;
+        \\    if (wrap(true, &n)) |_| return 3 else |e| if (e != error.Z) return 4;
+        \\    return n;
+        \\}
+    , "start", 42);
+    const fail = "fn fail() anyerror { return error.A; } ";
+    try testing.expectError(error.TypeMismatch, s.begin(fail ++ "export fn start() u8 { _ = fail(); return 0; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(fail ++ "fn wrap() error{A}!void { return fail(); } export fn start() u8 { wrap() catch return 1; return 0; }", "start"));
 }
 
 test "errorCast preserves packed payloads and remaps only active errors" {
@@ -3500,11 +3622,38 @@ test "fallible floats preserve payload bits through try and catch" {
     , "start", 83);
 }
 
+test "fallible optionals distinguish failure, null and present values across calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn get(mode: u8) !?u13 {
+        \\    if (mode == 0) return error.Bad;
+        \\    if (mode == 1) return null;
+        \\    return 0;
+        \\}
+        \\fn wide() error{Bad}!?u64 { return 0x8000000000000001; }
+        \\fn ptr(p: *u8) !?*const u8 { return p; }
+        \\export fn start() u8 {
+        \\    var n: u8 = 42;
+        \\    const p = ptr(&n) catch return 3;
+        \\    const w = wide() catch return 4;
+        \\    if (w.? != 0x8000000000000001) return 5;
+        \\    const opt = get(
+    ;
+    const end = ") catch return 11; if (opt == null) return 17; if (opt.? != 0) return 6; return p.?.*; }";
+    try tests.checkSource(&s, source ++ "0" ++ end, "start", 11);
+    try tests.checkSource(&s, source ++ "1" ++ end, "start", 17);
+    try tests.checkSource(&s, source ++ "2" ++ end, "start", 42);
+    const main = "export fn start() u8 { const p = get() catch return 1; return p.?.*; }";
+    try testing.expectError(error.UnsupportedBody, s.begin("fn pass(p: *u8) !?*u8 { return p; } fn get() !?*u8 { var x: u8 = 1; return pass(&x); }" ++ main, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("fn read() !?*const u8 { return null; } fn get() !?*u8 { return read(); }" ++ main, "start"));
+}
+
 test "private payloads reject unsupported signatures and dropped results" {
     var s = Session.init(gpa);
     defer s.deinit();
     const caller = "test { const n = try get(); _ = n; }";
-    try testing.expectError(error.UnsupportedSignature, compile(&s, "fn get() !?u8 { return 1; }" ++ caller));
+    try testing.expectError(error.UnsupportedSignature, compile(&s, "fn get() !??u8 { return null; }" ++ caller));
     try testing.expectError(error.UnsupportedSignature, compile(&s, "const E = u8; fn get() E!u8 { return 1; }" ++ caller));
     try testing.expectError(error.UnsupportedSignature, s.compile("export fn start() !u8 { return 1; }", "start"));
     const helper = "fn get() !u8 { return 1; }";

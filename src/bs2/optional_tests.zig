@@ -446,7 +446,7 @@ test "optional pointer coercion rejects incompatible children, lost const and es
     const head = "fn read(p: ?*u32) u8 { return @intFromBool(p == null); } export fn start() u8 { ";
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "var p: ?*i32 = null; _ = &p; return read(p); }", "start"));
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "var p: ?*const u32 = null; _ = &p; return read(p); }", "start"));
-    try testing.expectError(error.UnsupportedSignature, s.begin(head ++ "var p: ?*allowzero u32 = null; _ = &p; return read(p); }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "var p: ?*allowzero u32 = null; _ = &p; return read(p); }", "start"));
     try testing.expectError(error.UnsupportedBody, s.begin(
         \\fn pass(p: ?*u8) ?*u8 { return p; }
         \\fn leak() ?*u8 { var n: u8 = 1; return pass(&n); }

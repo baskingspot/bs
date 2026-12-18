@@ -551,6 +551,160 @@ test "scalar integer addresses retain the pointer type and check alignment befor
     }
 }
 
+test "generic specializations distinguish volatile and allowzero pointer types" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn score(comptime T: type, n: u8) u8 {
+        \\    if (T == *allowzero u8) return n + 6;
+        \\    if (T == *volatile u8) return n + 9;
+        \\    if (T == *allowzero [2]u8) return n + 12;
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    return score(*u8, 1) + score(*allowzero u8, 2) + score(*volatile u8, 3) +
+        \\        score(*[2]u8, 4) + score(*allowzero [2]u8, 5);
+        \\}
+    , "start", 42);
+}
+
+test "allowzero and explicit alignment survive calls and indexed borrows" {
+    const source =
+        \\fn view(p: [*]align(16) allowzero u32, n: usize) []align(16) allowzero u32 { return p[0..n]; }
+        \\fn pass(p: *align(8) u32) *align(8) u32 { return p; }
+        \\fn present(p: ?[*]allowzero u32) bool { return p != null; }
+        \\fn read(a: []align(16) allowzero u32, i: usize) usize {
+        \\    if (@TypeOf(&a[0]) != *align(16) allowzero u32) return 1;
+        \\    if (@TypeOf(&a[2]) != *align(8) u32) return 2;
+        \\    if (@TypeOf(&a[i]) != *align(4) allowzero u32) return 3;
+        \\    if (@TypeOf(a[2..]) != []align(8) u32) return 4;
+        \\    if (@intFromPtr(pass(&a[2])) != @intFromPtr(a.ptr) + 8) return 6;
+        \\    return @intFromPtr(&a[i]);
+        \\}
+        \\fn run(n: usize) usize {
+        \\    const p: [*]align(16) allowzero u32 = @ptrFromInt(n);
+        \\    const opt: ?[*]allowzero u32 = p;
+        \\    if (!present(opt) or present(null)) return 5;
+        \\    return read(view(p, 10), 5);
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source ++ "export fn start() usize { return run(0); }", "start", 20);
+    try tests.checkSource(&s, source ++ "export fn start() usize { return run(16); }", "start", 36);
+    try tests.checkSource(&s, source ++ "export fn start() usize { return run(8); }", "start", error.ReachedUnreachable);
+}
+
+test "fallible optional pointers keep a present zero distinct from null" {
+    const source =
+        \\fn pick(p: [*]allowzero u32, n: usize) error{Bad}!?[*]allowzero u32 {
+        \\    if (n == 0) return null;
+        \\    if (n > 4) return error.Bad;
+        \\    return p;
+        \\}
+        \\fn pass(p: ?[*]allowzero const u32) ?[*]allowzero const u32 { return p; }
+        \\fn read(p: [*]allowzero u32, n: usize) usize {
+        \\    const q = forward(p, n) catch return 7;
+        \\    const r = pass(q);
+        \\    if (r == null) return 9;
+        \\    const a = r.?[0..n];
+        \\    return @intFromPtr(a.ptr) + a.len;
+        \\}
+        \\export fn start() usize {
+        \\    const p: [*]allowzero u32 = @ptrFromInt(0);
+        \\    return read(p, 0) + read(p, 3) + read(p, 5);
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const forward = source ++ "fn forward(p: [*]allowzero u32, n: usize) error{Bad}!?[*]";
+    const body = "const u32 { return pick(p, n); }";
+    try tests.checkSource(&s, forward ++ "allowzero " ++ body, "start", 19);
+    try testing.expectError(error.TypeMismatch, s.begin(forward ++ body, "start"));
+}
+
+test "fallible optional slices keep alignment and distinguish empty from null" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn pass(a: ?[]align(16) u32) !?[]align(16) const u32 { return a; }
+        \\fn read(a: ?[]align(16) u32) usize {
+        \\    const q = pass(a) catch return 1;
+        \\    if (q == null) return 2;
+        \\    const v = q.?;
+        \\    if (@TypeOf(v.ptr) != [*]align(16) const u32) return 3;
+        \\    return @intFromPtr(v.ptr) + v.len;
+        \\}
+        \\fn run(n: usize) usize {
+        \\    const p: [*]align(16) u32 = @ptrFromInt(16);
+        \\    return read(p[0..n]);
+        \\}
+        \\export fn start() usize { return read(null) + run(0) + run(5); }
+    ;
+    try tests.checkSource(&s, source, "start", 39);
+}
+
+test "fallible optional single pointers retain alignment and the caller's borrow" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn pick(p: *align(8) allowzero u32) !?*align(8) allowzero u32 { return p; }
+        \\fn read(p: *align(8) allowzero u32) usize { return @intFromPtr(p); }
+        \\export fn start() usize {
+        \\    const p: *align(8) allowzero u32 = @ptrFromInt(0);
+        \\    const q = pick(p) catch return 1;
+        \\    if (q == null) return 2;
+        \\    return read(q.?);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 0);
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn pass(p: ?*allowzero u32) !?*allowzero u32 { return p; }
+        \\fn leak() !?*allowzero u32 { var x: u32 = 1; return pass(&x); }
+        \\export fn start() usize { const q = leak() catch return 1; return @intFromPtr(q.?); }
+    , "start"));
+}
+
+test "integer address result locations use the qualified pointer type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn take(p: *align(8) allowzero u32) usize { return @intFromPtr(p); }
+        \\fn zero() *allowzero u32 { return @ptrFromInt(0); }
+        \\fn pick() !?*align(8) allowzero u32 { return @ptrFromInt(0); }
+        \\export fn start() usize {
+        \\    const absent = pick() catch return 1;
+        \\    if (absent != null) return 2;
+        \\    return take(@ptrFromInt(0)) + @intFromPtr(zero());
+        \\}
+    , "start", 0);
+    try testing.expectError(error.OutOfRange, s.begin(
+        \\fn take(p: *align(8) u32) usize { return @intFromPtr(p); }
+        \\export fn start() usize { return take(@ptrFromInt(4)); }
+    , "start"));
+    try testing.expectError(error.OutOfRange, s.begin(
+        \\fn bad() *align(8) u32 { return @ptrFromInt(4); }
+        \\export fn start() usize { return @intFromPtr(bad()); }
+    , "start"));
+}
+
+test "a call cannot assume a nonzero or better aligned element address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "fn take(p: *u32) usize {return @intFromPtr(p);} export fn start() usize {const p: [*]";
+    const tail = "u32 = @ptrFromInt(16); return take(&p[0]);}";
+    try tests.checkSource(&s, head ++ "align(8) " ++ tail, "start", 16);
+    inline for (.{ "align(1) ", "allowzero " }) |qualifier| {
+        try testing.expectError(error.TypeMismatch, s.begin(head ++ qualifier ++ tail, "start"));
+    }
+    const offset =
+        \\fn take(p: *align(8) u32) usize { return @intFromPtr(p); }
+        \\fn read(p: [*]align(16) u32, i: usize) usize { return take(&p[
+    ;
+    const call = "]); } export fn start() usize { const p: [*]align(16) u32 = @ptrFromInt(16); return read(p, 2); }";
+    try testing.expectError(error.TypeMismatch, s.begin(offset ++ "i" ++ call, "start"));
+}
+
 test "integer addresses must be nonzero and aligned before use" {
     const source =
         \\fn read(n: usize) u8 {

@@ -308,7 +308,7 @@ pub const Decl = struct {
     }
 
     fn writeArray(writer: *Io.Writer, array: Program.ArrayInfo) !void {
-        try writer.print("A{d}:{d}:{?d}:{d}:", .{ @backingInt(array.mode), array.ty.len, array.sentinel, if (array.alignment) |a| a.toByteUnits() else 0 });
+        try writer.print("A{d}:{d}:{?d}:{d}:{d}:", .{ @backingInt(array.mode), array.ty.len, array.sentinel, if (array.alignment) |a| a.toByteUnits() else 0, @intFromBool(array.allow_zero) });
         try writeScalar(writer, array.ty.elem);
     }
 
@@ -318,11 +318,11 @@ pub const Decl = struct {
             .ref => |ref| try writer.print("t{d}", .{@backingInt(ref)}),
             .small => |int| try writer.print("p{d}", .{@backingInt(int)}),
             .layout_int => |int| try writer.print("I{d}", .{@backingInt(int)}),
-            .array => |a| try writeArray(writer, .{ .ty = a.ty, .mode = .value, .sentinel = a.sentinel, .alignment = null }),
+            .array => |a| try writeArray(writer, .{ .ty = a.ty, .mode = .value, .sentinel = a.sentinel, .alignment = null, .allow_zero = false }),
             .array_pointer => |array| try writeArray(writer, array),
             .address_array => |a| try writer.print("AP{d}:{d}:{d}", .{ a.len, @backingInt(a.elem.passing), @backingInt(a.elem.child) }),
             .single_pointer => |ptr| {
-                try writer.print("S{d}{d}:{d}:", .{ @intFromBool(ptr.optional), @intFromBool(ptr.writable), if (ptr.alignment) |a| a.toByteUnits() else 0 });
+                try writer.print("S{d}{d}{d}{d}:{d}:", .{ @intFromBool(ptr.optional), @intFromBool(ptr.writable), @intFromBool(ptr.is_volatile), @intFromBool(ptr.allow_zero), if (ptr.alignment) |a| a.toByteUnits() else 0 });
                 switch (ptr.child) {
                     .scalar => |child| try writeScalar(writer, child),
                     .empty_tuple => try writer.writeAll("()"),

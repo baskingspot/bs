@@ -242,7 +242,7 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
     const result: Value = switch (graph.outputs.result) {
         .direct => |ty| blk: {
             if (ty == .word) switch (ty.word) {
-                .single, .optional_single, .descriptor_ptr, .optional_many, .slice, .optional_slice => {
+                .single, .optional_single, .descriptor_ptr, .slice, .optional_slice => {
                     if (bits != 0) break :blk .{ .result = ty, .bits = 0, .global = try graph.freezeGlobal(parent, bits) };
                 },
                 else => {},
