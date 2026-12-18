@@ -82,6 +82,34 @@ test "multiword carry, borrow and signed saturation agree with exact arithmetic"
     }
 }
 
+test "multiword product pairs distinguish exact signed minima from wrapped minima" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn assert(ok: bool) void { if (!ok) unreachable; }
+        \\fn check(comptime T: type, a: T, b: T, expected: T) u8 {
+        \\    const p = @mulWithOverflow(a, b);
+        \\    if (p[0] != expected) return 2;
+        \\    return p[1];
+        \\}
+        \\export fn start() u8 {
+        \\    const min: i140 = -1 << 139;
+        \\    const p = @mulWithOverflow(min, -1);
+        \\    comptime assert(p[0] == min);
+        \\    comptime assert(p[1] == 1);
+        \\    if (check(i140, -1 << 70, 1 << 69, min) != 0) return 1;
+        \\    if (check(i140, min, -1, min) != 1) return 2;
+        \\    if (check(i140, min, 2, 0) != 1) return 3;
+        \\    if (check(u200, 1 << 100, 1 << 100, 0) != 1) return 4;
+        \\    if (check(u200, 1 << 100, 1 << 99, 1 << 199) != 0) return 5;
+        \\    if (check(i256, -1 << 128, -1 << 127, -1 << 255) != 1) return 6;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
 test "overflow pairs match Zig across the word and sign boundaries" {
     inline for (.{ u4, i9, u64, i64, u65, i65, u97, i97, u128, i128 }) |T| {
         if (@bitSizeOf(T) > 64) {

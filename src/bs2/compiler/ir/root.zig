@@ -644,7 +644,7 @@ pub const Value = struct {
         divmod: [5]Ref,
         extended_binary: ExtendedBinary,
         pair_high,
-        /// Fresh destination and two operands, all by address. Returns dst.
+        /// Fresh destination and two operands, all by address. Returns the overflow bit.
         word_math: struct { args: [3]Ref, plan: word_math.Plan },
         check_exact: Ref,
         float_unary: struct { op: FloatUnary, operand: Ref },
@@ -1258,14 +1258,15 @@ pub const Function = struct {
         }
     }
 
-    fn runWordMath(plan: word_math.Plan, mem: *memory.Memory, dst: u64, lhs: u64, rhs: u64) !void {
+    fn runWordMath(plan: word_math.Plan, mem: *memory.Memory, dst: u64, lhs: u64, rhs: u64) !u64 {
         var buffers: [3][8192]u8 = undefined;
         const n = plan.bytes();
         for ([_]u64{ lhs, rhs }, buffers[0..2]) |ptr, *buf| {
             for (0..n / 8) |i| std.mem.writeInt(u64, buf[i * 8 ..][0..8], try mem.load(ptr + i * 8, 8), .little);
         }
-        try plan.run(buffers[2][0..n], buffers[0][0..n], buffers[1][0..n]);
+        const overflow = try plan.run(buffers[2][0..n], buffers[0][0..n], buffers[1][0..n]);
         for (0..n / 8) |i| try mem.store(dst + i * 8, 8, std.mem.readInt(u64, buffers[2][i * 8 ..][0..8], .little));
+        return @intFromBool(overflow);
     }
 
     /// Null suspends at a call. Write its result to next - 1 before resuming.
@@ -1437,10 +1438,7 @@ pub const Function = struct {
                         break :blk @intFromBool(b.op.overflowed(sign, prev.width, scratch[b.lhs], scratch[b.rhs]));
                     },
                     .copy, .widen => |ref| scratch[ref],
-                    .word_math => |d| blk: {
-                        try runWordMath(d.plan, mem, scratch[d.args[0]], scratch[d.args[1]], scratch[d.args[2]]);
-                        break :blk scratch[d.args[0]];
-                    },
+                    .word_math => |d| try runWordMath(d.plan, mem, scratch[d.args[0]], scratch[d.args[1]], scratch[d.args[2]]),
                     .divmod => |args| blk: {
                         const a = @as(u128, scratch[args[1]]) << 64 | scratch[args[0]];
                         const b = @as(u128, scratch[args[3]]) << 64 | scratch[args[2]];

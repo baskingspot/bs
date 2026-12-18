@@ -8,12 +8,12 @@ const builtin = @import("builtin");
 
 const big_endian = builtin.cpu.arch.endian() == .big;
 
-pub const Op = enum(u8) { trunc, floor, ceil, exact, rem, mod, mul };
+pub const Op = enum(u8) { trunc, floor, ceil, exact, rem, mod, mul, mul_overflow };
 
 pub fn divide(op: Op, a: big.Const, b: big.Const, q: *big.Mutable, r: *big.Mutable, scratch: []Limb) !big.Const {
     if (b.eqlZero()) return error.DivisionByZero;
     switch (op) {
-        .mul => unreachable,
+        .mul, .mul_overflow => unreachable,
         .floor, .mod => q.divFloor(r, a, b, scratch),
         .ceil => q.divCeil(r, a, b, scratch),
         .trunc, .rem, .exact => q.divTrunc(r, a, b, scratch),
@@ -36,13 +36,13 @@ pub const Plan = packed struct(u32) {
 
     // Indirect integers have zero padding even when negative. Bound the
     // stack by Zig's u16 width limit, with a spare limb for rounding.
-    pub fn run(p: Plan, dst: []u8, lhs: []const u8, rhs: []const u8) !void {
+    pub fn run(p: Plan, dst: []u8, lhs: []const u8, rhs: []const u8) !bool {
         // Avoid poisoning 48 KiB of Debug scratch for a few-word input.
         if (p.bits <= 512) return p.runSized(512, dst, lhs, rhs);
         return p.runSized(65535, dst, lhs, rhs);
     }
 
-    fn runSized(p: Plan, comptime bits: u16, dst: []u8, lhs: []const u8, rhs: []const u8) !void {
+    fn runSized(p: Plan, comptime bits: u16, dst: []u8, lhs: []const u8, rhs: []const u8) !bool {
         const max = comptime big.calcNonZeroTwosCompLimbCount(bits);
         var inputs: [2][max]Limb = undefined;
         // Two rounded division outputs also hold the full product, so
@@ -50,7 +50,7 @@ pub const Plan = packed struct(u32) {
         var outputs: [2 * (max + 1)]Limb = undefined;
         const a = p.read(&inputs[0], lhs);
         const b = p.read(&inputs[1], rhs);
-        const result = if (p.op == .mul) blk: {
+        const result = if (p.op == .mul or p.op == .mul_overflow) blk: {
             var product = big.Mutable.init(&outputs, 0);
             product.mulNoAlias(a, b, null);
             break :blk product.toConst();
@@ -60,13 +60,16 @@ pub const Plan = packed struct(u32) {
             var r = big.Mutable.init(outputs[max + 1 ..], 0);
             break :blk try divide(p.op, a, b, &q, &r, &scratch);
         };
-        if (!result.fitsInTwosComp(if (p.signed) .signed else .unsigned, p.bits)) return error.Overflow;
+        const overflow = !result.fitsInTwosComp(if (p.signed) .signed else .unsigned, p.bits);
+        if (overflow and p.op != .mul_overflow) return error.Overflow;
         const words = inputs[0][0 .. dst.len / @sizeOf(Limb)];
-        @memcpy(words[0..result.limbs.len], result.limbs);
-        @memset(words[result.limbs.len..], 0);
-        if (!result.positive) p.negate(words);
+        const n = @min(words.len, result.limbs.len);
+        @memcpy(words[0..n], result.limbs[0..n]);
+        @memset(words[n..], 0);
+        if (!result.positive) p.negate(words) else if (overflow) p.clearPadding(words);
         if (big_endian) std.mem.byteSwapAllElements(Limb, words);
         @memcpy(dst, std.mem.sliceAsBytes(words));
+        return overflow;
     }
 
     // The ABI gives us whole little-endian words, not packed bit fields.
@@ -85,6 +88,10 @@ pub const Plan = packed struct(u32) {
     fn negate(p: Plan, words: []Limb) void {
         var carry: u1 = 1;
         for (words) |*word| word.*, carry = @addWithOverflow(~word.*, carry);
+        p.clearPadding(words);
+    }
+
+    fn clearPadding(p: Plan, words: []Limb) void {
         const padding: std.math.Log2Int(Limb) = @intCast(words.len * @bitSizeOf(Limb) - p.bits);
         words[words.len - 1] &= ~@as(Limb, 0) >> padding;
     }
@@ -116,7 +123,7 @@ test "indirect products and division agree with wider Zig integers including pad
                 const plan: Plan = .{ .bits = @bitSizeOf(T), .signed = signed, .op = op };
                 var out: [n]u8 = undefined;
                 const result = plan.run(&out, &lhs, &rhs);
-                if (op != .mul and b == 0) {
+                if (op != .mul and op != .mul_overflow and b == 0) {
                     try testing.expectError(error.DivisionByZero, result);
                     continue;
                 }
@@ -125,20 +132,21 @@ test "indirect products and division agree with wider Zig integers including pad
                     continue;
                 }
                 const answer = switch (op) {
-                    .mul => @as(i1088, a) * b,
+                    .mul, .mul_overflow => @as(i1088, a) * b,
                     .trunc, .exact => @divTrunc(a, b),
                     .floor => @divFloor(a, b),
                     .ceil => @divCeil(a, b),
                     .mod => @mod(a, b),
                     .rem => @rem(a, b),
                 };
-                if (answer < min or answer > max) {
+                const overflow = answer < min or answer > max;
+                if (overflow and op != .mul_overflow) {
                     try testing.expectError(error.Overflow, result);
                     continue;
                 }
-                try result;
+                try testing.expectEqual(overflow, try result);
                 var expected: [n]u8 = @splat(0);
-                std.mem.writePackedInt(U, &expected, 0, @bitCast(@as(T, @intCast(answer))), .little);
+                std.mem.writePackedInt(U, &expected, 0, @truncate(@as(u1088, @bitCast(answer))), .little);
                 try testing.expectEqualSlices(u8, &expected, &out);
             }
         };

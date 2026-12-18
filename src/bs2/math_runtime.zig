@@ -22,9 +22,8 @@ comptime {
 
 pub const panic = rt.panic;
 
-fn wordMath(dst: [*]u8, lhs: [*]const u8, rhs: [*]const u8, plan: u32) callconv(.c) [*]u8 {
+fn wordMath(dst: [*]u8, lhs: [*]const u8, rhs: [*]const u8, plan: u32) callconv(.c) u64 {
     const p: Plan = @bitCast(plan);
     const n = p.bytes();
-    p.run(dst[0..n], lhs[0..n], rhs[0..n]) catch @trap();
-    return dst;
+    return @intFromBool(p.run(dst[0..n], lhs[0..n], rhs[0..n]) catch @trap());
 }

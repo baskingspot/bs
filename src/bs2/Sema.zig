@@ -2073,6 +2073,7 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
     if (local == .tuple) {
         const values = try s.arena.dupe(Local, local.tuple.values);
         for (values) |*field| {
+            if (field.* == .wide_int or field.* == .spill) continue;
             if (literalNumber(field.*) != null or field.* == .float_literal or field.* == .extended_float or field.* == .type_value or field.* == .void_value) continue;
             const ty, const id = outer.localWord(field.*) catch return error.RuntimeArgument;
             field.* = .typed(ty, try s.captureWord(outer.values.items[id]));
@@ -9800,14 +9801,22 @@ fn multiwordMath(s: *Sema, tag: Inst.Tag, ty: ?Int, lhs: Local, rhs: Local) !Loc
         }
     }
     const t = ty.?;
+    if (t.signedness() == .signed and (tag == .div or tag == .mod_rem)) return error.UnsupportedSignedDivision;
+    return s.emitWordMath(op, t, lhs, rhs);
+}
+
+fn emitWordMath(s: *Sema, op: ir.word_math.Op, t: Int, lhs: Local, rhs: Local) !Local {
     const plan: ir.word_math.Plan = .{ .bits = t.bits(), .signed = t.signedness() == .signed, .op = op };
-    if (plan.signed and (tag == .div or tag == .mod_rem)) return error.UnsupportedSignedDivision;
     const a = try s.wordPointer(.{ .integer = t }, lhs);
     const b = try s.wordPointer(.{ .integer = t }, rhs);
     const dst = try s.stackSpace(.{ .size = @intCast(plan.bytes()), .alignment = 8 });
     try s.bindMath("__bs_word_math");
-    const result = try s.add(.{ .width = .qword, .kind = .{ .word_math = .{ .args = .{ dst, a, b }, .plan = plan } } });
-    return indirectLocal(.{ .layout_int = t }, result);
+    const flag = try s.add(.{ .width = .qword, .kind = .{ .word_math = .{ .args = .{ dst, a, b }, .plan = plan } } });
+    if (op == .mul_overflow) return .{ .overflow = .{
+        .wrapped = .{ .words = .{ .ptr = dst, .ty = t } },
+        .flag = try s.intCast(.typed(usize_type, flag), s.file.program.countType(.u1_type).?, false),
+    } };
+    return indirectLocal(.{ .layout_int = t }, dst);
 }
 
 fn wideDivision(s: *Sema, tag: Inst.Tag, lhs: Wide, rhs: Wide) !Wide {
@@ -16799,11 +16808,22 @@ fn overflowPair(s: *Sema, i: Inst.Index, depth: u32) anyerror!?Local {
         return .{ .overflow = .{ .wrapped = .{ .scalar = wrapped }, .flag = flag } };
     }
     const right = try s.unaryInput(bin.rhs, depth + 1);
-    if (tag == .add or tag == .sub) {
-        if (try multiwordPeer(left, right)) |ty| {
-            const wrapped = try s.multiwordAddSub(ty, left, right, tag == .sub, .{ .overflow = &flag });
-            return .{ .overflow = .{ .wrapped = .{ .words = wrapped }, .flag = flag } };
+    if (try multiwordPeer(left, right)) |ty| {
+        if (tag == .mul) {
+            if (s.runtimeInteger(left) != null or s.runtimeInteger(right) != null) {
+                const product = try s.emitWordMath(.mul_overflow, ty, left, right);
+                return product;
+            }
+            const a = try s.comptimeInteger(left);
+            const wrapped, const overflow = try a.mulWithOverflow(s.arena, ty, try s.comptimeInteger(right));
+            const pair = try s.arena.alloc(Local, 2);
+            pair[0] = try s.integerResult(.{ .layout_int = ty }, null, wrapped);
+            const bit = s.file.program.countType(.u1_type).?;
+            pair[1] = .{ .integer = .typed(bit, try s.add(try s.constant(@intFromBool(overflow), bit))) };
+            return .{ .tuple = .{ .values = pair } };
         }
+        const wrapped = try s.multiwordAddSub(ty, left, right, tag == .sub, .{ .overflow = &flag });
+        return .{ .overflow = .{ .wrapped = .{ .words = wrapped }, .flag = flag } };
     }
     if (left == .wide or right == .wide) {
         const ty = widePeer(left, right);

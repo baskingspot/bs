@@ -208,6 +208,21 @@ pub const Number = union(enum) {
         return .{ .spill = .{ .value = v } };
     }
 
+    // Only the wrapped value escapes. The exact product may need twice
+    // the ordinary literal budget even though both operands fit.
+    pub fn mulWithOverflow(a: Number, arena: Allocator, ty: Int, b: Number) !struct { Number, bool } {
+        if (!a.fits(ty) or !b.fits(ty)) return error.OutOfRange;
+        var left: Buffer = undefined;
+        var right: Buffer = undefined;
+        const x = a.view(&left);
+        const y = b.view(&right);
+        var result = big.Mutable.init(try arena.alloc(Limb, x.limbs.len + y.limbs.len), 0);
+        result.mulNoAlias(x, y, null);
+        const n = result.toConst();
+        const exact: Number = if (n.fits(Small)) .{ .small = try n.toInt(Small) } else .{ .spill = .{ .value = n } };
+        return .{ try exact.truncated(arena, ty), !exact.fits(ty) };
+    }
+
     pub fn truncated(n: Number, arena: Allocator, ty: Int) !Number {
         if (n.fits(ty)) return n;
         var buf: Buffer = undefined;
