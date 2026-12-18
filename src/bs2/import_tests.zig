@@ -9,6 +9,48 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "unsupported types follow the imported signature and body across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const call = "export fn main() u8 { return lib.run(1, 2); }";
+    for ([_]struct { path: []const u8, source: [:0]const u8, line: u32, column: u32, ty: []const u8 }{
+        .{ .path = "a.zig", .source = "pub fn run(_: u8, _: u128) u8 { return 0; }", .line = 1, .column = 22, .ty = "u128" },
+        .{ .path = "b.zig", .source = "\npub fn run(_: u8, _: u8) u128 { return 0; }", .line = 2, .column = 26, .ty = "u128" },
+        .{ .path = "b.zig", .source = "\n\npub fn run(_: anytype, _: [2]u8) u8 { return 0; }", .line = 3, .column = 27, .ty = "[2]u8" },
+        .{ .path = "b.zig", .source = "pub fn run(_: u8, _: u8) u8 {\n    var x: u128 = 1;\n    _ = &x; return 0; }", .line = 2, .column = 12, .ty = "u128" },
+    }) |edit| {
+        var buf: [128]u8 = undefined;
+        const root = try std.mem.printSentinel(&buf, "const lib = @import(\"{s}\");\n{s}", .{ edit.path, call }, 0);
+        const good = try s.compileFiles(&.{ .{ .path = "root.zig", .bytes = root }, .{ .path = edit.path, .bytes = "pub fn run(_: u8, _: u8) u8 { return 0; }" } }, "main");
+        defer gpa.free(good);
+        try testing.expect(s.diagnostic == null);
+        try testing.expectError(error.UnsupportedSignature, s.compileFiles(&.{ .{ .path = "root.zig", .bytes = root }, .{ .path = edit.path, .bytes = edit.source } }, "main"));
+        const d = s.diagnostic orelse return error.ExpectedDiagnostic;
+        try testing.expectEqualStrings(edit.path, d.file);
+        try testing.expectEqual(edit.line, d.location.line);
+        try testing.expectEqual(edit.column, d.location.column);
+        try testing.expectEqualStrings(edit.ty, edit.source[d.span.start..d.span.end]);
+    }
+}
+
+test "unsupported generic types distinguish a caller argument from a returned type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const lib: Session.Source = .{ .path = "lib.zig", .bytes =
+        \\pub fn make(comptime T: type) type {
+        \\    return [2]T;
+        \\}
+    };
+    inline for (.{ "u128", "u8" }, .{ "root.zig", "lib.zig" }, .{ "u128", "[2]T" }) |arg, path, ty| {
+        const root: Session.Source = .{ .path = "root.zig", .bytes = "const lib = @import(\"lib.zig\");\nexport fn main() u8 { const R = lib.make(" ++ arg ++ "); _ = R; return 0; }" };
+        try testing.expectError(error.UnsupportedSignature, s.compileFiles(&.{ root, lib }, "main"));
+        const d = s.diagnostic orelse return error.ExpectedDiagnostic;
+        try testing.expectEqualStrings(path, d.file);
+        const source = if (std.mem.eql(u8, path, root.path)) root.bytes else lib.bytes;
+        try testing.expectEqualStrings(ty, source[d.span.start..d.span.end]);
+    }
+}
+
 test "unsupported nested expression follows the imported function across revisions" {
     const root: Session.Source = .{ .path = "root.zig", .bytes =
         \\const lib = @import("lib.zig");

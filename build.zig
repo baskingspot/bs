@@ -299,7 +299,7 @@ pub fn build(b: *std.Build) void {
         blocked.addArg("test");
         blocked.addFileArg(inputs.add("blocked.zig", "test { @import(\"dep.zig\").wide(1); }"));
         blocked.expectExitCode(1);
-        blocked.expectStdErrMatch("/dep.zig:2:3: error: UnsupportedSignature while analyzing declaration\n");
+        blocked.expectStdErrMatch("/dep.zig:2:18: error: UnsupportedSignature while analyzing expression\n");
         bs2_step.dependOn(&blocked.step);
 
         const build_test = b.step("test-bs2-build", "Check Debug builds directly and through upstream Maker");

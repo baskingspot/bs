@@ -710,7 +710,7 @@ test "isolated blockers follow the failing declaration across files and reset be
     try sweep(testing.io, tmp.dir, &.{"sub/a.zig"}, .execute, true, &rows.writer);
     try testing.expectEqualStrings(
         \\{"path":"sub/a.zig","name":"a.test.import","result":"blocked","blocker":"ComptimeError","site":{"path":"sub/dep.zig","line":3,"column":5,"kind":"diagnostic"}}
-        \\{"path":"sub/a.zig","name":"a.test.signature","result":"blocked","blocker":"UnsupportedSignature","site":{"path":"sub/dep.zig","line":5,"column":1,"kind":"declaration"}}
+        \\{"path":"sub/a.zig","name":"a.test.signature","result":"blocked","blocker":"UnsupportedSignature","site":{"path":"sub/dep.zig","line":5,"column":16,"kind":"diagnostic"}}
         \\{"path":"sub/a.zig","name":"a.test.local","result":"blocked","blocker":"ComptimeError","site":{"path":"sub/a.zig","line":4,"column":16,"kind":"diagnostic"}}
         \\{"path":"sub/a.zig","name":"a.test.expression","result":"blocked","blocker":"UnsupportedExpression","site":{"path":"sub/dep.zig","line":8,"column":9,"kind":"diagnostic"}}
         \\{"path":"sub/a.zig","name":"a.test.ok","result":"pass","blocker":null}

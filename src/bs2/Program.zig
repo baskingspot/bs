@@ -785,14 +785,14 @@ pub const Argument = union(enum) {
     }
 };
 
-pub fn genericSignature(p: *const Program, decl: Decl, buf: []generic.Parameter) !?generic.Signature {
+pub fn genericSignature(p: *const Program, decl: Decl, buf: []generic.Parameter, site: *generic.Site) !?generic.Signature {
     if (decl.linkage != .normal or p.tree.nodeTag(decl.src_node) != .fn_decl) return null;
     const func = (try p.result(decl.value_body.?)).toIndex() orelse return error.ExpectedFunction;
     if (!generic.isRegular(p.zir, func) and !generic.isInline(p.zir, func)) return null;
     const info = p.zir.getFnInfo(func);
     for (info.param_body[0..info.total_params_len]) |param| {
         if (p.tag(param) == .param) continue;
-        const signature = try generic.decode(p.zir, func, buf);
+        const signature = try generic.decodeAt(p.zir, func, buf, site);
         return signature;
     }
     return null;
@@ -1228,7 +1228,8 @@ fn privateResult(p: *const Program, ref: Inst.Ref) !?Scalar {
 }
 
 pub fn function(p: *const Program, decl: Decl, instance: []const Argument) !Function {
-    return p.resolveFunction(decl, instance, null, null);
+    var site: generic.Site = .declaration;
+    return p.resolveFunction(decl, instance, null, null, &site);
 }
 
 pub fn externRecord(p: *const Program, name: []const u8) !*const Record {
@@ -1262,7 +1263,7 @@ fn externType(p: *const Program, operand: Inst.Ref, passing: pointer.Passing) !E
     return .{ .scalar = .{ .integer = try intType(ref) } };
 }
 
-pub fn resolveFunction(p: *const Program, decl: Decl, instance: []const Argument, expansion: ?Zir.FnInfo, resolver: anytype) !Function {
+pub fn resolveFunction(p: *const Program, decl: Decl, instance: []const Argument, expansion: ?Zir.FnInfo, resolver: anytype, site: *generic.Site) !Function {
     const external = decl.linkage == .@"extern";
     var noalias_bits: u32 = 0;
     const info = expansion orelse if (external) p.zir.getFnInfo(try p.externPrototype(decl)) else blk: {
@@ -1284,11 +1285,12 @@ pub fn resolveFunction(p: *const Program, decl: Decl, instance: []const Argument
     const params = info.param_body[0..info.total_params_len];
     if (instance.len != 0) {
         var buf: [ir.max_arguments]generic.Parameter = undefined;
-        const spec = try p.genericSignature(decl, &buf) orelse return error.UnsupportedSignature;
+        const spec = try p.genericSignature(decl, &buf, site) orelse return error.UnsupportedSignature;
         if (params.len != instance.len) return error.UnsupportedSignature;
         var sig: Signature = .init(params.len, undefined, instance);
         var slots: usize = 0;
         for (spec.params, instance, 0..) |param, arg, index| {
+            errdefer site.* = .{ .parameter = index };
             try sig.specialize(p, param, index, slots);
             if (arg == .tuple) {
                 for (arg.tuple) |field| slots += @intFromBool(field == .runtime);
@@ -1298,10 +1300,11 @@ pub fn resolveFunction(p: *const Program, decl: Decl, instance: []const Argument
             // A changed parameter type requires coercing the original expression again.
             if (arg == .value_arg and !std.meta.eql(arg.value_arg.ty, sig.scalars[index])) return error.UnsupportedSignature;
         }
+        errdefer site.* = .result;
         try sig.specializeResult(p, spec);
         return .{ .body = info.body, .params = params, .signature = sig };
     }
-    return p.parameters(decl, info, noalias_bits, resolver);
+    return p.parameters(decl, info, noalias_bits, resolver, site);
 }
 
 pub const Main = struct { param: Inst.Index, ty: Inst.Ref, result: Result, body: []const Inst.Index };
@@ -1354,14 +1357,19 @@ fn functionResult(p: *const Program, decl: Decl, info: Zir.FnInfo) !Result {
     };
 }
 
-fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolver: anytype) !Function {
+fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolver: anytype, site: *generic.Site) !Function {
     const external = decl.linkage == .@"extern";
     var noalias_bits = bits;
     const params = info.param_body[0..info.total_params_len];
-    var sig: Signature = .init(info.total_params_len, try p.functionResult(decl, info), &.{});
+    const result_type = p.functionResult(decl, info) catch |err| {
+        site.* = .result;
+        return err;
+    };
+    var sig: Signature = .init(info.total_params_len, result_type, &.{});
     sig.floats.result = decl.linkage != .normal and sig.result == .scalar and sig.result.scalar == .float;
     var slots: usize = 0;
     for (params, 0..) |param, index| {
+        errdefer site.* = .{ .parameter = index };
         if (p.tag(param) != .param) return error.UnsupportedSignature;
         const ty = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
         const param_body = p.zir.bodySlice(ty.end, ty.data.type.body_len);
@@ -1406,6 +1414,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
     }
     while (noalias_bits != 0) : (noalias_bits &= noalias_bits - 1) {
         const index = @ctz(noalias_bits);
+        errdefer site.* = .{ .parameter = index };
         if (!sig.runtime(index) or sig.passing[index] == .value) return error.UnsupportedSignature;
     }
     return .{ .body = info.body, .params = params, .signature = sig };

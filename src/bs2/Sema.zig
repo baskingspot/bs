@@ -359,8 +359,40 @@ pub fn failureDiagnostic(s: *const Sema, err: anyerror) ?Diagnostic {
     return sourceDiagnostic(expr.file, expr.file.program.tree.nodeToSpan(expr.node), s.reason orelse .{ .expression_failure = err });
 }
 
-fn signatureFailure(s: *Sema, decl: Files.Decl, err: anyerror) anyerror {
+fn localTypeFailure(s: *Sema, local: Ast.full.VarDecl, err: anyerror) anyerror {
+    if (err != error.UnsupportedSignature or s.diagnostic != null or s.failed_expr != null or s.failed_decl != null) return err;
+    const tree = &s.file.program.tree;
+    const init_node = local.ast.init_node.unwrap().?;
+    var buf: [2]Ast.Node.Index = undefined;
+    const literal = if (tree.fullArrayInit(&buf, init_node)) |array|
+        array.ast.type_expr.unwrap()
+    else if (tree.fullStructInit(&buf, init_node)) |record|
+        record.ast.type_expr.unwrap()
+    else
+        null;
+    s.failed_expr = .{ .file = s.file, .node = literal orelse local.ast.type_node.unwrap() orelse init_node };
+    return err;
+}
+
+fn signatureFailure(s: *Sema, decl: Files.Decl, site: Program.generic.Site, err: anyerror) anyerror {
     s.failed_decl = .init(decl);
+    if (err != error.UnsupportedSignature or s.diagnostic != null or s.failed_expr != null) return err;
+    const tree = &decl.file.program.tree;
+    var buf: [1]Ast.Node.Index = undefined;
+    const proto = tree.fullFnProto(&buf, decl.decl.src_node) orelse return err;
+    const span = switch (site) {
+        .declaration => return err,
+        .result => tree.nodeToSpan(proto.ast.return_type.unwrap() orelse return err),
+        .parameter => |index| blk: {
+            // anytype occupies a ZIR parameter but has no AST type node.
+            var it = proto.iterate(tree);
+            for (0..index) |_| _ = it.next() orelse return err;
+            const param = it.next() orelse return err;
+            if (param.type_expr) |ty| break :blk tree.nodeToSpan(ty);
+            break :blk tree.tokenToSpan(param.anytype_ellipsis3 orelse return err);
+        },
+    };
+    s.report(decl.file, span, .{ .expression_failure = err });
     return err;
 }
 
@@ -970,7 +1002,8 @@ fn replayBindings(s: *Sema, previous: []const Dependency, dest: *std.ArrayList(B
                 }
                 const instance = try Program.Argument.clone(s.symbols, sig.instance);
                 var named: NamedParams = .{ .sema = s, .file = decl.file, .call = &reached };
-                const current = decl.file.program.resolveFunction(decl.decl, instance, null, &named) catch |err| switch (err) {
+                var site: Program.generic.Site = .declaration;
+                const current = decl.file.program.resolveFunction(decl.decl, instance, null, &named, &site) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     else => break,
                 };
@@ -1035,7 +1068,8 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     const decl = s.caller.decl;
     const inline_body = if (known != null) p.inlineBody(decl) else null;
     var named: NamedParams = .{ .sema = s, .file = s.file };
-    const info = try p.resolveFunction(decl, s.caller.instance, inline_body, &named);
+    var site: Program.generic.Site = .declaration;
+    const info = p.resolveFunction(decl, s.caller.instance, inline_body, &named, &site) catch |err| return s.signatureFailure(s.caller, site, err);
     s.beginFunction();
     var tuples: [ir.max_arguments][]Local = undefined;
     for (info.params, 0..) |param, index| {
@@ -1432,10 +1466,10 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 if (store) |assignment| if (assignment.lhs != alloc.toRef()) return unsupported;
                 const rhs = if (store) |assignment| assignment.rhs else try components.take(alloc.toRef());
                 const ty = p.data(alloc).un_node.operand;
-                const initial_value = if (mutable and rhs == .undef)
-                    try s.undefinedArray(ty)
+                const initial_value = (if (mutable and rhs == .undef)
+                    s.undefinedArray(ty)
                 else
-                    try s.typedAggregate(ty, rhs, &components);
+                    s.typedAggregate(ty, rhs, &components)) catch |err| return s.localTypeFailure(local, err);
                 if (initial_value) |initial| {
                     var value = initial;
                     if (mutable and value == .sequence and value.sequence.elem == .scalar and value.sequence.elem.scalar == .integer)
@@ -1450,21 +1484,25 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             const initial: Variable = switch (p.tag(ptr)) {
                 .alloc_mut => blk: {
                     if (init_store.lhs != ref) return unsupported;
-                    if (try pointer.decode(&p.zir, try p.typeOperand(p.data(ptr).un_node.operand))) |dest| {
+                    const type_ref = p.data(ptr).un_node.operand;
+                    const ptr_type = pointer.decode(&p.zir, try p.typeOperand(type_ref)) catch |err| return s.localTypeFailure(local, err);
+                    if (ptr_type) |dest| {
                         if (dest.passing.isSlice()) {
-                            const seq = try s.sequenceArgument(init_store.rhs, try p.element(dest.elem), dest.passing, 0);
+                            const elem = p.element(dest.elem) catch |err| return s.localTypeFailure(local, err);
+                            const seq = try s.sequenceArgument(init_store.rhs, elem, dest.passing, 0);
                             try s.bindCursor(ref, seq);
                             continue;
                         }
                     }
-                    const ty = try s.localScalar(try s.boundType(p.data(ptr).un_node.operand));
+                    const bound = s.boundType(type_ref) catch |err| return s.localTypeFailure(local, err);
+                    const ty = s.localScalar(bound) catch |err| return s.localTypeFailure(local, err);
                     break :blk .{ .ty = ty, .ref = if (init_store.rhs == .undef) null else try s.scalarValue(ty, init_store.rhs, 0) };
                 },
                 .resolve_inferred_alloc => blk: {
                     if (init_store.lhs != p.data(ptr).un_node.operand) return unsupported;
                     const alloc = init_store.lhs.toIndex() orelse return unsupported;
                     if (p.tag(alloc) != .alloc_inferred_mut) return unsupported;
-                    if (try s.bindInferredAggregate(ref, init_store.rhs)) continue;
+                    if (s.bindInferredAggregate(ref, init_store.rhs) catch |err| return s.localTypeFailure(local, err)) continue;
                     break :blk try s.inferVariable(ref, init_store.rhs) orelse continue;
                 },
                 else => return unsupported,
@@ -5991,14 +6029,15 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, forward_payload: ?ir.Ref) any
     const callee = &decl.file.program;
     var expansion = callee.inlineBody(decl.decl);
     var params: [ir.max_arguments]Program.generic.Parameter = undefined;
-    const spec = callee.genericSignature(decl.decl, &params) catch |err| return s.signatureFailure(decl, err);
+    var site: Program.generic.Site = .declaration;
+    const spec = callee.genericSignature(decl.decl, &params, &site) catch |err| return s.signatureFailure(decl, site, err);
     if (spec != null and receiver != null) return error.UnsupportedSignature;
     const instance = try s.symbols.alloc(Program.Argument, if (spec) |g| g.params.len else 0);
     var named: NamedParams = .{ .sema = s, .file = decl.file, .call = &reached };
     var sig: Program.Signature = if (spec != null)
         .init(instance.len, undefined, instance)
     else
-        (callee.resolveFunction(decl.decl, &.{}, expansion, &named) catch |err| return s.signatureFailure(decl, err)).signature;
+        (callee.resolveFunction(decl.decl, &.{}, expansion, &named, &site) catch |err| return s.signatureFailure(decl, site, err)).signature;
     // Force only after normal signature checks, including generic noalias.
     if (forced and expansion == null) {
         if (decl.decl.linkage != .normal) return error.UnsupportedSignature;
@@ -6049,7 +6088,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, forward_payload: ?ir.Ref) any
             else if (param.ty == .prototype) blk: {
                 const key = try s.functionArgument(arg);
                 const callback_decl = s.callback(key);
-                const actual = callback_decl.file.program.function(callback_decl.decl, &.{}) catch |err| return s.signatureFailure(callback_decl, err);
+                const actual = callback_decl.file.program.resolveFunction(callback_decl.decl, &.{}, null, null, &site) catch |err| return s.signatureFailure(callback_decl, site, err);
                 try sig.checkCallback(callee, param.ty.prototype, &actual.signature);
                 break :blk .{ .function = key };
             } else if (param.ty == .options) blk: {
@@ -6099,7 +6138,15 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, forward_payload: ?ir.Ref) any
                 break :blk .{ .inferred = ty };
             } else if (param.is_comptime) .{ .value_arg = undefined } else .fixed;
             if (instance[index] == .inline_tuple) continue;
-            try sig.specialize(callee, param, index, slots);
+            sig.specialize(callee, param, index, slots) catch |err| {
+                if (err != error.UnsupportedSignature) return err;
+                if (instance[index] != .type_arg) return s.signatureFailure(decl, .{ .parameter = index }, err);
+                // The unsupported type is supplied by the caller, not `T: type`.
+                var call_buf: [1]Ast.Node.Index = undefined;
+                const nodes = if (forced) tuple_nodes else p.tree.fullCall(&call_buf, node).?.ast.params;
+                s.failed_expr = .{ .file = s.file, .node = nodes[index - skip] };
+                return err;
+            };
             if (!sig.runtime(index) and instance[index] != .value_arg) continue;
         } else if (sig.void_params.isSet(index)) {
             if (try s.infer(arg, depth + 1, null) != .void_value) return error.TypeMismatch;
@@ -6177,7 +6224,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, forward_payload: ?ir.Ref) any
         expansion = callee.zir.getFnInfo(func);
         decl.instance = instance;
     } else if (spec) |g| {
-        try sig.specializeResult(callee, g);
+        sig.specializeResult(callee, g) catch |err| return s.signatureFailure(decl, .result, err);
         if (inline_only) decl.instance = instance else decl.instantiate(s.symbols, instance) catch return error.OutOfMemory;
     }
     var result_ptr: ?ir.Ref = null;
@@ -6309,7 +6356,13 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *const Pro
             .{ .type_value = try child.boundType(operand) }
         else
             .{ .literal = child.knownInt(try child.expression(operand, 0, null)) orelse return error.RuntimeArgument };
-        if (result == .type_value and !result.type_value.is(.comptime_int_type)) _ = try result.type_value.scalar();
+        if (result == .type_value and !result.type_value.is(.comptime_int_type)) {
+            errdefer {
+                const ret = p.data(last).un_node.src_node.toAbsolute(child.baseline);
+                if (p.tree.nodeData(ret).opt_node.unwrap()) |expr| child.failed_expr = .{ .file = decl.file, .node = expr };
+            }
+            _ = try result.type_value.scalar();
+        }
         if (child.blocks.items.len != s.blocks.items.len) return error.RuntimeArgument;
         for (child.values.items[body_start..]) |v| if (v.kind != .constant) return error.RuntimeArgument;
         // Byte parameters materialize a data address during binding. A folded

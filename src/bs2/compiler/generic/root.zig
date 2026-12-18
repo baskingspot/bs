@@ -122,9 +122,11 @@ pub fn isInline(zir: Zir, func: Inst.Index) bool {
     return (operand(zir, func, body[1]) catch return false) == body[0].toRef();
 }
 
+pub const Site = union(enum) { declaration, parameter: usize, result };
+
 /// Pass a function declaration's value instruction. Parameters borrow buf
 /// (unspecified on failure); instruction references belong to zir.
-pub fn decode(zir: Zir, func: Inst.Index, buf: []Parameter) Error!Signature {
+pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error!Signature {
     const tags = zir.instructions.items(.tag);
     const regular = isRegular(zir, func);
     if (!regular and !isInline(zir, func)) return error.UnsupportedSignature;
@@ -133,6 +135,7 @@ pub fn decode(zir: Zir, func: Inst.Index, buf: []Parameter) Error!Signature {
     var noalias_bits = noaliasBits(zir, func, info);
     const params = info.param_body[0..info.total_params_len];
     for (params, 0..) |param, i| {
+        errdefer site.* = .{ .parameter = i };
         const inst = zir.instructions.get(@backingInt(param));
         const ty: Type = switch (inst.tag) {
             .param_anytype, .param_anytype_comptime => .any_type,
@@ -157,6 +160,7 @@ pub fn decode(zir: Zir, func: Inst.Index, buf: []Parameter) Error!Signature {
             .ty = ty,
         };
     }
+    errdefer site.* = .result;
     const body = info.ret_ty_body;
     // Account for all work before the wrapper, including @TypeOf's block.
     if (!info.inferred_error_set and body.len >= 2) wrapped: {
@@ -341,6 +345,11 @@ fn lower(source: [:0]const u8) !Zir {
     errdefer zir.deinit(testing.allocator);
     try testing.expect(!zir.hasCompileErrors());
     return zir;
+}
+
+fn decode(zir: Zir, func: Inst.Index, buf: []Parameter) Error!Signature {
+    var site: Site = .declaration;
+    return decodeAt(zir, func, buf, &site);
 }
 
 fn function(zir: Zir) Inst.Index {
