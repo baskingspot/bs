@@ -4,6 +4,7 @@ const zon = @import("build.zig.zon");
 
 const codegen_tests = @import("src/bs2/codegen_tests.zig");
 const component_tests = @import("src/bs2/component_tests.zig");
+const host_tests = @import("src/bs2/host_tests.zig");
 const leaf_tests = @import("src/bs2/leaf_tests.zig");
 const syntax_tests = @import("src/bs2/syntax_tests.zig");
 
@@ -241,6 +242,12 @@ pub fn build(b: *std.Build) void {
     });
     const driver_exe = b.addExecutable(.{ .name = "bs2", .root_module = driver });
     b.step("bs2", "Install the experimental Debug compiler").dependOn(&b.addInstallArtifact(driver_exe, .{}).step);
+    const driver_tests = b.addRunArtifact(b.addTest(.{ .root_module = driver }));
+    b.step("test-bs2-driver", "Replay compiler server updates").dependOn(&driver_tests.step);
+    // Both hosts use the full compiler. Compile it once for the pair.
+    const host = domains.group("host_tests");
+    host.addImport(frontend.name, frontend.module);
+    for (driver.import_table.keys(), driver.import_table.values()) |name, dep| host.addImport(name, dep);
     if (target.result.cpu.arch == .x86_64 and target.result.os.tag == .linux) {
         const inputs = b.addWriteFiles();
         _ = inputs.add("lib.zig", "pub fn leaf() u8 { return 40; }");
@@ -719,7 +726,7 @@ const Bs2Domains = struct {
         const step = d.b.step("test-" ++ name, "Run bs2 " ++ name ++ " tests");
         step.dependOn(&d.b.addRunArtifact(d.b.addTest(.{ .root_module = module })).step);
         // New domains run independently until a batch imports them.
-        inline for (.{ codegen_tests, component_tests, leaf_tests, syntax_tests }) |batch| if (@hasDecl(batch, name)) return module;
+        inline for (.{ codegen_tests, component_tests, host_tests, leaf_tests, syntax_tests }) |batch| if (@hasDecl(batch, name)) return module;
         d.suite.dependOn(step);
         return module;
     }

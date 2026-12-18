@@ -124,7 +124,7 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
         return 0;
     }
     var revision: Revision = .init(init.arena.allocator(), root);
-    const analysis = revision.analyze(init, &session, command);
+    const analysis = revision.analyze(Host{ .process = init }, &session, command);
     try errors.writeAll(revision.cc_errors.written());
     analysis catch |err| {
         if (session.diagnostic) |diag| {
@@ -240,11 +240,6 @@ const Revision = struct {
         return zig;
     }
 
-    fn library(r: *Revision, process: std.process.Init, flag: ?[]const u8) ![]const u8 {
-        if (try toolchain.libraryOverride(flag, process.environ_map.get("ZIG_LIB_DIR"))) |lib| return lib;
-        return (try zigEnv(r.arena, process.io, try r.upstream(process))).lib_dir;
-    }
-
     fn watch(r: *Revision, input: []const u8) !void {
         if (r.inputs.items.len != 0) try r.inputs.append(r.arena, 0);
         try r.inputs.append(r.arena, @backingInt(std.zig.Server.Message.PathPrefix.cwd) + 1);
@@ -260,8 +255,7 @@ const Revision = struct {
         }
     }
 
-    fn analyze(r: *Revision, process: std.process.Init, session: *Session, command: cli.Command) !void {
-        const io = process.io;
+    fn analyze(r: *Revision, host: anytype, session: *Session, command: cli.Command) !void {
         const basename = Dir.path.basename(r.root);
         var requested: ?[]const u8 = switch (command) {
             .@"test" => |t| try session.requestTests(basename, t.filters),
@@ -283,12 +277,12 @@ const Revision = struct {
         if (listen) for (opts.c_sources) |source| try r.watch(source);
         while (requested) |name| {
             if (r.zig_lib_dir == null and Session.stdRelative(name) != null) {
-                r.zig_lib_dir = try r.library(process, opts.zig_lib_dir);
+                r.zig_lib_dir = try host.library(r, opts.zig_lib_dir);
             }
             const input = try r.path(name);
             if (listen) try r.watch(input);
             r.reading = input;
-            const bytes = try Dir.cwd().readFileAllocOptions(io, input, session.gpa, .limited(1 << 28), .of(u8), 0);
+            const bytes = try host.readSource(session.gpa, input);
             defer session.gpa.free(bytes);
             r.reading = null;
             if (r.check_hash) |*hash| {
@@ -297,31 +291,23 @@ const Revision = struct {
             }
             requested = try session.supply(bytes);
         }
-        switch (command) {
-            .build_exe, .run, .@"test" => |b| {
-                const objects = try r.arena.alloc(Session.LinkInput, b.objects.len + b.c_sources.len);
-                const archives = try r.arena.alloc(Session.LinkInput, b.archives.len);
-                try r.readInputs(io, b.objects, objects[0..b.objects.len], listen);
-                try r.readInputs(io, b.archives, archives, listen);
-                if (b.c_sources.len != 0) {
-                    const zig = try r.upstream(process);
-                    const triple = if (std.mem.eql(u8, b.target, "native")) "x86_64-linux-" ++ @tagName(builtin.abi) else b.target;
-                    const cache = if (b.listen) |listener| listener.cache_dir else ".zig-cache/bs2";
-                    var headers: std.ArrayList([]const u8) = .empty;
-                    const batch = c_sources.compile(r.arena, io, zig, triple, b.c_sources, b.c_options, cache, &r.cc_errors.writer, &headers);
-                    if (listen) for (headers.items) |header| try r.watch(header);
-                    for (objects[b.objects.len..], b.c_sources, try batch) |*input, name, bytes| {
-                        input.* = .{ .name = name, .bytes = bytes };
-                    }
-                }
-                r.objects = objects;
-                r.archives = archives;
-            },
-            else => {},
-        }
+        if (opts.objects.len + opts.archives.len + opts.c_sources.len != 0) try host.linkInputs(r, opts);
     }
 
-    fn update(r: *Revision, process: std.process.Init, session: *Session, command: cli.Command) !std.Build.Cache.BinDigest {
+    /// The reply belongs to this update's arena, including any diagnostic
+    /// copied from the session before the next request clears it.
+    fn update(r: *Revision, host: anytype, session: *Session, command: cli.Command) !protocol.Result {
+        var result: protocol.Result = .empty;
+        if (r.compile(host, session, command)) |digest| {
+            result.artifact = .{ .digest = digest, .cache_hit = false };
+        } else |err| {
+            result.errors = try r.failure(session, err);
+        }
+        result.file_system_inputs = r.inputs.items;
+        return result;
+    }
+
+    fn compile(r: *Revision, host: anytype, session: *Session, command: cli.Command) !std.Build.Cache.BinDigest {
         // Zig reports a digest even for a successful check with no output file.
         const opts = command.listener().?;
         if (command.checkOnly()) {
@@ -341,8 +327,8 @@ const Revision = struct {
                 else => unreachable,
             }
         }
-        try r.analyze(process, session, command);
-        errdefer session.cancel();
+        try r.analyze(host, session, command);
+        errdefer if (session.state != .idle) session.cancel();
         if (r.check_hash) |*hash| {
             session.cancel();
             for ([_][]const Session.LinkInput{ r.objects, r.archives }) |inputs| {
@@ -359,7 +345,9 @@ const Revision = struct {
         var digest: std.Build.Cache.BinDigest = undefined;
         std.crypto.hash.Blake3.hash(image, &digest, .{});
         const output = try r.arena.print("{s}/o/{x}/{s}", .{ opts.cache_dir, &digest, opts.name });
-        try publish(process.io, output, image, .cache, outputMode(command));
+        // Linking committed reusable work, but Maker may only see a digest
+        // after publication. Even an unchanged retry must publish again.
+        try host.publishCache(output, image, outputMode(command));
         return digest;
     }
 
@@ -399,6 +387,45 @@ const Revision = struct {
     }
 };
 
+const Host = struct {
+    process: std.process.Init,
+
+    fn library(h: Host, r: *Revision, flag: ?[]const u8) ![]const u8 {
+        if (try toolchain.libraryOverride(flag, h.process.environ_map.get("ZIG_LIB_DIR"))) |lib| return lib;
+        return (try zigEnv(r.arena, h.process.io, try r.upstream(h.process))).lib_dir;
+    }
+
+    fn readSource(h: Host, gpa: Allocator, input: []const u8) ![:0]const u8 {
+        return Dir.cwd().readFileAllocOptions(h.process.io, input, gpa, .limited(1 << 28), .of(u8), 0);
+    }
+
+    fn linkInputs(h: Host, r: *Revision, b: *const cli.Build) !void {
+        const io = h.process.io;
+        const listen = b.listen != null;
+        const objects = try r.arena.alloc(Session.LinkInput, b.objects.len + b.c_sources.len);
+        const archives = try r.arena.alloc(Session.LinkInput, b.archives.len);
+        try r.readInputs(io, b.objects, objects[0..b.objects.len], listen);
+        try r.readInputs(io, b.archives, archives, listen);
+        if (b.c_sources.len != 0) {
+            const zig = try r.upstream(h.process);
+            const triple = if (std.mem.eql(u8, b.target, "native")) "x86_64-linux-" ++ @tagName(builtin.abi) else b.target;
+            const cache = if (b.listen) |listener| listener.cache_dir else ".zig-cache/bs2";
+            var headers: std.ArrayList([]const u8) = .empty;
+            const batch = c_sources.compile(r.arena, io, zig, triple, b.c_sources, b.c_options, cache, &r.cc_errors.writer, &headers);
+            if (listen) for (headers.items) |header| try r.watch(header);
+            for (objects[b.objects.len..], b.c_sources, try batch) |*input, name, bytes| {
+                input.* = .{ .name = name, .bytes = bytes };
+            }
+        }
+        r.objects = objects;
+        r.archives = archives;
+    }
+
+    fn publishCache(h: Host, path: []const u8, image: []const u8, output: std.builtin.OutputMode) !void {
+        try publish(h.process.io, path, image, .cache, output);
+    }
+};
+
 fn serve(init: std.process.Init, session: *Session, command: cli.Command, root: []const u8) !void {
     const io = init.io;
     var wire: protocol.Session = .empty;
@@ -424,13 +451,7 @@ fn serve(init: std.process.Init, session: *Session, command: cli.Command, root: 
             var scratch = std.heap.ArenaAllocator.init(session.gpa);
             defer scratch.deinit();
             var revision: Revision = .init(scratch.allocator(), root);
-            var result: protocol.Result = .empty;
-            if (revision.update(init, session, command)) |digest| {
-                result.artifact = .{ .digest = digest, .cache_hit = false };
-            } else |err| {
-                result.errors = try revision.failure(session, err);
-            }
-            result.file_system_inputs = revision.inputs.items;
+            const result = try revision.update(Host{ .process = init }, session, command);
             var storage: []u8 = &buf;
             while (true) {
                 const response = wire.respond(result, storage) catch |err| switch (err) {
@@ -445,4 +466,92 @@ fn serve(init: std.process.Init, session: *Session, command: cli.Command, root: 
             }
         }
     }
+}
+
+test "listener retries publication after an edit, independent of earlier diagnostics" {
+    const testing = std.testing;
+    const Digest = std.Build.Cache.BinDigest;
+    const Replay = struct {
+        const Self = @This();
+
+        leaf: ?[]const u8,
+        full: bool = false,
+        attempted: ?Digest = null,
+
+        fn readSource(h: *Self, gpa: Allocator, path: []const u8) ![:0]const u8 {
+            if (std.mem.eql(u8, path, "src/app.zig")) {
+                return gpa.dupeSentinel(u8, "pub fn main() u8 { return @import(\"lib.zig\").leaf(); }", 0);
+            }
+            try testing.expectEqualStrings("src/lib.zig", path);
+            return gpa.dupeSentinel(u8, h.leaf orelse return error.FileNotFound, 0);
+        }
+
+        fn publishCache(h: *Self, path: []const u8, image: []const u8, output: std.builtin.OutputMode) !void {
+            try testing.expect(h.attempted == null);
+            try testing.expectEqual(.Exe, output);
+            var digest: Digest = undefined;
+            std.crypto.hash.Blake3.hash(image, &digest, .{});
+            var buf: [64]u8 = undefined;
+            try testing.expectEqualStrings(try std.mem.print(&buf, "cache/o/{x}/app", .{&digest}), path);
+            h.attempted = digest;
+            if (h.full) return error.NoSpaceLeft;
+        }
+
+        fn library(_: *Self, _: *Revision, _: ?[]const u8) ![]const u8 {
+            unreachable;
+        }
+
+        fn linkInputs(_: *Self, _: *Revision, _: *const cli.Build) !void {
+            unreachable;
+        }
+    };
+    var args = std.heap.ArenaAllocator.init(testing.allocator);
+    defer args.deinit();
+    const command = try cli.parse(args.allocator(), &.{ "build-exe", "src/app.zig", "--listen=-", "--cache-dir", "cache" });
+    var session = Session.init(testing.allocator);
+    defer session.deinit();
+    const original = "pub fn leaf() u8 { return 42; }";
+    const edit = "pub fn leaf() u8 { return 7; }";
+    var attempts: std.ArrayList(Digest) = .empty;
+    for ([_]struct { leaf: ?[]const u8, message: ?[]const u8 = null, column: ?u32 = null, full: bool = false }{
+        .{ .leaf = original },
+        .{ .leaf = "pub fn leaf() u8 { return (; }", .message = "expected expression, found ';'", .column = 27 },
+        .{ .leaf = null, .message = "cannot read src/lib.zig: FileNotFound" },
+        .{ .leaf = "pub fn leaf() u8 { return 256; }", .message = "type 'u8' cannot represent integer value '256'", .column = 26 },
+        .{ .leaf = edit, .full = true, .message = "NoSpaceLeft" },
+        .{ .leaf = edit },
+        .{ .leaf = original },
+    }) |step| {
+        var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+        defer scratch.deinit();
+        var revision: Revision = .init(scratch.allocator(), command.build_exe.root);
+        var host: Replay = .{ .leaf = step.leaf, .full = step.full };
+        const result = try revision.update(&host, &session, command);
+        try testing.expect(session.state == .idle);
+        try testing.expectEqualStrings("\x01src/app.zig\x00\x01src/lib.zig", result.file_system_inputs);
+        if (host.attempted) |digest| try attempts.append(args.allocator(), digest);
+        const errors = result.errors;
+        if (step.message) |message| {
+            try testing.expect(result.artifact == null);
+            try testing.expectEqual(1, errors.errorMessageCount());
+            const err = errors.getErrorMessage(errors.getMessages()[0]);
+            try testing.expectEqualStrings(message, errors.nullTerminatedString(err.msg));
+            if (step.column) |column| {
+                const loc = errors.getSourceLocation(err.src_loc);
+                try testing.expectEqualStrings("src/lib.zig", errors.nullTerminatedString(loc.src_path));
+                try testing.expectEqual(column, loc.column);
+            } else try testing.expect(err.src_loc == .none);
+            try testing.expectEqual(step.full, host.attempted != null);
+        } else {
+            try testing.expectEqual(0, errors.errorMessageCount());
+            const digest = result.artifact.?.digest;
+            try testing.expectEqual(digest, host.attempted.?);
+            if (std.mem.eql(u8, step.leaf.?, edit)) try testing.expectEqual(0, session.committed.?.files.parsed);
+        }
+    }
+    try testing.expectEqual(4, attempts.items.len);
+    const first, const failed, const retry, const reverted = attempts.items[0..4].*;
+    try testing.expect(!std.mem.eql(u8, &first, &failed));
+    try testing.expectEqual(failed, retry);
+    try testing.expectEqual(first, reverted);
 }

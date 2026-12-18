@@ -54,7 +54,7 @@ pub fn compareFresh(allocator: Allocator, source: [:0]const u8, entry: []const u
     try testing.expectEqualSlices(u8, image, actual);
 }
 
-const Outcome = error{ Overflow, OutOfRange, ReachedUnreachable }!u64;
+pub const Outcome = error{ Overflow, OutOfRange, ReachedUnreachable }!u64;
 
 pub fn checkSource(s: *Session, source: [:0]const u8, entry: []const u8, expected: Outcome) !void {
     try checkFiles(s, &.{.{ .path = "root.zig", .bytes = source }}, entry, expected);

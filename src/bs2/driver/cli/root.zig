@@ -212,6 +212,11 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             i += 1;
             if (i == args.len or args[i].len == 0 or args[i][0] == '-') return error.MissingTarget;
             target = args[i];
+        } else if (!translate and std.mem.eql(u8, arg, "-mcpu")) {
+            // Maker makes target.resolve's baseline explicit for non-native targets.
+            i += 1;
+            if (i == args.len or args[i].len == 0 or args[i][0] == '-') return error.MissingArgument;
+            if (!std.mem.eql(u8, args[i], "baseline")) return error.UnsupportedOption;
         } else if (std.mem.eql(u8, arg, "-O") or std.mem.eql(u8, arg, "-Odebug")) {
             if (debug) return error.DuplicateOption;
             if (arg.len == 2) {
@@ -440,6 +445,26 @@ test "build-obj accepts a direct destination or a Maker listener but no entry" {
     const cmd = try parse(arena.allocator(), &.{ "build-obj", "-Odebug", "-Mroot=src/math.zig", "--name", "lib", "--cache-dir", "cache", "--listen=-" });
     try testing.expect(cmd == .build_obj);
     try testing.expectEqualDeep(Listen{ .name = "lib.o", .cache_dir = "cache" }, cmd.listener().?);
+}
+
+test "Maker spells out the baseline CPU for an explicit target" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "build-lib", "build-exe", "test" }) |cmd| {
+        const command = try parse(a, &.{ cmd, "-Odebug", "-target", "x86_64-linux", "-mcpu", "baseline", "-Mroot=app.zig", "--listen=-" });
+        const build = switch (command) {
+            .build_lib, .build_exe, .@"test" => |b| b,
+            else => return error.UnexpectedCommand,
+        };
+        try testing.expectEqualStrings("x86_64-linux", build.target);
+        try testing.expectEqualStrings("app.zig", build.root);
+        try testing.expect(command.listener() != null);
+    }
+    try testing.expectError(error.MissingArgument, parse(a, &.{ "build-lib", "lib.zig", "-mcpu" }));
+    for ([_][]const u8{ "native", "baseline+avx", "x86_64_v3" }) |cpu| {
+        try testing.expectError(error.UnsupportedOption, parse(a, &.{ "test", "app.zig", "-mcpu", cpu }));
+    }
 }
 
 test "Maker links a Debug static Zig library with its generated include directory" {
