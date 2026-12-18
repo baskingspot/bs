@@ -2989,7 +2989,11 @@ fn mathRuntime(b: *std.Build, bs2: *std.Build.Module, zig_lib_dir: []const u8) v
         math.addFileArg(script);
         inline for (ops) |op| math.addArgs(&.{ "-u", op, "-u", op ++ "f" });
         math.addArgs(&.{ "-u", "__udivmodti4" });
-        if (i == 1) math.addArgs(&.{ "-u", "__bs_divide" });
+        if (i == 1) {
+            math.addArgs(&.{ "-u", "__bs_divide" });
+            inline for (std.enums.values(@import("src/bs2/compiler/ir/extended.zig").Op)) |op|
+                math.addArgs(&.{ "-u", op.symbol(false), "-u", op.symbol(true) });
+        }
         math.addFileArg(rt.getEmittedBin());
         math.addArg("-o");
         const trim = b.addRunArtifact(tool);

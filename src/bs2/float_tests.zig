@@ -3,6 +3,7 @@ const assert = std.debug.assert;
 const print = std.debug.print;
 const testing = std.testing;
 
+const ir = @import("ir");
 const memory = @import("memory");
 
 const numeric = @import("numeric_tests.zig");
@@ -295,7 +296,45 @@ test "private extended float calls keep both words through comparisons and integ
     , "main");
     defer testing.allocator.free(image);
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
-    try testing.expectError(error.UnsupportedExpression, s.begin("fn add(x: f128) f128 { return x + 1.0; } export fn main() u8 { return @intFromFloat(add(1.0)); }", "main"));
+}
+
+test "extended arithmetic retains the last significand bit through calls and cancellation" {
+    // For d = one ulp at 1, (1 + d)² rounds to 1 + 2d. Each halfway
+    // sum rounds toward the neighbor with an even low bit.
+    const source =
+        \\fn negative(x: anytype) bool {
+        \\    return @as(@Int(.signed, @bitSizeOf(@TypeOf(x))), @bitCast(x)) < 0;
+        \\}
+        \\noinline fn check(comptime T: type, x: T, d: T) bool {
+        \\    const values = [_]T{ -x, x, 1 };
+        \\    if (!negative(values[0]) or negative(values[1]) or values[1] <= values[2]) return false;
+        \\    if (@TypeOf(x + d) != T or x <= 1 or x == 1) return false;
+        \\    if (x - 1 != d or 1 + d != x or -x >= -1) return false;
+        \\    if (x * x - 1 != 2 * d or x / 2 - 0.5 != d / 2) return false;
+        \\    return x + d / 2 == x + d and 1 + d / 2 == 1;
+        \\}
+        \\export fn main() u8 {
+        \\    if (!check(f80, 0x1.0000000000000002p0, 0x1p-63)) return 1;
+        \\    if (!check(f128, 0x1.0000000000000000000000000001p0, 0x1p-112)) return 2;
+        \\    if (!check(c_longdouble, 0x1.0000000000000002p0, 0x1p-63)) return 3;
+        \\    return 42;
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(source, "main");
+    var cells: [512]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [2048]u64 = undefined;
+    const graph = try tests.prepareGraph(&s, "main", &mem);
+    try testing.expectEqual(42, try graph.execute(&.{}, &frames, &scratch, .{ .blocks = 128 }, &mem));
+    if (tests.native) {
+        try s.generate();
+        const image = try s.finish();
+        defer testing.allocator.free(image);
+        try tests.execute(image, .{ .exited = 42 });
+    }
 }
 
 test "binary128 truncates before checking signed integer bounds" {

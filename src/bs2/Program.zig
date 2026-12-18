@@ -1196,6 +1196,7 @@ pub const Element = union(enum) {
     pub const byte: Element = .{ .scalar = .{ .integer = ir.Width.byte.integer() } };
 
     scalar: Scalar,
+    extended: Inst.Ref,
     row: FixedArray,
     vector: Vector,
     record: *const Record,
@@ -1246,6 +1247,7 @@ pub const Element = union(enum) {
     pub fn layout(e: Element) Layout {
         assert(e != .incomplete);
         if (e == .row) return e.row.layout();
+        if (e == .extended) return .{ .size = 16, .alignment = 16 };
         if (e == .vector) return e.vector.layout() catch unreachable;
         if (e == .slice) return .{ .size = 16, .alignment = 8 };
         if (e == .type_value or e == .callback or e == .address) return .{ .size = 8, .alignment = 8 };
@@ -2201,7 +2203,7 @@ pub const TypeValue = union(enum) {
     }
 
     pub fn extendedFloat(ty: TypeValue) bool {
-        return ty.is(.f80_type) or ty.is(.f128_type);
+        return ty.is(.f80_type) or ty.is(.f128_type) or ty.is(.c_longdouble_type);
     }
 
     pub fn wordPair(ty: TypeValue) ?Int {
@@ -2493,19 +2495,24 @@ pub const ScalarArgument = struct { ty: Scalar, bits: ?u64 };
 // These constants never occupy a runtime scalar slot.
 pub const ExtendedFloat = union(enum) {
     binary80: f80,
+    long_double: f80,
     binary128: f128,
 
     pub fn carrier(target: Inst.Ref) Int {
-        return Int.init(.unsigned, if (target == .f80_type) 80 else 128) catch unreachable;
+        return Int.init(.unsigned, if (target == .f128_type) 128 else 80) catch unreachable;
     }
 
     pub fn ref(x: ExtendedFloat) Inst.Ref {
-        return if (x == .binary80) .f80_type else .f128_type;
+        return switch (x) {
+            .binary80 => .f80_type,
+            .long_double => .c_longdouble_type,
+            .binary128 => .f128_type,
+        };
     }
 
     pub fn bits(x: ExtendedFloat) u128 {
         return switch (x) {
-            .binary80 => |v| @as(u80, @bitCast(v)),
+            .binary80, .long_double => |v| @as(u80, @bitCast(v)),
             .binary128 => |v| @bitCast(v),
         };
     }
@@ -2513,6 +2520,7 @@ pub const ExtendedFloat = union(enum) {
     pub fn fromBits(ty: Inst.Ref, n: Int.Literal) ExtendedFloat {
         return switch (ty) {
             .f80_type => .{ .binary80 = @bitCast(@as(i80, @truncate(n))) },
+            .c_longdouble_type => .{ .long_double = @bitCast(@as(i80, @truncate(n))) },
             .f128_type => .{ .binary128 = @bitCast(@as(i128, @truncate(n))) },
             else => unreachable,
         };
@@ -2563,6 +2571,7 @@ pub const Argument = union(enum) {
     literal: Int.Literal,
     float_literal: u128,
     inferred: Scalar,
+    inferred_extended: Inst.Ref,
     inferred_vector: Vector,
     inferred_record: RecordType,
     inferred_array: ArrayInfo,
@@ -3449,7 +3458,7 @@ pub const Signature = struct {
     writable_children: std.bit_set.Static(max_parameters),
     floats: ir.FloatAbi,
     // Two integer slots carry the bits, never an integer source type.
-    extended: std.bit_set.Static(max_parameters),
+    extended: [max_parameters]Inst.Ref,
     // Source positions, before erasure and multi-word expansion. scalars holds the lane.
     vector_lens: [max_parameters]u16,
     // Immutable addresses occupy one slot. Retain the integer type in
@@ -3479,7 +3488,7 @@ pub const Signature = struct {
             .nested_slices = .empty,
             .writable_children = .empty,
             .floats = .empty,
-            .extended = .empty,
+            .extended = @splat(.none),
             .vector_lens = @splat(0),
             .indirect_ints = .empty,
             .indirect_vectors = @splat(null),
@@ -3702,6 +3711,7 @@ pub const Signature = struct {
         }
         if (spec == .type_of) return switch (sig.instance[spec.type_of]) {
             .extended_float => |v| v.ref(),
+            .inferred_extended => |ref| ref,
             .float_literal => .comptime_float_type,
             else => null,
         };
@@ -3799,6 +3809,11 @@ pub const Signature = struct {
             if (param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
             sig.passing[index] = .writable;
             sig.scalars[index] = .{ .integer = arg.inferred_packed_pointer.child };
+            return;
+        }
+        if (arg == .inferred_extended) {
+            if (param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
+            sig.scalars[index] = sig.extendedParameter(index, arg.inferred_extended);
             return;
         }
         if (arg == .inferred_vector) {
@@ -4132,7 +4147,7 @@ pub const Signature = struct {
     pub fn runtime(sig: *const Signature, index: usize) bool {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
-            .fixed, .shared_table, .inferred, .inferred_vector, .inferred_pointer, .inferred_packed_pointer, .inferred_array, .inferred_record => true,
+            .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_packed_pointer, .inferred_array, .inferred_record => true,
             .target_cpu, .type_arg, .record_type, .literal, .float_literal, .value_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_enum, .inline_union, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function => false,
         };
     }
@@ -4170,13 +4185,13 @@ pub const Signature = struct {
     }
 
     fn scalarParameter(sig: *const Signature, index: usize) !Scalar {
-        if (sig.extended.isSet(index)) return error.UnsupportedSignature;
+        if (sig.extended[index] != .none) return error.UnsupportedSignature;
         if (sig.passing[index] != .value or sig.callbacks.isSet(index) or sig.error_params.isSet(index) or sig.vector_lens[index] != 0 or sig.indirectType(index) != null) return error.UnsupportedSignature;
         return sig.scalars[index];
     }
 
     fn extendedParameter(sig: *Signature, index: usize, ref: Inst.Ref) Scalar {
-        sig.extended.set(index);
+        sig.extended[index] = ref;
         return .{ .integer = ExtendedFloat.carrier(ref) };
     }
 
@@ -4254,7 +4269,7 @@ pub const Signature = struct {
         if (!a.callbacks.eql(b.callbacks)) return false;
         if (!a.discarded.eql(b.discarded)) return false;
         if (!std.mem.eql(u16, &a.vector_lens, &b.vector_lens)) return false;
-        if (!a.extended.eql(b.extended)) return false;
+        if (!std.mem.eql(Inst.Ref, &a.extended, &b.extended)) return false;
         if (!a.indirect_ints.eql(b.indirect_ints)) return false;
         if (!std.mem.eql(?u8, &a.indirect_vectors, &b.indirect_vectors)) return false;
         if (a.floats.result != b.floats.result or !a.floats.args.eql(b.floats.args)) return false;

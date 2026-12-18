@@ -144,11 +144,94 @@ pub const FloatOp = enum {
 
 // Zig 0.17.1's constant folder reduces twice for negative dividends.
 // Its x86 backend instead adds the divisor once for opposite nonzero signs.
-pub fn floatMod(a: anytype, b: @TypeOf(a), folded: bool) @TypeOf(a) {
+fn floatMod(a: anytype, b: @TypeOf(a), folded: bool) @TypeOf(a) {
     const r = @rem(a, b);
     if (folded) return if (a < 0) @rem(r + b, b) else r;
     return if (r != 0 and std.math.signbit(r) != std.math.signbit(b)) r + b else r;
 }
+
+pub const ExtendedOp = @import("extended.zig").Op;
+
+/// A rounded division first produces a quotient at the operand width.
+/// Folding and runtime lowering must apply the same second operation.
+pub const FloatArithmetic = enum {
+    add,
+    sub,
+    mul,
+    div,
+    div_floor,
+    div_ceil,
+    div_trunc,
+    div_exact,
+    rem,
+    mod,
+    mod_rem,
+
+    pub fn binary(op: FloatArithmetic) FloatOp {
+        return switch (op) {
+            .div_floor, .div_ceil, .div_trunc, .div_exact => .div,
+            .mod_rem => .rem,
+            inline else => |t| @field(FloatOp, @tagName(t)),
+        };
+    }
+
+    pub fn rounding(op: FloatArithmetic) ?FloatUnary {
+        return switch (op) {
+            .div_floor => .floor,
+            .div_ceil => .ceil,
+            .div_trunc, .div_exact => .trunc,
+            else => null,
+        };
+    }
+
+    pub fn fold(op: FloatArithmetic, a: anytype, b: @TypeOf(a)) !@TypeOf(a) {
+        if (op == .div_exact) {
+            if (b == 0) return error.DivisionByZero;
+            if (@rem(a, b) != 0) return error.UnexpectedRemainder;
+        }
+        const result = floatArithmetic(op.binary(), a, b, true);
+        if (op == .mod_rem and !(a >= 0 and b >= 0) and result != 0) return error.UnsupportedSignedDivision;
+        return if (op.rounding()) |round| round.apply(result) else result;
+    }
+
+    pub fn foldBits(op: FloatArithmetic, width: Width, left: u64, right: u64) !u64 {
+        switch (width) {
+            inline .word, .dword, .qword => |w| {
+                const U = @Int(.unsigned, @backingInt(w));
+                const a: FloatType(w) = @bitCast(@as(U, @truncate(left)));
+                const b: FloatType(w) = @bitCast(@as(U, @truncate(right)));
+                return @as(U, @bitCast(try op.fold(a, b)));
+            },
+            .byte => unreachable,
+        }
+    }
+};
+
+fn floatArithmetic(op: FloatOp, a: anytype, b: @TypeOf(a), folded: bool) @TypeOf(a) {
+    return switch (op) {
+        inline .add, .sub, .mul, .div => |t| @field(ExtendedOp, @tagName(t)).apply(a, b),
+        .rem => @rem(a, b),
+        .mod => floatMod(a, b, folded),
+        .min, .max => unreachable, // Extrema compare before coercing the winner.
+    };
+}
+
+pub const ExtendedBinary = struct {
+    /// Low then high word of each operand. The result uses pair_high.
+    args: [4]Ref,
+    quad: bool,
+    op: ExtendedOp,
+
+    pub fn libcall(b: ExtendedBinary) []const u8 {
+        return b.op.symbol(b.quad);
+    }
+
+    fn eval(b: ExtendedBinary, scratch: []const u64) u128 {
+        const lhs = @as(u128, scratch[b.args[1]]) << 64 | scratch[b.args[0]];
+        const rhs = @as(u128, scratch[b.args[3]]) << 64 | scratch[b.args[2]];
+        return if (b.quad) b.op.bits(f128, lhs, rhs) else b.op.bits(f80, lhs, rhs);
+    }
+};
 
 pub fn FloatType(comptime w: Width) type {
     return switch (w) {
@@ -274,6 +357,15 @@ pub fn intFromFloat(width: Width, sign: std.lang.Signedness, input: anytype) err
     return @as(u64, @bitCast(@as(i64, @intFromFloat(n)))) & width.mask();
 }
 
+/// Zig folds ties to the right; Debug x86 keeps the left signed zero.
+/// A pair of NaNs selects the right payload in either mode.
+pub fn keepFloatLeft(lhs: anytype, rhs: @TypeOf(lhs), minimum: bool, folded: bool) bool {
+    if (std.math.isNan(lhs)) return false;
+    if (std.math.isNan(rhs)) return true;
+    if (lhs == rhs) return !folded;
+    return (lhs < rhs) == minimum;
+}
+
 pub fn evalFloat(width: Width, op: anytype, left: u64, right: u64, folded: bool) u64 {
     switch (width) {
         inline .word, .dword, .qword => |w| {
@@ -282,25 +374,16 @@ pub fn evalFloat(width: Width, op: anytype, left: u64, right: u64, folded: bool)
             const lhs: F = @bitCast(@as(U, @truncate(left)));
             const rhs: F = @bitCast(@as(U, @truncate(right)));
             if (@TypeOf(op) == std.math.CompareOperator) return @intFromBool(std.math.compare(lhs, op, rhs));
+            if (op == .min or op == .max) {
+                const winner = if (keepFloatLeft(lhs, rhs, op == .min, folded)) left else right;
+                // Runtime binary16 narrows the selected single, quieting a signaling NaN.
+                return if (w == .word and !folded and winner & 0x7fff > 0x7c00) winner | 0x200 else winner;
+            }
             if (w == .word and !folded) {
                 if (std.math.isNan(lhs)) return left | 0x200;
                 if (std.math.isNan(rhs)) return (right | 0x200) ^ @as(u16, if (op == .sub) 0x8000 else 0);
             }
-            const result: F = switch (op) {
-                .add => lhs + rhs,
-                .sub => lhs - rhs,
-                .mul => lhs * rhs,
-                .div => lhs / rhs,
-                .rem => @rem(lhs, rhs),
-                .mod => floatMod(lhs, rhs, folded),
-                .min, .max => {
-                    // Debug x86 keeps lhs on ties; Zig's constant folder keeps rhs.
-                    if (std.math.isNan(lhs)) return right;
-                    if (std.math.isNan(rhs)) return left;
-                    if (lhs == rhs) return if (folded) right else left;
-                    return if ((lhs < rhs) == (op == .min)) left else right;
-                },
-            };
+            const result = floatArithmetic(op, lhs, rhs, folded);
             // Unlike the half arithmetic helpers, fmodf preserves the sign
             // of the invalid-operation NaN when narrowing back to half.
             if (w == .word and !folded and op != .rem and op != .mod and std.math.isNan(result)) return 0x7e00;
@@ -556,9 +639,10 @@ pub const Value = struct {
         /// Lowest or highest true lane, or the false-lane splat for an empty mask.
         scan_mask: struct { mask: Ref, empty: u8, reverse: bool },
         /// Unsigned dividend and divisor, low words first, then remainder storage.
-        /// Returns the low quotient word; quotient_high immediately follows.
+        /// Returns the low quotient word; pair_high immediately follows.
         divmod: [5]Ref,
-        quotient_high,
+        extended_binary: ExtendedBinary,
+        pair_high,
         /// Fresh destination, dividend and divisor, all by address. Returns dst.
         divide_words: struct { args: [3]Ref, plan: division.Plan },
         check_exact: Ref,
@@ -1024,16 +1108,19 @@ pub const Function = struct {
                     const dst = f.values[d.args[0]].kind;
                     if (dst != .alloc or dst.alloc.size < d.plan.bytes()) return error.InvalidRef;
                 },
-                .divmod => |args| {
+                inline .divmod, .extended_binary => |value, tag| {
+                    const args = if (tag == .divmod) value else value.args;
                     if (v.width != .qword) return error.WidthMismatch;
                     for (args) |ref| if (try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch;
-                    const dst = f.values[args[4]].kind;
-                    if (dst != .alloc or dst.alloc.size < 16 or dst.alloc.alignment < 16) return error.InvalidRef;
-                    if (i + 1 >= f.blocks[index].end or f.values[i + 1].kind != .quotient_high) return error.InvalidRef;
+                    if (tag == .divmod) {
+                        const dst = f.values[args[4]].kind;
+                        if (dst != .alloc or dst.alloc.size < 16 or dst.alloc.alignment < 16) return error.InvalidRef;
+                    }
+                    if (i + 1 >= f.blocks[index].end or f.values[i + 1].kind != .pair_high) return error.InvalidRef;
                 },
-                .quotient_high => {
+                .pair_high => {
                     if (v.width != .qword) return error.WidthMismatch;
-                    if (i == f.start(index) or f.values[i - 1].kind != .divmod) return error.InvalidRef;
+                    if (i == f.start(index) or (f.values[i - 1].kind != .divmod and f.values[i - 1].kind != .extended_binary)) return error.InvalidRef;
                 },
 
                 .shift => |s| {
@@ -1048,7 +1135,6 @@ pub const Function = struct {
                     const lhs = try f.widthOf(chain, index, i, b.lhs);
                     const rhs = try f.widthOf(chain, index, i, b.rhs);
                     if (tag == .float_binary and lhs == .byte) return error.WidthMismatch;
-                    if (tag == .float_binary and lhs == .word and (b.op == .min or b.op == .max)) return error.WidthMismatch;
                     if (tag == .float_compare and lhs != .dword and lhs != .qword) return error.WidthMismatch;
                     if (tag == .binary and b.bits != 0 and (Width.forBits(b.bits) != lhs or b.bits >= @backingInt(lhs) or !b.op.supportsPadding())) return error.WidthMismatch;
                     if (lhs != rhs or v.width != (if (tag == .float_compare) .byte else lhs)) return error.WidthMismatch;
@@ -1359,7 +1445,12 @@ pub const Function = struct {
                         scratch[i + 1] = @intCast(q >> 64);
                         break :blk @truncate(q);
                     },
-                    .quotient_high => scratch[i],
+                    .extended_binary => |b| blk: {
+                        const result = b.eval(scratch);
+                        scratch[i + 1] = @intCast(result >> 64);
+                        break :blk @truncate(result);
+                    },
+                    .pair_high => scratch[i],
                     .check_exact => |ref| if (scratch[ref] != 0) return error.UnexpectedRemainder else 0,
                     .check_overflow => |ref| if (scratch[ref] != 0) return error.Overflow else 0,
                     .nonnegative => |ref| if (v.width.signedValue(scratch[ref]) < 0) return error.OutOfRange else scratch[ref],
@@ -1670,6 +1761,23 @@ test "runtime float conversion admits unordered inputs but rejects both i64 neig
         try testing.expectEqual(1 << 63, try replay.execute(&.{@bitCast(x)}, &.{}, &scratch, 1));
     for ([_]f64{ -0x1.0000000000001p63, 0x1p63 }) |x|
         try testing.expectError(error.OutOfRange, replay.execute(&.{@bitCast(x)}, &.{}, &scratch, 1));
+}
+
+test "folded extrema retain the right zero and NaN payload at each width" {
+    inline for (.{ Width.word, Width.dword, Width.qword }) |width| {
+        const F = FloatType(width);
+        const U = @Int(.unsigned, @bitSizeOf(F));
+        const signal: F = @bitCast(@as(U, @bitCast(std.math.inf(F))) + 3);
+        const quiet = -std.math.nan(F);
+        const p: F = 0.0;
+        const m: F = -0.0;
+        inline for (.{ p, m, signal, quiet, signal, m }, .{ m, p, quiet, signal, m, signal }) |a, b| {
+            const x: U = @bitCast(a);
+            const y: U = @bitCast(b);
+            try testing.expectEqual(@as(U, @bitCast(comptime @min(a, b))), evalFloat(width, FloatOp.min, x, y, true));
+            try testing.expectEqual(@as(U, @bitCast(comptime @max(a, b))), evalFloat(width, FloatOp.max, x, y, true));
+        }
+    }
 }
 
 test "float operands and results require exact carriers and earlier definitions" {

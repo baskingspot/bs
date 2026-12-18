@@ -27,7 +27,66 @@ test "a trailing half never narrows scalar, interpreted or native extrema" {
         \\}
         \\export fn start() u8 { return check(32000, 255, 0x7d23, -1); }
     , "start", 42);
-    try testing.expectError(error.UnsupportedExpression, s.begin("export fn f(raw: u16) f32 { const x: f16 = @bitCast(raw); return @min(x, 1); } export fn start() u8 { return 0; }", "start"));
+}
+
+test "half extrema match Debug Zig bit for bit in replay and native code" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\export fn f(a: u16, b: u16) u32 {
+        \\    const x: f16 = @bitCast(a);
+        \\    const y: f16 = @bitCast(b);
+        \\    const lo: u16 = @bitCast(@min(x, y));
+        \\    const hi: u16 = @bitCast(@max(x, y));
+        \\    return (@as(u32, hi) << 16) | lo;
+        \\}
+        \\export fn start() u32 { return f(0, 0); }
+    , "start");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+    const page = try mapLeaf(job);
+    defer std.posix.munmap(page);
+    const run: *const fn (u16, u16) callconv(.c) u32 = @ptrCast(page.ptr);
+    const replay = try job.input.prepareReplay();
+    const edges = [_]u16{ 0, 0x8000, 1, 0x8001, 0x3ff, 0x400, 0x7bff, 0xfbff, 0x7c00, 0xfc00, 0x7c03, 0xfe21 };
+    for (edges) |a| for (edges) |b| {
+        const x: f16 = @bitCast(a);
+        const y: f16 = @bitCast(b);
+        const lo: u16 = @bitCast(@min(x, y));
+        const hi: u16 = @bitCast(@max(x, y));
+        const expected = (@as(u32, hi) << 16) | lo;
+        try testing.expectEqual(expected, try replay.execute(&.{ a, b }, &.{}, scratch, 32));
+        try testing.expectEqual(expected, run(a, b));
+    };
+}
+
+test "float vector extrema select independently and fold whole constant vectors first" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(n: f32, z: f32, x: f32) u8 {
+        \\    const V = @Vector(4, f32);
+        \\    const a = V{ n, z, x, -x };
+        \\    const b = V{ x, -z, n, x };
+        \\    const lo = @min(a, b);
+        \\    const hi = @max(a, b);
+        \\    if (lo[0] != x or lo[2] != x or lo[3] != -x or hi[3] != x) return 1;
+        \\    if (@as(u32, @bitCast(hi[1])) != 0x80000000) return 2;
+        \\    const cap = @min(a, b, V{ 1, 0, 3, 4 });
+        \\    if (cap[0] != 1 or @as(u32, @bitCast(cap[1])) != 0) return 3;
+        \\    const h: f16 = @floatCast(x);
+        \\    const left = @Vector(2, f16){ -0.0, h };
+        \\    const right = @Vector(2, f16){ 0.0, -h };
+        \\    const pair = @min(left, right);
+        \\    if (@as(u16, @bitCast(pair[0])) != 0x8000 or pair[1] != -h) return 4;
+        \\    const wide = @max(pair, @Vector(2, f64){ n, x });
+        \\    if (@as(u64, @bitCast(wide[0])) != 0x8000000000000000 or wide[1] != x) return 5;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return check(@bitCast(@as(u32, 0x7fc00001)), -0.0, 2); }
+    , "start", 42);
 }
 
 test "mixed extrema promote known winners by value and runtime peers by type" {

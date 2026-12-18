@@ -117,7 +117,7 @@ const Frame = struct {
                     .loop_param => |loop| {
                         // A later call in the loop precedes even the guard on re-entry.
                         if (i == start and f.args_intact) for (f.values[i..input.blocks[loop.back].end]) |body| {
-                            if (body.kind == .call or body.kind == .divmod or body.kind == .divide_words or body.kind == .mul_add or body.kind == .syscall or body.kind == .poison or body.kind == .copy_bytes or body.kind == .binary_dwords or
+                            if (body.kind == .call or body.kind == .divmod or body.kind == .extended_binary or body.kind == .divide_words or body.kind == .mul_add or body.kind == .syscall or body.kind == .poison or body.kind == .copy_bytes or body.kind == .binary_dwords or
                                 (body.kind == .float_unary and body.kind.float_unary.op.libcall(body.width) != null) or
                                 (body.kind == .float_binary and body.kind.float_binary.op.libcall(body.width) != null))
                             {
@@ -194,13 +194,13 @@ const Frame = struct {
                         for (input.arguments[args.start..][0..args.len]) |ref| try f.use(ref, true);
                         f.args_intact = false;
                     },
-                    inline .divmod, .mul_add, .divide_words => |payload, tag| {
-                        const args = if (tag == .divide_words) payload.args else payload;
+                    inline .divmod, .mul_add, .divide_words, .extended_binary => |payload, tag| {
+                        const args = if (tag == .divide_words or tag == .extended_binary) payload.args else payload;
                         for (args) |ref| try f.use(ref, true);
                         f.relocations += 1;
                         f.args_intact = false;
                     },
-                    .quotient_high => {},
+                    .pair_high => {},
                     .unary => |u| try f.use(u.operand, false),
                     .float_unary => |u| {
                         try f.use(u.operand, false);
@@ -919,6 +919,21 @@ const Emitter = struct {
     }
 
     fn floatOperands(e: *Emitter, lhs: ir.Ref, rhs: ir.Ref, swap: bool) !x86.Scalar {
+        if (e.frame.values[lhs].width == .word) {
+            // Only extrema reach here for halves. Widening uses both XMMs,
+            // so save lhs until rhs is ready and leave rhs in RAX as well.
+            std.debug.assert(swap);
+            try e.load(lhs);
+            try e.widenHalf(.dword);
+            try e.put(.mov_r10_rax);
+            try e.load(rhs);
+            try e.widenHalf(.dword);
+            try e.toXmm(.dword, .xmm0);
+            try e.put(.mov_rax_r10);
+            try e.toXmm(.dword, .xmm1);
+            try e.fromXmm(.dword, .xmm0);
+            return .single;
+        }
         const wide = e.frame.values[lhs].width == .qword;
         const first: x86.Xmm = if (swap) .xmm1 else .xmm0;
         const second: x86.Xmm = if (swap) .xmm0 else .xmm1;
@@ -1441,8 +1456,8 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.load(operands[0]);
                     try e.put(.syscall);
                 },
-                inline .divmod, .divide_words => |payload, tag| {
-                    const args = if (tag == .divide_words) payload.args else payload;
+                inline .divmod, .divide_words, .extended_binary => |payload, tag| {
+                    const args = if (tag == .divide_words or tag == .extended_binary) payload.args else payload;
                     for (args, 0..) |ref, reg| {
                         try e.load(ref);
                         try e.put(.{ .mov_arg_rax = @intCast(reg) });
@@ -1450,7 +1465,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     if (tag == .divide_words) {
                         try e.put(.{ .mov_eax = @bitCast(payload.plan) });
                         try e.put(.{ .mov_arg_rax = 3 });
-                    } else {
+                    } else if (tag == .divmod) {
                         // __udivmodti4 takes b in RDX:RCX (low:high) and returns RDX:RAX.
                         try e.put(.mov_rax_rdx);
                         try e.put(.or_rax_rcx);
@@ -1461,7 +1476,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     rel32[relocation] = e.bytes.items.len - 4;
                     relocation += 1;
                 },
-                .quotient_high => try e.put(.mov_rax_rdx),
+                .pair_high => try e.put(.mov_rax_rdx),
                 .call => |args| {
                     const operands = input.arguments[args.start..][0..args.len];
                     var outgoing: sysv.Arguments = .empty;
@@ -1541,7 +1556,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 .float_binary => |b| if (b.op.libcall(v.width) != null) {
                     rel32[relocation] = try e.floatRemainder(v.width, b.op, b.lhs, b.rhs);
                     relocation += 1;
-                } else if (v.width == .word) try e.halfBinary(b.op, b.lhs, b.rhs) else {
+                } else if (v.width == .word and b.op != .min and b.op != .max) try e.halfBinary(b.op, b.lhs, b.rhs) else {
                     // MIN/MAX choose their source on ties and unordered pairs.
                     // Put lhs there, restoring rhs from RAX only if lhs is NaN.
                     const extrema = b.op == .min or b.op == .max;
@@ -1563,8 +1578,9 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         .min => .min,
                         .max => .max,
                     } } });
-                    try e.fromXmm(v.width, .xmm0);
+                    try e.fromXmm(if (v.width == .word) .dword else v.width, .xmm0);
                     if (restore) try e.put(.cmovp_rax_rcx);
+                    if (v.width == .word) try e.narrowHalf(.dword);
                 },
                 .float_compare => |b| {
                     // Swap rather than negate: unordered operands satisfy neither < nor >=.

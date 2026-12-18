@@ -503,7 +503,7 @@ const Snapshot = struct {
                 switch (binding.dependency.kind) {
                     .call => try queue.demand(binding.decl, binding.dependency.instance_quota),
                     .math => |name| {
-                        if (std.mem.eql(u8, name, "__bs_divide")) s.math = .wide else if (s.math == .none) s.math = .scalar;
+                        if (std.mem.startsWith(u8, name, "__bs")) s.math = .wide else if (s.math == .none) s.math = .scalar;
                     },
                     .error_base => queue.needs_error_table = true,
                     .error_strings => queue.needs_error_names = true,

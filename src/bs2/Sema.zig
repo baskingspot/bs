@@ -629,7 +629,7 @@ const Local = union(enum) {
     float_literal: f128,
     extended_float: Program.ExtendedFloat,
     // Unsigned payload. For f80 the padding above bit 79 is always zero.
-    extended_pair: struct { bits: Wide, integral: bool = false },
+    extended_pair: struct { ty: Inst.Ref, bits: Wide, integral: bool = false },
     extended_slot: struct { ptr: ir.Ref, ty: Inst.Ref },
     float: ir.Ref,
     pointer: Pointer,
@@ -695,7 +695,7 @@ const Local = union(enum) {
     fn extendedType(local: Local) ?Inst.Ref {
         return switch (local) {
             .extended_float => |x| x.ref(),
-            .extended_pair => |x| Sema.extendedType(x.bits.ty),
+            .extended_pair => |x| x.ty,
             else => null,
         };
     }
@@ -917,13 +917,14 @@ const ScalarValue = union(enum) {
             const a = try floatLiteral(try lhs.number());
             const b = try floatLiteral(try rhs.number());
             if (comparison) return .{ .boolean = std.math.compare(a, op, b) };
-            return .literal(try literalArithmetic(op, a, b));
+            return .literal(try literalArithmetic(try floatArithmetic(op), a, b));
         }
         const width = widerFloat(if (lhs == .float) lhs.float.width else .word, if (rhs == .float) rhs.float.width else .word);
         const a = try lhs.floatBits(width, false);
         const b = try rhs.floatBits(width, false);
         if (comparison) return .{ .boolean = ir.evalFloat(width, op, a, b, true) != 0 };
-        const bits = try foldFloatArithmetic(width, op, a, b);
+        const float_op = try floatArithmetic(op);
+        const bits = try float_op.foldBits(width, a, b);
         return .{ .float = .{ .width = width, .bits = bits } };
     }
 };
@@ -3202,7 +3203,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         else if (ty.passing == .minimal)
             try s.minimalParameter(slot)
         else if (ty.wideInteger()) |int|
-            pairLocal(info.signature.extended.isSet(index), int, try s.parameter(slot, .qword), try s.parameter(slot + 1, .qword))
+            pairLocal(info.signature.extended[index], int, try s.parameter(slot, .qword), try s.parameter(slot + 1, .qword))
         else if (named.enums[index]) |e|
             .{ .enum_value = .{ .ty = e, .ref = try s.parameter(slot, Program.storageWidth(e.tag)) } }
         else if (named.records[index]) |ty_info|
@@ -3212,7 +3213,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         else if (ty.passing.isSlice() or ty.passing.isArray())
             .sequenceParameter(ty, param, try s.parameter(slot, .qword), if (span.len == 2) try s.parameter(slot + 1, .qword) else undefined, info.signature.sharedTable(index))
         else switch (ty.elem) {
-            .type_value, .slice, .incomplete, .row, .vector, .callback, .address => return error.UnsupportedSignature,
+            .type_value, .slice, .incomplete, .row, .vector, .callback, .address, .extended => return error.UnsupportedSignature,
             .scalar => |scalar| if (scalar.wideOptional()) .{ .optional = .{
                 .ty = scalar.optional,
                 .ref = try s.parameter(slot, .qword),
@@ -3308,9 +3309,10 @@ fn functionBody(s: *Sema, body: []const Inst.Index, result: Program.Result) !ir.
 
 fn bindKnown(s: *Sema, local: *Local, words: []const u64) !void {
     if (local.* == .extended_pair) {
+        const ty = local.extended_pair.ty;
         const pair = local.extended_pair.bits;
         const bits = @as(u128, words[pair.hi]) << 64 | words[pair.lo];
-        local.* = .{ .extended_float = .fromBits(extendedType(pair.ty), bits) };
+        local.* = .{ .extended_float = .fromBits(ty, bits) };
         return;
     }
     if (local.* == .wide) {
@@ -3335,7 +3337,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
     while (voids.next()) |index| try s.locals.put(s.arena, params[index].toRef(), .void_value);
     for (s.caller.instance, 0..) |arg, index| {
         const local: Local = switch (arg) {
-            .fixed, .shared_table, .inferred, .inferred_vector, .inferred_pointer, .inferred_packed_pointer, .inferred_array, .inferred_record, .void_value => continue,
+            .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_packed_pointer, .inferred_array, .inferred_record, .void_value => continue,
             .function => .{ .function = .{ .parameter = @intCast(index) } },
             .target_cpu => .target_cpu,
             .options => |o| .{ .options = o.fields },
@@ -4450,6 +4452,7 @@ const LayoutQuery = struct {
         const p = &q.file.program;
         const ref = if (q.scalar == null and q.file == q.sema.file) try q.sema.localTypeOperand(operand) else try p.typeOperand(operand);
         if (p.countType(ref)) |int| return .{ .scalar = .{ .integer = int } };
+        if (p.typeValue(ref).extendedFloat()) return .{ .extended = ref };
         if (q.scalar == null) if (try p.optionalElement(ref)) |elem| return elem;
         if (try pointer.decode(&p.zir, ref)) |ptr| {
             if (q.scalar == null and q.file == q.sema.file) if (try q.sema.callbackType(ref, ptr)) |sig| return .{ .callback = sig };
@@ -4463,6 +4466,7 @@ const LayoutQuery = struct {
                 (q.scalar == null and q.file == q.sema.file and (p.tag(i) == .field_ptr_load or q.sema.locals.contains(ref))))
             {
                 const ty = try q.resolveType(ref, 0);
+                if (ty.extendedFloat()) return .{ .extended = ty.ref };
                 if (ty == .pointer) return .{ .slice = try Program.Element.Slice.fromInfo(ty.pointer) };
                 if (ty == .vector) {
                     _ = ty.vector.storageLane() catch return error.UnsupportedVectorValue;
@@ -6859,13 +6863,9 @@ fn narrowConstant(comptime F: type, x: f128, explicit: bool) !F {
 
 const extendedCarrier = Program.ExtendedFloat.carrier;
 
-fn extendedType(ty: Int) Inst.Ref {
-    return if (ty.bits() == 80) .f80_type else .f128_type;
-}
-
-fn pairLocal(extended: bool, ty: Int, lo: ir.Ref, hi: ir.Ref) Local {
+fn pairLocal(extended: Inst.Ref, ty: Int, lo: ir.Ref, hi: ir.Ref) Local {
     const pair: Wide = .{ .ty = ty, .lo = lo, .hi = hi };
-    return if (extended) .{ .extended_pair = .{ .bits = pair } } else .{ .wide = pair };
+    return if (extended != .none) .{ .extended_pair = .{ .ty = extended, .bits = pair } } else .{ .wide = pair };
 }
 
 fn extendedBits(s: *Sema, target: Inst.Ref, input: Local) !Local {
@@ -6876,7 +6876,7 @@ fn extendedBits(s: *Sema, target: Inst.Ref, input: Local) !Local {
     };
     if (src.bits() != ty.bits()) return error.InvalidBitCast;
     const bits = if (input == .wide_int) input.wide_int.number else s.knownWide(input.wide) orelse
-        return .{ .extended_pair = .{ .bits = try s.reinterpretPair(input.wide, ty) } };
+        return .{ .extended_pair = .{ .ty = target, .bits = try s.reinterpretPair(input.wide, ty) } };
     return .{ .extended_float = .fromBits(target, bits) };
 }
 
@@ -6901,50 +6901,25 @@ fn storeExtended(s: *Sema, ptr: ir.Ref, target: Inst.Ref, input: Local) !void {
     try s.storePair(ptr, 0, pair.lo, pair.hi);
 }
 
+fn loadExtended(s: *Sema, ptr: ir.Ref, target: Inst.Ref) !Local {
+    return .{ .extended_pair = .{ .ty = target, .bits = (try s.loadWide(ptr, extendedCarrier(target))).wide } };
+}
+
 fn extendedCast(s: *Sema, target: Inst.Ref, value: Local, explicit: bool) !Program.ExtendedFloat {
     if (value == .extended_float and value.extended_float.ref() == target) return value.extended_float;
     if (target == .f128_type) return .{ .binary128 = try s.constantFloat(value, f128, explicit) };
+    if (target == .c_longdouble_type) return .{ .long_double = try s.constantFloat(value, f80, explicit) };
     return .{ .binary80 = try s.constantFloat(value, f80, explicit) };
 }
 
-fn literalArithmetic(op: Inst.Tag, a: f128, b: f128) !f128 {
-    if (b == 0 and (op == .div or op == .div_trunc or op == .div_floor or op == .div_ceil)) return error.DivisionByZero;
-    return floatArithmetic(op, a, b);
+fn literalArithmetic(op: ir.FloatArithmetic, a: f128, b: f128) !f128 {
+    if (b == 0 and op.binary() == .div) return error.DivisionByZero;
+    return op.fold(a, b);
 }
 
-fn foldFloatArithmetic(width: ir.Width, op: Inst.Tag, left: u64, right: u64) !u64 {
-    switch (width) {
-        inline .word, .dword, .qword => |w| {
-            const U = @Int(.unsigned, @backingInt(w));
-            const a: ir.FloatType(w) = @bitCast(@as(U, @truncate(left)));
-            const b: ir.FloatType(w) = @bitCast(@as(U, @truncate(right)));
-            return @as(U, @bitCast(try floatArithmetic(op, a, b)));
-        },
-        .byte => unreachable,
-    }
-}
-
-fn floatArithmetic(op: Inst.Tag, a: anytype, b: @TypeOf(a)) !@TypeOf(a) {
-    return switch (op) {
-        .add => a + b,
-        .sub => a - b,
-        .mul => a * b,
-        .div => a / b,
-        .div_floor => @floor(a / b),
-        .div_ceil => @ceil(a / b),
-        .div_trunc => @trunc(a / b),
-        .div_exact => {
-            if (b == 0) return error.DivisionByZero;
-            if (@rem(a, b) != 0) return error.UnexpectedRemainder;
-            return @trunc(a / b);
-        },
-        .rem => @rem(a, b),
-        .mod => ir.floatMod(a, b, true),
-        .mod_rem => {
-            const r = @rem(a, b);
-            if (!(a >= 0 and b >= 0) and r != 0) return error.UnsupportedSignedDivision;
-            return r;
-        },
+fn floatArithmetic(tag: Inst.Tag) !ir.FloatArithmetic {
+    return switch (tag) {
+        inline .add, .sub, .mul, .div, .div_floor, .div_ceil, .div_trunc, .div_exact, .rem, .mod, .mod_rem => |t| @field(ir.FloatArithmetic, @tagName(t)),
         else => error.UnsupportedExpression,
     };
 }
@@ -7070,7 +7045,7 @@ fn runtimeFloat(s: *Sema, value: Local, ty: Int, comptime F: type) !Local {
             .lo = try s.wordOp(.bit_and, rounded.lo, keep),
             .hi = try s.wordOp(.bit_or, header, field),
         };
-        return .{ .extended_pair = .{ .bits = pair, .integral = true } };
+        return .{ .extended_pair = .{ .ty = if (F == f80) .f80_type else .f128_type, .bits = pair, .integral = true } };
     }
     const bits = try s.wordOp(.bit_or, header, field);
     return .{ .float = try s.intCast(.typed(usize_type, bits), try Int.init(.unsigned, @bitSizeOf(F)), false) };
@@ -7518,6 +7493,7 @@ const NamedParams = struct {
         return switch (arg) {
             .inferred_pointer => |ptr| .{ .type_value = .{ .pointer = ptr } },
             .inferred => |scalar| .{ .type_value = try scalarTypeValue(scalar) },
+            .inferred_extended => |ref| .{ .type_value = .{ .ref = ref } },
             .inferred_vector => |v| .{ .type_value = .{ .vector = v } },
             .inferred_record => |record| .{ .record_type = record },
             else => error.UnsupportedSignature,
@@ -9284,7 +9260,7 @@ fn wideDivision(s: *Sema, tag: Inst.Tag, lhs: Wide, rhs: Wide) !Wide {
     var q: Wide = .{
         .ty = ty,
         .lo = try s.add(.{ .width = .qword, .kind = .{ .divmod = .{ a.lo, a.hi, b.lo, b.hi, dst } } }),
-        .hi = try s.add(.{ .width = .qword, .kind = .quotient_high }),
+        .hi = try s.add(.{ .width = .qword, .kind = .pair_high }),
     };
     const remainder = tag == .mod or tag == .rem or tag == .mod_rem;
     if (signed and !remainder) {
@@ -9491,22 +9467,17 @@ fn bindMath(s: *Sema, name: []const u8) !void {
     s.next_order += 1;
 }
 
-fn floatBinary(s: *Sema, tag: Inst.Tag, width: ir.Width, lhs: Local, rhs: Local) !ir.Ref {
+fn floatBinary(s: *Sema, op: ir.FloatArithmetic, width: ir.Width, lhs: Local, rhs: Local) !ir.Ref {
     const l = try s.coerceFloat(lhs, width);
     const r = try s.coerceFloat(rhs, width);
     const a = s.values.items[l].kind;
     const b = s.values.items[r].kind;
     if (a == .constant and b == .constant) {
-        const bits = try foldFloatArithmetic(width, tag, a.constant, b.constant);
+        const bits = try op.foldBits(width, a.constant, b.constant);
         return s.add(.{ .width = width, .kind = .{ .constant = bits } });
     }
-    const op: ir.FloatOp = switch (tag) {
-        inline .add, .sub, .mul, .div, .rem, .mod => |t| @field(ir.FloatOp, @tagName(t)),
-        .div_floor, .div_ceil, .div_trunc, .div_exact => .div,
-        .mod_rem => return error.UnsupportedSignedDivision,
-        else => return error.UnsupportedExpression,
-    };
-    if (tag == .div_exact) {
+    if (op == .mod_rem) return error.UnsupportedSignedDivision;
+    if (op == .div_exact) {
         if (b == .constant and ir.floatValue(width, b.constant) == 0) return error.DivisionByZero;
         // A rounded quotient can be integral even for an inexact division.
         // Check the remainder itself, ignoring the sign of an exact zero.
@@ -9514,13 +9485,8 @@ fn floatBinary(s: *Sema, tag: Inst.Tag, width: ir.Width, lhs: Local, rhs: Local)
         const word = if (width == .qword) mag else try s.add(.{ .width = .qword, .kind = .{ .widen = mag } });
         _ = try s.add(.{ .width = .qword, .kind = .{ .check_exact = word } });
     }
-    const result = try s.emitFloatBinary(op, width, l, r);
-    return switch (tag) {
-        .div_floor => s.floatUnary(.floor, result),
-        .div_ceil => s.floatUnary(.ceil, result),
-        .div_trunc, .div_exact => s.floatUnary(.trunc, result),
-        else => result,
-    };
+    const result = try s.emitFloatBinary(op.binary(), width, l, r);
+    return if (op.rounding()) |round| s.floatUnary(round, result) else result;
 }
 
 fn floatUnary(s: *Sema, op: ir.FloatUnary, operand: ir.Ref) !ir.Ref {
@@ -9715,7 +9681,11 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (target.extendedFloat() or (tag != .bitcast and target.is(.comptime_float_type))) {
                 const operand = try s.infer(cast.rhs, depth + 1, null);
                 if (tag == .float_from_int and target.extendedFloat()) {
-                    if (s.runtimeInteger(operand)) |ty| return if (target.is(.f80_type)) s.runtimeFloat(operand, ty, f80) else s.runtimeFloat(operand, ty, f128);
+                    if (s.runtimeInteger(operand)) |ty| {
+                        var result = if (target.is(.f128_type)) try s.runtimeFloat(operand, ty, f128) else try s.runtimeFloat(operand, ty, f80);
+                        result.extended_pair.ty = target.ref;
+                        return result;
+                    }
                 }
                 const input: Local = if (tag == .float_from_int) .{ .float_literal = try (try s.comptimeInteger(operand)).toFloat(f128, true) } else operand;
                 if (target.is(.comptime_float_type)) return .{ .float_literal = try s.constantFloat(input, f128, true) };
@@ -9833,7 +9803,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 const sign = @as(Literal, 1) << @intCast(pair.ty.bits() - 65);
                 const mask = try s.add(try s.constant(if (tag == .abs) sign - 1 else sign, usize_type));
                 pair.hi = try s.wordOp(if (tag == .abs) .bit_and else .xor, pair.hi, mask);
-                return .{ .extended_pair = .{ .bits = pair, .integral = value.extended_pair.integral } };
+                return .{ .extended_pair = .{ .ty = value.extended_pair.ty, .bits = pair, .integral = value.extended_pair.integral } };
             }
             if (value == .extended_float) return .{ .extended_float = switch (value.extended_float) {
                 inline else => |x, kind| @unionInit(Program.ExtendedFloat, @tagName(kind), if (tag == .abs) @abs(x) else -x),
@@ -9901,12 +9871,13 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 return .{ .byte_vector = result };
             }
             if (lhs == .int_vector and rhs == .int_vector) return s.vectorArithmetic(tag, lhs.int_vector, rhs.int_vector);
+            const float_op = try floatArithmetic(tag);
             if (lhs == .float_vector and rhs == .float_vector) {
                 if (lhs.float_vector.len != rhs.float_vector.len) return error.TypeMismatch;
                 const refs = try s.arena.alloc(ir.Ref, lhs.float_vector.len);
                 for (lhs.float_vector, rhs.float_vector, refs) |a, b, *lane| {
                     const width = widerFloat(s.values.items[a].width, s.values.items[b].width);
-                    lane.* = try s.floatBinary(tag, width, .{ .float = a }, .{ .float = b });
+                    lane.* = try s.floatBinary(float_op, width, .{ .float = a }, .{ .float = b });
                 }
                 return .{ .float_vector = refs };
             }
@@ -9918,14 +9889,27 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 ptr.ptr = try s.offsetPtr(ptr.ptr, index, ptr.elem.layout().size, if (tag == .sub) .sub else .add);
                 return .{ .slice_ptr = ptr };
             }
-            if (lhs == .extended_pair or rhs == .extended_pair) return error.UnsupportedExpression;
-            if (lhs == .extended_float or rhs == .extended_float) {
-                const quad = (lhs == .extended_float and lhs.extended_float == .binary128) or (rhs == .extended_float and rhs.extended_float == .binary128);
-                const target: Inst.Ref = if (quad) .f128_type else .f80_type;
+            if (lhs.extendedType() orelse rhs.extendedType()) |first| {
+                const target: Inst.Ref = if (rhs.extendedType() == .f128_type) .f128_type else first;
+                if (lhs == .extended_pair or rhs == .extended_pair) {
+                    const a = try s.extendedOperand(target, lhs);
+                    const b = try s.extendedOperand(target, rhs);
+                    const operation: ir.ExtendedBinary = .{
+                        .args = .{ a.lo, a.hi, b.lo, b.hi },
+                        .quad = target == .f128_type,
+                        .op = switch (float_op) {
+                            inline .add, .sub, .mul, .div => |t| @field(ir.ExtendedOp, @tagName(t)),
+                            else => return error.UnsupportedExpression,
+                        },
+                    };
+                    try s.bindMath(operation.libcall());
+                    const lo = try s.add(.{ .width = .qword, .kind = .{ .extended_binary = operation } });
+                    return pairLocal(target, a.ty, lo, try s.add(.{ .width = .qword, .kind = .pair_high }));
+                }
                 const a = try s.extendedCast(target, lhs, false);
                 const b = try s.extendedCast(target, rhs, false);
                 return .{ .extended_float = switch (a) {
-                    inline else => |x, kind| @unionInit(Program.ExtendedFloat, @tagName(kind), try floatArithmetic(tag, x, @field(b, @tagName(kind)))),
+                    inline else => |x, kind| @unionInit(Program.ExtendedFloat, @tagName(kind), try float_op.fold(x, @field(b, @tagName(kind)))),
                 } };
             }
             const width = s.floatPeer(lhs, rhs) orelse {
@@ -9935,9 +9919,9 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 };
                 const a = try floatLiteral(lhs);
                 const b = try floatLiteral(rhs);
-                return .{ .float_literal = try literalArithmetic(tag, a, b) };
+                return .{ .float_literal = try literalArithmetic(float_op, a, b) };
             };
-            return .{ .float = try s.floatBinary(tag, width, lhs, rhs) };
+            return .{ .float = try s.floatBinary(float_op, width, lhs, rhs) };
         },
         .type_info => {
             const ty = try s.arena.create(Local);
@@ -10107,7 +10091,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 if (local == .integer_slot) return s.loadWide(local.integer_slot.ptr, local.integer_slot.ty);
                 if (local == .extended_slot) {
                     const slot = local.extended_slot;
-                    return .{ .extended_pair = .{ .bits = (try s.loadWide(slot.ptr, extendedCarrier(slot.ty))).wide } };
+                    return s.loadExtended(slot.ptr, slot.ty);
                 }
                 if (local == .wide_enum_slot) {
                     const slot = local.wide_enum_slot;
@@ -14915,6 +14899,7 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
                 _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = value } } });
             },
             .record => |r| _ = try s.initRecordElement(ptr, offset, r, operand, fields, stores, depth),
+            .extended => |ty| try s.storeExtended(try s.fieldPtr(ptr, offset), ty, try s.infer(operand, depth + 1, null)),
             .scalar => |scalar| try s.storeScalar(ptr, offset, scalar, operand, depth),
         }
     }
@@ -15684,6 +15669,7 @@ fn elementValue(s: *Sema, seq: Sequence, index: ir.Ref, owner: Inst.Ref) !Local 
             if (owner.toIndex()) |i| if (s.file.program.tag(i) == .elem_ptr_node) break :blk .{ .record = record };
             break :blk s.recordCopy(record);
         },
+        .extended => |ty| s.loadExtended(ptr, ty),
         .scalar => |scalar| try s.loadScalar(ptr, scalar),
     };
 }
@@ -16206,7 +16192,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         const ty = v.lane.child();
         const ptr = try s.fieldPtr(base.indirect_vector.ptr, @intCast(index * indirectStride(ty)));
         if (ty.is(.bool_type)) return s.loadScalar(ptr, .boolean);
-        if (ty.extendedFloat()) return .{ .extended_pair = .{ .bits = (try s.loadWide(ptr, extendedCarrier(ty.ref))).wide } };
+        if (ty.extendedFloat()) return s.loadExtended(ptr, ty.ref);
         if (ty.wordPair()) |int| return s.loadWide(ptr, int);
         return indirectLocal(ty, ptr);
     }
@@ -21633,7 +21619,7 @@ fn extendedOrder(s: *Sema, x: Wide) !struct { Wide, ir.Ref } {
 }
 
 fn compareExtended(s: *Sema, op: std.math.CompareOperator, left: Local, right: Local) !Edge {
-    const ty = extendedType(if (left == .extended_pair) left.extended_pair.bits.ty else right.extended_pair.bits.ty);
+    const ty = if (left == .extended_pair) left.extended_pair.ty else right.extended_pair.ty;
     const other = if (left == .extended_pair) right else left;
     if (other == .extended_float and std.math.isNan(other.extended_float.widen())) return .{ .known = op == .neq };
     if (other == .extended_float and other.extended_float.ref() != ty) return error.UnsupportedExpression;
@@ -21642,13 +21628,24 @@ fn compareExtended(s: *Sema, op: std.math.CompareOperator, left: Local, right: L
     const nan = try s.wordOp(.bit_or, nan_a, nan_b);
     const zero = try s.add(try s.constant(0, usize_type));
     if (op == .eq or op == .neq) return s.compare(op, try s.wordOp(.bit_or, nan, try s.wideDifference(a, b)), zero, usize_type);
-    const reverse = op == .gt or op == .lte;
-    const x = if (reverse) b else a;
-    const y = if (reverse) a else b;
-    _, const low = try s.wordWithFlag(.sub_wrap, .unsigned, x.lo, y.lo);
-    _, const lt = try s.addSubWord(.sub_wrap, .unsigned, x.hi, y.hi, low);
+    const lt = try s.wideLess(op, a, b);
     if (op == .lte or op == .gte) return s.compare(.eq, try s.wordOp(.bit_or, lt, nan), zero, usize_type);
     return s.compare(.gt, lt, nan, usize_type);
+}
+
+// Test the borrow for strict order. For <= and >= the caller negates it.
+fn wideLess(s: *Sema, op: std.math.CompareOperator, a: Wide, b: Wide) !ir.Ref {
+    const reverse = op == .gt or op == .lte;
+    var x = if (reverse) b else a;
+    var y = if (reverse) a else b;
+    if (a.ty.signedness() == .signed) {
+        const sign = try s.add(try s.constant(1 << 63, usize_type));
+        x.hi = try s.wordOp(.xor, x.hi, sign);
+        y.hi = try s.wordOp(.xor, y.hi, sign);
+    }
+    _, const low = try s.wordWithFlag(.sub_wrap, .unsigned, x.lo, y.lo);
+    _, const lt = try s.addSubWord(.sub_wrap, .unsigned, x.hi, y.hi, low);
+    return lt;
 }
 
 fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, left: Local, right: Local) !Edge {
@@ -21709,12 +21706,12 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         if (s.knownFloat(left)) |x| return .{ .known = std.math.compare(x, op, try (try s.comptimeInteger(right)).toFloat(f128, true)) };
     }
     if (left == .wide or right == .wide) {
-        if (op != .eq and op != .neq) return error.UnsupportedExpression;
         const ty = widePeer(left, right);
         const a = try s.wideOperand(left, ty);
         const b = try s.wideOperand(right, ty);
-        const diff = try s.wideDifference(a, b);
-        return s.compare(op, diff, try s.add(try s.constant(0, usize_type)), usize_type);
+        const zero = try s.add(try s.constant(0, usize_type));
+        if (op == .eq or op == .neq) return s.compare(op, try s.wideDifference(a, b), zero, usize_type);
+        return s.compare(if (op == .lte or op == .gte) .eq else .neq, try s.wideLess(op, a, b), zero, usize_type);
     }
     if (left == .optional_literal or right == .optional_literal) {
         if (op != .eq and op != .neq) return error.TypeMismatch;
@@ -23239,7 +23236,7 @@ fn wideResult(s: *Sema, call: Emitted) !Local {
     if (call.ty == .wide and !call.ty.wide.isWordPair()) return indirectLocal(.{ .layout_int = call.ty.wide }, call.result_ptr.?);
     const hi = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = call.result_ptr.?, .offset = 0 } } });
     const ty = if (call.ty == .wide) call.ty.wide else extendedCarrier(call.ty.extended);
-    return pairLocal(call.ty == .extended, ty, call.value, hi);
+    return pairLocal(if (call.ty == .extended) call.ty.extended else .none, ty, call.value, hi);
 }
 
 fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) anyerror!Local {
@@ -24565,18 +24562,18 @@ const CallArguments = struct {
         const record_borrow = ty.passing.isC() and ty.elem == .record and
             if (arg.toIndex()) |i| isAddress(&s.file.program, i) or (s.locals.get(arg) orelse .void_value) == .record else false;
         if (ty.wideInteger()) |int| {
-            const value = if (sig.extended.isSet(index)) blk: {
+            const value = if (op.inferred == .wide) op.inferred.wide else if (sig.extended[index] != .none) blk: {
                 if (op.value == null and arg == .undef and sig.discarded.isSet(index)) {
                     a.placeholders.set(index);
                     a.inputs[slot..][0..2].* = @splat(try s.add(try s.constant(0, usize_type)));
                     return null;
                 }
-                const target = extendedType(int);
+                const target = sig.extended[index];
                 const previous = s.extended_argument;
                 defer s.extended_argument = previous;
                 s.extended_argument = .{ .call = op.call.toRef(), .ty = target };
                 break :blk try s.extendedOperand(target, if (op.value) |v| v.* else try s.inferArgument(op.call, arg, depth + 1));
-            } else if (op.inferred == .wide) op.inferred.wide else if (op.value) |v| try s.wideOperand(v.*, int) else try s.wideValue(arg, depth + 1, int);
+            } else if (op.value) |v| try s.wideOperand(v.*, int) else try s.wideValue(arg, depth + 1, int);
             a.inputs[slot..][0..2].* = .{ value.lo, value.hi };
         } else if (sig.error_params.isSet(index)) {
             a.inputs[slot] = if (sig.aggregate_info[index].error_type) |dest| blk: {
@@ -25223,8 +25220,11 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 const start = s.values.items.len;
                 const value = if (op.value) |v| v.* else try s.inferArgument(i, arg, depth + 1);
                 if (value == .float_literal) break :blk .{ .float_literal = @bitCast(value.float_literal) };
+                if (!param.is_comptime) if (value.extendedType()) |ty| {
+                    op.inferred = .{ .wide = try s.extendedOperand(ty, value) };
+                    break :blk .{ .inferred_extended = ty };
+                };
                 if (value == .extended_float) {
-                    if (!param.is_comptime) return error.UnsupportedSignature;
                     try s.discardComptimeArgument(start);
                     break :blk .{ .extended_float = value.extended_float };
                 }
@@ -25785,7 +25785,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
         }
         if (ty.elem != .scalar and !ty.passing.isMany() and ty.passing != .read_only and ty.passing != .writable) return error.UnsupportedSignature;
         if (ty.wideInteger()) |int| {
-            try child.locals.put(s.arena, param.toRef(), pairLocal(sig.extended.isSet(index), int, inputs[slot], inputs[slot + 1]));
+            try child.locals.put(s.arena, param.toRef(), pairLocal(sig.extended[index], int, inputs[slot], inputs[slot + 1]));
             continue;
         }
         if (ty.passing == .value and ty.elem.scalar.wideOptional()) {
@@ -27293,7 +27293,7 @@ const ConstantExtrema = struct {
             }
             const a = try number(prev);
             const b = try number(value);
-            if (!std.math.isNan(a) and (std.math.isNan(b) or (if (minimum) a < b else a > b))) return;
+            if (ir.keepFloatLeft(a, b, minimum, true)) return;
         }
         f.best = value;
     }
@@ -27345,7 +27345,7 @@ fn minMax(s: *Sema, op: Extrema, depth: u32) !Local {
         const value = try s.bindingValue(ref, depth + 1);
         const arg = &args[used];
         arg.* = switch (value) {
-            .int_vector, .byte_vector => return if (index == 0) s.vectorMinMax(op, value, args, depth) else error.TypeMismatch,
+            .int_vector, .byte_vector, .float_vector => return if (index == 0) s.vectorMinMax(op, value, args, depth) else error.TypeMismatch,
             .packed_words => |words| {
                 if (index != 0 or words.ty != .integer) return error.TypeMismatch;
                 var best = words.ptr;
@@ -27432,45 +27432,86 @@ fn minMax(s: *Sema, op: Extrema, depth: u32) !Local {
         if (has_undef) return .{ .undef = .{ .ref = .comptime_float_type } };
         return .{ .float_literal = @bitCast((try fold.result()).float_literal) };
     };
-    if (width == .word and count != 0) return error.UnsupportedExpression;
     if (has_undef) {
         if (fold.best != null) _ = try fold.result();
         for (args[0..count]) |arg| _ = try arg.asFloat(s, width);
         return .{ .undef = try scalarTypeValue(.{ .float = width }) };
     }
+    return .{ .float = try s.floatMinMax(args[0..count], fold, op.minimum) };
+}
+
+fn floatMinMax(s: *Sema, args: []const Peer, fold: ConstantExtrema, minimum: bool) !ir.Ref {
+    const width = fold.width.?;
     var best: ?ir.Ref = if (fold.best != null) try s.add(.{ .width = width, .kind = .{ .constant = (try fold.result()).float.bits } }) else null;
-    for (args[0..count]) |arg| {
+    for (args) |arg| {
         const next = try arg.asFloat(s, width);
         best = if (best) |lhs| try s.add(.{ .width = width, .kind = .{ .float_binary = .{
-            .op = if (op.minimum) .min else .max,
+            .op = if (minimum) .min else .max,
             .lhs = lhs,
             .rhs = next,
         } } }) else next;
     }
-    return .{ .float = best.? };
+    return best.?;
 }
 
 fn vectorMinMax(s: *Sema, op: Extrema, first: Local, args: []Peer, depth: u32) !Local {
     const len = vectorLen(first);
-    const vectors = try s.arena.alloc(Program.IntVector, op.refs.len);
-    var ranges: IntegerExtrema = undefined;
+    const Vector = struct { refs: []const ir.Ref, int: ?Int, known: bool };
+    const vectors = try s.arena.alloc(Vector, op.refs.len);
+    var width: ?ir.Width = null;
+    var dynamic = false;
     for (vectors, op.refs, 0..) |*v, ref, index| {
         const value = if (index == 0) first else try s.bindingValue(ref, depth + 1);
-        if ((value != .int_vector and value != .byte_vector) or vectorLen(value) != len) return error.TypeMismatch;
-        v.* = if (value == .int_vector) value.int_vector else blk: {
-            const refs = try s.arena.alloc(ir.Ref, len);
-            for (refs, 0..) |*r, n| r.* = try s.vectorLane(value, @intCast(n));
-            break :blk .{ .lane = vectorInt(value), .refs = refs };
+        if (!value.numericVector() or vectorLen(value) != len) return error.TypeMismatch;
+        const lanes = switch (value) {
+            .float_vector => |refs| blk: {
+                width = widerFloat(width orelse .word, s.values.items[refs[0]].width);
+                break :blk refs;
+            },
+            .int_vector => |ints| ints.refs,
+            else => blk: {
+                const refs = try s.arena.alloc(ir.Ref, len);
+                for (refs, 0..) |*r, n| r.* = try s.vectorLane(value, @intCast(n));
+                break :blk refs;
+            },
         };
-        var bounds = s.extrema(.typed(v.lane, v.refs[0]));
-        for (v.refs[1..]) |r| bounds = bounds.includeLane(s.extrema(.typed(v.lane, r)));
+        v.* = .{ .refs = lanes, .int = if (value.integerVector()) vectorInt(value) else null, .known = true };
+        for (lanes) |r| if (s.values.items[r].kind != .constant) {
+            v.known = false;
+            dynamic = s.evaluation.depth != 0;
+            break;
+        };
+    }
+    const refs = try s.arena.alloc(ir.Ref, len);
+    if (width) |w| {
+        // A single runtime lane makes the whole operand runtime, even for
+        // signed-zero ties in lanes whose individual inputs are constants.
+        for (refs, 0..) |*r, n| {
+            var fold: ConstantExtrema = .{ .width = w };
+            var count: usize = 0;
+            for (vectors) |v| {
+                const arg: Peer = if (v.int) |ty| .{ .integer = .typed(ty, v.refs[n]) } else .{ .float = v.refs[n] };
+                if (!dynamic and v.known) {
+                    try fold.include(arg.known(s).?, op.minimum);
+                } else {
+                    args[count] = arg;
+                    count += 1;
+                }
+            }
+            r.* = try s.floatMinMax(args[0..count], fold, op.minimum);
+        }
+        return .{ .float_vector = refs };
+    }
+    var ranges: IntegerExtrema = undefined;
+    for (vectors, 0..) |v, index| {
+        var bounds = s.extrema(.typed(v.int.?, v.refs[0]));
+        for (v.refs[1..]) |r| bounds = bounds.includeLane(s.extrema(.typed(v.int.?, r)));
         ranges = if (index == 0) bounds else ranges.combine(bounds, op.minimum);
     }
     const to = (try ranges.resultType()).?;
     const ty = try ranges.carrier();
-    const refs = try s.arena.alloc(ir.Ref, len);
     for (refs, 0..) |*r, n| {
-        for (args, vectors) |*arg, v| arg.* = .{ .integer = .typed(v.lane, v.refs[n]) };
+        for (args, vectors) |*arg, v| arg.* = .{ .integer = .typed(v.int.?, v.refs[n]) };
         r.* = try s.integerMinMax(args, ty, to, op.minimum);
     }
     return .{ .int_vector = .{ .lane = to, .refs = refs } };

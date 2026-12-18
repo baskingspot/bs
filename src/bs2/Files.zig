@@ -255,7 +255,7 @@ pub const Decl = struct {
             .record_type => |ty| try name.writer.print("C{d}:{s}", .{ ty.symbol.len, ty.symbol }),
             .literal => |n| try name.writer.print("l{d}", .{n}),
             .float_literal => |bits| try name.writer.print("F{x:0>32}", .{bits}),
-            .extended_float => |v| try name.writer.print("vr{d}:{d}", .{ try (Program.Lane{ .ref = v.ref() }).bits(), v.bits() }),
+            .extended_float => |v| try name.writer.print("vr{s}:{d}", .{ @tagName(v.ref()), v.bits() }),
             .wide_int => |v| try name.writer.print("w{d}:{d}", .{ @backingInt(v.ty), v.number }),
             .vector_arg => |v| {
                 try name.writer.writeByte('[');
@@ -285,6 +285,7 @@ pub const Decl = struct {
             },
             .value_arg => |v| try writeValue(&name.writer, v.ty, v.bits),
             .inferred => |ty| try writeScalar(&name.writer, ty),
+            .inferred_extended => |ref| try name.writer.print("e{s}", .{@tagName(ref)}),
             .inferred_vector => |v| {
                 try name.writer.writeByte('v');
                 try writeType(&name.writer, .{ .vector = v });
