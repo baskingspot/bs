@@ -38,7 +38,6 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
     const inputs = syntax.ast.inputs;
     const range = tree.nodeTag(inputs[0]) == .for_range;
     const unroll = syntax.inline_token != null;
-    if (unroll and !range) return error.UnsupportedBody;
     const indexed = inputs.len > 1 and tree.nodeTag(inputs[inputs.len - 1]) == .for_range;
     const sources = inputs.len - @intFromBool(indexed);
     if (sources > 2 or (range and inputs.len != 1)) return error.UnsupportedBody;
@@ -88,6 +87,7 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
     var elements = [2]Inst.Ref{ .none, .none };
     const count: usize = if (paired) 2 else @intFromBool(!range and !discarded);
     const by_ref = count != 0 and end != 0 and z.tag(yes[0]) == .elem_ptr;
+    if (unroll and (paired or by_ref)) return error.UnsupportedBody;
     const capture_tag: Inst.Tag = if (by_ref) .elem_ptr else .elem_val;
     for (elements[0..count], 0..) |*element, n| {
         if (prefix >= end or z.tag(yes[prefix]) != capture_tag) return error.UnsupportedBody;
@@ -205,7 +205,16 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
                 n += 1;
                 continue;
             },
-            .store_node, .store_to_inferred_ptr, .dbg_var_val, .ensure_result_used, .ensure_result_non_error => {},
+            .store_node => if (scope == .runtime_body) {
+                const ptr = z.bin(inst).lhs.toIndex() orelse return error.UnsupportedBody;
+                if (z.tag(ptr) == .array_init_elem_ptr) continue;
+            },
+            .validate_ptr_array_init => {
+                if (scope != .runtime_body or n == statements.len or tree.nodeTag(statements[n]) != .assign) return error.UnsupportedBody;
+                n += 1;
+                continue;
+            },
+            .store_to_inferred_ptr, .dbg_var_val, .ensure_result_used, .ensure_result_non_error => {},
             .dbg_var_ptr => return error.UnsupportedBody,
             else => continue,
         }
@@ -254,6 +263,9 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
             const expected: Inst.Tag = if (token == null) .loop else .block_inline;
             if (z.tag(inner) != expected or z.data(inner).pl_node.src_node.toAbsolute(scope.runtime_body) != stmt) return error.UnsupportedBody;
             counter = false;
+        } else if (scope == .runtime_body and tag == .ensure_result_used and tree.fullSwitch(stmt) != null) {
+            const inner = z.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
+            if (z.tag(inner) != .switch_block or z.data(inner).pl_node.src_node.toAbsolute(scope.runtime_body) != stmt) return error.UnsupportedBody;
         } else if (scope == .inline_body and tag == .ensure_result_used and tree.nodeTag(stmt) == .@"comptime") {
             const guard = tree.nodeData(stmt).node;
             if (!simpleIf(tree, guard, true) or !guardedExit(tree, guard)) return error.UnsupportedBody;
@@ -411,6 +423,18 @@ test "single assignment uses the captured array element" {
     return error.MissingStore;
 }
 
+test "inline tuple capture and open counter have distinct bindings" {
+    var f = try Fixture.init("fn sum() usize { var s: usize = 0; inline for (.{ 3, 5 }, 7..) |x, i| s += x + i; return s; }");
+    defer f.deinit();
+    const loop = try f.read();
+    const z: Reader = .{ .zir = f.zir };
+    try testing.expectEqual(.array_init_anon, z.tag(loop.iterable.toIndex().?));
+    try testing.expectEqual(.elem_val, z.tag(loop.element.toIndex().?));
+    const offset = z.bin(loop.index.?.toIndex().?);
+    try testing.expectEqual(loop.index_start.?, offset.lhs);
+    try testing.expectEqual(z.bin(loop.element.toIndex().?).rhs, offset.rhs);
+}
+
 test "indexed slice keeps binding, guard and update in execution order" {
     var f = try Fixture.init(
         \\fn sum(xs: []const u8) u8 {
@@ -514,7 +538,8 @@ test "an inferred variable consumes one statement including its resolved allocat
 
 test "reject extra inputs, unsupported captures and unaccounted statements" {
     inline for (.{
-        "inline for (xs) |x| s += x;",
+        "inline for (xs, xs) |x, y| s += x + y;",
+        "inline for (&xs) |*x| s += x.*;",
         "for (xs) |x| { s += x; } else { s += 1; }",
         "for (0..3, 0..) |i, j| s += i + j;",
         "for (xs, xs) |x, *y| s += x + y.*;",

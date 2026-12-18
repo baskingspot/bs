@@ -8,7 +8,7 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
-test "anytype masks preserve both endpoints and optional results for every 16-lane comparison" {
+test "anytype masks preserve endpoints and counts for every 16-lane comparison" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try s.begin(
@@ -18,6 +18,16 @@ test "anytype masks preserve both endpoints and optional results for every 16-la
         \\fn Lane(comptime len: comptime_int) type {
         \\    if (len == 16) return u4;
         \\    return u3;
+        \\}
+        \\fn Count(comptime T: type) type {
+        \\    if (@typeInfo(T).vector.len == 16) return u5;
+        \\    return u4;
+        \\}
+        \\fn tally(mask: anytype) Count(@TypeOf(mask)) {
+        \\    const T = Count(@TypeOf(mask));
+        \\    const ones: @Vector(16, T) = @splat(1);
+        \\    const zeros: @Vector(16, T) = @splat(0);
+        \\    return @reduce(.Add, @select(T, mask, ones, zeros));
         \\}
         \\fn first(mask: anytype) ?Index(@TypeOf(mask)) {
         \\    if (!@reduce(.Or, mask)) return null;
@@ -36,7 +46,8 @@ test "anytype masks preserve both endpoints and optional results for every 16-la
         \\    const matches = @as(V, a[0..16].*) == @as(V, @splat('x'));
         \\    const lo: u16 = first(matches) orelse 16;
         \\    const hi: u16 = last(matches) orelse 16;
-        \\    return lo * 32 + hi;
+        \\    const count: u16 = tally(matches);
+        \\    return count * 1024 + lo * 32 + hi;
         \\}
         \\export fn main() u16 { return probe("..x..........x.."); }
     , "main");
@@ -53,13 +64,15 @@ test "anytype masks preserve both endpoints and optional results for every 16-la
             var bytes: [16]u8 = undefined;
             var first: u16 = 16;
             var last: u16 = 16;
+            var count: u16 = 0;
             for (&bytes, 0..) |*b, lane| {
                 b.* = if (bits & (@as(usize, 1) << @intCast(lane)) == 0) '.' else 'x';
                 if (b.* != 'x') continue;
+                count += 1;
                 if (first == 16) first = @intCast(lane);
                 last = @intCast(lane);
             }
-            const expected = first * 32 + last;
+            const expected = count * 1024 + first * 32 + last;
             var cells: [48]memory.Cell = undefined;
             var mem = memory.Memory.init(&cells);
             const ptr = try mem.input(&bytes, 1);
@@ -204,6 +217,54 @@ test "inline local methods compare byte snapshots and splats in lane order" {
     ;
     try tests.checkSource(&s, prefix ++ "return Block.differences(right, right); }", "main", 0);
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const wide: @Vector(16, u8) = @splat(0); return Block.differences(left, wide); }", "main"));
+}
+
+test "widened lanes keep unsigned snapshots across a generic call and an aliasing write" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn hold(comptime T: type, x: T) T { return x; }
+        \\fn widen(comptime start: usize, dst: []u16, src: []u8) void {
+        \\    const bytes: @Vector(8, u8) = src[0..8].*;
+        \\    const words = hold(@Vector(8, u16), bytes);
+        \\    src[1] = 0;
+        \\    dst[start..][0..8].* = words;
+        \\}
+        \\export fn main() u8 {
+        \\    var src = [_]u8{ 0, 255, 2, 3, 4, 5, 6, 128 };
+        \\    var dst: [10]u16 = undefined;
+        \\    dst[0] = 11;
+        \\    dst[9] = 13;
+        \\    widen(1, &dst, &src);
+        \\    if (dst[2] != 255 or dst[8] != 128) return 1;
+        \\    return @intCast(dst[0] + dst[9] + dst[7]);
+        \\}
+    ;
+    const image = try s.compile(source, "main");
+    defer testing.allocator.free(image);
+    try tests.checkImage(&.{.{ .path = "root.zig", .bytes = source }}, "main", 30, image);
+    if (tests.native) try tests.execute(image, .{ .exited = 30 });
+}
+
+test "byte vector and preserves separate snapshots and both ends of the mask" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn probe(a: []const u8, mask: u8) u8 {
+        \\    const V = @Vector(8, u8);
+        \\    const left: V = a[0..8].*;
+        \\    const right: V = a[8..16].*;
+        \\    const keep: V = @splat(mask);
+        \\    const both = left & right;
+        \\    const matches = keep & both == keep;
+        \\    return @bitCast(matches);
+        \\}
+        \\export fn main() u8 { return probe("CAACCDBGGGCCAAAC", 3); }
+    ;
+    const image = try s.compile(source, "main");
+    defer testing.allocator.free(image);
+    try tests.checkImage(&.{.{ .path = "root.zig", .bytes = source }}, "main", 0x89, image);
+    if (tests.native) try tests.execute(image, .{ .exited = 0x89 });
 }
 
 test "vector loads snapshot before aliasing calls and subsequent writes" {
@@ -401,7 +462,10 @@ test "eight-byte snapshots preserve every lane mask across writes at a page boun
         \\    const lanes = @Vector(8, u3){ 0, 1, 2, 3, 4, 5, 6, 7 };
         \\    const max: @Vector(8, u3) = @splat(7);
         \\    const first: u32 = @reduce(.Min, @select(u3, matches, lanes, max));
-        \\    var result: u32 = first * 1024 + bits;
+        \\    const ones: @Vector(8, u4) = @splat(1);
+        \\    const zeros: @Vector(8, u4) = @splat(0);
+        \\    const count: u32 = @reduce(.Add, @select(u4, matches, ones, zeros));
+        \\    var result: u32 = count * 8192 + first * 1024 + bits;
         \\    if (@reduce(.Or, matches)) result += 256;
         \\    if (@reduce(.And, matches)) result += 512;
         \\    return result;
@@ -427,15 +491,17 @@ test "eight-byte snapshots preserve every lane mask across writes at a page boun
             const needle: u8 = @intCast(255 - mask);
             const flags: u32 = if (mask == 0) 0 else if (mask == 255) 0x3ff else @intCast(256 + mask);
             const first: u32 = @min(7, @ctz(mask));
-            const expected = first * 1024 + flags;
+            var count: u32 = 0;
             var cells: [32]memory.Cell = undefined;
             var mem = memory.Memory.init(&cells);
             const ptr = try mem.alloc(8, 8);
             for (0..8) |lane| {
                 const byte = if (mask & (@as(usize, 1) << @intCast(lane)) != 0) needle else needle ^ 1;
+                if (byte == needle) count += 1;
                 try mem.store(ptr + lane, 1, byte);
                 if (tests.native) pages[page_size - 8 + lane] = byte;
             }
+            const expected = count * 8192 + first * 1024 + flags;
             try testing.expectEqual(expected, try replay.executeMemory(&.{ ptr, 8, needle }, &.{}, scratch, 16, &mem, &.{}));
             try testing.expectEqual(needle, try mem.load(ptr, 1));
             if (tests.native) {

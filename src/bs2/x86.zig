@@ -117,7 +117,7 @@ const Frame = struct {
                     .data => f.relocations += 1,
                     .load => |l| try f.use(l.ptr, false),
                     .comptime_move => return error.UnsupportedExecution,
-                    .snapshot_bytes => |r| {
+                    inline .snapshot_bytes, .store_widened_bytes => |r| {
                         try f.use(r.src, false);
                         try f.reserve(r.dst);
                     },
@@ -162,10 +162,12 @@ const Frame = struct {
                         }
                     },
                     inline .reduce_mask, .scan_mask => |r| try f.use(r.mask, false),
-                    inline .float_binary, .float_compare, .eq_bytes => |b, tag| {
-                        try f.use(if (tag == .eq_bytes) b.lhs.ref else b.lhs, false);
+                    inline .float_binary, .float_compare, .eq_bytes, .and_bytes => |b, tag| {
+                        const vector = tag == .eq_bytes or tag == .and_bytes;
+                        try f.use(if (vector) b.lhs.ref else b.lhs, false);
                         f.rax = null; // Loading lhs can overwrite a live rhs.
-                        try f.use(if (tag == .eq_bytes) b.rhs.ref else b.rhs, false);
+                        try f.use(if (vector) b.rhs.ref else b.rhs, false);
+                        if (tag == .and_bytes) try f.reserve(b.dst);
                     },
                     .copy, .widen, .widen_signed, .nonnegative, .float_cast => |ref| try f.use(ref, false),
                     .narrow_signed => |n| try f.use(n.operand, false),
@@ -844,30 +846,45 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     });
                 },
                 .comptime_move => unreachable, // Rejected by Frame.plan.
+                .store_widened_bytes => |r| {
+                    try e.load(r.src);
+                    try e.loadVector(.byte, .xmm0);
+                    try e.put(.pxor_xmm1_xmm1);
+                    try e.put(.punpcklbw_xmm0_xmm1);
+                    try e.load(r.dst);
+                    try e.put(.movdqu_m128_rax_xmm0);
+                },
                 .snapshot_bytes => |r| {
                     try e.load(r.src);
                     try e.loadVector(r.mask_width, .xmm0);
                     try e.load(r.dst);
                     try e.put(if (r.mask_width == .byte) .movq_m64_rax_xmm0 else .movdqu_m128_rax_xmm0);
                 },
-                .eq_bytes => |r| {
+                inline .eq_bytes, .and_bytes => |r, tag| {
+                    const width = if (tag == .eq_bytes) v.width else r.mask_width;
                     for ([_]ir.ByteVector{ r.lhs, r.rhs }, [_]x86.Xmm{ .xmm0, .xmm1 }) |vec, reg| {
                         try e.load(vec.ref);
                         switch (vec.kind) {
-                            .address => try e.loadVector(v.width, reg),
+                            .address => try e.loadVector(width, reg),
                             .splat => {
                                 try e.put(.{ .movd_xmm_eax = reg });
                                 // Baseline x86_64 has SSE2, not SSSE3's pshufb.
                                 try e.put(.{ .punpcklbw_self = reg });
                                 try e.put(.{ .pshuflw_zero = reg });
-                                if (v.width == .word) try e.put(.{ .pshufd_zero = reg });
+                                if (width == .word) try e.put(.{ .pshufd_zero = reg });
                             },
                         }
                     }
-                    try e.put(.pcmpeqb_xmm0_xmm1);
-                    try e.put(.pmovmskb_eax_xmm0);
-                    // The zeroed upper halves compare equal, even for a miss.
-                    if (v.width == .byte) try e.widen(.byte);
+                    if (tag == .and_bytes) {
+                        try e.put(.pand_xmm0_xmm1);
+                        try e.load(r.dst);
+                        try e.put(if (width == .byte) .movq_m64_rax_xmm0 else .movdqu_m128_rax_xmm0);
+                    } else {
+                        try e.put(.pcmpeqb_xmm0_xmm1);
+                        try e.put(.pmovmskb_eax_xmm0);
+                        // The zeroed upper halves compare equal, even for a miss.
+                        if (width == .byte) try e.widen(.byte);
+                    }
                 },
                 inline .reduce_mask, .scan_mask => |r, tag| {
                     try e.load(r.mask);

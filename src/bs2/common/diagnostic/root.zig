@@ -7,7 +7,8 @@ const Location = @import("source").Location;
 pub const LookupError = error{ PrivateFunction, UnknownFunction, UnknownNamespace, ExpectedNamespace, ExpectedFunction, MissingMember, NameTooDeep };
 
 pub const Reason = union(enum) {
-    out_of_range: struct { value: i130, bits: u8, signed: bool = false },
+    out_of_range: struct { value: i130, bits: u16, signed: bool = false },
+    wide_out_of_range: struct { bits: u16, signed: bool },
     overflow: struct { bits: u16, signed: bool },
     untyped_bit_not,
     expected_fixed_integer,
@@ -38,7 +39,7 @@ pub const Reason = union(enum) {
     /// Only these reasons belong to the operand being converted.
     pub fn isConversion(reason: Reason) bool {
         return switch (reason) {
-            .out_of_range, .narrowing, .expected_bool, .found_bool => true,
+            .out_of_range, .wide_out_of_range, .narrowing, .expected_bool, .found_bool => true,
             else => false,
         };
     }
@@ -75,6 +76,7 @@ pub const Diagnostic = struct {
     pub fn writeMessage(d: Diagnostic, w: *Io.Writer) !void {
         switch (d.reason) {
             .out_of_range => |r| try w.print("type '{s}{d}' cannot represent integer value '{d}'\n", .{ if (r.signed) "i" else "u", r.bits, r.value }),
+            .wide_out_of_range => |r| try w.print("type '{s}{d}' cannot represent this integer value\n", .{ if (r.signed) "i" else "u", r.bits }),
             .overflow => |r| try w.print("overflow of integer type '{s}{d}'\n", .{ if (r.signed) "i" else "u", r.bits }),
             .untyped_bit_not => try w.writeAll("bitwise not operation on type 'comptime_int'\n"),
             .expected_fixed_integer => try w.writeAll("expected integer or vector, found 'comptime_int'\n"),

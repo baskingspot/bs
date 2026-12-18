@@ -181,6 +181,10 @@ pub const Decl = struct {
             .type_arg => |ty| try writeType(&name.writer, ty),
             .literal => |n| try name.writer.print("l{d}", .{n}),
             .wide_int => |v| try name.writer.print("w{d}:{d}", .{ @backingInt(v.ty), v.number }),
+            .spill => |v| {
+                if (v.ty) |ty| try name.writer.print("W{d}:", .{@backingInt(ty)}) else try name.writer.writeByte('L');
+                try v.number.writeKey(&name.writer);
+            },
             .string => |bytes| try name.writer.print("s{x}:", .{bytes}),
             .options => |options| {
                 try name.writer.writeByte('{');

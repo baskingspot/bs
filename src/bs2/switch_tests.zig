@@ -7,6 +7,46 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "selected try propagates only the chosen failure and array literals write in order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn get(x: u8) error{Bad}!u8 {
+        \\    if (x == 0) return error.Bad;
+        \\    return x;
+        \\}
+        \\fn pick(comptime which: u8, n: u8) error{Bad}!u8 {
+        \\    const x = switch (which) { 0 => try get(0), else => try get(n) };
+        \\    var a = [_]u8{ 1, x };
+        \\    var i: usize = 0;
+        \\    while (i < 2) : (i += 1) {
+        \\        a[0..2].* = .{ a[1], a[0] + 1 };
+        \\    }
+        \\    return a[1];
+        \\}
+        \\export fn main() u8 { return pick(
+    ;
+    try tests.checkSource(&s, source ++ "1, 40) catch return 9; }", "main", 42);
+    try tests.checkSource(&s, source ++ "0, 40) catch return 9; }", "main", 9);
+}
+
+test "loop switch carries the last live prong and traps outside its cases" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn run(n: u8) u8 {
+        \\    var i: u8 = 0;
+        \\    while (i < n) {
+        \\        switch (i) { 0 => i += 2, 2 => i += 1, else => unreachable }
+        \\    }
+        \\    return i;
+        \\}
+        \\export fn main() u8 { return run(
+    ;
+    try tests.checkSource(&s, source ++ "3); }", "main", 3);
+    try tests.checkSource(&s, source ++ "4); }", "main", error.ReachedUnreachable);
+}
+
 test "returned switches trap only on selected unreachable prongs" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

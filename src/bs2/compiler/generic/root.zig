@@ -15,7 +15,7 @@ pub const Type = union(enum) {
     enum_decl: Inst.Index,
     any_type,
     parameter: usize,
-    slice: struct { parameter: ?usize, writable: bool }, // null denotes u8
+    slice: Slice,
     array: Array,
     reify_int: struct { params: []const Inst.Index, inst: Inst.Index },
     pointer: struct { child: union(enum) { parameter: usize, named: Inst.Index }, writable: bool, many_sentinel: ?usize = null },
@@ -23,6 +23,16 @@ pub const Type = union(enum) {
     type_call: Call,
     prototype: Prototype,
     peers: Peers,
+};
+
+pub const Slice = struct {
+    parameter: ?usize,
+    elem: Inst.Ref,
+    writable: bool,
+
+    fn isString(slice: Slice) bool {
+        return slice.parameter == null and slice.elem == .u8_type and !slice.writable;
+    }
 };
 
 pub const Array = struct {
@@ -75,7 +85,7 @@ pub const Parameter = struct {
     }
 
     pub fn isStringArgument(param: Parameter) bool {
-        return param.is_comptime and param.ty == .slice and param.ty.slice.parameter == null and !param.ty.slice.writable;
+        return param.is_comptime and param.ty == .slice and param.ty.slice.isString();
     }
 };
 
@@ -297,7 +307,7 @@ pub fn typeFunction(zir: Zir, func: Inst.Index, buf: []Parameter) Error!Type {
 }
 
 fn direct(ref: Inst.Ref, params: []const Inst.Index) Error!Type {
-    if (ref == .slice_const_u8_type) return .{ .slice = .{ .parameter = null, .writable = false } };
+    if (ref == .slice_const_u8_type) return .{ .slice = .{ .parameter = null, .elem = .u8_type, .writable = false } };
     const index = ref.toIndex() orelse return .{ .ref = ref };
     return .{ .parameter = std.mem.findScalar(Inst.Index, params, index) orelse return error.UnsupportedSignature };
 }
@@ -411,11 +421,12 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
                 return .{ .pointer = .{ .child = .{ .parameter = child.parameter }, .writable = ptr.flags.is_mutable } };
             }
             if (ptr.size != .slice) return error.UnsupportedSignature;
-            const parameter = if (elem == .u8_type) null else switch (try direct(elem, params)) {
+            const parameter = switch (try direct(elem, params)) {
                 .parameter => |i| i,
+                .ref => null,
                 else => return error.UnsupportedSignature,
             };
-            return .{ .slice = .{ .parameter = parameter, .writable = ptr.flags.is_mutable } };
+            return .{ .slice = .{ .parameter = parameter, .elem = elem, .writable = ptr.flags.is_mutable } };
         },
         .typeof_builtin => {
             // @TypeOf evaluates a separate block. Only a bare parameter
@@ -448,7 +459,7 @@ pub fn optionalBytes(zir: Zir, body: []const Inst.Index, ref: Inst.Ref) bool {
     const inst = zir.instructions.get(@backingInt(i));
     if (ref != i.toRef() or inst.tag != .optional_type) return false;
     const child = typeExpr(zir, body[0 .. body.len - 2], inst.data.un_node.operand, &.{}) catch return false;
-    return child == .slice and child.slice.parameter == null and !child.slice.writable;
+    return child == .slice and child.slice.isString();
 }
 
 /// AstGen wraps cast targets in a comptime block. Never skip effects

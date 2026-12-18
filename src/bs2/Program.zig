@@ -24,6 +24,7 @@ const LineIndex = @import("source").LineIndex;
 const switch_cases = @import("switch_cases");
 const Int = @import("types").Int;
 const Layout = @import("types").Layout;
+const wide_literal = @import("wide_literal");
 
 const pointer = @import("pointer.zig");
 
@@ -1202,6 +1203,7 @@ pub const Argument = union(enum) {
     type_arg: TypeValue,
     value_arg: struct { ty: Scalar, bits: u64 },
     wide_int: WideInt,
+    spill: Spill,
     void_value,
     function: *const Callback,
     string: []const u8,
@@ -1218,6 +1220,7 @@ pub const Argument = union(enum) {
 
     // Keep the declared type and mathematical value without an IR carrier.
     pub const WideInt = struct { ty: Int, number: Int.Literal };
+    pub const Spill = struct { ty: ?Int, number: wide_literal.Spill };
     pub const Field = union(enum) { literal: Int.Literal, runtime: Scalar, slice: pointer.Info, string_ptr: u32 };
     // A factory identifies its returned method by the outer declaration
     // and its type argument. Re-read the member from this revision's ZIR.
@@ -1229,11 +1232,16 @@ pub const Argument = union(enum) {
         return true;
     }
 
+    fn isLiteral(arg: Argument) bool {
+        return arg == .literal or (arg == .spill and arg.spill.ty == null);
+    }
+
     // Fresh instances borrow the revision's ZIR. Replay must not keep
     // references into the previous snapshot, even for forwarded arguments.
     pub fn clone(arena: Allocator, args: []const Argument) ![]const Argument {
         const copy = try arena.dupe(Argument, args);
         for (copy) |*arg| {
+            if (arg.* == .spill) arg.spill.number = try arg.spill.number.clone(arena);
             if (arg.* == .function) {
                 const key = try arena.create(Callback);
                 key.* = .{ .file = try arena.dupe(u8, arg.function.file), .name = try arena.dupe(u8, arg.function.name), .factory_type = arg.function.factory_type };
@@ -1720,7 +1728,7 @@ fn resolveType(p: *const Program, ty: generic.Type, sig: *const Signature) !Scal
         },
         .parameter => |i| if (args[i] == .type_arg) args[i].type_arg.scalar() else error.UnsupportedSignature,
         .type_of => |i| switch (args[i]) {
-            .target_cpu, .type_arg, .literal, .wide_int, .string, .options, .inline_tuple, .inline_mask, .enum_arg, .tuple, .void_value, .function, .inferred_record => error.UnsupportedSignature,
+            .target_cpu, .type_arg, .literal, .wide_int, .spill, .string, .options, .inline_tuple, .inline_mask, .enum_arg, .tuple, .void_value, .function, .inferred_record => error.UnsupportedSignature,
             else => if (sig.passing[i] == .value and !sig.error_params.isSet(i)) sig.scalars[i] else error.UnsupportedSignature,
         },
         .peers => |query| blk: {
@@ -1807,10 +1815,10 @@ pub const Signature = struct {
         return switch (ty) {
             .ref => |ref| ref == .comptime_int_type,
             .parameter => |i| sig.instance[i] == .type_arg and sig.instance[i].type_arg.is(.comptime_int_type),
-            .type_of => |i| sig.instance[i] == .literal,
+            .type_of => |i| sig.instance[i].isLiteral(),
             .peers => |query| blk: {
                 var it = query;
-                while (it.next()) |i| if (sig.instance[i] != .literal) break :blk false;
+                while (it.next()) |i| if (!sig.instance[i].isLiteral()) break :blk false;
                 break :blk true;
             },
             .any_type, .slice, .array, .pointer, .prototype, .options, .enum_decl, .type_call, .reify_int => false,
@@ -1947,16 +1955,16 @@ pub const Signature = struct {
             .parameter => |i| if (sig.instance[i] == .type_arg) sig.instance[i].type_arg else return null,
             else => return null,
         };
-        if (ty != .layout_int or ty.layout_int.bits() > 128) return null;
-        return ty.layout_int;
+        return if (ty == .layout_int) ty.layout_int else null;
     }
 
     // Resolve from left to right, both while emitting arguments and when
     // replaying their saved type choices against a new declaration.
     pub fn specialize(sig: *Signature, p: *const Program, decl: Decl, param: generic.Parameter, index: usize, resolver: anytype) !void {
         const arg = sig.instance[index];
-        if (arg == .wide_int) {
-            if (sig.wideInt(p, param) != arg.wide_int.ty) return error.UnsupportedSignature;
+        if (arg == .wide_int or (arg == .spill and arg.spill.ty != null)) {
+            const ty = if (arg == .wide_int) arg.wide_int.ty else arg.spill.ty.?;
+            if (sig.wideInt(p, param) != ty) return error.UnsupportedSignature;
             return;
         }
         if (arg == .enum_arg) {
@@ -2003,7 +2011,7 @@ pub const Signature = struct {
         }
         // A comptime_int has no scalar storage. Replay must infer again
         // if the declaration now supplies a concrete parameter type.
-        if (arg == .literal) {
+        if (arg.isLiteral()) {
             if (param.ty != .any_type and !sig.comptimeInt(param.ty)) return error.UnsupportedSignature;
             return;
         }
@@ -2033,7 +2041,7 @@ pub const Signature = struct {
                 if (ty == .type_arg and ty.type_arg == .pointer)
                     return sig.nestedSlice(index, try Element.Slice.fromInfo(ty.type_arg.pointer));
             }
-            sig.scalars[index] = try sig.sliceElement(param.ty.slice.parameter);
+            sig.scalars[index] = try sig.sliceElement(param.ty.slice);
             return;
         }
         if (arg == .inferred_array) {
@@ -2110,8 +2118,8 @@ pub const Signature = struct {
         return param.isTypeArgument() or (param.ty == .parameter and sig.boundToType(param.ty.parameter));
     }
 
-    fn sliceElement(sig: *const Signature, parameter_index: ?usize) !Scalar {
-        const elem = if (parameter_index) |i| sig.instance[i] else Argument{ .type_arg = .{ .ref = .u8_type } };
+    fn sliceElement(sig: *const Signature, slice: generic.Slice) !Scalar {
+        const elem = if (slice.parameter) |i| sig.instance[i] else return .{ .integer = try intType(slice.elem) };
         if (elem != .type_arg or elem.type_arg != .ref) return error.UnsupportedSignature;
         return .{ .integer = try intType(elem.type_arg.ref) };
     }
@@ -2153,7 +2161,7 @@ pub const Signature = struct {
         }
         if (spec.result == .slice) {
             const slice: Result.Slice = .{
-                .elem = .{ .scalar = try sig.sliceElement(spec.result.slice.parameter) },
+                .elem = .{ .scalar = try sig.sliceElement(spec.result.slice) },
                 .passing = if (spec.result.slice.writable) .mutable_slice else .slice,
             };
             sig.result = switch (spec.wrapper) {
@@ -2194,7 +2202,7 @@ pub const Signature = struct {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
             .fixed, .inferred, .inferred_pointer, .inferred_array, .inferred_record => true,
-            .target_cpu, .type_arg, .literal, .value_arg, .wide_int, .string, .options, .inline_tuple, .inline_mask, .enum_arg, .tuple, .void_value, .function => false,
+            .target_cpu, .type_arg, .literal, .value_arg, .wide_int, .spill, .string, .options, .inline_tuple, .inline_mask, .enum_arg, .tuple, .void_value, .function => false,
         };
     }
 
@@ -2239,6 +2247,9 @@ pub const Signature = struct {
                     if (b.instance[index] != .function or !std.mem.eql(u8, a.instance[index].function.file, b.instance[index].function.file) or
                         !std.mem.eql(u8, a.instance[index].function.name, b.instance[index].function.name) or
                         !std.meta.eql(a.instance[index].function.factory_type, b.instance[index].function.factory_type)) return false;
+                } else if (a.instance[index] == .spill) {
+                    const x = a.instance[index].spill;
+                    if (b.instance[index] != .spill or x.ty != b.instance[index].spill.ty or !x.number.eql(b.instance[index].spill.number)) return false;
                 } else if (a.instance[index] == .string) {
                     if (b.instance[index] != .string or !std.mem.eql(u8, a.instance[index].string, b.instance[index].string)) return false;
                 } else if (a.instance[index] == .enum_arg) {

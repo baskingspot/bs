@@ -1,0 +1,159 @@
+//! Temporary integers use the evaluator's inline range whenever possible.
+//! Only a spill escapes into a separate argument tag, never into runtime IR.
+
+const std = @import("std");
+const Io = std.Io;
+const big = std.math.big.int;
+const Limb = std.math.big.Limb;
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
+
+const Int = @import("types").Int;
+const Small = Int.Literal;
+
+// One guard bit beyond the widest Zig integer. At most 8 KiB per spill.
+const max_bits = 1 << 16;
+const limb_bits = @bitSizeOf(Limb);
+const Buffer = [@divCeil(@bitSizeOf(Small), limb_bits)]Limb;
+
+pub const Spill = struct {
+    value: big.Const,
+
+    pub fn clone(s: Spill, arena: Allocator) !Spill {
+        return .{ .value = .{ .positive = s.value.positive, .limbs = try arena.dupe(Limb, s.value.limbs) } };
+    }
+
+    pub fn eql(a: Spill, b: Spill) bool {
+        return a.value.order(b.value) == .eq;
+    }
+
+    pub fn fits(s: Spill, ty: Int) bool {
+        return s.value.fitsInTwosComp(ty.signedness(), ty.bits());
+    }
+
+    pub fn writeKey(s: Spill, w: *Io.Writer) !void {
+        try w.writeByte(if (s.value.positive) '+' else '-');
+        var it = std.mem.reverseIterator(s.value.limbs);
+        while (it.next()) |limb| try w.print("{x:0>16}", .{limb});
+        try w.writeByte(';');
+    }
+};
+
+pub const Number = union(enum) {
+    small: Small,
+    spill: Spill,
+
+    // ZIR holds unaligned native limbs. Never borrow its storage.
+    pub fn fromBytes(arena: Allocator, bytes: []const u8) !Number {
+        if (bytes.len > max_bits / 8) return error.BudgetExceeded;
+        const len = @divExact(bytes.len, @sizeOf(Limb));
+        var buf: Buffer = undefined;
+        const limbs = if (len <= buf.len) buf[0..len] else try arena.alloc(Limb, len);
+        @memcpy(std.mem.sliceAsBytes(limbs), bytes);
+        const n: big.Const = .{ .positive = true, .limbs = limbs };
+        if (len <= buf.len) {
+            if (n.fits(Small)) return .{ .small = try n.toInt(Small) };
+            return .{ .spill = try (Spill{ .value = n }).clone(arena) };
+        }
+        return .{ .spill = .{ .value = n } };
+    }
+
+    fn view(n: Number, buf: *Buffer) big.Const {
+        return switch (n) {
+            .small => |x| big.Mutable.init(buf, x).toConst(),
+            .spill => |x| x.value,
+        };
+    }
+
+    pub fn order(a: Number, b: Number) std.math.Order {
+        if (a == .small and b == .small) return std.math.order(a.small, b.small);
+        var left: Buffer = undefined;
+        var right: Buffer = undefined;
+        return a.view(&left).order(b.view(&right));
+    }
+
+    pub fn negate(n: Number, arena: Allocator) !Number {
+        if (n == .small and n.small != std.math.minInt(Small)) return .{ .small = -n.small };
+        var buf: Buffer = undefined;
+        const v = n.view(&buf).negate();
+        if (v.fits(Small)) return .{ .small = try v.toInt(Small) };
+        const spill: Spill = .{ .value = v };
+        return .{ .spill = if (n == .small) try spill.clone(arena) else spill };
+    }
+
+    pub fn shiftLeft(n: Number, arena: Allocator, count: Small) !Number {
+        if (count < 0) return error.OutOfRange;
+        if (count == 0 or (n == .small and n.small == 0)) return n;
+        if (n == .small and count < @bitSizeOf(Small)) {
+            const shift: std.math.Log2Int(Small) = @intCast(count);
+            const result, const overflow = @shlWithOverflow(n.small, shift);
+            if (overflow == 0) return .{ .small = result };
+        }
+        var buf: Buffer = undefined;
+        const v = n.view(&buf);
+        const bits = v.bitCountAbs();
+        if (count > max_bits - bits) return error.BudgetExceeded;
+        const shift: usize = @intCast(count);
+        var result = big.Mutable.init(try arena.alloc(Limb, @divCeil(bits + shift, limb_bits)), 0);
+        result.shiftLeft(v, shift);
+        return .{ .spill = .{ .value = result.toConst() } };
+    }
+};
+
+test "sign and magnitude across the asymmetric inline limit" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const one: Number = .{ .small = 1 };
+    const edge = try one.shiftLeft(a, 129);
+    const min = try edge.negate(a);
+    try testing.expectEqual(std.math.minInt(Small), min.small);
+    try testing.expectEqual(.eq, edge.order(try min.negate(a)));
+    try testing.expectEqual(.gt, edge.order(min));
+    for (130..257) |i| {
+        const n = try one.shiftLeft(a, @intCast(i));
+        const neg = try n.negate(a);
+        const signed = try Int.init(.signed, @intCast(i + 1));
+        try testing.expect(!n.spill.fits(signed));
+        try testing.expect(neg.spill.fits(signed));
+        try testing.expect(!neg.spill.fits(signed.magnitude()));
+        try testing.expect(n.spill.fits(signed.magnitude()));
+        try testing.expectEqual(.lt, neg.order(min));
+        try testing.expectEqual(.gt, n.order(edge));
+    }
+}
+
+test "unaligned magnitude and shift have the same key after their source is gone" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var scratch: [128]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&scratch);
+    const limbs = [_]Limb{ 0, 0, 3 };
+    var bytes: [1 + @sizeOf(@TypeOf(limbs))]u8 align(@alignOf(Limb)) = undefined;
+    @memcpy(bytes[1..], std.mem.asBytes(&limbs));
+    const literal = try Number.fromBytes(fba.allocator(), bytes[1..]);
+    const saved = try literal.spill.clone(a);
+    @memset(&bytes, 0);
+    @memset(&scratch, 0);
+    const three: Number = .{ .small = 3 };
+    const shifted = try three.shiftLeft(a, 128);
+    try testing.expect(saved.eql(shifted.spill));
+    var key: Io.Writer.Allocating = .init(a);
+    try saved.writeKey(&key.writer);
+    try testing.expectEqualStrings("+000000000000000300000000000000000000000000000000;", key.written());
+}
+
+test "bound shift allocation before converting the count" {
+    var buf: [max_bits / 8]u8 align(@alignOf(Limb)) = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    const a = fba.allocator();
+    const one: Number = .{ .small = 1 };
+    try testing.expectError(error.OutOfRange, one.shiftLeft(a, -1));
+    try testing.expectError(error.BudgetExceeded, one.shiftLeft(a, std.math.maxInt(Small)));
+    const oversized: [max_bits / 8 + @sizeOf(Limb)]u8 = @splat(0);
+    try testing.expectError(error.BudgetExceeded, Number.fromBytes(a, &oversized));
+    const full = try one.shiftLeft(a, max_bits - 1);
+    try testing.expectEqual(buf.len, fba.end_index);
+    try testing.expectError(error.BudgetExceeded, full.shiftLeft(a, 1));
+}

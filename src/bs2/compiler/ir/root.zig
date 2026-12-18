@@ -389,6 +389,8 @@ pub const Value = struct {
         comptime_move: struct { src: Ref, dst: Ref, bytes: u32 },
         /// Copy one unaligned vector into a private allocation and return its address.
         snapshot_bytes: struct { src: Ref, dst: Ref, mask_width: Width },
+        store_widened_bytes: struct { src: Ref, dst: Ref },
+        and_bytes: struct { lhs: ByteVector, rhs: ByteVector, dst: Ref, mask_width: Width },
         /// Bit i records equality at lane i at this point, independent of later writes.
         eq_bytes: struct { lhs: ByteVector, rhs: ByteVector },
         reduce_mask: struct { mask: Ref, op: Reduce },
@@ -680,6 +682,7 @@ pub const Function = struct {
         const ptr = f.values[ref].kind;
         if (ptr == .alloc and ptr.alloc.size < @backingInt(mask_width)) return error.OutOfBounds;
         if (ptr == .snapshot_bytes and ptr.snapshot_bytes.mask_width != mask_width) return error.WidthMismatch;
+        if (ptr == .and_bytes and ptr.and_bytes.mask_width != mask_width) return error.WidthMismatch;
     }
 
     fn validateValues(f: Function, index: usize, chain: Chain) !void {
@@ -710,16 +713,27 @@ pub const Function = struct {
                     if (v.width != .qword or try f.widthOf(chain, index, i, r.src) != .qword or
                         try f.widthOf(chain, index, i, r.dst) != .qword) return error.WidthMismatch;
                 },
+                .store_widened_bytes => |r| {
+                    if (v.width != .qword) return error.WidthMismatch;
+                    try f.vectorAddress(chain, index, i, r.src, .byte);
+                    try f.vectorAddress(chain, index, i, r.dst, .word);
+                },
                 .snapshot_bytes => |r| {
                     if (v.width != .qword or (r.mask_width != .byte and r.mask_width != .word)) return error.WidthMismatch;
                     try f.vectorAddress(chain, index, i, r.src, r.mask_width);
                     try f.vectorAddress(chain, index, i, r.dst, r.mask_width);
                     if (f.values[r.dst].kind != .alloc) return error.InvalidRef;
                 },
-                .eq_bytes => |r| {
-                    if (v.width != .byte and v.width != .word) return error.WidthMismatch;
+                inline .eq_bytes, .and_bytes => |r, tag| {
+                    const width = if (tag == .eq_bytes) v.width else r.mask_width;
+                    if (width != .byte and width != .word) return error.WidthMismatch;
+                    if (tag == .and_bytes) {
+                        if (v.width != .qword) return error.WidthMismatch;
+                        try f.vectorAddress(chain, index, i, r.dst, width);
+                        if (f.values[r.dst].kind != .alloc) return error.InvalidRef;
+                    }
                     for ([_]ByteVector{ r.lhs, r.rhs }) |vec| switch (vec.kind) {
-                        .address => try f.vectorAddress(chain, index, i, vec.ref, v.width),
+                        .address => try f.vectorAddress(chain, index, i, vec.ref, width),
                         .splat => if (try f.widthOf(chain, index, i, vec.ref) != .byte) return error.WidthMismatch,
                     };
                 },
@@ -932,10 +946,18 @@ pub const Function = struct {
                         try mem.move(scratch[r.dst], scratch[r.src], r.bytes);
                         break :blk scratch[r.dst];
                     },
-                    .snapshot_bytes => |r| switch (r.mask_width) {
+                    .store_widened_bytes => |r| blk: {
+                        const bytes: [8]u8 = try mem.loadBytes(scratch[r.src], 8);
+                        for (0..8) |j| try mem.store(scratch[r.dst] + 2 * j, 2, bytes[j]);
+                        break :blk scratch[r.dst];
+                    },
+                    inline .snapshot_bytes, .and_bytes => |r, tag| switch (r.mask_width) {
                         inline .byte, .word => |width| blk: {
                             const len = @backingInt(width);
-                            const words: [len / 8]u64 = @bitCast(try mem.loadBytes(scratch[r.src], len));
+                            const words: [len / 8]u64 = if (tag == .snapshot_bytes)
+                                @bitCast(try mem.loadBytes(scratch[r.src], len))
+                            else
+                                @bitCast(try r.lhs.read(len, scratch, mem) & try r.rhs.read(len, scratch, mem));
                             const dst = scratch[r.dst];
                             for (words, 0..) |word, j| try mem.store(dst + 8 * j, 8, word);
                             break :blk dst;

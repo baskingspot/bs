@@ -170,7 +170,7 @@ pub fn build(b: *std.Build) void {
     bs2.addImport("elf_relocatable", relocatable);
     const types = domains.add("compiler/types");
     bs2.addImport("types", types);
-    inline for (.{ "enum_tags", "packed_value", "pointer_type", "vector_scan" }) |name| {
+    inline for (.{ "enum_tags", "packed_value", "pointer_type", "vector_scan", "wide_literal" }) |name| {
         const module = domains.add("compiler/" ++ name);
         module.addImport("types", types);
         bs2.addImport(name, module);
@@ -288,6 +288,9 @@ pub fn build(b: *std.Build) void {
             \\    if (find(bytes, 33, 'x') != 40) return 12;
             \\    if (find(bytes, 1, 'y') != 41) return 13;
             \\    if (find(bytes, 41, 'x') != 255) return 14;
+            \\    if (std.mem.countScalar(u8, bytes, 'x') != 3) return 51;
+            \\    if (!std.unicode.utf8ValidateSlice("0123456789abcdef0123456789abcde🌻")) return 52;
+            \\    if (std.unicode.utf8ValidateSlice("0123456789abcde\xed\xa0\x80")) return 53;
             \\    const argv = init.args.vector;
             \\    if (argv.len != 5) return 3;
             \\    var args = init.args.iterate();

@@ -413,7 +413,7 @@ const Reader = struct {
                 }
                 if (ref != value) return error.UnsupportedExpression;
             },
-            .switch_block => if (value != i.toRef()) return error.UnsupportedExpression,
+            .@"try", .switch_block => if (value != i.toRef()) return error.UnsupportedExpression,
             .extended => {
                 const ext = r.zir.instructions.items(.data)[@backingInt(i)].extended;
                 switch (ext.opcode) {

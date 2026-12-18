@@ -8,6 +8,60 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "inline tuple edits bind fresh locals and reuse distinct type specializations" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const prefix =
+        \\noinline fn addSize(comptime T: type, x: usize) usize { return x + @sizeOf(T); }
+        \\export fn start() usize {
+        \\    var sum: usize = 0;
+        \\    inline for (.{
+    ;
+    const suffix =
+        \\    }, 2..) |T, i| {
+        \\        const next = addSize(T, i);
+        \\        var term: usize = next;
+        \\        term *= i;
+        \\        sum += term;
+        \\    }
+        \\    return sum;
+        \\}
+    ;
+    inline for (.{ .{ u8, u32, u8 }, .{ u32, u8 }, .{ u8, u32, u8 } }, 0..) |types, revision| {
+        comptime var fields: []const u8 = "";
+        var expected: usize = 0;
+        inline for (types, 2..) |T, i| {
+            fields = fields ++ @typeName(T) ++ ",";
+            expected += (@sizeOf(T) + i) * i;
+        }
+        try tests.checkSource(&s, prefix ++ fields ++ suffix, "start", expected);
+        try testing.expectEqual(3, s.committed.?.units.count());
+        if (revision != 0) try testing.expectEqual(2, s.committed.?.reused);
+    }
+}
+
+test "inline scalar tuples capture values and check only reached indices" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() usize {
+        \\    var sum: usize = 0;
+        \\    inline for (.{}) |_| @compileError("empty");
+        \\    inline for (.{ 7, 3, 5 }, 0..) |n, i| sum = sum * 3 + n + i;
+        \\    inline for (.{ true, false, true }) |b| sum = sum * 2 + @intFromBool(b);
+        \\    inline for (.{ 3.5, @as(f32, 1.5) }) |x| sum += @as(usize, @intFromFloat(x));
+        \\    return sum;
+        \\}
+    , "start", 82 * 8 + 5 + 4);
+    const prefix = "export fn start() usize { var sum: usize = 0; inline for (.{ 1, 2 }, 18446744073709551615..) |_, i| { sum = i; ";
+    try testing.expectError(error.OutOfRange, s.begin(prefix ++ "} return sum; }", "start"));
+    try tests.checkSource(&s, prefix ++ "break; } return sum; }", "start", std.math.maxInt(usize));
+}
+
 test "inline ranges fill independent generic array results in a runtime loop" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -1936,6 +1990,112 @@ test "wide comptime integers retain high bits across helper edits and failed con
     try testing.expectEqual(3, s.committed.?.reused);
 }
 
+test "comptime parameter widths can exceed the literal carrier" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const prefix =
+        \\noinline fn less(comptime T: type, comptime a: T, comptime b: T) u8 {
+        \\    return if (a < b) 1 else 0;
+        \\}
+        \\export fn start() u8 { return less(i129, -1 << 128, 0) * 10 + less(
+    ;
+    const valid = prefix ++ "u256, 0, 1 << 128); }";
+    try tests.checkSource(&s, valid, "start", 11);
+    try testing.expectError(error.ArgumentOutOfRange, s.begin(prefix ++ "i129, 0, 1 << 128); }", "start"));
+    try testing.expectError(error.ArgumentOutOfRange, s.begin(prefix ++ "u256, -1, 0); }", "start"));
+    try testing.expectEqual(@as(u16, 256), s.diagnostic.?.reason.out_of_range.bits);
+    try tests.checkSource(&s, prefix ++ "u256, 1 << 128, 0); }", "start", 10);
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
+test "spilled tuple literals take no runtime slots beside signed scalars and word slices" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\noinline fn pick(x: i8, n: anytype, words: []const i16, comptime limit: i257, y: i16) i16 {
+        \\    return if (n == limit) words[0] + x else words[1] + y;
+        \\}
+        \\export fn start() u8 {
+        \\    const words = [_]i16{ -300, 510 };
+        \\    var sum: i16 = 0;
+        \\    inline for (.{ -1 << 256, 0, 1 << 256 }) |n| {
+        \\        sum += pick(-7, n, &words, -1 << 256, -310);
+        \\    }
+        \\    return @intCast(sum);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 93);
+    try tests.checkSource(&s, source ++ "\n// replay", "start", 93);
+    try testing.expectEqual(4, s.committed.?.reused);
+}
+
+test "inline type loops pass inferred slices beside spilled comptime arguments" {
+    const prefix =
+        \\noinline fn pick(comptime T: type, comptime a: T, bytes: anytype, comptime b: T) u8 {
+        \\    return if (a < b) bytes[0] else bytes[1];
+        \\}
+        \\fn sum(bytes: []const u8) u8 {
+        \\    var result: u8 = 0;
+        \\    inline for (.{ u129, u255, u512, u800 }) |T| {
+        \\        result += pick(T,
+    ;
+    const suffix =
+        \\        , bytes, 0x100000000000000000000000000000001);
+        \\    }
+        \\    return result;
+        \\}
+        \\export fn start() u8 { return sum("17"); }
+    ;
+    const less = prefix ++ "1 << 128" ++ suffix;
+    const equal = prefix ++ "0x100000000000000000000000000000001" ++ suffix;
+    try checkRevisions(&.{
+        .{ less, 4 * '1', 6, 0 },
+        .{ less ++ "\n// replay", 4 * '1', 6, 6 },
+        .{ equal, 4 * '7', 6, 1 },
+        .{ less, 4 * '1', 6, 1 },
+    });
+}
+
+test "spilled arguments survive rollback, caller replay and helper edits" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const rank =
+        \\noinline fn rank(comptime T: type, comptime a: T, comptime b: T) u8 {
+        \\    if (a < b) return 1;
+        \\    return if (a == b) 2 else 3;
+        \\}
+    ;
+    const forward =
+        \\noinline fn forward(comptime n: comptime_int) u8 {
+        \\    return rank(i257, n, 1 << 192);
+        \\}
+    ;
+    const calls =
+        \\export fn start() u8 {
+        \\    return forward(1 << 192) * 10 + forward(0x1000000000000000000000000000000000000000000000000) +
+        \\        forward(-1 << 192) + forward(1 << 193) + rank(i257, -1 << 256, 0);
+        \\}
+    ;
+    const valid = rank ++ forward ++ calls;
+    try tests.checkSource(&s, valid, "start", 27);
+    try testing.expectEqual(8, s.committed.?.units.count());
+    inline for (.{ "1 << 256", "-0x10000000000000000000000000000000000000000000000000000000000000001" }) |bad| {
+        const source = rank ++ forward ++ "export fn start() u8 { return forward(1 << 201) + rank(i257, " ++ bad ++ ", 0); }";
+        try testing.expectError(error.ArgumentOutOfRange, s.begin(source, "start"));
+        try testing.expectEqual(257, s.diagnostic.?.reason.wide_out_of_range.bits);
+        // Change the file to force replay instead of a same-input relink.
+        try tests.checkSource(&s, valid ++ "\n// rejected " ++ bad, "start", 27);
+        try testing.expectEqual(8, s.committed.?.reused);
+    }
+    const edited = "noinline fn rank(comptime T: type, comptime a: T, comptime b: T) u8 { return if (b < a) 5 else 1; }\n" ++ forward ++ calls;
+    try tests.checkSource(&s, edited, "start", 18);
+    try testing.expectEqual(4, s.committed.?.reused);
+}
+
 test "u128 comptime arguments distinguish the high bit and reuse equivalent literals" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -2317,6 +2477,9 @@ test "checked subslices feed inline integer loads and imported enum literals" {
         \\    if (@as(u64, @truncate(x >> 64)) != 0x8001020304050607) return 1;
         \\    if (@as(u8, @truncate((x >> 60) & 0x3f)) != 0x38) return 2;
         \\    if (@as(u8, @truncate(x >> 127)) != 1) return 3;
+        \\    const masked = x & 0xf00000000000000f000000000000ff00;
+        \\    if (@as(u64, @truncate(masked >> 64)) != 0x8000000000000007) return 4;
+        \\    if (@as(u64, @truncate(masked & x)) != 0x0f00) return 5;
         \\    return @truncate(x);
         \\}
     };

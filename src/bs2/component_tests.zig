@@ -8,6 +8,7 @@ pub const ir = @import("compiler/ir/root.zig");
 pub const packed_value = @import("compiler/packed_value/root.zig");
 pub const pointer_type = @import("compiler/pointer_type/root.zig");
 pub const vector_scan = @import("compiler/vector_scan/root.zig");
+pub const wide_literal = @import("compiler/wide_literal/root.zig");
 pub const cli = @import("driver/cli/root.zig");
 pub const elf = @import("link/elf/root.zig");
 pub const elf_relocatable = @import("link/elf_relocatable/root.zig");

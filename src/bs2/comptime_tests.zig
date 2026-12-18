@@ -171,6 +171,27 @@ test "array block snapshots before cleanup and rejects missing storage bytes" {
     try testing.expectEqual(0, s.committed.?.reused);
 }
 
+test "comptime byte concatenation checks every initializer and retains interior zeros" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\export fn main() u8 {
+        \\    const table = comptime t: {
+        \\        const a: [3]u8 = @splat(7);
+        \\        const b: [2]u8 = .{ 0,
+    ;
+    const suffix =
+        \\        };
+        \\        break :t a ++ b;
+        \\    };
+        \\    return table[2] + table[3] + table[4];
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "11" ++ suffix, "main", 18);
+    try testing.expectError(error.OutOfRange, s.begin(prefix ++ "256" ++ suffix, "main"));
+    try tests.checkSource(&s, prefix ++ "31" ++ suffix, "main", 38);
+}
+
 test "scalar declaration saves a labeled break before cleanup and binds the switch operand" {
     var s = Session.init(gpa);
     defer s.deinit();

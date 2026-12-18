@@ -1,4 +1,4 @@
-//! When can a mask scan replace a reduction of selected lane indices?
+//! When can a mask operation replace a reduction of selected lanes?
 
 const std = @import("std");
 const testing = std.testing;
@@ -15,27 +15,52 @@ pub fn indexLane(len: u8, ty: Int) !Int {
     return ty;
 }
 
-pub const Reduce = enum { Min, Max };
+pub const Reduce = enum { Min, Max, Add };
+pub const Operation = enum { first, last, count };
 
 pub const Selection = struct {
     last: u8,
     empty: u8,
+    indicators: bool,
+
+    pub fn splats(len: u8, ty: Int, yes: u8, no: u8) !Selection {
+        // The sum must fit even when every lane is set.
+        if (yes != 1 or no != 0 or !ty.fits(len)) return error.UnsupportedVectorValue;
+        return .{ .last = try lastIndex(len), .empty = no, .indicators = true };
+    }
 
     pub fn init(indices: []const u8, empty: u8) !Selection {
         const last = try lastIndex(indices.len);
         // With just bit i set the scan returns i, regardless of the other lanes.
         for (indices, 0..) |v, i| if (v != i) return error.UnsupportedVectorValue;
-        return .{ .last = last, .empty = empty };
+        return .{ .last = last, .empty = empty, .indicators = false };
     }
 
-    pub fn reverse(s: Selection, op: Reduce) !bool {
+    pub fn operation(s: Selection, op: Reduce) !Operation {
+        if (s.indicators) return if (op == .Add) .count else error.UnsupportedVectorValue;
         // A false lane may tie an endpoint but must never beat a true lane.
         return switch (op) {
-            .Min => if (s.empty >= s.last) false else error.UnsupportedVectorValue,
-            .Max => if (s.empty == 0) true else error.UnsupportedVectorValue,
+            .Min => if (s.empty >= s.last) .first else error.UnsupportedVectorValue,
+            .Max => if (s.empty == 0) .last else error.UnsupportedVectorValue,
+            .Add => error.UnsupportedVectorValue,
         };
     }
 };
+
+test "only additive indicators with room for the full count can use popcount" {
+    for ([_]u8{ 8, 16 }, [_]u8{ 4, 5 }) |len, bits| {
+        const ty = try Int.init(.unsigned, bits);
+        try testing.expectError(error.UnsupportedVectorValue, Selection.splats(len, try Int.init(.unsigned, bits - 1), 1, 0));
+        try testing.expectError(error.UnsupportedVectorValue, Selection.splats(len, ty, 2, 0));
+        try testing.expectError(error.UnsupportedVectorValue, Selection.splats(len, ty, 1, 1));
+        const indicators = try Selection.splats(len, ty, 1, 0);
+        try testing.expectEqual(Operation.count, try indicators.operation(.Add));
+        try testing.expectError(error.UnsupportedVectorValue, indicators.operation(.Max));
+        try testing.expectError(error.UnsupportedVectorValue, indicators.operation(.Min));
+        const indices = try Selection.init(identity[0..len], 0);
+        try testing.expectError(error.UnsupportedVectorValue, indices.operation(.Add));
+    }
+}
 
 test "a lane must hold every index in one unsigned byte" {
     for ([_]u8{ 0, 4, 7, 9, 15 }) |len| {
@@ -89,9 +114,9 @@ test "a single true lane witnesses every unsafe false-lane byte" {
                 if (model(indices, empty, @as(u16, 1) << @intCast(i), op) != i) break false;
             } else true;
             if (safe) {
-                try testing.expectEqual(op == .Max, try selection.reverse(op));
+                try testing.expectEqual(if (op == .Max) Operation.last else Operation.first, try selection.operation(op));
             } else {
-                try testing.expectError(error.UnsupportedVectorValue, selection.reverse(op));
+                try testing.expectError(error.UnsupportedVectorValue, selection.operation(op));
             }
         };
     }
@@ -102,7 +127,7 @@ test "scans agree with lane reductions for every mask including ties and no matc
         const indices = identity[0..len];
         for ([_]Reduce{ .Max, .Min, .Min }, [_]u8{ 0, @intCast(len - 1), 255 }) |op, empty| {
             const selection = try Selection.init(indices, empty);
-            const reverse = try selection.reverse(op);
+            const reverse = try selection.operation(op) == .last;
             for (0..@as(usize, 1) << @intCast(len)) |bits| {
                 const mask: u16 = @intCast(bits);
                 const scanned = if (mask == 0) selection.empty else if (reverse) 15 - @clz(mask) else @ctz(mask);
