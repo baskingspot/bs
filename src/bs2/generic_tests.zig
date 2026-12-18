@@ -28,8 +28,19 @@ test "imported extern factories lay out lexical types again after edits on eithe
         },
         .{ .path = "lib.zig", .bytes = packet ++ " enum(u32) { a, b }; };" },
         .{ .path = "types.zig", .bytes = wrap ++ " }; }" },
+        .{ .path = "bits.zig", .bytes = "pub const Half = u16;" },
     };
     try tests.checkFiles(&s, &files, "start", 12 + 4 + 4 + 8);
+    files[1].bytes = packet ++ " packed struct(u32) { lo: u16, hi: u16 }; };";
+    try tests.checkFiles(&s, &files, "start", 12 + 4 + 4 + 8);
+    files[1].bytes = packet ++ " packed struct(u32) { lo: u16, hi: @import(\"bits.zig\").Half }; };";
+    try tests.checkFiles(&s, &files, "start", 12 + 4 + 4 + 8);
+    files[3].bytes = "pub const Half = u8;";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[1].bytes = packet ++ " packed struct(u24) { lo: u16, hi: u8 }; };";
+    try testing.expectError(error.UnsupportedSignature, s.beginFiles(&files, "start"));
+    files[1].bytes = packet ++ " packed struct(u16) { lo: u7, hi: u9 }; };";
+    try tests.checkFiles(&s, &files, "start", 6 + 2 + 2 + 4);
     files[1].bytes = packet ++ " enum(u16) { a, b }; };";
     try tests.checkFiles(&s, &files, "start", 6 + 2 + 2 + 4);
     files[2].bytes = wrap ++ ", extra: u8 }; }";

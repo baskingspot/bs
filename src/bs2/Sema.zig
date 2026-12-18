@@ -16461,7 +16461,7 @@ const PointerLayout = struct {
         return error.ExpressionTooDeep;
     }
 
-    // Only the carrier crosses files here. Never expose a lexical enum as
+    // Only the carrier crosses files here. Never expose a lexical type as
     // an integer field or interpret a caller instruction in the factory.
     fn factoryStorage(s: *Sema, file: *const Files.File, owner: Inst.Index, field: aggregate.Field, reached: *std.ArrayList(Files.Namespace)) !Layout {
         const p = &file.program;
@@ -16487,9 +16487,20 @@ const PointerLayout = struct {
             ref = actual.ref;
             if (ref.toIndex()) |idx| {
                 const source = &actual.file.program;
-                if (source.tag(idx) != .extended or source.data(idx).extended.opcode != .enum_decl) return error.UnsupportedSignature;
-                _ = try s.fileEnum(actual.file, idx, null);
-                ref = try enum_decl.result(&source.zir, source.zir.getEnumDecl(idx).tag_type_body orelse return error.UnsupportedEnum);
+                if (source.tag(idx) != .extended) return error.UnsupportedSignature;
+                switch (source.data(idx).extended.opcode) {
+                    .enum_decl => {
+                        _ = try s.fileEnum(actual.file, idx, null);
+                        ref = try enum_decl.result(&source.zir, source.zir.getEnumDecl(idx).tag_type_body orelse return error.UnsupportedEnum);
+                    },
+                    .struct_decl => {
+                        var walk: ScalarWalk = .{};
+                        const record = try s.packedLayout(.{ .file = actual.file, .ref = ref }, &walk, 0);
+                        try reached.appendSlice(s.arena, walk.reached.items);
+                        ref = try Program.intRef(record.backing);
+                    },
+                    else => return error.UnsupportedSignature,
+                }
             }
         } else if (body.len != 1) return error.UnsupportedSignature;
         if (ref.toIndex() != null) return error.UnsupportedSignature;
