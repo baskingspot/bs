@@ -49,6 +49,35 @@ test "large reflected enum tags check the full integer before selecting a field"
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "const Other = enum(i200){zero = 0, min = -(1 << 199)}; export fn start() u8 { const e: Other = @fromBackingInt(0); return if (e == E.zero) 42 else 1; }", "start"));
 }
 
+test "callback and implementation share the enum selected by a null optional type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const caller =
+        \\const File = @import("file.zig");
+        \\const Ops = struct { check: *const fn (@import("dir.zig").Mode) u8 };
+        \\fn check(mode: File.Mode) u8 { return if (@backingInt(mode) == 511) 42 else 1; }
+        \\export fn start() u8 { const ops: Ops = .{ .check = check }; return ops.check(.dir); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = caller },
+        .{ .path = "dir.zig", .bytes = "pub const Mode = @import(\"file.zig\").Mode;" },
+        .{ .path = "file.zig", .bytes =
+        \\const Options = @import("options.zig");
+        \\pub const Mode = Options.Mode orelse if (Options.Bits != u0) enum(Options.Bits) { dir = 511, _ } else enum(u16) { dir = 7, _ };
+        },
+        .{ .path = "options.zig", .bytes =
+        \\const root = @import("root");
+        \\pub const Mode: ?type = if (@hasDecl(root, "override")) root.override else null;
+        \\pub const Bits = u32;
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[3].bytes = "pub const Mode: ?type = null; pub const Bits = u0;";
+    try tests.checkFiles(&s, &files, "start", 1);
+    files[3].bytes = "pub const Mode: ?type = u64; pub const Bits = u0;";
+    try testing.expectError(error.UnsupportedExpression, s.beginFiles(&files, "start"));
+}
+
 test "anonymous enum parameters keep their declaration identity across calls" {
     var s = Session.init(gpa);
     defer s.deinit();

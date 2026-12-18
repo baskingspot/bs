@@ -10163,6 +10163,49 @@ const TypeDefinition = struct {
         const i = def.ref.toIndex() orelse return null;
         return if (def.file.program.tag(i) == .extended) i else null;
     }
+
+    // Only follow the fallback after observing a null ?type initializer
+    // in its own namespace, including any @hasDecl on the root module.
+    fn requireNullType(s: *Sema, file: *const Files.File, operand: Inst.Ref, walk: *ScalarWalk, depth: u32) !void {
+        var fields: [names.max_fields][]const u8 = undefined;
+        const path = try names.read(&file.program.zir, operand, null, &fields);
+        var origin: Files.Origin = .empty;
+        const opt = try s.files.bind(.scalar, s.arena, file, path, &walk.reached, &origin);
+        const p = &opt.file.program;
+        const ty = opt.decl.type_body orelse return error.UnsupportedExpression;
+        if (opt.decl.kind != .@"const" or opt.decl.linkage != .normal or ty.len != 2 or
+            try p.result(ty) != ty[0].toRef() or p.tag(ty[0]) != .optional_type or p.data(ty[0]).un_node.operand != .type_type) return error.UnsupportedExpression;
+        var level = depth;
+        const container = walk.container;
+        defer walk.container = container;
+        if (try s.selectedInitializer(opt, walk, &level) != .null_value) return error.UnsupportedExpression;
+    }
+
+    // Files selects target predicates. Optional types and comparisons of
+    // imported types need Sema, including the namespaces they observe.
+    fn selectedBody(s: *Sema, file: *const Files.File, decl: Program.Decl, reached: *std.ArrayList(Files.Namespace)) ![]const Inst.Index {
+        const p = &file.program;
+        var walk: ScalarWalk = .{ .reached = reached.* };
+        defer reached.* = walk.reached;
+        var body = decl.value_body.?;
+        for (0..64) |depth| {
+            const i = (try p.result(body)).toIndex() orelse return body;
+            if (p.tag(i) != .block) return body;
+            try p.checkSelector(body, i);
+            const choice = try p.conditional(i);
+            const cond = choice.condition.toIndex() orelse return error.UnsupportedExpression;
+            try p.checkSelector(p.blockBody(i), cond);
+            if (p.tag(cond) == .is_non_null) {
+                try requireNullType(s, file, p.data(cond).un_node.operand, &walk, @intCast(depth));
+                body = choice.no;
+            } else {
+                const value = try s.scalarExpr(file, choice.condition, &walk, @intCast(depth), decl.src_node);
+                body = if ((try s.coerceScalar(value, .boolean)).boolean) choice.yes else choice.no;
+            }
+            if (try p.breakTarget(body[body.len - 1]) != i) return error.UnsupportedExpression;
+        }
+        return error.ExpressionTooDeep;
+    }
 };
 
 fn typeDefinition(s: *Sema, owner: *const Files.File, target: names.Path, reached: *std.ArrayList(Files.Namespace)) !TypeDefinition {
@@ -10176,7 +10219,10 @@ fn typeDefinition(s: *Sema, owner: *const Files.File, target: names.Path, reache
         const parent = if (bound.index == null) reached.items[reached.items.len - 1] else null;
         const decl = if (parent) |ns| try file.program.nestedAlias(.local, file.program.zir.typeDecls(ns.container), bound.decl, s.files.abi) else bound.decl;
         if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.UnsupportedSignature;
-        const body = try s.files.selectedBody(s.arena, &file.program, decl.value_body orelse return error.UnsupportedSignature, reached);
+        const body = s.files.selectedBody(s.arena, &file.program, decl.value_body orelse return error.UnsupportedSignature, reached) catch |err| switch (err) {
+            error.UnsupportedExpression => if (parent == null) try TypeDefinition.selectedBody(s, file, decl, reached) else return err,
+            else => return err,
+        };
         const ref = try file.program.result(body);
         if (ref.toIndex() == null and body.len == 1) return .{ .file = file, .ref = ref };
         if (body.len == 2 and body[0].toRef() == ref and file.program.tag(body[0]) == .block) {
@@ -23837,7 +23883,13 @@ const PointerLayout = struct {
             };
         } else s.files.bind(.alias, s.arena, file, path, reached, &origin) catch |err| switch (err) {
             error.ExpectedNamespace => null,
-            error.UnsupportedExpression => return if (child == ref) selectedEnumStorage(s, file, path) else err,
+            error.UnsupportedExpression => {
+                if (child != ref) return err;
+                const def = try s.typeDefinition(file, path, reached);
+                const i = def.extended() orelse return err;
+                const e = try s.fileEnum(def.file, i, def.enum_name orelse return err);
+                return integerLayout(s, e.tag);
+            },
             else => return err,
         };
         if (ns) |n| {
@@ -23947,59 +23999,6 @@ const PointerLayout = struct {
             field.?.value = .{ .tagged = tagged };
         }
         return shape.layout;
-    }
-
-    // Only follow the fallback after observing a null ?type initializer
-    // in its own namespace, including any @hasDecl on the root module.
-    fn requireNullType(s: *Sema, file: *const Files.File, operand: Inst.Ref, walk: *ScalarWalk, depth: u32) !void {
-        var fields: [names.max_fields][]const u8 = undefined;
-        const path = try names.read(&file.program.zir, operand, null, &fields);
-        var origin: Files.Origin = .empty;
-        const opt = try s.files.bind(.scalar, s.arena, file, path, &walk.reached, &origin);
-        const p = &opt.file.program;
-        const ty = opt.decl.type_body orelse return error.UnsupportedExpression;
-        if (opt.decl.kind != .@"const" or opt.decl.linkage != .normal or ty.len != 2 or
-            try p.result(ty) != ty[0].toRef() or p.tag(ty[0]) != .optional_type or p.data(ty[0]).un_node.operand != .type_type) return error.UnsupportedExpression;
-        var value = try p.scalarBody(opt.decl.value_body orelse return error.UnsupportedExpression);
-        if (value.toIndex()) |i| if (p.tag(i) == .block) {
-            value = try s.selectedScalar(opt.file, i, walk, depth, opt.decl.src_node);
-        };
-        if (value != .null_value) return error.UnsupportedExpression;
-    }
-
-    // A conditional enum has storage even when it has no addressable name
-    // for enum values. Check every selector and only the chosen arm.
-    fn selectedEnumStorage(s: *Sema, owner: *const Files.File, path: names.Path) !Layout {
-        var walk: ScalarWalk = .{};
-        var origin: Files.Origin = .empty;
-        const bound = try s.files.bind(.scalar, s.arena, owner, path, &walk.reached, &origin);
-        const file = bound.file;
-        const p = &file.program;
-        const decl = bound.decl;
-        if (bound.index == null or decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.UnsupportedExpression;
-        var body = decl.value_body orelse return error.UnsupportedExpression;
-        for (0..64) |depth| {
-            const i = (try p.result(body)).toIndex() orelse return error.UnsupportedExpression;
-            if (body.len != 2 or body[0] != i) return error.UnsupportedExpression;
-            if (p.tag(i) == .extended and p.data(i).extended.opcode == .enum_decl) {
-                const e = try s.fileEnum(file, i, p.zir.nullTerminatedString(decl.name));
-                try s.visit(walk.reached.items);
-                return integerLayout(s, e.tag);
-            }
-            if (p.tag(i) != .block) return error.UnsupportedExpression;
-            const choice = try p.conditional(i);
-            const cond = choice.condition.toIndex() orelse return error.UnsupportedExpression;
-            try p.checkSelector(p.blockBody(i), cond);
-            if (p.tag(cond) == .is_non_null) {
-                try requireNullType(s, file, p.data(cond).un_node.operand, &walk, @intCast(depth));
-                body = choice.no;
-            } else {
-                const value = try s.scalarExpr(file, choice.condition, &walk, @intCast(depth), decl.src_node);
-                body = if ((try s.coerceScalar(value, .boolean)).boolean) choice.yes else choice.no;
-            }
-            if (try p.breakTarget(body[body.len - 1]) != i) return error.UnsupportedExpression;
-        }
-        return error.ExpressionTooDeep;
     }
 
     // Layout needs the carrier. Preserve the declaration separately so the
