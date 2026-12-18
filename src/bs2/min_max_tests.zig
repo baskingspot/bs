@@ -89,6 +89,37 @@ test "float vector extrema select independently and fold whole constant vectors 
     , "start", 42);
 }
 
+test "extended float vectors compare absolute differences against per-lane tolerances" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Scalar(comptime T: type) type {
+        \\    return switch (@typeInfo(T)) { .vector => |v| v.child, else => T };
+        \\}
+        \\fn splat(comptime T: type, scalar: Scalar(T)) T {
+        \\    return switch (@typeInfo(T)) { .vector => @splat(scalar), else => scalar };
+        \\}
+        \\fn check(comptime V: type, comptime expected: V, actual: V) bool {
+        \\    const different = @abs(expected - actual) > @max(
+        \\        @abs(expected) * splat(V, 0.25), splat(V, 1));
+        \\    const low = @min(expected, actual, -expected);
+        \\    if (low[0] != -8 or low[2] != -2) return false;
+        \\    return !different[0] and different[1] and !different[2] and different[3];
+        \\}
+        \\fn run(comptime V: type) bool {
+        \\    return check(V, .{ -8, -8, 2, 2 }, V{ -6, -5, 1, 0 });
+        \\}
+        \\export fn start() u8 {
+        \\    if (!run(@Vector(4, f80))) return 1;
+        \\    if (!run(@Vector(4, f128))) return 2;
+        \\    return 42;
+        \\}
+    ;
+    const image = try s.compile(source, "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
 test "mixed extrema promote known winners by value and runtime peers by type" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

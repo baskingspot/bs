@@ -11943,6 +11943,17 @@ fn extendedMulAdd(s: *Sema, target: Inst.Ref, a: Local, b: Local, c: Local) !Loc
     return pairLocal(target, x.ty, lo, try s.add(.{ .width = .qword, .kind = .pair_high }));
 }
 
+fn extendedSign(s: *Sema, value: Local, absolute: bool) !Local {
+    if (value == .extended_float) return .{ .extended_float = switch (value.extended_float) {
+        inline else => |x, kind| @unionInit(Program.ExtendedFloat, @tagName(kind), if (absolute) @abs(x) else -x),
+    } };
+    var result = value.extended_pair;
+    const sign = @as(Literal, 1) << @intCast(result.bits.ty.bits() - 65);
+    const mask = try s.add(try s.constant(if (absolute) sign - 1 else sign, usize_type));
+    result.bits.hi = try s.wordOp(if (absolute) .bit_and else .xor, result.bits.hi, mask);
+    return .{ .extended_pair = result };
+}
+
 fn floatSign(s: *Sema, operand: ir.Ref, absolute: bool) !ir.Ref {
     const width = s.values.items[operand].width;
     const magnitude = width.mask() >> 1;
@@ -12292,16 +12303,15 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (value == .integer) return .{ .integer = if (tag == .abs) try s.integerAbs(value.integer) else try s.negate(value.integer, tag == .negate_wrap) };
             if (tag == .negate_wrap) return error.TypeMismatch;
             if (value == .float_literal) return .{ .float_literal = if (tag == .abs) @abs(value.float_literal) else -value.float_literal };
-            if (value == .extended_pair) {
-                var pair = value.extended_pair.bits;
-                const sign = @as(Literal, 1) << @intCast(pair.ty.bits() - 65);
-                const mask = try s.add(try s.constant(if (tag == .abs) sign - 1 else sign, usize_type));
-                pair.hi = try s.wordOp(if (tag == .abs) .bit_and else .xor, pair.hi, mask);
-                return .{ .extended_pair = .{ .ty = value.extended_pair.ty, .bits = pair, .integral = value.extended_pair.integral } };
+            if (value.extendedType() != null) return s.extendedSign(value, tag == .abs);
+            if (value.extendedVector()) |v| {
+                const out = try IndirectVector.init(s, v);
+                for (0..v.len) |j| {
+                    const lane = try s.extendedLane(value, v, j);
+                    try out.write(s, j, try s.extendedSign(lane, tag == .abs));
+                }
+                return .{ .indirect_vector = out };
             }
-            if (value == .extended_float) return .{ .extended_float = switch (value.extended_float) {
-                inline else => |x, kind| @unionInit(Program.ExtendedFloat, @tagName(kind), if (tag == .abs) @abs(x) else -x),
-            } };
             if (value == .float_vector) {
                 const refs = try s.arena.alloc(ir.Ref, value.float_vector.len);
                 for (value.float_vector, refs) |lane, *r| r.* = try s.floatSign(lane, tag == .abs);
@@ -13667,6 +13677,13 @@ fn shuffleMask(s: *Sema, root: Inst.Index, depth: u32) ![]const ?i32 {
 }
 
 fn vectorSplat(s: *Sema, v: Program.Vector, rhs: Inst.Ref, depth: u32) !Local {
+    if (v.lane.child().extendedFloat()) {
+        const out = try IndirectVector.init(s, v);
+        const scalar = try s.infer(s.splatOperand(rhs), depth + 1, null);
+        const bits = try s.extendedOperand(v.lane.ref, scalar);
+        for (0..v.len) |j| try s.storePair(out.ptr, @intCast(j * indirectStride(v.lane.child())), bits.lo, bits.hi);
+        return .{ .indirect_vector = out };
+    }
     if (v.lane.child().wordPair()) |ty| {
         if (v.len == 0 or v.len > max_vector_lanes) return error.UnsupportedVectorValue;
         const lanes = try s.arena.alloc(Wide, 1);
@@ -13963,8 +13980,13 @@ fn foldWideReduction(s: *Sema, op: std.lang.ReduceOp, v: Program.Argument.Vector
     return s.integerResult(v.ty.lane.child(), null, best);
 }
 
-fn indirectExtremum(s: *Sema, ty: Int, a: Local, b: Local, minimum: bool) !Local {
+fn indirectExtremum(s: *Sema, a: Local, b: Local, minimum: bool) !Local {
+    if (a == .extended_pair) return .{ .extended_pair = .{
+        .ty = a.extended_pair.ty,
+        .bits = try s.extendedExtremum(a.extended_pair.bits, b.extended_pair.bits, minimum),
+    } };
     if (a == .wide) return .{ .wide = try s.pairExtremum(a.wide, b.wide, minimum) };
+    const ty = a.packed_words.ty.integer;
     const x = a.packed_words.ptr;
     const y = b.packed_words.ptr;
     const edge = try s.compareWords(if (minimum) .lt else .gt, x, y, ty);
@@ -14011,7 +14033,7 @@ fn reduceVector(s: *Sema, i: Inst.Index, depth: u32) !Local {
             var best = try v.read(s, 0);
             for (1..v.ty.len) |j| {
                 const lane = try v.read(s, j);
-                best = if (tag) |t| try s.binaryValue(i, t, best, lane) else try s.indirectExtremum(v.ty.lane.layout_int, best, lane, op == .Min);
+                best = if (tag) |t| try s.binaryValue(i, t, best, lane) else try s.indirectExtremum(best, lane, op == .Min);
             }
             return best;
         }
@@ -35943,6 +35965,22 @@ fn pairExtremum(s: *Sema, a: Wide, b: Wide, minimum: bool) !Wide {
     return .{ .ty = a.ty, .lo = try s.selectWord(mask, yes.lo, no.lo), .hi = try s.selectWord(mask, yes.hi, no.hi) };
 }
 
+fn indirectMinMax(s: *Sema, op: Extrema, first: IndirectVector, depth: u32) !Local {
+    const out = try IndirectVector.init(s, first.ty);
+    var best = first;
+    for (op.refs[1..]) |next| {
+        const other = try s.runtimeVector(try s.bindingValue(next, depth + 1));
+        if (!std.meta.eql(other.ty, first.ty)) return error.TypeMismatch;
+        for (0..first.ty.len) |j| {
+            const a = try best.read(s, j);
+            const b = try other.read(s, j);
+            try out.write(s, j, try s.indirectExtremum(a, b, op.minimum));
+        }
+        best = out;
+    }
+    return .{ .indirect_vector = best };
+}
+
 fn minMax(s: *Sema, op: Extrema, depth: u32) !Local {
     // Evaluate once, in order, before branching. A later operand may change
     // both the comparison width and whether the final type is representable.
@@ -35969,23 +36007,13 @@ fn minMax(s: *Sema, op: Extrema, depth: u32) !Local {
                 return .{ .extended_pair = .{ .ty = target, .bits = best } };
             },
             .indirect_vector => |v| {
-                if (index != 0 or v.ty.lane != .layout_int) return error.TypeMismatch;
-                const out = try IndirectVector.init(s, v.ty);
-                var best = v;
-                for (op.refs[1..]) |next| {
-                    const other = try s.runtimeVector(try s.bindingValue(next, depth + 1));
-                    if (!std.meta.eql(other.ty, v.ty)) return error.TypeMismatch;
-                    for (0..v.ty.len) |j| {
-                        const a = try best.read(s, j);
-                        const b = try other.read(s, j);
-                        try out.write(s, j, try s.indirectExtremum(v.ty.lane.layout_int, a, b, op.minimum));
-                    }
-                    best = out;
-                }
-                return .{ .indirect_vector = best };
+                if (index != 0 or (v.ty.lane != .layout_int and !v.ty.lane.child().extendedFloat())) return error.TypeMismatch;
+                return s.indirectMinMax(op, v, depth);
             },
             .vector_arg => |v| {
-                if (index != 0 or v.ty.lane != .layout_int) return error.TypeMismatch;
+                if (index != 0) return error.TypeMismatch;
+                if (v.ty.lane.child().extendedFloat()) return s.indirectMinMax(op, try s.runtimeVector(value), depth);
+                if (v.ty.lane != .layout_int) return error.TypeMismatch;
                 const lanes = try s.arena.dupe(Number, v.lanes);
                 const better: std.math.Order = if (op.minimum) .lt else .gt;
                 for (op.refs[1..]) |next| {

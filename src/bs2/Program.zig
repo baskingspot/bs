@@ -4970,6 +4970,7 @@ pub const Signature = struct {
         }
         sig.scalars[index] = if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .type_call) blk: {
             const ty = try resolver.computedParameter(decl, param.ty.type_call, sig.instance[0..index]);
+            if (!param.is_comptime and !param.optional and ty.extendedFloat()) break :blk sig.extendedParameter(index, ty.ref);
             break :blk if (param.is_comptime) try ty.scalar() else try ty.valueScalar();
         } else if (param.is_comptime) blk: {
             if (param.ty == .any_type) break :blk arg.value_arg.ty;
