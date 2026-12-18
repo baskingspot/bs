@@ -313,6 +313,10 @@ pub const Scalar = union(enum) {
         return if (ref == .bool_type) .boolean else .{ .integer = try intType(ref) };
     }
 
+    pub fn wideOptional(ty: Scalar) bool {
+        return ty == .optional and ty.optional.scalar().storage() == .qword;
+    }
+
     pub fn storage(ty: Scalar) ir.Width {
         return switch (ty) {
             .boolean => .byte,
@@ -699,7 +703,7 @@ pub const Result = union(enum) {
     }
 
     pub fn wideOptional(r: Result) bool {
-        return r == .scalar and r.scalar == .optional and r.scalar.optional.scalar().storage() == .qword;
+        return r == .scalar and r.scalar.wideOptional();
     }
 
     // Private calls take a final pointer to caller-owned storage for
@@ -1195,6 +1199,7 @@ pub const Signature = struct {
     passing: [ir.max_arguments]pointer.Passing,
     void_params: std.bit_set.Static(ir.max_arguments),
     error_params: std.bit_set.Static(ir.max_arguments),
+    discarded: std.bit_set.Static(ir.max_arguments),
     type_slices: std.bit_set.Static(ir.max_arguments),
     floats: ir.FloatAbi,
     count: u8,
@@ -1208,6 +1213,7 @@ pub const Signature = struct {
             .passing = undefined,
             .void_params = .empty,
             .error_params = .empty,
+            .discarded = .empty,
             .type_slices = .empty,
             .floats = .empty,
             .count = @intCast(count),
@@ -1443,6 +1449,7 @@ pub const Signature = struct {
             break :blk arg.inferred;
         } else blk: {
             if (arg != .fixed) return error.UnsupportedSignature;
+            if (p.zir.extraData(Inst.Param, p.data(param.inst).pl_tok.payload_index).data.name == .empty) sig.discarded.set(index);
             if (param.ty == .ref and param.ty.ref == .anyerror_type) break :blk sig.errorParameter(index);
             if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .ref) {
                 if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .decl_val) {
@@ -1532,6 +1539,7 @@ pub const Signature = struct {
         if (a.count != b.count or a.instance.len != b.instance.len or !a.result.same(b.result)) return false;
         if (!a.void_params.eql(b.void_params)) return false;
         if (!a.error_params.eql(b.error_params)) return false;
+        if (!a.discarded.eql(b.discarded)) return false;
         if (a.floats.result != b.floats.result or !a.floats.args.eql(b.floats.args)) return false;
         for (0..a.count) |index| {
             if (a.void_params.isSet(index)) continue;
@@ -1603,12 +1611,6 @@ pub fn optionalPayload(p: *const Program, ref: Inst.Ref) !?Payload {
     return .{ .integer = try intType(child) };
 }
 
-pub fn privateScalar(p: *const Program, ref: Inst.Ref) !?Scalar {
-    const ty = try p.privateResult(ref) orelse return null;
-    if (ty == .optional and ty.optional.scalar().storage() == .qword) return error.UnsupportedSignature;
-    return ty;
-}
-
 pub fn floatWidth(ref: Inst.Ref) ?ir.Width {
     return switch (ref) {
         .f32_type => .dword,
@@ -1617,7 +1619,7 @@ pub fn floatWidth(ref: Inst.Ref) ?ir.Width {
     };
 }
 
-fn privateResult(p: *const Program, ref: Inst.Ref) !?Scalar {
+pub fn privateScalar(p: *const Program, ref: Inst.Ref) !?Scalar {
     if (floatWidth(ref)) |width| return .{ .float = width };
     if (ref == .u0_type) return .{ .integer = zero_bit };
     if (p.countType(ref)) |count| return .{ .integer = count };
@@ -1744,7 +1746,7 @@ fn functionResult(p: *const Program, decl: Decl, info: Zir.FnInfo, context: ?Con
         if (result_ref == .void_type) return .plain_void;
         return .{ .scalar = (try p.externType(result_ref, .value)).scalar };
     }
-    const plain = if (info.inferred_error_set) null else try p.privateResult(result_ref);
+    const plain = if (info.inferred_error_set) null else try p.privateScalar(result_ref);
     return if (plain) |scalar| blk: {
         if ((decl.linkage != .normal and scalar != .float) or info.ret_ty_is_generic) return error.UnsupportedSignature;
         break :blk .{ .scalar = scalar };
@@ -1821,6 +1823,11 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
             .{ .scalar = .{ .integer = try intType(ref) } }
         else if (try p.privateScalar(ref)) |scalar| blk: {
             if (passing != .value or (decl.linkage != .normal and scalar != .float)) return error.UnsupportedSignature;
+            // A full-width payload leaves no room for the status byte.
+            if (scalar.wideOptional()) {
+                if (slots == ir.max_arguments) return error.UnsupportedSignature;
+                slots += 1;
+            }
             break :blk .{ .scalar = scalar };
         } else p.element(ref) catch |err| blk: {
             if (@TypeOf(resolver) == @TypeOf(null) or passing != .value or decl.linkage != .normal) return err;
@@ -1830,6 +1837,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
         };
         if (decl.linkage == .@"export" and elem == .record) return error.UnsupportedSignature;
         if (decl.linkage != .normal and elem == .scalar and elem.scalar == .float) sig.floats.args.set(index);
+        if (decl.linkage == .normal and ty.data.name == .empty) sig.discarded.set(index);
         sig.passing[index] = passing;
         sig.aggregate_info[index] = .{ .record = if (elem == .record) elem.record else null };
         if (elem == .scalar) sig.scalars[index] = elem.scalar;

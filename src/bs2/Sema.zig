@@ -1393,7 +1393,11 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
             .sequenceParameter(ty, param, try s.parameter(.qword), if (ty.passing.isSlice()) try s.parameter(.qword) else undefined)
         else switch (ty.elem) {
             .type_value => return error.UnsupportedSignature,
-            .scalar => |scalar| Local.typed(scalar, try s.parameter(scalar.storage())),
+            .scalar => |scalar| if (scalar.wideOptional()) .{ .optional = .{
+                .ty = scalar.optional,
+                .ref = try s.parameter(.qword),
+                .status = try s.parameter(.byte),
+            } } else Local.typed(scalar, try s.parameter(scalar.storage())),
             .record => |record| .{ .record = .{ .ty = record, .ptr = try s.parameter(.qword) } },
         };
         try s.locals.put(s.arena, param.toRef(), local);
@@ -1452,6 +1456,13 @@ fn functionBody(s: *Sema, body: []const Inst.Index, result: Program.Result) !ir.
 }
 
 fn bindKnown(s: *Sema, local: *Local, words: []const u64) !void {
+    if (local.* == .optional) {
+        if (local.optional.status) |status| {
+            local.optional.ref = try s.add(.{ .width = .qword, .kind = .{ .constant = words[local.optional.ref] } });
+            local.optional.status = try s.add(.{ .width = .byte, .kind = .{ .constant = words[status] } });
+            return;
+        }
+    }
     const ty, const slot = s.localWord(local.*) catch return;
     const ref = try s.add(.{ .width = ty.storage(), .kind = .{ .constant = words[slot] } });
     local.* = .typed(ty, ref);
@@ -7311,7 +7322,10 @@ fn resultLocationType(s: *Sema, dest: Inst.Index, array_elem: ?Int) !Program.Sca
 }
 
 fn localScalar(s: *const Sema, target: Program.TypeValue) !Program.Scalar {
-    if (target == .ref) if (try s.file.program.privateScalar(target.ref)) |ty| return ty;
+    if (target == .ref) if (try s.file.program.privateScalar(target.ref)) |ty| {
+        if (ty.wideOptional()) return error.UnsupportedSignature;
+        return ty;
+    };
     return target.scalar();
 }
 
@@ -7994,6 +8008,11 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             const value = try s.enumArgument(i, arg, depth + 1);
             inputs[slots] = (try s.enumValue(i, e, value)).enum_value.ref;
             if (e.tag.signedness() == .signed) signed.set(slots);
+        } else if (ty.elem.scalar.wideOptional()) {
+            const opt = try s.wideOptionalValue(ty.elem.scalar.optional, arg, depth + 1);
+            inputs[slots] = opt.ref;
+            slots += 1;
+            inputs[slots] = opt.status.?;
         } else {
             const scalar = ty.elem.scalar;
             const start_value = s.values.items.len;
@@ -8002,13 +8021,18 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             const previous = s.comptime_argument;
             defer s.comptime_argument = previous;
             if (is_value_arg and (scalar == .boolean or scalar == .integer)) s.comptime_argument = true;
-            const input = inferred orelse s.scalarValue(scalar, arg, depth + 1) catch |err| {
-                var call_buf: [1]Ast.Node.Index = undefined;
-                const nodes = if (builtin_call) tuple_nodes else p.tree.fullCall(&call_buf, node).?.ast.params;
-                s.conversionFailure(s.file, nodes[index - skip]);
-                if (err == error.OutOfRange) return error.ArgumentOutOfRange;
-                return err;
-            };
+            // Keep the ABI slot, but only materialize a placeholder for a
+            // literal undefined that the Zig callee cannot observe.
+            const input = if (arg == .undef and sig.discarded.isSet(index))
+                try s.add(.{ .width = scalar.storage(), .kind = .{ .constant = 0 } })
+            else
+                inferred orelse s.scalarValue(scalar, arg, depth + 1) catch |err| {
+                    var call_buf: [1]Ast.Node.Index = undefined;
+                    const nodes = if (builtin_call) tuple_nodes else p.tree.fullCall(&call_buf, node).?.ast.params;
+                    s.conversionFailure(s.file, nodes[index - skip]);
+                    if (err == error.OutOfRange) return error.ArgumentOutOfRange;
+                    return err;
+                };
             if (is_value_arg) {
                 const kind = s.values.items[input].kind;
                 if (kind != .constant) return error.RuntimeArgument;
@@ -8192,6 +8216,15 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             continue;
         }
         if (ty.elem != .scalar and !ty.passing.isMany()) return error.UnsupportedSignature;
+        if (ty.passing == .value and ty.elem.scalar.wideOptional()) {
+            try child.locals.put(s.arena, param.toRef(), .{ .optional = .{
+                .ty = ty.elem.scalar.optional,
+                .ref = inputs[slot],
+                .status = inputs[slot + 1],
+            } });
+            slot += 2;
+            continue;
+        }
         const local: Local = if (sig.error_params.isSet(index))
             .{ .error_identity = inputs[slot] }
         else if (named.enums[index]) |e|

@@ -135,6 +135,8 @@ Private boolean and integer optionals through 32 bits use the same payload posit
 
 For a full-width optional result such as `?usize`, the caller reserves a status byte and passes its address in the last argument slot. The callee returns all 64 payload bits. A generic slice search matched a C model on 1,572,864 calls through each compiler, including zero, the largest `usize`, absence and a slice split across register and stack arguments.
 
+Private full-width optional parameters take two consecutive argument slots: the payload, then the status byte (0 for present, 1 for null). A C model checked 262,144 calls through each compiler, passing `std.math.cast(usize, x)` or a bare `usize` to a helper with the payload in the last argument register and the status on the stack.
+
 Referencing a named struct with `comptime { _ = Namespace; }` reaches its tests and checks once. The file and container identify that namespace within a revision. They keep a nested test separate from a root test with the same spelling. The three test names, order and results in `duplicated_test_names.zig` match Zig. Only the two top-level tests count in the isolated coverage sweep.
 
 An explicit `comptime f(args)` or local `comptime { ... }` runs the same typed IR interpreter used to check generated code. The argument wrapper can capture known scalars. The graph owns virtual arrays, string data and call frames. The caller retains the result, namespace visits and declarations demanded by type queries. `comptime try f()` unwraps the error during compilation. `try comptime f()` instead propagates it from the caller, so a failing test can still compile.

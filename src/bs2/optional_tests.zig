@@ -37,6 +37,43 @@ test "conditional stores carry both the winning value and its index across itera
     , "start", 42);
 }
 
+test "wide optional arguments cross the register boundary and survive edits" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const body =
+        \\fn forward(a: u8, b: u8, c: u8, d: u8, e: u8, x: ?usize, tail: u8) ?usize {
+        \\    if (a + b + c + d + e != tail) unreachable;
+        \\    return x;
+        \\}
+        \\fn take(x: ?usize, fallback: usize) usize { return x orelse fallback; }
+        \\export fn start() usize { return take(forward(1, 2, 3, 4, 5, input(), 15), 93); }
+    ;
+    inline for ([_]?usize{ null, 0, 1, 1 << 63, std.math.maxInt(usize), null }, 0..) |x, i| {
+        const value = if (x) |n| std.fmt.comptimePrint("{d}", .{n}) else "null";
+        try tests.checkSource(&s, body ++ "fn input() ?usize { return " ++ value ++ "; }", "start", x orelse 93);
+        try testing.expectEqual(if (i == 0) 0 else 3, s.committed.?.reused);
+    }
+}
+
+test "wide optional parameters coerce bare values and null at comptime and runtime" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn unwrap(x: ?i64, fallback: i64) i64 { return x orelse fallback; }
+        \\fn take(x: ?i64) i64 { return unwrap(x, 42); }
+        \\export fn start() u8 {
+        \\    const absent = comptime take(null);
+        \\    const zero = comptime take(0);
+        \\    if (absent != 42 or zero != 0) return 1;
+        \\    if (take(null) != absent or take(0) != zero) return 2;
+        \\    if (take(-9223372036854775808) != -9223372036854775808) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "wide optional equality distinguishes absence, zero and high payload bits" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

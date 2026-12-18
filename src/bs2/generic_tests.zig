@@ -8,6 +8,55 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "discarded undefined scalars preserve stack arguments at the source parameter limit" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const caller =
+        \\export fn start() u8 {
+        \\    return mix(undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+        \\        u8, 3, 4, undefined, undefined, undefined, undefined, 2);
+        \\}
+        \\noinline fn mix(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64,
+        \\    comptime T: type, comptime bias: T, x: T, _: T, _: T, _: T,
+    ;
+    try tests.checkSource(&s, caller ++ "_: T, y: T) T { return x * 10 + y + bias; }", "start", 45);
+    // The old caller's placeholder is no longer valid after naming the parameter.
+    try testing.expectError(error.UnsupportedExpression, s.compile(caller ++ "z: T, y: T) T { return x * 10 + y + bias + z; }", "start"));
+}
+
+test "only literal undefined bypasses scalar coercion for a discard" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const pad = "noinline fn pad(_: u8, x: u8) u8 { return x; }";
+    const call = "export fn start() u8 { return pad(undefined, 71); }";
+    try tests.checkSource(&s, pad ++ call, "start", 71);
+    try testing.expectError(error.UnsupportedExpression, s.compile("noinline fn pad(y: u8, x: u8) u8 { return x + y; }" ++ call, "start"));
+    try testing.expectError(error.UnsupportedExpression, s.compile("extern fn pad(u8, u8) u8;" ++ call, "start"));
+    try testing.expectError(error.ArgumentOutOfRange, s.compile(pad ++ "export fn start() u8 { return pad(256, 71); }", "start"));
+}
+
+test "a slice and discarded scalars leave one last runtime slot" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const source =
+        \\const data = [_]u8{13, 29};
+        \\noinline fn last(xs: []const u8,
+        \\    _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64,
+        \\    _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, x: u8) u8 { return xs[1] + x; }
+        \\export fn start() u8 {
+        \\    return last(data[0..], undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+        \\        undefined, undefined, undefined, undefined, undefined, undefined, 7);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 36);
+}
+
 test "comptime enum switches select imported generic functions across replay" {
     const root: Session.Source = .{ .path = "root.zig", .bytes =
         \\const ops = @import("ops.zig");
