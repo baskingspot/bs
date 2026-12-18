@@ -4202,6 +4202,10 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             errdefer if (p.data(inst).un_node.src_node.toAbsolute(s.baseline) == stmt) s.statementFailure(stmt);
             s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(stmt))).?;
             const block = p.data(inst).un_node.operand.toIndex() orelse return unsupported;
+            if (p.tree.fullAsm(stmt)) |node| {
+                try s.assemblyStatement(block, stmt, node, depth);
+                continue;
+            }
             if (p.tag(block) == .extended and p.data(block).extended.opcode == .c_va_end) {
                 const end = p.zir.extraData(Inst.UnNode, p.data(block).extended.operand).data;
                 if (end.node.toAbsolute(s.baseline) != stmt) return unsupported;
@@ -32105,6 +32109,53 @@ fn integerMinMax(s: *Sema, args: []const Peer, ty: Int, to: Int, minimum: bool) 
     }
     if (Program.storageWidth(ty) == Program.storageWidth(to)) return best;
     return s.intCast(Operand.typed(ty, best), to, true);
+}
+
+// Empty asm reads no bytes, but evaluating an input can call or trap. Only
+// a sized integer can also supply a general register in this subset.
+fn assemblyInput(s: *Sema, ref: Inst.Ref, depth: u32) !?Typed {
+    const p = &s.file.program;
+    if (ref.toIndex()) |idx| if (p.tag(idx) == .as_node) {
+        const cast = p.zir.extraData(Inst.As, p.data(idx).pl_node.payload_index).data;
+        if (cast.operand == .undef) {
+            const query: LayoutQuery = .{ .sema = s, .file = s.file };
+            var shapes: LayoutQuery.Shapes = .empty;
+            _ = try query.shape(try s.localTypeOperand(cast.dest_type), depth, &shapes);
+            return null;
+        }
+    };
+    switch (try s.infer(ref, depth, null)) {
+        .integer => |int| return if (int == .value) int.value else error.UnsupportedAssembly,
+        .float, .wide, .wide_int, .sequence, .record, .union_value => return null,
+        else => return error.UnsupportedAssembly,
+    }
+}
+
+fn assemblyStatement(s: *Sema, i: Inst.Index, stmt: Ast.Node.Index, node: Ast.full.Asm, depth: u32) !void {
+    const p = &s.file.program;
+    if (s.folded_return != null or p.tag(i) != .extended or p.data(i).extended.opcode != .@"asm") return error.UnsupportedAssembly;
+    const extra = p.zir.extraData(Inst.Asm, p.data(i).extended.operand);
+    if (extra.data.src_node.toAbsolute(s.baseline) != stmt or extra.data.output_type_bits != 0 or
+        node.outputs.len > 1 or node.inputs.len > 1) return error.UnsupportedAssembly;
+    var cursor = extra.end;
+    var dest: Inst.Ref = .none;
+    if (node.outputs.len != 0) {
+        const output = p.zir.extraData(Inst.Asm.Output, cursor);
+        cursor = output.end;
+        dest = output.data.operand;
+        const v = s.variables.get(dest) orelse return error.UnsupportedAssembly;
+        if (v.ty != .integer or v.comptime_depth != null or v.enum_type != null or v.packed_type != null or v.error_type != null) return error.UnsupportedAssembly;
+    }
+    const src = if (node.inputs.len == 0) null else try s.assemblyInput(p.zir.extraData(Inst.Asm.Input, cursor).data.operand, depth + 1);
+    switch (try syscall_asm.statement(p.tree, node, src != null)) {
+        .empty => {},
+        .addl => {
+            const v = s.variables.getPtr(dest).?;
+            if (v.ty.integer.bits() != 32 or src.?.ty.bits() != 32) return error.UnsupportedAssembly;
+            const lhs = try s.runtimeValue(v.ref orelse return error.Uninitialized);
+            v.ref = (try s.binaryRefs(.add_wrap, v.ty.integer, lhs, src.?.ref, null, null)).value.ref;
+        },
+    }
 }
 
 fn assembly(s: *Sema, i: Inst.Index, depth: u32) !Operand {

@@ -1,9 +1,34 @@
 const std = @import("std");
 const testing = std.testing;
 
+const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 const x86 = @import("x86.zig");
+
+test "read-write addl updates the destination modulo 32 bits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\export fn sum(x: i32, y: i32) i32 {
+        \\    var result = x;
+        \\    asm ("addl %[delta], %[total]"
+        \\        : [total] "+r" (result),
+        \\        : [delta] "r" (y),
+        \\        : .{ .flags = true });
+        \\    return result;
+        \\}
+    ));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const page = try mapLeaf((try s.next(arena.allocator())).?);
+    defer std.posix.munmap(page);
+    const sum: *const fn (i32, i32) callconv(.c) i32 = @ptrCast(page.ptr);
+    try testing.expectEqual(18, sum(5, 13));
+    try testing.expectEqual(std.math.minInt(i32), sum(std.math.maxInt(i32), 1));
+    try testing.expectEqual(-24, sum(7, -31));
+}
 
 test "selected module assembly binds an extern to the current export across edits" {
     var s = Session.init(testing.allocator);
