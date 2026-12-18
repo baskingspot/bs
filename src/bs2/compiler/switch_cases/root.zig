@@ -217,14 +217,37 @@ pub fn directExit(zir: Zir, body: []const Inst.Index, tag: Inst.Tag) ?Inst.Index
     return last;
 }
 
-pub const Mode = union(enum) { expression, literal_expression, returns, error_statement, statement, known_statement, loop_statement, inline_loop, catch_return, break_value: Inst.Index };
+pub const Mode = union(enum) { expression, literal_expression, returns, error_statement, statement, known_statement, loop_statement, dispatch, inline_loop, catch_return, break_value: Inst.Index };
+
+/// A switch continue replaces the operand. A break (including AstGen's
+/// implicit prong break) supplies the result instead. Neither may consume
+/// a transfer intended for an enclosing label.
+pub const Transition = union(enum) {
+    redispatch: Inst.Ref,
+    finish: Inst.Ref,
+    trap,
+
+    pub fn read(zir: Zir, owner: Inst.Index, end: Inst.Index) !Transition {
+        const inst = zir.instructions.get(@backingInt(end));
+        if (inst.tag == .@"unreachable") return .trap;
+        if (inst.tag != .@"break" and inst.tag != .switch_continue) return error.UnsupportedBody;
+        const br = inst.data.@"break";
+        if (zir.extraData(Inst.Break, br.payload_index).data.block_inst != owner) return error.UnsupportedBody;
+        return if (inst.tag == .switch_continue) .{ .redispatch = br.operand } else .{ .finish = br.operand };
+    }
+};
 
 pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, labels: anytype, mode: Mode) !Switch {
     const named = @TypeOf(labels) != @TypeOf(null) and @TypeOf(labels).named;
     const tag = zir.instructions.items(.tag)[@backingInt(i)];
     if (tag != .switch_block and !(named and tag == .switch_block_err_union)) return error.UnsupportedExpression;
     const block = zir.getSwitchBlock(i);
-    if (block.has_continue or block.has_under) return error.UnsupportedExpression;
+    if (block.has_continue != (mode == .dispatch)) return error.UnsupportedExpression;
+    const open_tags = if (block.has_under) blk: {
+        if (!named or mode != .dispatch) return error.UnsupportedExpression;
+        break :blk labels.openTags() orelse return error.UnsupportedExpression;
+    } else null;
+    const by_value = mode == .literal_expression or mode == .dispatch;
     const count = block.totalItemsLen();
     if (count > max_items) return error.ExpressionTooDeep;
     if (named and block.anyRanges()) return error.UnsupportedExpression;
@@ -232,7 +255,7 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
     const catching = tag == .switch_block_err_union or mode == .error_statement;
     const residual = catching and block.else_case != null and block.else_case.?.capture == .by_val;
     const other: ?Arm = if (block.else_case) |fallback| blk: {
-        if (!residual and fallback.capture != .none and !(mode == .literal_expression and fallback.capture == .by_val)) return error.UnsupportedExpression;
+        if (!residual and fallback.capture != .none and !(by_value and fallback.capture == .by_val)) return error.UnsupportedExpression;
         if (fallback.is_inline or fallback.has_tag_capture) return error.UnsupportedExpression;
         if (residual) break :blk try reader.forward(fallback.body, .@"else", block);
         if (!named and mode == .expression) if (errorFallback(zir, block)) |ret| break :blk .init(fallback.body, ret.toRef(), .@"else");
@@ -245,21 +268,23 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
     } else if (named) null else return error.UnsupportedExpression;
     // Only forwarded groups need one exit per name. A residual capture
     // additionally needs space for every unmentioned member of a closed set.
-    const capacity = if (named and residual) @max(count, labels.count() orelse return error.UnsupportedExpression) else count;
+    const capacity = if (open_tags) |tags| @max(count, tags.len) else if (named and residual) @max(count, labels.count() orelse return error.UnsupportedExpression) else count;
     if (capacity > max_items) return error.ExpressionTooDeep;
     const storage = try arena.alloc(Case, if (catching) capacity else block.prong_infos.len);
     const ranges = try arena.alloc(Range, capacity);
     var n_cases: usize = 0;
     var used: usize = 0;
+    var under: ?Arm = null;
     var it = block.iterateCases();
     while (it.next()) |c| {
         const info = c.prong_info;
         const capture = catching and info.capture == .by_val;
-        if (info.capture != .none and !capture and !(mode == .literal_expression and info.capture == .by_val)) return error.UnsupportedExpression;
+        if (info.capture != .none and !capture and !(by_value and info.capture == .by_val)) return error.UnsupportedExpression;
         if (info.is_inline or info.has_tag_capture) return error.UnsupportedExpression;
         const raw = reader.take(info.body_len);
         const arm = if (capture) try reader.forward(raw, c.index, block) else try reader.arm(raw, c.index, false);
-        const items = ranges[used..][0 .. c.item_infos.len + c.range_infos.len];
+        var items = ranges[used..][0 .. c.item_infos.len + c.range_infos.len];
+        var has_under = false;
         // The payload follows the arm with all singletons, then endpoint pairs.
         for (c.item_infos, 0..) |item, n| {
             const value = if (named) switch (item.unwrap()) {
@@ -269,11 +294,17 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
                     const body = reader.take(len);
                     break :blk try reader.qualified(body, try reader.result(body, .break_inline), labels);
                 },
-                else => return error.UnsupportedExpression,
+                .under => {
+                    if (under != null) return error.DuplicateSwitchValue;
+                    under = arm;
+                    has_under = true;
+                    items.len -= 1;
+                    continue;
+                },
             } else try reader.integer(item, labels);
-            items[n] = .{ .first = value, .last = value };
+            items[n - @intFromBool(has_under)] = .{ .first = value, .last = value };
         }
-        for (c.range_infos, items[c.item_infos.len..]) |pair, *range| {
+        for (c.range_infos, items[items.len - c.range_infos.len ..]) |pair, *range| {
             range.first = try reader.integer(pair[0], labels);
             range.last = try reader.integer(pair[1], labels);
         }
@@ -287,6 +318,7 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
             }
             used += 1;
         }
+        if (has_under) continue;
         if (named and capture) {
             for (items, 0..) |item, n| {
                 storage[n_cases] = .{ .ranges = items[n..][0..1], .arm = arm };
@@ -297,6 +329,25 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
             storage[n_cases] = .{ .ranges = items, .arm = arm };
             n_cases += 1;
         }
+    }
+    // `_` also owns any names grouped with it. They count for duplicate
+    // checking but need no comparison. Only unlisted names go to `else`.
+    if (open_tags) |tags| {
+        if (other) |fallback| {
+            const start = used;
+            for (tags) |value| {
+                for (ranges[0..start]) |item| {
+                    if (item.first == value) break;
+                } else {
+                    ranges[used] = .{ .first = value, .last = value };
+                    used += 1;
+                }
+            }
+            if (used == start) return error.UnreachableElse;
+            storage[n_cases] = .{ .ranges = ranges[start..used], .arm = fallback };
+            n_cases += 1;
+        } else if (used != tags.len) return error.MissingSwitchCase;
+        return .{ .operand = block.main_operand, .cases = storage[0..n_cases], .fallback = under.?, .ranges = ranges[0..used] };
     }
     if (named) {
         if (used == labels.count()) {
@@ -375,6 +426,12 @@ const Reader = struct {
         // Only the selected body determines whether execution continues.
         // Sema lowers it in full after every label has been checked.
         if (r.mode == .known_statement) return .init(raw, .void_value, index);
+        if (r.mode == .dispatch) {
+            const capture = r.zir.getSwitchBlock(r.target).payload_capture_placeholder.unwrap() orelse r.target;
+            const first = r.zir.instructions.get(@backingInt(raw[0]));
+            const skip = first.tag == .dbg_var_val and first.data.str_op.operand == capture.toRef();
+            return .init(raw[@intFromBool(skip)..], .void_value, index);
+        }
         // AstGen saves the error trace at entry to each catch switch prong.
         var body = if (raw.len != 0 and r.zir.instructions.items(.tag)[@backingInt(raw[0])] == .save_err_ret_index) raw[1..] else raw;
         var reader = r;
@@ -589,6 +646,25 @@ const Fixture = struct {
     }
 };
 
+test "switch loop distinguishes replacement from result and checks the owner" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const f = try Fixture.init(arena.allocator(),
+        \\fn select(x: u8) u8 {
+        \\    return s: switch (x) { 0...2 => |v| v, else => |v| continue :s v - 1 };
+        \\}
+    );
+    const sw = try decodeCases(arena.allocator(), f.zir, f.index, 1, null, .dispatch);
+    const done = sw.cases[0].arm.body;
+    const next = sw.fallback.body;
+    const capture = f.zir.getSwitchBlock(f.index).payload_capture_placeholder.unwrap() orelse f.index;
+    const cast = try f.expectOp((try Transition.read(f.zir, f.index, done[done.len - 1])).finish, .as_node);
+    try testing.expectEqual(capture.toRef(), f.zir.extraData(Inst.As, cast.pl_node.payload_index).data.operand);
+    const end = next[next.len - 1];
+    _ = try f.expectOp((try Transition.read(f.zir, f.index, end)).redispatch, .sub);
+    try testing.expectError(error.UnsupportedBody, Transition.read(f.zir, end, end));
+}
+
 test "catch switch partitions private codes before choosing a default" {
     const Labels = struct {
         const Self = @This();
@@ -597,6 +673,9 @@ test "catch switch partitions private codes before choosing a default" {
 
         fn count(l: Self) ?usize {
             return l.names.len;
+        }
+        fn openTags(_: Self) ?[]const i128 {
+            return null;
         }
         fn errorNames(l: Self) []const []const u8 {
             return l.names;

@@ -684,6 +684,7 @@ type_result: bool,
 inline_line: ?u32,
 inline_result: ?ir.Ref,
 loop_return: ?struct { header: ir.Ref, carried: []const *ir.Ref, limit: ?ir.Ref, slot: u8 } = null,
+switch_loop: ?*const SwitchLoop = null,
 loop_continue: ?struct { header: ir.Ref, target: Inst.Index, exit: ?Inst.Index, flow: iteration.Flow, limit: ?ir.Ref, step: []const Inst.Index, carried: []const *ir.Ref, keys: []const Inst.Ref, base: usize } = null,
 error_names: ?*ErrorNames = null,
 body_result: ?Program.Result = null,
@@ -2928,6 +2929,10 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 continue;
             }
             if (p.tag(block) == .switch_block) {
+                if (p.zir.getSwitchBlock(block).has_continue) {
+                    _ = try s.switchLoop(block, depth, null, false);
+                    continue;
+                }
                 const sel = try s.typeSwitch(block) orelse {
                     if (s.loop_continue != null) {
                         const key, const sw = try s.decodeSwitch(block, depth, .loop_statement);
@@ -4369,6 +4374,14 @@ fn rootLocal(s: *Sema, i: Inst.Index) !Local {
         const owner = &bound.file.program;
         const ref = owner.result(body) catch null;
         if (ref == .anyerror_type) return .{ .error_set = try s.namedErrorSet(target) };
+        // A lexical sibling has already been resolved in its container.
+        // Looking up its bare name at file scope can select a different type.
+        if (bound.owner != null and bound.decl.kind == .@"const" and bound.decl.type_body == null and
+            body.len == 2 and ref == body[0].toRef() and owner.tag(body[0]) == .extended and owner.data(body[0]).extended.opcode == .enum_decl)
+        {
+            try s.visit(walk.reached.items);
+            return .{ .enum_type = try s.fileEnum(bound.file, body[0], null) };
+        }
         if (ref) |r| if (r.toIndex()) |result| switch (owner.tag(result)) {
             .error_set_decl, .merge_error_sets => return .{ .error_set = try s.namedErrorSet(target) },
             .decl_val, .field_ptr_load, .extended => {
@@ -6057,6 +6070,7 @@ fn enumTarget(s: *Sema, target: Inst.Ref) !?*const Enum {
     const p = &s.file.program;
     const ref = Program.generic.castTarget(p.zir, target) catch return null;
     if (s.argument_enum) |arg| if (ref == arg.call) return arg.ty;
+    if (s.switch_loop) |loop| if (ref == loop.owner.toRef()) return loop.enumeration;
     if (ref.toIndex()) |i| if (p.tag(i) == .ret_type) return s.return_enum;
     if (ref.toIndex()) |i| if (p.tag(i) == .elem_type) {
         const ptr = s.resultLocationPtr(i) catch return null;
@@ -6854,6 +6868,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             return (try s.findLocal(ref)).?;
         },
         .switch_block => {
+            if (p.zir.getSwitchBlock(i).has_continue) return s.switchLoop(i, depth, expected, true);
             if (try s.typeSwitch(i)) |sel| {
                 defer s.endSelection(i, sel);
                 // A return in the selected comptime arm exits the function,
@@ -12271,6 +12286,26 @@ const ForInputs = struct {
     }
 };
 
+fn enterLoop(s: *Sema, header: ir.Ref, carried: []const *ir.Ref) !ir.Ref {
+    const end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
+    const initial = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
+    for (carried) |current| {
+        try s.arguments.append(s.arena, current.*);
+        const width = s.values.items[current.*].width;
+        current.* = try s.add(.{ .width = width, .kind = .{ .loop_param = undefined } });
+    }
+    try s.blocks.append(s.arena, .{ .line = s.debugLine(), .end = end, .exit = .{ .enter = .carry(header, initial, @intCast(carried.len)) } });
+    return end;
+}
+
+fn closeLoop(s: *Sema, carried: []const *ir.Ref, end: ir.Ref, header: ir.Ref, guard: ir.Ref, back: ir.Ref) !void {
+    for (carried, end..) |current, param| {
+        current.* = @intCast(param);
+        s.values.items[param].kind.loop_param = .{ .entry = header - 1, .guard = guard, .back = back };
+    }
+    try s.beginElse(guard);
+}
+
 fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.Result, candidate: ?*LoopValue) anyerror!bool {
     const p = &s.file.program;
     const outer_block = if (candidate) |v| v.outer else null;
@@ -12438,14 +12473,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     const pending = s.early_returns.items.len;
     defer s.loop_return = outer_return;
     if (returns) s.loop_return = .{ .header = header, .carried = carried[0..len], .limit = limit, .slot = slot };
-    const end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
-    const initial = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
-    for (carried[0..len]) |current| {
-        try s.arguments.append(s.arena, current.*);
-        const width = s.values.items[current.*].width;
-        current.* = try s.add(.{ .width = width, .kind = .{ .loop_param = undefined } });
-    }
-    try s.blocks.append(s.arena, .{ .line = s.debugLine(), .end = end, .exit = .{ .enter = .carry(header, initial, len) } });
+    const end = try s.enterLoop(header, carried[0..len]);
     const edge = if (updates.poll) |poll| try s.pollErrorUnion(poll, if (has_break) active else null) else if (limit) |n| try s.compare(.lt, index, n, usize_type) else if (has_break or always) guard: {
         const zero = try s.coerce(.{ .literal = 0 }, byte);
         const live = try s.compare(.neq, active, zero, byte);
@@ -12736,11 +12764,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         for (writes.cursors.slice()) |other| s.cursorAt(other).?.local_storage = true;
         break;
     }
-    for (carried[0..len], end..) |current, param| {
-        current.* = @intCast(param);
-        s.values.items[param].kind.loop_param = .{ .entry = header - 1, .guard = edge.runtime, .back = back };
-    }
-    try s.beginElse(edge.runtime);
+    try s.closeLoop(carried[0..len], end, header, edge.runtime, back);
     // No definition enters the header for an initially undefined local.
     // Each iteration must define it before use, and the loop may not run.
     for (writes.scratch.slice()) |key| s.variables.getPtr(key).?.ref = null;
@@ -12917,19 +12941,21 @@ fn closedRepeat(s: *const Sema, header: ir.Ref) !ir.Ref {
     return @intCast(last);
 }
 
-fn repeatFromArm(s: *Sema, exits: bool, result: Program.Result) !void {
-    const loop = s.loop_continue.?;
-    // A statement arm owns a copy of the variable table. Send its
-    // definitions to the header without changing the skipped edge.
-    var refs: [ir.max_loop_values]*ir.Ref = undefined;
-    @memcpy(refs[0..loop.carried.len], loop.carried);
-    var pos: usize = @intFromBool(loop.limit != null);
-    for (loop.keys) |key| {
+// A statement arm owns a copy of the variable table. Send its
+// definitions to the header without changing the skipped edge.
+fn armDefinitions(s: *Sema, refs: []*ir.Ref, keys: []const Inst.Ref) !void {
+    for (keys, 0..) |key, pos| {
         const variable = s.variables.getPtr(key) orelse return error.UnsupportedBody;
         if (variable.ref == null) return error.UnsupportedBody;
         refs[pos] = &variable.ref.?;
-        pos += 1;
     }
+}
+
+fn repeatFromArm(s: *Sema, exits: bool, result: Program.Result) !void {
+    const loop = s.loop_continue.?;
+    var refs: [ir.max_loop_values]*ir.Ref = undefined;
+    @memcpy(refs[0..loop.carried.len], loop.carried);
+    try s.armDefinitions(refs[@intFromBool(loop.limit != null)..], loop.keys);
     const edge = loop.flow.edge(if (exits) .@"break" else .@"continue");
     _ = try s.repeatLoop(loop.header, refs[0..loop.carried.len], loop.step, loop.limit, edge, result);
 }
@@ -13334,6 +13360,14 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
     if (body.len == 0) return error.UnsupportedBody;
     const last = body[body.len - 1];
     const target = ungroup(p.tree, syntax);
+    if (s.switch_loop) |loop| {
+        if (block == loop.owner or p.tag(last) == .switch_continue or
+            (p.tag(last) == .@"break" and try p.breakTarget(last) == loop.owner))
+        {
+            try loop.arm(s, target, body, depth);
+            return true;
+        }
+    }
     if (body.len >= 2 and p.tag(body[body.len - 2]) == .ensure_result_non_error) {
         const discard = p.data(body[body.len - 2]).un_node;
         if (discard.src_node.toAbsolute(s.baseline) == target) {
@@ -15086,6 +15120,13 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
     const p = &s.file.program;
     const ref = try Program.generic.castTarget(p.zir, target);
     if (ref == .anyerror_type) return .{ .error_set = .all };
+    // AstGen uses the switch instruction as the result location of a
+    // continue operand, even when the switch itself returns another type.
+    if (s.switch_loop) |loop| if (ref == loop.owner.toRef()) {
+        if (loop.enumeration) |e| return .{ .enum_type = e };
+        if (loop.ty == .boolean) return .{ .type_value = .{ .ref = .bool_type } };
+        return integerTypeValue(loop.ty.integer);
+    };
     if (ref.toIndex()) |i| {
         if (p.tag(i) == .typeof or p.tag(i) == .typeof_log2_int_type or p.tag(i) == .elem_type or (p.tag(i) == .extended and p.data(i).extended.opcode == .inplace_arith_result_ty)) {
             if (s.resultLocationPtr(i)) |ptr| {
@@ -19017,14 +19058,20 @@ const IntegerLabels = struct {
 const SwitchLabels = struct {
     pub const named = true;
     sema: *Sema,
-    ty: union(enum) { enumeration: *const Enum, errors: *ErrorNames },
+    ty: union(enum) { boolean, enumeration: *const Enum, errors: *ErrorNames },
     owner: Inst.Index,
 
     pub fn count(labels: SwitchLabels) ?usize {
         return switch (labels.ty) {
+            .boolean => 2,
             .enumeration => |e| if (e.nonexhaustive) null else e.fields.count(),
             .errors => |set| set.count(),
         };
+    }
+
+    pub fn openTags(labels: SwitchLabels) ?[]const i128 {
+        if (labels.ty != .enumeration or !labels.ty.enumeration.nonexhaustive) return null;
+        return labels.ty.enumeration.fields.values();
     }
 
     pub fn errorNames(labels: SwitchLabels) []const []const u8 {
@@ -19052,12 +19099,18 @@ const SwitchLabels = struct {
     }
 
     pub fn qualified(labels: SwitchLabels, ref: Inst.Ref) anyerror!i128 {
+        if (labels.ty == .boolean) return switch (ref) {
+            .bool_true => 1,
+            .bool_false => 0,
+            else => error.TypeMismatch,
+        };
         const s = labels.sema;
         if (labels.ty == .errors) {
             const value = try s.infer(ref, 0, null);
             if (value != .error_literal or !labels.ty.errors.accepts(value.error_literal)) return error.TypeMismatch;
             return labels.errorValue(value.error_literal.name);
         }
+        if (labels.ty != .enumeration) return error.TypeMismatch;
         const ty = labels.ty.enumeration;
         const value = try s.enumValue(labels.owner, ty, try s.infer(ref, 0, null));
         return @intCast(s.knownInt(Operand.typed(ty.tag, value.enum_value.ref)) orelse return error.RuntimeArgument);
@@ -19072,6 +19125,7 @@ const SwitchLabels = struct {
                 error.MissingSwitchCase => if (labels.count() != null)
                     try s.enumDiagnostic(i, "switch must handle all possibilities", .{})
                 else switch (labels.ty) {
+                    .boolean => unreachable,
                     .enumeration => try s.enumDiagnostic(i, "switch on non-exhaustive enum must include 'else' or '_' prong or both", .{}),
                     .errors => try s.enumDiagnostic(i, "else prong required when switching on type 'anyerror'", .{}),
                 },
@@ -19091,6 +19145,10 @@ fn decodeSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode) !s
 
 fn typedSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode, operand: Local) !struct { Operand, switch_cases.Switch } {
     const zir = s.file.program.zir;
+    if (operand == .boolean and mode == .dispatch) {
+        const labels: SwitchLabels = .{ .sema = s, .ty = .boolean, .owner = i };
+        return .{ .typed(byte, operand.boolean), try labels.decode(depth, mode) };
+    }
     if (operand == .captured_error) {
         const labels: SwitchLabels = .{ .sema = s, .ty = .{ .errors = operand.captured_error.names }, .owner = i };
         return .{ .typed(byte, operand.captured_error.ref), try labels.decode(depth, if (mode == .statement or mode == .returns) .error_statement else mode) };
@@ -19111,8 +19169,126 @@ fn typedSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode, ope
     return .{ key, sw };
 }
 
+// A switch loop carries the dispatch key separately from its result. Every
+// arm starts with the same header definitions and sends its own writes back.
+const SwitchLoop = struct {
+    owner: Inst.Index,
+    header: ir.Ref,
+    ty: Program.Scalar,
+    enumeration: ?*const Enum,
+    keys: []const Inst.Ref,
+    value: ?*LoopValue,
+    carried: []const *ir.Ref,
+    base: usize,
+
+    fn arm(loop: *const SwitchLoop, s: *Sema, target: Ast.Node.Index, body: []const Inst.Index, depth: u32) anyerror!void {
+        const p = &s.file.program;
+        const end = body[body.len - 1];
+        const action = try switch_cases.Transition.read(p.zir, loop.owner, end);
+        const base = s.deferred.items.len;
+        defer s.deferred.shrinkRetainingCapacity(base);
+        const result = s.body_result orelse .plain_void;
+        var buf: [2]Ast.Node.Index = undefined;
+        const statements = p.tree.blockStatements(&buf, target) orelse &.{target};
+        const explicit = statements.len != 0 and switch (p.tree.nodeTag(ungroup(p.tree, statements[statements.len - 1]))) {
+            .@"continue", .@"break", .unreachable_literal => true,
+            else => false,
+        };
+        const prefix = if (explicit) statements[0 .. statements.len - 1] else if (action == .finish and action.finish == .void_value) statements else &.{};
+        if (try s.statementsBeforeReturn(prefix, body, result, depth + 1, null)) return;
+        var refs: [ir.max_loop_values]*ir.Ref = undefined;
+        @memcpy(refs[0..loop.carried.len], loop.carried);
+        var outgoing: ir.Ref = undefined;
+        switch (action) {
+            .redispatch => |operand| {
+                outgoing = if (loop.enumeration) |e|
+                    try s.enumFieldValue(e, operand, depth + 1)
+                else
+                    try s.scalarValue(loop.ty, operand, depth + 1);
+                refs[0] = &outgoing;
+            },
+            .finish => |operand| if (loop.value) |v| {
+                outgoing = try v.arm(s, operand);
+                refs[1 + loop.keys.len] = &outgoing;
+            } else if (p.tree.fullIf(target) != null) {
+                if (try s.statementIf(operand.toIndex() orelse return error.UnsupportedBody, target, result, depth + 1)) return;
+            } else try s.voidBreakOperand(end),
+            .trap => return s.endTrap(),
+        }
+        try s.leaveScope(loop.base);
+        try s.armDefinitions(refs[1..], loop.keys);
+        const flow: iteration.Flow = .{ .kind = .poll, .form = if (loop.value != null) .value else .plain };
+        const edge = flow.edge(if (action == .redispatch) .@"continue" else .@"break");
+        _ = try s.repeatLoop(loop.header, refs[0..loop.carried.len], &.{}, null, edge, result);
+    }
+};
+
+fn switchLoop(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar, expression_form: bool) anyerror!Local {
+    const p = &s.file.program;
+    const operand = try s.infer(p.zir.getSwitchBlock(i).main_operand, depth + 1, null);
+    if (operand != .integer and operand != .enum_value and operand != .boolean) return error.UnsupportedExpression;
+    const initial, const sw = try s.typedSwitch(i, depth, .dispatch, operand);
+    const writes = try LoopWrites.dispatch(.{ .program = p, .baseline = s.baseline, .snapshot = .none, .outer_block = null }, i, s);
+    if (writes.has_return or writes.cursors.len != 0 or writes.scratch.len != 0) return error.UnsupportedBody;
+    const keys = writes.scalars.slice();
+    var carried: [ir.max_loop_values]*ir.Ref = undefined;
+    if (keys.len + 2 + @as(usize, @intFromBool(expression_form)) > carried.len) return error.TooManyLoopValues;
+    const outer = s.in_loop;
+    s.in_loop = true;
+    s.runtime_depth += 1;
+    defer {
+        s.in_loop = outer;
+        s.runtime_depth -= 1;
+    }
+    var key = initial.value;
+    carried[0] = &key.ref;
+    try s.armDefinitions(carried[1..], keys);
+    var len = keys.len + 1;
+    var value: LoopValue = .{ .depth = depth, .arg_type = expected };
+    var seed: ir.Ref = undefined;
+    if (expression_form) {
+        seed = try s.coerce(.{ .literal = 0 }, byte);
+        value.ref = seed;
+        carried[len] = &value.ref;
+        len += 1;
+    }
+    var active = try s.coerce(.{ .literal = 1 }, byte);
+    carried[len] = &active;
+    len += 1;
+    const header = std.math.cast(ir.Ref, s.blocks.items.len + 1) orelse return error.FunctionTooLarge;
+    const first = try s.enterLoop(header, carried[0..len]);
+    const guard = (try s.compare(.neq, active, try s.coerce(.{ .literal = 0 }, byte), byte)).runtime;
+    const loop: SwitchLoop = .{
+        .owner = i,
+        .header = header,
+        .ty = if (operand == .boolean) .boolean else .{ .integer = key.ty },
+        .keys = keys,
+        .carried = carried[0..len],
+        .base = s.deferred.items.len,
+        .enumeration = if (operand == .enum_value) operand.enum_value.ty else null,
+        .value = if (expression_form) &value else null,
+    };
+    const parent = s.switch_loop;
+    s.switch_loop = &loop;
+    defer s.switch_loop = parent;
+    const capture = p.zir.getSwitchBlock(i).payload_capture_placeholder.unwrap() orelse i;
+    try s.bindConst(capture.toRef(), if (loop.enumeration) |e|
+        .{ .enum_value = .{ .ty = e, .ref = key.ref } }
+    else
+        .typed(loop.ty, key.ref));
+    defer _ = s.locals.remove(capture.toRef());
+    const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
+    if (!try s.statementSwitch(i, node, .{ .value = key }, sw, s.body_result orelse .plain_void, depth)) return error.UnsupportedBody;
+    try s.closeLoop(carried[0..len], first, header, guard, try s.closedRepeat(header));
+    if (!expression_form) return .void_value;
+    if (value.ty == null) value.ty = expected;
+    try value.finish(s, seed, active, null);
+    return .typed(value.ty.?, value.ref);
+}
+
 fn armEnd(p: *const Program, block: Inst.Index, arm: switch_cases.Arm) !enum { live, repeat, terminal } {
     const end = arm.body[arm.body.len - 1];
+    if (p.tag(end) == .switch_continue) return .repeat;
     if (p.tag(end) != .@"break") return .terminal;
     return if (try p.breakTarget(end) == block) .live else .repeat;
 }
@@ -19130,6 +19306,8 @@ fn statementSwitch(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, operand_ke
     }
     if (try s.selectedCase(operand_key, sw)) |arm| {
         const node = try switch_cases.statement(arm.index, s.file.program.tree, stmt);
+        if (s.switch_loop != null and s.switch_loop.?.owner == block)
+            return try s.statementArm(block, node, arm.body, result, depth, null) == null;
         return s.selectedStatements(block, node, arm.body, result, depth);
     }
     const key = operand_key.value;

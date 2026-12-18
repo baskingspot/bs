@@ -7,6 +7,154 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "switch loop evaluates only taken operands and charges only redispatches" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\fn note(calls: *u32, n: u32) u32 { calls.* += 1; return n; }
+        \\export fn run(n: u32) u32 {
+        \\    var calls: u32 = 0;
+        \\    var steps: u32 = 0;
+        \\    dispatch: switch (note(&calls, n)) {
+        \\        0 => {},
+        \\        1...100 => |x| {
+        \\            steps += 1;
+        \\            if (x == 3) break :dispatch;
+        \\            if (x > 9) continue :dispatch note(&calls, x / 2);
+        \\            steps += 10;
+        \\            continue :dispatch note(&calls, x - 1);
+        \\        },
+        \\        else => unreachable,
+        \\    }
+        \\    return steps * 100 + calls;
+        \\}
+        \\export fn start() u32 { return run(32); }
+    , "start");
+    var frames: [3]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    var cells: [64]memory.Cell = undefined;
+    var constants = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "run", &constants);
+    for (0..101) |input| {
+        var n = input;
+        var halves: u32 = 0;
+        while (n >= 10) : (n /= 2) halves += 1;
+        const decrements: u32 = @intCast(if (n < 3) n else n - 3);
+        const repeats = halves + decrements;
+        const steps = halves + 11 * decrements + @as(u32, @intFromBool(n >= 3));
+        var mem = constants;
+        var budget = 1 + repeats * 2; // One call per operand, one back edge per continue.
+        const actual = try graph.execute(&.{input}, &frames, &scratch, .{ .blocks = 128, .branches_left = &budget }, &mem);
+        try testing.expectEqual(steps * 100 + 1 + repeats, actual);
+        try testing.expectEqual(0, budget);
+    }
+    var mem = constants;
+    var budget: u32 = 2;
+    try testing.expectError(error.BranchQuotaExceeded, graph.execute(&.{10}, &frames, &scratch, .{ .blocks = 128, .branches_left = &budget }, &mem));
+}
+
+test "switch loop redispatches the new operand and carries only taken writes across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn run(start: u32) u32 {
+        \\    var visits: u32 = 0;
+        \\    const answer = dispatch: switch (start) {
+        \\        0...3 => |x| x,
+        \\        4, 5 => { visits += 10; break :dispatch @as(u32, 7); },
+        \\        else => |x| { visits += 1; continue :dispatch x /
+    ;
+    const suffix =
+        \\; },
+        \\    };
+        \\    return visits * 100 + answer;
+        \\}
+        \\export fn startHere() u32 { return run(32); }
+    ;
+    inline for (.{ 2, 3, 2 }) |divisor| {
+        var n: u32 = 32;
+        var visits: u32 = 0;
+        while (n >= 6) : (n /= divisor) visits += 1;
+        const expected = visits * 100 + if (n >= 4) @as(u32, 1007) else n;
+        try tests.checkSource(&s, prefix ++ std.fmt.comptimePrint(" {d}", .{divisor}) ++ suffix, "startHere", expected);
+    }
+}
+
+test "switch loop uses the enum tag for continue and the result type for break" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u8) { a = 8, b = 3, c = 55 };
+        \\fn run(e: E) u32 {
+        \\    const result: u32 = s: switch (e) {
+        \\        .a => continue :s .b,
+        \\        .b => continue :s .c,
+        \\        .c => 321,
+        \\    };
+        \\    return result;
+        \\}
+        \\export fn start() u32 { return run(.a); }
+    , "start", 321);
+}
+
+test "switch loop keeps unnamed tags with the grouped underscore across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\fn dispatch(e: E) u32 {
+        \\    const n: u32 = loop: switch (e) {
+        \\        .begin => continue :loop .next,
+        \\        .end, _ => |tag| @backingInt(tag),
+        \\        else => continue :loop @fromBackingInt(@intCast(45)),
+        \\    };
+        \\    return n;
+        \\}
+        \\export fn start() u32 { return dispatch(.begin) * 100 + dispatch(.end); }
+    ;
+    try tests.checkSource(&s, "const E = enum(u8) { begin = 3, next = 11, end = 7, _ };\n" ++ body, "start", 4507);
+    try tests.checkSource(&s, "const E = enum(u8) { begin = 3, next = 11, end = 8, _ };\n" ++ body, "start", 4508);
+}
+
+test "switch loop defers run after operand evaluation and before redispatch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn bump(p: *u32) void { p.* += 1; }
+        \\export fn start() u32 {
+        \\    var n: u32 = 1;
+        \\    const result: u32 = loop: switch (@as(u8, 0)) {
+        \\        0 => { defer bump(&n); continue :loop @intCast(n); },
+        \\        1 => { defer bump(&n); break :loop n; },
+        \\        else => unreachable,
+        \\    };
+        \\    return result * 10 + n;
+        \\}
+    , "start", 23);
+}
+
+test "switch loop starts with a mutable sibling enum" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u32 {
+        \\    const S = struct {
+        \\        const E = enum { a, b, c };
+        \\        fn run() u32 {
+        \\            var entry: E = undefined;
+        \\            entry = .a;
+        \\            const result: u32 = s: switch (entry) {
+        \\                .a => continue :s .b,
+        \\                .b => continue :s .c,
+        \\                .c => 123,
+        \\            };
+        \\            return result;
+        \\        }
+        \\    };
+        \\    return S.run();
+        \\}
+    , "start", 123);
+}
+
 test "a captured pointer size guards a labeled break in a type switch" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -74,6 +74,25 @@ pub const Input = struct {
 };
 
 pub fn analyze(input: Input, updates: Program.LoopUpdates, bindings: anytype) !LoopWrites {
+    return summarize(input, .loop(updates), bindings);
+}
+
+pub fn dispatch(input: Input, block: Inst.Index, bindings: anytype) !LoopWrites {
+    return summarize(input, .{ .block = block, .continue_block = block, .parts = .{ &.{block}, &.{} }, .ends_break = false }, bindings);
+}
+
+const Body = struct {
+    block: Inst.Index,
+    continue_block: Inst.Index,
+    parts: [2][]const Inst.Index,
+    ends_break: bool,
+
+    fn loop(u: Program.LoopUpdates) Body {
+        return .{ .block = u.block, .continue_block = u.continue_block, .parts = u.parts, .ends_break = u.ends_break };
+    }
+};
+
+fn summarize(input: Input, updates: Body, bindings: anytype) !LoopWrites {
     var writes: LoopWrites = .{
         .scalars = .{},
         .scratch = .{},
@@ -89,7 +108,7 @@ pub fn analyze(input: Input, updates: Program.LoopUpdates, bindings: anytype) !L
 }
 
 // A nested loop contributes writes and returns, but consumes its own breaks.
-fn walk(w: *LoopWrites, input: *const Input, updates: Program.LoopUpdates, bindings: anytype, depth: u32) error{ UnsupportedBody, UnsupportedExpression, TooManyLoopValues, ExpressionTooDeep }!bool {
+fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, depth: u32) error{ UnsupportedBody, UnsupportedExpression, TooManyLoopValues, ExpressionTooDeep }!bool {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = input.program;
     var has_break = updates.ends_break;
@@ -135,9 +154,9 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Program.LoopUpdates, bindi
             else
                 continue;
             if (loop.outer_target == updates.block) has_break = true;
-            _ = try w.walk(input, loop, bindings, depth + 1);
+            _ = try w.walk(input, .loop(loop), bindings, depth + 1);
             if (loop.exhaustion.len != 0) {
-                var handler = loop;
+                var handler = Body.loop(loop);
                 handler.parts = .{ loop.exhaustion, &.{} };
                 _ = try w.walk(input, handler, bindings, depth + 1);
             }
@@ -183,7 +202,7 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Program.LoopUpdates, bindi
                 continue;
             } else if (iteration.guardedExit(p.tree, node)) {
                 const action = (try p.ifBlock(inst)).action;
-                if (p.tag(action) == .break_inline) continue;
+                if (p.tag(action) == .break_inline or p.tag(action) == .switch_continue) continue;
                 const target = try p.breakTarget(action);
                 if (depth == 0 and target == input.outer_block) {
                     w.outer_break = true;
