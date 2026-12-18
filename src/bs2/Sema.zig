@@ -15912,7 +15912,12 @@ fn arrayCat(s: *Sema, bin: Inst.Bin, depth: u32) !Local {
     }
     const peer = if (left == .tuple) right else left;
     if (peer != .sequence or peer.sequence.elem != .scalar) return error.UnsupportedExpression;
-    const elem = peer.sequence.elem;
+    var elem = peer.sequence.elem;
+    if (right == .sequence and !elem.same(right.sequence.elem)) {
+        const other = right.sequence.elem;
+        if (elem.scalar != .integer or other != .scalar or other.scalar != .integer) return error.UnsupportedExpression;
+        elem.scalar.integer = try elem.scalar.integer.peer(other.scalar.integer);
+    }
     const parts = [_]Local{ left, right };
     var len: u32 = 0;
     var by_ptr = false;
@@ -15921,11 +15926,16 @@ fn arrayCat(s: *Sema, bin: Inst.Bin, depth: u32) !Local {
     for (parts) |part| switch (part) {
         .tuple => |t| len = try std.math.add(u32, len, @intCast(t.values.len)),
         .sequence => |seq| {
-            if (!elem.same(seq.elem)) return error.UnsupportedExpression;
             len = try std.math.add(u32, len, try seq.fixedLen(s));
             by_ptr = by_ptr or seq.array_ptr;
             slice = slice or (!seq.array and !seq.array_ptr);
-            if (seq.exactSentinel(s)) |bits| sentinel = if (sentinel == null or sentinel == bits) bits else null;
+            if (seq.exactSentinel(s)) |raw| {
+                const bits = if (elem.same(seq.elem)) raw else blk: {
+                    const n = decode(seq.elem.scalar.integer, raw);
+                    break :blk (try s.constant(n, elem.scalar.integer)).kind.constant;
+                };
+                sentinel = if (sentinel == null or sentinel == bits) bits else null;
+            }
         },
         else => return error.UnsupportedExpression,
     };
@@ -15941,11 +15951,21 @@ fn arrayCat(s: *Sema, bin: Inst.Bin, depth: u32) !Local {
     const result = try s.arrayStorage(elem, len, sentinel);
     var offset: u32 = 0;
     for (parts) |part| {
-        if (part == .sequence) {
-            const bytes = (try elem.layout().array(try part.sequence.fixedLen(s))).size;
+        const count = if (part == .sequence) try part.sequence.fixedLen(s) else part.tuple.values.len;
+        // Lossless integer coercions within a storage width preserve the bytes.
+        if (part == .sequence and part.sequence.elem.layout().size == elem.layout().size) {
+            const bytes = (try elem.layout().array(count)).size;
             try s.copyToFreshArray(try s.fieldPtr(result.ptr, offset), part.sequence.ptr, bytes);
             offset += bytes;
-        } else for (part.tuple.values) |value| {
+            continue;
+        }
+        if (count > (Comptime.max_values -| s.values.items.len) / 2) return error.NoSpaceLeft;
+        for (0..count) |index| {
+            const value = if (part == .tuple) part.tuple.values[index] else blk: {
+                const src = part.sequence;
+                const ptr = try s.fieldPtr(src.ptr, @intCast(index * src.elem.layout().size));
+                break :blk try s.loadScalar(ptr, src.elem.scalar);
+            };
             const ref = try s.payloadBits(try .fromScalar(elem.scalar), value);
             _ = try s.add(.{ .width = elem.scalar.storage(), .kind = .{ .store = .{ .ptr = result.ptr, .offset = offset, .value = ref } } });
             offset += elem.layout().size;

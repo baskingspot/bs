@@ -1095,6 +1095,36 @@ test "mixed concatenation snapshots both sides before repeating the row" {
     try run(&s, source, .{ .exited = 3184 % 256 });
 }
 
+test "integer concatenation widens each side and owns the converted sentinel" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\export fn main() u8 {
+        \\    var a = [2:-1]i8{ -128, 127 };
+        \\    var b = [1:-1]i32{-70000};
+        \\    var c = [2:255]u8{ 128, 254 };
+        \\    const signed = &a ++ &b;
+        \\    const mixed = b ++ c;
+        \\    a[0] = 1;
+        \\    b[0] = 2;
+        \\    c[1] = 3;
+        \\    if (@TypeOf(signed) != *const [3:-1]i32 or @TypeOf(mixed) != [3]i32) return 1;
+        \\    const ptr: [*]const i32 = signed;
+        \\    if (ptr[0] != -128 or ptr[1] != 127 or ptr[2] != -70000 or ptr[3] != -1) return 2;
+        \\    if (mixed[0] != -70000 or mixed[1] != 128 or mixed[2] != 254) return 3;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "main", 42);
+    try run(&s, source, .{ .exited = 42 });
+    try testing.expectError(error.UnsupportedMixedSign, s.begin(
+        \\export fn main() u8 {
+        \\    const a = [1]i8{-1} ++ [1]u8{255};
+        \\    return a.len;
+        \\}
+    , "main"));
+}
+
 test "typed concatenation checks length and owns its initializer" {
     var s = Session.init(gpa);
     defer s.deinit();
