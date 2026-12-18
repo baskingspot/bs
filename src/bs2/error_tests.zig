@@ -4693,6 +4693,38 @@ test "a type function merges errors in the helper and argument namespaces by nam
     try testing.expectEqual(3, s.committed.?.reused);
 }
 
+test "bare imported errors remap into wider void and payload unions" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const Api = @import("api.zig");
+        \\fn failure(busy: bool) Api.Failure {
+        \\    if (busy) return error.Busy;
+        \\    return error.Zed;
+        \\}
+        \\fn remove(busy: bool) error{Access, Busy, Zed}!void { return failure(busy); }
+        \\fn read(busy: bool) error{Access, Busy, Zed}!u32 { return failure(busy); }
+        \\export fn main() u8 {
+        \\    remove(true) catch |err| {
+        \\        if (err != error.Busy) return 1;
+        \\        _ = read(false) catch |other| {
+        \\            if (other == error.Zed) return 42;
+        \\            return 2;
+        \\        };
+        \\    };
+        \\    return 0;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = "pub const Failure = error{Zed, Busy};" },
+    };
+    try tests.checkFiles(&s, &files, "main", 42);
+    files[1].bytes = "pub const Failure = error{Zed, Busy, Other};";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "main"));
+    try testing.expectEqualStrings("'error.Other' not a member of destination error set", s.diagnostic.?.reason.lowering);
+}
+
 test "imported error sets replay the whole merge by name" {
     var s = Session.init(gpa);
     defer s.deinit();
