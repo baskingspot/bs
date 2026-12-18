@@ -24725,6 +24725,29 @@ fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.
         const cases = try decodeLabels(labels, depth, if (use == .returned or binding) .catch_return else .returns);
         if (use == .discard and s.knownInt(.typed(byte, status)) != null)
             return s.statementSwitch(block, handler, .typed(byte, status), cases, result, depth);
+        if (use == .statement) if (try cases.forwarding(s.arena, p.zir)) |returns| {
+            if (s.knownInt(.typed(byte, status))) |known| {
+                // Check the whole capture even if the call folded to one error.
+                if (result.errors()) |dest| for (returns) |arm| {
+                    const name = arm.forwarded_error.?;
+                    if (!dest.contains(name)) try s.missingError(p.tree.nodeToSpan(handler), name);
+                };
+                if (known == 0) return false;
+                const arm = cases.select(known).?;
+                if (arm.forwarded_error == null) return false;
+                try s.switchExit(block, arm, result, handler, depth, null);
+                return true;
+            }
+            s.runtime_depth += 1;
+            defer s.runtime_depth -= 1;
+            for (returns) |arm| {
+                const code = codes.lookup(arm.forwarded_error.?).?;
+                const edge = try s.runtimeCompare(.eq, status, try s.coerce(.{ .literal = code }, byte), byte);
+                try s.switchExit(block, arm, result, handler, depth, null);
+                try s.afterGuard(edge.runtime);
+            }
+            return false;
+        };
         // If coverage leaves a single live handler, a failure resumes after
         // the catch just like success. Neither edge unwinds the caller.
         if (cases.fallback.result == .void_value) {

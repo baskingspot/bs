@@ -1485,6 +1485,36 @@ test "discarded catch evaluates the operand once and demands labels only on fail
     , "start", 237);
 }
 
+test "catch switch returns only the captured errors and resumes on handled errors and success" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn get(n: u8) error{A,B,C}!void {
+        \\    if (n == 1) return error.A;
+        \\    if (n == 2) return error.B;
+        \\    if (n == 3) return error.C;
+        \\}
+        \\fn narrow(n: u8) error{C,A}!void {
+        \\    get(n) catch |e| switch (e) { error.B => {}, else => |x| return x };
+        \\}
+        \\export fn start() u8 {
+        \\    narrow(0) catch return 1;
+        \\    narrow(2) catch return 2;
+        \\    if (narrow(1)) return 3 else |e| if (e != error.A) return 4;
+        \\    if (narrow(3)) return 5 else |e| if (e != error.C) return 6;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn get() error{A,B,C}!void { return error.A; }
+        \\fn narrow() error{A}!void {
+        \\    get() catch |e| switch (e) { error.A, error.C => |x| return x, else => {} };
+        \\}
+        \\export fn start() u8 { narrow() catch return 1; return 0; }
+    , "start"));
+}
+
 test "catch switch runs stores before a bare return only on failure" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -25,6 +25,27 @@ pub const Switch = struct {
         return sw.fallback;
     }
 
+    /// A void catch can resume on success and on empty handlers. Include
+    /// the default in the partition: coverage may have put a return there.
+    pub fn forwarding(sw: Switch, arena: Allocator, zir: Zir) !?[]const Arm {
+        var returns: std.ArrayList(Arm) = .empty;
+        var resumes = false;
+        for (0..sw.cases.len + 1) |i| {
+            const arm = if (i == sw.cases.len) sw.fallback else sw.cases[i].arm;
+            if (arm.forwarded_error != null) {
+                try returns.append(arena, arm);
+            } else {
+                if (arm.result != .void_value) return null;
+                var body = arm.body;
+                const first = zir.instructions.get(@backingInt(body[0]));
+                if (first.tag == .extended and first.data.extended.opcode == .restore_err_ret_index) body = body[1..];
+                if (directExit(zir, body, .@"break") == null) return null;
+                resumes = true;
+            }
+        }
+        return if (resumes and returns.items.len != 0) returns.items else null;
+    }
+
     // AstGen fuses `if (call()) ... else |e| switch (e)` into one
     // dispatch. Only attach status zero after checking error coverage.
     pub fn withSuccess(sw: Switch, arena: Allocator, body: []const Inst.Index) !Switch {
@@ -1207,6 +1228,16 @@ test "catch switch partitions private codes before choosing a default" {
     try testing.expectError(error.MissingSwitchCase, decodeCases(a, missing.zir, missing.index, 3, labels, .catch_return));
     const duplicate = try Fixture.init(a, head ++ "error.A => 8, else => |x| return x" ++ tail);
     try testing.expectError(error.DuplicateSwitchValue, decodeCases(a, duplicate.zir, duplicate.index, 3, labels, .catch_return));
+
+    const prefix = "fn get() !void {} fn f() !void { get() catch |e| switch (e) { ";
+    inline for (.{ "error.C, error.B => |x| return x, else => {}", "error.A => {}, else => |x| return x" }) |arms| {
+        const g = try Fixture.init(a, prefix ++ arms ++ tail);
+        const cases = try decodeCases(a, g.zir, g.index, 3, labels, .returns);
+        const forwarded = (try cases.forwarding(a, g.zir)).?;
+        try testing.expectEqual(2, forwarded.len);
+        try testing.expectEqualStrings("C", forwarded[0].forwarded_error.?);
+        try testing.expectEqualStrings("B", forwarded[1].forwarded_error.?);
+    }
 }
 
 test "vector type arms cannot skip work in either operand" {
