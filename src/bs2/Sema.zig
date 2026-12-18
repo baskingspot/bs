@@ -31934,6 +31934,7 @@ fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) any
     if (result == .field_names) return .{ .field_names = result.field_names };
     if (result == .widened_bytes) return .{ .widened_bytes = result.widened_bytes };
     if (result == .inline_packed) return result.inline_packed;
+    if (result == .comptime_record) return result.comptime_record;
     if (result == .inline_tuple) return .{ .tuple = result.inline_tuple };
     if (result == .tuple_type) return .{ .struct_type = result.tuple_type };
     if (result == .inline_vector) return result.inline_vector;
@@ -32062,7 +32063,7 @@ fn tupleDecl(s: *Sema, i: Inst.Index, depth: u32) !Local {
         if (item.ty.toIndex()) |idx| if (p.tag(idx) == .call) try s.bindLocal(item.ty);
         const query: LayoutQuery = .{ .sema = s, .file = s.file };
         const ty = try query.pointerOrOptionalType(item.ty, depth) orelse try s.boundType(item.ty);
-        if (!ty.is(.void_type) and !ty.is(.comptime_int_type) and ty != .vector and ty != .pointer and ty != .single_pointer and ty != .layout_int and !ty.extendedFloat()) _ = try ty.scalar();
+        if (!ty.is(.void_type) and !ty.is(.type_type) and !ty.is(.comptime_int_type) and ty != .vector and ty != .pointer and ty != .single_pointer and ty != .layout_int and !ty.extendedFloat()) _ = try ty.scalar();
         field.* = .{ .ty = ty };
         if (item.default != .none) {
             const operand = try aggregate.Tuple.operand(&p.zir, item.default);
@@ -32180,6 +32181,7 @@ fn tupleOperand(s: *Sema, ty: Program.TypeValue, ref: Inst.Ref, depth: u32) !Loc
         return .{ .sequence = try s.sequenceAs(ref, Program.Result.fromSlice(ptr).slice, depth + 1) };
     }
     if (ty.wordPair()) |int| return .{ .wide = try s.wideValue(ref, depth + 1, int) };
+    if (ty.is(.type_type)) return s.tupleCoercion(ty, try s.bindingValue(ref, depth + 1));
     if (ty.is(.void_type) or ty.is(.comptime_int_type) or ty.extendedFloat()) return s.tupleCoercion(ty, try s.infer(ref, depth + 1, null));
     const scalar = try ty.scalar();
     return .typed(scalar, try s.scalarValue(scalar, ref, depth + 1));
@@ -32190,6 +32192,7 @@ fn tupleCoercion(s: *Sema, ty: Program.TypeValue, value: Local) !Local {
     if (ty.indirectInt()) |int| return indirectLocal(ty, try s.wordPointer(.{ .integer = int }, value));
     if (ty.wordPair()) |int| return .{ .wide = try s.wideOperand(value, int) };
     if (ty.extendedFloat()) return .{ .extended_float = try s.extendedCast(ty.ref, value, false) };
+    if (ty.is(.type_type)) return if (value == .type_value) value else error.TypeMismatch;
     if (ty.is(.void_type)) return if (value == .void_value) value else error.TypeMismatch;
     if (ty.is(.comptime_int_type)) {
         if (value != .integer) return error.TypeMismatch;
@@ -32670,6 +32673,7 @@ const CallResult = union(enum) {
     type_value: Program.TypeValue,
     vector: Comptime.Vector,
     inline_packed: Local,
+    comptime_record: Local,
     inline_tuple: TupleValue,
     tuple_type: Program.StructFields,
     inline_vector: Local,
@@ -34499,10 +34503,20 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             }
         }
     }
-    if (receiver) |obj| {
+    if (receiver != null and spec != null and spec.?.params[0].is_comptime) {
+        const obj = receiver.?;
+        const param = spec.?.params[0];
+        if (param.ty != .ref or param.optional or try named.selfType(param.ty.ref, true) != obj.ty) return error.TypeMismatch;
+        if (obj.writer != null or obj.frozen == null) return error.RuntimeArgument;
+        const local = try s.arena.create(Local);
+        local.* = .{ .record = obj };
+        named.inline_locals[0] = local;
+        instance[0] = .inline_local;
+        inline_only = true;
+    } else if (receiver) |obj| {
         if (spec) |g| {
             const param = g.params[0];
-            if (param.is_comptime or (param.ty != .ref and (param.ty != .pointer or param.ty.pointer.child != .named))) return error.UnsupportedSignature;
+            if (param.ty != .ref and (param.ty != .pointer or param.ty.pointer.child != .named)) return error.UnsupportedSignature;
             instance[0] = .fixed;
             try sig.specialize(callee, decl.decl, param, 0, &named);
         }
@@ -35164,6 +35178,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             };
         }
         if (g.result == .ref and g.result.ref == .type_type) break :result .type_value;
+        if (g.result == .ref and callee.comptimeRecord(g.result.ref)) break :result .comptime_record;
         if (returns_vector) {
             if (s.evaluation.depth != 0) break :result .vector;
             // A generator with only comptime parameters can still fold.
@@ -35678,17 +35693,30 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             };
         };
         if (kind == .widened_bytes) return .{ .widened_bytes = (try child.widenBytes(operand, 0)).widened_bytes };
-        if (kind == .inline_optional or kind == .inline_tuple) {
+        if (kind == .inline_optional or kind == .inline_tuple or kind == .comptime_record) {
             if (operand.toIndex()) |idx| if (p.tag(idx) == .as_node) {
                 const cast = p.zir.extraData(Inst.As, p.data(idx).pl_node.payload_index).data;
                 if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .ret_type) {
                     operand = cast.operand;
                 };
             };
-            if (kind == .inline_tuple) {
-                const fields = (try child.tupleType(info.ret_ty_body[info.ret_ty_body.len - 2].toRef())).?;
-                const value = try child.coerceTuple(fields, try child.infer(operand, 0, null));
-                return .{ .inline_tuple = value.tuple };
+            if (kind != .inline_optional) {
+                const ret = try p.result(info.ret_ty_body);
+                const value = if (try child.tupleType(ret)) |fields| blk: {
+                    const tuple = try child.coerceTuple(fields, try child.infer(operand, 0, null));
+                    if (kind == .inline_tuple) return .{ .inline_tuple = tuple.tuple };
+                    // No references to folded IR may escape the call.
+                    for (fields) |field| if (!field.ty.is(.comptime_int_type) and !field.ty.is(.type_type)) return error.UnsupportedSignature;
+                    break :blk tuple;
+                } else blk: {
+                    var literal = try child.readStruct(p, operand.toIndex() orelse return error.TypeMismatch);
+                    if (literal.ty.toIndexAllowNone()) |ty| if (p.tag(ty) == .ret_type) {
+                        literal.ty = ret;
+                    };
+                    break :blk try child.structLiteral(literal, ret, null, 0);
+                };
+                try child.finishFold(s, body_start);
+                return .{ .comptime_record = value };
             }
             const ty = decl.instance[payload.?.result.parameter].type_arg.optional_wide.child();
             return .{ .inline_optional = try child.optionalWideCast(ty, operand, 0) };
@@ -36632,11 +36660,15 @@ fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const ag
     for (schema, labels, values) |field, *label, *value| {
         const optional = field.type_body.len == 2 and p.tag(field.type_body[0]) == .optional_type and
             field.ty == field.type_body[0].toRef() and p.data(field.type_body[0]).un_node.operand == .type_type;
-        if (!optional and (field.type_body.len != 1 or field.ty != .type_type)) return error.UnsupportedDeclaration;
+        if (!optional and (field.type_body.len != 1 or (field.ty != .type_type and field.ty != .comptime_int_type))) return error.UnsupportedDeclaration;
         label.* = field.name;
         const ref = for (fields) |item| {
             if (std.mem.eql(u8, item.name, field.name)) break item.operand;
         } else return error.MissingMember;
+        if (field.ty == .comptime_int_type) {
+            value.* = try s.tupleOperand(.{ .ref = field.ty }, ref, depth);
+            continue;
+        }
         if (optional and ref == .null_value) {
             value.* = .{ .reflected_type = null };
             continue;

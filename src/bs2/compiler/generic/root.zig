@@ -167,6 +167,20 @@ pub fn captureSlot(zir: Zir, i: Inst.Index) ?u16 {
     return inst.data.extended.small;
 }
 
+/// A fixed field belongs to the tuple type, not to the returned value.
+pub fn comptimeTuple(zir: Zir, tuple: Inst.Index) bool {
+    const inst = zir.instructions.get(@backingInt(tuple));
+    if (inst.tag != .extended or inst.data.extended.opcode != .tuple_decl) return false;
+    const ext = inst.data.extended;
+    const header = zir.extraData(Inst.TupleDecl, ext.operand);
+    const fields = zir.refSlice(header.end, 2 * @as(usize, ext.small));
+    for (0..ext.small) |i| {
+        const ty = fields[2 * i];
+        if (fields[2 * i + 1] == .none and (ty == .comptime_int_type or ty == .type_type)) return true;
+    }
+    return false;
+}
+
 /// Pass a function declaration's value instruction. Parameters borrow buf
 /// (unspecified on failure); instruction references belong to zir.
 pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error!Signature {
@@ -308,10 +322,10 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
                 break :result .{ .ref = query.toRef() };
             }
         }
-        if (body.len >= 2 and tags[@backingInt(body[body.len - 2])] == .extended and isInline(zir, func)) {
+        if (body.len >= 2 and tags[@backingInt(body[body.len - 2])] == .extended) {
             const tuple = body[body.len - 2];
             const ext = zir.instructions.items(.data)[@backingInt(tuple)].extended;
-            if (ext.opcode == .tuple_decl) {
+            if (ext.opcode == .tuple_decl and (isInline(zir, func) or comptimeTuple(zir, tuple))) {
                 if (try operand(zir, func, body[body.len - 1]) != tuple.toRef()) return error.UnsupportedSignature;
                 const header = zir.extraData(Inst.TupleDecl, ext.operand);
                 const fields = zir.refSlice(header.end, 2 * @as(usize, ext.small));

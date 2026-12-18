@@ -13,6 +13,85 @@ const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
+test "comptime-only record receiver reads a constant snapshot" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        a: u8,
+        \\        fn b(comptime self: @This()) u8 { return self.a; }
+        \\    };
+        \\    const x = S{ .a = 42 };
+        \\    return x.b();
+        \\}
+    , "start", 42);
+}
+
+test "comptime-only record returns preserve type and integer fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Wrapper = struct { T: type, n: comptime_int };
+        \\fn wrap(comptime T: type) Wrapper { return Wrapper{ .n = 35, .T = T }; }
+        \\export fn start() u8 {
+        \\    const w = wrap(i32);
+        \\    if (w.T != i32 or wrap(u8).T != u8) return 1;
+        \\    return w.n + 7;
+        \\}
+    , "start", 42);
+}
+
+test "comptime-only record tuple result coerces fixed fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        fn getTuple() struct { comptime_int } {
+        \\            return struct { comptime comptime_int = 42 }{42};
+        \\        }
+        \\    };
+        \\    const x = S.getTuple();
+        \\    return x.@"0";
+        \\}
+    , "start", 42);
+}
+
+test "comptime-only record rejects runtime fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.RuntimeArgument, s.begin(
+        \\const Wrapper = struct { T: type, n: comptime_int };
+        \\export fn start() u8 {
+        \\    var n: u8 = 42;
+        \\    _ = &n;
+        \\    const w = Wrapper{ .T = u8, .n = n };
+        \\    return w.n;
+        \\}
+    , "start"));
+    try testing.expectError(error.RuntimeArgument, s.begin(
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        a: u8,
+        \\        fn b(comptime self: @This()) u8 { return self.a; }
+        \\    };
+        \\    var x = S{ .a = 42 };
+        \\    x.a = 13;
+        \\    return x.b();
+        \\}
+    , "start"));
+    try testing.expectError(error.RuntimeArgument, s.begin(
+        \\const Wrapper = struct { T: type };
+        \\fn wrap(n: u8) Wrapper { return .{ .T = if (n == 42) i32 else u8 }; }
+        \\export fn start() u8 {
+        \\    var n: u8 = 42;
+        \\    _ = &n;
+        \\    return @intFromBool(wrap(n).T == i32);
+        \\}
+    , "start"));
+}
+
 test "@Struct keeps declaration order separate from storage order and type identity" {
     var s = Session.init(gpa);
     defer s.deinit();
