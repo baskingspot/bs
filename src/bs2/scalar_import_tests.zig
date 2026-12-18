@@ -883,7 +883,7 @@ test "unsupported scalar declarations point to the rejected part across moves an
         try tests.checkFiles(&s, &.{ root, good }, "main", 42);
         inline for (.{
             .{ "const n: ?[3][]const u8 = undefined;", "?[3][]const u8", 10 },
-            .{ "const n: u8 = @min(42, 43);", "@min(42, 43)", 15 },
+            .{ "const n: u8 = get(41) + 1; fn get(x: u8) u8 { return x; }", "get(41)", 18 },
             .{ "const n = switch (@min(1, 2)) {\n 0 => 1,\n else => 2,\n};", "switch", 11 },
         }) |case| {
             const source = prefix ++ case[0];
@@ -899,6 +899,8 @@ test "unsupported scalar declarations point to the rejected part across moves an
             try testing.expectEqual(1, s.committed.?.reused);
             try testing.expect(s.diagnostic == null and s.failed_decl == null);
         }
+        const same_value: Session.Source = .{ .path = "lib.zig", .bytes = prefix ++ "const n: u8 = get(42); fn get(x: u8) u8 { return x; }" };
+        try tests.checkFiles(&s, &.{ root, same_value }, "main", 42);
     }
 }
 

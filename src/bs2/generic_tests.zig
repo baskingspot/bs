@@ -687,6 +687,138 @@ test "constant switch demands only the selected generic function and follows imp
     }
 }
 
+test "generic slice values snapshot the descriptor but share the bytes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(comptime T: type, items: []T, value: T, bytes: []u8) usize {
+        \\    items[0] = items[1];
+        \\    bytes[0] = 7;
+        \\    return value.len * 10 + value[0];
+        \\}
+        \\export fn start() usize {
+        \\    var bytes = [_]u8{ 3, 4 };
+        \\    var items = [_][]const u8{ &bytes, "xyz" };
+        \\    const result = read([]const u8, &items, items[0], &bytes);
+        \\    return result + items[0].len;
+        \\}
+    , "start", 30);
+}
+
+test "local generic methods swap slice descriptors only within one table" {
+    const source =
+        \\fn swap(comptime T: type, a: *T, b: *T) void {
+        \\    const old = a.*;
+        \\    a.* = b.*;
+        \\    b.* = old;
+        \\}
+        \\fn run(comptime T: type, xs: []T, ys: []T, i: usize) void {
+        \\    const View = struct {
+        \\        left: []T,
+        \\        right: []T,
+        \\        fn exchange(v: @This(), j: usize) void {
+        \\            swap(T, &v.left[0], &v.
+    ;
+    const tail =
+        \\[j]);
+        \\        }
+        \\    };
+        \\    const view = View{ .left = xs, .right = ys };
+        \\    view.exchange(i);
+        \\}
+        \\export fn start() usize {
+        \\    var a = [_][]const u8{ "a", "xyz" };
+        \\    var b = [_][]const u8{ "b", "cd" };
+        \\    run([]const u8, &a, &b,
+    ;
+    const end = "); return a[0].len * 10 + a[1].len + a[0][0]; }";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source ++ "left" ++ tail ++ "1" ++ end, "start", 151);
+    try tests.checkSource(&s, source ++ "left" ++ tail ++ "0" ++ end, "start", 110);
+    try tests.checkSource(&s, source ++ "left" ++ tail ++ "2" ++ end, "start", error.OutOfBounds);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "right" ++ tail ++ "1" ++ end, "start"));
+}
+
+test "a generic scalar result uses the concrete type in its helper body" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Narrow(comptime T: type) type {
+        \\    const bits: u16 = @typeInfo(T).int.bits;
+        \\    const width = 16 - @clz(bits - 1);
+        \\    return @Int(.unsigned, width);
+        \\}
+        \\fn low(comptime T: type, x: T) Narrow(T) { return @truncate(x); }
+        \\export fn start() u8 { return @as(u8, low(u16, 0x412a)) + low(u64, 0x412a); }
+    , "start", 52);
+    try tests.checkSource(&s,
+        \\fn Half(comptime T: type) type {
+        \\    return switch (@typeInfo(T)) {
+        \\        .int => |info| @Int(.unsigned, (info.bits + 1) / 2),
+        \\        else => T,
+        \\    };
+        \\}
+        \\fn low(x: anytype) Half(@TypeOf(x)) { return @truncate(x); }
+        \\export fn start() u16 { return @as(u16, low(@as(u16, 0x1234))) + low(@as(u32, 0x1234)); }
+    , "start", 0x34 + 0x1234);
+}
+
+test "a generic branch can initialize a named record field by field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct { x: usize, y: usize };
+        \\fn read(comptime T: type, n: T) usize {
+        \\    if (n > 0) {
+        \\        var pair: Pair = undefined;
+        \\        pair.x = n;
+        \\        pair.y = 1;
+        \\        return pair.x + pair.y;
+        \\    }
+        \\    return 0;
+        \\}
+        \\export fn start() usize { return read(usize, 8); }
+    , "start", 9);
+}
+
+test "nested loop exits call the local receiver in its declaring file" {
+    const root =
+        \\fn run(comptime T: type, xs: []T) void {
+        \\    const View = struct {
+        \\        data: []T,
+        \\        pub fn add(v: @This(), i: usize) void { v.data[i] += 3; }
+        \\    };
+        \\    @import("other.zig").apply(View{ .data = xs }, xs.len);
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [_]u8{ 1, 2 };
+        \\    run(u8, &a);
+        \\    return a[0] * 10 + a[1];
+        \\}
+    ;
+    const other =
+        \\pub fn apply(view: anytype, n: usize) void {
+        \\    var i: usize = 0;
+        \\    while (i < n) : (i += 1) {
+        \\        if (i != 0) {
+        \\            if (n == 2) { break view.add(i); } else { break view.add(0); }
+        \\        }
+        \\        if (n == 1) break view.add(0);
+        \\    }
+        \\}
+    ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    for ([_][:0]const u8{ root, "const moved = 1;\n" ++ root, root }) |source| {
+        try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = source }, .{ .path = "other.zig", .bytes = other } }, "start", 15);
+    }
+}
+
 test "local records borrow slices and bind callbacks per specialization across edits" {
     const source =
         \\fn put(comptime T: type, dest: *T, x: T) void { dest.* = x; }
@@ -803,9 +935,8 @@ test "type functions in generic results preserve slices and follow helper edits"
     ;
     try tests.checkSource(&s, scalar ++ "\nfn Result(comptime T: type) type { return T; }", "start", 1);
     try tests.checkSource(&s, scalar ++ "\nfn Result(comptime _: type) type { return u32; }", "start", 4);
-    inline for (.{ "if (T == u8) @compileError(\"stop\"); return T;", "return Result(T);" }) |body| {
-        try testing.expectError(error.UnsupportedSignature, s.begin(scalar ++ "\nfn Result(comptime T: type) type { " ++ body ++ " }", "start"));
-    }
+    try testing.expectError(error.ComptimeError, s.begin(scalar ++ "\nfn Result(comptime T: type) type { if (T == u8) @compileError(\"stop\"); return T; }", "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin(scalar ++ "\nfn Result(comptime T: type) type { return Result(T); }", "start"));
 }
 
 test "nested result calls track both helpers across edits" {
@@ -1601,6 +1732,67 @@ test "forwarded and direct factory records agree only for the same callback" {
     defer s.deinit();
     try tests.checkSource(&s, source ++ "equal).init(); return x.n; }", "start", 73);
     try testing.expectError(error.TypeMismatch, s.compile(source ++ "other).init(); return x.n; }", "start"));
+}
+
+test "local comparator captures a slice type and a void context type" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn shorter(_: void, a: []const u8, b: []const u8) bool { return a.len < b.len; }
+        \\fn check(comptime T: type, items: []const T, ctx: anytype, comptime cmp: fn(@TypeOf(ctx), T, T) bool) u8 {
+        \\    const less = if (true) struct {
+        \\        fn compare(n: @TypeOf(ctx), x: T, y: T) bool {
+        \\            const lt = cmp(n, x, y);
+        \\            const gt = cmp(n, y, x);
+        \\            if (lt and gt) unreachable;
+        \\            return lt;
+        \\        }
+        \\    }.compare else cmp;
+        \\    if (less(ctx, items[0], items[1])) return 1;
+        \\    if (less(ctx, items[1], items[0])) return 42;
+        \\    return 2;
+        \\}
+        \\export fn start() u8 {
+        \\    var words: [2][]const u8 = undefined;
+        \\    words[0] = "abc";
+        \\    words[1] = "z";
+        \\    return check([]const u8, words[0..2], {}, shorter);
+        \\}
+    , "start", 42);
+}
+
+test "local comparators keep lexical owners and captured arguments across edits" {
+    const wrap =
+        \\fn apply(comptime op: fn(u8, u8, u8) bool, n: u8) bool { return op(n, 2, 5); }
+        \\fn check(comptime T: type, ctx: anytype, comptime cmp: fn(@TypeOf(ctx), T, T) bool) u8 {
+        \\    const forward = if (true) struct {
+        \\        fn compare(n: @TypeOf(ctx), x: T, y: T) bool { return cmp(n, x, y); }
+        \\    }.compare else cmp;
+        \\    const reverse = struct {
+        \\        fn compare(n: @TypeOf(ctx), x: T, y: T) bool { return cmp(n, y, x); }
+        \\    }.compare;
+        \\    if (forward(ctx, 2, 5) != apply(forward, ctx)) return 9;
+        \\    if (apply(reverse, ctx)) return 2;
+        \\    if (apply(forward, ctx)) return 1;
+        \\    return 0;
+        \\}
+        \\fn desc(n: u8, x: u8, y: u8) bool { return x > y + n; }
+        \\export fn start() u8 {
+        \\    return check(u8, @as(u8, 1), asc) * 10 + check(u8, @as(u8, 2), desc);
+        \\}
+    ;
+    const asc = "fn asc(n: u8, x: u8, y: u8) bool { return x + n < y; }\n";
+    const edit = "fn asc(n: u8, x: u8, y: u8) bool { return x + n + 2 < y; }\n";
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s, asc ++ wrap, "start", 12);
+    try tests.checkSource(&s, "const moved = 42;\n" ++ asc ++ wrap, "start", 12);
+    try tests.checkSource(&s, edit ++ wrap, "start", 2);
+    try tests.checkSource(&s, asc ++ wrap, "start", 12);
 }
 
 test "a factory captures a returned comparator and replays optional comptime edits" {
@@ -3659,19 +3851,51 @@ test "a CPU change refolds vector lengths even without a source edit" {
         \\    return 10 * lanes(u8, cpu).? + lanes(u16, cpu).?;
         \\}
     ;
+    try checkCpuChanges(&s, source, 84, 168);
+    s.cpu = &std.Target.x86.cpu.x86_64_v3;
+    try testing.expectError(error.UnsupportedCpu, s.begin(source, "answer"));
+}
+
+fn checkCpuChanges(s: *Session, source: [:0]const u8, baseline: u8, v2: u8) !void {
     const cpu = std.Target.x86.cpu;
-    for ([_]*const std.Target.Cpu.Model{ &cpu.x86_64, &cpu.x86_64_v2, &cpu.x86_64 }, [_]u8{ 84, 168, 84 }) |model, expected| {
+    for ([_]*const std.Target.Cpu.Model{ &cpu.x86_64, &cpu.x86_64_v2, &cpu.x86_64 }, [_]u8{ baseline, v2, baseline }) |model, expected| {
         s.cpu = model;
         const image = try s.compile(source, "answer");
         defer s.gpa.free(image);
-        var fresh = Session.init(heap.allocator());
+        var fresh = Session.init(s.gpa);
         defer fresh.deinit();
         fresh.cpu = model;
         try fresh.begin(source, "answer");
         try tests.checkScalarRevision(&fresh, image, expected, null);
     }
-    s.cpu = &cpu.x86_64_v3;
-    try testing.expectError(error.UnsupportedCpu, s.begin(source, "answer"));
+}
+
+test "ordinary CPU arguments in root calls follow aliases and CPU changes" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const body =
+        \\const Cpu = @import("std").Target.Cpu;
+        \\const selected = target;
+        \\const n: comptime_int = line(selected, 7);
+        \\fn line(cpu: Cpu, bias: u16) u16 {
+        \\    const copy = cpu;
+        \\    return switch (copy.arch) {
+        \\        .x86_64, .x86 => if (copy.has(.x86, .sse4_2)) 100 + bias else 30 + bias,
+        \\        else => 2,
+        \\    };
+        \\}
+        \\export fn answer() u8 { return n; }
+    ;
+    const source = "const target = @import(\"builtin\").target.cpu;" ++ body;
+    try checkCpuChanges(&s, source, 37, 107);
+    const projected = "const target = platform.cpu;" ++ body;
+    try checkCpuChanges(&s, "const platform = @import(\"builtin\").target;" ++ projected, 37, 107);
+    try testing.expectError(error.TypeMismatch, s.begin("const platform = struct { const cpu = 1; };" ++ projected, "answer"));
+    try testing.expectError(error.TypeMismatch, s.begin("const target = &@import(\"builtin\").cpu;" ++ body, "answer"));
+    try testing.expectError(error.TypeMismatch, s.begin("const target = 1;" ++ body, "answer"));
+    try tests.checkSource(&s, source ++ "\nexport fn run() u16 { const alias = selected; return line(alias, 9); }", "run", 39);
 }
 
 test "typed comptime CPU forwarding follows baseline feature and import edits" {

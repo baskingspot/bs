@@ -270,13 +270,39 @@ test "moving a multi-value join does not reorder the generated transfers" {
     try testing.expectEqual(2, s.committed.?.reused);
 }
 
+test "a branch can initialize loop scratch and run an inner loop before breaking" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    var scratch: u8 = undefined;
+        \\    var n: u8 = 0;
+        \\    var sum: u8 = 0;
+        \\    while (true) {
+        \\        n += 1;
+        \\        if (n > 1) {
+        \\            scratch = n;
+        \\            while (scratch < 5) : (scratch += 1) sum += scratch;
+        \\            if (n == 3) {
+        \\                while (sum < 40) sum += 2;
+        \\                break;
+        \\            }
+        \\        } else {
+        \\            sum += 2;
+        \\        }
+        \\    }
+        \\    return sum + n;
+        \\}
+    , "main", 43);
+}
+
 test "a skipped store or zero-trip loop cannot define a local" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const start = "export fn main() u8 { var x: u8 = undefined; ";
     try testing.expectError(error.Uninitialized, s.compile(start ++ "if (false) x = 3; return x; }", "main"));
     try testing.expectError(error.Uninitialized, s.compile(start ++ "const y = x; x = 1; return y; }", "main"));
-    try testing.expectError(error.UnsupportedBody, s.compile(start ++ "var i: u8 = 0; while (i < 1) : (i += 1) { x = i; } return x; }", "main"));
+    try testing.expectError(error.Uninitialized, s.compile(start ++ "var i: u8 = 0; while (i < 1) : (i += 1) { x = i; } return x; }", "main"));
     try testing.expectError(error.UnsupportedBody, s.compile("fn f(b: bool) u8 { var x: u8 = undefined; if (b) x = 1; return x; } export fn main() u8 { return f(true); }", "main"));
     try testing.expectError(error.Uninitialized, s.compile("export fn main() u8 { var b: bool = undefined; b = !b; return if (b) 1 else 0; }", "main"));
 }

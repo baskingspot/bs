@@ -239,9 +239,9 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
             },
             .store_node => if (scope == .runtime_body) {
                 const ptr = z.bin(inst).lhs.toIndex() orelse return error.UnsupportedBody;
-                if (z.tag(ptr) == .array_init_elem_ptr) continue;
+                if (z.tag(ptr) == .array_init_elem_ptr or z.tag(ptr) == .struct_init_field_ptr) continue;
             },
-            .validate_ptr_array_init => {
+            .validate_ptr_array_init, .validate_ptr_struct_init => {
                 if (scope != .runtime_body or n == statements.len or tree.nodeTag(statements[n]) != .assign) return error.UnsupportedBody;
                 n += 1;
                 continue;
@@ -320,6 +320,13 @@ pub fn assignment(tree: Ast, node: Node) bool {
         .assign_shl, .assign_shl_sat, .assign_shr => true,
         .assign, .assign_add, .assign_sub, .assign_mul, .assign_add_wrap, .assign_sub_wrap, .assign_mul_wrap, .assign_add_sat, .assign_sub_sat, .assign_mul_sat, .assign_div, .assign_mod, .assign_bit_and, .assign_bit_or, .assign_bit_xor => true,
         else => false,
+    };
+}
+
+pub fn fallbackTag(tree: Ast, node: Node) ?Ast.Node.Tag {
+    return switch (tree.nodeTag(node)) {
+        .@"orelse", .@"catch" => tree.nodeTag(tree.nodeData(node).node_and_node[1]),
+        else => null,
     };
 }
 

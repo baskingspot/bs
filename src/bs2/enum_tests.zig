@@ -220,6 +220,26 @@ test "direct and bound enum tags select methods inside a type switch with an ear
     try tests.checkSource(&s, source, "start", 42);
 }
 
+test "a switch with a local label returns an enum into a mutable binding" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum { off, on, other };
+        \\fn choose(x: u8) Mode {
+        \\    @branchHint(.cold);
+        \\    const max = 7;
+        \\    return switch (x) { 0 => .off, max => .on, else => .other };
+        \\}
+        \\export fn start() u8 {
+        \\    var mode = choose(7);
+        \\    if (mode != .on) return 1;
+        \\    mode = .off;
+        \\    if (mode != .off) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "integer switch rechecks translated enumerators used only as labels" {
     var s = Session.init(gpa);
     defer s.deinit();

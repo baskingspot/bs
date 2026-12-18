@@ -657,14 +657,19 @@ pub const Function = struct {
             if (guard != .branch or guard.branch.yes != split_at + 1 or guard.branch.no != arm) return error.InvalidRef;
             for (f.blocks[split_at + 1 .. arm]) |block| switch (block.exit) {
                 .trap, .ret => {},
+                // An inner loop (e.g. a copy before break) must fit entirely
+                // inside this arm. Its guard is checked like any other branch.
+                .enter => |e| {
+                    if (e.target >= arm or f.values[f.start(e.target)].kind.loop_param.back >= arm) return error.InvalidRef;
+                },
                 .repeat => |back| {
-                    // A failed try can leave the current loop before the join.
                     const loop = f.values[f.start(back.target)].kind.loop_param;
+                    if (loop.entry > split_at and loop.back < arm) continue;
+                    // A failed try can leave the current loop before the join.
                     if (loop.guard >= first or loop.back < last) return error.InvalidRef;
                 },
                 .branch => |b| if (b.yes >= arm or b.no >= arm) return error.InvalidRef,
                 .jump => |j| if (j.target >= arm) return error.InvalidRef,
-                .enter => return error.InvalidRef,
             };
             arm = split_at;
         }

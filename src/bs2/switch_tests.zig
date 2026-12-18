@@ -7,6 +7,25 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a captured pointer size guards a labeled break in a type switch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn probe(comptime T: type) usize {
+        \\    var n: usize = 2;
+        \\    outer: {
+        \\        switch (@typeInfo(T)) {
+        \\            .pointer => |ptr| if (ptr.size == .slice) break :outer,
+        \\            else => {},
+        \\        }
+        \\        n += 3;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn main() usize { return probe([]const u8) * 10 + probe([*]const u8); }
+    , "main", 25);
+}
+
 test "expanded runtime switch joins fallible writes with each prong's success" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -293,6 +312,108 @@ test "loop switch carries the last live prong and traps outside its cases" {
     ;
     try tests.checkSource(&s, source ++ "3); }", "main", 3);
     try tests.checkSource(&s, source ++ "4); }", "main", error.ReachedUnreachable);
+}
+
+fn checkLoop(source: [:0]const u8, answers: []const u64) !void {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(source, "start");
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    var cells: [32]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "probe", &mem);
+    for (answers, 0..) |expected, n| {
+        try testing.expectEqual(expected, try graph.execute(&.{n}, &frames, &scratch, .{ .blocks = 128 }, &mem));
+    }
+}
+
+test "loop switch carries only the selected writes through the step and exits" {
+    try checkLoop(
+        \\export fn probe(n: u8) u32 {
+        \\    var i: u8 = 0;
+        \\    var x: u32 = 1;
+        \\    while (i < n) : (i += 1) {
+        \\        switch (i) {
+        \\            0, 2 => { x += 5; },
+        \\            1 => { x *= 3; continue; },
+        \\            4 => { x += 17; break; },
+        \\            else => { x *= 2; },
+        \\        }
+        \\        x += 1;
+        \\    }
+        \\    return x * 10 + i;
+        \\}
+        \\export fn start() u32 { return probe(6); }
+    , &.{ 10, 71, 212, 273, 554, 724, 724 });
+}
+
+test "loop switch fallback skips the tail and runs a braced step in order" {
+    try checkLoop(
+        \\export fn probe(n: u8) u32 {
+        \\    var i: u8 = 0;
+        \\    var x: u32 = 0;
+        \\    while (i < n) : ({ i += 1; x += i; }) {
+        \\        switch (i) {
+        \\            1 => { x *= 3; },
+        \\            3 => return x + 100,
+        \\            else => { x += 2; continue; },
+        \\        }
+        \\        x += 7;
+        \\    }
+        \\    return x;
+        \\}
+        \\export fn start() u32 { return probe(4); }
+    , &.{ 0, 3, 18, 23, 123 });
+}
+
+test "for switch reinitializes a mutable array and closes every edge" {
+    try checkLoop(
+        \\fn bump(a: *[2]u8) void { a[0] += a[1]; }
+        \\export fn probe(n: usize) u32 {
+        \\    var x: u32 = 0;
+        \\    for (0..n) |i| {
+        \\        var a = [_]u8{ 2, 5 };
+        \\        switch (i) {
+        \\            0...2 => { bump(&a); x += a[0]; continue; },
+        \\            else => { x += a[1]; break; },
+        \\        }
+        \\    }
+        \\    return x;
+        \\}
+        \\export fn start() u32 { return probe(5); }
+    , &.{ 0, 7, 14, 21, 26, 26 });
+}
+
+test "for switch skips the tail on continue and the else only on break" {
+    try checkLoop(
+        \\export fn probe(n: usize) u32 {
+        \\    var x: u32 = 1;
+        \\    for (0..n) |i| {
+        \\        switch (i) {
+        \\            0 => x += 2,
+        \\            2 => { x += 7; break; },
+        \\            else => continue,
+        \\        }
+        \\        x *= 3;
+        \\    } else { x += 100; }
+        \\    return x;
+        \\}
+        \\export fn start() u32 { return probe(4); }
+    , &.{ 101, 109, 109, 16, 16 });
+}
+
+test "loop switch with a returning fallback still closes the continue edge" {
+    try checkLoop(
+        \\export fn probe(n: u8) u32 {
+        \\    var i: u8 = 0;
+        \\    while (i < n) : (i += 1) {
+        \\        switch (i) { 0 => continue, else => return n + 10 }
+        \\    }
+        \\    return i;
+        \\}
+        \\export fn start() u32 { return probe(2); }
+    , &.{ 0, 1, 12, 13 });
 }
 
 test "returned switches trap only on selected unreachable prongs" {

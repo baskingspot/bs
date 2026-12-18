@@ -4,17 +4,18 @@
 
 const std = @import("std");
 
+const aggregate = @import("aggregate");
 const Ast = @import("frontend").Ast;
 const Inst = @import("frontend").Zir.Inst;
 const max = @import("ir").max_loop_values;
 const iteration = @import("iteration");
-const switch_cases = @import("switch_cases");
 
 const Program = @import("Program.zig");
 
 const LoopWrites = @This();
 
 scalars: Keys,
+scratch: Keys,
 cursors: Keys,
 locals: usize,
 has_return: bool,
@@ -30,16 +31,17 @@ const Keys = struct {
     }
 };
 
-pub const Target = enum { scalar, cursor, ignore };
+pub const Target = enum { scalar, scratch, cursor, ignore };
 
 fn record(w: *LoopWrites, ref: Inst.Ref, target: Target) !void {
     const keys = switch (target) {
         .ignore => return,
         .scalar => &w.scalars,
+        .scratch => &w.scratch,
         .cursor => &w.cursors,
     };
     if (std.mem.findScalar(Inst.Ref, keys.slice(), ref) != null) return;
-    if (w.scalars.len + w.cursors.len == max) return error.TooManyLoopValues;
+    if (keys.len == max or (target != .scratch and w.scalars.len + w.cursors.len == max)) return error.TooManyLoopValues;
     keys.refs[keys.len] = ref;
     keys.len += 1;
 }
@@ -68,6 +70,7 @@ pub const Input = struct {
 pub fn analyze(input: Input, updates: Program.LoopUpdates, bindings: anytype) !LoopWrites {
     var writes: LoopWrites = .{
         .scalars = .{},
+        .scratch = .{},
         .cursors = .{},
         .locals = 0,
         .has_return = false,
@@ -88,9 +91,17 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Program.LoopUpdates, bindi
     for (updates.parts) |part| for (part) |inst| switch (p.tag(inst)) {
         .dbg_var_ptr, .alloc_comptime_mut => w.locals += 1,
         .@"try", .try_ptr, .ret_node, .ret_err_value, .condbr, .switch_block_err_union => w.has_return = true,
+        .@"break" => if (try p.breakTarget(inst) == updates.block) {
+            has_break = true;
+        },
         .store_node => {
             const store = p.storeOperands(inst);
             try w.record(store.lhs, try bindings.loopStore(input.snapshot, store));
+        },
+        .validate_ptr_struct_init => {
+            const dest = aggregate.Stores.destination(&p.zir, inst);
+            const target = bindings.elementTarget(dest) orelse return error.UnsupportedBody;
+            if (target.lhs == input.snapshot) return error.UnsupportedBody;
         },
         .loop, .block_inline => {
             const stmt = p.data(inst).pl_node.src_node.toAbsolute(input.baseline);
@@ -123,17 +134,11 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Program.LoopUpdates, bindi
                     offset += pair[1].bodyLen() orelse 0;
                 }
                 arms.parts = .{ body, &.{} };
-                if (try w.walk(input, arms, bindings, depth + 1)) return error.UnsupportedBody;
+                if (try w.walk(input, arms, bindings, depth + 1)) has_break = true;
             }
             if (sw.else_case) |other| {
-                if (switch_cases.directExit(p.zir, other.body, .@"break")) |exit| {
-                    if (try p.breakTarget(exit) == updates.block) {
-                        if (updates.produces_value or p.data(exit).@"break".operand != .void_value) return error.UnsupportedBody;
-                        has_break = true;
-                    }
-                }
                 arms.parts = .{ other.body, &.{} };
-                if (try w.walk(input, arms, bindings, depth + 1)) return error.UnsupportedBody;
+                if (try w.walk(input, arms, bindings, depth + 1)) has_break = true;
             }
         },
         .block => {
@@ -144,6 +149,9 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Program.LoopUpdates, bindi
             arms.ends_break = false;
             if (p.tree.blockStatements(&buf, node) != null) {
                 arms.parts = .{ p.blockBody(inst), &.{} };
+            } else if (iteration.fallbackTag(p.tree, node) == .@"break") {
+                has_break = true;
+                continue;
             } else if (p.tree.nodeTag(node) == .@"catch") {
                 arms.parts = .{ (try p.conditional(inst)).no, &.{} };
             } else if (p.tree.fullIf(node) == null) {
@@ -156,7 +164,6 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Program.LoopUpdates, bindi
                     w.outer_break = true;
                     continue;
                 }
-                if (!updates.produces_value and p.data(action).@"break".operand != .void_value) return error.UnsupportedBody;
                 if (target == updates.block) has_break = true else if (target != updates.continue_block) return error.UnsupportedBody;
                 continue;
             } else {

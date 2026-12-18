@@ -21,6 +21,8 @@ pub fn plan(incoming: anytype, left: @TypeOf(incoming), right: @TypeOf(incoming)
         const a = left.get(key) orelse return error.UnsupportedBody;
         const b = right.get(key) orelse return error.UnsupportedBody;
         if (a.ref == current.ref and b.ref == current.ref) continue;
+        // A first store on only one edge leaves the binding undefined.
+        if (current.ref == null and (a.ref == null or b.ref == null)) continue;
         const i = result.len;
         if (i == ir.max_join_values) return error.UnsupportedBody;
         result.slots[i] = slot;
@@ -33,7 +35,7 @@ pub fn plan(incoming: anytype, left: @TypeOf(incoming), right: @TypeOf(incoming)
 
 const Scope = std.array_hash_map.Auto(u32, struct { ref: ?ir.Ref });
 
-test "replaying each edge restores exactly that arm's state" {
+test "replaying each edge restores the arm's definitely initialized bindings" {
     const gpa = testing.allocator;
     var incoming: Scope = .empty;
     defer incoming.deinit(gpa);
@@ -45,7 +47,7 @@ test "replaying each edge restores exactly that arm's state" {
     try left.put(gpa, 99, .{ .ref = 99 });
     for (keys) |key| try incoming.put(gpa, key, .{ .ref = null });
     // Three independent sets: initialized before the split, written on
-    // the left, written on the right. Either write requires both exits.
+    // the left, written on the right. Only definitions on both exits survive.
     for (0..8) |defined| for (0..8) |yes| for (0..8) |no| {
         for (keys, 0..) |key, i| {
             const bit = @as(usize, 1) << @intCast(i);
@@ -54,13 +56,9 @@ test "replaying each edge restores exactly that arm's state" {
             try left.put(gpa, key, .{ .ref = if (yes & bit != 0) key + 10 else seed });
             try right.put(gpa, key, .{ .ref = if (no & bit != 0) key + 20 else seed });
         }
-        const result = plan(incoming, left, right);
-        if ((yes ^ no) & ~defined != 0) {
-            try testing.expectError(error.UnsupportedBody, result);
-            continue;
-        }
-        const p = try result;
-        try testing.expectEqual(@popCount(yes | no), p.len);
+        const p = try plan(incoming, left, right);
+        const live = defined | (yes & no);
+        try testing.expectEqual(@popCount((yes | no) & live), p.len);
         for ([_]Scope{ left, right }, [_][]const ir.Ref{ &p.lhs, &p.rhs }) |arm, refs| {
             var state: [keys.len]?ir.Ref = undefined;
             for (&state, incoming.values()) |*value, initial| value.* = initial.ref;
@@ -68,7 +66,10 @@ test "replaying each edge restores exactly that arm's state" {
                 if (i != 0) try testing.expect(slot > p.slots[i - 1]);
                 state[slot] = refs[i];
             }
-            for (keys, state) |key, value| try testing.expectEqual(arm.get(key).?.ref, value);
+            for (keys, state, 0..) |key, value, i| {
+                const bit = @as(usize, 1) << @intCast(i);
+                try testing.expectEqual(if (live & bit != 0) arm.get(key).?.ref else null, value);
+            }
         }
     };
 }

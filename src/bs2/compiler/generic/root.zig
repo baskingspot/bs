@@ -21,7 +21,7 @@ pub const Type = union(enum) {
     slice: Slice,
     array: Array,
     reify_int: struct { params: []const Inst.Index, inst: Inst.Index },
-    pointer: struct { child: union(enum) { parameter: usize, named: Inst.Index }, writable: bool, many_sentinel: ?usize = null },
+    pointer: struct { child: union(enum) { parameter: usize, named: Inst.Index, ref: Inst.Ref }, writable: bool, many_sentinel: ?usize = null },
     type_of: usize,
     type_call: Call,
     prototype: Prototype,
@@ -470,6 +470,7 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
             }
             if (ptr.size == .one) {
                 const child = try direct(elem, params);
+                if (child == .ref) return .{ .pointer = .{ .child = .{ .ref = elem }, .writable = ptr.flags.is_mutable } };
                 if (child != .parameter) return error.UnsupportedSignature;
                 return .{ .pointer = .{ .child = .{ .parameter = child.parameter }, .writable = ptr.flags.is_mutable } };
             }
@@ -535,7 +536,7 @@ pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
             if (body.len != 3 or captureSlot(zir, body[0]) == null or
                 data[@backingInt(last)].un_node.operand != body[0].toRef()) return error.UnsupportedSignature;
         },
-        .field_ptr_load, .add, .mul, .switch_block, .as_node => try intOperands(zir, body[0 .. body.len - 2]),
+        .field_ptr_load, .add, .mul, .div, .switch_block, .as_node => try intOperands(zir, body[0 .. body.len - 2]),
         .vector_type, .min, .max => for (body[0 .. body.len - 2]) |i| switch (tags[@backingInt(i)]) {
             .int, .int_type, .decl_val, .add, .sub, .mul => {},
             .type_info, .ref, .field_ptr, .field_ptr_load, .bit_size_of => if (tags[@backingInt(last)] == .vector_type) return error.UnsupportedSignature,

@@ -282,6 +282,15 @@ pub fn build(b: *std.Build) void {
             \\fn find(bytes: []const u8, start: usize, needle: u8) usize {
             \\    return std.mem.findScalarPos(u8, bytes, start, needle) orelse 255;
             \\}
+            \\fn overflows(x: u64) bool {
+            \\    _ = std.math.ceilPowerOfTwo(u64, x) catch |err| return err == error.Overflow;
+            \\    return false;
+            \\}
+            \\fn shorter(seen: []u8, a: []const u8, b: []const u8) bool {
+            \\    seen[a.len - 1] = a[0];
+            \\    seen[b.len - 1] = b[0];
+            \\    return a.len < b.len;
+            \\}
             \\pub fn main(init: std.process.Init.Minimal) u8 {
             \\    if (first("................") != 16) return 8;
             \\    if (first("...............x") != 15) return 9;
@@ -294,6 +303,26 @@ pub fn build(b: *std.Build) void {
             \\    if (std.mem.countScalar(u8, bytes, 'x') != 3) return 51;
             \\    if (!std.unicode.utf8ValidateSlice("0123456789abcdef0123456789abcde🌻")) return 52;
             \\    if (std.unicode.utf8ValidateSlice("0123456789abcde\xed\xa0\x80")) return 53;
+            \\    if (std.math.ceilPowerOfTwoAssert(u64, 17) != 32) return 20;
+            \\    if (std.math.ceilPowerOfTwoAssert(u64, 1 << 63) != 1 << 63) return 21;
+            \\    const high = std.math.ceilPowerOfTwoPromote(u64, 0xffffffffffffffff);
+            \\    if (high != 1 << 64) return 22;
+            \\    if (!overflows(0x8000000000000001)) return 23;
+            \\    var letters: [26]u8 = undefined;
+            \\    for ("qwertyuiopasdfghjklzxcvbnm", 0..) |c, i| letters[i] = c;
+            \\    std.mem.sortUnstable(u8, &letters, {}, std.sort.asc(u8));
+            \\    for ("abcdefghijklmnopqrstuvwxyz", 0..) |c, i| {
+            \\        if (letters[i] != c) return 24;
+            \\    }
+            \\    var words: [26][]const u8 = undefined;
+            \\    for ("qwertyuiopasdfghjklzxcvbnm", 0..) |c, i| words[i] = "abcdefghijklmnopqrstuvwxyz"[c - 'a'..];
+            \\    var seen: [26]u8 = undefined;
+            \\    @memset(&seen, 0);
+            \\    const context: []u8 = &seen;
+            \\    std.mem.sortUnstable([]const u8, &words, context, shorter);
+            \\    for (words, 0..) |word, i| {
+            \\        if (word.len != i + 1 or word[0] != 'z' - i or seen[i] != word[0]) return 25;
+            \\    }
             \\    const argv = init.args.vector;
             \\    if (argv.len != 5) return 3;
             \\    var args = init.args.iterate();

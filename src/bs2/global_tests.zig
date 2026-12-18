@@ -176,6 +176,30 @@ test "discarded calls and scoped cleanups follow the taken loop exit" {
     try tests.checkSource(&s, prefix ++ "export fn start() u8 { const n = work(false); if (n != 121436) return 0; return @intFromBool(events == 1214369); }", "start", 1);
 }
 
+test "else-if loop breaks carry arm writes and skip the step after cleanup" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var events: u32 = 0;
+        \\fn mark(n: u8) u32 { events = events * 10 + n; return events; }
+        \\fn run(stop: u8) u8 {
+        \\    var n: u8 = 0;
+        \\    while (n < 5) : (n += 1) {
+        \\        defer _ = mark(n);
+        \\        if (stop == 0) { n += 3; break; }
+        \\        else if (n < stop) { n += 1; }
+        \\        else { n += 2; break; }
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(0) != 3) return 1;
+        \\    if (run(2) != 4) return 2;
+        \\    return @intFromBool(events != 314);
+        \\}
+    , "start", 0);
+}
+
 test "fallthrough leaves only the innermost scope and reads deferred arguments at exit" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

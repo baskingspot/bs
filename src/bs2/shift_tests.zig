@@ -34,6 +34,32 @@ test "a labeled switch binds the shift count only on the break path" {
     , "start", 42);
 }
 
+test "wide shifts carry across words, discard padding and check before narrowing" {
+    const check = @import("tests.zig").checkSource;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn f(n: u7) u64 {
+        \\    const x = @as(u65, 3) << n;
+        \\    return @truncate(x >> 64);
+        \\}
+        \\export fn start() u64 { return f(
+    ;
+    try check(&s, source ++ "63); }", "start", 1);
+    try check(&s, source ++ "64); }", "start", 1);
+    try check(&s, source ++ "65); }", "start", error.OutOfBounds);
+    try check(&s,
+        \\fn high(x: u64) u128 { return @as(u128, x) << 64; }
+        \\fn masked(comptime T: type, comptime mask: T, x: u64) u64 {
+        \\    return @truncate((high(x) & mask) >> 64);
+        \\}
+        \\export fn start() u64 { return masked(u128, 42 << 64, 63); }
+    , "start", 42);
+    try check(&s, "fn f(n: u7) u64 { return @intCast(@as(u65, 1) << n); } export fn start() u64 { return f(64); }", "start", error.OutOfRange);
+    try testing.expectError(error.OutOfRange, s.begin("export fn start() u64 { return @truncate(@as(u65, 1) << 65); }", "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("export fn start() u64 { return @truncate(@as(i65, 1) << 64); }", "start"));
+}
+
 test "signed shifts check logical counts and preserve sign padding in folded and runtime values" {
     const check = @import("tests.zig").checkSource;
     var s = Session.init(testing.allocator);

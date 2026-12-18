@@ -391,6 +391,25 @@ test "error while polls once per step and only handles exhaustion" {
     };
 }
 
+test "catch break preserves the previous assignment and skips the loop step" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn dec(x: u8) error{End}!u8 {
+        \\    if (x == 2) return error.End;
+        \\    return x - 1;
+        \\}
+        \\export fn start() u8 {
+        \\    var x: u8 = 6;
+        \\    var steps: u8 = 0;
+        \\    while (steps < 8) : (steps += 1) {
+        \\        x = dec(x) catch break;
+        \\    }
+        \\    return steps * 10 + x;
+        \\}
+    , "start", 42);
+}
+
 test "unbraced try guards preserve C integer types and propagate only taken errors" {
     var s = Session.init(gpa);
     defer s.deinit();

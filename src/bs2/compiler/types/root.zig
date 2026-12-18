@@ -223,6 +223,10 @@ pub const Int = enum(i18) {
         return @fromBackingInt(@as(i18, @intCast(@abs(@backingInt(t)))));
     }
 
+    pub fn isWideUnsigned(t: Int) bool {
+        return t.signedness() == .unsigned and t.bits() > 64 and t.bits() <= 128;
+    }
+
     pub fn shiftCount(t: Int) Int {
         return Int.init(.unsigned, std.math.log2_int_ceil(u16, @max(1, t.bits()))) catch unreachable;
     }

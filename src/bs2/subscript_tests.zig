@@ -16,6 +16,31 @@ fn run(s: *Session, source: [:0]const u8, expected: std.process.Child.Term) !voi
     if (tests.native) try tests.execute(image, expected);
 }
 
+test "record swaps through overlapping views preserve equal-key order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct { key: u8, id: u16 };
+        \\export fn main() u8 {
+        \\    var rows = [_]Row{ .{ .key = 2, .id = 513 }, .{ .key = 1, .id = 7 }, .{ .key = 1, .id = 31 } };
+        \\    const tail = rows[1..];
+        \\    var i: usize = 0;
+        \\    while (i < tail.len) : (i += 1) {
+        \\        var j = i + 1;
+        \\        while (j > 0 and rows[j].key < rows[j - 1].key) : (j -= 1) {
+        \\            const old = tail[j - 1];
+        \\            rows[j] = rows[j - 1];
+        \\            rows[j - 1] = old;
+        \\        }
+        \\    }
+        \\    tail[1] = rows[2];
+        \\    if (rows[0].id != 7 or rows[1].id != 31 or rows[2].id != 513) return 1;
+        \\    if (rows[0].key != 1 or rows[1].key != 1 or rows[2].key != 2) return 2;
+        \\    return 0;
+        \\}
+    , "main", 0);
+}
+
 test "dynamic slice selection and swaps preserve the captured descriptor" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -58,6 +83,89 @@ test "dynamic slice selection and swaps preserve the captured descriptor" {
         }
         try testing.expectEqual(expected, try result);
     };
+}
+
+test "generic descriptor pointers share storage but loads capture both words" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\fn exchange(comptime T: type, a: *T, b: *T) usize {
+        \\    const saved = a.*;
+        \\    a.* = b.*;
+        \\    b.* = "test";
+        \\    const observed = a.*;
+        \\    const seen = b.*;
+        \\    b.* = saved;
+        \\    return observed.len * 256 + seen[0];
+        \\}
+        \\export fn probe(i: usize, j: usize) usize {
+        \\    var rows = [_][]const u8{ "q", "abc", "XY" };
+        \\    var score = exchange([]const u8, &rows[i], &rows[j]);
+        \\    for (rows) |word| score = score * 1024 + word.len * 256 + word[0];
+        \\    return score;
+        \\}
+        \\export fn main() usize { return probe(1, 2); }
+    , "main");
+    var frames: [2]ir.Frame = undefined;
+    var scratch: [256]u64 = undefined;
+    var cells: [128]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "probe", &mem);
+    for (0..4) |i| for (0..4) |j| {
+        var invocation = mem;
+        const result = graph.execute(&.{ i, j }, &frames, &scratch, .{ .blocks = 64 }, &invocation);
+        const words = [_][]const u8{ "q", "abc", "XY" };
+        if (i >= words.len or j >= words.len) {
+            try testing.expectError(error.OutOfBounds, result);
+            continue;
+        }
+        const observed = if (i == j) "test" else words[j];
+        var expected = observed.len * 256 + 't';
+        for (0..words.len) |k| {
+            const word = words[if (k == i) j else if (k == j) i else k];
+            expected = expected * 1024 + word.len * 256 + word[0];
+        }
+        try testing.expectEqual(expected, try result);
+    };
+}
+
+test "aligned byte views cover one descriptor and modify its original slot" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try run(&s,
+        \\fn copy(comptime T: type, dst: *T, src: *const T) usize {
+        \\    const out: []align(@alignOf(T)) u8 = @ptrCast(dst);
+        \\    const in: []align(@alignOf(T)) const u8 = @ptrCast(src);
+        \\    for (out, in) |*d, *b| d.* = b.*;
+        \\    return out.len;
+        \\}
+        \\export fn main() usize {
+        \\    var rows = [_][]const u8{"q", "abc"};
+        \\    const n = copy([]const u8, &rows[0], &rows[1]);
+        \\    return n + rows[0].len + rows[0][0];
+        \\}
+    , .{ .exited = 116 });
+}
+
+test "descriptor pointers cannot widen access or publish foreign storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const call = "export fn main() usize { var rows = [_][]const u8{\"q\"}; put([]const u8, &rows[0]); return rows[0].len; }";
+    const put = "fn put(comptime T: type, dst: *T) void { ";
+    const read_only = "fn put(comptime T: type, dst: *const T) void { ";
+    try testing.expectError(error.UnsupportedBody, s.begin(read_only ++ "dst.* = \"ok\"; }" ++ call, "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(read_only ++ "const bytes: []u8 = @ptrCast(dst); bytes[0] = 0; }" ++ call, "main"));
+    try testing.expectError(error.UnsupportedBody, s.begin(put ++ "var tmp = [_]u8{1}; dst.* = &tmp; }" ++ call, "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(put ++ "dst.* = \"ok\"; } export fn main() usize { const rows = [_][]const u8{\"q\"}; put([]const u8, &rows[0]); return rows[0].len; }", "main"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn move(comptime T: type, dst: *T, src: *const T) void { dst.* = src.*; }
+        \\fn publish(rows: [][]const u8) void {
+        \\    var tmp = [_]u8{1};
+        \\    const other = [_][]const u8{&tmp};
+        \\    move([]const u8, &rows[0], &other[0]);
+        \\}
+        \\export fn main() usize { var rows = [_][]const u8{"q"}; publish(&rows); return rows[0].len; }
+    , "main"));
 }
 
 test "slice callbacks read captured words after their slots change" {
@@ -299,6 +407,7 @@ test "nested slice coercion cannot grant writes to either level" {
     const main = "export fn main() usize { var a: [2]u8 = undefined; var rows: [1][]u8 = undefined; rows[0] = &a; f(&rows); return rows[0].len; }";
     try testing.expectError(error.TypeMismatch, s.begin("fn f(rows: [][]const u8) void { rows[0] = \"hi\"; }" ++ main, "main"));
     try testing.expectError(error.UnsupportedBody, s.begin("fn f(rows: []const []const u8) void { rows[0] = \"hi\"; }" ++ main, "main"));
+    try testing.expectError(error.UnsupportedBody, s.begin("fn f(rows: []const []const u8) void { rows[0] = undefined; }" ++ main, "main"));
     try testing.expectError(error.UnsupportedBody, s.begin("fn f(rows: []const []const u8) void { rows[0][0] = 1; }" ++ main, "main"));
 }
 
@@ -379,6 +488,60 @@ test "a local borrow cannot escape through a slice slot" {
         \\}
         \\export fn main() u8 { return leak()[0]; }
     , "main"));
+}
+
+test "overaligned local arrays keep their last byte inside the slot" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    var a: [64]u8 align(128) = undefined;
+        \\    a[63] = 42;
+        \\    if (@intFromPtr(&a[0]) % 128 != 0) return 1;
+        \\    return a[63];
+        \\}
+    , "main", 42);
+}
+
+test "indexed record initializers write fields in source order inside a loop" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct { x: u16, y: u16 };
+        \\fn set(p: *usize, n: anytype) void { p.* = n; }
+        \\export fn main() u16 {
+        \\    var a: [2]Pair = undefined;
+        \\    a[0] = .{ .x = 12, .y = 7 };
+        \\    const before = a[0];
+        \\    var i: usize = 0;
+        \\    while (i < 2) : (i += 1) {
+        \\        var j: usize = 2;
+        \\        set(&j, i);
+        \\        a[j] = .{ .x = a[0].y, .y = a[0].x };
+        \\    }
+        \\    return before.x + a[1].x + a[1].y * 2;
+        \\}
+    , "main", 33);
+}
+
+test "nested field stores evaluate the checked record index once" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Span = struct { ptr: u16, len: u16 };
+        \\const Entry = struct { count: u32, span: Span };
+        \\var calls: usize = 0;
+        \\fn next() usize { calls += 1; return calls; }
+        \\export fn main() u16 {
+        \\    var a: [2]Entry = undefined;
+        \\    a[0].span.len = 5;
+        \\    a[1].span.ptr = 10;
+        \\    a[1].span.len = 37;
+        \\    if (a[1].span.ptr == 10) a[next()].span.len -= a[0].span.len;
+        \\    return a[1].span.ptr + a[1].span.len;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "main", 42);
 }
 
 test "indexing a tuple literal evaluates even unselected fields once in source order" {

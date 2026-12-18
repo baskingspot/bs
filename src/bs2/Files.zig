@@ -134,15 +134,7 @@ pub const Decl = struct {
     enclosing: ?Enclosing,
     instance: []const Program.Argument,
 
-    pub const Enclosing = struct {
-        // Local methods can capture values folded from their enclosing body.
-        // A file-scope struct's methods depend only on their own definitions.
-        source: ?[]const u8,
-        prefix: []const u8,
-        owner: Inst.Index,
-        factory: ?*Program.Factory,
-        factory_file: ?*const File = null,
-    };
+    pub const Enclosing = Program.Enclosing;
 
     pub fn context(d: Decl, arena: Allocator) ?Program.Context {
         const e = d.enclosing orelse return null;
@@ -163,12 +155,14 @@ pub const Decl = struct {
         try name.writer.print(":generic:{d}:{s}", .{ d.symbol.len, d.symbol });
         for (args) |arg| switch (arg) {
             .fixed => try name.writer.writeByte('f'),
+            .shared_table => try name.writer.writeByte('S'),
             .target_cpu => try name.writer.writeByte('P'),
             .void_value => try name.writer.writeByte('z'),
             .inline_tuple, .inline_struct, .inline_mask => unreachable,
             .null_enum => try name.writer.writeByte('N'),
             .enum_arg => |member| try name.writer.print("e{d}:{s}", .{ member.len, member }),
             .function => |key| {
+                if (key.local) |e| try name.writer.print("L{d}:{s}", .{ e.prefix.len, e.prefix });
                 try name.writer.print("{c}{d}:{s}{d}:{s}", .{ @as(u8, if (key.factory_type != null) 'G' else 'F'), key.file.len, key.file, key.name.len, key.name });
                 if (key.factory_type) |ty| try writeType(&name.writer, ty);
             },

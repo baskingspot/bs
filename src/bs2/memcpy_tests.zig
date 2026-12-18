@@ -5,6 +5,73 @@ const gpa = testing.allocator;
 const memory = @import("memory");
 
 const Session = @import("Session.zig");
+const tests = @import("tests.zig");
+
+test "descriptor copies preserve pointer and length across scratch and overlapping moves" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn shift(rows: [][]const u8) void {
+        \\    var tmp: [3][]const u8 = undefined;
+        \\    @memcpy(&tmp, rows[0..3]);
+        \\    @memmove(tmp[1..], tmp[0..2]);
+        \\    @memcpy(rows[1..], &tmp);
+        \\}
+        \\export fn main() usize {
+        \\    var rows = [_][]const u8{ "xy", "", "ab", "z" };
+        \\    shift(&rows);
+        \\    return rows[1][1] + rows[2].len * 10 + rows[3].len;
+        \\}
+    , "main", 141);
+}
+
+test "generic copies share descriptor provenance only with the source of scratch" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn copy(comptime T: type, dst: []T, src: []T) void {
+        \\    dst[0] = src[0];
+        \\    @memcpy(dst[1..], src[1..]);
+        \\}
+        \\fn edit(rows: [][]const u8) void {
+        \\    var tmp: [2][]const u8 = undefined;
+        \\    copy([]const u8, &tmp, rows[0..2]);
+        \\    copy([]const u8, rows[1..], &tmp);
+    ;
+    const suffix =
+        \\}
+        \\export fn main() usize {
+        \\    var rows = [_][]const u8{ "a", "xyz", "b" };
+        \\    edit(&rows);
+        \\    return rows[1][0] + rows[2].len;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ suffix, "main", 100);
+    const foreign =
+        \\    var bytes = [_]u8{1};
+        \\    var other = [_][]const u8{ &bytes, "x" };
+        \\    copy([]const u8, rows[0..2], &other);
+    ;
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ foreign ++ suffix, "main"));
+}
+
+test "scratch cannot publish foreign descriptors even through another view" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn publish(dst: [][]const u8) void {
+        \\    var tmp: [1][]const u8 = undefined;
+        \\    const view = tmp[0..];
+        \\    var bytes = [_]u8{42};
+        \\    const foreign = [_][]const u8{&bytes};
+        \\    @memcpy(&tmp, dst);
+    ;
+    const suffix = "} export fn main() usize { var rows = [_][]const u8{\"x\"}; publish(&rows); return rows[0].len; }";
+    const mix = "@memcpy(view, &foreign);";
+    const publish = "@memcpy(dst, &tmp);";
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ mix ++ publish ++ suffix, "main"));
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ publish ++ mix ++ suffix, "main"));
+}
 
 test "two views share writes while an optional snapshot keeps the old byte" {
     var s = Session.init(gpa);

@@ -378,8 +378,12 @@ const Reader = struct {
         if (r.mode == .inline_loop) if (directExit(r.zir, body, .break_inline)) |exit| {
             return .init(body, exit.toRef(), index);
         };
+        // Sema validates the target against the enclosing loop and visits
+        // the entire arm, including any statements before an exit.
+        if (r.mode == .loop_statement and body.len != 0)
+            return .init(body, .void_value, index);
         // Statement lowering visits the whole body, including its stores.
-        if (r.mode == .statement or r.mode == .loop_statement or r.mode == .inline_loop) return r.statementArm(body, index);
+        if (r.mode == .statement or r.mode == .inline_loop) return r.statementArm(body, index);
         if (body.len != 0) {
             const last = body[body.len - 1];
             if (r.zir.instructions.items(.tag)[@backingInt(last)] == .compile_error) return .init(body, last.toRef(), index);
@@ -420,7 +424,7 @@ const Reader = struct {
                 const payload = r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index;
                 if (r.zir.extraData(Inst.FieldCall, payload).data.flags.ensure_result_used) return error.UnsupportedExpression;
             },
-            .bool_br_and, .bool_br_or => if (value != i.toRef()) {
+            .bool_br_and, .bool_br_or, .reify_int => if (value != i.toRef()) {
                 const cast = r.zir.instructions.get(@backingInt(body[next]));
                 if (cast.tag != .as_node or value != body[next].toRef() or
                     r.zir.extraData(Inst.As, cast.data.pl_node.payload_index).data.operand != i.toRef()) return error.UnsupportedExpression;
@@ -462,7 +466,7 @@ const Reader = struct {
                 const ext = r.zir.instructions.items(.data)[@backingInt(i)].extended;
                 switch (ext.opcode) {
                     .restore_err_ret_index => {},
-                    .std_lang_value => if (ext.small != @backingInt(Inst.StdLangValue.clobbers)) return error.UnsupportedExpression,
+                    .std_lang_value => if (ext.small != @backingInt(Inst.StdLangValue.clobbers) and ext.small != @backingInt(Inst.StdLangValue.signedness)) return error.UnsupportedExpression,
                     .@"asm", .asm_expr => {
                         // Never skip a volatile instruction independent of the arm result.
                         if (value == i.toRef()) continue;
@@ -485,6 +489,10 @@ const Reader = struct {
                     .as_node => if (r.zir.extraData(Inst.As, query.data.pl_node.payload_index).data.dest_type != i.toRef()) return error.UnsupportedExpression,
                     .size_of, .bit_size_of, .align_of => if (query.data.un_node.operand != i.toRef()) return error.UnsupportedExpression,
                     .bitcast => if (r.zir.extraData(Inst.Bin, query.data.pl_node.payload_index).data.lhs != i.toRef()) return error.UnsupportedExpression,
+                    .reify_int => {
+                        const bin = r.zir.extraData(Inst.Bin, query.data.pl_node.payload_index).data;
+                        if (bin.lhs != i.toRef() and bin.rhs != i.toRef()) return error.UnsupportedExpression;
+                    },
                     .extended => if (query.data.extended.opcode != .@"asm" or
                         r.zir.extraData(Inst.Asm, query.data.extended.operand).data.clobbers != i.toRef()) return error.UnsupportedExpression,
                     else => return error.UnsupportedExpression,
@@ -514,7 +522,7 @@ const Reader = struct {
             .zero => 0,
             .one => 1,
             .negative_one => -1,
-            else => error.UnsupportedExpression,
+            else => if (@TypeOf(labels) != @TypeOf(null) and ref.toIndex() != null) labels.qualified(ref) else error.UnsupportedExpression,
         };
         const first = r.zir.instructions.get(@backingInt(body[0]));
         if (first.tag != .int) {
