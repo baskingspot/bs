@@ -126,9 +126,12 @@ pub const RecordOutput = struct {
             var base = field.offset;
             if (ty == .tagged) {
                 const tagged = ty.tagged;
-                const tag = try mem.load(address + base + tagged.tag_offset, 1);
-                if (tag >= tagged.variants.len) return error.OutOfRange;
-                try out.words.append(arena, .{ .offset = base + tagged.tag_offset, .width = .byte, .bits = tag, .bytes = null });
+                const tag = if (tagged.tag_offset) |pos| blk: {
+                    const index = try mem.load(address + base + pos, 1);
+                    if (index >= tagged.variants.len) return error.OutOfRange;
+                    try out.words.append(arena, .{ .offset = base + pos, .width = .byte, .bits = index, .bytes = null });
+                    break :blk index;
+                } else 0;
                 ty = try tagged.payload(tag);
                 if (ty == .void_value) continue;
                 base += tagged.payloadOffset();

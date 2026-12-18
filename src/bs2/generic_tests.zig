@@ -32,6 +32,59 @@ test "computed result follows the scalar or vector shape of a runtime argument" 
     , "start", 0);
 }
 
+test "recursive factory pointers and methods bind the current specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Node(comptime T: type) type {
+        \\    return struct {
+        \\        value: T,
+        \\        next: ?*Node(T),
+        \\        fn get(n: *const Node(T)) T { return n.value; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var a = Node(u8){ .value = 42, .next = null };
+        \\    var b = Node(u32){ .value = 513, .next = null };
+        \\    return if (b.get() == 513) a.get() else 0;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    try tests.checkSource(&s, "const unrelated = 0;\n" ++ source, "start", 42);
+    try testing.expect(s.committed.?.reused >= 2);
+}
+
+test "signature records and nested unions retain each captured type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Box(comptime T: type) type { return struct { value: union { n: T } }; }
+        \\fn read(comptime T: type, x: struct { n: T }, comptime y: struct { n: T }) struct { sum: T } {
+        \\    return .{ .sum = x.n + y.n };
+        \\}
+        \\export fn start() u8 {
+        \\    var small = Box(u8){ .value = .{ .n = 17 } };
+        \\    small.value.n = 40;
+        \\    const large = Box(u32){ .value = .{ .n = 512 } };
+        \\    var a = read(u8, .{ .n = small.value.n }, .{ .n = 1 });
+        \\    const b = read(u32, .{ .n = large.value.n }, .{ .n = 3 });
+        \\    a = read(u8, .{ .n = a.sum }, .{ .n = 1 });
+        \\    return if (b.sum == 515) a.sum else 0;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    try tests.checkSource(&s, "const unrelated = 0;\n" ++ source, "start", 42);
+    try testing.expect(s.committed.?.reused >= 2);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn Box(comptime T: type) type { return struct { val: union { n: T } }; }
+        \\export fn start() u8 {
+        \\    const a = Box(i8){ .val = .{ .n = 42 } };
+        \\    const b = Box(u8){ .val = a.val };
+        \\    return b.val.n;
+        \\}
+    , "start"));
+}
+
 test "optional pointer factory fields retain the caller's recursive type without laying it out" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

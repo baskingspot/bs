@@ -552,7 +552,7 @@ fn writeTagged(p: *const Program, bytes: []u8, tagged: *const Program.Record.Tag
     } else if (tagged.variants[index].ty != .void_type) {
         return error.TypeMismatch;
     }
-    bytes[tagged.tag_offset] = @intCast(index);
+    if (tagged.tag_offset) |pos| bytes[pos] = @intCast(index);
 }
 
 fn writeField(global: ?GlobalWriter, p: *const Program, dest: []u8, field: Program.Record.Field, ref: Ref, default: ?*const Program.Record) !void {

@@ -14,7 +14,7 @@ pub const Callback = @import("Callback.zig");
 /// Indices count source parameters, including comptime arguments.
 pub const Type = union(enum) {
     ref: Inst.Ref,
-    options: Inst.Index,
+    struct_decl: Inst.Index,
     enum_decl: Inst.Index,
     any_type,
     parameter: usize,
@@ -225,7 +225,6 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
                 }
                 if (inst.tag == .param_comptime and body.len == 2 and tags[@backingInt(body[0])] == .extended and
                     try operand(zir, param, body[1]) == body[0].toRef()) switch (zir.instructions.items(.data)[@backingInt(body[0])].extended.opcode) {
-                    .struct_decl => break :blk .{ .options = body[0] },
                     .enum_decl => break :blk .{ .enum_decl = body[0] },
                     else => {},
                 };
@@ -635,6 +634,7 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
         .extended => {
             const ext = inst.data.extended;
             if (ext.opcode == .this) return .{ .ref = result };
+            if (ext.opcode == .struct_decl) return .{ .struct_decl = last };
             if (ext.opcode != .typeof_peer) return error.UnsupportedSignature;
             const peer = zir.extraData(Inst.TypeOfPeer, ext.operand);
             if (peer.data.body_len != 1 or try operand(zir, body[0], zir.bodySlice(peer.data.body_index, 1)[0]) != .void_value)
@@ -868,8 +868,8 @@ test "comptime struct parameters retain their declaration beside an inferred cal
     var buf: [2]Parameter = undefined;
     const sig = try decode(zir, function(zir), &buf);
     try testing.expect(sig.params[0].is_comptime and sig.params[0].ty == .any_type);
-    try testing.expect(sig.params[1].is_comptime and sig.params[1].ty == .options);
-    try testing.expectEqual(2, zir.getStructDecl(sig.params[1].ty.options).field_names.len);
+    try testing.expect(sig.params[1].is_comptime and sig.params[1].ty == .struct_decl);
+    try testing.expectEqual(2, zir.getStructDecl(sig.params[1].ty.struct_decl).field_names.len);
     try testing.expectEqual(.type_type, sig.result.ref);
 }
 

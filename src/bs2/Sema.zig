@@ -3524,6 +3524,23 @@ pub fn replay(s: *Sema, bindings: []const Dependency, queries: []const Dependenc
             if (!read.fact.record.fileOwned()) continue;
             file = s.files.by_path.get(read.fact.record.file) orelse return false;
         }
+        if (read.fact == .record) if (read.fact.record.local()) |factory| {
+            const local = factory.origin.local;
+            const slot = local.signature_slot orelse return false;
+            const args = s.caller.instance;
+            if (args.len == 0 or slot > args.len or !std.mem.eql(u8, local.source, file.program.tree.getNodeSource(s.caller.decl.src_node))) return false;
+            var buf: [Program.max_parameters]Program.generic.Parameter = undefined;
+            var site: Program.generic.Site = .declaration;
+            const spec = try file.program.genericSignature(s.caller.decl, &buf, null, s.caller.context(s.symbols), &site) orelse return false;
+            if (spec.params.len != args.len) return false;
+            const ty = if (slot == args.len) spec.result else spec.params[slot].ty;
+            if (ty != .struct_decl) return false;
+            var named: NamedParams = .{ .sema = s, .file = file, .enclosing = s.caller.enclosing };
+            const current = try named.signatureRecord(s.caller.decl, ty.struct_decl, args[0..slot]);
+            if (!std.mem.eql(u8, local.prefix, current.factory.?.origin.local.prefix) or !read.fact.record.same(current)) return false;
+            read.* = .layout(current, s.caller.decl);
+            continue;
+        };
         if (try read.rebind(&file.program, s.caller.decl, s.caller.context(s.symbols))) continue;
         // A file layout may depend on aliases outside its Program. Rebuild
         // it before rebinding method calls, even for an anonymous argument.
@@ -8952,6 +8969,33 @@ const NamedParams = struct {
         try child.discardComptimeArgument(start);
         if (result != .factory) return error.UnsupportedSignature;
         return child.factoryLayout(result.factory);
+    }
+
+    // Signature containers are evaluated before entering the function body.
+    // Bind only their captures, never the as-yet uninitialized argument slots.
+    pub fn signatureRecord(params: *NamedParams, decl: Program.Decl, owner: Inst.Index, args: []const Program.Argument) !*const Program.Record {
+        const p = &params.file.program;
+        const arena = params.sema.symbols;
+        const container = p.zir.getStructDecl(owner);
+        if (container.layout != .auto or container.decls.len != 0) return error.UnsupportedSignature;
+        const func = (try p.result(decl.value_body.?)).toIndex().?;
+        const formals = p.zir.getFnInfo(func).param_body[0..args.len];
+        const keys = try arena.alloc(Inst.Index, container.captures.len);
+        const values = try arena.alloc(Program.Argument, keys.len);
+        for (container.captures, keys, values) |capture, *key, *value| {
+            const item = capture.unwrap();
+            if (item != .instruction) return error.UnsupportedCapture;
+            key.* = item.instruction;
+            value.* = args[std.mem.findScalar(Inst.Index, formals, key.*) orelse return error.UnsupportedCapture];
+            if (value.* != .type_arg) return error.UnsupportedCapture;
+        }
+        const scope = if (params.enclosing) |e| e.prefix else params.file.path;
+        const prefix = try arena.print(":signature:{d}:{s}:{s}:{d}", .{ scope.len, scope, p.zir.nullTerminatedString(decl.name), args.len });
+        var parent: Files.Decl = .init(params.file, decl, prefix);
+        try parent.instantiate(arena, values);
+        const factory = try arena.create(Program.Factory);
+        factory.* = .init(.{ .local = .{ .prefix = parent.symbol, .source = parent.source(), .signature_slot = args.len } }, owner, keys, values);
+        return factory.layout(arena, p);
     }
 
     pub fn factoryPacked(params: *NamedParams, f: *const Program.Factory, field: aggregate.Field) anyerror!Program.Record.FieldType {
@@ -19875,7 +19919,7 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
     const i = operand.toIndex() orelse return error.TypeMismatch;
     if (s.locals.contains(operand) or p.tag(i) == .field_ptr_load) {
         const value = try s.infer(operand, depth + 1, null);
-        if (value != .tagged_field or !value.tagged_field.ty.declaredBy(tagged.file, tagged.inst)) return error.TypeMismatch;
+        if (value != .tagged_field or !value.tagged_field.ty.sameType(tagged)) return error.TypeMismatch;
         const src = value.tagged_field;
         try s.copyVariant(try s.fieldPtr(ptr, offset), try s.fieldPtr(src.ptr, src.offset), tagged.layout);
         return src.borrows_local;
@@ -19896,9 +19940,11 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
     if (items.len != 1) return error.TypeMismatch;
     const item = items[0];
     const index = try tagged.index(item.name);
-    try s.clearVariant(ptr, offset, tagged.layout);
-    const tag = try s.coerce(.{ .literal = index }, byte);
-    _ = try s.add(.{ .width = .byte, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + tagged.tag_offset, .value = tag } } });
+    if (tagged.tag_offset) |pos| {
+        try s.clearVariant(ptr, offset, tagged.layout);
+        const tag = try s.coerce(.{ .literal = index }, byte);
+        _ = try s.add(.{ .width = .byte, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + pos, .value = tag } } });
+    }
     const base = offset + tagged.payloadOffset();
     const ty = try tagged.payload(index);
     switch (ty) {
@@ -22952,7 +22998,7 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Ins
             const index = try tagged.index(name);
             const payload = try tagged.payload(index);
             if (payload != .scalar) return error.UnsupportedUnionType;
-            try s.checkActive(target.ptr, target.offset + tagged.tag_offset, index, null);
+            if (tagged.tag_offset) |pos| try s.checkActive(target.ptr, target.offset + pos, index, null);
             target.offset += tagged.payloadOffset();
             target.ty = payload;
             return target;
@@ -28210,9 +28256,10 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
                 return .{ .known = (tag.index == index) == (op == .eq) };
             }
             const field = value.tagged_field;
+            const pos = field.ty.tag_offset orelse return error.UnsupportedUnionTag;
             const index = try field.ty.index(other.enum_literal);
             if (frozenTag(value)) |active| return .{ .known = (active == index) == (op == .eq) };
-            const tag = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = field.ptr, .offset = field.offset + field.ty.tag_offset } } });
+            const tag = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = field.ptr, .offset = field.offset + pos } } });
             return s.compare(op, tag, try s.coerce(.{ .literal = index }, byte), byte);
         }
         if (left == .enum_literal and right == .enum_literal) return .{ .known = std.mem.eql(u8, left.enum_literal, right.enum_literal) == (op == .eq) };
@@ -32526,9 +32573,14 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 const value = try s.enumArgument(i, arg, depth + 1, null);
                 if (value != .enum_literal) return error.TypeMismatch;
                 break :blk .{ .enum_arg = value.enum_literal };
-            } else if (param.ty == .options) blk: {
-                if (!param.is_comptime or callee != p) return error.UnsupportedSignature;
-                break :blk try s.optionArgument(i, arg, param.ty.options);
+            } else if (param.ty == .struct_decl and param.is_comptime) blk: {
+                if (callee.zir.getStructDecl(param.ty.struct_decl).captures.len != 0) {
+                    const record = try named.signatureRecord(decl.decl, param.ty.struct_decl, instance[0..index]);
+                    const schema = callee.tree.getNodeSource(decl.decl.src_node);
+                    break :blk try p.recordOptions(s.symbols, record, schema, i, arg.toIndex() orelse return error.TypeMismatch);
+                }
+                if (callee != p) return error.UnsupportedSignature;
+                break :blk try s.optionArgument(i, arg, param.ty.struct_decl);
             } else if (sig.isVoid(param.ty)) blk: {
                 if (try s.infer(arg, depth + 1, null) != .void_value) return error.TypeMismatch;
                 break :blk .void_value;
@@ -35400,15 +35452,16 @@ fn taggedField(record: RecordValue, member: Program.Record.Field) Local {
 fn frozenTag(obj: Local) ?usize {
     const field = obj.tagged_field;
     const output = field.frozen orelse return null;
-    return @intCast(output.wordAt(field.offset + field.ty.tag_offset).bits);
+    return @intCast(output.wordAt(field.offset + (field.ty.tag_offset orelse return null)).bits);
 }
 
 fn fieldDiscriminant(s: *Sema, obj: Local) !Local {
     const field = obj.tagged_field;
+    const pos = field.ty.tag_offset orelse return error.UnsupportedUnionTag;
     const ty = try s.namedUnion(s.files.by_path.get(field.ty.file).?, field.ty.inst);
     const tag = ty.tag.?;
     if (frozenTag(obj)) |index| return .{ .enum_value = .{ .ty = tag, .ref = try s.coerce(.{ .literal = index }, tag.tag) } };
-    return s.loadTag(field.ptr, field.offset + field.ty.tag_offset, tag);
+    return s.loadTag(field.ptr, field.offset + pos, tag);
 }
 
 fn checkActive(s: *Sema, ptr: ir.Ref, offset: u32, index: usize, enumeration: ?*const Enum) !void {
@@ -35466,11 +35519,10 @@ fn loadVariant(s: *Sema, obj: Local, name: []const u8) !Local {
     const field = obj.tagged_field;
     const tagged = field.ty;
     const index = try tagged.index(name);
-    const offset = field.offset + tagged.tag_offset;
     if (frozenTag(obj)) |active| {
         if (active != index) return error.InactiveUnionField;
-    } else {
-        try s.checkActive(field.ptr, offset, index, null);
+    } else if (tagged.tag_offset) |pos| {
+        try s.checkActive(field.ptr, field.offset + pos, index, null);
     }
     return s.variantPayload(obj, index);
 }
