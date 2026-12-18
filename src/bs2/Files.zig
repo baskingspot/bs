@@ -334,6 +334,7 @@ pub const Decl = struct {
                     .scalar => |child| try writeScalar(writer, child),
                     .pointer => |child| try writeType(writer, .{ .pointer = child }),
                     .empty_tuple => try writer.writeAll("()"),
+                    .incomplete => return error.UnsupportedSignature,
                 }
             },
             .pointer => |ptr| try writer.print("P{d}:{d}:{d}", .{ @backingInt(ptr.passing()), if (ptr.attrs.alignment) |a| a.toByteUnits() else 0, @backingInt(ptr.child) }),

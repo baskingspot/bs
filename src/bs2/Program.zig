@@ -722,7 +722,9 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             else
                 Signature.fixedArrayLen(&.{}, p, leaf, len) catch return null;
             break :blk .{ .array = .{ .elem = if (rows != null) .{ .row = fixed } else .{ .scalar = fixed.elem }, .len = rows orelse len } };
-        } else if (@TypeOf(resolver) != @TypeOf(null) and f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .field_ptr_load) blk: {
+        } else if (@TypeOf(resolver) != @TypeOf(null) and value == .main_struct_inst and f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .field_call)
+            .{ .record = try resolver.factoryRecord(arena, f) }
+        else if (@TypeOf(resolver) != @TypeOf(null) and f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .field_ptr_load) blk: {
             try p.checkSelector(f.type_body, f.ty.toIndex().?);
             if (try resolver.fileRecord(f.ty, .value)) |r| break :blk .{ .record = r };
             break :blk try resolver.namedField(arena, f);
@@ -738,7 +740,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             };
         if (ty != .scalar and ty != .array and container.layout != .auto) {
             if (container.layout != .@"extern") return null;
-            if (ty != .void_value and ty != .many_z and (ty != .record or ty.record.kind != .@"extern")) return null;
+            if (ty != .void_value and ty != .many_z and ty != .layout_only and (ty != .record or ty.record.kind != .@"extern")) return null;
         }
         // Unlike scalar defaults, nested literals have no separate replay read.
         if (ty == .record and f.default_body != null and f.default_body.?.len > 2) observe_source = true;
@@ -750,7 +752,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         field.* = .{ .name = f.name, .ty = ty, .offset = undefined, .default_body = f.default_body, .fixed = f.fixed };
         layout.* = if (f.fixed) .{ .size = 0, .alignment = 1 } else switch (ty) {
             .record => |r| r.layout,
-            .record_pointer, .context, .optional_context, .callback, .optional_many, .many_z => .{ .size = 8, .alignment = 8 },
+            .record_pointer, .context, .optional_context, .callback, .optional_many, .many_z, .layout_only => .{ .size = 8, .alignment = 8 },
             .tagged => |t| t.layout,
             .scalar => |scalar| scalar.layout(),
             .array => |a| try a.elem.layout().array(a.len),
@@ -759,7 +761,6 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             .tag => |backing| (Scalar{ .integer = backing.ty }).layout(),
             .slice, .slice_string, .record_slice => .{ .size = 16, .alignment = 8 },
             .void_value => .{ .size = 0, .alignment = 1 },
-            .layout_only => unreachable,
         };
     }
     if (container.field_align_body_lens != null) for (raw, fields, layouts) |f, *field, *slot| {
@@ -1533,6 +1534,7 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         if (field.ty == .record) {
             const child = field.ty.record;
             for (child.fields) |member| {
+                if (child.factory != null and member.ty == .layout_only) continue;
                 if (member.ty == .record_pointer and member.ty.record_pointer.optional) continue;
                 if (member.ty != .scalar or (member.ty.scalar != .integer and member.ty.scalar != .boolean)) return error.UnsupportedSignature;
                 // Nested literals belong to this file. Defaults from a different
@@ -2209,7 +2211,9 @@ pub const TypeValue = union(enum) {
     vector: Vector,
     pointer: pointer.Info,
     single_pointer: struct {
-        child: union(enum) { scalar: Scalar, empty_tuple, pointer: pointer.Info },
+        // The caller's container instruction is an identity only. The
+        // factory cannot interpret it in its own ZIR or persist it in a symbol.
+        child: union(enum) { scalar: Scalar, empty_tuple, pointer: pointer.Info, incomplete: *const anyopaque },
         writable: bool,
         is_volatile: bool,
         allow_zero: bool = false,
@@ -2966,6 +2970,11 @@ pub const Factory = struct {
             if (generic.captureSlot(p.zir, body[0])) |slot| {
                 const arg = try f.capture(p, slot);
                 if (arg == .record_type and field.ty == body[0].toRef()) return .{ .record = arg.record_type.record };
+                // Only a direct capture has the optional pointer's one-word layout.
+                if (arg == .type_arg and arg.type_arg == .single_pointer and field.ty == body[0].toRef()) {
+                    const ptr = arg.type_arg.single_pointer;
+                    if (ptr.optional and ptr.child == .incomplete) return .layout_only;
+                }
             }
             if (try f.capturedType(p, body)) |ref| return if (ref == .void_type) .void_value else .{ .scalar = try Scalar.fromElementRef(ref) };
             if (p.tag(body[0]) == .optional_type) return p.autoField(arena, field, f.owner, "", null);

@@ -8,6 +8,42 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional pointer factory fields retain the caller's recursive type without laying it out" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const Self = @This();
+        \\const Node = struct { owner: Self };
+        \\const Alias = Node;
+        \\const Other = struct { owner: Self };
+        \\a: lib.Wrap(?*Node),
+        \\b: lib.Wrap(?*Alias),
+        \\c: lib.Wrap(?*Other),
+        \\d: lib.Wrap(?*const Node),
+        \\tail: u8,
+        \\var state: Self = .{ .a = undefined, .b = undefined, .c = undefined, .d = undefined, .tail = 42 };
+        \\export fn start() u8 { return state.tail; }
+    ;
+    const wrap = "pub fn Wrap(comptime T: type) type { return extern struct { payload: T";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = wrap ++ " }; }" },
+    };
+    for ([_]u32{ 8, 16 }) |size| {
+        try tests.checkFiles(&s, &files, "start", 42);
+        const fields = s.committed.?.units.get("start").?.bindings()[0].kind.global.ty.record.fields;
+        const a = fields[0].ty.record;
+        try testing.expectEqual(size, a.layout.size);
+        try testing.expectEqual(8, a.layout.alignment);
+        try testing.expectEqual(4 * size, fields[4].offset);
+        try testing.expect(a.sameType(fields[1].ty.record));
+        try testing.expect(!a.sameType(fields[2].ty.record));
+        try testing.expect(!a.sameType(fields[3].ty.record));
+        files[1].bytes = wrap ++ ", suffix: u8 }; }";
+    }
+}
+
 test "imported extern factories lay out lexical types again after edits on either side" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

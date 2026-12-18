@@ -7527,6 +7527,12 @@ const NamedParams = struct {
         return pointer.byteAlignment(try params.sema.evaluateDimension(params.sema.caller, body[body.len - 1], node));
     }
 
+    pub fn factoryRecord(params: *NamedParams, arena: Allocator, field: aggregate.Field) anyerror!*const Program.Record {
+        const record = try PointerLayout.factoryRecord(params.sema, arena, params.file, .main_struct_inst, field, params.call orelse return error.UnsupportedSignature);
+        if (record.factory.?.args[0].type_arg != .single_pointer) return error.UnsupportedSignature;
+        return record;
+    }
+
     pub fn factoryArray(params: *NamedParams, f: *const Program.Factory, field: aggregate.Field) anyerror!Program.Record.FieldType {
         const p = &params.file.program;
         if (field.default_body != null) return error.UnsupportedSignature;
@@ -18012,14 +18018,14 @@ const PointerLayout = struct {
 
     // Only the carrier crosses files here. Never expose a lexical type as
     // an integer field or interpret a caller instruction in the factory.
-    fn factoryStorage(s: *Sema, file: *const Files.File, owner: Inst.Index, field: aggregate.Field, reached: *std.ArrayList(Files.Namespace)) !Layout {
+    fn factoryRecord(s: *Sema, arena: Allocator, file: *const Files.File, owner: Inst.Index, field: aggregate.Field, reached: *std.ArrayList(Files.Namespace)) !*const Program.Record {
         const p = &file.program;
         const i = field.ty.toIndex().?;
         if ((try names.setPrefix(&p.zir, field.type_body, field.ty)).len != 1) return error.UnsupportedSignature;
         const call = try names.setCall(&p.zir, i);
         var fields: [names.max_fields][]const u8 = undefined;
         const path = try names.read(&p.zir, call.callee, call.field, &fields);
-        const scope: names.Container = .{ .owner = owner, .scope = .file };
+        const scope: ?names.Container = if (owner == .main_struct_inst) null else .{ .owner = owner, .scope = .file };
         if (path.start == .decl and try names.lookup(&p.zir, &p.decls, scope, path.start.decl) != .file) return error.UnsupportedSignature;
         var origin: Files.Origin = .empty;
         const target = try s.files.bind(.factory, s.arena, file, path, reached, &origin);
@@ -18029,8 +18035,43 @@ const PointerLayout = struct {
         const sig = try callee.genericSignature(callee.decls.values()[target.index], &params, null, null, &site) orelse return error.UnsupportedSignature;
         if (sig.params.len != 1 or !sig.params[0].is_comptime or !sig.params[0].isTypeArgument()) return error.UnsupportedSignature;
 
-        const body = call.argument;
+        const arg = try factoryArgument(s, file, scope, i, call.argument, reached);
+        const args = try arena.dupe(Program.Argument, &.{.{ .type_arg = arg }});
+        const factory = try arena.create(Program.Factory);
+        factory.* = try callee.returnedStruct(target.index, args) orelse return error.UnsupportedSignature;
+        const decl = callee.zir.getStructDecl(factory.owner);
+        if (decl.layout != .@"extern") return error.UnsupportedSignature;
+        for (decl.decls) |member| {
+            const d = callee.zir.getDeclaration(member);
+            if (d.kind == .@"comptime" or d.linkage == .@"export") return error.UnsupportedDeclaration;
+        }
+        const record = try factory.layout(arena, callee);
+        for (record.fields) |f| if (f.ty != .scalar and f.ty != .layout_only) return error.UnsupportedSignature;
+        return record;
+    }
+
+    fn factoryArgument(s: *Sema, file: *const Files.File, scope: ?names.Container, i: Inst.Index, body: []const Inst.Index, reached: *std.ArrayList(Files.Namespace)) !Program.TypeValue {
+        const p = &file.program;
+        var origin: Files.Origin = .empty;
         var ref = try Program.generic.operand(p.zir, i, body[body.len - 1]);
+        if (body.len >= 3 and body[body.len - 2].toRef() == ref and p.tag(body[body.len - 2]) == .optional_type) {
+            const child = p.data(body[body.len - 2]).un_node.operand;
+            if (child != body[body.len - 3].toRef()) return error.UnsupportedSignature;
+            const ptr = try pointer.decode(&p.zir, child) orelse return error.UnsupportedSignature;
+            if (ptr.passing != .writable and ptr.passing != .read_only) return error.UnsupportedSignature;
+            var fields: [names.max_fields][]const u8 = undefined;
+            const path = try SetWalk.path(p, body[0 .. body.len - 3], ptr.elem, &fields);
+            const actual = try s.files.memberType(s.arena, file, scope, path, reached, &origin);
+            const zir = &actual.file.program.zir;
+            const owner = namespace.structIndex(zir, actual.ref) orelse return error.UnsupportedSignature;
+            return .{ .single_pointer = .{
+                .child = .{ .incomplete = &zir.instructions.items(.data)[@backingInt(owner)] },
+                .writable = ptr.passing == .writable,
+                .is_volatile = false,
+                .optional = true,
+                .alignment = null,
+            } };
+        }
         if (body.len == 2 and body[0].toRef() == ref and p.tag(body[0]) == .decl_val) {
             const actual = try s.files.memberType(s.arena, file, scope, .decl(try p.declName(ref)), reached, &origin);
             ref = actual.ref;
@@ -18055,16 +18096,7 @@ const PointerLayout = struct {
         if (ref.toIndex() != null) return error.UnsupportedSignature;
         try checkExternField(p, ref);
         _ = try p.typeValue(ref).scalar();
-        var factory = try callee.returnedStruct(target.index, &.{.{ .type_arg = .{ .ref = ref } }}) orelse return error.UnsupportedSignature;
-        const decl = callee.zir.getStructDecl(factory.owner);
-        if (decl.layout != .@"extern") return error.UnsupportedSignature;
-        for (decl.decls) |member| {
-            const d = callee.zir.getDeclaration(member);
-            if (d.kind == .@"comptime" or d.linkage == .@"export") return error.UnsupportedDeclaration;
-        }
-        const record = try factory.layout(s.arena, callee);
-        for (record.fields) |f| if (f.ty != .scalar) return error.UnsupportedSignature;
-        return record.layout;
+        return .{ .ref = ref };
     }
 
     fn resolve(s: *Sema, ns: Files.Namespace, depth: u32) !PointerLayout {
@@ -18089,7 +18121,7 @@ const PointerLayout = struct {
         for (raw, fields, layouts) |*f, *field, *layout| {
             field.* = .{ .raw = f };
             if (f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .field_call) {
-                layout.* = try factoryStorage(s, file, ns.container, f.*, &reached);
+                layout.* = (try factoryRecord(s, s.arena, file, ns.container, f.*, &reached)).layout;
             } else {
                 if (order == .@"extern") {
                     if (f.type_body.len != 1) return error.UnsupportedDeclaration;
@@ -27515,6 +27547,7 @@ fn infoPayload(binding: Local) !Local {
                     .scalar => |scalar| try scalarTypeValue(scalar),
                     .pointer => |child| .{ .pointer = child },
                     .empty_tuple => .{ .ref = .empty_tuple_type },
+                    .incomplete => return error.UnsupportedExpression,
                 },
                 .size = .one,
                 .attrs = .{ .is_const = !ptr.writable, .is_volatile = ptr.is_volatile, .allow_zero = ptr.allow_zero, .alignment = ptr.alignment },
