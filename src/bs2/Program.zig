@@ -359,7 +359,7 @@ fn invariantArm(p: *const Program, block: Inst.Index) ![]const Inst.Index {
     return if (yes) branch.yes else branch.no;
 }
 
-fn nestedField(p: *const Program, decls: []const Inst.Index, prefix: []const u8, name: []const u8) anyerror!?Record.FieldType {
+pub fn nestedField(p: *const Program, decls: []const Inst.Index, prefix: []const u8, name: []const u8) anyerror!?Record.FieldType {
     const member = try names.findMember(&p.zir, .local, decls, name) orelse return null;
     if (std.mem.countScalar(u8, prefix, ':') >= alias_limit) return error.NameTooDeep;
     const decl = try p.nestedAlias(.local, decls, p.zir.getDeclaration(member), null);

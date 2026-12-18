@@ -606,6 +606,36 @@ test "optional results preserve imported nested enum identity through a static c
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "by-value records with imported fields preserve sibling enum defaults and tag edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("options.zig");
+        \\fn read(o: lib.Options) u8 {
+        \\    return if (o.enabled) @backingInt(o.mode) else 0;
+        \\}
+        \\export fn start() u8 {
+        \\    return read(.{}) + read(.{ .mode = .write });
+        \\}
+    ;
+    const options =
+        \\const extra = @import("extra.zig");
+        \\pub const Options = struct {
+        \\    mode: Mode = .read,
+        \\    lock: extra.Lock = .none,
+        \\    enabled: bool = true,
+        \\    pub const Mode = enum(u8) { read = 7, write =
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "options.zig", .bytes = options ++ "35 }; };" },
+        .{ .path = "extra.zig", .bytes = "pub const Lock = enum { none, shared, exclusive };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = options ++ "19 }; };";
+    try tests.checkFiles(&s, &files, "start", 26);
+}
+
 test "mutable optional enums preserve nominal identity and present zero" {
     var s = Session.init(gpa);
     defer s.deinit();

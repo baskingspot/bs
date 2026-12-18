@@ -25137,6 +25137,16 @@ const PointerLayout = struct {
                     try checkExternField(p, f.ty);
                 }
                 layout.* = try storage(s, file, walk.container, f.ty, field, depth, &reached);
+                // A sibling enum needs the record's qualified name for replay.
+                if (field.enumeration) |e| if (field.value == .layout_only and e.tag.bits() <= 64 and ns.name != null and p.tag(f.ty.toIndex().?) == .decl_val) {
+                    const nested = p.nestedField(decl.decls, ns.name.?, try p.declName(f.ty)) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => null,
+                    };
+                    if (nested) |ty| if (ty == .tag and ty.tag.inst == e.key.index) {
+                        field.value = ty;
+                    };
+                };
                 // A pointer's layout stays usable even if its element type
                 // cannot be represented as a record value.
                 if (field.value == .layout_only) field.value = (p.sliceField(f.type_body, f.ty) catch null) orelse .layout_only;
