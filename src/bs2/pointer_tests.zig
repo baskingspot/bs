@@ -9,6 +9,26 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "type queries on an aligned array do not read undefined slice bounds" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\export fn start() usize {
+        \\    var buf: [1024]u8 align(64) = undefined;
+        \\    var first: usize = 1;
+        \\    var end: usize = undefined;
+        \\    _ = .{ &first, &end };
+        \\    if (@TypeOf(buf[0..end]) != []align(64) u8) return 3;
+    ;
+    try tests.checkSource(&s, head ++
+        \\    if (@alignOf(@TypeOf(buf[first..end])) != @alignOf(*u8)) return 1;
+        \\    if (@alignOf(@TypeOf(&buf[first..end])) != @alignOf(*u8)) return 2;
+        \\    return @alignOf(@TypeOf(&buf[first]));
+        \\}
+    , "start", 8);
+    try testing.expectError(error.Uninitialized, s.begin(head ++ "return buf[first..end].len; }", "start"));
+}
+
 test "singleton array coercion preserves alignment only at a known zero slice offset" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

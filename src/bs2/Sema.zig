@@ -376,6 +376,12 @@ const Variable = struct {
     packed_type: ?PackedType = null,
     error_type: ?*ErrorLocal = null,
 
+    // A type query needs a runtime index to be unknown even before its first store.
+    fn queryInteger(v: Variable, s: *Sema) !?Local {
+        if (s.query_depth == 0 or v.comptime_depth != null or v.ty != .integer or v.enum_type != null or v.packed_type != null or v.error_type != null) return null;
+        return .typed(v.ty, try s.add(.{ .width = v.ty.storage(), .kind = .{ .parameter = 0 } }));
+    }
+
     fn fromEnum(ty: *const Enum, ref: ?ir.Ref, optional: bool) !Variable {
         const tag = try ty.runtimeTag();
         if (optional and Program.storageWidth(tag) == .qword) return error.UnsupportedEnum;
@@ -22255,14 +22261,13 @@ fn loadVariable(s: *Sema, ptr: Inst.Ref) !Local {
     const current = s.variables.get(ptr) orelse {
         const outer = s.outer orelse return error.UnsupportedExpression;
         const v = outer.variables.get(ptr) orelse return error.RuntimeArgument;
-        if (s.query_depth != 0 and v.comptime_depth == null and v.ty == .integer and v.enum_type == null and v.packed_type == null and v.error_type == null)
-            return .typed(v.ty, try s.add(.{ .width = v.ty.storage(), .kind = .{ .parameter = 0 } }));
+        if (try v.queryInteger(s)) |value| return value;
         if (v.comptime_depth == null) return error.RuntimeArgument;
         const value = outer.values.items[v.ref orelse return error.Uninitialized];
         if (value.kind != .constant) return error.RuntimeArgument;
         return .typed(v.ty, try s.add(value));
     };
-    const ref = current.ref orelse return error.Uninitialized;
+    const ref = current.ref orelse return try current.queryInteger(s) orelse error.Uninitialized;
     if (current.error_type) |slot| {
         if (slot.ty != .bare_error) return error.UnsupportedExpression;
         const value = try s.runtimeValue(ref);
