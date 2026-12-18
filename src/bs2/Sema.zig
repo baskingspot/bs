@@ -16565,6 +16565,7 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
         return tuple;
     };
     const arithmetic_result = switch (p.tag(i)) {
+        .add_sat, .sub_sat, .shl_sat => true,
         .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .negate, .negate_wrap, .clz, .ctz, .pop_count, .bit_reverse, .byte_swap, .bit_not => true,
         .bit_and, .bit_or, .xor, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_gt, .cmp_lte, .cmp_gte => true,
         else => false,
@@ -16787,6 +16788,14 @@ fn literalVector(s: *Sema, ty: Inst.Ref) !?Program.Vector {
     const p = &s.file.program;
     const operand = try p.typeOperand(ty);
     const idx = operand.toIndex() orelse return null;
+    // A compound assignment gives .{ ... } the type of the load. Recover
+    // its shape from the destination without evaluating the load twice.
+    if (p.tag(idx) == .typeof) {
+        const dst = s.vectorSource(p.data(idx).un_node.operand) orelse return null;
+        if (dst != .vector_storage) return null;
+        const seq = dst.vector_storage;
+        return (try vectorTypeValue(try seq.fixedLen(s), seq.elem.scalar)).vector;
+    }
     if (p.tag(idx) != .vector_type and p.tag(idx) != .decl_val and !s.locals.contains(operand)) return null;
     const bound = try s.typeBinding(operand);
     return if (bound == .type_value and bound.type_value == .vector) bound.type_value.vector else null;
@@ -19198,7 +19207,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (op != .elem_ptr_load or p.tag(ref) != .ref) return error.UnsupportedExpression;
         const operand = p.data(ref).un_tok.operand;
         switch (p.tag(operand.toIndex() orelse return error.UnsupportedExpression)) {
-            .add, .sub, .mul, .div, .div_trunc, .div_floor, .div_ceil, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .negate, .bit_and, .bit_or, .xor => break :blk try s.infer(operand, depth + 1, null),
+            .add, .sub, .mul, .div, .div_trunc, .div_floor, .div_ceil, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .shl_sat, .negate, .bit_and, .bit_or, .xor => break :blk try s.infer(operand, depth + 1, null),
             else => return error.UnsupportedExpression,
         }
     };
@@ -33280,6 +33289,19 @@ fn inferShift(s: *Sema, i: Inst.Index, depth: u32) !Local {
     const lhs = try s.unaryInput(bin.lhs, depth + 1);
     const left = tag != .shr and tag != .shr_exact;
     const exact = tag == .shl_exact or tag == .shr_exact;
+    if (tag == .shl_sat and lhs.integerVector()) {
+        const rhs = try s.unaryInput(bin.rhs, depth + 1);
+        if (!rhs.integerVector() or vectorLen(lhs) != vectorLen(rhs)) return error.TypeMismatch;
+        const lane = vectorInt(lhs);
+        const refs = try s.arena.alloc(ir.Ref, vectorLen(lhs));
+        for (refs, 0..) |*out, n| {
+            const value = try s.vectorLane(lhs, @intCast(n));
+            const amount: Operand = .typed(vectorInt(rhs), try s.vectorLane(rhs, @intCast(n)));
+            const count = try s.saturatingCount(.{ .integer = amount }, lane.bits());
+            out.* = (try s.shiftRefs(tag, .{ .ty = lane, .ref = value }, count)).value.ref;
+        }
+        return .{ .int_vector = .{ .lane = lane, .refs = refs } };
+    }
     if (multiwordType(lhs)) |ty| {
         const sat = tag == .shl_sat;
         const count: Operand = if (sat) blk: {
@@ -33346,16 +33368,15 @@ fn typedShift(s: *Sema, tag: Inst.Tag, lhs: Typed, count_ref: Inst.Ref, depth: u
         try s.saturatingCount(try s.infer(count_ref, depth + 1, null), ty.bits())
     else
         try s.shiftCount(ty, count_ref, depth + 1);
-    if (ty == Program.zero_bit) return .{ .value = lhs };
     return s.shiftRefs(tag, lhs, count);
 }
 
 fn shiftRefs(s: *Sema, tag: Inst.Tag, lhs: Typed, count: ir.Ref) !Operand {
     const ty = lhs.ty;
+    if (ty == Program.zero_bit) return .{ .value = lhs };
     const width = Program.storageWidth(ty);
     const signed = ty.signedness() == .signed;
     const padded = ty.bits() != @backingInt(width);
-    if (padded and !signed and tag == .shl_sat) return error.UnsupportedExpression;
     const op: ir.Shift = switch (tag) {
         .shl => .left,
         .shr => if (signed) .right_signed else .right,
@@ -33367,7 +33388,7 @@ fn shiftRefs(s: *Sema, tag: Inst.Tag, lhs: Typed, count: ir.Ref) !Operand {
     const right = s.values.items[count].kind;
     // Align left shifts with the carrier's sign bit for exactness and
     // saturation. Arithmetic right shifts already see sign extension.
-    const scale = padded and (tag == .shl_exact or (signed and (tag == .shl or tag == .shl_sat)));
+    const scale = padded and (tag == .shl_exact or tag == .shl_sat or (signed and tag == .shl));
     const operand = if (scale) try s.shiftPadding(ty, lhs.ref, .left) else lhs.ref;
     const left = s.values.items[operand].kind;
     const shifted = if (left == .constant and right == .constant) folded: {

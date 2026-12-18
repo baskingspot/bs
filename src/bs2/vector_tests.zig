@@ -1,5 +1,7 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const print = std.debug.print;
+const Io = std.Io;
 const testing = std.testing;
 
 const ir = @import("ir");
@@ -8,6 +10,46 @@ const memory = @import("memory");
 const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
+
+test "vector saturation clamps each exact result to the logical lane range" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    inline for (.{ i4, u4, i8, u8, i12, u12, i32, u32, i64, u64 }) |T| {
+        const lo: i256 = std.math.minInt(T);
+        const hi: i256 = std.math.maxInt(T);
+        const inputs = [2][3]i256{ .{ hi, if (lo < 0) -2 else 1, 0 }, .{ 2, hi, lo } };
+        const operands = [2][3]i256{ .{ 1, lo, 1 }, .{ 2, lo, 1 } };
+        const shifts = [2][3]u16{ .{ @bitSizeOf(T), 256, 255 }, .{ 1, 0, 1 } };
+        for (inputs, operands, shifts) |a, b, counts| {
+            var buf: [2048]u8 = undefined;
+            var w = Io.Writer.fixed(&buf);
+            try w.print(
+                \\export fn start() u8 {{
+                \\    var v: @Vector(3, {0s}) = .{1any};
+                \\    var counts: @Vector(3, u16) = .{2any};
+                \\    _ = &counts;
+                \\    const shifted: @Vector(3, {0s}) = v <<| counts;
+                \\    if ((v <<| counts)[0] != shifted[0]) return 4;
+                \\    var diff = v;
+                \\    diff -|= .{3any};
+                \\    v +|= .{3any};
+                \\
+            , .{ @typeName(T), a, counts, b });
+            for (a, b, counts, 0..) |x, y, count, i| {
+                const scaled = x * (@as(i256, 1) << @min(count, @bitSizeOf(T)));
+                try w.print("if (v[{0d}] != {1d} or diff[{0d}] != {2d} or shifted[{0d}] != {3d}) return {4d};\n", .{
+                    i, std.math.clamp(x + y, lo, hi), std.math.clamp(x - y, lo, hi), std.math.clamp(scaled, lo, hi), i + 1,
+                });
+            }
+            try w.writeAll("return 0; }\x00");
+            const source = buf[0 .. w.end - 1 :0];
+            errdefer print("{s}\n", .{source});
+            try tests.checkSource(&s, source, "start", 0);
+        }
+    }
+}
 
 test "vector bitcasts concatenate logical bits without scalar slot padding" {
     var s = Session.init(testing.allocator);
