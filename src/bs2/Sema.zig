@@ -5702,7 +5702,21 @@ const LayoutQuery = struct {
         var payload: Layout = .{ .size = 0, .alignment = 1 };
         for (ty.fields.values()) |ref| {
             if (ref == .noreturn_type) continue;
-            const field = if (try ty.qualifiedRecord(q.sema, ref)) |r| r.layout else (try q.shape(ref, depth + 1, shapes)).layout;
+            const field = blk: {
+                if (try ty.qualifiedRecord(q.sema, ref)) |r| break :blk r.layout;
+                // A sibling record can need imports for its fields even when
+                // no code constructs a value or evaluates its defaults.
+                const p = &ty.file.program;
+                if (q.scalar) |ctx| if (namespace.structIndex(&p.zir, ref)) |inst| {
+                    if (p.zir.getStructDecl(inst).layout == .auto and try p.recordType(inst) == null) {
+                        const ns: Files.Namespace = .{ .file = q.sema.files.by_path.getIndex(ty.file.path).?, .container = inst, .name = null };
+                        const layout = try PointerLayout.resolve(q.sema, ns, depth + 1);
+                        try ctx.walk.reached.appendSlice(q.sema.arena, layout.reached);
+                        break :blk layout.layout;
+                    }
+                };
+                break :blk (try q.shape(ref, depth + 1, shapes)).layout;
+            };
             payload.size = @max(payload.size, field.size);
             payload.alignment = @max(payload.alignment, field.alignment);
         }
@@ -5818,6 +5832,26 @@ const LayoutQuery = struct {
         };
         shapes.getPtr(inst).?.* = info;
         return info;
+    }
+
+    fn importedUnion(q: LayoutQuery, ref: Inst.Ref, depth: u32) !?Shape {
+        const s = q.sema;
+        const path = try s.importPath(ref) orelse return null;
+        var walk: ScalarWalk = .{};
+        const def = s.typeDefinition(q.file, path, &walk.reached) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return null,
+        };
+        if (def.union_name == null) return null;
+        const owner = def.extended().?;
+        if (def.file.program.zir.getUnionDecl(owner).kind != .tagged_enum) return null;
+        const ty = try s.namedUnion(def.file, owner);
+        // Payload refs and the shape cache are local to the defining ZIR.
+        const nested: LayoutQuery = .{ .sema = s, .file = def.file, .scalar = .{ .walk = &walk, .baseline = def.baseline } };
+        var shapes: Shapes = .empty;
+        const storage = try nested.reifiedStorage(ty, depth, &shapes);
+        try s.visit(walk.reached.items);
+        return .{ .layout = storage.layout, .bits = null };
     }
 
     fn resolveType(q: LayoutQuery, operand: Inst.Ref, depth: u32) anyerror!Program.TypeValue {
@@ -5972,7 +6006,10 @@ const LayoutQuery = struct {
             },
             else => {},
         };
-        if (q.scalar == null) if (try q.sema.enumTarget(operand)) |e| return q.integerShape(e.tag.bits());
+        if (q.scalar == null) {
+            if (try q.sema.enumTarget(operand)) |e| return q.integerShape(e.tag.bits());
+            if (try q.importedUnion(ref, depth)) |info| return info;
+        }
         if (q.scalar == null) if (ref.toIndex()) |i| {
             if (error_flow.isCall(p.tag(i))) try q.sema.bindLocal(ref);
             if (q.sema.locals.get(ref)) |local| if (local == .struct_type and local.struct_type == .declared) {
