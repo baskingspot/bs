@@ -233,15 +233,19 @@ pub const Number = union(enum) {
         return .{ .spill = .{ .value = v } };
     }
 
-    pub fn shiftLeftFixed(n: Number, arena: Allocator, ty: Int, count: u16) !Number {
-        if (count >= ty.bits()) return error.OutOfRange;
+    pub fn shiftLeftFixed(n: Number, arena: Allocator, ty: Int, count: u16, saturate: bool) !Number {
+        if (!saturate and count >= ty.bits()) return error.OutOfRange;
         if (count == 0) return n;
         var buf: Buffer = undefined;
         const x = n.view(&buf);
         const len = @divCeil(@as(usize, ty.bits()) + count, limb_bits);
         var result = big.Mutable.init(try arena.alloc(Limb, len), 0);
-        result.shiftLeft(x, count);
-        result.truncate(result.toConst(), ty.signedness(), ty.bits());
+        if (saturate) {
+            result.shiftLeftSat(x, count, ty.signedness(), ty.bits());
+        } else {
+            result.shiftLeft(x, count);
+            result.truncate(result.toConst(), ty.signedness(), ty.bits());
+        }
         const v = result.toConst();
         if (v.fits(Small)) return .{ .small = try v.toInt(Small) };
         return .{ .spill = .{ .value = v } };

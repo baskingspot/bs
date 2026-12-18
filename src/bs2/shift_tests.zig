@@ -5,9 +5,69 @@ const ir = @import("ir");
 const memory = @import("memory");
 
 const Session = @import("Session.zig");
+const checkSource = @import("tests.zig").checkSource;
 const execute = @import("tests.zig").execute;
 const native = @import("tests.zig").native;
 const prepareGraph = @import("tests.zig").prepareGraph;
+
+test "indirect saturating shifts clamp exact results at the declared width" {
+    inline for (.{ u129, i129, u140, i140, u192, i192, u200, i200, u256, i256 }) |T| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try s.begin(comptime std.fmt.comptimePrint(
+            \\fn probe(comptime T: type, x: T, n: u64, shifted: T) u8 {{
+            \\    var a = x;
+            \\    a <<|= n;
+            \\    return @intFromBool(a != shifted);
+            \\}}
+            \\export fn start() u8 {{ return probe({s}, 0, 0, 0); }}
+        , .{@typeName(T)}), "start");
+        var cells: [1024]memory.Cell = undefined;
+        var constants = memory.Memory.init(&cells);
+        const graph = try prepareGraph(&s, s.state.building.units.keys()[1], &constants);
+        var frames: [2]ir.Frame = undefined;
+        var scratch: [1024]u64 = undefined;
+        const bits = @bitSizeOf(T);
+        const U = @Int(.unsigned, bits);
+        const min = std.math.minInt(T);
+        const max = std.math.maxInt(T);
+        const inputs = [_]T{ min, min + 1, min >> 1, 0, 1, 2, @bitCast(~@as(U, 0)), 1 << 64, max >> 1, (max >> 1) + 1, max };
+        const counts = [_]u64{ 0, 1, 63, 64, 65, 128, bits - 2, bits - 1, bits, bits + 1, std.math.maxInt(u64) };
+        for (inputs) |x| for (counts) |n| {
+            const shifted: T = if (n > bits)
+                (if (x == 0) 0 else if (x < 0) min else max)
+            else
+                @intCast(std.math.clamp(@as(i513, x) << @intCast(n), min, max));
+            var mem = constants;
+            var args: [3]u64 = .{ undefined, n, undefined };
+            for ([_]T{ x, shifted }, [_]usize{ 0, 2 }) |v, i| {
+                var bytes: [@divCeil(bits, 64) * 8]u8 = @splat(0);
+                std.mem.writePackedInt(U, &bytes, 0, @bitCast(v), .little);
+                args[i] = try mem.input(&bytes, 8);
+            }
+            try testing.expectEqual(@as(u64, 0), try graph.execute(&args, &frames, &scratch, .{ .blocks = 32 }, &mem));
+        };
+    }
+}
+
+test "saturating shifts keep high count words and fold full-width shifts" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn assert(ok: bool) void { if (!ok) unreachable; }
+        \\fn check(x: i192, n: u200) bool { return x <<| n == -1 << 191; }
+        \\export fn start() u8 {
+        \\    comptime assert(@as(i192, -1) <<| 192 == -1 << 191);
+        \\    comptime assert(@as(u140, 1) <<| 140 == (1 << 140) - 1);
+        \\    comptime assert(@as(i140, -3) <<| 65 == -3 << 65);
+        \\    var n: u200 = undefined;
+        \\    n = 1 << 160;
+        \\    if (!check(-1, n)) return 1;
+        \\    if (@as(u8, 1) <<| n != 255) return 2;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
 
 test "indirect shifts match Zig at every legal count and clear sign padding" {
     inline for (.{ u129, i129, u140, i140, u256, i256, i301 }) |T| {

@@ -10045,17 +10045,21 @@ fn finishAddSub(s: *Sema, ty: Int, words: []ir.Ref, op: ir.Op, left: ir.Ref, rig
     if (mode == .overflow) {
         mode.overflow.* = try s.intCast(.typed(usize_type, overflow), s.file.program.countType(.u1_type).?, false);
     } else {
-        const limit = try s.add(try s.constant(if (!signed and subtract) 0 else std.math.maxInt(u64), usize_type));
-        var low = limit;
-        var high = limit;
-        if (signed) {
-            const sign = try s.add(try s.constant(sign_bit, usize_type));
-            const negative = try s.nonzeroMask(try s.wordOp(.bit_and, left, sign));
-            low = try s.wordOp(.xor, negative, limit);
-            high = try s.wordOp(.xor, negative, try s.add(try s.constant(sign_bit - 1, usize_type)));
-        }
+        const low, const high = try s.saturationLimits(ty, left, subtract);
         for (words, 0..) |*word, i| word.* = try s.selectWord(overflow, if (i == last) high else low, word.*);
     }
+}
+
+fn saturationLimits(s: *Sema, ty: Int, left: ir.Ref, subtract: bool) !struct { ir.Ref, ir.Ref } {
+    const signed = ty.signedness() == .signed;
+    const limit = try s.add(try s.constant(if (!signed and subtract) 0 else std.math.maxInt(u64), usize_type));
+    if (!signed) return .{ limit, limit };
+    const sign_bit = @as(u64, 1) << @intCast(topBits(ty) - 1);
+    const sign = try s.add(try s.constant(sign_bit, usize_type));
+    const negative = try s.nonzeroMask(try s.wordOp(.bit_and, left, sign));
+    const low = try s.wordOp(.xor, negative, limit);
+    const high = try s.wordOp(.xor, negative, try s.add(try s.constant(sign_bit - 1, usize_type)));
+    return .{ low, high };
 }
 
 fn wideArithmetic(s: *Sema, tag: Inst.Tag, a: Wide, b: Wide, flag: ?*ir.Ref) !Wide {
@@ -10310,17 +10314,25 @@ fn wideShiftLeft(s: *Sema, lhs: Wide, count: ir.Ref) !Wide {
     return .{ .ty = lhs.ty, .lo = try s.wordOp(.bit_and, shifted, keep.value.ref), .hi = hi };
 }
 
-fn wideShiftSat(s: *Sema, lhs: Wide, rhs: Local) !Wide {
-    const count = switch (rhs) {
-        .wide => |v| if (v.ty.signedness() == .unsigned) try s.wordOp(.bit_or, v.lo, try s.nonzeroMask(v.hi)) else return error.TypeMismatch,
-        .integer => |n| blk: {
-            if (s.knownInt(n)) |k| break :blk try s.add(try s.constant(@min(k, 128), usize_type));
-            if (n.value.ty.signedness() != .unsigned) return error.TypeMismatch;
-            break :blk try s.coerce(n, usize_type);
-        },
-        else => return error.TypeMismatch,
+// Any nonzero upper word puts the count past every supported width.
+fn saturatingCount(s: *Sema, rhs: Local, bits: u16) !ir.Ref {
+    const ty = s.runtimeInteger(rhs) orelse {
+        const n = try s.comptimeInteger(rhs);
+        if (n.order(.{ .small = 0 }) == .lt) return error.OutOfRange;
+        const count = if (n == .small) @min(n.small, bits) else n.spill.value.toInt(u16) catch bits;
+        return s.add(try s.constant(count, usize_type));
     };
-    return s.checkedShiftLeft(lhs, count, null);
+    if (ty.signedness() == .signed) return error.TypeMismatch;
+    return switch (rhs) {
+        .integer => |n| s.coerce(n, usize_type),
+        .wide => |v| s.wordOp(.bit_or, v.lo, try s.nonzeroMask(v.hi)),
+        .packed_words => |v| blk: {
+            var high = try s.wordAt(v.ptr, 1);
+            for (2..indirectStride(.{ .layout_int = ty }) / 8) |i| high = try s.wordOp(.bit_or, high, try s.wordAt(v.ptr, i));
+            break :blk s.wordOp(.bit_or, try s.wordAt(v.ptr, 0), try s.nonzeroMask(high));
+        },
+        else => unreachable,
+    };
 }
 
 fn checkedShiftLeft(s: *Sema, lhs: Wide, count: ir.Ref, flag: ?*ir.Ref) !Wide {
@@ -13595,7 +13607,12 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
             return null;
         }
         if (bound == .layout_int and bound.layout_int.bits() > 128) {
-            try s.bindWords(store.lhs, bound.layout_int, try s.infer(store.rhs, 0, null));
+            if (store.rhs == .undef and s.evaluation.depth == 0) {
+                const size: u32 = @intCast(indirectStride(bound));
+                const ptr = try s.stackSpace(.{ .size = size, .alignment = 8 });
+                try s.poison(ptr, try s.coerce(.{ .literal = size }, usize_type));
+                try s.locals.put(s.arena, store.lhs, .{ .integer_slot = .{ .ptr = ptr, .ty = bound.layout_int } });
+            } else try s.bindWords(store.lhs, bound.layout_int, try s.infer(store.rhs, 0, null));
             return null;
         }
         if (bound != .pointer) return bound;
@@ -31203,10 +31220,11 @@ fn shiftOperand(p: *const Program, ref: Inst.Ref) Inst.Ref {
 fn shiftWords(s: *Sema, ty: Int, src: ir.Ref, count: Operand, left: bool) !Local {
     const size: u32 = @intCast(indirectStride(.{ .layout_int = ty }));
     const signed = !left and ty.signedness() == .signed;
-    // Pad the incoming side by one full width. Moving the read window by
-    // whole words then leaves both the main and carry loads in bounds.
-    const padded = try s.stackSpace(.{ .size = size * 2, .alignment = 8 });
-    const start = if (left) size else 0;
+    // Saturation admits a full-width shift. Even then the read window
+    // needs one carry word beyond the whole words shifted out.
+    const padding: u32 = (@as(u32, ty.bits()) / 64 + 1) * 8;
+    const padded = try s.stackSpace(.{ .size = size + padding, .alignment = 8 });
+    const start = if (left) padding else 0;
     var fill = try s.add(try s.constant(0, usize_type));
     var offset: u32 = 0;
     while (offset < size) : (offset += 8) {
@@ -31218,11 +31236,11 @@ fn shiftWords(s: *Sema, ty: Int, src: ir.Ref, count: Operand, left: bool) !Local
         _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = padded, .offset = start + offset, .value = word } } });
     }
     offset = 0;
-    while (offset < size) : (offset += 8) {
-        _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = padded, .offset = size - start + offset, .value = fill } } });
+    while (offset < padding) : (offset += 8) {
+        _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = padded, .offset = (if (left) 0 else size) + offset, .value = fill } } });
     }
     const whole = try s.shiftWord(try s.coerce(count, usize_type), .right, .{ .literal = 6 });
-    const window = try s.offsetPtr(try s.fieldPtr(padded, if (left) size - 8 else 0), whole, 8, if (left) .sub else .add);
+    const window = try s.offsetPtr(try s.fieldPtr(padded, if (left) padding - 8 else 0), whole, 8, if (left) .sub else .add);
     const low: Operand = .typed(byte, try s.intCast(count, byte, false));
     const n = try s.binary(.bit_and, byte, low, .{ .literal = 63 });
     const complement = try s.binary(.xor, byte, n, .{ .literal = 63 });
@@ -31263,11 +31281,15 @@ fn inferShift(s: *Sema, i: Inst.Index, depth: u32) !Local {
     const left = tag != .shr and tag != .shr_exact;
     const exact = tag == .shl_exact or tag == .shr_exact;
     if (multiwordType(lhs)) |ty| {
-        if (tag == .shl_sat) return error.UnsupportedSignature;
-        const count: Operand = .typed(ty.shiftCount(), try s.shiftCount(ty, bin.rhs, depth + 1));
+        const sat = tag == .shl_sat;
+        const count: Operand = if (sat) blk: {
+            const raw = try s.saturatingCount(try s.infer(bin.rhs, depth + 1, null), ty.bits());
+            const width = try s.add(try s.constant(ty.bits(), usize_type));
+            break :blk .typed(usize_type, try s.chooseInt(.lt, raw, width, usize_type));
+        } else .typed(ty.shiftCount(), try s.shiftCount(ty, bin.rhs, depth + 1));
         if (lhs != .packed_words) if (s.knownInt(count)) |n| {
             const x = try s.comptimeInteger(lhs);
-            const result = if (left) try x.shiftLeftFixed(s.arena, ty, @intCast(n)) else try x.shiftRight(s.arena, n);
+            const result = if (left) try x.shiftLeftFixed(s.arena, ty, @intCast(n), sat) else try x.shiftRight(s.arena, n);
             if (exact) {
                 const restored = if (left) try result.shiftRight(s.arena, n) else try result.shiftLeft(s.arena, n);
                 if (restored.order(x) != .eq) return error.Overflow;
@@ -31275,11 +31297,27 @@ fn inferShift(s: *Sema, i: Inst.Index, depth: u32) !Local {
             return s.integerResult(.{ .layout_int = ty }, null, result);
         };
         const src = try s.wordPointer(.{ .integer = ty }, lhs);
+        if (sat) {
+            var flag: ir.Ref = undefined;
+            const result = try s.checkedShiftWords(ty, src, count, true, &flag);
+            const dst = result.packed_words.ptr;
+            const mask = try s.nonzeroMask(try s.coerce(.typed(byte, flag), usize_type));
+            const last = (ty.bits() - 1) / 64;
+            const low, const high = try s.saturationLimits(ty, try s.wordAt(src, last), false);
+            for (0..last + 1) |index| {
+                const word = try s.selectWord(mask, if (index == last) high else low, try s.wordAt(dst, index));
+                try s.storeWord(dst, ty, index, word);
+            }
+            return result;
+        }
         if (exact) return s.checkedShiftWords(ty, src, count, left, null);
         return s.shiftWords(ty, src, count, left);
     }
     if (lhs == .wide) {
-        if (tag == .shl_sat) return .{ .wide = try s.wideShiftSat(lhs.wide, try s.infer(bin.rhs, depth + 1, null)) };
+        if (tag == .shl_sat) {
+            const count = try s.saturatingCount(try s.infer(bin.rhs, depth + 1, null), 128);
+            return .{ .wide = try s.checkedShiftLeft(lhs.wide, count, null) };
+        }
         const count = try s.shiftCount(lhs.wide.ty, bin.rhs, depth + 1);
         const result = if (left) try s.wideShiftLeft(lhs.wide, count) else try s.wideShiftRight(lhs.wide, count);
         if (exact) {
@@ -31304,13 +31342,10 @@ fn inferShift(s: *Sema, i: Inst.Index, depth: u32) !Local {
 
 fn typedShift(s: *Sema, tag: Inst.Tag, lhs: Typed, count_ref: Inst.Ref, depth: u32) !Operand {
     const ty = lhs.ty;
-    const count = if (tag == .shl_sat) count: {
-        // <<| takes any unsigned runtime count, without a result type for @intCast.
-        const rhs = try s.expression(count_ref, depth + 1, null);
-        if (s.knownInt(rhs)) |n| break :count try s.add(try s.constant(@min(n, ty.bits()), byte));
-        if (rhs.value.ty.signedness() == .signed) return error.TypeMismatch;
-        break :count rhs.value.ref;
-    } else try s.shiftCount(ty, count_ref, depth + 1);
+    const count = if (tag == .shl_sat)
+        try s.saturatingCount(try s.infer(count_ref, depth + 1, null), ty.bits())
+    else
+        try s.shiftCount(ty, count_ref, depth + 1);
     if (ty == Program.zero_bit) return .{ .value = lhs };
     return s.shiftRefs(tag, lhs, count);
 }
