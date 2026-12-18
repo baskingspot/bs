@@ -64,6 +64,51 @@ test "an incomplete pointer stores a selected tagged union field" {
     try testing.expectEqual(29, try mem.load(ptr, 8));
 }
 
+test "tagged union field orelse tries recovery only on absence" {
+    const source =
+        \\const Mode = union(enum) {
+        \\    off, on, unavailable: Payload,
+        \\    const Payload = if (@import("builtin").os.tag == .linux) noreturn else u64;
+        \\    fn detect(p: *State) error{Failed}!Mode {
+        \\        p.calls += 1;
+        \\        if (p.calls > 1) return error.Failed;
+        \\        return .on;
+        \\    }
+        \\};
+        \\const State = struct { pad: i96, mode: Mode, calls: u8 };
+        \\fn edit(p: *State, m: ?Mode) error{Failed}!void {
+        \\    p.mode = m orelse try .detect(p);
+        \\}
+        \\const Ops = struct { f: *const fn (*State, ?Mode) error{Failed}!void };
+        \\export fn start() u8 { const o = Ops{ .f = edit }; _ = o; return 0; }
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(source, "start");
+    const Mode = union(enum) { off, on, unavailable: noreturn };
+    const State = struct { pad: i96, mode: Mode, calls: u8 };
+    var cells: [128]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "root.zig:edit", &mem);
+    const ptr = try mem.alloc(@sizeOf(State), @alignOf(State));
+    const mode = ptr + @offsetOf(State, "mode");
+    const calls = ptr + @offsetOf(State, "calls");
+    const supplied = try mem.alloc(@sizeOf(Mode), @alignOf(Mode));
+    try mem.store(supplied, 1, 0);
+    try mem.store(calls, 1, 0);
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    try testing.expectEqual(0, try graph.execute(&.{ ptr, 0 }, &frames, &scratch, .{ .blocks = 32 }, &mem));
+    try testing.expectEqual(1, try mem.load(mode, 1));
+    try testing.expectEqual(1, try mem.load(calls, 1));
+    try testing.expectEqual(0, try graph.execute(&.{ ptr, supplied }, &frames, &scratch, .{ .blocks = 32 }, &mem));
+    try testing.expectEqual(0, try mem.load(mode, 1));
+    try testing.expectEqual(1, try mem.load(calls, 1));
+    try testing.expectEqual(1, try graph.execute(&.{ ptr, 0 }, &frames, &scratch, .{ .blocks = 32 }, &mem));
+    try testing.expectEqual(0, try mem.load(mode, 1));
+    try testing.expectEqual(2, try mem.load(calls, 1));
+}
+
 test "type queries on an aligned array do not read undefined slice bounds" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

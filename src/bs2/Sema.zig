@@ -10143,6 +10143,10 @@ const NamedParams = struct {
         sema: *Sema,
         file: *const Files.File,
 
+        pub fn siblingPayload(v: Variants, owner: Inst.Index, ref: Inst.Ref) !Inst.Ref {
+            return v.sema.unionPayloadType(v.file, owner, ref);
+        }
+
         pub fn variantEnum(v: Variants, arena: Allocator, ref: Inst.Ref) anyerror!Program.Record.FieldType {
             var fields: [names.max_fields][]const u8 = undefined;
             const path = try names.read(&v.file.program.zir, ref, null, &fields);
@@ -22159,7 +22163,7 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
         return false;
     }
     const i = operand.toIndex() orelse return error.TypeMismatch;
-    if (s.locals.contains(operand) or p.tag(i) == .field_ptr_load) {
+    if (s.locals.contains(operand) or p.tag(i) == .field_ptr_load or p.tag(i) == .block) {
         const value = try s.infer(operand, depth + 1, null);
         if (value != .tagged_field or !value.tagged_field.ty.sameType(tagged)) return error.TypeMismatch;
         const src = value.tagged_field;
@@ -35979,15 +35983,22 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 e.* = try s.factoryScope(s.file, factory.*);
                 scope = .{ .factory = e };
             } else {
-                // `var x: Make(T) = .init(...)` names the factory already bound
-                // by the allocation. Don't evaluate the type expression twice.
                 const elem = field.lhs.toIndex() orelse return error.UnsupportedExpression;
                 if (p.tag(elem) != .elem_type) return error.UnsupportedExpression;
                 const alloc = (try s.resultLocationPtr(elem)).toIndex() orelse return error.UnsupportedExpression;
-                if (p.tag(alloc) != .alloc_mut and p.tag(alloc) != .alloc) return error.UnsupportedExpression;
-                const owner = s.locals.get(try p.typeOperand(p.data(alloc).un_node.operand)) orelse return error.UnsupportedExpression;
-                if (owner != .factory) return error.TypeMismatch;
-                scope = .{ .factory = owner.factory };
+                if (p.tag(alloc) == .field_ptr) {
+                    const dest = try s.fieldTarget(alloc.toRef(), false) orelse return error.UnsupportedExpression;
+                    if (dest.ty != .tagged or dest.ty.tagged.captured) return error.UnsupportedExpression;
+                    const ty = dest.ty.tagged;
+                    scope = .{ .file_namespace = .init(s.files.by_path.getIndex(ty.file).?, ty.inst, ty.name) };
+                } else {
+                    // `var x: Make(T) = .init(...)` names the factory already bound
+                    // by the allocation. Don't evaluate the type expression twice.
+                    if (p.tag(alloc) != .alloc_mut and p.tag(alloc) != .alloc) return error.UnsupportedExpression;
+                    const owner = s.locals.get(try p.typeOperand(p.data(alloc).un_node.operand)) orelse return error.UnsupportedExpression;
+                    if (owner != .factory) return error.TypeMismatch;
+                    scope = .{ .factory = owner.factory };
+                }
             }
         } else target = try names.read(&p.zir, ref, null, &fields);
     }
@@ -42945,6 +42956,18 @@ fn joinValues(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: Inst.Ref, else
         std.mem.swap(Inst.Ref, &then_ref, &else_ref);
     }
     var arm_value = try s.conditionalOperand(then_ref, depth + 1, arg_type, slice);
+    if (arm_value == .union_slot) {
+        const slot = arm_value.union_slot;
+        const yes = try s.endArm(slot.ptr);
+        try s.beginElse(split);
+        const other = try s.conditionalOperand(else_ref, depth + 1, null, null);
+        if (other != .tagged_field) return error.TypeMismatch;
+        const field = other.tagged_field;
+        if (!field.ty.declaredBy(slot.ty.file.path, slot.ty.owner)) return error.TypeMismatch;
+        if (field.ty.has_slice or !std.meta.eql(field.ty.layout, slot.storage.layout)) return error.UnsupportedUnionLayout;
+        const no = try s.endArm(try s.fieldPtr(field.ptr, field.offset));
+        return s.snapshotVariant(try s.merge(split, yes, no, .qword), 0, field.ty, false);
+    }
     if (arm_value == .void_value) {
         // Keep the control flow for effects, using the branch operand as
         // the IR join value just as for a pair of memory stores.

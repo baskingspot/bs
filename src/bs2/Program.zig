@@ -727,6 +727,10 @@ pub fn declaredVariants(p: *const Program, arena: Allocator, name: []const u8, i
         if (external) _ = try intType(field.payload);
         variant.* = .{ .name = field.name, .ty = field.payload };
         if (@TypeOf(resolver) != @TypeOf(null) and field.payload.toIndex() != null and try pointer.decode(&p.zir, field.payload) == null) {
+            if (p.tag(field.payload.toIndex().?) == .decl_val and try names.findMember(&p.zir, .file, p.zir.typeDecls(inst), try p.declName(field.payload)) != null) {
+                variant.ty = try resolver.siblingPayload(inst, field.payload);
+                continue;
+            }
             const resolved = try arena.create(Record.FieldType);
             resolved.* = try resolver.variantEnum(arena, field.payload);
             variant.resolved = resolved;
