@@ -102,7 +102,7 @@ const Outcomes = std.EnumArray(Outcome, usize);
 const DependencySyntax = struct {
     entries: [32]Session.Syntax = undefined,
     len: usize = 0,
-    remaining: usize = 2 * 1024 * 1024,
+    remaining: usize = 4 * 1024 * 1024,
 
     fn deinit(cache: *DependencySyntax, gpa: Allocator) void {
         for (cache.entries[0..cache.len]) |*entry| {
