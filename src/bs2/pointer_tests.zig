@@ -2026,18 +2026,21 @@ test "generic qualified pointers follow the declaring alias and borrow the argum
 
 test "a cast record projects a layout-only method receiver and reads the same storage" {
     const head =
+        \\const Failure = error{Busy};
         \\const Child = struct {
         \\    stamp: i96,
         \\    count: u64,
+        \\    err: ?Failure = null,
         \\    fn bump(self: *Child) void { self.count += 3; }
         \\};
         \\const Outer = struct { pad: i96, child: Child };
         \\fn edit(ctx: *anyopaque) u64 {
         \\    const p: *
     ;
+    const cast = "Outer = @ptrCast(@alignCast(ctx));";
+    const clear = "p.child.err = null;";
+    const bump = "p.child.bump();";
     const tail =
-        \\Outer = @ptrCast(@alignCast(ctx));
-        \\    p.child.bump();
         \\    return p.child.count;
         \\}
         \\const Ops = struct { f: *const fn (*anyopaque) u64 };
@@ -2045,22 +2048,26 @@ test "a cast record projects a layout-only method receiver and reads the same st
     ;
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    try s.begin(head ++ tail, "start");
-    const Child = struct { stamp: i96, count: u64 };
+    try s.begin(head ++ cast ++ clear ++ bump ++ tail, "start");
+    const Child = struct { stamp: i96, count: u64, err: ?error{Busy} };
     const Outer = struct { pad: i96, child: Child };
     var cells: [128]memory.Cell = undefined;
     var mem = memory.Memory.init(&cells);
     const graph = try tests.prepareGraph(&s, "root.zig:edit", &mem);
     const ptr = try mem.alloc(@sizeOf(Outer), @alignOf(Outer));
     const slot = ptr + @offsetOf(Outer, "child") + @offsetOf(Child, "count");
+    const err_slot = ptr + @offsetOf(Outer, "child") + @offsetOf(Child, "err");
+    try mem.store(err_slot, 2, 1);
     try mem.store(slot, 8, 19);
     var frames: [4]ir.Frame = undefined;
     var scratch: [64]u64 = undefined;
     try testing.expectEqual(22, try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 16 }, &mem));
     try testing.expectEqual(22, try mem.load(slot, 8));
+    try testing.expectEqual(0, try mem.load(err_slot, 2));
     try s.generate();
     testing.allocator.free(try s.finish());
-    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ cast ++ bump ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ cast ++ clear ++ tail, "start"));
 }
 
 test "an embedded record keeps its enclosing namespace when borrowed" {

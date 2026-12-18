@@ -25880,6 +25880,18 @@ fn factoryFieldAddress(s: *Sema, record: *const Program.Record, index: usize, rh
     return s.recordAddress(rhs, elem, ptr.passing == .writable, false, null, 0);
 }
 
+fn targetFieldType(s: *Sema, owner: *const Program.Record, index: usize, intermediate: bool) !Program.Record.FieldType {
+    const ty = owner.fields[index].ty;
+    if (!intermediate or ty != .layout_only) return s.fieldValueType(owner, ty);
+
+    // Project existing storage without evaluating defaults or rebinding the writer.
+    const field = try PointerLayout.recordMember(s, owner, index);
+    if (field.underaligned) return error.TypeMismatch;
+    if (field.nested) |ns| return .{ .record = try PointerLayout.valueRecord(s, ns, null) orelse return error.TypeMismatch };
+    if (field.value == .record) return field.value;
+    return .{ .record = field.factory orelse return error.TypeMismatch };
+}
+
 fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Inst.Ref, ptr: ir.Ref, offset: u32, record: ?*const Program.Record, ty: Program.Record.FieldType, pointer_only: bool = false, enumeration: ?*const Enum = null, direct_index: ?usize = null } {
     const p = &s.file.program;
     const i = ref.toIndex() orelse return null;
@@ -25930,13 +25942,14 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Ins
         }
         if (target.ty != .record) return error.TypeMismatch;
         const ty = target.ty.record;
-        const f = ty.fields[try ty.fieldIndex(name)];
+        const index = try ty.fieldIndex(name);
+        const f = ty.fields[index];
         if (f.fixed) return error.UnsupportedBody;
         const root = s.locals.get(target.base).?;
         if (root != .record and f.ty != .scalar and f.ty != .many) {
             if (root != .incomplete_pointer or (f.ty != .slice and f.ty != .record)) return error.UnsupportedUnionType;
         }
-        return .{ .base = target.base, .ptr = target.ptr, .offset = target.offset + f.offset, .record = ty, .ty = try s.fieldValueType(ty, f.ty) };
+        return .{ .base = target.base, .ptr = target.ptr, .offset = target.offset + f.offset, .record = ty, .ty = try s.targetFieldType(ty, index, intermediate) };
     };
     if (obj == .union_slot or obj == .union_value) {
         const slot = if (obj == .union_slot) obj.union_slot else try obj.union_value.fieldAddress(name) orelse return error.TypeMismatch;
@@ -25976,7 +25989,7 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Ins
     if (f.fixed) return error.UnsupportedBody;
     // Loading a pointer to reach its pointee does not write the containing record.
     if (!r.writable(base) and !(intermediate and f.ty == .record_pointer)) return error.TypeMismatch;
-    return .{ .base = base, .ptr = r.ptr, .offset = f.offset, .record = r.ty, .ty = try s.fieldValueType(r.ty, f.ty), .direct_index = index };
+    return .{ .base = base, .ptr = r.ptr, .offset = f.offset, .record = r.ty, .ty = try s.targetFieldType(r.ty, index, intermediate), .direct_index = index };
 }
 
 fn assignRecordElement(s: *Sema, inst: Inst.Index, components: *aggregate.Stores) !void {
