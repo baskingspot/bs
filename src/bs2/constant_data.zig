@@ -86,7 +86,8 @@ test "constant data matches little-endian fields, row stride and zero padding wi
     };
     for (cases) |case| {
         const array = (try p.constantArray(p.decls.get(case[0]).?)).?;
-        const data = try encode(a, a, &p, case[0], array);
+        const ty = try p.arrayType(array.ty);
+        const data = try encode(a, a, &p, case[0], .{ .elem = ty.elem, .operands = array.operands });
         try testing.expectEqual(case[1], data.alignment);
         try testing.expectEqualSlices(u8, case[2], data.bytes);
     }

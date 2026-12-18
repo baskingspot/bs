@@ -1,0 +1,141 @@
+const std = @import("std");
+const testing = std.testing;
+const gpa = testing.allocator;
+
+const memory = @import("memory");
+
+const Session = @import("Session.zig");
+const tests = @import("tests.zig");
+
+test "memset snapshots an aliased fill and updates existing views at runtime and comptime" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn check() u8 {
+        \\    var a: [5]i16 = undefined;
+        \\    const view = a[1..];
+        \\    @memset(&a, -513);
+        \\    @memset(view[0..3], a[1] + 1000);
+        \\    if (a[0] != -513) return 1;
+        \\    if (view[0] != 487) return 2;
+        \\    if (a[2] != 487) return 3;
+        \\    if (view[2] != 487) return 4;
+        \\    if (a[4] != -513) return 5;
+        \\    return 42;
+        \\}
+    ;
+    inline for (.{ "", "comptime " }) |mode| {
+        const image = try s.compile(source ++ "export fn main() u8 { return " ++ mode ++ "check(); }", "main");
+        defer gpa.free(image);
+        if (tests.native) try tests.execute(image, .{ .exited = 42 });
+    }
+}
+
+test "computed array lengths preserve independent writers through initialization, views and empty captures" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\const N: usize = 1 + 2;
+        \\export fn main() u8 {
+        \\    var a: [N]u8 = .{ 1, 2, 3 };
+        \\    var b = [N]u8{ 10, 20, 30 };
+        \\    var empty: [N - 3]u8 = .{};
+        \\    comptime { @memset(&empty, 123); }
+        \\    @memset(&empty, 255);
+        \\    const tail = a[1..];
+        \\    @memset(tail, b[1]);
+        \\    b[0] = tail[1];
+        \\    @memset(b[1..], a[0]);
+        \\    a[0] = b[2];
+        \\    return a[0] + a[1] + b[0] + b[1];
+        \\}
+    , "main");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const f = (try s.next(arena.allocator())).?.input;
+    const scratch = try arena.allocator().alloc(u64, f.values.len);
+    var cells: [7]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    try testing.expectEqual(42, try f.executeMemory(&.{}, &.{}, scratch, 16, &mem, &.{}));
+    const expected = [_]?u8{ 1, 20, 20, 20, 1, 1, null };
+    for (cells, expected) |cell, byte| try testing.expectEqual(byte, cell.value);
+}
+
+test "memset evaluates endpoints and fill once in order and writes only selected bytes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\extern fn endpoint(id: u8) usize;
+        \\extern fn fill() u16;
+        \\export fn main() u8 {
+        \\    var a: [4]u16 = undefined;
+        \\    @memset(a[endpoint(1)..endpoint(2)], fill());
+        \\    return 0;
+        \\}
+    , "main");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const f = (try s.next(arena.allocator())).?.input;
+    const scratch = try arena.allocator().alloc(u64, f.values.len);
+    const endpoints = [_]u64{ 0, 1, 2, 3, 4, 5, 1 << 32 };
+    for (endpoints) |lo| for (endpoints) |hi| {
+        var cells: [8]memory.Cell = undefined;
+        var mem = memory.Memory.init(&cells);
+        const result = f.executeMemory(&.{}, &.{
+            .{ .arguments = &.{1}, .result = lo },
+            .{ .arguments = &.{2}, .result = hi },
+            .{ .arguments = &.{}, .result = 0x1234 },
+        }, scratch, 16, &mem, &.{});
+        if (lo <= hi and hi <= 4) {
+            try testing.expectEqual(0, try result);
+        } else try testing.expectError(error.OutOfBounds, result);
+        try testing.expectEqual(8, mem.used);
+        for (cells, 0..) |cell, i| {
+            const selected = lo <= i / 2 and i / 2 < hi and hi <= 4;
+            const expected: ?u8 = if (!selected) null else if (i % 2 == 0) 0x34 else 0x12;
+            try testing.expectEqual(expected, cell.value);
+        }
+    };
+}
+
+test "memset initializes a local in an explicit comptime block" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compile(
+        \\export fn main() u8 {
+        \\    comptime {
+        \\        var a: [4]u16 = undefined;
+        \\        @memset(&a, 3);
+        \\        @memset(a[1..3], 8);
+        \\        if (a[1] != 8) unreachable;
+        \\        if (a[3] != 3) unreachable;
+        \\    }
+        \\    return 0;
+        \\}
+    , "main");
+    defer gpa.free(image);
+}
+
+test "memset keeps IR and replay scratch independent of the element count" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    inline for (.{ "1", "1000000" }) |n| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        try s.begin("export fn main() u8 { var a: [" ++ n ++ "]u64 = undefined; @memset(&a, 7); return 0; }", "main");
+        const f = (try s.next(arena.allocator())).?.input;
+        try testing.expect(f.values.len <= 16);
+        try testing.expect(f.blocks.len <= 4);
+        try testing.expect(f.arguments.len <= 2);
+    }
+}
+
+test "memset rejects immutable views, invalid ranges and overflowing fills" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "export fn main() u8 { var a: [3]u8 = undefined; ";
+    try testing.expectError(error.UnsupportedBody, s.begin("export fn main() u8 { const a = [_]u8{1}; @memset(a[0..], 2); return a[0]; }", "main"));
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "const b = a[1..]; @memset(&b, 2); return 0; }", "main"));
+    try testing.expectError(error.IndexOutOfBounds, s.begin(prefix ++ "@memset(a[1..4], 1); return 0; }", "main"));
+    try testing.expectError(error.OutOfRange, s.begin(prefix ++ "@memset(&a, 256); return 0; }", "main"));
+}

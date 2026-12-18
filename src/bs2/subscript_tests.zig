@@ -210,6 +210,94 @@ test "loop stores see preceding iterations without carrying array contents as sc
     , .{ .exited = 25 });
 }
 
+test "offset counters advance independently of element loads and discarded captures" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\fn score(xs: []const u8, start: usize) usize {
+        \\    var sum: usize = 0;
+        \\    for (xs, start..) |x, i| {
+        \\        if (x == 8) continue;
+        \\        sum += i + x;
+        \\        if (x == 5) break;
+        \\    }
+        \\    var row: usize = 0;
+        \\    var col: usize = 0;
+        \\    while (row < xs.len) : (row += 1) {
+        \\        col = 0;
+        \\        while (col <= row) : (col += 1) sum += 1;
+        \\    }
+        \\    for (xs, sum..) |_, i| sum += i;
+        \\    return sum;
+        \\}
+        \\export fn main() u8 {
+        \\    const a = [_]u8{ 3, 8, 5, 90 };
+        \\    var n: usize = 0;
+        \\    for (a, 1..) |x, i| n += x * i;
+        \\    for (a, 0..) |_, i| {
+        \\        if (i == 1) continue;
+        \\        n += i;
+        \\        if (i == 2) break;
+        \\    }
+        \\    for (a) |_| n += 1;
+        \\    for (2..5) |_| n += 1;
+        \\    return @intCast(score(&a, 7) + n - 400);
+        \\}
+    , "main");
+    var worker = std.heap.ArenaAllocator.init(gpa);
+    defer worker.deinit();
+    var checked = false;
+    while (try s.next(worker.allocator())) |job| {
+        if (std.mem.eql(u8, s.state.building.units.keys()[job.ticket.index], "root.zig:score")) {
+            const scratch = try worker.allocator().alloc(u64, job.input.values.len);
+            const items = [_]u8{ 3, 8, 5, 90 };
+            var cells: [16]memory.Cell = undefined;
+            for (0..items.len + 1) |len| for (0..12) |start| {
+                var mem = memory.Memory.init(&cells);
+                const ptr = try mem.input(&items, 1);
+                var expected = len * (len + 1) / 2;
+                for (items[0..len], 0..) |x, pos| {
+                    if (x != 8) expected += start + pos + x;
+                    if (x == 5) break;
+                }
+                // The final counter snapshots the sum before it changes.
+                const offset = expected;
+                for (0..len) |pos| expected += offset + pos;
+                try testing.expectEqual(expected, try job.input.executeMemory(&.{ ptr, len, start }, &.{}, scratch, 256, &mem, &.{}));
+            };
+            checked = true;
+        }
+        try testing.expect(try s.accept(try job.run()));
+    }
+    try testing.expect(checked);
+    const image = try s.finish();
+    defer gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 179 });
+}
+
+test "known empty iterables skip unsupported statements" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try run(&s,
+        \\export fn main() u8 {
+        \\    const a = [_]u8{};
+        \\    const b: []const u8 = &.{};
+        \\    for (b) |x| { _ = x; @compileError("loop reached"); }
+        \\    for (a) |x| { _ = x; @compileError("loop reached"); }
+        \\    for (a[0..], 2..) |_, i| { _ = i; @compileError("loop reached"); }
+        \\    for (2..2) |_| @compileError("loop reached");
+        \\    return 42;
+        \\}
+    , .{ .exited = 42 });
+    try testing.expectError(error.UnsupportedBody, s.compile(
+        \\fn probe(xs: []const u8) u8 {
+        \\    for (xs) |x| { _ = x; @compileError("loop reached"); }
+        \\    return 42;
+        \\}
+        \\export fn main() u8 { return probe(&.{}); }
+    , "main"));
+}
+
 test "element stores enforce bounds, integer range and ownership" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -378,7 +378,7 @@ pub fn constantString(p: *const Program, decl: Decl) !?[]const u8 {
     return p.data(body[0]).str.get(p.zir);
 }
 
-pub fn constantArray(p: *const Program, decl: Decl) !?Array {
+pub fn constantArray(p: *const Program, decl: Decl) !?aggregate.ArrayInit {
     if (decl.kind != .@"const") return null;
     const i = (try p.result(decl.value_body orelse return null)).toIndex() orelse return null;
     switch (p.tag(i)) {
@@ -386,14 +386,10 @@ pub fn constantArray(p: *const Program, decl: Decl) !?Array {
         else => return null,
     }
     const array = try p.arrayInit(i);
-    if (decl.type_body) |body| {
-        const declared = try p.arrayElement(try p.result(body), array.operands.len);
-        if (!std.meta.eql(declared, array.elem)) return error.TypeMismatch;
-    }
     return array;
 }
 
-pub fn arrayInit(p: *const Program, i: Inst.Index) !Array {
+pub fn arrayInit(p: *const Program, i: Inst.Index) !aggregate.ArrayInit {
     const array: aggregate.ArrayInit = switch (p.tag(i)) {
         .struct_init_empty, .struct_init_empty_result => .{ .ty = p.data(i).un_node.operand, .operands = &.{} },
         else => try aggregate.arrayInit(&p.zir, i),
@@ -401,15 +397,14 @@ pub fn arrayInit(p: *const Program, i: Inst.Index) !Array {
     // A contextual .{ ... } points back to its declaration for the type.
     const ref = array.ty.toIndex() orelse return error.UnsupportedExpression;
     const ty = if (p.tag(ref) == .declaration) try p.result(p.zir.getDeclaration(ref).type_body orelse return error.UnsupportedExpression) else array.ty;
-    return .{ .elem = try p.arrayElement(ty, array.operands.len), .operands = array.operands };
+    return .{ .ty = ty, .operands = array.operands };
 }
 
-pub fn arrayElement(p: *const Program, ref: Inst.Ref, len: usize) !Element {
+pub fn arrayType(p: *const Program, ref: Inst.Ref) !struct { len: Inst.Ref, elem: Element } {
     const t = ref.toIndex() orelse return error.UnsupportedExpression;
     if (p.tag(t) != .array_type) return error.UnsupportedExpression;
-    const ty = p.zir.extraData(Inst.Bin, p.data(t).pl_node.payload_index).data;
-    if (try p.integer(ty.lhs) != len) return error.ArrayLengthMismatch;
-    return p.element(ty.rhs);
+    const ty = p.storeOperands(t);
+    return .{ .len = ty.lhs, .elem = try p.element(ty.rhs) };
 }
 
 pub fn recordFields(p: *const Program, elem: Element, operand: Inst.Ref, fields: []aggregate.InitField) ![]const aggregate.InitField {
@@ -918,7 +913,23 @@ pub fn ifBlock(p: *const Program, block: Inst.Index) !IfStatement {
     return .{ .condition = cond.condition, .action = action };
 }
 
-pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, produces_value: bool) !struct { condition_ref: Inst.Ref, parts: [2][]const Inst.Index, continue_block: Inst.Index, ends_break: bool, fallback: ?Inst.Ref } {
+pub fn nestedLoop(p: *const Program, inst: Inst.Index) ?Inst.Index {
+    if (p.tag(inst) != .ensure_result_used) return null;
+    const operand = p.data(inst).un_node.operand.toIndex() orelse return null;
+    return if (p.tag(operand) == .loop) operand else null;
+}
+
+pub const LoopUpdates = struct {
+    block: Inst.Index,
+    continue_block: Inst.Index,
+    parts: [2][]const Inst.Index,
+    ends_break: bool,
+    condition_ref: Inst.Ref,
+    produces_value: bool,
+    fallback: ?Inst.Ref,
+};
+
+pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, baseline: Ast.Node.Index, produces_value: bool) !LoopUpdates {
     const loop = p.tree.fullWhile(stmt) orelse return error.UnsupportedBody;
     if (loop.inline_token != null or loop.label_token != null or loop.payload_token != null) return error.UnsupportedBody;
     var buf: [2]Ast.Node.Index = undefined;
@@ -946,9 +957,9 @@ pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, produ
     const last = parts[0][parts[0].len - 1];
     const target = if (ends_break and produces_value) try p.breakTarget(last) else try p.voidTarget(last);
     if (target != (if (ends_break) i else cond.yes[0])) return error.UnsupportedBody;
-    try iteration.validateStatements(p.tree, p.zir, parts[0], stmts[0 .. stmts.len - @intFromBool(terminal)], true);
-    try iteration.validateStatements(p.tree, p.zir, parts[1], if (cont) |step| &.{step} else &.{}, false);
-    return .{ .condition_ref = cond.condition, .parts = parts, .continue_block = cond.yes[0], .ends_break = ends_break, .fallback = fallback };
+    try iteration.validateStatements(p.tree, p.zir, parts[0], stmts[0 .. stmts.len - @intFromBool(terminal)], .{ .while_body = baseline });
+    try iteration.validateStatements(p.tree, p.zir, parts[1], if (cont) |step| &.{step} else &.{}, .step);
+    return .{ .block = i, .condition_ref = cond.condition, .parts = parts, .continue_block = cond.yes[0], .ends_break = ends_break, .produces_value = produces_value, .fallback = fallback };
 }
 
 pub fn conditional(p: *const Program, i: Inst.Index) !struct { condition: Inst.Ref, yes: []const Inst.Index, no: []const Inst.Index } {

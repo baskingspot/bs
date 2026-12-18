@@ -19,6 +19,8 @@ pub const native = builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;
 test {
     _ = @import("conditional_assignment_tests.zig");
     _ = @import("global_tests.zig");
+    _ = @import("memcpy_tests.zig");
+    _ = @import("memset_tests.zig");
     _ = @import("pointer_tests.zig");
     _ = @import("subscript_tests.zig");
     _ = @import("string_tests.zig");
@@ -179,6 +181,48 @@ test "one read-only array feeds indexing, iteration and slices across revisions"
         try compareFresh(s.gpa, case[0], "main", image);
         if (native) try execute(image, .{ .exited = case[1] });
     }
+}
+
+test "array lengths follow scalar edits and recover without replacing committed data" {
+    const three = "const N: usize = 3;";
+    const four = "const N: usize = 4;";
+    const global = "const xs: [N]u8 = .{1, 2, 3}; export fn main() u8 { return xs[2]; }";
+    const local = "export fn main() u8 { const xs: [N]u8 = .{1, 2, 3}; return xs[2]; }";
+    const explicit = "export fn main() u8 { const xs = [N]u8{1, 2, 3}; return xs[2]; }";
+    const layout = "const bytes = @sizeOf([N]u8); export fn main() u8 { const n = bytes; const xs: [n]u8 = .{1, 2, 3}; return xs[2]; }";
+    inline for (.{ global, local, explicit, layout }) |body| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        const original = try s.compile(three ++ body, "main");
+        defer gpa.free(original);
+        try testing.expectError(error.ArrayLengthMismatch, s.compile(four ++ body, "main"));
+        const recovered = try s.compile("const N: usize = 1 + 2;" ++ body, "main");
+        defer gpa.free(recovered);
+        try testing.expectEqualSlices(u8, original, recovered);
+        try testing.expectEqual(1, s.committed.?.reused);
+    }
+}
+
+test "a resized local array rebuilds only its consumer" {
+    const body =
+        \\fn size() usize {
+        \\    var xs: [N]u8 = undefined;
+        \\    xs[2] = 1;
+        \\    return xs.len;
+        \\}
+        \\export fn main() usize { return size(); }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const first = try s.compile("const N = 3;" ++ body, "main");
+    defer gpa.free(first);
+    try testing.expectError(error.IndexOutOfBounds, s.compile("const N = 2;" ++ body, "main"));
+    const edit = "const N = 5;" ++ body;
+    const resized = try s.compile(edit, "main");
+    defer gpa.free(resized);
+    try testing.expect(!std.mem.eql(u8, first, resized));
+    try testing.expectEqual(1, s.committed.?.reused);
+    try compareFresh(gpa, edit, "main", resized);
 }
 
 test "an invalid scalar edit cannot replace committed data and empty arrays remain borrowable" {
@@ -1963,6 +2007,93 @@ test "indexed slices advance past skipped elements and array breaks bypass the s
     , "answer");
     defer gpa.free(image);
     if (native) try execute(image, .{ .exited = 19 });
+}
+
+test "nested while carries inner writes through outer steps and keeps exits local" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\export fn score(rows: u8, cols: u8) u16 {
+        \\    var i: u8 = 0;
+        \\    var j: u8 = 0;
+        \\    var total: u16 = 0;
+        \\    var hits: u16 = 0;
+        \\    while (i < rows) : (i += 1) {
+        \\        j = 0;
+        \\        total += 1;
+        \\        while (j < cols) : (j += 1) {
+        \\            hits += 1;
+        \\            if (j == 1) continue;
+        \\            total += i + j;
+        \\            if (j == 3) break;
+        \\            total += 7;
+        \\        }
+        \\        if (i == 1) continue;
+        \\        total += j;
+        \\        if (i == 3) break;
+        \\    }
+        \\    return total + 11 * hits + i;
+        \\}
+        \\export fn answer() u8 { return @intCast(score(5, 5) - 100); }
+    , "answer");
+    const replay = try s.state.building.units.get("score").?.state.ready.prepareReplay();
+    var scratch: [96]u64 = undefined;
+    // Count visited cells separately from completed steps. Column one
+    // contributes only a hit; column three contributes no trailing seven.
+    for (0..6) |rows| for (0..6) |cols| {
+        const height: usize = @min(rows, 4);
+        const width: usize = @min(cols, 4);
+        var expected: usize = height * (1 + 11 * width) + @min(rows, 3);
+        for (0..height) |row| {
+            if (width >= 1) expected += row + 7;
+            if (width >= 3) expected += row + 9;
+            if (width == 4) expected += row + 3;
+            if (row != 1) expected += @min(cols, 3);
+        }
+        errdefer print("rows={d} cols={d}\n", .{ rows, cols });
+        try testing.expectEqual(expected, try replay.execute(&.{ rows, cols }, &.{}, &scratch, 256));
+    };
+    try s.generate();
+    const image = try s.finish();
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .exited = 186 });
+}
+
+test "inner terminal transfers can supply the outer loop's only update" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compile(
+        \\export fn answer() u8 {
+        \\    var i: u8 = 0;
+        \\    while (i < 4) {
+        \\        while (i < 4) : (i += 100) { i += 1; break; }
+        \\    }
+        \\    while (i < 42) {
+        \\        while (i < 42) : (i += 1) { continue; }
+        \\    }
+        \\    return i;
+        \\}
+    , "answer");
+    defer gpa.free(image);
+    if (native) try execute(image, .{ .exited = 42 });
+    try testing.expectError(error.UnsupportedBody, s.compile(
+        \\export fn answer() u8 {
+        \\    var i: u8 = 0;
+        \\    while (i < 4) : (i += 1) {
+        \\        inner: while (i < 3) { i += 1; break :inner; }
+        \\    }
+        \\    return i;
+        \\}
+    , "answer"));
+    try testing.expectError(error.UnsupportedBody, s.compile(
+        \\export fn answer() u8 {
+        \\    var i: u8 = 0;
+        \\    while (i < 4) : (while (i < 4) { i += 1; }) {
+        \\        i += 1;
+        \\    }
+        \\    return i;
+        \\}
+    , "answer"));
 }
 
 test "while control transfers the current locals and runs only the selected calls" {

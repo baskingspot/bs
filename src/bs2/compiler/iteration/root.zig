@@ -12,15 +12,17 @@ const Zir = frontend.Zir;
 const Inst = Zir.Inst;
 
 pub const Loop = struct {
-    /// For a bounded range the iterable is the start, and element binds
-    /// the (possibly offset) counter rather than an element load.
+    /// For a bounded range the iterable is the start. Both forms bind
+    /// the counter through index, independently of any element load.
     iterable: Inst.Ref,
     range_end: ?Inst.Ref,
     element: Inst.Ref,
     index: ?Inst.Ref,
+    index_start: ?Inst.Ref,
     continue_block: Inst.Index,
     ends_break: bool,
     body: []const Inst.Index,
+    /// Excludes the terminal break or continue checked by decode.
     statements: []const Node,
 };
 
@@ -62,30 +64,30 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
     if (yes.len == 0 or !z.voidBreak(no[0], loop) or !z.voidBreak(yes[yes.len - 1], steps[1])) return error.UnsupportedBody;
     // Comptime scopes have neither a trace restore nor debug bindings.
     const restore = yes.len >= 2 and z.tag(yes[yes.len - 2]) == .restore_err_ret_index_unconditional;
-    const discarded = range and std.mem.eql(u8, tree.tokenSlice(syntax.payload_token), "_");
+    const discarded = std.mem.eql(u8, tree.tokenSlice(syntax.payload_token), "_");
     if (!restore and !discarded) return error.UnsupportedBody;
     const end = yes.len - 1 - @as(usize, @intFromBool(restore));
     var prefix: usize = 0;
     var element: Inst.Ref = .none;
-    if (!discarded) {
-        element = index;
-        if (!range or z.tag(yes[0]) == .add) {
-            if (z.tag(yes[0]) != (if (range) Inst.Tag.add else .elem_val)) return error.UnsupportedBody;
-            const elem = z.bin(yes[0]);
-            if (elem.lhs != refs[0] or elem.rhs != index) return error.UnsupportedBody;
-            element = yes[0].toRef();
-            prefix = 1;
-        }
-        // AstGen inserts a reference next to the value when a field or method
-        // takes its address. The capture still binds the value itself.
-        if (z.tag(yes[prefix]) == .ref and z.data(yes[prefix]).un_tok.operand == element) prefix += 1;
-        if (prefix >= end or !z.capture(yes[prefix], element)) return error.UnsupportedBody;
-        prefix += 1;
-        if (indexed) {
-            // Only a zero-based counter binds the load directly.
-            if (prefix >= end or !z.capture(yes[prefix], index)) return error.UnsupportedBody;
+    if (!range and !discarded) {
+        if (z.tag(yes[0]) != .elem_val) return error.UnsupportedBody;
+        const elem = z.bin(yes[0]);
+        if (elem.lhs != refs[0] or elem.rhs != index) return error.UnsupportedBody;
+        element = yes[0].toRef();
+        prefix = try z.afterCapture(yes[0..end], 1, element);
+    }
+    var capture: ?Inst.Ref = null;
+    var index_start: ?Inst.Ref = null;
+    if (indexed or (range and !discarded)) {
+        capture = index;
+        if (prefix < end and z.tag(yes[prefix]) == .add) {
+            const add = z.bin(yes[prefix]);
+            if (add.rhs != index or (range and add.lhs != refs[0])) return error.UnsupportedBody;
+            index_start = add.lhs;
+            capture = yes[prefix].toRef();
             prefix += 1;
         }
+        prefix = try z.afterCapture(yes[0..end], prefix, capture.?);
     }
 
     // A braced body can end with a debug marker after the explicit exit.
@@ -99,20 +101,22 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
     const terminal = statements.len != 0 and loopControl(tree, statements[statements.len - 1]);
     const ends_break = terminal and tree.nodeTag(statements[statements.len - 1]) == .@"break";
     if (terminal and (body.len == 0 or !z.voidBreak(body[body.len - 1], if (ends_break) loop else steps[1]))) return error.UnsupportedBody;
-    try validateStatements(tree, zir, body, statements[0 .. statements.len - @intFromBool(terminal)], true);
     return .{
         .iterable = refs[0],
         .range_end = if (range) refs[1] else null,
         .element = element,
-        .index = if (indexed) index else null,
+        .index = capture,
+        .index_start = index_start,
         .continue_block = steps[1],
         .ends_break = ends_break,
         .body = body,
-        .statements = statements,
+        .statements = statements[0 .. statements.len - @intFromBool(terminal)],
     };
 }
 
-pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, statements: []const Node, loop_body: bool) error{UnsupportedBody}!void {
+pub const Scope = union(enum) { for_body, while_body: Node, step };
+
+pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, statements: []const Node, scope: Scope) error{UnsupportedBody}!void {
     const z: Reader = .{ .zir = zir };
     var n: usize = 0;
     for (body) |inst| {
@@ -122,7 +126,12 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
             .store_to_inferred_ptr, .dbg_var_ptr => return error.UnsupportedBody,
             else => continue,
         }
-        if (n == statements.len or !matches(tree, statements[n], tag, loop_body)) return error.UnsupportedBody;
+        if (n == statements.len) return error.UnsupportedBody;
+        const stmt = statements[n];
+        if (tag == .ensure_result_used and scope == .while_body and tree.fullWhile(stmt) != null) {
+            const inner = z.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
+            if (z.tag(inner) != .loop or z.data(inner).pl_node.src_node.toAbsolute(scope.while_body) != stmt) return error.UnsupportedBody;
+        } else if (!matches(tree, stmt, tag, scope != .step)) return error.UnsupportedBody;
         n += 1;
     }
     if (n != statements.len) return error.UnsupportedBody;
@@ -192,8 +201,12 @@ const Reader = struct {
         return z.zir.extraData(Inst.Bin, z.data(i).pl_node.payload_index).data;
     }
 
-    fn capture(z: Reader, i: Inst.Index, ref: Inst.Ref) bool {
-        return z.tag(i) == .dbg_var_val and z.data(i).str_op.operand == ref;
+    fn afterCapture(z: Reader, body: []const Inst.Index, start: usize, ref: Inst.Ref) !usize {
+        // AstGen inserts a reference before the binding if the body takes its address.
+        var n = start;
+        if (n < body.len and z.tag(body[n]) == .ref and z.data(body[n]).un_tok.operand == ref) n += 1;
+        if (n >= body.len or z.tag(body[n]) != .dbg_var_val or z.data(body[n]).str_op.operand != ref) return error.UnsupportedBody;
+        return n + 1;
     }
 
     fn voidBreak(z: Reader, i: Inst.Index, target: Inst.Index) bool {
@@ -227,7 +240,10 @@ const Fixture = struct {
         for (f.tree.nodes.items(.tag), 0..) |tag, n| {
             if (tag != .for_simple and tag != .@"for") continue;
             for (f.zir.instructions.items(.tag), 0..) |op, i| {
-                if (op == .loop or op == .block_inline) return decode(f.tree, f.zir, @fromBackingInt(@intCast(n)), @fromBackingInt(@intCast(i)), &f.buf);
+                if (op != .loop and op != .block_inline) continue;
+                const loop = try decode(f.tree, f.zir, @fromBackingInt(@intCast(n)), @fromBackingInt(@intCast(i)), &f.buf);
+                try validateStatements(f.tree, f.zir, loop.body, loop.statements, .for_body);
+                return loop;
             }
         }
         return error.MissingLoop;
@@ -280,6 +296,18 @@ test "indexed slice keeps binding, guard and update in execution order" {
     try testing.expectEqual(markers.len, n);
 }
 
+test "discarded element leaves only the offset counter binding" {
+    var f = try Fixture.init("fn sum(xs: []const u8, start: usize) usize { var s: usize = 0; for (xs, start..) |_, i| s += i; return s; }");
+    defer f.deinit();
+    const loop = try f.read();
+    const z: Reader = .{ .zir = f.zir };
+    try testing.expectEqual(.none, loop.element);
+    const add = loop.index.?.toIndex().?;
+    try testing.expectEqual(.add, z.tag(add));
+    try testing.expectEqual(loop.index_start.?, z.bin(add).lhs);
+    try testing.expectEqual(.load, z.tag(z.bin(add).rhs.toIndex().?));
+}
+
 test "a method call takes a reference to the element before the debug binding" {
     var f = try Fixture.init(
         \\const Point = struct { x: u32, y: u32, fn sum(p: Point) u32 { return p.x + p.y; } };
@@ -316,9 +344,7 @@ test "reject extra inputs, unsupported captures and unaccounted statements" {
         "for (xs) |*x| s += x.*;",
         "for (0..3, 0..) |i, j| s += i + j;",
         "for (xs, xs) |x, y| s += x + y;",
-        "for (xs, 1..) |x, i| s += x + i;",
         "for (xs, 0..3) |x, i| s += x + i;",
-        "for (xs, 0..) |_, i| s += i;",
         "for (xs) |x| { defer touch(x); s += x; }",
         "for (xs) |x| { touch(x); s += x; }",
         "for (xs) |x| { var t = x; t += 1; s += t; }",

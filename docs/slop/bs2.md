@@ -48,6 +48,8 @@ Immutable local arrays can contain integers or records with scalar fields. A `fo
 
 Top-level constant arrays live in read-only data. Their users depend on element layout and length. Editing just the contents replaces the bytes and reuses the code. Eight generated field orders and 240 slice calls matched Zig, including empty arrays and values above the signed 64-bit range.
 
+Local integer arrays can use lengths computed from scalar declarations. A writable slice borrows the original array, so other views see its updates. `@memset` snapshots the fill once. `@memcpy` checks both ranges, equal lengths and byte overlap before the first write. The same loop serves one element or a million. An in-memory check tries 2,401 combinations of endpoints and inspects every byte even after a trap. Comparing pointer distance with the element count instead of the byte count let overlapping `i32` copies through and failed the wide-element check.
+
 Private, exported and extern functions can borrow integer locals and array elements as `*T` or `*const T`. Each pointer takes one SysV address slot. The caller keeps the object live throughout the call. Zig cannot store or return a pointer. Foreign code must supply valid, aligned objects, respect const access and never retain a borrowed address after the call. The compiler cannot check those obligations in C. Unborrowed scalars stay in SSA. An `undefined` scalar has no value until a definite store, including a store in both arms of a branch. The assignment model checks 32 combinations in memory. Replacing the second arm with the first made both the original native test and its in-memory replacement fail on `3` versus `11`.
 
 Compound element assignment computes the address once, before the right hand side. A replay checks the exact order of index calls and all nine pairs of positions in a three-byte array. Separately, a C caller tested all 65,536 inputs and nine address pairs through both bs2 and Zig objects. All 589,824 observations matched the caller's independent array updates.
@@ -65,6 +67,8 @@ Boolean equality and inequality evaluate the two operands once in source order, 
 An `if` used as a local initializer or call argument rejoins the two arms. Each arm jumps with one value, zero-extending it to the common width if needed. The merge names the split and the two actual predecessors, so nested expressions can finish in their own join blocks. Only definitions visible at the split and the merged value are available to the continuation. The validator checks this without allocating.
 
 A `while` carries up to 16 values. Each assignment sees earlier writes. The body can end with an unlabelled `break` or `continue`, or guard either with a simple `if`. A `continue` runs the continue expression with the current locals. A `break` reserves one of the 16 slots for a flag that skips the condition on re-entry, so neither the continue expression nor another condition runs. A return guard exits directly.
+
+Nested `while` loops transfer inner writes through the enclosing loop's step even when the outer body makes no assignments of its own. An unlabelled `break` or `continue` affects only the innermost loop.
 
 `for (first..last)` snapshots both bounds before entering the loop. A descending range overflows before the first iteration. Ranges, arrays and slices advance their private counter on `continue` and set it to the length on `break`. An independent sum checks 144 pairs of endpoints, including 66 descending ranges, in memory.
 

@@ -338,7 +338,7 @@ fn wrapStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const In
         // statement at its effect, not at calls computing its operands.
         switch (p.tag(i)) {
             .call, .field_call => if (!p.callStatement(i)) continue,
-            .validate_const, .store_node, .validate_ptr_array_init, .store_to_inferred_ptr, .ensure_result_used, .ensure_result_non_error, .compile_error, .@"unreachable", .set_eval_branch_quota => {},
+            .validate_const, .store_node, .validate_ptr_array_init, .store_to_inferred_ptr, .ensure_result_used, .ensure_result_non_error, .compile_error, .@"unreachable", .set_eval_branch_quota, .memset, .memcpy => {},
             else => continue,
         }
         if (count == statements.len) return error.UnsupportedBody;
@@ -394,7 +394,11 @@ fn wrapStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const In
                     try s.locals.put(s.arena, store.lhs, .{ .comptime_record = record });
                     continue;
                 }
-                if (try s.typedAggregate(target, store.rhs, &components)) |initial| {
+                const initial_value = if (store.rhs == .undef)
+                    try s.undefinedArray(target)
+                else
+                    try s.typedAggregate(target, store.rhs, &components);
+                if (initial_value) |initial| {
                     try s.bindMutableArray(store.lhs, initial);
                     continue;
                 }
@@ -405,6 +409,7 @@ fn wrapStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const In
             continue;
         }
         switch (p.tag(i)) {
+            .memset, .memcpy => try s.lowerMemory(i, stmt),
             .set_eval_branch_quota => {
                 const data = p.data(i).un_node;
                 // Raising the budget before interpretation is sound only
@@ -536,6 +541,7 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
     if (local == .sequence and !local.sequence.sentinel and outer.knownInt(.typed(usize_type, local.sequence.len)) == 0) {
         var empty = try s.initArray(.{ .elem = local.sequence.elem, .operands = &.{} }, null, 0);
         empty.sequence.array = local.sequence.array;
+        empty.sequence.writer = local.sequence.writer;
         try s.locals.put(s.arena, ref, empty);
         return empty;
     }
@@ -593,11 +599,14 @@ fn resolve(s: *Sema, target: names.Path, local: ?usize, reached: *std.ArrayList(
     return s.files.bind(.call, s.arena, s.file, target, reached, origin);
 }
 
-fn bindData(s: *const Sema, name: []const u8, order: u32) !?Binding {
+fn bindData(s: *Sema, name: []const u8, order: u32) !?Binding {
     const p = &s.file.program;
     const index = p.decls.getIndex(name) orelse return null;
     const decl = p.decls.values()[index];
     try p.checkDecl(decl);
+    // Replay rebinds the data, so its length reads belong to this binding,
+    // not to separate observations in the caller's instruction stream.
+    var walk: ScalarWalk = .{};
     return .{
         .decl = s.file.declaration(index),
         .dependency = .{
@@ -609,9 +618,14 @@ fn bindData(s: *const Sema, name: []const u8, order: u32) !?Binding {
                 .{ .global = try p.global(decl) }
             else if (try p.constantString(decl)) |bytes|
                 .{ .string = bytes }
-            else
-                .{ .data = try p.constantArray(decl) orelse return null },
+            else blk: {
+                const initializer = try p.constantArray(decl) orelse return null;
+                const query: LayoutQuery = .{ .sema = s, .file = s.file, .scalar = .{ .walk = &walk, .baseline = decl.src_node } };
+                const declared = if (decl.type_body) |body| try p.result(body) else null;
+                break :blk .{ .data = try query.array(initializer, declared) };
+            },
         },
+        .reached = walk.reached.items,
     };
 }
 
@@ -849,6 +863,12 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 count += 1;
                 continue;
             },
+            .memset, .memcpy => {
+                if (store != null or count >= statements.len) return unsupported;
+                try s.lowerMemory(inst, statements[count]);
+                count += 1;
+                continue;
+            },
             .store_node, .store_to_inferred_ptr, .validate_ptr_array_init, .validate_ptr_struct_init => {
                 if (store != null or count >= statements.len) return unsupported;
                 const stmt = statements[count];
@@ -1065,6 +1085,30 @@ const LayoutQuery = struct {
 
     const Shape = struct { layout: Layout, bits: ?u64 };
 
+    fn length(q: LayoutQuery, operand: Inst.Ref, depth: u32) !u64 {
+        const ref = try q.file.program.typeOperand(operand);
+        const n = if (q.scalar) |ctx| blk: {
+            const value = try q.sema.scalarExpr(q.file, ref, ctx.walk, depth, ctx.baseline);
+            if (value != .integer) return error.TypeMismatch;
+            break :blk value.integer.number;
+        } else q.sema.knownInt(try q.sema.expression(ref, depth, usize_type)) orelse return error.RuntimeArgument;
+        return std.math.cast(u64, n) orelse error.Overflow;
+    }
+
+    fn arrayElement(q: LayoutQuery, ref: Inst.Ref, len: usize) !Program.Element {
+        const ty = try q.file.program.arrayType(ref);
+        if (try q.length(ty.len, 0) != len) return error.ArrayLengthMismatch;
+        return ty.elem;
+    }
+
+    fn array(q: LayoutQuery, initializer: aggregate.ArrayInit, declared: ?Inst.Ref) !Program.Array {
+        const elem = try q.arrayElement(initializer.ty, initializer.operands.len);
+        if (declared) |ty| {
+            if (ty != initializer.ty and !std.meta.eql(try q.arrayElement(ty, initializer.operands.len), elem)) return error.TypeMismatch;
+        }
+        return .{ .elem = elem, .operands = initializer.operands };
+    }
+
     fn shape(q: LayoutQuery, operand: Inst.Ref, depth: u32) !Shape {
         if (depth >= 64) return error.ExpressionTooDeep;
         const p = &q.file.program;
@@ -1072,7 +1116,7 @@ const LayoutQuery = struct {
         if (ref.toIndex()) |i| switch (p.tag(i)) {
             .array_type => {
                 const bin = p.storeOperands(i);
-                const len = std.math.cast(u64, try p.integer(bin.lhs)) orelse return error.Overflow;
+                const len = try q.length(bin.lhs, depth + 1);
                 const child = try q.shape(bin.rhs, depth + 1);
                 return .{ .layout = try child.layout.array(len), .bits = if (child.bits) |bits| bits * len else null };
             },
@@ -1684,7 +1728,7 @@ fn dataAddress(s: *Sema, binding: Binding) !ir.Ref {
     return ptr;
 }
 
-fn globalBinding(s: *const Sema, ref: Inst.Ref) !?Binding {
+fn globalBinding(s: *Sema, ref: Inst.Ref) !?Binding {
     const p = &s.file.program;
     const name = p.declName(ref) catch return null;
     const decl = p.decls.get(name) orelse return null;
@@ -1814,9 +1858,10 @@ fn undefinedArray(s: *Sema, ty: Inst.Ref) !?Local {
     const p = &s.file.program;
     const i = ty.toIndex() orelse return null;
     if (p.tag(i) != .array_type) return null;
-    const bin = p.storeOperands(i);
-    const len = std.math.cast(u64, try p.integer(bin.lhs)) orelse return error.Overflow;
-    const elem = try p.element(bin.rhs);
+    const array = try p.arrayType(ty);
+    const query: LayoutQuery = .{ .sema = s, .file = s.file };
+    const len = try query.length(array.len, 0);
+    const elem = array.elem;
     if (elem != .scalar or elem.scalar != .integer) return error.UnsupportedBody;
     return .{ .sequence = .{
         .ptr = try s.stackSpace(try elem.layout().array(len)),
@@ -1852,7 +1897,8 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
     switch (p.tag(i)) {
         .validate_ptr_array_init, .struct_init_empty_result => {
             const ptrs = if (p.tag(i) == .validate_ptr_array_init) aggregate.Stores.components(&p.zir, i) else &.{};
-            const elem = try p.arrayElement(ty, ptrs.len);
+            const query: LayoutQuery = .{ .sema = s, .file = s.file };
+            const elem = try query.arrayElement(ty, ptrs.len);
             const operands = try s.arena.alloc(Inst.Ref, ptrs.len);
             for (ptrs, operands) |ptr, *operand| operand.* = try stores.take(ptr.toRef());
             return try s.initArray(.{ .elem = elem, .operands = operands }, stores, 0);
@@ -1883,9 +1929,8 @@ fn aggregateInit(s: *Sema, i: Inst.Index, depth: u32, declared: ?Inst.Ref) anyer
         if (declared) |ty| if (!std.meta.eql(try p.element(ty), elem)) return error.TypeMismatch;
         return s.recordInit(elem, fields.fields, depth);
     }
-    const array = try p.arrayInit(i);
-    if (declared) |ty| if (!std.meta.eql(try p.arrayElement(ty, array.operands.len), array.elem)) return error.TypeMismatch;
-    return s.initArray(array, null, depth);
+    const query: LayoutQuery = .{ .sema = s, .file = s.file };
+    return s.initArray(try query.array(try p.arrayInit(i), declared), null, depth);
 }
 
 fn recordInit(s: *Sema, elem: Program.Element, fields: []const aggregate.InitField, depth: u32) !Local {
@@ -2064,7 +2109,66 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     }
     try s.checkBound(start, .lte, end);
     const len = try s.binary(.sub, usize_type, Operand.typed(usize_type, end), Operand.typed(usize_type, start));
-    return .{ .sequence = .{ .elem = seq.elem, .ptr = try s.elementPtr(seq, start), .len = len.value.ref, .array = false, .sentinel = sentinel } };
+    return .{ .sequence = .{ .elem = seq.elem, .ptr = try s.elementPtr(seq, start), .len = len.value.ref, .array = false, .sentinel = sentinel, .writer = seq.writer } };
+}
+
+fn checkCopy(s: *Sema, dst: Sequence, src: Sequence) !void {
+    switch (try s.compare(.neq, dst.len, src.len, usize_type)) {
+        .known => |different| if (different) return error.TypeMismatch,
+        .runtime => |mismatch| {
+            try s.endTrap();
+            try s.beginElse(mismatch);
+        },
+    }
+    // Pointer differences are in bytes, but slice lengths count elements.
+    const stride = dst.elem.layout().size;
+    const bytes = if (stride == 1) dst.len else (try s.binary(.mul, usize_type, .typed(usize_type, dst.len), .{ .literal = stride })).value.ref;
+    // Only one saturating difference can be nonzero.
+    const a: Operand = .typed(usize_type, dst.ptr);
+    const b: Operand = .typed(usize_type, src.ptr);
+    const forward = try s.binary(.sub_sat, usize_type, a, b);
+    const backward = try s.binary(.sub_sat, usize_type, b, a);
+    const distance = try s.binary(.bit_or, usize_type, forward, backward);
+    const overlap = (try s.compare(.lt, distance.value.ref, bytes, usize_type)).runtime;
+    try s.endTrap();
+    try s.beginElse(overlap);
+}
+
+fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
+    const p = &s.file.program;
+    if (p.data(inst).pl_node.src_node.toAbsolute(s.baseline) != stmt) return error.UnsupportedBody;
+    s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(stmt))).?;
+    const bin = p.storeOperands(inst);
+    // &array names the allocation directly. A further ref takes the
+    // address of the view itself, not the storage it describes.
+    if (p.tag(bin.lhs.toIndex() orelse return error.UnsupportedBody) == .ref) return error.UnsupportedBody;
+    const dest = try s.localAt(bin.lhs, 0) orelse return error.UnsupportedBody;
+    if (dest != .sequence or dest.sequence.writer == .none) return error.UnsupportedBody;
+    const seq = dest.sequence;
+    const ty = seq.elem.scalar;
+    // Snapshot both operands before entering the loop, even for an empty range.
+    const input: union(enum) { fill: ir.Ref, copy: Sequence } = if (p.tag(inst) == .memcpy) blk: {
+        const src = try s.sliceArgument(bin.rhs, seq.elem, 0);
+        try s.checkCopy(seq, src);
+        break :blk .{ .copy = src };
+    } else .{ .fill = try s.scalarValue(ty, bin.rhs, 0) };
+    const zero = try s.coerce(.{ .literal = 0 }, usize_type);
+    const header = std.math.cast(ir.Ref, s.blocks.items.len + 1) orelse return error.FunctionTooLarge;
+    const initial = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
+    try s.arguments.append(s.arena, zero);
+    const index = try s.add(.{ .width = .qword, .kind = .{ .loop_param = undefined } });
+    try s.blocks.append(s.arena, .{ .line = s.debugLine(), .end = index, .exit = .{ .enter = .carry(header, initial, 1) } });
+    const guard = (try s.compare(.lt, index, seq.len, usize_type)).runtime;
+    const ptr = try s.elementPtr(seq, index);
+    const value = switch (input) {
+        .fill => |fill| fill,
+        .copy => |src| (try s.elementValue(src, index)).integer.value.ref,
+    };
+    _ = try s.add(.{ .width = ty.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = 0, .value = value } } });
+    var next = index;
+    const back = try s.repeatLoop(header, &.{&next}, &.{}, seq.len, false, .plain_void);
+    s.values.items[index].kind.loop_param = .{ .entry = header - 1, .guard = guard, .back = back };
+    try s.beginElse(guard);
 }
 
 fn elementTarget(s: *Sema, lhs: Inst.Ref) ?Inst.Bin {
@@ -2406,7 +2510,7 @@ fn loopValue(s: *Sema, block: Inst.Index, depth: u32, arg_type: ?Int) !Local {
     return Local.typed(value.ty.?, value.ref);
 }
 
-fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.Result, value: ?*LoopValue) !void {
+fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.Result, value: ?*LoopValue) anyerror!void {
     const p = &s.file.program;
     var buf: [2]Ast.Node.Index = undefined;
     const each = if (p.tree.fullFor(stmt) != null) try iteration.decode(p.tree, p.zir, stmt, block, &buf) else null;
@@ -2414,11 +2518,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     var start: ?Operand = null;
     var limit: ?ir.Ref = null;
     var index: ir.Ref = undefined;
-    var condition_ref: Inst.Ref = undefined;
-    var parts: [2][]const Inst.Index = undefined;
-    var continue_block: ?Inst.Index = null;
-    var ends_break = false;
-    var fallback: ?Inst.Ref = null;
+    var updates: Program.LoopUpdates = undefined;
     // Only assignments can change the environment in this body. No new
     // variables can invalidate pointers into the table during lowering.
     var carried: [ir.max_loop_values]*ir.Ref = undefined;
@@ -2432,7 +2532,6 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             start = Operand.typed(usize_type, try s.coerce(try s.expression(e.iterable, 0, usize_type), usize_type));
             const upper = try s.expression(stop, 0, usize_type);
             const length = try s.binary(.sub, usize_type, upper, start.?);
-            if (s.outer != null and s.knownInt(length) == 0) return;
             limit = length.value.ref;
         } else {
             const source = e.iterable.toIndex() orelse return error.UnsupportedExpression;
@@ -2441,52 +2540,32 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             if (iterable != .sequence) return error.UnsupportedExpression;
             if (base != e.iterable) snapshot = iterable.sequence.writer;
             seq = iterable.sequence;
-            if (s.knownInt(.typed(usize_type, seq.len)) == 0) return;
             limit = seq.len;
+            if (e.index_start) |offset| {
+                start = Operand.typed(usize_type, try s.coerce(try s.expression(offset, 0, usize_type), usize_type));
+            }
         }
-        continue_block = e.continue_block;
-        ends_break = e.ends_break;
+        if (s.knownInt(.typed(usize_type, limit.?)) == 0) return;
+        try iteration.validateStatements(p.tree, p.zir, e.body, e.statements, .for_body);
         index = try s.coerce(.{ .literal = 0 }, usize_type);
         carried[0] = &index;
         len = 1;
-        parts = .{ e.body, &.{} };
+        updates = .{
+            .block = block,
+            .continue_block = e.continue_block,
+            .parts = .{ e.body, &.{} },
+            .ends_break = e.ends_break,
+            .condition_ref = .none,
+            .produces_value = false,
+            .fallback = null,
+        };
     } else {
-        const loop = try p.loopUpdates(block, stmt, value != null);
-        fallback = loop.fallback;
-        condition_ref = loop.condition_ref;
-        parts = loop.parts;
-        continue_block = loop.continue_block;
-        ends_break = loop.ends_break;
+        updates = try p.loopUpdates(block, stmt, s.baseline, value != null);
     }
-    var has_break = ends_break;
-    for (parts) |part| for (part) |inst| {
-        const action = if (p.tag(inst) == .ensure_result_used) (try p.ifStatement(inst)).action else inst;
-        if (p.tag(inst) == .ensure_result_used and p.tag(action) == .@"break") {
-            const target = if (value != null) try p.breakTarget(action) else try p.voidTarget(action);
-            if (target == block) has_break = true else if (target != continue_block) return error.UnsupportedBody;
-        }
-        if (p.tag(action) != .store_node) continue;
-        const store = p.storeOperands(action);
-        // Memory stores don't need a loop-carried scalar.
-        if (p.tag(store.lhs.toIndex() orelse return error.UnsupportedBody) == .decl_ref) continue;
-        if (s.elementTarget(store.lhs)) |target| {
-            if (target.lhs == snapshot) return error.UnsupportedBody;
-            continue;
-        }
-        if (s.pointerAt(store.lhs) != null) {
-            if (snapshot != .none) return error.UnsupportedBody;
-            continue;
-        }
-        const variable = s.variables.getPtr(store.lhs) orelse return error.UnsupportedBody;
-        const current = if (variable.ref) |*ref| ref else return error.UnsupportedBody;
-        if (std.mem.findScalar(*ir.Ref, carried[0..len], current) != null) continue;
-        if (len == carried.len) {
-            s.reason = .{ .loop_limit = carried.len };
-            return error.TooManyLoopValues;
-        }
-        carried[len] = current;
-        len += 1;
-    };
+    const parts = updates.parts;
+    const condition_ref = updates.condition_ref;
+    var ends_break = updates.ends_break;
+    const has_break = try s.loopWrites(updates, snapshot, &carried, &len, 0);
     var seed: ir.Ref = undefined;
     if (value) |v| {
         if (!has_break) return error.UnsupportedBody;
@@ -2532,14 +2611,14 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         break :guard try s.compare(.neq, try s.merge(live.runtime, yes, no, .byte), zero, byte);
     } else try s.conditionBranch(block, condition_ref, 0);
     if (edge != .runtime) return error.UnsupportedCondition;
-    if (each) |e| if (e.element != .none) {
-        const element: Local = if (start) |base|
-            .{ .integer = try s.binary(.add, usize_type, base, Operand.typed(usize_type, index)) }
-        else
-            try s.elementValue(seq, index);
-        try s.bindConst(e.element, element);
-        if (e.index) |capture| try s.bindConst(capture, .{ .integer = Operand.typed(usize_type, index) });
-    };
+    if (each) |e| {
+        if (e.element != .none) try s.bindConst(e.element, try s.elementValue(seq, index));
+        if (e.index) |counter| {
+            const position: Operand = .typed(usize_type, index);
+            const captured = if (start) |base| try s.binary(.add, usize_type, base, position) else position;
+            try s.bindConst(counter, .{ .integer = captured });
+        }
+    }
     const first_binding = s.bindings.items.len;
     var terminal: ?Inst.Index = null;
     for (parts[0]) |inst| {
@@ -2548,6 +2627,10 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             .ensure_result_non_error => try s.checkPrototype(p.data(inst).un_node.operand),
             .store_node => try s.assign(p.storeOperands(inst), null),
             .ensure_result_used => {
+                if (p.nestedLoop(inst)) |inner| {
+                    try s.lowerLoop(p.data(inner).pl_node.src_node.toAbsolute(s.baseline), inner, result, null);
+                    continue;
+                }
                 const cond = try p.ifStatement(inst);
                 if (p.tag(cond.action) != .@"break") {
                     if (try s.lowerIf(inst, cond, result)) return error.UnsupportedBody;
@@ -2593,7 +2676,50 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         s.values.items[param].kind.loop_param = .{ .entry = header - 1, .guard = edge.runtime, .back = back };
     }
     try s.beginElse(edge.runtime);
-    if (value) |v| try v.finish(s, seed, active, fallback);
+    if (value) |v| try v.finish(s, seed, active, updates.fallback);
+}
+
+// Every enclosing header carries a scalar written by an inner loop, even
+// if the inner loop never runs. A break flag belongs only to its own header.
+fn loopWrites(s: *Sema, updates: Program.LoopUpdates, snapshot: Inst.Ref, carried: *[ir.max_loop_values]*ir.Ref, len: *u8, depth: u32) error{ UnsupportedBody, UnsupportedExpression, TooManyLoopValues, ExpressionTooDeep }!bool {
+    if (depth >= 64) return error.ExpressionTooDeep;
+    const p = &s.file.program;
+    var has_break = updates.ends_break;
+    for (updates.parts) |part| for (part) |inst| {
+        if (p.nestedLoop(inst)) |inner| {
+            const stmt = p.data(inner).pl_node.src_node.toAbsolute(s.baseline);
+            const loop = try p.loopUpdates(inner, stmt, s.baseline, false);
+            _ = try s.loopWrites(loop, snapshot, carried, len, depth + 1);
+            continue;
+        }
+        const action = if (p.tag(inst) == .ensure_result_used) (try p.ifStatement(inst)).action else inst;
+        if (p.tag(inst) == .ensure_result_used and p.tag(action) == .@"break") {
+            const target = if (updates.produces_value) try p.breakTarget(action) else try p.voidTarget(action);
+            if (target == updates.block) has_break = true else if (target != updates.continue_block) return error.UnsupportedBody;
+        }
+        if (p.tag(action) != .store_node) continue;
+        const store = p.storeOperands(action);
+        // Memory stores don't need a loop-carried scalar.
+        if (p.tag(store.lhs.toIndex() orelse return error.UnsupportedBody) == .decl_ref) continue;
+        if (s.elementTarget(store.lhs)) |target| {
+            if (target.lhs == snapshot) return error.UnsupportedBody;
+            continue;
+        }
+        if (s.pointerAt(store.lhs) != null) {
+            if (snapshot != .none) return error.UnsupportedBody;
+            continue;
+        }
+        const variable = s.variables.getPtr(store.lhs) orelse return error.UnsupportedBody;
+        const current = if (variable.ref) |*ref| ref else return error.UnsupportedBody;
+        if (std.mem.findScalar(*ir.Ref, carried[0..len.*], current) != null) continue;
+        if (len.* == carried.len) {
+            s.reason = .{ .loop_limit = carried.len };
+            return error.TooManyLoopValues;
+        }
+        carried[len.*] = current;
+        len.* += 1;
+    };
+    return has_break;
 }
 
 fn repeatLoop(s: *Sema, header: ir.Ref, carried: []const *ir.Ref, step: []const Inst.Index, limit: ?ir.Ref, exits: bool, result: Program.Result) !ir.Ref {
@@ -3790,7 +3916,7 @@ fn sliceArgument(s: *Sema, arg: Inst.Ref, elem: Program.Element, depth: u32) !Se
     const p = &s.file.program;
     const i = arg.toIndex() orelse return error.TypeMismatch;
     const address = switch (p.tag(i)) {
-        .ref, .decl_ref, .make_ptr_const, .alloc_mut, .resolve_inferred_alloc, .struct_init_empty_ref_result => true,
+        .ref, .decl_ref, .make_ptr_const, .alloc_mut, .alloc_comptime_mut, .resolve_inferred_alloc, .array_init_ref, .struct_init_empty_ref_result => true,
         else => false,
     };
     var base = arg;
