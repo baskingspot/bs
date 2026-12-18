@@ -105,10 +105,53 @@ test "comparison calls bind once in evaluation order and replay after edits" {
     try testing.expectError(error.TypeMismatch, s.compile(body ++ off ++ "fn last(b: bool) u8 { return if (b) 1 else 0; }", "answer"));
 }
 
-test "boolean comparison rejects integer peers and ordering" {
+test "boolean bitwise operators evaluate both sides in order at comptime and runtime" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    inline for (.{ "true == 1", "@as(u8, 0) != false", "false < true" }) |condition| {
+    const image = try s.compile(
+        \\fn mark(log: *u8, digit: u8, value: bool) bool {
+        \\    log.* = log.* * 10 + digit;
+        \\    return value;
+        \\}
+        \\fn row(a: bool, b: bool, both: bool, either: bool, different: bool) bool {
+        \\    var log: u8 = 0;
+        \\    if (~mark(&log, 1, a) == a or log != 1) return false;
+        \\    log = 0;
+        \\    const x: bool = mark(&log, 1, a) & mark(&log, 2, b);
+        \\    if (x != both or log != 12) return false;
+        \\    log = 0;
+        \\    const y = mark(&log, 1, a) | mark(&log, 2, b);
+        \\    if (y != either or log != 12) return false;
+        \\    log = 0;
+        \\    if ((mark(&log, 1, a) ^ mark(&log, 2, b)) != different or log != 12) return false;
+        \\    log = 0;
+        \\    const m = mark(&log, 1, a) and mark(&log, 2, b);
+        \\    if (m != both or log != (if (a) @as(u8, 12) else 1)) return false;
+        \\    log = 0;
+        \\    const n = mark(&log, 1, a) or mark(&log, 2, b);
+        \\    return n == either and log == (if (a) @as(u8, 1) else 12);
+        \\}
+        \\const flag = (true & false) | (false ^ ~false);
+        \\fn check() bool {
+        \\    if (!row(false, false, false, false, false)) return false;
+        \\    if (!row(false, true, false, true, true)) return false;
+        \\    if (!row(true, false, false, true, true)) return false;
+        \\    return row(true, true, true, true, false);
+        \\}
+        \\export fn answer() u8 {
+        \\    if (!(comptime check())) return 1;
+        \\    if (flag & check()) return 42;
+        \\    return 2;
+        \\}
+    , "answer");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "boolean operators reject integer peers, arithmetic and ordering" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "true == 1", "@as(u8, 0) != false", "false < true", "true & 1", "@as(u1, 0) | false", "true ^ @as(u8, 1)", "(true + false) == true" }) |condition| {
         try testing.expectError(error.TypeMismatch, s.compile("export fn answer() u8 { return if (" ++ condition ++ ") 1 else 0; }", "answer"));
     }
 }

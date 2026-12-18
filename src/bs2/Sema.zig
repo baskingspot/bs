@@ -4497,6 +4497,7 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
         },
         .bit_not => {
             var value = try s.scalarExpr(file, p.data(i).un_node.operand, walk, depth + 1, baseline);
+            if (value == .boolean) return .{ .boolean = !value.boolean };
             if (value != .integer) return error.TypeMismatch;
             const ty = value.integer.ty orelse {
                 s.reason = .untyped_bit_not;
@@ -4581,6 +4582,10 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
                 const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
                 const lhs = try s.scalarExpr(file, bin.lhs, walk, depth + 1, baseline);
                 const rhs = try s.scalarExpr(file, bin.rhs, walk, depth + 1, baseline);
+                if (lhs == .boolean and rhs == .boolean) {
+                    const op = try booleanOp(tag);
+                    return .{ .boolean = try op.eval(.byte, @intFromBool(lhs.boolean), @intFromBool(rhs.boolean)) != 0 };
+                }
                 if (lhs.isFloat() or rhs.isFloat()) return switch (tag) {
                     inline .add, .sub, .mul, .div => |t| lhs.binary(rhs, @field(ir.FloatOp, @tagName(t))),
                     else => error.UnsupportedExpression,
@@ -7299,6 +7304,10 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         .bit_not => {
             const arg = p.data(i).un_node.operand;
             const value = try s.unaryInput(arg, depth + 1);
+            if (value == .boolean) {
+                const inverted = try s.binary(.xor, byte, .typed(byte, value.boolean), .{ .literal = 1 });
+                return .{ .boolean = inverted.value.ref };
+            }
             if (value == .wide) {
                 const x = value.wide;
                 const ones = if (x.ty.signedness() == .signed) -1 else x.ty.maximum();
@@ -7364,6 +7373,10 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 else => {},
             };
             if (lhs == .integer and rhs == .integer) return .{ .integer = try s.arithmetic(i, tag, lhs.integer, rhs.integer) };
+            if (lhs == .boolean and rhs == .boolean) {
+                const result = try s.binaryRefs(try booleanOp(tag), byte, lhs.boolean, rhs.boolean, null, null);
+                return .{ .boolean = result.value.ref };
+            }
             if (lhs == .wide or rhs == .wide) {
                 const ty = widePeer(lhs, rhs);
                 return .{ .wide = try s.wideArithmetic(tag, try s.wideOperand(lhs, ty), try s.wideOperand(rhs, ty)) };
@@ -15547,11 +15560,18 @@ fn beginElse(s: *Sema, index: ir.Ref) !void {
 
 const Edge = union(enum) { known: bool, runtime: ir.Ref };
 
+fn booleanOp(tag: Inst.Tag) !ir.Op {
+    return switch (tag) {
+        inline .bit_and, .bit_or, .xor => |op| @field(ir.Op, @tagName(op)),
+        else => error.TypeMismatch,
+    };
+}
+
 fn boolValue(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!ir.Ref {
     if (depth >= 64) return error.ExpressionTooDeep;
     if (try s.findLocal(condition)) |local| return if (local == .boolean) local.boolean else error.UnsupportedCondition;
     if (condition.toIndex()) |i| switch (s.file.program.tag(i)) {
-        .reduce, .@"try", .call, .field_call, .builtin_call, .elem_ptr_load, .field_ptr_named_load, .block, .loop, .switch_block, .block_comptime, .load, .optional_payload_safe, .optional_payload_unsafe => {
+        .bit_not, .bit_and, .bit_or, .xor, .reduce, .@"try", .call, .field_call, .builtin_call, .elem_ptr_load, .field_ptr_named_load, .block, .loop, .switch_block, .block_comptime, .load, .optional_payload_safe, .optional_payload_unsafe => {
             const previous = s.comptime_argument;
             defer s.comptime_argument = previous;
             if (s.folded_return != null and error_flow.isCall(s.file.program.tag(i))) s.comptime_argument = true;
@@ -15736,7 +15756,7 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
             }
             return s.compare(.neq, local.boolean, try s.coerce(.{ .literal = 0 }, byte), byte);
         },
-        .@"try", .reduce, .call, .field_call, .builtin_call, .elem_ptr_load, .field_ptr_named_load, .block, .loop, .switch_block, .block_comptime, .load, .optional_payload_safe, .optional_payload_unsafe => return s.compare(.neq, try s.boolValue(condition, depth), try s.coerce(.{ .literal = 0 }, byte), byte),
+        .bit_not, .bit_and, .bit_or, .xor, .@"try", .reduce, .call, .field_call, .builtin_call, .elem_ptr_load, .field_ptr_named_load, .block, .loop, .switch_block, .block_comptime, .load, .optional_payload_safe, .optional_payload_unsafe => return s.compare(.neq, try s.boolValue(condition, depth), try s.coerce(.{ .literal = 0 }, byte), byte),
         .as_node => {
             const cast = p.zir.extraData(Inst.As, p.data(cmp).pl_node.payload_index).data;
             // AstGen wraps arms of a generic boolean return in @as(ret_type, ...).
