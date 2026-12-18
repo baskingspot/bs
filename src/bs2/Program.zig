@@ -2356,14 +2356,14 @@ pub const Result = union(enum) {
     const ErrorScalar = struct { payload: Scalar, errors: ?ErrorSet };
 
     pub const Single = struct {
-        child: Int,
+        child: Scalar,
         writable: bool,
         is_volatile: bool,
         allow_zero: bool,
         alignment: ?std.mem.Alignment = null,
         array_len: ?u32,
 
-        pub fn scalar(child: Int, passing: pointer.Passing) Single {
+        pub fn scalar(child: Scalar, passing: pointer.Passing) Single {
             assert(passing.isSingle());
             return .{ .child = child, .writable = passing.writableSingle(), .is_volatile = passing.isVolatile(), .allow_zero = passing.allowZero(), .array_len = null };
         }
@@ -2402,10 +2402,11 @@ pub const Result = union(enum) {
 
     fn arrayPointer(ty: FixedArray, mode: generic.Array.Mode) Single {
         assert(mode != .value);
-        return .{ .child = ty.elem.integer, .writable = mode == .writable, .is_volatile = false, .allow_zero = false, .array_len = ty.len };
+        return .{ .child = ty.elem, .writable = mode == .writable, .is_volatile = false, .allow_zero = false, .array_len = ty.len };
     }
 
     pub fn borrowsScalar(r: Result) bool {
+        if (r.slicePayload()) |slice| return slice.passing.isC();
         return r == .single or r == .error_single or r == .optional_single or r == .error_optional_single;
     }
 
@@ -3405,7 +3406,7 @@ pub const Factory = struct {
             return .{ .descriptor_ptr = try Element.Slice.fromInfo(ty.pointer) };
         if (ty == .pointer and ptr.passing.isSlice() and !ptr.passing.terminated())
             return .{ .slice = .{ .elem = .{ .slice = try Element.Slice.fromInfo(ty.pointer) }, .passing = ptr.passing } };
-        if (ptr.passing.isSingle()) return .{ .single = .scalar(try ty.integer(), ptr.passing) };
+        if (ptr.passing.isSingle()) return .{ .single = .scalar(.{ .integer = try ty.integer() }, ptr.passing) };
         if (!ptr.passing.isSlice()) return error.UnsupportedSignature;
         return .{ .slice = .{ .elem = .{ .scalar = try ty.scalar() }, .passing = ptr.passing } };
     }
@@ -5426,7 +5427,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
             const child = try intType(ptr.ty.child);
             if (ptr.ty.size == .one) {
-                var single = Result.Single.scalar(child, ptr.ty.passing());
+                var single = Result.Single.scalar(.{ .integer = child }, ptr.ty.passing());
                 single.alignment = ptr.alignment;
                 return .{ .single = single };
             }
@@ -5497,7 +5498,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
     } else if (if (info.inferred_error_set) null else try pointer.decode(&p.zir, result_ref)) |ptr| blk: {
         if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
         if (ptr.passing.isMany()) break :blk .{ .slice = .{ .elem = .{ .scalar = .{ .integer = try intType(ptr.elem) } }, .passing = ptr.passing } };
-        if (ptr.passing.isSingle()) break :blk .{ .single = .scalar(try intType(ptr.elem), ptr.passing) };
+        if (ptr.passing.isSingle()) break :blk .{ .single = .scalar(try singleChild(ptr.elem, ptr.passing), ptr.passing) };
         if (!ptr.passing.isSlice()) return error.UnsupportedSignature;
         if (nested and ptr.elem != body[0].toRef()) return error.UnsupportedSignature;
         const elem = if (try pointer.decode(&p.zir, ptr.elem)) |child| try Element.sliceType(child) else try p.element(ptr.elem);
@@ -5539,10 +5540,10 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if (try p.namedErrorResult(ty.payload, set, resolver, context)) |named| break :blk named;
         if (try pointer.decode(&p.zir, ty.payload)) |ptr| {
             if (ptr.passing.isSingle()) {
-                const child = if (ptr.elem.toIndex()) |elem|
-                    try (try (context orelse return error.UnsupportedSignature).factory.capturedArgument(p, elem)).integer()
+                const child: Scalar = if (ptr.elem.toIndex()) |elem|
+                    .{ .integer = try (try (context orelse return error.UnsupportedSignature).factory.capturedArgument(p, elem)).integer() }
                 else
-                    try intType(ptr.elem);
+                    try singleChild(ptr.elem, ptr.passing);
                 break :blk .{ .error_single = .{ .payload = .scalar(child, ptr.passing), .errors = set } };
             }
             if (!ptr.passing.isSlice() and !ptr.passing.isMany()) return error.UnsupportedSignature;
@@ -5558,6 +5559,11 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         .noreturn_type => .never,
         else => |ref| .{ .scalar = try Scalar.fromRef(ref) },
     };
+}
+
+pub fn singleChild(ref: Inst.Ref, passing: pointer.Passing) !Scalar {
+    if (passing == .read_only or passing == .writable) return Scalar.fromElementRef(ref);
+    return .{ .integer = try intType(ref) };
 }
 
 fn parameterScalar(p: *const Program, ref: Inst.Ref) !?Scalar {
@@ -5897,7 +5903,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             if ((index != 0 and passing == .value) or passing.isSlice() or passing.isMany()) return error.UnsupportedSignature;
             break :blk .{ .record = r };
         } else if (decl.linkage == .normal and (passing == .read_only or passing == .writable)) blk: {
-            if (floatWidth(ref)) |width| break :blk .{ .scalar = .{ .float = width } };
+            if (ref == .bool_type or floatWidth(ref) != null) break :blk .{ .scalar = try singleChild(ref, passing) };
             if (@TypeOf(resolver) == @TypeOf(null) or ref.toIndex() == null) break :blk try p.pointerElement(ref);
             const i = ref.toIndex().?;
             if (try resolver.enumPointer(index, if (generic.captureSlot(p.zir, i)) |slot| .{ .capture = slot } else .{ .named = i })) |elem| break :blk elem;

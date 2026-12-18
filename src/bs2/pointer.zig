@@ -179,7 +179,7 @@ pub fn plainChild(zir: *const Zir, ptr: @FieldType(Inst.Data, "ptr_type")) !Inst
     return zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type;
 }
 
-pub const Addresses = std.AutoHashMapUnmanaged(Inst.Ref, void);
+pub const Addresses = std.AutoHashMapUnmanaged(Inst.Ref, enum { implicit, explicit });
 
 /// AstGen uses the allocation itself for `&x`. Index its uses as a value
 /// once per file so storage starts at the first definite initialization,
@@ -205,12 +205,25 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
             .switch_block_ref, .switch_block_err_union => {
                 const block = zir.getSwitchBlock(@fromBackingInt(@intCast(i)));
                 if (tag == .switch_block_err_union and !block.non_err_case.?.operand_is_ref) continue;
-                try result.put(arena, block.main_operand, {});
+                try result.put(arena, block.main_operand, .explicit);
                 continue;
             },
             .ref => {
-                // Repeated &x on a const binding must name one object too.
-                try result.put(arena, data[i].un_tok.operand, {});
+                const entry = try result.getOrPut(arena, data[i].un_tok.operand);
+                if (!entry.found_existing) entry.value_ptr.* = .implicit;
+                continue;
+            },
+            // AstGen also forms a ref for a plain indexed read. Only a
+            // projection that produces an address needs backing storage.
+            .elem_ptr_node, .field_ptr => {
+                const payload = data[i].pl_node.payload_index;
+                const lhs = if (tag == .elem_ptr_node) zir.extraData(Inst.Bin, payload).data.lhs else zir.extraData(Inst.Field, payload).data.lhs;
+                const base = lhs.toIndex() orelse continue;
+                switch (tags[@backingInt(base)]) {
+                    .ref => try result.put(arena, data[@backingInt(base)].un_tok.operand, .explicit),
+                    .make_ptr_const => try result.put(arena, lhs, .explicit),
+                    else => {},
+                }
                 continue;
             },
             // Array and tuple initializers use addresses directly, without argument breaks.
@@ -232,18 +245,21 @@ pub fn addresses(arena: Allocator, zir: *const Zir) !Addresses {
         for (refs) |ref| {
             const alloc = ref.toIndexAllowNone() orelse continue;
             switch (tags[@backingInt(alloc)]) {
-                .alloc_mut, .resolve_inferred_alloc => try result.put(arena, ref, {}),
-                .extended => if (data[@backingInt(alloc)].extended.opcode == .alloc) try result.put(arena, ref, {}),
+                .ref => try result.put(arena, data[@backingInt(alloc)].un_tok.operand, .explicit),
+                .alloc_mut, .resolve_inferred_alloc, .make_ptr_const => try result.put(arena, ref, .explicit),
+                .extended => if (data[@backingInt(alloc)].extended.opcode == .alloc) try result.put(arena, ref, .explicit),
                 // AstGen also forms a payload pointer for `x.? = value`.
                 // That write stays in the evaluator's shared cell.
                 .alloc_comptime_mut => if (tag != .optional_payload_safe_ptr and tag != .optional_payload_unsafe_ptr)
-                    try result.put(arena, ref, {}),
+                    try result.put(arena, ref, .explicit),
                 .field_ptr => {
                     // A nested field borrows the root allocation too.
                     var parent = alloc;
                     while (tags[@backingInt(parent)] == .field_ptr) {
                         const field = zir.extraData(Inst.Field, data[@backingInt(parent)].pl_node.payload_index).data;
-                        if ((try result.getOrPut(arena, field.lhs)).found_existing) break;
+                        const entry = try result.getOrPut(arena, field.lhs);
+                        if (entry.found_existing) break;
+                        entry.value_ptr.* = .explicit;
                         parent = field.lhs.toIndex() orelse break;
                     }
                 },

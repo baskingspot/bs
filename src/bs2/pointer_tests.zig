@@ -3069,12 +3069,32 @@ test "C pointers index scalar storage and preserve null and const across calls" 
     , "start", 42);
 }
 
+test "a C peer keeps const and selects the address from the taken arm" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(flag: bool, a: *const u8, b: [*c]u8) u8 {
+        \\    const p = if (flag) a else b;
+        \\    if (@TypeOf(p) != [*c]const u8) return 0;
+        \\    const q: *const u8 = p;
+        \\    return q.*;
+        \\}
+        \\export fn start() u8 {
+        \\    var x: u8 = 11;
+        \\    var y: u8 = 20;
+        \\    return 2 * choose(true, &x, &y) + choose(false, &x, &y);
+        \\}
+    , "start", 42);
+}
+
 test "C pointers reject invalid borrows, null conversions and stack escapes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     inline for (.{
         "const x: u8 = 42; const p: [*c]u8 = &x; return p[0];",
         "var x: u16 = 42; const p: [*c]u8 = &x; return p[0];",
+        "var x: u8 = 42; const p: [*c]const u8 = &x; const q: *u8 = p; return q.*;",
+        "var x: u8 = 42; const p: [*c]u8 = &x; const q: *align(8) u8 = p; return q.*;",
         "const p: [*]u8 = null; return p[0];",
     }) |body| try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { " ++ body ++ " }", "start"));
     try testing.expectError(error.UnsupportedBody, s.begin("export fn start() u8 { const x: u8 = 42; const p: [*c]const u8 = &x; p[0] = 1; return x; }", "start"));
@@ -3086,6 +3106,7 @@ test "C pointers reject invalid borrows, null conversions and stack escapes" {
         \\export fn start() u8 { return leak()[0]; }
     , "start"));
     try tests.checkSource(&s, "fn read(p: [*c]u8) u8 { return p.?[0]; } export fn start() u8 { return read(null); }", "start", error.ReachedUnreachable);
+    try tests.checkSource(&s, "fn narrow(p: [*c]u8) *u8 { return p; } export fn start() u8 { _ = narrow(null); return 1; }", "start", error.ReachedUnreachable);
 }
 
 test "many pointers preserve the element type and can only lose write access" {
@@ -3538,6 +3559,84 @@ test "field pointers retain sibling slice borrows through calls and later writes
     , "start"));
 }
 
+test "tuple and anonymous field addresses retain the owning allocation" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u32 {
+        \\    var x: u32 = 19;
+        \\    _ = &x;
+        \\    const t = .{ x, x };
+        \\    const a = .{ .small = @as(u8, @intCast(x)), .wide = x };
+        \\    const p: @TypeOf(&t) = @fieldParentPtr("1", &t[1]);
+        \\    const q: @TypeOf(&a) = @alignCast(@fieldParentPtr("small", &a.small));
+        \\    if (p != &t or q != &a) return 0;
+        \\    if (@intFromPtr(&t[1]) - @intFromPtr(&t) != 4) return 1;
+        \\    if (@intFromPtr(&a.small) - @intFromPtr(&a) != 4) return 2;
+        \\    return p[1] + q.wide;
+        \\}
+    , "start", 38);
+}
+
+test "anonymous parent uses the field allocation rather than the type example" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u32 {
+        \\    var n: u32 = 11;
+        \\    _ = &n;
+        \\    var a = .{ .x = n, .y = n };
+        \\    var b = .{ .x = n, .y = n };
+        \\    const f = &b.y;
+        \\    const p: @TypeOf(&a) = @fieldParentPtr("y", f);
+        \\    p.x = 23;
+        \\    f.* = 7;
+        \\    return a.x + b.x + p.y;
+        \\}
+    , "start", 41);
+}
+
+test "tuple aliases, zero-bit offsets and underaligned field types" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u32 {
+        \\    const T = struct { u8, u32, void, u0 };
+        \\    var t: T align(2) = .{ 1, 2, {}, 0 };
+        \\    if (@TypeOf(&t[0]) != *u8 or @TypeOf(&t[1]) != *align(2) u32) return 0;
+        \\    const f = &t[1];
+        \\    const p: *align(2) T = @fieldParentPtr("1", f);
+        \\    const q: @TypeOf(&t) = @alignCast(@fieldParentPtr("2", &t[2]));
+        \\    const r: @TypeOf(&t) = @alignCast(@fieldParentPtr("3", &t[3]));
+        \\    if (r != q) return 2;
+        \\    if (@intFromPtr(&t[3]) != @intFromPtr(&t) or q != &t) return 1;
+        \\    p[1] = 21;
+        \\    f.* += 3;
+        \\    return t[1] + q[1];
+        \\}
+    , "start", 48);
+}
+
+test "tuple parent cannot strengthen a borrow without a checked cast" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u32 {
+        \\    const T = struct { u32, u8, u8 };
+        \\    const t: T = .{ 19, 2, 3 };
+        \\    return read(&t[1]);
+        \\}
+        \\fn read(f: *const u8) u32 {
+        \\    const T = struct { u32, u8, u8 };
+        \\    const p:
+    ;
+    const body = " return p[0]; }";
+    try tests.checkSource(&s, prefix ++ "*const T = @alignCast(@fieldParentPtr(\"2\", f));" ++ body, "start", error.ReachedUnreachable);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "*const T = @fieldParentPtr(\"1\", f);" ++ body, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "*T = @alignCast(@fieldParentPtr(\"1\", f));" ++ body, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "*const T = @alignCast(@fieldParentPtr(\"1\", f)); p[0] = 7;" ++ body, "start"));
+}
+
 test "field parent alignment is checked after subtracting the offset" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -3933,6 +4032,85 @@ test "pointer signature replay distinguishes access, signedness, width and value
         try testing.expectError(error.TypeMismatch, s.begin("fn get(p: " ++ ty ++ ") u8 { _ = p; return 1; }" ++ body, "start"));
     }
     try testing.expectError(error.UnsupportedExpression, s.begin("fn get(p: u8) u8 { return p; }" ++ body, "start"));
+}
+
+test "read-only tuple fields retain their owner through scalar calls and C peers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn id(p: *const bool) *const bool { return p; }
+        \\fn read(p: anytype) u8 { return p.*; }
+        \\fn choose(flag: bool, n: u8, other: [*c]u8) u8 {
+        \\    const t = .{ flag, n };
+        \\    const p = id(&t[0]);
+        \\    const owner: @TypeOf(&t) = @fieldParentPtr("0", p);
+        \\    if (owner != &t) return 0;
+        \\    const q = if (p.*) &owner[1] else other;
+        \\    if (@TypeOf(q) != [*c]const u8) return 1;
+        \\    return read(@as(*const u8, q));
+        \\}
+        \\export fn start() u8 {
+        \\    var x: u8 = 20;
+        \\    return 2 * choose(true, 11, &x) + choose(false, 11, &x);
+        \\}
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn id(p: *const u8) [*c]const u8 { return p; }
+        \\fn leak(n: u8) [*c]const u8 { return id(&n); }
+        \\export fn start() u8 { return leak(42)[0]; }
+    , "start"));
+}
+
+test "by-value parameter addresses are stable private copies" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(p: *const f32) f32 { return p.*; }
+        \\fn check(x: f32, y: f32, flag: bool, original: *u8, n: u8) u8 {
+        \\    const p = &x;
+        \\    const b = &flag;
+        \\    const copy = &n;
+        \\    if (b.*) {
+        \\        if (p != &x or p == &y or original == copy) return 1;
+        \\        original.* = 9;
+        \\    }
+        \\    if (read(p) != 12.34 or p.* != x) return 2;
+        \\    return copy.* + original.*;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 33;
+        \\    return check(12.34, 12.34, true, &n, n);
+        \\}
+    , "start", 42);
+}
+
+test "a borrowed pointer can return through a call but a parameter address cannot" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const id = "fn id(p: *const f64) *const f64 { return p; }";
+    try tests.checkSource(&s, id ++
+        \\fn use(x: f64, original: *f64) u8 {
+        \\    const copy: *const f64 = &x;
+        \\    const alias = id(original);
+        \\    original.* = 0.75;
+        \\    if (alias.* != 0.75) return 1;
+        \\    if (id(copy) == original or id(&x).* != 0.25) return 0;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { var n: f64 = 0.25; return use(n, &n); }
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn leak(n: f64) *const f64 { return &n; }
+        \\export fn start() u8 { _ = leak(42); return 0; }
+    , "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(id ++
+        \\fn leak(n: f64) *const f64 { return id(&n); }
+        \\export fn start() u8 { _ = leak(42); return 0; }
+    , "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn write(x: f64) void { const p = &x; p.* = 5; }
+        \\export fn start() u8 { write(3); return 0; }
+    , "start"));
 }
 
 test "private pointers cannot write through const or escape a frame" {

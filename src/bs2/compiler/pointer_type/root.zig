@@ -44,8 +44,14 @@ pub const Passing = enum {
     }
 
     pub fn addressPeer(x: Passing, y: Passing) !Passing {
-        if (x.isSingle() != y.isSingle() or x.isC() != y.isC()) return error.TypeMismatch;
-        if (x.isC()) return if (x == y) x else .c;
+        if (x.isC() or y.isC()) {
+            const other = if (x.isC()) y else x;
+            if (!other.isSingle() and !other.isMany()) return error.TypeMismatch;
+            if (other.isVolatile()) return error.UnsupportedSignature;
+            if (x == .c or y == .c) return .c;
+            return if (other.writableSingle() or other.isMutableMany()) .mutable_c else .c;
+        }
+        if (x.isSingle() != y.isSingle()) return error.TypeMismatch;
         const mode: Passing = if (x.isSingle())
             .forSingle(x.writableSingle() and y.writableSingle(), x.isVolatile() or y.isVolatile())
         else
@@ -194,6 +200,31 @@ test "address peers preserve zero and const independently of order" {
     try testing.expectEqual(Passing.zero_read_only, try Passing.zero_writable.addressPeer(.read_only));
     try testing.expectEqual(Passing.zero_many, try Passing.zero_mutable_many.addressPeer(.many_z));
     try testing.expectError(error.TypeMismatch, Passing.zero_writable.addressPeer(.zero_many));
+}
+
+test "C address peers match Zig in both orders" {
+    const MutableC = @Pointer(.c, .{}, u8, null);
+    const ConstC = @Pointer(.c, .{ .@"const" = true }, u8, null);
+    inline for (.{ MutableC, ConstC }, .{ Passing.mutable_c, Passing.c }) |C, c| {
+        inline for (.{
+            .{ *u8, Passing.writable },
+            .{ *const u8, Passing.read_only },
+            .{ [*]u8, Passing.mutable_many },
+            .{ [*]const u8, Passing.many },
+            .{ [*:0]u8, Passing.mutable_many_z },
+            .{ *allowzero u8, Passing.zero_writable },
+            .{ MutableC, Passing.mutable_c },
+            .{ ConstC, Passing.c },
+        }) |case| {
+            const P, const p = case;
+            const T = @TypeOf(@as(C, undefined), @as(P, undefined));
+            const expected: Passing = if (T == MutableC) .mutable_c else if (T == ConstC) .c else @compileError("unexpected C peer");
+            try testing.expectEqual(expected, try c.addressPeer(p));
+            try testing.expectEqual(expected, try p.addressPeer(c));
+        }
+    }
+    try testing.expectError(error.UnsupportedSignature, Passing.mutable_c.addressPeer(.volatile_writable));
+    try testing.expectError(error.TypeMismatch, Passing.slice.addressPeer(.c));
 }
 
 test "offset proofs match Zig element pointer types" {
