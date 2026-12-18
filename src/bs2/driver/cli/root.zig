@@ -15,7 +15,7 @@ pub const usage =
     \\Usage: bs2 build-exe <root.zig> [options] [-fno-emit-bin | -femit-bin[=<path>]]
     \\       bs2 build [steps] [options] [-- args...]
     \\       bs2 build-obj <root.zig> [-O Debug] [-target <triple>] [-fno-emit-bin | -femit-bin[=<path>]]
-    \\       bs2 build-lib <root.zig> [-static] [-O Debug] [-target <triple>] [-fno-emit-bin | -femit-bin[=<path>]]
+    \\       bs2 build-lib [root.zig] [file.o]... [-static] [-O Debug] [-target <triple>] [-fno-emit-bin | -femit-bin[=<path>]]
     \\       bs2 (build-exe | build-obj | build-lib) <root.zig> [options] [--name <name>] [--listen=- [--cache-dir <dir>]]
     \\       bs2 run <root.zig> [options] [-- args...]
     \\       bs2 translate-c <header.h> [-lc] [-I dir] [-isystem dir] [-idirafter dir] [-D name[=value]] [-target <triple>] [-O Debug]
@@ -115,6 +115,7 @@ pub const Graph = struct {
 const Emit = union(enum) { none, default, path: []const u8 };
 
 pub const Build = struct {
+    /// Empty only for an objects-only static library.
     root: []const u8,
     graph: Graph,
     zig_lib_dir: ?[]const u8,
@@ -302,7 +303,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             c_flags = args[start..i];
             try cc.validateFlags(c_flags);
         } else if (std.mem.startsWith(u8, arg, "-I") or std.mem.startsWith(u8, arg, "-D")) {
-            if (!executable) return error.UnsupportedOption;
+            if (!executable and !library) return error.UnsupportedOption;
             if (arg.len == 2) i += 1;
             if (i == args.len) return error.MissingArgument;
             const value = if (arg.len == 2) args[i] else arg[2..];
@@ -344,13 +345,13 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             try filters.append(arena, args[i]);
         } else {
             if (std.mem.startsWith(u8, arg, "-")) return error.UnsupportedOption;
+            if ((executable or library) and std.mem.endsWith(u8, arg, ".o")) {
+                try objects.append(arena, arg);
+                continue;
+            }
             if (executable) {
                 if (cc.language(arg) != null) {
                     try c_sources.append(arena, .{ .path = arg, .flags = c_flags });
-                    continue;
-                }
-                if (std.mem.endsWith(u8, arg, ".o")) {
-                    try objects.append(arena, arg);
                     continue;
                 }
                 if (std.mem.endsWith(u8, arg, ".a")) {
@@ -363,7 +364,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             root = arg;
         }
     }
-    const file = root orelse return error.MissingRoot;
+    const file = root orelse if (library and objects.items.len != 0) "" else return error.MissingRoot;
     const triple = target orelse "native";
     if (translate) return .{ .translate_c = .{ .header = file, .target = triple, .options = options.items } };
     const zig_lib_dir = maker.fetchRemove(.@"--zig-lib-dir");
@@ -380,7 +381,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     if (emit == .path and emit.path.len == 0) return error.InvalidOutput;
     var listener: ?Listen = null;
     if (listen or (!run and !is_test and emit == .default)) {
-        const implicit = if (is_test) "test" else Io.Dir.path.stem(file);
+        const implicit = if (is_test) "test" else Io.Dir.path.stem(root orelse objects.items[0]);
         const name = provided_name orelse if (graph.modules.count() != 0) graph.modules.keys()[0] else implicit;
         const basename = if (object) try arena.print("{s}.o", .{name}) else if (library) try arena.print("lib{s}.a", .{name}) else name;
         if (basename.len == 0 or std.mem.eql(u8, basename, ".") or std.mem.eql(u8, basename, "..")) return error.InvalidOutput;
@@ -432,7 +433,7 @@ test "translate-c plans one header and forwards ordered preprocessor and Maker o
     try testing.expectError(error.ExpectedDebug, parse(a, &.{ "translate-c", "a.h", "-O", "ReleaseFast" }));
 }
 
-test "only executables accept C, object and archive paths, in input order" {
+test "executables accept C, object and archive paths, libraries accept objects in input order" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -444,7 +445,13 @@ test "only executables accept C, object and archive paths, in input order" {
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "a.o", "b.o" }), b.objects);
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "x.a", "y.a" }), b.archives);
     try testing.expectEqualStrings("x.a", (try parse(a, &.{ "run", "root.zig", "x.a" })).run.archives[0]);
-    for ([_][]const u8{ "build-lib", "build-obj" }) |cmd| try testing.expectError(error.UnexpectedArgument, parse(a, &.{ cmd, "root.zig", "x.o" }));
+    try testing.expectError(error.UnexpectedArgument, parse(a, &.{ "build-obj", "root.zig", "x.o" }));
+    const lib = (try parse(a, &.{ "build-lib", "src/a.o", "b.o", "-static" })).build_lib;
+    try testing.expectEqualStrings("", lib.root);
+    try testing.expectEqualStrings("liba.a", lib.emit.path);
+    const mixed_lib = (try parse(a, &.{ "build-lib", "src/a.o", "-Iheaders", "-Mroot=lib.zig", "b.o", "--listen=-" })).build_lib;
+    try testing.expectEqualStrings("lib.zig", mixed_lib.root);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "src/a.o", "b.o" }), mixed_lib.objects);
     try testing.expectError(error.MissingRoot, parse(a, &.{ "build-exe", "a.o" }));
     const linked = (try parse(a, &.{ "build-exe", "lib.o", "-I", "generated headers", "root.zig", "--listen=-" })).build_exe;
     try testing.expectEqualStrings("lib.o", linked.objects[0]);
@@ -579,7 +586,7 @@ test "Maker links a Debug static Zig library with its generated include director
     for ([_][]const u8{ "-dynamic", "-fentry=start", "-Iheaders", "-DX" }) |flag| {
         try testing.expectError(error.UnsupportedOption, parse(a, &.{ "build-lib", "offset.zig", flag }));
     }
-    for ([_][]const u8{ "a.c", "a.o", "a.a" }) |input| {
+    for ([_][]const u8{ "a.c", "a.a" }) |input| {
         try testing.expectError(error.UnexpectedArgument, parse(a, &.{ "build-lib", "offset.zig", input }));
     }
     try testing.expectError(error.ListenWithExplicitOutput, parse(a, &.{ "build-lib", "offset.zig", "--listen=-", "-femit-bin=x.a" }));

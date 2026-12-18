@@ -165,7 +165,6 @@ pub fn build(b: *std.Build) void {
     bs2.addImport("atom", atom);
     bs2.addImport("elf", elf);
     const relocatable = domains.add("link/elf_relocatable");
-    relocatable.addImport("archive", archive);
     relocatable.addImport("atom", atom);
     relocatable.addImport("dwarf", dwarf);
     bs2.addImport("elf_relocatable", relocatable);

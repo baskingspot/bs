@@ -8,7 +8,6 @@ const Writer = Io.Writer;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
-const archive = @import("archive");
 const atom = @import("atom");
 const Dwarf = @import("dwarf").Dwarf;
 
@@ -44,15 +43,6 @@ fn debugReloc(offset: u32, comptime section: u16, addend: i64) Elf.Rela {
 
 /// The caller owns the object. Code, data and references remain borrowed.
 pub fn link(gpa: Allocator, atoms: []const atom.Atom, data: []const atom.Data) ![]u8 {
-    return emit(gpa, atoms, data, false);
-}
-
-/// Same ownership as link, with the object in an indexed GNU archive.
-pub fn linkArchive(gpa: Allocator, atoms: []const atom.Atom, data: []const atom.Data) ![]u8 {
-    return emit(gpa, atoms, data, true);
-}
-
-fn emit(gpa: Allocator, atoms: []const atom.Atom, data: []const atom.Data, library: bool) ![]u8 {
     var layout: Layout = .{};
     defer layout.symbols.deinit(gpa);
     defer layout.dwarf.deinit(gpa);
@@ -60,15 +50,7 @@ fn emit(gpa: Allocator, atoms: []const atom.Atom, data: []const atom.Data, libra
     const image = try gpa.alloc(u8, layout.size);
     errdefer gpa.free(image);
     try layout.fill(image, atoms, data);
-    if (!library) return image;
-    var exports: std.ArrayList([]const u8) = .empty;
-    defer exports.deinit(gpa);
-    for (layout.symbols.keys(), layout.symbols.values()) |name, symbol| {
-        if (symbol.entry.info.bind == .GLOBAL and symbol.entry.shndx != std.elf.SHN_UNDEF) try exports.append(gpa, name);
-    }
-    const library_image = try archive.write(gpa, image, exports.items);
-    gpa.free(image);
-    return library_image;
+    return image;
 }
 
 const Symbol = struct { entry: Elf.Sym, index: u32 };
@@ -306,17 +288,6 @@ const Layout = struct {
         assert(w.end == image.len);
     }
 };
-
-test "archive index lists only defined globals in layout order" {
-    const image = try linkArchive(testing.allocator, &.{
-        .{ .name = "root:f", .file = "a", .line = 1, .code = "\xe8....\xc3", .calls = &.{.call("external", 1)} },
-        .{ .name = "api", .file = "a", .line = 2, .code = "\xc3", .calls = &.{} },
-    }, &.{ .rodata("root:d", "x", 1), .bss("zero", 8, 8) });
-    defer testing.allocator.free(image);
-    const index = image[68..];
-    try testing.expectEqual(2, std.mem.readInt(u32, index[0..4], .big));
-    try testing.expectStringStartsWith(index[12..], "api\x00zero\x00");
-}
 
 test "relocations follow local-first symbols and use section-relative offsets" {
     const image = try link(testing.allocator, &.{

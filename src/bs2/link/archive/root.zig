@@ -11,38 +11,75 @@ const testing = std.testing;
 
 pub const Member = struct { name: []const u8, bytes: []const u8 };
 
-/// One bs2 ET_REL and its ordered exported names, borrowed until return.
-/// The caller owns the deterministic GNU archive. Failure retains nothing.
-pub fn write(gpa: mem.Allocator, object: []const u8, exports: []const []const u8) ![]u8 {
+pub const Indexed = struct {
+    name: []const u8,
+    bytes: []const u8,
+    exports: []const []const u8,
+
+    fn long(m: Indexed) bool {
+        return m.name.len >= 16 or mem.findScalar(u8, m.name, ' ') != null;
+    }
+};
+
+/// Borrow members and their ordered definitions until return. The caller owns
+/// the deterministic archive. Bound the entire image to GNU 32-bit offsets.
+pub fn write(gpa: mem.Allocator, members: []const Indexed) ![]u8 {
     const prefix = elf.ARMAG.len + @sizeOf(elf.ar_hdr);
     const limit = std.math.maxInt(u32);
-    if (object.len > limit) return error.ImageTooLarge;
     var size: usize = 4;
-    for (exports) |name| {
-        if (name.len > limit or prefix + size + 5 + name.len >= limit) return error.ImageTooLarge;
-        if (name.len == 0 or mem.findScalar(u8, name, 0) != null) return error.InvalidSymbol;
-        size += 4 + name.len + 1;
+    var count: usize = 0;
+    var names: usize = 0;
+    var total: usize = prefix;
+    for (members) |m| {
+        if (m.bytes.len > limit or m.name.len > limit) return error.ImageTooLarge;
+        if (m.name.len == 0 or mem.findAny(u8, m.name, "/\n\x00") != null) return error.InvalidMemberName;
+        if (m.long()) names += m.name.len + 2;
+        total += @sizeOf(elf.ar_hdr) + m.bytes.len + m.bytes.len % 2;
+        if (names + total > limit) return error.ImageTooLarge;
+        count += m.exports.len;
+        for (m.exports) |name| {
+            if (name.len > limit or size + 5 + name.len > limit) return error.ImageTooLarge;
+            if (name.len == 0 or mem.findScalar(u8, name, 0) != null) return error.InvalidSymbol;
+            size += 4 + name.len + 1;
+        }
     }
     // GNU ar counts the final NUL padding in the index, but excludes the
     // newline after an odd object. Offsets point to the member header.
     size += size % 2;
-    const offset: u32 = @intCast(prefix + size);
-    const bytes = try gpa.alloc(u8, @as(usize, offset) + @sizeOf(elf.ar_hdr) + object.len + object.len % 2);
+    names += names % 2;
+    if (names != 0) total += @sizeOf(elf.ar_hdr) + names;
+    if (total + size > limit) return error.ImageTooLarge;
+    const bytes = try gpa.alloc(u8, total + size);
     errdefer gpa.free(bytes);
     var w = Io.Writer.fixed(bytes);
     const record = "{s: <16}{d: <12}{d: <6}{d: <6}{o: <8}{d: <10}`\n";
     try w.writeAll(elf.ARMAG);
     try w.print(record, .{ "/", 0, 0, 0, 0, size });
-    try w.writeInt(u32, @intCast(exports.len), .big);
-    for (exports) |_| try w.writeInt(u32, offset, .big);
-    for (exports) |name| {
+    try w.writeInt(u32, @intCast(count), .big);
+    var offsets = Io.Writer.fixed(try w.writableSlice(count * 4));
+    for (members) |m| for (m.exports) |name| {
         try w.writeAll(name);
         try w.writeByte(0);
-    }
+    };
     if (w.end % 2 != 0) try w.writeByte(0);
-    try w.print(record, .{ "bs2.o/", 0, 0, 0, 0o644, object.len });
-    try w.writeAll(object);
-    if (object.len % 2 != 0) try w.writeByte('\n');
+    if (names != 0) {
+        try w.print(record, .{ "//", 0, 0, 0, 0, names });
+        for (members) |m| if (m.long()) try w.print("{s}/\n", .{m.name});
+        if (w.end % 2 != 0) try w.writeByte('\n');
+    }
+    var at: usize = 0;
+    for (members) |m| {
+        for (m.exports) |_| try offsets.writeInt(u32, @intCast(w.end), .big);
+        var buf: [16]u8 = undefined;
+        const name = if (m.long()) blk: {
+            const ref = try mem.print(&buf, "/{d}", .{at});
+            at += m.name.len + 2;
+            break :blk ref;
+        } else try mem.print(&buf, "{s}/", .{m.name});
+        try w.print(record, .{ name, 0, 0, 0, 0o644, m.bytes.len });
+        try w.writeAll(m.bytes);
+        if (m.bytes.len % 2 != 0) try w.writeByte('\n');
+    }
     assert(w.end == bytes.len);
     return bytes;
 }
@@ -117,7 +154,7 @@ fn header(comptime name: []const u8, comptime size: []const u8) *const [60]u8 {
 }
 
 test "GNU index preserves export order and points at the object header" {
-    const bytes = try write(testing.allocator, "abc", &.{ "sum", "bias" });
+    const bytes = try write(testing.allocator, &.{.{ .name = "bs2.o", .bytes = "abc", .exports = &.{ "sum", "bias" } }});
     defer testing.allocator.free(bytes);
     // 8 magic + 60 header + 4 count + 8 offsets + 9 names + 1 pad = 90.
     try testing.expectEqualStrings("!<arch>\n/               0           0     0     0       22        `\n" ++
@@ -126,15 +163,31 @@ test "GNU index preserves export order and points at the object header" {
 }
 
 test "no exports still emits a zero-count index and even objects have no padding" {
-    const bytes = try write(testing.allocator, "xy", &.{});
+    const bytes = try write(testing.allocator, &.{.{ .name = "bs2.o", .bytes = "xy", .exports = &.{} }});
     defer testing.allocator.free(bytes);
     try testing.expectEqualStrings("4         `\n\x00\x00\x00\x00bs2.o/", bytes[56..78]);
     try testing.expectEqualStrings("2         `\nxy", bytes[120..]);
 }
 
 test "reject ambiguous symbol names" {
-    try testing.expectError(error.InvalidSymbol, write(testing.allocator, "xy", &.{""}));
-    try testing.expectError(error.InvalidSymbol, write(testing.allocator, "xy", &.{"a\x00b"}));
+    for ([_][]const u8{ "", "a\x00b" }) |name| {
+        try testing.expectError(error.InvalidSymbol, write(testing.allocator, &.{.{ .name = "x.o", .bytes = "xy", .exports = &.{name} }}));
+    }
+}
+
+test "index skips unexported members and distinguishes duplicate names across padding" {
+    const members = [_]Indexed{
+        .{ .name = "same.o", .bytes = "a", .exports = &.{"x"} },
+        .{ .name = "123456789012345.o", .bytes = "abc", .exports = &.{} },
+        .{ .name = "same.o", .bytes = "cd", .exports = &.{ "x", "y" } },
+    };
+    const bytes = try write(testing.allocator, &members);
+    defer testing.allocator.free(bytes);
+    // 68 + 22 index + 60 + 20 names = 170. Skip 62 and 64 to reach 296.
+    try testing.expectEqualStrings("\x00\x00\x00\x03\x00\x00\x00\xaa\x00\x00\x01\x28\x00\x00\x01\x28x\x00x\x00y\x00", bytes[68..90]);
+    var r = try Reader.init(bytes);
+    for (members) |m| try testing.expectEqualDeep(Member{ .name = m.name, .bytes = m.bytes }, (try r.next()).?);
+    try testing.expectEqual(null, try r.next());
 }
 
 test "GNU indexes, out-of-order long names, odd padding and duplicate members" {

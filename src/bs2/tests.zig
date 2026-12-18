@@ -10,6 +10,7 @@ const builtin = @import("builtin");
 const elf_relocatable = @import("elf_relocatable");
 const ir = @import("ir");
 const memory = @import("memory");
+const objects = @import("objects");
 
 const Session = @import("Session.zig");
 const x86 = @import("x86.zig");
@@ -923,7 +924,6 @@ test "executable and object rows follow call instructions through line-only edit
 test "direct and archived text retain the same line program as in-memory functions" {
     const Atom = @import("atom").Atom;
     const elf = @import("elf");
-    const objects = @import("objects");
     const functions = [_]Atom{
         .{ .name = "leaf", .file = "src/lib.zig", .line = 140, .code = "abc", .calls = &.{}, .rows = &.{.{ .offset = 2, .line_delta = 3 }} },
         .{ .name = "lib:helper", .file = "other.zig", .line = 7, .code = "de", .calls = &.{} },
@@ -931,7 +931,7 @@ test "direct and archived text retain the same line program as in-memory functio
     };
     const obj = try elf_relocatable.link(gpa, &functions, &.{});
     defer gpa.free(obj);
-    const lib = try elf_relocatable.linkArchive(gpa, &functions, &.{});
+    const lib = try Session.writeArchive(gpa, obj, &.{});
     defer gpa.free(lib);
     for ([_][]const u8{ "short", "a longer caller" }, 0..) |code, i| {
         const caller: Atom = .{ .name = "main", .file = "app.zig", .line = 9, .code = code, .calls = &.{.call("leaf", 1)} };
@@ -1396,6 +1396,30 @@ test "failed or cancelled revisions cannot publish, and signatures are dependenc
     defer gpa.free(recovered);
     try testing.expectEqual(2, s.committed.?.reused);
     try testing.expectEqualSlices(u8, original, recovered);
+}
+
+test "archive indexes only definitions and extracts duplicate basenames independently" {
+    const obj = try elf_relocatable.link(gpa, &.{
+        .{ .name = "root:f", .file = "a", .line = 1, .code = "\xe8....\xc3", .calls = &.{.call("external", 1)} },
+        .{ .name = "api", .file = "a", .line = 2, .code = "\xc3", .calls = &.{} },
+    }, &.{ .rodata("root:d", "x", 1), .bss("zero", 8, 8) });
+    defer gpa.free(obj);
+    const leaf = try elf_relocatable.link(gpa, &.{.{ .name = "leaf", .file = "b", .line = 1, .code = "\xc3", .calls = &.{} }}, &.{});
+    defer gpa.free(leaf);
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestLibrary("root.zig");
+    try testing.expectEqual(null, try s.supply("extern fn leaf() void; export fn start() void { leaf(); }"));
+    try s.generate();
+    const image = try s.finishWithInputs(&.{ .{ .name = "a/x.o", .bytes = obj }, .{ .name = "b/x.o", .bytes = leaf } }, &.{});
+    defer gpa.free(image);
+    const index = image[68..];
+    try testing.expectEqual(4, std.mem.readInt(u32, index[0..4], .big));
+    try testing.expectStringStartsWith(index[20..], "start\x00api\x00zero\x00leaf\x00");
+    var result = try objects.resolve(gpa, &.{}, &.{}, &.{.{ .name = "lib.a", .bytes = image }}, "start");
+    defer result.deinit();
+    try testing.expectEqual(2, result.atoms.len);
+    try testing.expectEqualStrings("leaf", result.atoms[1].name);
 }
 
 test "archive edits move the requested export and retire its old neighbor" {

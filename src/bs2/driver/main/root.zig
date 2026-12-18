@@ -140,8 +140,7 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     };
     // The final supply analyzed all selected roots and their dependencies.
     if (command.checkOnly()) return 0;
-    try session.generate();
-    const image = session.finishWithInputs(revision.objects, revision.archives) catch |err| {
+    const image = revision.emit(&session) catch |err| {
         if (revision.linkHint(err)) |hint| try errors.print("bs2: {s}\n", .{hint});
         return err;
     };
@@ -257,6 +256,7 @@ const Revision = struct {
     }
 
     fn analyze(r: *Revision, host: anytype, session: *Session, command: cli.Command) !void {
+        if (r.root.len == 0) return host.linkInputs(r, &command.build_lib);
         const basename = Dir.path.basename(r.root);
         var requested: ?[]const u8 = switch (command) {
             .@"test" => |t| try session.requestTests(basename, t.filters),
@@ -293,6 +293,12 @@ const Revision = struct {
             requested = try session.supply(bytes);
         }
         if (opts.objects.len + opts.archives.len + opts.c_sources.len != 0) try host.linkInputs(r, opts);
+    }
+
+    fn emit(r: *Revision, session: *Session) ![]u8 {
+        if (r.root.len == 0) return Session.writeArchive(session.gpa, null, r.objects);
+        try session.generate();
+        return session.finishWithInputs(r.objects, r.archives);
     }
 
     /// The reply belongs to this update's arena, including any diagnostic
@@ -340,8 +346,7 @@ const Revision = struct {
             }
             return hash.peekBin();
         }
-        try session.generate();
-        const image = try session.finishWithInputs(r.objects, r.archives);
+        const image = try r.emit(session);
         defer session.gpa.free(image);
         var digest: std.Build.Cache.BinDigest = undefined;
         std.crypto.hash.Blake3.hash(image, &digest, .{});

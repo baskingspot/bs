@@ -12,6 +12,25 @@ const elf_object = @import("elf_object");
 
 pub const Input = struct { name: []const u8, bytes: []const u8 };
 
+/// Borrow inputs until return. The caller owns the archive. Never resolve
+/// references here: each member must remain independently extractable.
+pub fn writeArchive(gpa: Allocator, root: ?[]const u8, inputs: []const Input) ![]u8 {
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const first = @as(usize, @intFromBool(root != null));
+    const members = try arena.alloc(archive.Indexed, first + inputs.len);
+    if (root) |bytes| members[0] = .{ .name = "bs2.o", .bytes = bytes, .exports = try elf_object.exports(arena, bytes) };
+    for (members[first..], inputs) |*member, input| {
+        member.* = .{
+            .name = Io.Dir.path.basename(input.name),
+            .bytes = input.bytes,
+            .exports = try elf_object.exports(arena, input.bytes),
+        };
+    }
+    return archive.write(gpa, members);
+}
+
 pub const Result = struct {
     atoms: []const atom.Atom,
     /// Sections with definitions, local references or pointer initializers.
@@ -385,6 +404,26 @@ fn fixture(first: u8, second: u8, target: u8) [520]u8 {
 
 fn header(comptime name: []const u8) *const [60]u8 {
     return std.fmt.comptimePrint("{s: <48}{s: <10}`\n", .{ name, "520" });
+}
+
+test "object-only libraries index weak definitions without interpreting relocations" {
+    var a = fixture('w', 'a', 'z');
+    a[108] = 0x22; // Weak function.
+    a[184] = 1; // R_X86_64_64 in text, unsupported by the executable linker.
+    const b = fixture('b', 'z', 'a');
+    var inputs = [_]Input{ .{ .name = "one/part.o", .bytes = &a }, .{ .name = "two/part.o", .bytes = &b } };
+    try testing.checkAllAllocationFailures(testing.allocator, checkArchive, .{&inputs});
+    inputs[1].bytes = b[0..519];
+    try testing.expectError(error.InvalidObject, writeArchive(testing.allocator, null, &inputs));
+}
+
+fn checkArchive(gpa: Allocator, inputs: []const Input) !void {
+    const bytes = try writeArchive(gpa, null, inputs);
+    defer gpa.free(bytes);
+    try testing.expectEqualStrings("w\x00a\x00b\x00z\x00", bytes[88..96]);
+    var reader = try archive.Reader.init(bytes);
+    for (inputs) |input| try testing.expectEqualDeep(archive.Member{ .name = "part.o", .bytes = input.bytes }, (try reader.next()).?);
+    try testing.expectEqual(null, try reader.next());
 }
 
 test "both callers bind to the first selected weak COMDAT function" {

@@ -653,6 +653,7 @@ pub fn finish(s: *Session) ![]u8 {
 }
 
 pub const LinkInput = objects.Input;
+pub const writeArchive = objects.writeArchive;
 
 /// Borrow the current link inputs only for this call, even on a Zig cache hit.
 pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []const LinkInput) ![]u8 {
@@ -690,9 +691,11 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
         };
     }
     const image = if (relocatable) object: {
-        if (direct.len != 0 or archives.len != 0) return error.UnsupportedLinkInput;
-        if (attempt.output == .library) break :object try elf_relocatable.linkArchive(s.gpa, atoms, attempt.data.values());
-        break :object try elf_relocatable.link(s.gpa, atoms, attempt.data.values());
+        if (archives.len != 0 or (attempt.output == .object and direct.len != 0)) return error.UnsupportedLinkInput;
+        const obj = try elf_relocatable.link(s.gpa, atoms, attempt.data.values());
+        if (attempt.output == .object) break :object obj;
+        defer s.gpa.free(obj);
+        break :object try writeArchive(s.gpa, obj, direct);
     } else if (direct.len != 0 or archives.len != 0) linked: {
         const entry = attempt.entry.?;
         var resolved = try objects.resolve(s.gpa, atoms, direct, archives, entry);

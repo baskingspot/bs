@@ -97,6 +97,41 @@ fn dataOffset(sym: Elf.Sym, rel: Elf.Rela, trailing: u3) i128 {
     return @as(i128, sym.value) + rel.addend + 4 + trailing;
 }
 
+fn symbolTable(bytes: []const u8, sections: []align(1) const Elf.Shdr, sym: Elf.Shdr) Error!struct { []align(1) const Elf.Sym, []const u8 } {
+    if (sym.entsize != @sizeOf(Elf.Sym) or sym.size == 0 or sym.size % @sizeOf(Elf.Sym) != 0 or
+        sym.link >= sections.len) return error.InvalidObject;
+    const str = sections[sym.link];
+    if (str.type != .STRTAB) return error.InvalidObject;
+    if (sym.flags.shf.COMPRESSED or str.flags.shf.COMPRESSED) return error.UnsupportedObject;
+    const strings = try range(bytes, str.offset, str.size);
+    if (strings.len == 0 or strings[0] != 0 or strings[strings.len - 1] != 0) return error.InvalidObject;
+    const symbols = mem.bytesAsSlice(Elf.Sym, try range(bytes, sym.offset, sym.size));
+    return .{ symbols, strings };
+}
+
+/// Archive indexing needs definitions, not the ability to relocate the code.
+/// The arena owns the list; names borrow bytes.
+pub fn exports(arena: mem.Allocator, bytes: []const u8) ![]const []const u8 {
+    _, const sections = try Reader.headers(bytes);
+    var names: std.ArrayList([]const u8) = .empty;
+    var found = false;
+    for (sections) |s| {
+        if (s.type != .NOBITS) _ = try range(bytes, s.offset, s.size);
+        if (s.type != .SYMTAB) continue;
+        if (found) return error.InvalidObject;
+        found = true;
+        const symbols, const strings = try symbolTable(bytes, sections, s);
+        for (symbols) |sym| {
+            if (sym.name >= strings.len) return error.InvalidObject;
+            if (sym.shndx >= sections.len and sym.shndx < elf.SHN_LORESERVE) return error.InvalidObject;
+            if (sym.shndx == elf.SHN_UNDEF or sym.info.bind == .LOCAL) continue;
+            if (sym.info.bind != .GLOBAL and sym.info.bind != .WEAK and sym.info.bind != elf.STB.GNU_UNIQUE) return error.UnsupportedObject;
+            try names.append(arena, mem.sliceTo(strings[sym.name..], 0));
+        }
+    }
+    return names.items;
+}
+
 pub const Reader = struct {
     bytes: []const u8,
     sections: []align(1) const Elf.Shdr,
@@ -112,7 +147,7 @@ pub const Reader = struct {
     previous_end: u64,
     shstrndx: u16,
 
-    pub fn init(bytes: []const u8) Error!Reader {
+    fn headers(bytes: []const u8) Error!struct { *align(1) const Elf.Ehdr, []align(1) const Elf.Shdr } {
         if (!mem.startsWith(u8, bytes, elf.MAGIC)) return error.InvalidObject;
         if (bytes.len < @sizeOf(elf.Ident)) return error.InvalidObject;
         const id = mem.bytesAsValue(elf.Ident, bytes[0..@sizeOf(elf.Ident)]);
@@ -126,6 +161,11 @@ pub const Reader = struct {
         if (h.shnum == 0) return error.UnsupportedObject; // Extended numbering.
         const sections = mem.bytesAsSlice(Elf.Shdr, try range(bytes, h.shoff, @as(usize, h.shnum) * @sizeOf(Elf.Shdr)));
         if (sections[0].type != .NULL) return error.InvalidObject;
+        return .{ h, sections };
+    }
+
+    pub fn init(bytes: []const u8) Error!Reader {
+        const h, const sections = try headers(bytes);
         var table: ?usize = null;
         var group: ?Elf.Shdr = null;
         var member: ?usize = null;
@@ -201,15 +241,7 @@ pub const Reader = struct {
             }
         }
         const index = table orelse return error.UnsupportedObject;
-        const sym = sections[index];
-        if (sym.entsize != @sizeOf(Elf.Sym) or sym.size == 0 or sym.size % @sizeOf(Elf.Sym) != 0 or
-            sym.link >= sections.len) return error.InvalidObject;
-        const str = sections[sym.link];
-        if (str.type != .STRTAB) return error.InvalidObject;
-        if (sym.flags.shf.COMPRESSED or str.flags.shf.COMPRESSED) return error.UnsupportedObject;
-        const strings = try range(bytes, str.offset, str.size);
-        if (strings.len == 0 or strings[0] != 0 or strings[strings.len - 1] != 0) return error.InvalidObject;
-        const symbols = mem.bytesAsSlice(Elf.Sym, try range(bytes, sym.offset, sym.size));
+        const symbols, const strings = try symbolTable(bytes, sections, sections[index]);
         if (group) |g| {
             if (g.link != index or g.info == 0 or g.info >= symbols.len) return error.UnsupportedObject;
             const signature = symbols[g.info];
