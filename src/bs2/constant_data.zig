@@ -130,7 +130,8 @@ pub fn globals(arena: Allocator, scratch: Allocator, atoms: *std.array_hash_map.
 }
 
 fn storage(arena: Allocator, scratch: Allocator, p: *const Program, symbol: []const u8, kind: Data.Kind, global: Program.Global, addresses: *std.ArrayList(Address)) !Data {
-    const layout = global.ty.layout();
+    var layout = global.ty.layout();
+    if (global.indirect) |passing| layout = .{ .size = if (passing.isSlice()) 16 else 8, .alignment = 8 };
     if (kind == .data and global.operand == .zero and global.ty == .scalar) return .bss(symbol, layout.size, layout.alignment);
     if (global.operand == .undef) {
         const bytes = try arena.alloc(u8, layout.size);
@@ -163,7 +164,7 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
     for (operands, 0..) |operand, i| {
         const row = bytes[i * stride.size ..][0..stride.size];
         switch (elem) {
-            .type_value, .slice, .incomplete, .row, .vector, .callback, .address, .address_table => return error.UnsupportedSignature,
+            .type_value, .slice, .incomplete, .row, .vector, .callback, .address => return error.UnsupportedSignature,
             .scalar => |ty| try write(p, row, ty, operand),
             .record => |record| {
                 const init = try p.recordFields(elem, operand, fields);

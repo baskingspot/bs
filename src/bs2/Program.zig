@@ -1155,7 +1155,6 @@ pub const Element = union(enum) {
     incomplete: ?*const Inst.Data,
     slice: Slice,
     address: Address,
-    address_table: Address,
     callback: *const Signature,
     type_value,
 
@@ -1207,7 +1206,7 @@ pub const Element = union(enum) {
         if (e == .row) return e.row.layout();
         if (e == .vector) return e.vector.layout() catch unreachable;
         if (e == .slice) return .{ .size = 16, .alignment = 8 };
-        if (e == .type_value or e == .callback or e == .address or e == .address_table) return .{ .size = 8, .alignment = 8 };
+        if (e == .type_value or e == .callback or e == .address) return .{ .size = 8, .alignment = 8 };
         return if (e == .record) e.record.layout else e.scalar.layout();
     }
 };
@@ -1313,15 +1312,40 @@ pub const Array = struct {
 
 pub const Global = struct {
     ty: Element,
+    // For pointer slots ty describes the pointee, not the stored words.
+    indirect: ?pointer.Passing,
     operand: Inst.Ref,
     owner: ?Inst.Index,
     alignment: ?std.mem.Alignment,
     read_only: bool,
 
     pub fn scalar(g: Global) !Scalar {
-        return if (g.ty == .scalar) g.ty.scalar else error.TypeMismatch;
+        return if (g.indirect == null and g.ty == .scalar) g.ty.scalar else error.TypeMismatch;
     }
 };
+
+pub fn localUndefined(p: *const Program, body: []const Inst.Index, declared: Inst.Ref, owner: Inst.Index) !Global {
+    const ptr = try pointer.decode(&p.zir, declared);
+    const child = if (ptr) |info| info.elem else declared;
+    // Only the type name and its pointer constructor may precede the break.
+    for (body[0 .. body.len - 1]) |i| {
+        if (i.toRef() != child and i.toRef() != declared) return error.UnsupportedDeclaration;
+    }
+    const elem: Element = if (child.toIndex() == null)
+        .{ .scalar = .{ .integer = try intType(child) } }
+    else blk: {
+        const record = if (names.isThis(&p.zir, child)) try p.recordType(owner) else named: {
+            const name = try p.declName(child);
+            const member = try names.findMember(&p.zir, .checked, p.zir.typeDecls(owner), name) orelse break :named try p.argumentRecord(name);
+            break :named try p.recordType(try p.recordDecl(p.zir.getDeclaration(member)));
+        };
+        const ty = record orelse return error.UnsupportedSignature;
+        if (ty.hasBorrow(.any)) return error.UnsupportedSignature;
+        break :blk .{ .record = ty };
+    };
+    if (ptr) |info| if (!info.passing.isSingle() and elem != .scalar) return error.UnsupportedSignature;
+    return .{ .ty = elem, .indirect = if (ptr) |info| info.passing else null, .operand = .undef, .owner = owner, .alignment = null, .read_only = false };
+}
 
 pub const StaticPointer = struct {
     pub const Access = struct { writable: bool, optional: bool };
@@ -1369,6 +1393,7 @@ fn integerGlobal(p: *const Program, decl: Decl, body: []const Inst.Index, declar
     };
     return .{
         .ty = .{ .scalar = .{ .integer = try intType(declared) } },
+        .indirect = null,
         .operand = operand,
         .owner = null,
         .alignment = if (decl.align_body) |align_body| explicit: {
@@ -1392,7 +1417,7 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         if (decl.kind == .@"var" and operand == .undef and body.len == 1) {
             if (try pointer.decode(&p.zir, declared)) |outer| {
                 if (outer.passing == .many) if (try pointer.decode(&p.zir, outer.elem)) |inner| {
-                    return .{ .ty = .{ .address_table = try .decode(inner) }, .operand = operand, .owner = owner, .alignment = null, .read_only = false };
+                    return .{ .ty = .{ .address = try .decode(inner) }, .indirect = outer.passing, .operand = operand, .owner = owner, .alignment = null, .read_only = false };
                 };
             }
         }
@@ -1447,7 +1472,7 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         if (field.ty == .record_pointer or field.ty == .context or field.ty == .optional_context) continue;
         if (field.ty != .scalar or (field.ty.scalar != .integer and field.ty.scalar != .boolean)) return error.UnsupportedSignature;
     }
-    return .{ .ty = .{ .record = record }, .operand = try p.result(init), .owner = owner, .alignment = null, .read_only = decl.kind == .@"const" };
+    return .{ .ty = .{ .record = record }, .indirect = null, .operand = try p.result(init), .owner = owner, .alignment = null, .read_only = decl.kind == .@"const" };
 }
 
 fn fileType(p: *const Program, ty: Inst.Ref) !bool {

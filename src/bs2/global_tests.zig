@@ -4,6 +4,101 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "local namespace statics survive calls and stay distinct across declarations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn step(reset: bool) u8 {
+        \\    const A = struct {
+        \\        var n: u8 = undefined;
+        \\        fn bump() void { n += 3; }
+        \\    };
+        \\    const B = struct { var n: u8 = undefined; };
+        \\    if (reset) {
+        \\        A.n = 5;
+        \\        B.n = 17;
+        \\    }
+        \\    A.bump();
+        \\    return A.n + B.n;
+        \\}
+        \\export fn start() u8 {
+        \\    const first = step(true);
+        \\    return first + step(false);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 53);
+    const edited = "const unrelated = 1;\n" ++ source;
+    const image = try s.compile(edited, "start");
+    defer testing.allocator.free(image);
+    try tests.compareFresh(testing.allocator, edited, "start", image);
+    if (tests.native) try tests.execute(image, .{ .exited = 53 });
+}
+
+test "a method writes through the pointer stored in its enclosing namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        const Item = struct { n: u8 };
+        \\        var ptr: *Item = undefined;
+        \\        fn set() void { ptr.* = .{ .n = 42 }; }
+        \\    };
+        \\    var x: S.Item = .{ .n = 1 };
+        \\    S.ptr = &x;
+        \\    const old = x;
+        \\    S.set();
+        \\    return old.n + x.n;
+        \\}
+    , "start", 43);
+}
+
+test "local static slice field updates keep both descriptor words" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct { var view: []const u8 = undefined; };
+        \\    S.view = "abcde";
+        \\    S.view.ptr += 1;
+        \\    S.view.len -= 2;
+        \\    if (S.view.len != 3) return 0;
+        \\    return S.view[2];
+        \\}
+    , "start", 100);
+}
+
+test "a local static pointer cannot turn a stack borrow into a static result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn escape() *u8 {
+        \\    const S = struct { var ptr: *u8 = undefined; };
+        \\    var x: u8 = 17;
+        \\    S.ptr = &x;
+        \\    return S.ptr;
+        \\}
+        \\export fn start() u8 { return escape().*; }
+    ;
+    try testing.expectError(error.UnsupportedBody, s.begin(source, "start"));
+}
+
+test "a local static record receives a runtime initializer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        n: u8,
+        \\        fn read() anyerror!u8 { return 31; }
+        \\        var value: @This() = undefined;
+        \\    };
+        \\    S.value = .{ .n = S.read() catch 0 };
+        \\    return S.value.n;
+        \\}
+    , "start", 31);
+}
+
 test "integer round trips can return static addresses but not stack borrows after edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
