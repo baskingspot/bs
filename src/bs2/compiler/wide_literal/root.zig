@@ -133,6 +133,17 @@ pub const Number = union(enum) {
         return a.view(&left).order(b.view(&right));
     }
 
+    pub fn fromSlot(arena: Allocator, bytes: []const u8, ty: Int) !Number {
+        if (ty.bits() < @bitSizeOf(Small)) return .{
+            .small = std.mem.readVarPackedInt(Small, bytes, 0, ty.bits(), .little, ty.signedness()),
+        };
+        var result = big.Mutable.init(try arena.alloc(Limb, big.calcNonZeroTwosCompLimbCount(ty.bits())), 0);
+        result.readTwosComplement(bytes, ty.bits(), .little, ty.signedness());
+        const n = result.toConst();
+        if (n.fits(Small)) return .{ .small = try n.toInt(Small) };
+        return .{ .spill = .{ .value = n } };
+    }
+
     pub fn writeField(n: Number, bytes: []u8, offset: u16, ty: Int) !void {
         var buf: Buffer = undefined;
         const value = n.view(&buf);

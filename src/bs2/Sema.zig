@@ -1917,6 +1917,12 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
         const ty, const ref = try s.localWord(value);
         break :blk .{ .emitted = .{ .ty = .{ .scalar = ty }, .value = ref } };
     };
+    if (call == .inline_vector and call.inline_vector == .indirect_vector) {
+        const v = call.inline_vector.indirect_vector;
+        result.* = .{ .vector = v.ty };
+        try s.endReturn(v.ptr);
+        return s.finish(.qword);
+    }
     if (call == .packed_value) {
         const v = call.packed_value;
         result.* = .{ .direct = .{ .packed_decl = .{ .file = v.ty.def.file, .ref = v.ty.def.ref } } };
@@ -1961,6 +1967,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
             .type_value => |ty| .{ .type_value = ty },
             .field_names => |fields| .{ .field_names = fields },
             .vector => |v| .{ .vector = try v.clone(parent.arena) },
+            .inline_vector => |v| .{ .vector = try Comptime.Vector.clone(.{ .numbers = v.vector_arg }, parent.arena) },
             else => return error.UnsupportedSignature,
         } };
         try s.endReturn(try s.coerce(.{ .literal = 0 }, byte));
@@ -13832,6 +13839,14 @@ fn vectorSplat(s: *Sema, v: Program.Vector, rhs: Inst.Ref, depth: u32) !Local {
         const lanes = try s.arena.alloc(Wide, 1);
         lanes[0] = try s.wideValue(rhs, depth + 1, ty);
         return .{ .wide_vector = .{ .len = v.len, .lanes = lanes } };
+    }
+    if (v.lane == .layout_int or v.lane.child().extendedFloat()) {
+        const out = try IndirectVector.init(s, v);
+        const value = try s.infer(s.splatOperand(rhs), depth + 1, null);
+        try out.write(s, 0, value);
+        const stride: u32 = @intCast(indirectStride(v.lane.child()));
+        for (1..v.len) |j| try s.copyToFreshArray(try out.lanePtr(s, j), out.ptr, stride);
+        return .{ .indirect_vector = out };
     }
     const lane = try vectorScalar(v);
     const scalar = try s.scalarValue(lane, s.splatOperand(rhs), depth + 1);
@@ -31021,15 +31036,15 @@ fn inlineVector(s: *Sema, value: Local, ordinary: bool) !Program.Argument {
     return .{ .inline_vector = .{ .small = .{ .lane = vectorInt(value), .refs = refs } } };
 }
 
-fn vectorArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, depth: u32, ty: Program.Vector) !Program.Argument {
+fn vectorArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, depth: u32, ty: Program.Vector) !?Program.Argument {
     const p = &s.file.program;
     if (try s.findLocal(arg)) |value| {
-        if (value != .vector_arg) return error.RuntimeArgument;
+        if (value != .vector_arg) return null;
         if (!std.meta.eql(value.vector_arg.ty, ty)) return error.TypeMismatch;
         return .{ .vector_arg = value.vector_arg };
     }
     const i = arg.toIndex() orelse return error.TypeMismatch;
-    if (p.tag(i) != .array_init and p.tag(i) != .array_init_anon) return error.UnsupportedExpression;
+    if (p.tag(i) != .array_init and p.tag(i) != .array_init_anon) return null;
     const array = try aggregate.arrayInit(&p.zir, i);
     if (array.ty != call.toRef() and array.ty != .none) return error.UnsupportedExpression;
     if (array.operands.len != ty.len) return error.TypeMismatch;
@@ -32048,6 +32063,12 @@ fn indirectValue(s: *Sema, ty: Program.TypeValue, value: Local) !ir.Ref {
     if (value.booleanVector() and ty.vector.lane.child().is(.bool_type)) {
         const lanes = try s.coerceLanes(value, ty.vector.len, .boolean);
         return (try s.vectorArray(lanes)).ptr;
+    }
+    if (value == .wide_vector) {
+        const v = (try s.coerceVector(value, ty.vector)).wide_vector;
+        const out = try IndirectVector.init(s, ty.vector);
+        for (0..v.len) |j| try out.write(s, j, .{ .wide = v.lanes[if (v.lanes.len == 1) 0 else j] });
+        return out.ptr;
     }
     if (value == .indirect_vector) {
         if (!std.meta.eql(ty.vector, value.indirect_vector.ty)) return error.TypeMismatch;
@@ -33074,7 +33095,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             } else if (sig.comptimeInt(param.ty))
                 try s.integerArgument(arg, depth + 1, null)
             else if (sig.comptimeVector(param)) |ty|
-                try s.vectorArgument(i, arg, depth + 1, ty)
+                try s.vectorArgument(i, arg, depth + 1, ty) orelse return error.RuntimeArgument
             else if (try sig.dependentVector(callee, decl.decl, param, index)) |ty| blk: {
                 const bits = try ty.lane.bits();
                 if (ordinary and bits != 0 and bits <= 64 and !ty.lane.child().is(.bool_type)) break :blk .fixed;
@@ -33364,9 +33385,11 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             if (folding) {
                 if (sig.indirect_vectors[index]) |source| if (instance[source] == .type_arg) {
                     if (g.result == .type_call or (g.result == .vector_child and g.result.vector_child == source) or (g.result == .parameter and g.result.parameter == source)) {
-                        instance[index] = try s.vectorArgument(i, arg, depth + 1, instance[source].type_arg.vector);
-                        if (g.result != .parameter) inline_only = true;
-                        continue;
+                        if (try s.vectorArgument(i, arg, depth + 1, instance[source].type_arg.vector)) |known| {
+                            instance[index] = known;
+                            if (g.result != .parameter) inline_only = true;
+                            continue;
+                        }
                     }
                 };
             }
@@ -33516,7 +33539,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     break :result .inline_optional;
                 },
                 .vector => |v| {
-                    if (s.evaluation.depth != 0) break :result .vector;
+                    if (s.evaluation.depth != 0 and !v.indirect()) break :result .vector;
                     if (ordinary) inline_only = true;
                     if (named.widened.count() != 0) break :result .widened_bytes;
                     named.vector_result = v;
@@ -33564,7 +33587,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             if (ty == .type_value and ty.type_value == .vector) {
                 named.vector_result = ty.type_value.vector;
                 if (ordinary) inline_only = true;
-                kind = if (s.evaluation.depth == 0) .inline_vector else .vector;
+                kind = if (s.evaluation.depth == 0 or ty.type_value.vector.indirect()) .inline_vector else .vector;
             } else {
                 sig.result = named.runtimeResult(ty) catch |err| return s.signatureFailure(decl, .result, err);
                 if (!ordinary and sig.result == .extended and slots == 0) kind = .extended_float;
@@ -34032,7 +34055,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             const ty = decl.instance[payload.?.result.parameter].type_arg.optional_wide.child();
             return .{ .inline_optional = try child.optionalWideCast(ty, operand, 0) };
         }
-        if (kind == .inline_vector) return .{ .inline_vector = try child.coerceVector(try child.infer(operand, 0, null), child.vector_result.?) };
+        if (kind == .inline_vector and depth == 0) return .{ .inline_vector = try child.coerceVector(try child.infer(operand, 0, null), child.vector_result.?) };
         if (child.type_result) if (operand.toIndex()) |inst| {
             if (error_flow.isCall(p.tag(inst))) try child.bindLocal(operand);
         };
@@ -34044,14 +34067,21 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             const value = try child.infer(operand, 0, null);
             if (value != .field_names) return error.TypeMismatch;
             break :blk .{ .field_names = value.field_names };
-        } else if (kind == .vector) blk: {
+        } else if (kind == .vector or kind == .inline_vector) blk: {
             const vector = child.vector_result.?;
             const value = try child.infer(operand, 0, null);
             if (value == .vector_arg) {
                 if (!std.meta.eql(vector, value.vector_arg.ty)) return error.TypeMismatch;
+                if (kind == .inline_vector) return .{ .inline_vector = value };
                 break :blk .{ .vector = .{ .numbers = value.vector_arg } };
             }
             const lanes = try child.coerceVector(value, vector);
+            // Keep the stores in the wrapper's IR until the interpreter has
+            // executed them. Only already folded lanes can discard that IR.
+            if (depth != 0 and vector.indirect()) {
+                const ty: Program.TypeValue = .{ .vector = vector };
+                return .{ .inline_vector = indirectLocal(ty, try child.indirectValue(ty, lanes)) };
+            }
             if (lanes == .bool_lanes or lanes == .float_vector) {
                 const numbers = try s.arena.alloc(Number, vector.len);
                 for (numbers, 0..) |*n, j| {

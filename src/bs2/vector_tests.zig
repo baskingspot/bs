@@ -1672,6 +1672,47 @@ test "folded bitwise calls cannot read a runtime vector parameter" {
     , "main"));
 }
 
+test "comptime splat returns a full vector of padded integer and float lanes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn splat(comptime T: type, rhs: T) T { return @splat(rhs[0]); }
+        \\fn check(comptime T: type, comptime x: T) bool {
+        \\    const v = comptime splat(T, x);
+        \\    return v[0] == x[0] and v[1] == x[0] and v[2] == x[0];
+        \\}
+        \\export fn start() u8 {
+        \\    if (!check(@Vector(3, i65), .{ -(1 << 64), 3, 9 })) return 1;
+        \\    if (!check(@Vector(3, u129), .{ (1 << 128) + 5, 6, 8 })) return 2;
+        \\    if (!check(@Vector(3, f128), .{ -0x1.0000000000000000000000000001p0, 0.5, 2.0 })) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "comptime vector returns freeze edited lanes before the next call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn identity(comptime T: type, x: T) T { return x; }
+        \\fn edit(comptime T: type, input: T) T {
+        \\    var v = input;
+        \\    v[1] = -11;
+        \\    return identity(T, v);
+        \\}
+        \\fn check(comptime T: type, comptime x: T, comptime y: T) u8 {
+        \\    const a = comptime edit(T, x);
+        \\    const b = comptime edit(T, y);
+        \\    if (a[0] != -7 or a[1] != -11 or a[2] != 1 << 256) return 1;
+        \\    if (b[0] != 42 or b[1] != -11 or b[2] != -1) return 2;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 {
+        \\    return check(@Vector(3, i258), .{ -7, 8, 1 << 256 }, .{ 42, 5, -1 });
+        \\}
+    , "start", 42);
+}
+
 test "nested comptime calls preserve vector arguments and their spill limbs" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

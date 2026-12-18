@@ -195,6 +195,7 @@ pub const Outputs = struct {
     result: union(enum) {
         direct: Result,
         words: Int,
+        vector: Program.Vector,
         wide: struct { ty: Int, status: ir.Ref },
         optional_bytes: ir.Ref,
         record: *const Program.Record,
@@ -297,6 +298,16 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
             const len = try graph.mem.load(machine.scratch[slot], 8);
             if (len > max_values) return error.NoSpaceLeft;
             break :blk .{ .result = .{ .optional_bytes = try readBytes(parent.arena, &graph.mem, bits, len) }, .bits = 0 };
+        },
+        .vector => |v| blk: {
+            // Only the numbers escape. Each addressable slot has padding
+            // beyond the logical lane bits, including for extended floats.
+            const stride = v.lane.child().indirectStride();
+            const ty = if (v.lane == .layout_int) v.lane.layout_int else try Int.init(.unsigned, try v.lane.bits());
+            const bytes = try readBytes(a, &graph.mem, bits, v.len * stride);
+            const lanes = try parent.arena.alloc(Number, v.len);
+            for (lanes, 0..) |*lane, j| lane.* = try Number.fromSlot(parent.arena, bytes[j * stride ..][0..stride], ty);
+            break :blk .{ .result = .{ .vector = .{ .numbers = .{ .ty = v, .lanes = lanes } } }, .bits = 0 };
         },
         .wide => |w| blk: {
             const absent = try graph.mem.load(machine.scratch[w.status], 1) != 0;
