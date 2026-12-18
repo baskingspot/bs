@@ -3218,6 +3218,39 @@ const LayoutQuery = struct {
         };
     }
 
+    fn singlePointerType(q: LayoutQuery, ref: Inst.Ref, depth: u32) !?Program.TypeValue {
+        const i = ref.toIndex() orelse return null;
+        const p = &q.file.program;
+        if (p.tag(i) == .optional_type) {
+            const operand = p.data(i).un_node.operand;
+            var ty = if (q.scalar != null) try q.resolveType(operand, depth + 1) else blk: {
+                const local = try q.sema.infer(operand, depth + 1, null);
+                if (local != .type_value) return error.TypeMismatch;
+                break :blk local.type_value;
+            };
+            if (ty != .single_pointer or ty.single_pointer.optional) return error.UnsupportedExpression;
+            ty.single_pointer.optional = true;
+            return ty;
+        }
+        if (p.tag(i) != .ptr_type) return null;
+        const ptr = p.data(i).ptr_type;
+        if (ptr.size != .one) return null;
+        var alignment: ?std.mem.Alignment = null;
+        const operand = if (ptr.flags.has_align) blk: {
+            const aligned = try pointer.aligned(&p.zir, ptr);
+            alignment = try pointer.byteAlignment(try q.length(aligned.alignment, depth + 1));
+            break :blk aligned.child;
+        } else (try pointer.decode(&p.zir, ref)).?.elem;
+        const child = try q.resolveType(operand, depth + 1);
+        if (child == .array) return .{ .array_pointer = .{
+            .ty = child.array.ty,
+            .mode = if (ptr.flags.is_mutable) .writable else .read_only,
+            .sentinel = child.array.sentinel,
+            .alignment = alignment,
+        } };
+        return .{ .single_pointer = .{ .child = try child.scalar(), .writable = ptr.flags.is_mutable, .optional = false, .alignment = alignment } };
+    }
+
     fn sequenceType(q: LayoutQuery, i: Inst.Index, depth: u32) !Program.TypeValue {
         const p = &q.file.program;
         if (p.tag(i) == .vector_type) return q.vectorType(i, depth);
@@ -3754,8 +3787,10 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
     walk.remaining -= 1;
     const p = &file.program;
     if (ref == .bool_true or ref == .bool_false) return .{ .boolean = ref == .bool_true };
-    if (try sliceAlias(p, ref)) |info| return .{ .type_value = .{ .pointer = info } };
     if (literalType(p, ref)) |ty| return .{ .type_value = ty };
+    const types: LayoutQuery = .{ .sema = s, .file = file, .scalar = .{ .walk = walk, .baseline = baseline } };
+    if (try types.singlePointerType(ref, depth)) |ty| return .{ .type_value = ty };
+    if (try sliceAlias(p, ref)) |info| return .{ .type_value = .{ .pointer = info } };
     // Scalar replay resolves the binding again in its declaring file.
     if (ref.toIndex()) |i| if (s.files.platformComparison(p, i, null)) |comparison| {
         return .{ .boolean = (try comparison.resolve(.builtin)).? };
@@ -3819,10 +3854,7 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
             if (ty != .float or (if (tag == .float_cast) !value.isFloat() else value != .integer)) return error.TypeMismatch;
             return .{ .float = .{ .width = ty.float, .bits = try value.floatBits(ty.float, true) } };
         },
-        .array_type, .array_type_sentinel, .vector_type => {
-            const query: LayoutQuery = .{ .sema = s, .file = file, .scalar = .{ .walk = walk, .baseline = baseline } };
-            return .{ .type_value = try query.sequenceType(i, depth) };
-        },
+        .array_type, .array_type_sentinel, .vector_type => return .{ .type_value = try types.sequenceType(i, depth) },
         .as_node => {
             const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
             if (p.floatOperandType(cast.dest_type) != cast.dest_type) {
@@ -5801,6 +5833,8 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
     const arg_type = if (expected != null and expected.? == .integer) expected.?.integer else null;
     const p = &s.file.program;
     if (literalType(p, ref)) |ty| return .{ .type_value = ty };
+    const types: LayoutQuery = .{ .sema = s, .file = s.file };
+    if (try types.singlePointerType(ref, depth)) |ty| return .{ .type_value = ty };
     if (try s.pointerType(ref)) |info| return .{ .type_value = .{ .pointer = info } };
     if (ref.toIndex()) |i| if (isTypeQuery(p, i)) return s.typeQuery(i);
     if (ref.toIndex()) |i| if (Extrema.read(p, i)) |op| {
@@ -5854,10 +5888,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             const bits = std.math.cast(u16, s.knownInt(width) orelse return error.RuntimeArgument) orelse return error.OutOfRange;
             return .{ .type_value = try reifyInt(signedness, bits) };
         },
-        .array_type, .array_type_sentinel, .vector_type => {
-            const query: LayoutQuery = .{ .sema = s, .file = s.file };
-            return .{ .type_value = try query.sequenceType(i, depth) };
-        },
+        .array_type, .array_type_sentinel, .vector_type => return .{ .type_value = try types.sequenceType(i, depth) },
         .float => return .{ .float_literal = p.data(i).float },
         .float128 => return .{ .float_literal = p.zir.extraData(Inst.Float128, p.data(i).pl_node.payload_index).data.get() },
         .bitcast, .float_cast, .float_from_int => |tag| blk: {
@@ -13735,6 +13766,7 @@ fn typeArgument(s: *Sema, arg: Inst.Ref, returns_names: bool) !Program.Argument 
     if (ref.toIndex()) |i| {
         // Unlike a result location, a type argument can demand a bare call.
         if (ref == arg and (p.tag(i) == .call or p.tag(i) == .field_call)) try s.bindLocal(ref);
+        if (p.tag(i) == .ptr_type or p.tag(i) == .optional_type) try s.bindLocal(ref);
         if (p.tag(i) == .field_ptr_load or p.tag(i) == .decl_val) {
             if (try s.importPath(ref)) |path| {
                 if (path.fields.len == 0) if (try s.file.recordTypeArgument(path.start.decl)) |ty| return .{ .record_type = ty };
@@ -17283,6 +17315,7 @@ fn typeId(local: Local) !std.lang.TypeId {
     if (ty == .vector) return .vector;
     if (ty == .array) return .array;
     if (ty == .optional_comptime_int) return .optional;
+    if (ty == .single_pointer) return if (ty.single_pointer.optional) .optional else .pointer;
     if (ty == .pointer or ty == .array_pointer) return .pointer;
     if (ty.is(.comptime_int_type)) return .comptime_int;
     if (ty.is(.bool_type)) return .bool;

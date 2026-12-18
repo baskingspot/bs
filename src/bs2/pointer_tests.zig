@@ -9,6 +9,29 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "pointer type equality preserves qualifiers, child identity and array sentinels" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const same = *const [2]u8 == *const [2]u8;
+        \\fn matches(comptime P: type) bool { return P == *const i32; }
+        \\export fn answer() u8 {
+        \\    const T = i32;
+        \\    if (*const u8 == *u8) return 1;
+        \\    if (?*T != ?*i32) return 2;
+        \\    if (*T == ?*T or *T == *c_int) return 3;
+        \\    const A = [3:0]u8;
+        \\    if (*const A != @TypeOf("abc")) return 4;
+        \\    if (@TypeOf("abc") == *const [3]u8) return 5;
+        \\    if (*[3:0]u8 == *const [3:0]u8 or *[2]u8 == *[3]u8) return 6;
+        \\    if (!same or !matches(*const i32) or matches(*i32)) return 7;
+        \\    if (*u32 == *align(4) u32 or *align(1) [2]u8 == *[2]u8) return 8;
+        \\    return 42;
+        \\}
+    , "answer", 42);
+    try testing.expectError(error.TypeMismatch, s.begin("export fn answer() u8 { return if (*u8 < *u16) 1 else 0; }", "answer"));
+}
+
 test "integer array pointers retain address and length on slice return" {
     const source =
         \\fn view(comptime P: type, comptime n: usize, addr: usize) error{Full}![]u16 {

@@ -254,6 +254,10 @@ pub const Decl = struct {
             .layout_int => |int| try writer.print("I{d}", .{@backingInt(int)}),
             .array => |a| try writeArray(writer, .{ .ty = a.ty, .mode = .value, .sentinel = a.sentinel, .alignment = null }),
             .array_pointer => |array| try writeArray(writer, array),
+            .single_pointer => |ptr| {
+                try writer.print("S{d}{d}:{d}:", .{ @intFromBool(ptr.optional), @intFromBool(ptr.writable), if (ptr.alignment) |a| a.toByteUnits() else 0 });
+                try writeScalar(writer, ptr.child);
+            },
             .pointer => |ptr| try writer.print("P{d}:{d}:{d}", .{ @backingInt(ptr.passing()), if (ptr.attrs.alignment) |a| a.toByteUnits() else 0, @backingInt(ptr.child) }),
             .optional_comptime_int => try writer.writeByte('?'),
             .vector => unreachable,

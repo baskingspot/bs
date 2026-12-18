@@ -1581,12 +1581,13 @@ pub const TypeValue = union(enum) {
     layout_int: Int,
     vector: Vector,
     pointer: pointer.Info,
+    single_pointer: struct { child: Scalar, writable: bool, optional: bool, alignment: ?std.mem.Alignment },
     array: ArrayType,
     array_pointer: ArrayInfo,
 
     pub fn vectorLane(ty: TypeValue) !Lane {
         const lane: Lane = switch (ty) {
-            .pointer, .array, .array_pointer, .vector, .optional_comptime_int => return error.UnsupportedSignature,
+            .pointer, .single_pointer, .array, .array_pointer, .vector, .optional_comptime_int => return error.UnsupportedSignature,
             inline else => |value, kind| @unionInit(Lane, @tagName(kind), value),
         };
         _ = try lane.bits();
@@ -1608,7 +1609,7 @@ pub const TypeValue = union(enum) {
         return switch (ty) {
             .ref => |ref| @backingInt(ref),
             .small => |int| @as(u64, 1 << 32) | @as(u18, @bitCast(@backingInt(int))),
-            .optional_comptime_int, .layout_int, .pointer, .array, .array_pointer, .vector => unreachable,
+            .optional_comptime_int, .layout_int, .pointer, .single_pointer, .array, .array_pointer, .vector => unreachable,
         };
     }
 
@@ -1621,7 +1622,7 @@ pub const TypeValue = union(enum) {
         return switch (ty) {
             .ref => |ref| if (floatWidth(ref)) |width| .{ .float = width } else Scalar.fromRef(ref),
             .small => |int| .{ .integer = int },
-            .pointer, .array, .array_pointer, .vector, .layout_int, .optional_comptime_int => error.UnsupportedSignature,
+            .pointer, .single_pointer, .array, .array_pointer, .vector, .layout_int, .optional_comptime_int => error.UnsupportedSignature,
         };
     }
 };
