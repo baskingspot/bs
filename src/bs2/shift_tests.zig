@@ -78,7 +78,8 @@ test "wide shifts carry across words, discard padding and check before narrowing
     , "start", 42);
     try check(&s, "fn f(n: u7) u64 { return @intCast(@as(u65, 1) << n); } export fn start() u64 { return f(64); }", "start", error.OutOfRange);
     try testing.expectError(error.OutOfRange, s.begin("export fn start() u64 { return @truncate(@as(u65, 1) << 65); }", "start"));
-    try testing.expectError(error.UnsupportedSignature, s.begin("export fn start() u64 { return @truncate(@as(i65, 1) << 64); }", "start"));
+    try check(&s, "export fn start() i64 { return @truncate((@as(i65, 1) << 64) >> 64); }", "start", std.math.maxInt(u64));
+    try testing.expectError(error.UnsupportedSignature, s.begin("export fn start() i64 { return @truncate(@as(i129, 1) << 64); }", "start"));
 }
 
 test "signed shifts check logical counts and preserve sign padding in folded and runtime values" {

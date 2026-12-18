@@ -1982,7 +1982,8 @@ test "failed or cancelled revisions cannot publish, and signatures are dependenc
     defer gpa.free(original);
     try testing.expectError(error.NarrowingReturn, s.compile(root ++ "fn other() u16 { return 5; }", "start"));
     try testing.expectError(error.NarrowingReturn, s.compile(root ++ "fn other() i17 { return 5; }", "start"));
-    try testing.expectError(error.UnsupportedSignature, s.compile(root ++ "fn other() i65 { return 5; }", "start"));
+    try testing.expectError(error.NarrowingReturn, s.compile(root ++ "fn other() i65 { return 5; }", "start"));
+    try testing.expectError(error.UnsupportedSignature, s.compile(root ++ "fn other() i129 { return 5; }", "start"));
     try testing.expectError(error.TypeMismatch, s.compile(root ++ "fn other() ?u8 { return null; }", "start"));
     try testing.expectError(error.Syntax, s.compile(base ++ "fn unused() u8 { return (; }", "start"));
     try s.begin("export fn start() u8 { return other(5, 3); } fn other(a: u8, b: u8) u8 { return a - b; }", "start");

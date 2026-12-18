@@ -11,6 +11,7 @@ const ir = @import("ir");
 const memory = @import("memory");
 const Int = @import("types").Int;
 const Literal = Int.Literal;
+const Number = @import("wide_literal").Number;
 
 const constant_data = @import("constant_data.zig");
 const Files = @import("Files.zig");
@@ -23,7 +24,7 @@ pub const max_values = 65536;
 // Folded literals can exceed a machine word. Only the wrapper's status
 // travels through the interpreter in that case.
 pub const OptionalInt = struct { ty: Int, bits: ?u64 };
-pub const Result = union(enum) { word: Program.Result, enumeration: struct { ty: *const Sema.Enum, optional: bool }, literal: Literal, float_literal: f128, null_value, optional_literal: ?Literal, optional_int: OptionalInt, type_value: Program.TypeValue, field_names: Program.StructFields, array: struct { lane: Int, bytes: []const u8 }, vector: Vector, record: *RecordOutput };
+pub const Result = union(enum) { word: Program.Result, enumeration: struct { ty: *const Sema.Enum, optional: bool }, literal: Number, float_literal: f128, null_value, optional_literal: ?Literal, optional_int: OptionalInt, type_value: Program.TypeValue, field_names: Program.StructFields, array: struct { lane: Int, bytes: []const u8 }, vector: Vector, record: *RecordOutput };
 pub const Vector = struct { lane: Int, values: []const Literal };
 pub const Value = struct { result: Result, bits: u64 };
 

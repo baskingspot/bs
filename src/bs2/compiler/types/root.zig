@@ -1,6 +1,7 @@
 //! Fixed-width Zig integers and resolved ABI layouts.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const testing = std.testing;
 const builtin = @import("builtin");
 
@@ -229,8 +230,10 @@ pub const Int = enum(i18) {
         return @fromBackingInt(@as(i18, @intCast(@abs(@backingInt(t)))));
     }
 
-    pub fn isWideUnsigned(t: Int) bool {
-        return t.signedness() == .unsigned and t.bits() > 64 and t.bits() <= 128;
+    /// Private calls carry the low word first and extend the high word
+    /// according to the logical integer's signedness.
+    pub fn isWordPair(t: Int) bool {
+        return t.bits() > 64 and t.bits() <= 128;
     }
 
     pub fn shiftCount(t: Int) Int {
@@ -239,6 +242,11 @@ pub const Int = enum(i18) {
 
     // A sign and one guard bit beyond u128 let 1 << 128 reach the range check.
     pub const Literal = i130;
+
+    pub fn maximum(t: Int) Literal {
+        assert(t.bits() <= 128);
+        return (@as(Literal, 1) << @intCast(t.bits() - @intFromBool(t.signedness() == .signed))) - 1;
+    }
 
     pub fn fits(t: Int, value: Literal) bool {
         if (value < 0 and t.signedness() == .unsigned) return false;
@@ -276,11 +284,14 @@ test "canonical widths cover Zig's integer type domain" {
 }
 
 test "range boundaries and coercions agree with inclusion of Zig integer intervals" {
-    const types = .{ u0, u1, i1, u2, i2, u7, i7, u8, i8, u31, i32, u64, i65, u126, i127 };
+    @setEvalBranchQuota(2000);
+    const types = .{ u0, u1, i1, u2, i2, u7, i7, u8, i8, u31, i32, u64, i65, u126, i127, i128, u128 };
     inline for (types) |S| {
         const src = try Int.init(@typeInfo(S).int.signedness, @bitSizeOf(S));
         const lo = std.math.minInt(S);
         const hi = std.math.maxInt(S);
+        try testing.expectEqual(hi, src.maximum());
+        try testing.expectEqual(@sizeOf(S) == 16, src.isWordPair());
         try testing.expect(!src.fits(lo - 1));
         try testing.expect(src.fits(lo));
         try testing.expect(src.fits(hi));
@@ -290,9 +301,6 @@ test "range boundaries and coercions agree with inclusion of Zig integer interva
             try testing.expectEqual(lo >= std.math.minInt(D) and hi <= std.math.maxInt(D), src.canCoerceTo(dst));
         }
     }
-    const wide = try Int.init(.signed, 128);
-    try testing.expect(wide.fits(std.math.minInt(i128)));
-    try testing.expect(wide.fits(std.math.maxInt(i128)));
 }
 
 test "ABI agrees with the compiling Zig target at padding and alignment boundaries" {

@@ -17,7 +17,7 @@ pub const Code = struct {
 };
 
 fn isMultiply(op: ir.Op) bool {
-    return op == .mul or op == .mul_signed or op == .mul_wrap or op == .mul_sat or op == .mul_sat_signed;
+    return op == .mul or op == .mul_high or op == .mul_signed or op == .mul_wrap or op == .mul_sat or op == .mul_sat_signed;
 }
 
 // Calls, arithmetic and widening replace RAX. Constants can be rematerialized
@@ -183,7 +183,7 @@ const Frame = struct {
                         try f.use(if (vector) b.rhs.ref else b.rhs, false);
                         if (tag == .and_bytes) try f.reserve(b.dst);
                     },
-                    .copy, .widen, .widen_signed, .nonnegative, .float_cast => |ref| try f.use(ref, false),
+                    .copy, .widen, .widen_signed, .nonnegative, .check_overflow, .float_cast => |ref| try f.use(ref, false),
                     .narrow_signed => |n| try f.use(n.operand, false),
                     .narrow => |n| try f.use(n.operand, false),
                 }
@@ -958,6 +958,11 @@ const Emitter = struct {
                     try e.put(.{ .mov_eax = @intCast(limit) });
                 }
             },
+            .mul_high => try e.put(switch (width) {
+                .byte => .{ .shr_eax = 8 },
+                .word, .dword => .mov_eax_edx,
+                .qword => .mov_rax_rdx,
+            }),
             .div_exact, .div_trunc_signed, .div_exact_signed, .div_floor_signed, .div_ceil_signed, .rem_signed, .mod_signed => unreachable,
             .div, .div_ceil, .mod, .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor => {},
         }
@@ -1292,6 +1297,13 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 .widen_signed => |ref| {
                     try e.load(ref);
                     try e.signExtend(input.values[ref].width);
+                },
+                .check_overflow => |ref| {
+                    try e.load(ref);
+                    try e.put(.mov_rcx_rax);
+                    try e.put(.test_rcx_rcx);
+                    try e.put(.{ .je_rel8 = 2 });
+                    try e.put(.ud2);
                 },
                 .nonnegative => |ref| {
                     try e.load(ref);

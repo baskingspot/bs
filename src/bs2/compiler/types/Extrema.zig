@@ -46,9 +46,8 @@ pub fn known(n: Literal, untyped: bool) Extrema {
 
 pub fn runtime(ty: Int) Extrema {
     assert(ty.bits() <= 64);
-    const signed = ty.signedness() == .signed;
-    const limit = @as(Literal, 1) << @intCast(ty.bits() - @intFromBool(signed));
-    const b: Bounds = .{ .lo = if (signed) -limit else 0, .hi = limit - 1 };
+    const max = ty.maximum();
+    const b: Bounds = .{ .lo = if (ty.signedness() == .signed) ~max else 0, .hi = max };
     return .{ .inputs = b, .result = b, .untyped = false, .all_known = ty.bits() == 0 };
 }
 

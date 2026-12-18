@@ -247,6 +247,7 @@ pub const Op = enum {
     add,
     sub,
     mul,
+    mul_high, // Upper half of the unsigned product.
     div,
     div_exact,
     div_ceil,
@@ -321,6 +322,7 @@ pub const Op = enum {
             .sub, .sub_wrap => lhs -% rhs,
             .sub_sat => lhs -| rhs,
             .mul, .mul_wrap, .mul_sat => lhs * rhs,
+            .mul_high => return @intCast((lhs * rhs) >> @intCast(@backingInt(width))),
             .div => if (right == 0) return error.DivisionByZero else left / right,
             .div_exact => try std.math.divExact(u64, left, right),
             .div_ceil => if (right == 0) return error.DivisionByZero else @divCeil(left, right),
@@ -367,7 +369,7 @@ pub const Op = enum {
             .add, .sub, .mul => if (result > mask) return error.Overflow,
             .add_sat, .sub_sat, .mul_sat => return @intCast(@min(result, mask)),
             .add_signed, .sub_signed, .mul_signed, .add_sat_signed, .sub_sat_signed, .mul_sat_signed => {},
-            .div_trunc_signed, .div_exact_signed, .div_floor_signed, .div_ceil_signed, .rem_signed, .mod_signed => unreachable,
+            .mul_high, .div_trunc_signed, .div_exact_signed, .div_floor_signed, .div_ceil_signed, .rem_signed, .mod_signed => unreachable,
             .div, .div_exact, .div_ceil, .mod, .add_wrap, .sub_wrap, .mul_wrap, .bit_and, .bit_or, .xor => {},
         }
         return @intCast(result & mask);
@@ -476,6 +478,8 @@ pub const Value = struct {
         binary: struct { op: Op, lhs: Ref, rhs: Ref, bits: u6 = 0, overflow_site: u32 = 0 },
         /// Second result of the immediately preceding wrapping binary in this block.
         overflow: std.lang.Signedness,
+        /// A multiword operation combines all lost bits in one word. Trap if any are set.
+        check_overflow: Ref,
         widen: Ref,
         widen_signed: Ref,
         /// Changing signedness at equal width requires a clear sign bit.
@@ -879,6 +883,7 @@ pub const Function = struct {
                     if (c.bits == 0 or Width.forBits(c.bits) != from or v.width != .byte) return error.WidthMismatch;
                 },
                 .nonnegative => |ref| if (try f.widthOf(chain, index, i, ref) != v.width) return error.WidthMismatch,
+                .check_overflow => |ref| if (v.width != .qword or try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch,
 
                 .shift => |s| {
                     if (try f.widthOf(chain, index, i, s.operand) != v.width) return error.WidthMismatch;
@@ -1136,6 +1141,7 @@ pub const Function = struct {
                         break :blk @intFromBool(b.op.overflowed(sign, prev.width, scratch[b.lhs], scratch[b.rhs]));
                     },
                     .copy, .widen => |ref| scratch[ref],
+                    .check_overflow => |ref| if (scratch[ref] != 0) return error.Overflow else 0,
                     .nonnegative => |ref| if (v.width.signedValue(scratch[ref]) < 0) return error.OutOfRange else scratch[ref],
                     .widen_signed => |ref| @as(u64, @bitCast(f.values[ref].width.signedValue(scratch[ref]))) & v.width.mask(),
                     .narrow_signed => |cast| blk: {
@@ -2824,6 +2830,7 @@ test "binary operations match native results and traps before zero extension" {
                         .add => @addWithOverflow(lhs, rhs),
                         .sub => @subWithOverflow(lhs, rhs),
                         .mul => @mulWithOverflow(lhs, rhs),
+                        .mul_high => .{ @intCast(@as(u128, lhs) * rhs / (1 << @bitSizeOf(T))), 0 },
                         .div, .div_exact => .{ lhs / rhs, 0 },
                         .div_ceil => .{ @intCast((@as(u128, lhs) + rhs - 1) / rhs), 0 },
                         .mod => .{ lhs % rhs, 0 },

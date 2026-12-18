@@ -1,5 +1,6 @@
 const std = @import("std");
 const assert = std.debug.assert;
+const print = std.debug.print;
 const testing = std.testing;
 
 const memory = @import("memory");
@@ -49,6 +50,124 @@ test "private unsigned parameters and results preserve logical widths across car
     , "start");
     defer testing.allocator.free(image);
     if (tests.native) try tests.execute(image, .{ .exited = 0 });
+}
+
+test "dependent integer arithmetic agrees with Zig at both word and type limits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ i65, u65, i90, u127, i128, u128 }) |T| {
+        const signed = @typeInfo(T).int.signedness == .signed;
+        const Carrier = if (signed) i128 else u128;
+        const high = @as(T, 1) << 64;
+        const inputs = [_]T{
+            std.math.minInt(T),            std.math.minInt(T) + 1,
+            0,                             1,
+            2,                             63,
+            64,                            65,
+            127,                           128,
+            high -% 1,                     high,
+            high + 3,                      std.math.maxInt(T) - 1,
+            std.math.maxInt(T),            if (signed) -1 else 3,
+            if (signed) -(1 << 64) else 7,
+        };
+        // Use exact integers: upstream Debug x86_64 can lose the carry at
+        // bit 128 before saturating (2^64 + 3) * (2^64 - 1) to i90.
+        const answers = comptime blk: {
+            @setEvalBranchQuota(30000);
+            const min = std.math.minInt(T);
+            const max = std.math.maxInt(T);
+            var table: [inputs.len][inputs.len][10]?T = undefined;
+            for (inputs, &table) |a, *row| for (inputs, row) |b, *cell| {
+                const x: comptime_int = a;
+                const y: comptime_int = b;
+                for (.{ x + y, x - y, x * y }, 0..) |n, i| {
+                    cell[i] = @mod(n - min, max - min + 1) + min;
+                    cell[i + 3] = @max(min, @min(max, n));
+                    cell[i + 6] = if (n < min or n > max) null else n;
+                }
+                // Shift counts interpret the same two input words as u128.
+                const count: u128 = @bitCast(@as(Carrier, b));
+                cell[9] = @max(min, @min(max, x << @min(count, 128)));
+            };
+            break :blk table;
+        };
+        for ([_][]const u8{ "+%", "-%", "*%", "+|", "-|", "*|", "+", "-", "*", "<<|" }, 0..) |op, index| {
+            var arena = std.heap.ArenaAllocator.init(s.gpa);
+            defer arena.deinit();
+            const source = try arena.allocator().printSentinel(
+                \\fn check(comptime T: type, a: T, b: {2s}, expected: T) u8 {{
+                \\    return @intFromBool(a {0s} b == expected);
+                \\}}
+                \\export fn start() u8 {{ return check({1s}, 0, 0, 0); }}
+            , .{ op, @typeName(T), if (index == 9) "u128" else "T" }, 0);
+            try s.begin(source, "start");
+            const job = while (try s.next(arena.allocator())) |job| {
+                if (job.input.values[0].kind == .parameter) break job;
+            } else return error.MissingSpecialization;
+            const replay = try job.input.prepareReplay();
+            const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+            const page = if (tests.native) try mapLeaf(job) else null;
+            defer if (tests.native) std.posix.munmap(page);
+            for (inputs, &answers) |a, *row| for (inputs, row) |b, *cell| {
+                const expected = cell[index] orelse {
+                    const args: [6]u64 = @bitCast([_]Carrier{ a, b, 0 });
+                    try testing.expectError(error.Overflow, replay.execute(&args, &.{}, scratch, 16));
+                    continue;
+                };
+                for ([_]T{ expected, expected ^ 1, expected ^ high }, 0..) |candidate, n| {
+                    const args: [6]u64 = @bitCast([_]Carrier{ a, b, candidate });
+                    const match: u8 = @intFromBool(n == 0);
+                    errdefer print("{s}: {d} {s} {d} == {d}, candidate {d}\n", .{ @typeName(T), a, op, b, expected, candidate });
+                    try testing.expectEqual(match, try replay.execute(&args, &.{}, scratch, 16));
+                    if (tests.native) {
+                        const run: *const fn (u64, u64, u64, u64, u64, u64) callconv(.c) u8 = @ptrCast(page.ptr);
+                        try testing.expectEqual(match, run(args[0], args[1], args[2], args[3], args[4], args[5]));
+                    }
+                }
+            };
+            s.cancel();
+        }
+    }
+    try tests.checkSource(&s,
+        \\fn multiply(x: i128, y: i128) i128 { return x * y; }
+        \\export fn start() i64 { return @truncate(multiply(-(1 << 127), -1)); }
+    , "start", error.Overflow);
+}
+
+test "wide private returns preserve the sign and check every bit discarded by intCast" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn widen(n: i8) i65 { return n; }
+        \\fn signed(n: i128) i8 { return @intCast(n); }
+        \\fn unsigned(n: i128) u64 { return @intCast(n); }
+    ;
+    try tests.checkSource(&s, prefix ++ "export fn start() u8 { return @intFromBool(widen(-42) == -42 and signed(-128) == -128); }", "start", 1);
+    try tests.checkSource(&s, prefix ++ "export fn start() i8 { return signed(-(1 << 64)); }", "start", error.OutOfRange);
+    try tests.checkSource(&s, prefix ++ "export fn start() u64 { return unsigned((1 << 64) - 1); }", "start", std.math.maxInt(u64));
+    try tests.checkSource(&s, prefix ++ "export fn start() u64 { return unsigned(-1); }", "start", error.OutOfRange);
+}
+
+test "comptime_int compound assignment grows and shrinks without a fixed width" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn twice(comptime x: comptime_int) comptime_int { return x + x; }
+        \\export fn start() u8 {
+        \\    const y = comptime twice(1 << 200);
+        \\    return if (y == twice(1 << 200) and y == 1 << 201) 42 else 1;
+        \\}
+    , "start", 42);
+    try tests.checkSource(&s,
+        \\fn check(comptime T: type, a: T, b: T) u8 {
+        \\    var x = a;
+        \\    x *%= b;
+        \\    if (x != -(1 << 270)) return 1;
+        \\    x +|= 1 << 270;
+        \\    return if (x == 0) 42 else 2;
+        \\}
+        \\export fn start() u8 { return comptime check(comptime_int, 1 << 140, -(1 << 130)); }
+    , "start", 42);
 }
 
 test "wide locals accumulate across inline iterations and reject masked inputs" {
@@ -392,7 +511,8 @@ test "padded integers cannot inherit overflow flags or external ABI from their c
     try testing.expectError(error.UnsupportedSignature, s.begin("export fn f(x: i12) callconv(.c) u32 { return @intCast(x); }" ++ call, "start"));
     try tests.checkSource(&s, "fn f(x: i3) i3 { return @addWithOverflow(x, 1)[0]; } export fn start() i32 { return f(3); }", "start", 0xfffffffc);
     try testing.expectError(error.UnsupportedSignature, s.begin("export fn f(x: u32) u29 { return @truncate(x); }" ++ call, "start"));
-    try testing.expectError(error.UnsupportedSignature, s.begin("fn f(x: u65) u32 { return @truncate(x); }" ++ call, "start"));
+    try tests.checkSource(&s, "fn f(x: u65) u32 { return @truncate(x); }" ++ call, "start", 1);
+    try testing.expectError(error.UnsupportedSignature, s.begin("fn f(x: u129) u32 { return @truncate(x); }" ++ call, "start"));
     try tests.checkSource(&s, "fn f(x: i21) u32 { return @intCast(x); }" ++ call, "start", 1);
     try testing.expectError(error.NarrowingReturn, s.begin("fn f(x: u22) u21 { return x; }" ++ call, "start"));
     try testing.expectError(error.ArgumentOutOfRange, s.begin("fn f(x: u21) u32 { return x; } export fn start() u32 { return f(0x200000); }", "start"));

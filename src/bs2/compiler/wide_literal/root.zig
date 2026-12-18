@@ -81,6 +81,35 @@ pub const Number = union(enum) {
         return .{ .spill = if (n == .small) try spill.clone(arena) else spill };
     }
 
+    /// comptime_int has no boundary at which to wrap or saturate. Only the
+    /// evaluator's magnitude budget limits the result, never its inline size.
+    pub fn arithmetic(a: Number, arena: Allocator, op: enum { add, sub, mul }, b: Number) !Number {
+        if (a == .small and b == .small) {
+            const n, const overflow = switch (op) {
+                .add => @addWithOverflow(a.small, b.small),
+                .sub => @subWithOverflow(a.small, b.small),
+                .mul => @mulWithOverflow(a.small, b.small),
+            };
+            if (overflow == 0) return .{ .small = n };
+        }
+        var left: Buffer = undefined;
+        var right: Buffer = undefined;
+        const x = a.view(&left);
+        const y = b.view(&right);
+        const len = if (op == .mul) x.limbs.len + y.limbs.len else @max(x.limbs.len, y.limbs.len) + 1;
+        if (len > max_bits / limb_bits + 1) return error.BudgetExceeded;
+        var result = big.Mutable.init(try arena.alloc(Limb, len), 0);
+        switch (op) {
+            .add => result.add(x, y),
+            .sub => result.sub(x, y),
+            .mul => result.mulNoAlias(x, y, null),
+        }
+        const n = result.toConst();
+        if (n.bitCountAbs() > max_bits) return error.BudgetExceeded;
+        if (n.fits(Small)) return .{ .small = try n.toInt(Small) };
+        return .{ .spill = .{ .value = n } };
+    }
+
     pub fn shiftLeft(n: Number, arena: Allocator, count: Small) !Number {
         if (count < 0) return error.OutOfRange;
         if (count == 0 or (n == .small and n.small == 0)) return n;
@@ -99,6 +128,25 @@ pub const Number = union(enum) {
         return .{ .spill = .{ .value = result.toConst() } };
     }
 };
+
+test "arithmetic crosses the inline limit in both directions and enforces the magnitude budget" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const one: Number = .{ .small = 1 };
+    const max: Number = .{ .small = std.math.maxInt(Small) };
+    const edge = try max.arithmetic(alloc, .add, one);
+    try testing.expectEqual(.eq, edge.order(try one.shiftLeft(alloc, 129)));
+    try testing.expectEqual(max.small, (try edge.arithmetic(alloc, .sub, one)).small);
+    const min: Number = .{ .small = std.math.minInt(Small) };
+    const product = try min.arithmetic(alloc, .mul, max);
+    try testing.expectEqual(.eq, (try product.arithmetic(alloc, .add, min)).order(try min.shiftLeft(alloc, 129)));
+    try testing.expectEqual(0, (try product.arithmetic(alloc, .mul, .{ .small = 0 })).small);
+    const limit = try one.shiftLeft(alloc, max_bits - 1);
+    try testing.expectError(error.BudgetExceeded, limit.arithmetic(alloc, .add, limit));
+    try testing.expectError(error.BudgetExceeded, limit.arithmetic(alloc, .mul, limit));
+    try testing.expectEqual(0, (try limit.arithmetic(alloc, .sub, limit)).small);
+}
 
 test "sign and magnitude across the asymmetric inline limit" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

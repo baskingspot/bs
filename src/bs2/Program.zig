@@ -1153,7 +1153,7 @@ pub const Parameter = struct {
     pub fn wideInteger(param: Parameter) ?Int {
         if (param.passing != .value or param.elem != .scalar or param.elem.scalar != .integer) return null;
         const ty = param.elem.scalar.integer;
-        return if (ty.isWideUnsigned()) ty else null;
+        return if (ty.isWordPair()) ty else null;
     }
 
     fn shape(param: Parameter) CallLayout.Shape {
@@ -1607,6 +1607,10 @@ pub const TypeValue = union(enum) {
 
     pub fn isU128(ty: TypeValue) bool {
         return ty == .layout_int and ty.layout_int.bits() == 128 and ty.layout_int.signedness() == .unsigned;
+    }
+
+    pub fn wordPair(ty: TypeValue) ?Int {
+        return if (ty == .layout_int and ty.layout_int.isWordPair()) ty.layout_int else null;
     }
 
     // Interpreter words preserve the union tag and identity, including
@@ -2900,14 +2904,14 @@ pub const Signature = struct {
             if (p.zir.extraData(Inst.Param, p.data(param.inst).pl_tok.payload_index).data.name == .empty) sig.discarded.set(index);
             if (param.ty == .parameter) {
                 const ty = sig.instance[param.ty.parameter];
-                if (ty == .type_arg and ty.type_arg.isU128()) break :blk .{ .integer = ty.type_arg.layout_int };
+                if (ty == .type_arg) if (ty.type_arg.wordPair()) |int| break :blk .{ .integer = int };
                 if (ty == .type_arg and ty.type_arg == .pointer) {
                     const slice = try Element.Slice.fromInfo(ty.type_arg.pointer);
                     sig.passing[index] = ty.type_arg.pointer.passing();
                     break :blk .{ .integer = slice.elem };
                 }
             }
-            if (param.ty == .ref and param.ty.ref == .u128_type) break :blk .{ .integer = try Int.init(.unsigned, 128) };
+            if (param.ty == .ref) if (p.typeValue(param.ty.ref).wordPair()) |int| break :blk .{ .integer = int };
             if (param.ty == .ref and param.ty.ref == .anyerror_type) break :blk sig.errorParameter(index);
             if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .ref) {
                 if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load) {
@@ -3028,7 +3032,7 @@ pub const Signature = struct {
             return;
         }
         const result_int: ?Int = switch (spec.result) {
-            .ref => |ref| if (ref == .u128_type) try Int.init(.unsigned, 128) else null,
+            .ref => |ref| p.typeValue(ref).wordPair(),
             .parameter => |i| blk: {
                 const arg = sig.instance[i];
                 break :blk if (arg == .type_arg and arg.type_arg == .layout_int) arg.type_arg.layout_int else null;
@@ -3037,7 +3041,7 @@ pub const Signature = struct {
             else => null,
         };
         if (result_int) |int| if (int.bits() > 64) {
-            if (!int.isWideUnsigned()) return error.UnsupportedSignature;
+            if (!int.isWordPair()) return error.UnsupportedSignature;
             sig.result = switch (spec.wrapper) {
                 .plain => .{ .wide = int },
                 .fallible => .{ .error_wide = .{ .payload = int, .errors = set } },
@@ -3098,7 +3102,7 @@ pub const Signature = struct {
     fn scalarParameter(sig: *const Signature, index: usize) !Scalar {
         if (sig.passing[index] != .value or sig.error_params.isSet(index)) return error.UnsupportedSignature;
         const ty = sig.scalars[index];
-        if (ty == .integer and ty.integer.isWideUnsigned()) return error.UnsupportedSignature;
+        if (ty == .integer and ty.integer.isWordPair()) return error.UnsupportedSignature;
         return ty;
     }
 
@@ -3534,6 +3538,9 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if (result_ref == .void_type) return .plain_void;
         return .{ .scalar = (try p.externType(result_ref, .value)).scalar };
     }
+    if (decl.linkage == .normal and !info.inferred_error_set and !info.ret_ty_is_generic) {
+        if (p.typeValue(result_ref).wordPair()) |int| return .{ .wide = int };
+    }
     if (body.len >= 2 and decl.linkage == .normal and !info.inferred_error_set and !info.ret_ty_is_generic) {
         const last = body[body.len - 2];
         if (try p.result(body) == last.toRef()) {
@@ -3589,7 +3596,6 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         }
         break :blk try Result.errorScalar(try p.typeValue(ty.payload).scalar(), set);
     } else switch (info.ret_ty_ref) {
-        .u128_type => if (decl.linkage == .normal) .{ .wide = try Int.init(.unsigned, 128) } else error.UnsupportedSignature,
         .void_type => .plain_void,
         .noreturn_type => .never,
         else => |ref| .{ .scalar = try Scalar.fromRef(ref) },
@@ -3597,7 +3603,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
 }
 
 fn parameterScalar(p: *const Program, ref: Inst.Ref) !?Scalar {
-    if (ref == .u128_type) return .{ .integer = try Int.init(.unsigned, 128) };
+    if (p.typeValue(ref).wordPair()) |int| return .{ .integer = int };
     return p.privateScalar(ref);
 }
 
