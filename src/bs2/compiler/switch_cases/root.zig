@@ -14,6 +14,16 @@ pub const Switch = struct {
     cases: []const Case,
     fallback: Arm,
     ranges: []const Range,
+    capture: ?struct { ref: Inst.Ref, boolean: bool } = null,
+
+    pub fn select(sw: Switch, known: ?i130) ?Arm {
+        if (sw.cases.len == 0) return sw.fallback;
+        const n = known orelse return null;
+        for (sw.cases) |case| for (case.ranges) |range| {
+            if (n >= range.first and n <= range.last) return case.arm;
+        };
+        return sw.fallback;
+    }
 
     // AstGen fuses `if (call()) ... else |e| switch (e)` into one
     // dispatch. Only attach status zero after checking error coverage.
@@ -33,6 +43,21 @@ pub const Case = struct {
 /// Inclusive. A single item has equal endpoints.
 pub const Range = struct { first: i128, last: i128 };
 
+/// Endpoints have already been coerced to the operand type. Check the
+/// bounded comparison chain in place, without reordering arms. A comptime
+/// integer has no finite width and always needs a fallback.
+fn coversDomain(ranges: []const Range, bits: ?u7) !bool {
+    var covered: i128 = 0;
+    for (ranges, 0..) |item, n| {
+        if (item.first > item.last) return error.UnsupportedExpression;
+        for (ranges[0..n]) |prev| {
+            if (item.first <= prev.last and prev.first <= item.last) return error.DuplicateSwitchValue;
+        }
+        if (bits != null) covered += item.last - item.first + 1;
+    }
+    return bits != null and covered == @as(i128, 1) << bits.?;
+}
+
 pub const Arm = struct {
     /// Includes the terminator. Only Sema knows which arms are demanded,
     /// so keep unreachable and compile_error as their own results.
@@ -41,6 +66,8 @@ pub const Arm = struct {
     index: ?Zir.UnwrappedSwitchBlock.Case.Index,
     terminal_statements: bool,
     forwarded_error: ?[]const u8,
+    /// Only a single item, not a singleton range, makes a capture known.
+    capture_item: ?*const Range = null,
 
     pub fn init(body: []const Inst.Index, result: Inst.Ref, index: ?Zir.UnwrappedSwitchBlock.Case.Index) Arm {
         return .{ .body = body, .result = result, .index = index, .terminal_statements = false, .forwarded_error = null };
@@ -217,7 +244,7 @@ pub fn directExit(zir: Zir, body: []const Inst.Index, tag: Inst.Tag) ?Inst.Index
     return last;
 }
 
-pub const Mode = union(enum) { expression, literal_expression, returns, error_statement, statement, known_statement, loop_statement, dispatch, inline_loop, catch_return, break_value: Inst.Index };
+pub const Mode = union(enum) { expression, returns, error_statement, statement, known_statement, loop_statement, dispatch, inline_loop, catch_return, break_value: Inst.Index };
 
 /// A switch continue replaces the operand. A break (including AstGen's
 /// implicit prong break) supplies the result instead. Neither may consume
@@ -247,16 +274,20 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
         if (!named) return error.UnsupportedExpression;
         break :blk labels.openTags() orelse return error.UnsupportedExpression;
     } else null;
-    const by_value = mode == .literal_expression or mode == .dispatch;
+    const scalar = !named and @TypeOf(labels) != @TypeOf(null);
+    const by_value = mode == .dispatch or (scalar and mode != .inline_loop);
+    const boolean = scalar and labels.boolean;
+    var captured = false;
     const count = block.totalItemsLen();
     if (count > max_items) return error.ExpressionTooDeep;
-    if (named and block.anyRanges()) return error.UnsupportedExpression;
+    if ((named or boolean) and block.anyRanges()) return error.UnsupportedExpression;
     var reader: Reader = .{ .zir = zir, .target = i, .offset = block.end, .mode = mode };
     const catching = tag == .switch_block_err_union or mode == .error_statement;
     const residual = catching and block.else_case != null and block.else_case.?.capture == .by_val;
     const other: ?Arm = if (block.else_case) |fallback| blk: {
         if (!residual and fallback.capture != .none and !(by_value and fallback.capture == .by_val)) return error.UnsupportedExpression;
         if (fallback.is_inline or fallback.has_tag_capture) return error.UnsupportedExpression;
+        captured = fallback.capture == .by_val;
         if (residual) break :blk try reader.forward(fallback.body, .@"else", block);
         if (!named and mode == .expression) if (errorFallback(zir, block)) |ret| break :blk .init(fallback.body, ret.toRef(), .@"else");
         if (mode == .loop_statement) if (directExit(zir, fallback.body, .@"break")) |exit| {
@@ -265,7 +296,7 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
                 break :blk .init(fallback.body, exit.toRef(), .@"else");
         };
         break :blk try reader.arm(fallback.body, .@"else", false);
-    } else if (named) null else return error.UnsupportedExpression;
+    } else null;
     // Only forwarded groups need one exit per name. A residual capture
     // additionally needs space for every unmentioned member of a closed set.
     const capacity = if (open_tags) |tags| @max(count, tags.len) else if (named and residual) @max(count, labels.count() orelse return error.UnsupportedExpression) else count;
@@ -280,7 +311,8 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
         const info = c.prong_info;
         const capture = catching and info.capture == .by_val;
         if (info.capture != .none and !capture and !(by_value and info.capture == .by_val)) return error.UnsupportedExpression;
-        if (info.is_inline or info.has_tag_capture) return error.UnsupportedExpression;
+        if (info.has_tag_capture or (info.is_inline and (!scalar or mode == .dispatch))) return error.UnsupportedExpression;
+        captured = captured or info.capture == .by_val;
         const raw = reader.take(info.body_len);
         const arm = if (capture) try reader.forward(raw, c.index, block) else try reader.arm(raw, c.index, false);
         var items = ranges[used..][0 .. c.item_infos.len + c.range_infos.len];
@@ -301,6 +333,13 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
                     items.len -= 1;
                     continue;
                 },
+            } else if (boolean) blk: {
+                if (item.bodyLen() != 1) return error.UnsupportedExpression;
+                break :blk switch (try reader.result(reader.take(1), .break_inline)) {
+                    .bool_true => @as(i128, 1),
+                    .bool_false => @as(i128, 0),
+                    else => return error.TypeMismatch,
+                };
             } else try reader.integer(item, labels);
             items[n - @intFromBool(has_under)] = .{ .first = value, .last = value };
         }
@@ -308,16 +347,7 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
             range.first = try reader.integer(pair[0], labels);
             range.last = try reader.integer(pair[1], labels);
         }
-        // The caller bounds the comparison chain, so check all preceding
-        // intervals in place, including earlier items of this same prong.
-        for (items) |item| {
-            if (item.first > item.last) return error.UnsupportedExpression;
-            for (ranges[0..used]) |prev| {
-                if (item.first <= prev.last and prev.first <= item.last)
-                    return if (named) error.DuplicateSwitchValue else error.UnsupportedExpression;
-            }
-            used += 1;
-        }
+        used += items.len;
         if (has_under) continue;
         if (named and capture) {
             for (items, 0..) |item, n| {
@@ -327,8 +357,27 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
             }
         } else {
             storage[n_cases] = .{ .ranges = items, .arm = arm };
+            if (scalar and info.capture == .by_val and c.item_infos.len == 1 and c.range_infos.len == 0)
+                storage[n_cases].arm.capture_item = &items[0];
             n_cases += 1;
         }
+    }
+    const bits = if (scalar) try labels.validate(ranges[0..used]) else null;
+    const complete = coversDomain(ranges[0..used], bits) catch |err| return if (named or boolean) err else error.UnsupportedExpression;
+    if (!named) {
+        if (complete != (other == null)) {
+            if (!boolean) return error.UnsupportedExpression;
+            return if (complete) error.UnreachableElse else error.MissingSwitchCase;
+        }
+        const cases = try expandInline(arena, storage, block.prong_infos, max_items - used);
+        const explicit = cases.len - @intFromBool(complete);
+        return .{
+            .operand = block.main_operand,
+            .cases = cases[0..explicit],
+            .fallback = other orelse cases[explicit].arm,
+            .ranges = ranges[0..used],
+            .capture = if (captured and mode != .dispatch) .{ .ref = (block.payload_capture_placeholder.unwrap() orelse i).toRef(), .boolean = boolean } else null,
+        };
     }
     // `_` also owns any names grouped with it. They count for duplicate
     // checking but need no comparison. Only unlisted names go to `else`.
@@ -379,6 +428,46 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
     return .{ .operand = block.main_operand, .cases = storage[0..n_cases], .fallback = other.?, .ranges = ranges };
 }
 
+/// An inline item supplies its own constant, even when the operand is
+/// runtime. Charge each extra comparison before allocating or iterating.
+fn expandInline(arena: Allocator, cases: []const Case, infos: []const Inst.SwitchBlock.ProngInfo, remaining: usize) ![]const Case {
+    var extra: usize = 0;
+    var singles: usize = 0;
+    for (cases, infos) |case, info| {
+        if (!info.is_inline) continue;
+        for (case.ranges) |range| {
+            const span = @as(i129, range.last) - range.first;
+            if (span > remaining - extra) return error.ExpressionTooDeep;
+            extra += @intCast(span);
+            singles += 1 + @as(usize, @intCast(span));
+        }
+    }
+    if (singles == 0) return cases;
+    const items = try arena.alloc(Range, singles);
+    const result = try arena.alloc(Case, cases.len + singles);
+    var used: usize = 0;
+    var n: usize = 0;
+    for (cases, infos) |case, info| {
+        if (!info.is_inline) {
+            result[n] = case;
+            n += 1;
+            continue;
+        }
+        for (case.ranges) |range| {
+            var value = range.first;
+            while (true) : (value += 1) {
+                items[used] = .{ .first = value, .last = value };
+                result[n] = .{ .ranges = items[used..][0..1], .arm = case.arm };
+                if (info.capture == .by_val) result[n].arm.capture_item = &items[used];
+                n += 1;
+                used += 1;
+                if (value == range.last) break;
+            }
+        }
+    }
+    return result[0..n];
+}
+
 const Reader = struct {
     zir: Zir,
     target: Inst.Index,
@@ -415,7 +504,7 @@ const Reader = struct {
             const tags = r.zir.instructions.items(.tag);
             if (r.mode != .statement and r.mode != .error_statement and !(r.mode == .returns and tags[@backingInt(r.target)] == .switch_block)) return error.UnsupportedBody;
             switch (tags[@backingInt(i)]) {
-                .block, .switch_block, .loop => {},
+                .block, .switch_block, .loop, .@"try" => {},
                 else => return error.UnsupportedBody,
             }
         }
@@ -425,15 +514,12 @@ const Reader = struct {
     fn arm(r: Reader, raw: []const Inst.Index, index: Zir.UnwrappedSwitchBlock.Case.Index, forwarding: bool) !Arm {
         // Only the selected body determines whether execution continues.
         // Sema lowers it in full after every label has been checked.
-        if (r.mode == .known_statement) return .init(raw, .void_value, index);
-        if (r.mode == .dispatch) {
-            const capture = r.zir.getSwitchBlock(r.target).payload_capture_placeholder.unwrap() orelse r.target;
-            const first = r.zir.instructions.get(@backingInt(raw[0]));
-            const skip = first.tag == .dbg_var_val and first.data.str_op.operand == capture.toRef();
-            return .init(raw[@intFromBool(skip)..], .void_value, index);
-        }
+        if (raw.len == 0) return error.UnsupportedExpression;
+        const first = r.zir.instructions.get(@backingInt(raw[0]));
+        const skip = first.tag == .dbg_var_val and first.data.str_op.operand == (r.zir.getSwitchBlock(r.target).payload_capture_placeholder.unwrap() orelse r.target).toRef();
+        if (r.mode == .known_statement or r.mode == .dispatch) return .init(raw[@intFromBool(skip)..], .void_value, index);
         // AstGen saves the error trace at entry to each catch switch prong.
-        var body = if (raw.len != 0 and r.zir.instructions.items(.tag)[@backingInt(raw[0])] == .save_err_ret_index) raw[1..] else raw;
+        var body = if (skip or first.tag == .save_err_ret_index) raw[1..] else raw;
         var reader = r;
         // Only prong exits target the enclosing label. Label expressions
         // still break_inline to the switch itself.
@@ -645,6 +731,32 @@ const Fixture = struct {
         return inst.data;
     }
 };
+
+test "interval coverage agrees with marking each i3 value" {
+    for (0..8) |a| for (a..8) |b| for (0..8) |c| for (c..8) |d| {
+        const ranges = [_]Range{
+            .{ .first = @as(i128, a) - 4, .last = @as(i128, b) - 4 },
+            .{ .first = @as(i128, c) - 4, .last = @as(i128, d) - 4 },
+        };
+        var seen: [8]bool = @splat(false);
+        for (a..b + 1) |i| seen[i] = true;
+        var duplicate = false;
+        for (c..d + 1) |i| {
+            duplicate = duplicate or seen[i];
+            seen[i] = true;
+        }
+        if (duplicate) {
+            try testing.expectError(error.DuplicateSwitchValue, coversDomain(&ranges, 3));
+        } else {
+            try testing.expectEqual(std.mem.allEqual(bool, &seen, true), try coversDomain(&ranges, 3));
+        }
+    };
+    const zero = [_]Range{.{ .first = 0, .last = 0 }};
+    try testing.expect(try coversDomain(&zero, 0));
+    try testing.expect(!try coversDomain(&zero, null));
+    try testing.expect(try coversDomain(&.{.{ .first = 0, .last = std.math.maxInt(u64) }}, 64));
+    try testing.expect(try coversDomain(&.{.{ .first = std.math.minInt(i64), .last = std.math.maxInt(i64) }}, 64));
+}
 
 test "switch loop distinguishes replacement from result and checks the owner" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

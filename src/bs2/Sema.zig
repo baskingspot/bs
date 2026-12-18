@@ -3240,7 +3240,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     }
                     if (label) |scope| if (scope.continue_block != null) {
                         const key, const sw = try s.decodeSwitch(block, depth, .inline_loop);
-                        const arm = try s.selectedCase(key, sw) orelse return error.UnsupportedCondition;
+                        const arm = sw.select(s.knownInt(key)) orelse return error.UnsupportedCondition;
                         if (arm.result.toIndex()) |exit| if (p.tag(exit) == .break_inline) {
                             const target = try p.exitTarget(exit, .break_inline);
                             if (target != scope.target and target != scope.continue_block) return unsupported;
@@ -5477,8 +5477,13 @@ fn undefinedScalar(s: *Sema, ty: Program.Scalar, rhs: Inst.Ref, depth: u32) !boo
 }
 
 fn initialScalar(s: *Sema, ty: Program.Scalar, rhs: Inst.Ref) !?ir.Ref {
-    if (try s.undefinedScalar(ty, rhs, 0)) return null;
-    const value = try s.scalarValue(ty, rhs, 0);
+    // No bit of a u0 can be uninitialized.
+    const value = if (!try s.undefinedScalar(ty, rhs, 0))
+        try s.scalarValue(ty, rhs, 0)
+    else if (ty.zeroBit())
+        try s.add(try s.constant(0, ty.integer))
+    else
+        return null;
     return value;
 }
 
@@ -8287,13 +8292,6 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (p.tag(i) == .switch_block_ref) return error.UnsupportedExpression;
             const block = p.zir.getSwitchBlock(i);
             const operand = try s.infer(block.main_operand, depth + 1, null);
-            if (operand == .integer and operand.integer == .literal) {
-                const sw = try switch_cases.decodeCases(s.arena, p.zir, i, 63 - depth, IntegerLabels{ .sema = s }, .literal_expression);
-                const capture = block.payload_capture_placeholder.unwrap() orelse i;
-                try s.locals.put(s.arena, capture.toRef(), operand);
-                defer _ = s.locals.remove(capture.toRef());
-                return s.switchValue(operand.integer, sw, depth, .{ .scalar = expected });
-            }
             const key, const sw = try s.typedSwitch(i, depth, .expression, operand);
             return s.switchValue(key, sw, depth, .{ .scalar = expected });
         },
@@ -13883,7 +13881,7 @@ fn catchBinding(s: *Sema, block: Inst.Index, call: *const Emitted, status: ir.Re
     @memcpy(values[1..], cases.cases);
     var sw = cases;
     sw.cases = values;
-    if (try s.selectedCase(key, sw)) |arm| {
+    if (sw.select(s.knownInt(key))) |arm| {
         if (!yieldsValue(p, arm)) {
             try s.switchExit(block, arm, result, handler, depth, null);
             return true;
@@ -13970,7 +13968,7 @@ fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.
         const labels: SwitchLabels = .{ .sema = s, .owner = block, .ty = .{ .errors = codes } };
         const binding = use == .binding and call.ty == .error_scalar;
         if (use == .binding and !binding and success.body.len != 1) return error.UnsupportedBody;
-        const cases = try labels.decode(depth, if (use == .returned or binding) .catch_return else .returns);
+        const cases = try decodeLabels(labels, depth, if (use == .returned or binding) .catch_return else .returns);
         if (cases.fallback.result == .void_value) return error.UnsupportedBody;
         var recovers = yieldsValue(p, cases.fallback);
         for (cases.cases) |case| {
@@ -15482,7 +15480,7 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
             body = body[1..];
         }
         const labels: SwitchLabels = .{ .sema = s, .owner = block, .ty = .{ .errors = codes } };
-        const cases = try labels.decode(depth, .error_statement);
+        const cases = try decodeLabels(labels, depth, .error_statement);
         return s.statementSwitch(block, stmt, .typed(byte, try s.errorStatus(call)), try cases.withSuccess(s.arena, body), result orelse return unsupported, depth);
     }
     if (p.tag(block) != .block) return unsupported;
@@ -16158,7 +16156,11 @@ fn switchExit(s: *Sema, block: Inst.Index, arm: switch_cases.Arm, result: Progra
 
 fn returnSwitch(s: *Sema, i: Inst.Index, key: Operand, sw: switch_cases.Switch, result: Program.Result, node: Ast.Node.Index, depth: u32, tail: ?Inst.Index) !void {
     const p = &s.file.program;
-    if (try s.selectedCase(key, sw)) |arm| return s.switchExit(i, arm, result, node, depth, tail);
+    defer s.endSwitchCapture(sw);
+    if (sw.select(s.knownInt(key))) |arm| {
+        try s.bindSwitchCapture(key, sw, arm);
+        return s.switchExit(i, arm, result, node, depth, tail);
+    }
     s.runtime_depth += 1;
     defer s.runtime_depth -= 1;
     const pending = s.early_returns.items.len;
@@ -16177,9 +16179,13 @@ fn returnSwitch(s: *Sema, i: Inst.Index, key: Operand, sw: switch_cases.Switch, 
             s.invertBranch(split);
             try s.endTrap();
             fallback = case.arm;
-        } else try s.switchExit(i, case.arm, result, node, depth, tail);
+        } else {
+            try s.bindSwitchCapture(key, sw, case.arm);
+            try s.switchExit(i, case.arm, result, node, depth, tail);
+        }
         try s.afterGuard(split);
     }
+    try s.bindSwitchCapture(key, sw, fallback);
     try s.switchExit(i, fallback, result, node, depth, tail);
     return s.joinReturns(pending);
 }
@@ -22008,11 +22014,24 @@ fn endSelection(s: *Sema, i: Inst.Index, sel: switch_cases.Selection) void {
     _ = s.locals.remove(capture.toRef());
 }
 
-const IntegerLabels = struct {
+const ScalarLabels = struct {
     pub const named = false;
     sema: *Sema,
+    owner: Inst.Index,
+    boolean: bool,
+    ty: ?Int,
 
-    pub fn qualified(labels: IntegerLabels, ref: Inst.Ref) anyerror!i128 {
+    pub fn validate(labels: ScalarLabels, ranges: []const switch_cases.Range) !?u7 {
+        if (labels.boolean) return 1;
+        const ty = labels.ty orelse return null;
+        for (ranges) |range| {
+            try labels.sema.checkRange(range.first, ty);
+            try labels.sema.checkRange(range.last, ty);
+        }
+        return @intCast(ty.bits());
+    }
+
+    pub fn qualified(labels: ScalarLabels, ref: Inst.Ref) anyerror!i128 {
         const s = labels.sema;
         const p = &s.file.program;
         if (s.locals.get(ref)) |local| {
@@ -22038,12 +22057,11 @@ const IntegerLabels = struct {
 const SwitchLabels = struct {
     pub const named = true;
     sema: *Sema,
-    ty: union(enum) { boolean, enumeration: *const Enum, errors: *ErrorNames },
+    ty: union(enum) { enumeration: *const Enum, errors: *ErrorNames },
     owner: Inst.Index,
 
     pub fn count(labels: SwitchLabels) ?usize {
         return switch (labels.ty) {
-            .boolean => 2,
             .enumeration => |e| if (e.nonexhaustive) null else e.fields.count(),
             .errors => |set| set.count(),
         };
@@ -22079,11 +22097,6 @@ const SwitchLabels = struct {
     }
 
     pub fn qualified(labels: SwitchLabels, ref: Inst.Ref) anyerror!i128 {
-        if (labels.ty == .boolean) return switch (ref) {
-            .bool_true => 1,
-            .bool_false => 0,
-            else => error.TypeMismatch,
-        };
         const s = labels.sema;
         if (labels.ty == .errors) {
             const value = try s.infer(ref, 0, null);
@@ -22095,27 +22108,26 @@ const SwitchLabels = struct {
         const value = try s.enumValue(labels.owner, ty, try s.infer(ref, 0, null));
         return @intCast(s.knownInt(Operand.typed(ty.tag, value.enum_value.ref)) orelse return error.RuntimeArgument);
     }
-
-    fn decode(labels: SwitchLabels, depth: u32, mode: switch_cases.Mode) !switch_cases.Switch {
-        const s = labels.sema;
-        const i = labels.owner;
-        return switch_cases.decodeCases(s.arena, s.file.program.zir, i, 63 - depth, labels, mode) catch |err| {
-            switch (err) {
-                error.DuplicateSwitchValue => try s.enumDiagnostic(i, "duplicate switch value", .{}),
-                error.MissingSwitchCase => if (labels.count() != null)
-                    try s.enumDiagnostic(i, "switch must handle all possibilities", .{})
-                else switch (labels.ty) {
-                    .boolean => unreachable,
-                    .enumeration => try s.enumDiagnostic(i, "switch on non-exhaustive enum must include 'else' or '_' prong or both", .{}),
-                    .errors => try s.enumDiagnostic(i, "else prong required when switching on type 'anyerror'", .{}),
-                },
-                error.UnreachableElse => try s.enumDiagnostic(i, "unreachable else prong; all cases already handled", .{}),
-                else => {},
-            }
-            return err;
-        };
-    }
 };
+
+fn decodeLabels(labels: anytype, depth: u32, mode: switch_cases.Mode) !switch_cases.Switch {
+    const s = labels.sema;
+    const i = labels.owner;
+    return switch_cases.decodeCases(s.arena, s.file.program.zir, i, 63 - depth, labels, mode) catch |err| {
+        switch (err) {
+            error.DuplicateSwitchValue => try s.enumDiagnostic(i, "duplicate switch value", .{}),
+            error.MissingSwitchCase => if (!@TypeOf(labels).named or labels.count() != null)
+                try s.enumDiagnostic(i, "switch must handle all possibilities", .{})
+            else switch (labels.ty) {
+                .enumeration => try s.enumDiagnostic(i, "switch on non-exhaustive enum must include 'else' or '_' prong or both", .{}),
+                .errors => try s.enumDiagnostic(i, "else prong required when switching on type 'anyerror'", .{}),
+            },
+            error.UnreachableElse => try s.enumDiagnostic(i, "unreachable else prong; all cases already handled", .{}),
+            else => {},
+        }
+        return err;
+    };
+}
 
 fn decodeSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode) !struct { Operand, switch_cases.Switch } {
     const zir = s.file.program.zir;
@@ -22124,10 +22136,9 @@ fn decodeSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode) !s
 }
 
 fn typedSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode, operand: Local) !struct { Operand, switch_cases.Switch } {
-    const zir = s.file.program.zir;
     if (operand == .captured_error) {
         const labels: SwitchLabels = .{ .sema = s, .ty = .{ .errors = operand.captured_error.names }, .owner = i };
-        return .{ .typed(byte, operand.captured_error.ref), try labels.decode(depth, if (mode == .statement or mode == .returns) .error_statement else mode) };
+        return .{ .typed(byte, operand.captured_error.ref), try decodeLabels(labels, depth, if (mode == .statement or mode == .returns) .error_statement else mode) };
     }
     const key = switch (operand) {
         .integer => |n| n,
@@ -22136,13 +22147,32 @@ fn typedSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode, ope
         else => return error.UnsupportedExpression,
     };
     const known_statement = (mode == .returns or mode == .statement) and s.knownInt(key) != null;
-    if (key != .value and mode != .inline_loop and !known_statement) return error.UnsupportedExpression;
+    if (key != .value and mode != .expression and mode != .inline_loop and !known_statement) return error.UnsupportedExpression;
     const arm_mode = if (known_statement) switch_cases.Mode.known_statement else mode;
-    const sw = if (operand == .enum_value or operand == .boolean) blk: {
-        const labels: SwitchLabels = .{ .sema = s, .ty = if (operand == .boolean) .boolean else .{ .enumeration = operand.enum_value.ty }, .owner = i };
-        break :blk try labels.decode(depth, arm_mode);
-    } else try switch_cases.decodeCases(s.arena, zir, i, 63 - depth, IntegerLabels{ .sema = s }, arm_mode);
+    const sw = if (operand == .enum_value) blk: {
+        const e = operand.enum_value.ty;
+        const labels: SwitchLabels = .{ .sema = s, .ty = .{ .enumeration = e }, .owner = i };
+        break :blk try decodeLabels(labels, depth, arm_mode);
+    } else try decodeLabels(ScalarLabels{
+        .sema = s,
+        .owner = i,
+        .boolean = operand == .boolean,
+        .ty = if (key == .value) key.value.ty else null,
+    }, depth, arm_mode);
     return .{ key, sw };
+}
+
+fn bindSwitchCapture(s: *Sema, key: Operand, sw: switch_cases.Switch, arm: switch_cases.Arm) !void {
+    const capture = sw.capture orelse return;
+    var value = key;
+    if (arm.capture_item) |item| if (key == .value) {
+        value = .typed(key.value.ty, try s.add(try s.constant(item.first, key.value.ty)));
+    };
+    try s.locals.put(s.arena, capture.ref, if (capture.boolean) .{ .boolean = value.value.ref } else .{ .integer = value });
+}
+
+fn endSwitchCapture(s: *Sema, sw: switch_cases.Switch) void {
+    if (sw.capture) |capture| _ = s.locals.remove(capture.ref);
 }
 
 // A switch loop carries the dispatch key separately from its result. Every
@@ -22280,7 +22310,9 @@ fn statementSwitch(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, operand_ke
             return true;
         }
     }
-    if (try s.selectedCase(operand_key, sw)) |arm| {
+    defer s.endSwitchCapture(sw);
+    if (sw.select(s.knownInt(operand_key))) |arm| {
+        try s.bindSwitchCapture(operand_key, sw, arm);
         const node = try switch_cases.statement(arm.index, s.file.program.tree, stmt);
         if (s.switch_loop != null and s.switch_loop.?.owner == block)
             return try s.statementArm(block, node, arm.body, result, depth, null) == null;
@@ -22309,6 +22341,7 @@ fn statementSwitch(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, operand_ke
     for (sw.cases, 0..) |case, i| {
         if (i == postponed) continue;
         const split = try s.switchBranch(key, case.ranges);
+        try s.bindSwitchCapture(operand_key, sw, case.arm);
         const target = try switch_cases.statement(case.arm.index, tree, stmt);
         const vars = try s.statementArm(block, target, case.arm.body, result, depth, null) orelse {
             try s.afterGuard(split);
@@ -22323,11 +22356,13 @@ fn statementSwitch(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, operand_ke
         const case = sw.cases[i];
         const split = try s.switchBranch(key, case.ranges);
         s.invertBranch(split);
+        try s.bindSwitchCapture(operand_key, sw, final);
         const target = try switch_cases.statement(final.index, tree, stmt);
         if (try s.statementArm(block, target, final.body, result, depth, null) != null) return error.UnsupportedBody;
         try s.afterGuard(split);
         final = case.arm;
     }
+    try s.bindSwitchCapture(operand_key, sw, final);
     const fallback = try switch_cases.statement(final.index, tree, stmt);
     var right = try s.statementArm(block, fallback, final.body, result, depth, null) orelse {
         if (n != 0) return error.UnsupportedBody;
@@ -22350,7 +22385,9 @@ fn statementSwitch(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, operand_ke
 }
 
 fn switchValue(s: *Sema, key: Operand, sw: switch_cases.Switch, depth: u32, context: ArmContext) anyerror!Local {
-    if (try s.selectedCase(key, sw)) |selected| {
+    if (sw.select(s.knownInt(key))) |selected| {
+        try s.bindSwitchCapture(key, sw, selected);
+        defer s.endSwitchCapture(sw);
         // Preserve the lexical path so call replay follows alias edits, even
         // when both generic functions have the same signature.
         if (context == .scalar and context.scalar == null and try s.tryImport(selected.result, null) == true)
@@ -22397,16 +22434,18 @@ fn switchInitializer(s: *Sema, i: Inst.Index, node: Ast.Node.Index, sel: switch_
 }
 
 fn guardedSwitch(s: *Sema, i: Inst.Index, ret: Inst.Index, result: Program.Result) !bool {
-    var sw = try switch_cases.decodeCases(s.arena, s.file.program.zir, i, 63, IntegerLabels{ .sema = s }, .expression);
-    const operand = try s.infer(sw.operand, 1, null);
-    if (operand != .integer or operand.integer != .value) return error.UnsupportedExpression;
-    const key = operand.integer;
-    if (try s.selectedCase(key, sw)) |selected| {
+    const key, var sw = try s.decodeSwitch(i, 0, .expression);
+    if (sw.select(s.knownInt(key))) |selected| {
         if (selected.result == ret.toRef()) {
             try s.lowerReturn(ret, result);
             return true;
         }
-        try s.bindConst(i.toRef(), try s.infer(selected.result, 1, null));
+        const value = blk: {
+            try s.bindSwitchCapture(key, sw, selected);
+            defer s.endSwitchCapture(sw);
+            break :blk try s.infer(selected.result, 1, null);
+        };
+        try s.bindConst(i.toRef(), value);
         return false;
     }
 
@@ -22421,25 +22460,6 @@ fn guardedSwitch(s: *Sema, i: Inst.Index, ret: Inst.Index, result: Program.Resul
     sw.cases = sw.cases[0..last];
     try s.bindConst(i.toRef(), try s.switchArms(key, sw, 0, .{ .scalar = null }));
     return false;
-}
-
-fn selectedCase(s: *Sema, key: Operand, sw: switch_cases.Switch) !?switch_cases.Arm {
-    const known = s.knownInt(key);
-    var selected = sw.fallback;
-    var covered: i128 = 0;
-    for (sw.cases) |case| for (case.ranges) |range| {
-        if (key == .value) {
-            _ = try s.constant(range.first, key.value.ty);
-            _ = try s.constant(range.last, key.value.ty);
-            covered += range.last - range.first + 1;
-        }
-        if (known) |n| {
-            if (n >= range.first and n <= range.last) selected = case.arm;
-        }
-    };
-    // Disjoint intervals covering the type make the required else unreachable.
-    if (key == .value and covered == @as(i128, 1) << @intCast(key.value.ty.bits())) return error.UnsupportedExpression;
-    return if (known != null or sw.cases.len == 0) selected else null;
 }
 
 const ArmContext = union(enum) {
@@ -22477,6 +22497,7 @@ const ArmContext = union(enum) {
 };
 
 fn switchArms(s: *Sema, key: Operand, sw: switch_cases.Switch, depth: u32, context: ArmContext) anyerror!Local {
+    defer s.endSwitchCapture(sw);
     const arg_type = if (context == .scalar) context.scalar else null;
     // As for an if expression, reserve literal definitions in their own arms.
     // Any prong (including else) may supply the first concrete peer type.
@@ -22488,6 +22509,7 @@ fn switchArms(s: *Sema, key: Operand, sw: switch_cases.Switch, depth: u32, conte
     var has_null = false;
     for (sw.cases, arms) |case, *arm| {
         const split = try s.switchBranch(key.value, case.ranges);
+        try s.bindSwitchCapture(key, sw, case.arm);
         // A bare null can precede its typed peer. All packed optionals
         // encode absence as the same word, regardless of payload width.
         if (case.arm.result == .null_value) {
@@ -22522,6 +22544,7 @@ fn switchArms(s: *Sema, key: Operand, sw: switch_cases.Switch, depth: u32, conte
         try s.beginElse(split);
     }
     if (enumeration != null and word != null) return error.TypeMismatch;
+    try s.bindSwitchCapture(key, sw, sw.fallback);
     const result, var ref = fallback: {
         if (word) |ty| if (ty == .optional) break :fallback .{ ty, try s.scalarValue(ty, sw.fallback.result, depth + 1) };
         if (enumeration) |e| if (sw.fallback.result == .null_value)

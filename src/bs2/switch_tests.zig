@@ -978,9 +978,42 @@ test "wide switches preserve signed peers, typed locals and constant selection" 
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
 }
 
+test "exhaustive scalar switches capture the one evaluated operand" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn next(n: *u8) u3 { n.* += 1; return @truncate(n.*); }
+        \\fn invert(b: bool) bool { return switch (b) { true => false, false => |v| !v }; }
+        \\fn signed(x: i3) i8 { return switch (x) { -1...1 => |v| v, -4...-2, 2...3 => |v| v +% 1 }; }
+        \\fn high(x: u8) u8 {
+        \\    return switch (x) {
+        \\        1 => |v| if (v == 1) v else @compileError("not one"),
+        \\        inline 254...255 => |v| v - 250,
+        \\        else => |v| v + 1,
+        \\    };
+        \\}
+        \\export fn answer() u8 {
+        \\    var n: u8 = 0;
+        \\    const x: u8 = switch (next(&n)) { 4...7 => 0, 0, 1...3 => |v| v };
+        \\    if (n != 1 or x != 1) return 1;
+        \\    if (!invert(false) or invert(true)) return 2;
+        \\    if (signed(-4) != -3 or signed(-1) != -1 or signed(3) != -4) return 3;
+        \\    if (high(254) != 4 or high(255) != 5 or high(1) != 1 or high(2) != 3) return 4;
+        \\    var z: u0 = undefined;
+        \\    _ = &z;
+        \\    return switch (z) { 0 => 42 };
+        \\}
+    , "answer");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
 test "switch checks every label before selecting a constant arm" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
+    try testing.expectError(error.UnsupportedExpression, s.compile("export fn answer() u8 { return switch (@as(u2, 0)) { 0...2 => 1 }; }", "answer"));
+    try testing.expectError(error.OutOfRange, s.compile("export fn answer() u8 { return switch (@as(u2, 0)) { 0...2 => 1, 4 => 2 }; }", "answer"));
+    try testing.expectError(error.ExpressionTooDeep, s.compile("export fn answer() u8 { return switch (@as(u64, 0)) { inline 0...18446744073709551615 => 1 }; }", "answer"));
     const prefix = "export fn answer() u8 { return switch (@as(i8, 1)) { 1 => 7, ";
     const suffix = " => 8, else => 9 }; }";
     inline for (.{ "1", "2, 2", "-3...1", "2...6, 6...9", "9...2", "-128...0, 2...127" }) |labels| {
