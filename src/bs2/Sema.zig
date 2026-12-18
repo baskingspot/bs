@@ -63,6 +63,7 @@ const Local = union(enum) {
     int_info: Int,
     signedness: std.lang.Signedness,
     integer: Operand,
+    optional_integer: struct { ty: Int, ref: ir.Ref },
     pointer: Pointer,
     boolean: ir.Ref,
     record: RecordValue,
@@ -70,12 +71,17 @@ const Local = union(enum) {
     sequence: Sequence,
 
     fn typed(ty: Program.Scalar, ref: ir.Ref) Local {
-        return if (ty == .boolean) .{ .boolean = ref } else .{ .integer = Operand.typed(ty.integer, ref) };
+        return switch (ty) {
+            .boolean => .{ .boolean = ref },
+            .integer => |int| .{ .integer = Operand.typed(int, ref) },
+            .optional_integer => |int| .{ .optional_integer = .{ .ty = int, .ref = ref } },
+        };
     }
 
     fn scalarArgument(value: Local) !struct { Program.Scalar, ir.Ref } {
         return switch (value) {
             .boolean => |ref| .{ .boolean, ref },
+            .optional_integer => |opt| .{ .{ .optional_integer = opt.ty }, opt.ref },
             .integer => |op| if (op == .value) .{ .{ .integer = op.value.ty }, op.value.ref } else error.UnsupportedSignature,
             else => error.UnsupportedSignature,
         };
@@ -1239,6 +1245,10 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Local {
         .as_node => blk: {
             const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
             const dest = try s.boundType(cast.dest_type);
+            if (try p.optionalInteger(dest)) |payload| {
+                const ty: Program.Scalar = .{ .optional_integer = payload };
+                return .typed(ty, try s.scalarValue(ty, cast.operand, depth + 1));
+            }
             if (dest == .type_type) {
                 const value = try s.infer(cast.operand, depth + 1, null);
                 return if (value == .type_value) value else error.TypeMismatch;
@@ -1319,6 +1329,15 @@ fn inferVariable(s: *Sema, rhs: Inst.Ref) !Variable {
 
 fn scalarValue(s: *Sema, ty: Program.Scalar, ref: Inst.Ref, depth: u32) anyerror!ir.Ref {
     if (ty == .boolean) return s.boolValue(ref, depth);
+    if (ty == .optional_integer) {
+        // As for error unions, a zero status byte means a payload. Null
+        // is the single word 1, distinct even from a present zero.
+        if (ref == .null_value) return s.coerce(.{ .literal = 1 }, ir.Width.qword.integer());
+        const value = try s.infer(ref, depth, ty.optional_integer);
+        if (value == .optional_integer and value.optional_integer.ty == ty.optional_integer) return value.optional_integer.ref;
+        if (value != .integer) return error.TypeMismatch;
+        return s.packPayload(try s.coerce(value.integer, ty.optional_integer));
+    }
     return s.coerce(try s.expression(ref, depth, ty.integer), ty.integer);
 }
 
@@ -1722,13 +1741,36 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, result: ?Program.R
         if (edge == .known) return true;
         try s.afterGuard(edge.runtime);
     }
-    if (use == .payload) {
-        const ty = call.ty.error_scalar;
-        const bits = try s.payloadShift(.right, call.value);
-        const value = try s.intCast(Operand.typed(wide, bits), ty.storage().integer(), false);
-        try s.locals.put(s.arena, inst.toRef(), .typed(ty, value));
-    }
+    if (use == .payload) try s.bindPayload(inst.toRef(), call);
     return false;
+}
+
+fn bindPayload(s: *Sema, ref: Inst.Ref, call: Emitted) !void {
+    const ty = call.ty.error_scalar;
+    const value = try s.unpackPayload(call.value, ty.storage());
+    try s.locals.put(s.arena, ref, .typed(ty, value));
+}
+
+fn valueBranch(s: *Sema, condition: Inst.Ref, yes: []const Inst.Index, depth: u32) !Edge {
+    const p = &s.file.program;
+    const unwrap = try error_flow.catchCall(p.tree, p.zir, s.baseline, condition, yes) orelse return s.branch(condition, depth);
+    const call = try s.emitCall(unwrap.call, depth + 1);
+    if (call.ty != .error_scalar) return error.TypeMismatch;
+    // errorArm can invert the branch. Keep the pure projection in the
+    // predecessor, where it dominates either layout of the success arm.
+    try s.bindPayload(unwrap.payload, call);
+    const status = try s.intCast(Operand.typed(ir.Width.qword.integer(), call.value), byte, false);
+    return s.compare(.eq, status, try s.coerce(.{ .literal = 0 }, byte), byte);
+}
+
+fn packPayload(s: *Sema, value: ir.Ref) !ir.Ref {
+    const bits = try s.coerce(Operand.typed(s.values.items[value].width.integer(), value), ir.Width.qword.integer());
+    return s.payloadShift(.left, bits);
+}
+
+fn unpackPayload(s: *Sema, value: ir.Ref, width: ir.Width) !ir.Ref {
+    const bits = try s.payloadShift(.right, value);
+    return s.intCast(Operand.typed(ir.Width.qword.integer(), bits), width.integer(), false);
 }
 
 fn payloadShift(s: *Sema, op: ir.Shift, value: ir.Ref) !ir.Ref {
@@ -2140,7 +2182,7 @@ fn statementIf(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index, result: ?Progra
     const unsupported = if (result != null and result.? == .error_void) error.UnsupportedTest else error.UnsupportedBody;
     const block = p.data(inst).un_node.operand.toIndex() orelse return unsupported;
     const branch_ast = p.tree.fullIf(stmt) orelse return unsupported;
-    if (branch_ast.payload_token != null or branch_ast.error_token != null or p.tag(block) != .block) return unsupported;
+    if (branch_ast.error_token != null or p.tag(block) != .block) return unsupported;
     const cond = try p.conditional(block);
     const edge = try s.branch(cond.condition, 0);
     if (edge == .known) {
@@ -2148,30 +2190,38 @@ fn statementIf(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index, result: ?Progra
         const target = if (edge.known) branch_ast.ast.then_expr else branch_ast.ast.else_expr.unwrap() orelse return false;
         return s.selectedStatements(block, target, if (edge.known) cond.yes else cond.no, result, depth);
     }
-    if (branch_ast.ast.else_expr.unwrap()) |fallback| {
+    const fallback_node = branch_ast.ast.else_expr.unwrap();
+    if (fallback_node != null and p.tag(cond.yes[cond.yes.len - 1]) == .@"break") {
         const yes = try singleStore(p, branch_ast.ast.then_expr, cond.yes);
-        const no = try singleStore(p, fallback, cond.no);
+        const no = try singleStore(p, fallback_node.?, cond.no);
         if (yes.lhs != no.lhs) return unsupported;
         try s.assign(yes, .{ .split = edge.runtime, .fallback = no.rhs });
         return false;
     }
-    var buf: [2]Ast.Node.Index = undefined;
-    const taken = p.tree.blockStatements(&buf, branch_ast.ast.then_expr);
     if (result) |ty| {
-        if (cond.no.len != 1 or try p.result(cond.no) != .void_value) return unsupported;
-        // Only the false edge reaches the next statement. Assignments
-        // on the taken edge must not replace its incoming SSA values.
-        const incoming = s.variables;
-        s.variables = try incoming.clone(s.arena);
-        defer s.variables = incoming;
-        const locals = s.locals;
-        s.locals = try locals.clone(s.arena);
-        defer s.locals = locals;
+        if (fallback_node == null and (cond.no.len != 1 or try p.result(cond.no) != .void_value)) return unsupported;
         const pending = s.early_returns.items.len;
-        if (!try s.lowerStatements(taken orelse &.{branch_ast.ast.then_expr}, cond.yes, ty, depth + 1)) return unsupported;
-        try s.joinReturns(pending);
-        try s.afterGuard(edge.runtime);
+        {
+            // The false edge starts with the incoming SSA values, whether
+            // it continues after a guard or returns from an explicit else.
+            const incoming = s.variables;
+            s.variables = try incoming.clone(s.arena);
+            defer s.variables = incoming;
+            const locals = s.locals;
+            s.locals = try locals.clone(s.arena);
+            defer s.locals = locals;
+            if (!try s.selectedStatements(block, branch_ast.ast.then_expr, cond.yes, ty, depth)) return unsupported;
+            try s.joinReturns(pending);
+            try s.afterGuard(edge.runtime);
+        }
+        if (fallback_node) |fallback| {
+            if (!try s.selectedStatements(block, fallback, cond.no, ty, depth)) return unsupported;
+            try s.joinReturns(pending);
+            return true;
+        }
     } else {
+        var buf: [2]Ast.Node.Index = undefined;
+        const taken = p.tree.blockStatements(&buf, branch_ast.ast.then_expr);
         if (taken != null and taken.?.len != 1) return unsupported;
         try s.blockFailure((try p.ifStatement(inst)).action);
         try s.beginElse(edge.runtime);
@@ -2293,7 +2343,7 @@ fn returnArm(s: *Sema, body: []const Inst.Index, result: Program.Result, node: A
     // AstGen materializes the function return coercion on each branch.
     // returnExpr needs the unwrapped operand before it packs the result.
     var ref = try p.result(body);
-    if (result == .error_scalar) {
+    if (result == .error_scalar or (result == .scalar and result.scalar == .optional_integer)) {
         if (ref.toIndex()) |i| if (p.tag(i) == .as_node) {
             const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
             if (cast.dest_type.toIndex()) |dest| {
@@ -2306,9 +2356,11 @@ fn returnArm(s: *Sema, body: []const Inst.Index, result: Program.Result, node: A
     try s.joinReturns(pending);
 }
 
-fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, node: Ast.Node.Index, depth: u32) anyerror!void {
+fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.Index, depth: u32) anyerror!void {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
+    var node = expr;
+    while (p.tree.nodeTag(node) == .grouped_expression) node = p.tree.nodeData(node).node_and_token[0];
     if (ref.toIndex()) |i| {
         if (!s.locals.contains(ref)) {
             if (isTry(p.tree, node)) {
@@ -2324,8 +2376,13 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, node: Ast.Node.In
             const cond = try p.conditional(i);
             const arms = p.tree.fullIf(node);
             const yes_node = if (arms) |a| a.ast.then_expr else node;
-            const no_node = if (arms) |a| a.ast.else_expr.unwrap() orelse node else node;
-            switch (try s.branch(cond.condition, depth)) {
+            const no_node = if (arms) |a|
+                a.ast.else_expr.unwrap() orelse node
+            else if (p.tree.nodeTag(node) == .@"orelse" or p.tree.nodeTag(node) == .@"catch")
+                p.tree.nodeData(node).node_and_node[1]
+            else
+                node;
+            switch (try s.valueBranch(cond.condition, cond.yes, depth)) {
                 .known => |yes| return s.returnArm(if (yes) cond.yes else cond.no, result, if (yes) yes_node else no_node, depth + 1),
                 .runtime => |index| {
                     try s.returnArm(cond.yes, result, yes_node, depth + 1);
@@ -2345,8 +2402,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, node: Ast.Node.In
     errdefer s.conversionFailure(s.file, node);
     if (result == .scalar) return s.endReturn(try s.scalarValue(result.scalar, ref, depth));
     const value = try s.scalarValue(result.error_scalar, ref, depth);
-    const bits = try s.coerce(Operand.typed(result.error_scalar.storage().integer(), value), ir.Width.qword.integer());
-    try s.endReturn(try s.payloadShift(.left, bits));
+    try s.endReturn(try s.packPayload(value));
 }
 
 fn beginElse(s: *Sema, index: ir.Ref) !void {
@@ -2412,6 +2468,14 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
     const cmp = condition.toIndex() orelse return error.UnsupportedCondition;
     const op: std.math.CompareOperator = switch (p.tag(cmp)) {
         .compile_error => return s.compileError(cmp),
+        .is_non_null => {
+            const ref = p.data(cmp).un_node.operand;
+            const value = try s.infer(ref, depth + 1, null);
+            if (value != .optional_integer) return error.TypeMismatch;
+            // The payload instruction shares this operand. Never repeat a call.
+            try s.locals.put(s.arena, ref, value);
+            return s.optionalCompare(.neq, value.optional_integer.ref);
+        },
         .switch_block => {
             const sel = try s.typeSwitch(cmp) orelse return error.UnsupportedCondition;
             return s.branch(try sel.expression(p.zir, cmp), depth + 1);
@@ -2481,6 +2545,11 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
     const bin = p.zir.extraData(Inst.Bin, p.data(cmp).pl_node.payload_index).data;
     if (op == .eq or op == .neq) {
         for ([_]Inst.Ref{ bin.lhs, bin.rhs }, [_]Inst.Ref{ bin.rhs, bin.lhs }) |literal, other| {
+            if (literal == .null_value) {
+                const value = try s.infer(other, depth + 1, null);
+                if (value != .optional_integer) return error.TypeMismatch;
+                return s.optionalCompare(op, value.optional_integer.ref);
+            }
             const index = literal.toIndex() orelse continue;
             if (p.tag(index) != .enum_literal) continue;
             const value = try s.infer(other, depth + 1, null);
@@ -2498,6 +2567,11 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
     const rhs = right.integer;
     const ty = try commonType(lhs, rhs) orelse return .{ .known = std.math.compare(lhs.literal, op, rhs.literal) };
     return s.compare(op, try s.coerce(lhs, ty), try s.coerce(rhs, ty), ty);
+}
+
+fn optionalCompare(s: *Sema, op: std.math.CompareOperator, value: ir.Ref) !Edge {
+    const wide = ir.Width.qword.integer();
+    return s.compare(op, value, try s.coerce(.{ .literal = 1 }, wide), wide);
 }
 
 fn compare(s: *Sema, op: std.math.CompareOperator, left: ir.Ref, right: ir.Ref, ty: Int) !Edge {
@@ -3231,6 +3305,23 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
     const d = p.data(i);
     switch (p.tag(i)) {
         .compile_error => return s.compileError(i),
+        .optional_payload_safe, .optional_payload_unsafe => |tag| {
+            const value = try s.infer(d.un_node.operand, depth + 1, null);
+            if (value != .optional_integer) return error.TypeMismatch;
+            const opt = value.optional_integer;
+            if (tag == .optional_payload_safe) {
+                const edge = try s.optionalCompare(.eq, opt.ref);
+                if (edge == .known and edge.known) {
+                    s.report(s.file, p.tree.nodeToSpan(d.un_node.src_node.toAbsolute(s.baseline)), .{ .lowering = "unable to unwrap null" });
+                    return error.ComptimeError;
+                }
+                if (edge == .runtime) {
+                    try s.endTrap();
+                    try s.beginElse(edge.runtime);
+                }
+            }
+            return Operand.typed(opt.ty, try s.unpackPayload(opt.ref, Program.storageWidth(opt.ty)));
+        },
         .int => return .{ .literal = d.int },
         .size_of, .align_of, .bit_size_of, .offset_of => {
             const query: LayoutQuery = .{ .sema = s, .file = s.file };
@@ -3263,6 +3354,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             const local = if (p.tag(i) == .elem_ptr_load) try s.lowerSubscript(i, depth) else try s.lowerCall(i, depth);
             if (local == .integer) return local.integer;
             s.rejected = .{ .ref = ref, .value = local };
+            if (local == .optional_integer) return error.TypeMismatch;
             return error.UnsupportedExpression;
         },
         .min, .max => |tag| {
@@ -3591,7 +3683,7 @@ fn switchRange(s: *Sema, key: Typed, range: switch_cases.Range) !ir.Ref {
 fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Int) anyerror!Local {
     const p = &s.file.program;
     const cond = try p.conditional(i);
-    const edge = try s.branch(cond.condition, depth);
+    const edge = try s.valueBranch(cond.condition, cond.yes, depth);
     if (try s.errorArm(edge, cond.yes, true)) return s.infer(try p.result(cond.no), depth + 1, arg_type);
     if (try s.errorArm(edge, cond.no, false)) return s.infer(try p.result(cond.yes), depth + 1, arg_type);
     if (edge == .known) return s.infer(try p.result(if (edge.known) cond.yes else cond.no), depth + 1, arg_type);

@@ -262,13 +262,18 @@ pub fn storageWidth(ty: Int) ir.Width {
 pub const Scalar = union(enum) {
     boolean,
     integer: Int,
+    optional_integer: Int,
 
     pub fn fromRef(ref: Inst.Ref) !Scalar {
         return if (ref == .bool_type) .boolean else .{ .integer = try intType(ref) };
     }
 
     pub fn storage(ty: Scalar) ir.Width {
-        return if (ty == .boolean) .byte else storageWidth(ty.integer);
+        return switch (ty) {
+            .boolean => .byte,
+            .integer => |int| storageWidth(int),
+            .optional_integer => .qword,
+        };
     }
 
     pub fn layout(ty: Scalar) Layout {
@@ -583,6 +588,21 @@ pub fn inlineBody(p: *const Program, decl: Decl) ?Zir.FnInfo {
 
 pub const Function = struct { signature: Signature, params: []const Inst.Index, body: []const Inst.Index };
 
+pub fn optionalInteger(p: *const Program, ref: Inst.Ref) !?Int {
+    if (ref == .none) return null;
+    const i = ref.toIndex() orelse return null;
+    if (p.tag(i) != .optional_type) return null;
+    const ty = try intType(p.data(i).un_node.operand);
+    if (storageWidth(ty) == .qword) return error.UnsupportedSignature;
+    return ty;
+}
+
+fn privateScalar(p: *const Program, ref: Inst.Ref) !?Scalar {
+    if (p.countType(ref)) |count| return .{ .integer = count };
+    if (try p.optionalInteger(ref)) |payload| return .{ .optional_integer = payload };
+    return null;
+}
+
 pub fn function(p: *const Program, decl: Decl, instance: []const Argument) !Function {
     const external = decl.linkage == .@"extern";
     const i = if (external) try p.externPrototype(decl) else blk: {
@@ -611,12 +631,12 @@ pub fn functionInfo(p: *const Program, decl: Decl, instance: []const Argument, i
         try sig.specializeResult(spec);
         return .{ .body = info.body, .params = params, .signature = sig };
     }
-    // AstGen emits an int_type and a break for u2 through u7, but a direct ref for u1.
+    // AstGen emits a type instruction and a break for ?T and u2 through u7.
     const body = info.ret_ty_body;
-    const result_ref = if (body.len == 2 and p.tag(body[0]) == .int_type and try p.result(body) == body[0].toRef()) body[0].toRef() else info.ret_ty_ref;
-    const result_type: Result = if (p.countType(result_ref)) |count| blk: {
+    const result_ref = if (body.len == 2 and try p.result(body) == body[0].toRef()) body[0].toRef() else info.ret_ty_ref;
+    const result_type: Result = if (try p.privateScalar(result_ref)) |scalar| blk: {
         if (decl.linkage != .normal or info.inferred_error_set or info.ret_ty_is_generic) return error.UnsupportedSignature;
-        break :blk .{ .scalar = .{ .integer = count } };
+        break :blk .{ .scalar = scalar };
     } else if (try error_flow.returnType(p.zir, info)) |ty| blk: {
         if (ty.error_set != .none or decl.linkage != .normal) return error.UnsupportedSignature;
         if (ty.payload == .void_type) break :blk .error_void;
@@ -642,9 +662,9 @@ pub fn functionInfo(p: *const Program, decl: Decl, instance: []const Argument, i
         }
         const elem: Element = if (passing == .read_only or passing == .writable)
             .{ .scalar = .{ .integer = try intType(ref) } }
-        else if (p.countType(ref)) |count| blk: {
+        else if (try p.privateScalar(ref)) |scalar| blk: {
             if (passing != .value or decl.linkage != .normal) return error.UnsupportedSignature;
-            break :blk .{ .scalar = .{ .integer = count } };
+            break :blk .{ .scalar = scalar };
         } else try p.element(ref);
         if (decl.linkage != .normal and (passing == .slice or elem == .record)) return error.UnsupportedSignature;
         if (external and elem.scalar != .integer) return error.UnsupportedSignature;
@@ -851,9 +871,20 @@ pub fn conditional(p: *const Program, i: Inst.Index) !struct { condition: Inst.R
     const branch = body[body.len - 1];
     if (p.tag(branch) != .condbr) return error.UnsupportedExpression;
     const cond = p.zir.extraData(Inst.CondBr, p.data(branch).pl_node.payload_index);
+    var yes = p.zir.bodySlice(cond.end, cond.data.then_body_len);
+    // A capture's debug binding isn't a source statement. Uses still
+    // refer directly to the projection, including in comptime scopes
+    // where AstGen omits the debug binding.
+    if (yes.len >= 2 and p.tag(yes[0]) == .optional_payload_unsafe and p.tag(yes[1]) == .dbg_var_val) {
+        const test_inst = cond.data.condition.toIndex() orelse return error.UnsupportedExpression;
+        if (p.tag(test_inst) != .is_non_null or p.data(test_inst).un_node.operand != p.data(yes[0]).un_node.operand or
+            p.data(yes[1]).str_op.operand != yes[0].toRef()) return error.UnsupportedExpression;
+        yes = yes[2..];
+    }
+    if (yes.len == 0 or cond.data.else_body_len == 0) return error.UnsupportedExpression;
     return .{
         .condition = cond.data.condition,
-        .yes = p.zir.bodySlice(cond.end, cond.data.then_body_len),
+        .yes = yes,
         .no = p.zir.bodySlice(cond.end + cond.data.then_body_len, cond.data.else_body_len),
     };
 }

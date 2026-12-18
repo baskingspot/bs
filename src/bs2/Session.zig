@@ -720,6 +720,7 @@ test {
     _ = @import("layout_query_tests.zig");
     _ = @import("local_namespace_tests.zig");
     _ = @import("min_max_tests.zig");
+    _ = @import("optional_tests.zig");
     _ = @import("namespace_import_tests.zig");
     _ = @import("numeric_tests.zig");
     _ = @import("scalar_arithmetic_tests.zig");

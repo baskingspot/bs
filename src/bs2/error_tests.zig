@@ -7,6 +7,71 @@ const ir = @import("ir");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "catch calls the fallback exactly once and only on an error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\export fn choose(x: u8) u8 {
+        \\    const n = read(x) catch fallback(x + 1);
+        \\    return n +% n;
+        \\}
+        \\fn read(x: u8) !u8 { if (x == 0) return error.Bad; return x; }
+        \\fn fallback(x: u8) u8 { return x + 7; }
+        \\export fn start() u8 { return choose(0); }
+    , "start");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+    try testing.expectEqual(254, try job.input.execute(&.{255}, &.{
+        .{ .arguments = &.{255}, .result = 255 << 8 },
+    }, scratch, 3));
+    try testing.expectEqual(16, try job.input.execute(&.{0}, &.{
+        .{ .arguments = &.{0}, .result = 1 },
+        .{ .arguments = &.{1}, .result = 8 },
+    }, scratch, 3));
+}
+
+test "comptime calls take only the selected catch arm" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\fn read(x: u16) !u16 { if (x == 0) return error.Bad; return x; }
+        \\fn fallback(x: u16) u16 { if (x != 0) unreachable; return 23; }
+        \\fn choose(x: u16) u16 { return read(x) catch fallback(x); }
+        \\export fn start() u16 {
+        \\    const a = comptime choose(1000);
+        \\    const b = comptime choose(0);
+        \\    return a + b;
+        \\}
+    , "start");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    var slots: [8]u64 = undefined;
+    try testing.expectEqual(1023, try job.input.execute(&.{}, &.{}, &slots, 1));
+}
+
+test "catch distinguishes false from failure and reaches only selected compile errors" {
+    const source =
+        \\fn read(x: u8) !bool { if (x == 0) return error.Bad; return false; }
+        \\fn check(x: u8) u8 {
+        \\    const a = read(1) catch true;
+        \\    const b = read(0) catch true;
+        \\    const c = read(x) catch @compileError("missing");
+        \\    if (a or !b or c) unreachable;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return comptime check(
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(source ++ "1); }", "start");
+    s.cancel();
+    try testing.expectError(error.ComptimeError, s.begin(source ++ "0); }", "start"));
+    try testing.expectEqualStrings("missing", s.diagnostic.?.reason.lowering);
+}
+
 fn compile(s: *Session, source: [:0]const u8) ![]u8 {
     _ = try s.requestTests("root.zig", &.{});
     try testing.expectEqual(null, try s.supply(source));

@@ -1,4 +1,4 @@
-//! Read Zig 0.17 error unions and direct `try` calls from successful AstGen
+//! Read Zig 0.17 error unions and direct `try` and `catch` calls from successful AstGen
 //! output. All references borrow the same ZIR. Sema resolves names, checks
 //! payload types and lowers the call and its arguments in evaluation order.
 
@@ -70,6 +70,26 @@ pub fn tryCall(tree: Ast, zir: Zir, node: Ast.Node.Index, i: Inst.Index) error{U
         tags[@backingInt(body[1])] != .dbg_stmt or
         ret.tag != .ret_node or ret.data.un_node.operand != body[0].toRef()) return error.UnsupportedBody;
     return call;
+}
+
+/// Match the status test and success projection of a plain catch. The
+/// caller lowers both arms as ordinary conditional expressions, including
+/// any result coercion AstGen placed around the projection.
+pub fn catchCall(tree: Ast, zir: Zir, baseline: Ast.Node.Index, condition: Inst.Ref, yes: []const Inst.Index) error{UnsupportedExpression}!?struct { call: Inst.Index, payload: Inst.Ref } {
+    const i = condition.toIndex() orelse return null;
+    const test_inst = zir.instructions.get(@backingInt(i));
+    if (test_inst.tag != .is_non_err) return null;
+    const test_data = test_inst.data.un_node;
+    const node = test_data.src_node.toAbsolute(baseline);
+    if (tree.nodeTag(node) != .@"catch" or tree.tokenTag(tree.nodeMainToken(node) + 1) == .pipe) return error.UnsupportedExpression;
+    var buf: [1]Ast.Node.Index = undefined;
+    if (tree.fullCall(&buf, tree.nodeData(node).node_and_node[0]) == null) return error.UnsupportedExpression;
+    const call = test_data.operand.toIndex() orelse return error.UnsupportedExpression;
+    const tag = zir.instructions.items(.tag)[@backingInt(call)];
+    if (tag != .call and tag != .field_call) return error.UnsupportedExpression;
+    const payload = zir.instructions.get(@backingInt(yes[0]));
+    if (payload.tag != .err_union_payload_unsafe or payload.data.un_node.operand != test_data.operand) return error.UnsupportedExpression;
+    return .{ .call = call, .payload = yes[0].toRef() };
 }
 
 const Fixture = struct {
