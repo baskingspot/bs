@@ -3419,6 +3419,25 @@ test "noinline dependent vectors specialize by type and lane values across edits
     });
 }
 
+test "dependent float vectors preserve lane bits in specialization keys" {
+    const prefix =
+        \\noinline fn score(comptime T: type, comptime a: T) u8 {
+        \\    const bits: u32 = @bitCast(a[0]);
+        \\    return if (bits == 0x80000000) 7 else 3;
+        \\}
+        \\export fn start() u8 {
+        \\    return score(@Vector(1, f32), .{0.0}) + score(@Vector(1, f32), .{
+    ;
+    const positive = prefix ++ "0.0}); }";
+    const negative = prefix ++ "-0.0}); }";
+    try checkRevisions(&.{
+        .{ positive, 6, 2, 0 },
+        .{ negative, 10, 3, 1 },
+        .{ "const cold = 0;\n" ++ negative, 10, 3, 3 },
+        .{ positive, 6, 2, 1 },
+    });
+}
+
 test "dependent vector arguments check length, lane range and comptime availability" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

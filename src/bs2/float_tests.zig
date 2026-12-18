@@ -97,6 +97,31 @@ fn checkFloatProgram(source: [:0]const u8) !void {
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
 }
 
+test "binary128 constants round explicit conversions but reject lossy coercion" {
+    try checkFloatProgram(
+        \\export fn main() u8 {
+        \\    const exact: f128 = 0x2_0000_0000_0000_0000_0000_0000_0000;
+        \\    const rounded: f128 = @floatFromInt(0x2_0000_0000_0000_0000_0000_0000_0001);
+        \\    if (@TypeOf(rounded) != f128 or rounded != exact) return 1;
+        \\    if (exact + 1 != exact or (exact + 3) - exact != 4) return 2;
+        \\    const zero: f128 = 0;
+        \\    const nan = zero / zero;
+        \\    if (nan == nan) return 3;
+        \\    const small: f128 = 7.5;
+        \\    if (@as(i32, @intFromFloat(-small)) != -7 or @abs(-small) != small) return 4;
+        \\    return 42;
+        \\}
+    );
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn main() u8 {
+        \\    const x: f128 = 0x2_0000_0000_0000_0000_0000_0000_0001;
+        \\    return @intFromBool(x != 0);
+        \\}
+    , "main"));
+}
+
 test "binary16 keeps its identity and rounds at each operation" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

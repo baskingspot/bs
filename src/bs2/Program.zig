@@ -2833,7 +2833,7 @@ pub const Signature = struct {
         const arg = sig.instance[param.ty.parameter];
         if (arg != .type_arg or arg.type_arg != .vector) return null;
         const child = arg.type_arg.vector.lane.child();
-        if (child != .layout_int and !child.is(.bool_type)) _ = child.integer() catch return null;
+        if (child != .layout_int) _ = child.scalar() catch return null;
         return arg.type_arg.vector;
     }
 

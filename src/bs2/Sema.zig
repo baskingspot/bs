@@ -420,6 +420,7 @@ const Local = union(enum) {
     single_slot: *OptionalSingle,
     optional_record: RecordValue,
     float_literal: f128,
+    float128: f128,
     float: ir.Ref,
     pointer: Pointer,
     descriptor: Descriptor,
@@ -1523,7 +1524,7 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
         return captured;
     }
     if (local == .record_type or local == .struct_type or local == .struct_info or local == .field_names or local == .tuple_fields or local == .tuple_attrs or local == .error_set or local == .error_literal) return local;
-    if (local == .void_value or local == .null_value or local == .function or local == .options or local == .optional_bytes or local == .optional_literal or local == .float_literal or local == .target_cpu) return local;
+    if (local == .void_value or local == .null_value or local == .function or local == .options or local == .optional_bytes or local == .optional_literal or local == .float_literal or local == .float128 or local == .target_cpu) return local;
     if (local == .pointer_info or local == .array_info or local == .array_pointer_info or local == .pointer_attrs or local == .pointer_size or local == .pointer_alignment or local == .sentinel_ptr) return local;
     if (local == .type_value or local == .enum_type or local == .union_type or local == .enum_literal or local == .info_type or local == .type_info or local == .numeric_info or local == .vector_info or local == .signedness or (local == .integer and local.integer == .literal)) return local;
     if (s.query_depth != 0 and local == .sequence) {
@@ -4988,6 +4989,21 @@ fn floatLiteral(value: Local) !f128 {
     return error.TypeMismatch;
 }
 
+fn integerFloat(comptime F: type, n: Literal, explicit: bool) !F {
+    const magnitude = @abs(n);
+    if (!explicit and magnitude != 0) {
+        if (F == f16 and magnitude > 65504) return error.TypeMismatch;
+        if (@bitSizeOf(Literal) - @clz(magnitude) - @ctz(magnitude) > std.math.floatMantissaBits(F) + 1) return error.TypeMismatch;
+    }
+    return @floatFromInt(n);
+}
+
+fn quadValue(value: Local, use: enum { compare, coerce }) !f128 {
+    if (value == .float128) return value.float128;
+    if (use == .coerce and value == .integer and value.integer == .literal) return integerFloat(f128, value.integer.literal, false);
+    return floatLiteral(value);
+}
+
 fn literalArithmetic(op: ir.FloatOp, a: f128, b: f128) !f128 {
     if (op == .div and b == 0) return error.DivisionByZero;
     return switch (op) {
@@ -5029,15 +5045,7 @@ fn literalBits(value: Local, width: ir.Width, explicit: bool) !u64 {
             const F = ir.FloatType(w);
             const n: F = switch (value) {
                 .float_literal => |x| @floatCast(x),
-                .integer => |x| blk: {
-                    if (x != .literal) return error.TypeMismatch;
-                    const magnitude = @abs(x.literal);
-                    if (!explicit and magnitude != 0) {
-                        if (w == .word and magnitude > 65504) return error.TypeMismatch;
-                        if (@bitSizeOf(Literal) - @clz(magnitude) - @ctz(magnitude) > std.math.floatMantissaBits(F) + 1) return error.TypeMismatch;
-                    }
-                    break :blk @floatFromInt(x.literal);
-                },
+                .integer => |x| if (x == .literal) try integerFloat(F, x.literal, explicit) else return error.TypeMismatch,
                 else => return error.TypeMismatch,
             };
             return @as(@Int(.unsigned, @backingInt(w)), @bitCast(n));
@@ -6605,6 +6613,11 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 return s.snapshotVector(seq.ptr, width);
             }
             if (target != .ref) break :blk false;
+            if (tag == .float_from_int and target.is(.f128_type)) {
+                const input = try s.infer(cast.rhs, depth + 1, null);
+                if (input != .integer or input.integer != .literal) return error.UnsupportedExpression;
+                return .{ .float128 = @floatFromInt(input.integer.literal) };
+            }
             const width = try s.floatType(target.ref, expected) orelse break :blk false;
             const value = try s.infer(cast.rhs, depth + 1, null);
             if (tag == .float_from_int) {
@@ -6632,6 +6645,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (tag == .abs and (value == .int_vector or value == .byte_vector)) return s.vectorAbs(value);
             if (value == .integer) return .{ .integer = if (tag == .abs) try s.integerAbs(value.integer) else try s.negate(value.integer, false) };
             if (value == .float_literal) return .{ .float_literal = if (tag == .abs) @abs(value.float_literal) else -value.float_literal };
+            if (value == .float128) return .{ .float128 = if (tag == .abs) @abs(value.float128) else -value.float128 };
             if (value == .float_vector) {
                 const refs = try s.arena.alloc(ir.Ref, value.float_vector.len);
                 for (value.float_vector, refs) |lane, *r| r.* = try s.floatSign(lane, tag == .abs);
@@ -6682,6 +6696,11 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 inline .add, .sub, .mul, .div => |op| @field(ir.FloatOp, @tagName(op)),
                 else => return error.UnsupportedExpression,
             };
+            if (lhs == .float128 or rhs == .float128) {
+                const a = try quadValue(lhs, .coerce);
+                const b = try quadValue(rhs, .coerce);
+                return .{ .float128 = if (op == .div) a / b else try literalArithmetic(op, a, b) };
+            }
             const width = s.floatPeer(lhs, rhs) orelse {
                 const a = try floatLiteral(lhs);
                 const b = try floatLiteral(rhs);
@@ -7080,6 +7099,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (cast.operand.toIndex()) |op| if (p.tag(op) == .type_info) return error.TypeMismatch;
             if (binding != .type_value) return error.TypeMismatch;
             const target = binding.type_value;
+            if (target.is(.f128_type)) return .{ .float128 = try quadValue(try s.infer(cast.operand, depth + 1, null), .coerce) };
             if (target == .array) return s.checkArrayValue(try p.typeOperand(cast.dest_type), try s.infer(cast.operand, depth + 1, null));
             if (target.is(.comptime_int_type)) return numberLocal(try s.comptimeInteger(try s.infer(cast.operand, depth + 1, null)));
             if (target.wordPair()) |int| {
@@ -14432,6 +14452,7 @@ fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, dept
 }
 
 fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, left: Local, right: Local) !Edge {
+    if (left == .float128 or right == .float128) return .{ .known = std.math.compare(try quadValue(left, .compare), op, try quadValue(right, .compare)) };
     if (left == .wide or right == .wide) {
         if (op != .eq and op != .neq) return error.UnsupportedExpression;
         const ty = if (left == .wide) left.wide.ty else right.wide.ty;
@@ -15009,6 +15030,10 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
         if (args.len == 1 and (local == .type_value or local == .error_set)) {
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             return .{ .type_value = .{ .ref = .type_type } };
+        }
+        if (args.len == 1 and local == .float128) {
+            try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
+            return .{ .type_value = .{ .ref = .f128_type } };
         }
         if (args.len == 1 and local == .sequence) {
             if (local.sequence.array_ptr or local.sequence.array) {
@@ -18686,7 +18711,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             if (to.bits() != @backingInt(width)) return error.UnsupportedExpression;
             const value = try s.infer(cast.rhs, depth + 1, null);
             const x: f128 = switch (value) {
-                .float_literal => |literal| literal,
+                .float_literal, .float128 => |literal| literal,
                 .float => |operand| blk: {
                     const input = s.values.items[operand];
                     if (input.kind == .constant) break :blk ir.floatValue(input.width, input.kind.constant);
