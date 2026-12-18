@@ -63,6 +63,47 @@ fn literal(tree: Ast, token: Ast.TokenIndex) ![]const u8 {
     return text[1 .. text.len - 1];
 }
 
+pub fn registerOutput(tree: Ast, node: Ast.full.Asm) bool {
+    return node.outputs.len == 1 and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node.outputs[0]) + 2), "\"=r\"");
+}
+
+fn named(operand: []const u8, name: []const u8) bool {
+    return !std.mem.eql(u8, name, "_") and operand.len == name.len + 3 and
+        std.mem.startsWith(u8, operand, "%[") and operand[operand.len - 1] == ']' and
+        std.mem.eql(u8, operand[2 .. operand.len - 1], name);
+}
+
+/// A single mov to an =r output. Null selects the sole register input.
+pub fn move(tree: Ast, node: Ast.full.Asm, bits: u16) !?u64 {
+    const suffix: u8 = switch (bits) {
+        8 => 'b',
+        16 => 'w',
+        32 => 'l',
+        64 => 'q',
+        else => return error.UnsupportedAssembly,
+    };
+    if (node.ast.clobbers != .none) try checkClobbers(tree, node, &.{});
+    const template = try literal(tree, tree.nodeMainToken(node.ast.template));
+    const rest = std.mem.cutPrefix(u8, template, "mov") orelse return error.UnsupportedAssembly;
+    const args = if (rest.len != 0 and rest[0] == suffix) rest[1..] else rest;
+    if (args.len == 0 or args[0] != ' ') return error.UnsupportedAssembly;
+    const parts = std.mem.cutScalar(u8, args, ',') orelse return error.UnsupportedAssembly;
+    const dst = tree.tokenSlice(tree.nodeMainToken(node.outputs[0]));
+    if (!named(std.mem.trim(u8, parts[1], " "), dst)) return error.UnsupportedAssembly;
+    const src = std.mem.trim(u8, parts[0], " ");
+    if (node.inputs.len == 1) {
+        const token = tree.nodeMainToken(node.inputs[0]);
+        const name = tree.tokenSlice(token);
+        if (!std.mem.eql(u8, try literal(tree, token + 2), "r") or std.mem.eql(u8, name, dst) or !named(src, name)) return error.UnsupportedAssembly;
+        return null;
+    }
+    if (node.inputs.len != 0 or src.len == 0 or src[0] != '$') return error.UnsupportedAssembly;
+    const n = std.fmt.parseInt(i128, src[1..], 0) catch return error.UnsupportedAssembly;
+    const limit = @as(i128, 1) << @intCast(bits);
+    if (n < -@min(limit >> 1, 1 << 31) or n >= limit) return error.UnsupportedAssembly;
+    return @intCast(n & (limit - 1));
+}
+
 // An empty template cannot define a fresh register. Choose a memory output
 // and an input from the same alternative, checking even the unused columns.
 fn emptyConstraints(output: ?[]const u8, input: ?[]const u8, register: bool) !void {

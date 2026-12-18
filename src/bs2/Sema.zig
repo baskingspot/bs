@@ -12840,6 +12840,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         .bool_br_and, .bool_br_or, .has_decl, .has_field => true,
         .extended => blk: {
             const opcode = p.data(i).extended.opcode;
+            if (opcode == .@"asm") return s.assembly(i, depth);
             if (opcode == .builtin_extern) return s.externAddress(i, depth);
             if (opcode == .c_va_arg) return s.vaArg(i);
             if (opcode == .cmpxchg) return s.lowerCmpxchg(i, depth);
@@ -12989,7 +12990,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 const info = dest.pointer;
                 return s.pointerCast(ref, .{ .elem = .{ .scalar = .{ .integer = info.child } }, .passing = info.passing(), .alignment = info.attrs.alignment }, source, ptr.flags);
             }
-            if (cast.operand.toIndex()) |op| if (p.tag(op) == .bitcast or p.tag(op) == .from_backing_int) {
+            if (cast.operand.toIndex()) |op| if (p.tag(op) == .bitcast or p.tag(op) == .from_backing_int or (p.tag(op) == .extended and p.data(op).extended.opcode == .@"asm")) {
                 if (try s.localPackedType(cast.dest_type)) |record| {
                     if (p.tag(op) == .from_backing_int and p.storeOperands(op).lhs == cast.dest_type)
                         return s.infer(cast.operand, depth + 1, null);
@@ -18169,7 +18170,8 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
     };
     switch (p.tag(i)) {
         .decl_literal => return if (!s.locals.contains(rhs)) s.declLiteral(ty, i, 0) else null,
-        .from_backing_int, .bitcast => |tag| {
+        .from_backing_int, .bitcast, .extended => |tag| {
+            if (tag == .extended and p.data(i).extended.opcode != .@"asm") return null;
             const record = try s.localPackedType(ty) orelse return if (tag == .bitcast) s.arrayBitCast(ty, i) else null;
             const dest: PackedParam = .{ .record = record };
             return dest.local(try s.packedRecordOperand(record, rhs));
@@ -19044,19 +19046,27 @@ const PackedPointer = struct {
             const value = try s.packedInput(self.slot.ty.record, rhs, stores, 1, &holes);
             if (self.carrier.bits() > 64) {
                 try s.copyToFreshArray(self.ptr, value, @intCast(indirectStride(.{ .layout_int = self.carrier })));
-            } else if (self.carrier.bits() != 0) {
-                _ = try s.add(.{ .width = Program.storageWidth(self.carrier), .kind = .{ .store = .{ .ptr = self.ptr, .offset = 0, .value = value } } });
+            } else {
+                try self.storeCarrier(s, value);
             }
         } else if (self.carrier.bits() > 64) {
             try self.storeWords(s, rhs, stores, 0);
         } else {
             const value = try s.updatePacked(self.carrier, self.slot, rhs, .{ .ptr = self.ptr }, stores);
-            if (self.carrier.bits() != 0) _ = try s.add(.{ .width = Program.storageWidth(self.carrier), .kind = .{ .store = .{ .ptr = self.ptr, .offset = 0, .value = value } } });
+            try self.storeCarrier(s, value);
         }
+        self.markInitialized(s, holes.items);
+    }
+
+    fn storeCarrier(self: PackedPointer, s: *Sema, value: ir.Ref) !void {
+        if (self.carrier.bits() != 0) _ = try s.add(.{ .width = Program.storageWidth(self.carrier), .kind = .{ .store = .{ .ptr = self.ptr, .offset = 0, .value = value } } });
+    }
+
+    fn markInitialized(self: PackedPointer, s: *Sema, holes: []const PackedInit.Slot) void {
         const state = self.initialization orelse return;
         if (s.query_depth != 0) return;
         state.write(self.slot.offset, self.slot.ty.carrier().bits(), s.blocks.items.len, false);
-        for (holes.items) |slot| state.forget(slot.offset, slot.ty.carrier().bits());
+        for (holes) |slot| state.forget(slot.offset, slot.ty.carrier().bits());
     }
 };
 
@@ -36282,7 +36292,7 @@ fn integerMinMax(s: *Sema, args: []const Peer, ty: Int, to: Int, minimum: bool) 
 }
 
 // Empty asm reads no bytes, but evaluating an input can call or trap. Only
-// a sized integer can also supply a general register in this subset.
+// sized integers and their packed views can supply a general register.
 fn assemblyInput(s: *Sema, ref: Inst.Ref, depth: u32) !?Typed {
     const p = &s.file.program;
     if (ref.toIndex()) |idx| if (p.tag(idx) == .as_node) {
@@ -36296,9 +36306,26 @@ fn assemblyInput(s: *Sema, ref: Inst.Ref, depth: u32) !?Typed {
     };
     switch (try s.infer(ref, depth, null)) {
         .integer => |int| return if (int == .value) int.value else error.UnsupportedAssembly,
+        .packed_value => |v| return .{ .ty = v.ty.carrier, .ref = v.ref },
         .float, .wide, .wide_int, .sequence, .record, .union_value => return null,
         else => return error.UnsupportedAssembly,
     }
+}
+
+fn assemblyMove(s: *Sema, node: Ast.full.Asm, cursor: usize, ty: Int, depth: u32) !ir.Ref {
+    const p = &s.file.program;
+    if (ty.bits() == 0) return error.UnsupportedAssembly;
+    const width = ir.Width.forBits(ty.bits()) orelse return error.UnsupportedAssembly;
+    const ref = if (try syscall_asm.move(p.tree, node, @backingInt(width))) |bits|
+        try s.add(.{ .width = width, .kind = .{ .constant = bits } })
+    else blk: {
+        const input = p.zir.extraData(Inst.Asm.Input, cursor).data;
+        const src = try s.assemblyInput(input.operand, depth + 1) orelse return error.UnsupportedAssembly;
+        if (src.ty.bits() != ty.bits()) return error.UnsupportedAssembly;
+        break :blk src.ref;
+    };
+    // The instruction writes the whole register, not just the packed bits.
+    return s.runtimeValue(try s.restorePadding(ty, ref, .low));
 }
 
 fn assemblyStatement(s: *Sema, i: Inst.Index, stmt: Ast.Node.Index, node: Ast.full.Asm, depth: u32) !void {
@@ -36309,26 +36336,47 @@ fn assemblyStatement(s: *Sema, i: Inst.Index, stmt: Ast.Node.Index, node: Ast.fu
         node.outputs.len > 1 or node.inputs.len > 1) return error.UnsupportedAssembly;
     var cursor = extra.end;
     var dest: Inst.Ref = .none;
+    var ptr: ?PackedPointer = null;
+    var output_type: ?Int = null;
     if (node.outputs.len != 0) {
         const output = p.zir.extraData(Inst.Asm.Output, cursor);
         cursor = output.end;
         dest = output.data.operand;
-        const v = s.variables.get(dest) orelse return error.UnsupportedAssembly;
-        if (v.ty != .integer or v.comptime_depth != null or v.enum_type != null or v.packed_type != null or v.error_type != null) return error.UnsupportedAssembly;
+        if (s.variables.get(dest)) |v| {
+            if (v.ty != .integer or v.comptime_depth != null or v.enum_type != null or v.error_type != null) return error.UnsupportedAssembly;
+            output_type = v.ty.integer;
+        } else {
+            const target = try s.packedTarget(dest, 0) orelse return error.UnsupportedAssembly;
+            if (!target.writable or target.slot.ty != .record or target.slot.ty.record.carrier != target.carrier) return error.UnsupportedAssembly;
+            ptr = target;
+            output_type = target.carrier;
+        }
     }
-    const src = if (node.inputs.len == 0) null else try s.assemblyInput(p.zir.extraData(Inst.Asm.Input, cursor).data.operand, depth + 1);
-    switch (try syscall_asm.statement(p.tree, node, src != null)) {
-        .empty => {},
-        .addl => {
-            const v = s.variables.getPtr(dest).?;
-            if (v.ty.integer.bits() != 32 or src.?.ty.bits() != 32) return error.UnsupportedAssembly;
-            const lhs = try s.runtimeValue(v.ref orelse return error.Uninitialized);
-            v.ref = (try s.binaryRefs(.add_wrap, v.ty.integer, lhs, src.?.ref, null, null)).value.ref;
-        },
+    const value = if (syscall_asm.registerOutput(p.tree, node))
+        try s.assemblyMove(node, cursor, output_type.?, depth)
+    else blk: {
+        const src = if (node.inputs.len == 0) null else try s.assemblyInput(p.zir.extraData(Inst.Asm.Input, cursor).data.operand, depth + 1);
+        switch (try syscall_asm.statement(p.tree, node, src != null)) {
+            .empty => return,
+            .addl => {
+                const ty = output_type.?;
+                if (ty.bits() != 32 or src.?.ty.bits() != 32) return error.UnsupportedAssembly;
+                const lhs = if (ptr) |target|
+                    (try target.load(s)).packed_value.ref
+                else
+                    try s.runtimeValue(s.variables.get(dest).?.ref orelse return error.Uninitialized);
+                break :blk (try s.binaryRefs(.add_wrap, ty, lhs, src.?.ref, null, null)).value.ref;
+            },
+        }
+    };
+    if (ptr) |target| {
+        try target.storeCarrier(s, value);
+        return target.markInitialized(s, &.{});
     }
+    s.variables.getPtr(dest).?.ref = value;
 }
 
-fn assembly(s: *Sema, i: Inst.Index, depth: u32) !Operand {
+fn assembly(s: *Sema, i: Inst.Index, depth: u32) !Local {
     const p = &s.file.program;
     const ext = p.data(i).extended;
     const flags: Inst.Asm.Small = @bitCast(ext.small);
@@ -36337,6 +36385,15 @@ fn assembly(s: *Sema, i: Inst.Index, depth: u32) !Operand {
     const node = tree.fullAsm(extra.data.src_node.toAbsolute(s.baseline)) orelse return error.UnsupportedAssembly;
     if (extra.data.output_type_bits != 1) return error.UnsupportedAssembly;
     const output = p.zir.extraData(Inst.Asm.Output, extra.end);
+    if (syscall_asm.registerOutput(tree, node)) {
+        if (s.folded_return != null) return error.UnsupportedAssembly;
+        if (try s.localPackedType(output.data.operand)) |record| {
+            const value = try s.assemblyMove(node, output.end, record.carrier, depth);
+            return .{ .packed_value = .{ .ty = record, .ref = value } };
+        }
+        const ty = Program.intType(output.data.operand) catch return error.UnsupportedAssembly;
+        return .typed(.{ .integer = ty }, try s.assemblyMove(node, output.end, ty, depth));
+    }
     if (output.data.operand == .usize_type) {
         try syscall_asm.clientRequest(tree, node);
         const addr = p.zir.extraData(Inst.Asm.Input, output.end);
@@ -36344,7 +36401,7 @@ fn assembly(s: *Sema, i: Inst.Index, depth: u32) !Operand {
         const args = try s.infer(addr.data.operand, depth + 1, null);
         if (args != .sequence or !args.sequence.array_ptr) return error.UnsupportedAssembly;
         const default = try s.coerce(try s.expression(fallback.data.operand, depth + 1, usize_type), usize_type);
-        return Operand.typed(usize_type, try s.add(.{ .width = .qword, .kind = .{ .client_request = .{
+        return .typed(.{ .integer = usize_type }, try s.add(.{ .width = .qword, .kind = .{ .client_request = .{
             .ptr = args.sequence.ptr,
             .default = default,
         } } }));
@@ -36364,7 +36421,7 @@ fn assembly(s: *Sema, i: Inst.Index, depth: u32) !Operand {
     }
     const start = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
     try s.arguments.appendSlice(s.arena, inputs[0..flags.inputs_len]);
-    return Operand.typed(ir.Width.qword.integer(), try s.add(.{ .width = .qword, .kind = .{ .syscall = .{ .start = start, .len = flags.inputs_len } } }));
+    return .typed(.{ .integer = ir.Width.qword.integer() }, try s.add(.{ .width = .qword, .kind = .{ .syscall = .{ .start = start, .len = flags.inputs_len } } }));
 }
 
 fn coercedInteger(s: *Sema, local: Local) !Number {
@@ -36652,7 +36709,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
                 const folded = s.comptime_argument or s.evaluation.depth != 0;
                 return Operand.typed(usize_type, try s.add(.{ .width = .qword, .kind = if (folded) .{ .constant = 0 } else .return_address }));
             }
-            if (ext.opcode == .@"asm") return s.assembly(i, depth);
+            if (ext.opcode == .@"asm") return s.integerOperand(ref, try s.assembly(i, depth));
             return if (ext.opcode == .asm_expr) error.UnsupportedAssembly else error.UnsupportedExpression;
         },
         .int_from_bool => {

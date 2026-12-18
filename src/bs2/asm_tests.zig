@@ -6,6 +6,61 @@ const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 const x86 = @import("x86.zig");
 
+test "register outputs preserve packed fields, union views and snapshots" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn probe() u32 {
+        \\    const S = packed struct(u32) { lo: u12, hi: i20 };
+        \\    const U = packed union(i32) { bits: u32, signed: i32 };
+        \\    const a: S = asm volatile ("mov $0xdeadbeef, %[dst]" : [dst] "=r" (-> S));
+        \\    if (a.lo != 0xeef or a.hi != -136485) return 1;
+        \\    var b: U = undefined;
+        \\    asm volatile ("mov $0x81234567, %[dst]" : [dst] "=r" (b));
+        \\    const c = asm ("movl %[x], %[y]" : [y] "=r" (-> U) : [x] "r" (a));
+        \\    if (c.bits != 0xdeadbeef) return 2;
+        \\    var d: S = undefined;
+        \\    asm volatile ("mov %[x], %[y]" : [y] "=r" (d) : [x] "r" (b));
+        \\    asm volatile ("mov $-1, %[dst]" : [dst] "=r" (b));
+        \\    if (b.signed != -1) return 3;
+        \\    if (@as(u32, @bitCast(d)) != 0x81234567) return 4;
+        \\    asm ("addl %[x], %[y]" : [y] "+r" (d) : [x] "r" (c) : .{ .flags = true });
+        \\    return @bitCast(d);
+        \\}
+    , "probe", 0x5fd10456);
+}
+
+test "register output discards padding and overwrites the previous packed value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn probe() u32 {
+        \\    const S = packed struct(u24) { x: u24 };
+        \\    var a = S{ .x = 1 };
+        \\    asm volatile ("mov $0xff89abcd, %[out]" : [out] "=r" (a));
+        \\    return @backingInt(a);
+        \\}
+    , "probe", 0x89abcd);
+}
+
+test "packed register moves require matching widths and output declarations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const S = packed struct { x: u16 };
+        \\const U = packed union { x: u16 };
+        \\export fn probe() u16 {
+        \\    const a: S = asm volatile (
+    ;
+    const end = "); return a.x; }";
+    try tests.checkSource(&s, prefix ++ "\"movw $-2, %[out]\" : [out] \"=r\" (-> S)" ++ end, "probe", 65534);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "\"mov $1, %[out]\" : [out] \"=r\" (-> U)" ++ end, "probe"));
+    inline for (.{ "movl $1, %[out]", "mov $65536, %[out]", "mov $1, %[other]", "mov $1, %[out]; nop", "mov $1, %[out]\\x00nop" }) |bad| {
+        try testing.expectError(error.UnsupportedAssembly, s.begin(prefix ++ "\"" ++ bad ++ "\" : [out] \"=r\" (-> S)" ++ end, "probe"));
+    }
+    try testing.expectError(error.UnsupportedAssembly, s.begin(prefix ++ "\"mov %[x], %[out]\" : [out] \"=r\" (-> S) : [x] \"r\" (@as(u32, 1))" ++ end, "probe"));
+}
+
 test "read-write addl updates the destination modulo 32 bits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
