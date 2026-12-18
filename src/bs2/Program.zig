@@ -2370,6 +2370,7 @@ fn errorSet(p: *const Program, ref: Inst.Ref, resolver: anytype) !?ErrorSet {
         return set;
     }
     if (p.tag(index) != .decl_val) return error.UnsupportedSignature;
+    if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.siblingSet(ref)) |set| return set;
     const decl = p.decls.get(try p.declName(ref)) orelse return error.UnsupportedSignature;
     const body = decl.value_body orelse return error.UnsupportedSignature;
     const key = body[body.len - 1];
@@ -5458,7 +5459,7 @@ fn resultRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, context: ?C
                 if (try c.factory.selfType(c.arena, p, ref, resolver)) |r| return r;
                 if (try c.factory.memberRecord(c.arena, p, try p.declName(ref))) |r| return r;
             } else if (@TypeOf(resolver) != @TypeOf(null)) {
-                if (try resolver.siblingResult(ref)) |r| return r;
+                if (try resolver.siblingResult(ref)) |ty| return if (ty == .record) ty.record else null;
                 if (try resolver.selfType(ref, false)) |r| return r;
             }
             if (try p.recordType(i)) |r| return r;

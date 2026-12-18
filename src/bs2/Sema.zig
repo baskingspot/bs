@@ -6937,6 +6937,11 @@ fn siblingType(s: *Sema, i: Inst.Index) !?Local {
 }
 
 fn memberType(s: *Sema, p: *const Program, e: Program.Enclosing, index: Inst.Index) !?Local {
+    if (e.source != null and e.factory == null and p == &s.file.program) {
+        if (namespace.container(&p.zir, p.zir.getDeclaration(index))) |child| {
+            if (p.data(child).extended.opcode == .enum_decl) return .{ .enum_type = try s.fileEnum(s.file, child, null) };
+        }
+    }
     if (s.localOwner() == e.owner and p == &s.file.program) if (taggedSibling(p, index)) |child| {
         return .{ .union_type = try s.localUnionDecl(child) };
     };
@@ -8527,6 +8532,20 @@ const NamedParams = struct {
         return first;
     }
 
+    pub fn siblingSet(params: *NamedParams, ref: Inst.Ref) !?Program.ErrorSet {
+        const scope = params.enclosing orelse return null;
+        if (scope.source == null or scope.factory != null) return null;
+        const p = &params.file.program;
+        const member = try names.findMember(&p.zir, .checked, p.zir.typeDecls(scope.owner), try p.declName(ref)) orelse return null;
+        const s = params.sema;
+        var walk: SetWalk = .{ .sema = s };
+        var builder: Program.SetBuilder = .empty;
+        try builder.visit(p, p.zir.getDeclaration(member), scope.owner, &walk);
+        if (params.call) |call| try call.appendSlice(s.arena, walk.reached.items) else try s.visit(walk.reached.items);
+        const set = try builder.finish(s.arena);
+        return set;
+    }
+
     pub fn resolveSet(params: *NamedParams, ref: Inst.Ref) !Program.ErrorSet {
         const s = params.sema;
         const p = &params.file.program;
@@ -8718,14 +8737,17 @@ const NamedParams = struct {
         return .{ .array = .{ .elem = .{ .scalar = elem }, .len = len } };
     }
 
-    pub fn siblingResult(params: *NamedParams, ref: Inst.Ref) !?*const Program.Record {
+    pub fn siblingResult(params: *NamedParams, ref: Inst.Ref) !?NamedType {
         const e = params.enclosing orelse return null;
         const p = &params.file.program;
         const index = try names.findMember(&p.zir, e.container().scope, p.zir.typeDecls(e.owner), try p.declName(ref)) orelse return null;
-        if (try p.isThisAlias(index)) return p.recordType(e.owner);
+        if (try p.isThisAlias(index)) return .{ .record = try p.recordType(e.owner) orelse return null };
         const ty = try params.sema.memberType(p, e, index) orelse return null;
-        if (ty != .record_type) return null;
-        return ty.record_type.record;
+        return switch (ty) {
+            .enum_type => |t| .{ .enum_type = t },
+            .record_type => |r| .{ .record = r.record },
+            else => null,
+        };
     }
 
     pub fn factoryResult(params: *NamedParams, ref: Inst.Ref) !?*const Program.Record {
@@ -8751,9 +8773,7 @@ const NamedParams = struct {
         if (ref.toIndex()) |i| if (try s.backingQuery(params.file, i)) |int| return .{ .integer = int };
         if (params.enclosing) |scope| if (ref.toIndex()) |i| {
             if (scope.source != null and scope.factory == null and p.tag(i) == .decl_val) {
-                if (try names.findMember(&p.zir, .checked, p.zir.typeDecls(scope.owner), try p.declName(ref))) |member| {
-                    if (try s.memberType(p, scope, member)) |ty| return .{ .record = ty.record_type.record };
-                }
+                if (try params.siblingResult(ref)) |ty| return ty;
             }
             if (p.tag(i) == .extended and p.data(i).extended.opcode == .closure_get) {
                 const capture = namespace.captures(&p.zir, scope.owner)[p.data(i).extended.small].unwrap();
@@ -9203,7 +9223,7 @@ const PackedType = struct {
         return slot orelse error.MissingMember;
     }
 };
-const NamedType = union(enum) { integer: Int, vector: Program.Vector, slice: pointer.Info, enum_type: *const Enum, union_type: *const UnionType, packed_type: PackedType, record: *const Program.Record, file_record, minimal };
+pub const NamedType = union(enum) { integer: Int, vector: Program.Vector, slice: pointer.Info, enum_type: *const Enum, union_type: *const UnionType, packed_type: PackedType, record: *const Program.Record, file_record, minimal };
 
 fn sliceAlias(p: *const Program, ref: Inst.Ref) !?pointer.Info {
     const ty = try pointer.decode(&p.zir, ref) orelse return null;

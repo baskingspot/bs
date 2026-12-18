@@ -9,6 +9,34 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "cast result locations preserve the payload type through optional and error returns" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn check(n: u16) !u8 {
+        \\    const S = struct {
+        \\        const Tag = enum(u8) { _ };
+        \\        const E = error{Missing};
+        \\        fn a(x: u16) ?Tag { return @fromBackingInt(@intCast(x)); }
+        \\        fn b(x: f32) E!u8 { return @intFromFloat(x); }
+        \\        fn c(x: u16) E!?Tag { return @fromBackingInt(@intCast(x)); }
+        \\    };
+        \\    const a = S.a(n) orelse return error.Missing;
+        \\    const b = try S.b(17.75);
+        \\    const c = try S.c(n + 1) orelse return error.Missing;
+        \\    return @backingInt(a) + b + @backingInt(c);
+        \\}
+        \\fn run(n: u16) u8 { return check(n) catch unreachable; }
+    ;
+    try tests.checkSource(&s, source ++
+        \\export fn start() u8 {
+        \\    const folded = comptime run(3);
+        \\    return folded + run(11);
+        \\}
+    , "start", 64);
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return run(255); }", "start", error.OutOfRange);
+}
+
 test "zero-bit optional fields have independent presence bytes" {
     var s = Session.init(gpa);
     defer s.deinit();
