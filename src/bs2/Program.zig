@@ -4310,6 +4310,7 @@ pub const LoopUpdates = struct {
     continue_block: Inst.Index,
     parts: [2][]const Inst.Index,
     ends_break: bool,
+    outer_target: ?Inst.Index,
     condition_ref: Inst.Ref,
     produces_value: bool,
     fallback: ?Inst.Ref,
@@ -4320,7 +4321,7 @@ pub const LoopUpdates = struct {
 
 pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, baseline: Ast.Node.Index, produces_value: bool) !LoopUpdates {
     const loop = p.tree.fullWhile(stmt) orelse return error.UnsupportedBody;
-    if (loop.label_token != null or (loop.payload_token != null and loop.inline_token != null)) return error.UnsupportedBody;
+    if (loop.inline_token != null and (loop.label_token != null or loop.payload_token != null)) return error.UnsupportedBody;
     const unroll = loop.inline_token != null;
     const block_tag: Inst.Tag = if (unroll) .block_inline else .block;
     const repeat_tag: Inst.Tag = if (unroll) .repeat_inline else .repeat;
@@ -4335,18 +4336,23 @@ pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, basel
     const poll = if (loop.error_token != null) try iteration.errorLoop(p.tree, p.zir, loop, cond.condition, &cond.yes, cond.no) else null;
     if (poll == null and loop.payload_token != null and p.tag(cond.condition.toIndex() orelse return error.UnsupportedBody) != .is_non_null) return error.UnsupportedBody;
     if (p.tag(cond.yes[0]) != block_tag) return error.UnsupportedBody;
-    const has_else = loop.ast.else_expr != .none;
     var fallback: ?Inst.Ref = null;
     var exhaustion: []const Inst.Index = &.{};
-    if (has_else and !produces_value) {
+    const exit = cond.no[cond.no.len - 1];
+    if (loop.ast.else_expr.unwrap()) |other| {
         if (unroll) return error.UnsupportedBody;
-        exhaustion = if (poll) |err| err.handler else cond.no;
+        if (produces_value) {
+            if (poll != null) return error.UnsupportedBody;
+            if (p.tree.nodeTag(iteration.ungroup(p.tree, other)) == .@"return") {
+                exhaustion = cond.no;
+            } else fallback = iteration.valueFallback(p.tree, p.zir, other, i, exit) orelse return error.UnsupportedBody;
+        } else exhaustion = if (poll) |err| err.handler else cond.no;
     } else {
-        if (poll != null or try p.exitTarget(cond.no[cond.no.len - 1], exit_tag) != i) return error.UnsupportedBody;
+        if (poll != null or try p.exitTarget(exit, exit_tag) != i) return error.UnsupportedBody;
         // With an explicit result type AstGen can coerce even the implicit
         // void on this unreachable edge. Only the breaks supply values.
         if (produces_value) {
-            if (has_else) fallback = try p.result(cond.no) else if (cond.condition != .bool_true) return error.UnsupportedBody;
+            if (cond.condition != .bool_true) return error.UnsupportedBody;
         } else if (cond.no.len != 1 or try p.result(cond.no) != .void_value) return error.UnsupportedBody;
     }
     // The continue expression appears before the body in source order,
@@ -4354,16 +4360,13 @@ pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, basel
     var parts = [2][]const Inst.Index{ p.blockBody(cond.yes[0]), cond.yes[1..] };
     // Fallthrough and explicit continue both leave the inner block. A
     // terminal break leaves the loop instead, bypassing the step.
-    const terminal = iteration.loopExit(p.tree, stmts);
+    const tail = try iteration.terminalExit(p.tree, p.zir, stmts, parts[0], i, cond.yes[0], produces_value);
     if (parts[0].len == 0) return error.UnsupportedBody;
     const last = parts[0][parts[0].len - 1];
-    const target = try p.exitTarget(last, exit_tag);
-    const ends_break = target == i;
-    if (ends_break != (terminal == .@"break") or (!ends_break and target != cond.yes[0])) return error.UnsupportedBody;
-    if (!(ends_break and produces_value) and p.data(last).@"break".operand != .void_value) return error.UnsupportedBody;
+    if (tail.statements.len == stmts.len and (try p.exitTarget(last, exit_tag) != cond.yes[0] or p.data(last).@"break".operand != .void_value)) return error.UnsupportedBody;
     if (unroll and produces_value) return error.UnsupportedBody;
     const scope: iteration.Scope = if (unroll) .{ .inline_body = baseline } else .{ .runtime_body = baseline };
-    try iteration.validateStatements(p.tree, p.zir, parts[0], stmts[0 .. stmts.len - @intFromBool(terminal != null)], scope);
+    try iteration.validateStatements(p.tree, p.zir, parts[0], tail.statements, scope);
     const step_block = if (cont) |step| p.tree.blockStatements(&buf, step) else null;
     if (step_block != null) {
         // AstGen keeps a runtime scope around the step, but emits its
@@ -4377,7 +4380,7 @@ pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, basel
         }
     }
     try iteration.validateStatements(p.tree, p.zir, parts[1], step_block orelse if (cont) |step| &.{step} else &.{}, .step);
-    return .{ .block = i, .condition_ref = cond.condition, .parts = parts, .continue_block = cond.yes[0], .ends_break = ends_break, .produces_value = produces_value, .fallback = fallback, .exhaustion = exhaustion, .poll = poll };
+    return .{ .block = i, .condition_ref = cond.condition, .parts = parts, .continue_block = cond.yes[0], .ends_break = tail.ends_break, .outer_target = tail.outer_target, .produces_value = produces_value, .fallback = fallback, .exhaustion = exhaustion, .poll = poll };
 }
 
 pub fn comparisonOp(op: Inst.Tag) ?std.math.CompareOperator {

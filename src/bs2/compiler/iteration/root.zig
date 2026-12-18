@@ -11,6 +11,54 @@ const Node = Ast.Node.Index;
 const Zir = frontend.Zir;
 const Inst = Zir.Inst;
 
+/// A counted loop can stop at its limit. Other loops must suppress the
+/// next poll, and any observable exhaustion needs a distinct break edge.
+pub const Flow = struct {
+    kind: enum { counter, poll, transfer },
+    form: enum { plain, statements, value, terminating },
+
+    pub const Edge = enum {
+        advance,
+        stop,
+        clear,
+        save,
+
+        pub fn clearsActive(e: Edge) bool {
+            return e == .clear or e == .save;
+        }
+    };
+    pub const Exit = enum { fallthrough, @"continue", @"break" };
+
+    pub fn edge(f: Flow, exit: Exit) Edge {
+        switch (exit) {
+            .@"continue" => return .advance,
+            // A labeled exit follows the last ordinary statement. A
+            // continue earlier in the body bypasses that transfer.
+            .fallthrough => if (f.kind != .transfer) return .advance,
+            .@"break" => {},
+        }
+        return switch (f.form) {
+            .value, .terminating => .save,
+            .statements => .clear,
+            .plain => if (f.kind == .counter) .stop else .clear,
+        };
+    }
+
+    pub const Exhaustion = enum { done, select, guard, fallback };
+
+    /// Only local breaks join a statement handler. A terminating else
+    /// must keep the break path even for a statically empty input: it
+    /// has no value of its own to bind to the loop result.
+    pub fn exhaustion(f: Flow, local_break: bool) Exhaustion {
+        return switch (f.form) {
+            .plain => .done,
+            .value => .fallback,
+            .terminating => .guard,
+            .statements => if (local_break) .guard else .select,
+        };
+    }
+};
+
 pub const Loop = struct {
     /// For a bounded range the iterable is the start. Both forms bind
     /// the counter through index, independently of any element load.
@@ -24,6 +72,9 @@ pub const Loop = struct {
     index_start: ?Inst.Ref,
     continue_block: Inst.Index,
     ends_break: bool,
+    outer_target: ?Inst.Index,
+    /// A call on the exhaustion edge may return void. Keep the entire
+    /// arm until Sema knows whether the loop is used as an expression.
     fallback: ?Inst.Ref,
     exhaustion: []const Inst.Index,
     body: []const Inst.Index,
@@ -35,7 +86,7 @@ pub const Loop = struct {
 /// borrow the frontend data and, for short bodies, the caller's buffer.
 pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) error{UnsupportedBody}!Loop {
     const syntax = tree.fullFor(stmt) orelse return error.UnsupportedBody;
-    if (tree.language != .zig_0_17 or syntax.label_token != null) return error.UnsupportedBody;
+    if (tree.language != .zig_0_17 or (syntax.label_token != null and syntax.inline_token != null)) return error.UnsupportedBody;
     const inputs = syntax.ast.inputs;
     const range = tree.nodeTag(inputs[0]) == .for_range;
     const unroll = syntax.inline_token != null;
@@ -77,21 +128,10 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
     if (yes.len == 0 or !z.voidBreak(yes[yes.len - 1], steps[1])) return error.UnsupportedBody;
     var fallback: ?Inst.Ref = null;
     var exhaustion: []const Inst.Index = &.{};
-    if (syntax.ast.else_expr != .none) {
+    if (syntax.ast.else_expr.unwrap()) |other| {
         if (unroll) return error.UnsupportedBody;
-        // Only a bare value can be evaluated as a fallback. Keep the whole
-        // statement arm, including its cleanup and any terminating return.
+        fallback = valueFallback(tree, zir, other, loop, exit);
         exhaustion = no;
-        if (z.tag(exit) == .@"break" and z.data(exit).@"break".operand != .void_value and
-            zir.extraData(Inst.Break, z.data(exit).@"break".payload_index).data.block_inst == loop)
-        {
-            for (no[0 .. no.len - 1]) |inst| {
-                if (z.tag(inst) != .dbg_stmt and z.tag(inst) != .restore_err_ret_index_unconditional) break;
-            } else {
-                fallback = z.data(exit).@"break".operand;
-                exhaustion = &.{};
-            }
-        }
     } else if (no.len != 1 or !z.voidBreak(exit, loop)) return error.UnsupportedBody;
     // Comptime scopes have neither a trace restore nor debug bindings.
     const restore = yes.len >= 2 and z.tag(yes[yes.len - 2]) == .restore_err_ret_index_unconditional;
@@ -133,9 +173,7 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
         buf[0] = expr;
         break :blk buf[0..1];
     };
-    const terminal = loopExit(tree, statements);
-    const ends_break = terminal == .@"break";
-    if (terminal != null and (body.len == 0 or !z.voidBreak(body[body.len - 1], if (ends_break) loop else steps[1]))) return error.UnsupportedBody;
+    const tail = try terminalExit(tree, zir, statements, body, loop, steps[1], syntax.ast.else_expr != .none);
     return .{
         .iterable = refs[0],
         .range_end = if (range) refs[1] else null,
@@ -145,12 +183,58 @@ pub fn decode(tree: Ast, zir: Zir, stmt: Node, loop: Inst.Index, buf: *[2]Node) 
         .index = capture,
         .index_start = index_start,
         .continue_block = steps[1],
-        .ends_break = ends_break,
+        .ends_break = tail.ends_break,
+        .outer_target = tail.outer_target,
         .fallback = fallback,
         .exhaustion = exhaustion,
         .body = body,
-        .statements = statements[0 .. statements.len - @intFromBool(terminal != null)],
+        .statements = tail.statements,
     };
+}
+
+pub const Tail = struct {
+    statements: []const Node,
+    ends_break: bool,
+    outer_target: ?Inst.Index,
+};
+
+/// AstGen encodes both transfers as breaks. Only the destination loop
+/// knows whether the target enters its step or skips it.
+pub fn terminalExit(tree: Ast, zir: Zir, statements: []const Node, body: []const Inst.Index, loop: Inst.Index, step: Inst.Index, value: bool) !Tail {
+    const none: Tail = .{ .statements = statements, .ends_break = false, .outer_target = null };
+    if (statements.len == 0) return none;
+    const last = ungroup(tree, statements[statements.len - 1]);
+    const local = switch (tree.nodeTag(last)) {
+        .@"break" => loop,
+        .@"continue" => step,
+        else => return none,
+    };
+    if (body.len == 0) return error.UnsupportedBody;
+    const action = body[body.len - 1];
+    const z: Reader = .{ .zir = zir };
+    const prefix = statements[0 .. statements.len - 1];
+    if (z.breakOperand(action, local)) |operand| {
+        if (operand != .void_value and (local != loop or !value)) return error.UnsupportedBody;
+        return .{ .statements = prefix, .ends_break = local == loop, .outer_target = null };
+    }
+    if (z.tag(loop) == .block_inline or tree.nodeData(last).opt_token_and_opt_node[0] == .none or z.tag(action) != .@"break") return error.UnsupportedBody;
+    const br = z.data(action).@"break";
+    if (br.operand != .void_value) return error.UnsupportedBody;
+    return .{ .statements = prefix, .ends_break = false, .outer_target = zir.extraData(Inst.Break, br.payload_index).data.block_inst };
+}
+
+/// Follow the value's dependencies only on exhaustion. A statement block
+/// with other effects must instead keep its entire body, including defers.
+pub fn valueFallback(tree: Ast, zir: Zir, other: Node, loop: Inst.Index, exit: Inst.Index) ?Inst.Ref {
+    const z: Reader = .{ .zir = zir };
+    _ = singleAction(tree, other) orelse return null;
+    if (z.tag(exit) == .@"unreachable") return .unreachable_value;
+    if (z.tag(exit) == .panic) {
+        const message = z.data(exit).un_node.operand.toIndex() orelse return null;
+        return if (z.tag(message) == .str) .unreachable_value else null;
+    }
+    const operand = z.breakOperand(exit, loop) orelse return null;
+    return if (operand == .void_value) null else operand;
 }
 
 pub const Scope = union(enum) { runtime_body: Node, inline_body: Node, step };
@@ -221,10 +305,8 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
     var pos: usize = 0;
     while (pos < body.len) : (pos += 1) {
         if (scope != .step) {
-            while (n < statements.len and tree.nodeTag(statements[n]) == .@"defer") : (n += 1) {
-                const action = tree.nodeData(statements[n]).node;
-                if (!assignment(tree, action)) return error.UnsupportedBody;
-            }
+            // Registration has no instruction. Sema checks the action in its scope.
+            while (n < statements.len and tree.nodeTag(statements[n]) == .@"defer") n += 1;
         }
         const inst = body[pos];
         const tag = z.tag(inst);
@@ -417,10 +499,15 @@ const Reader = struct {
     }
 
     fn voidBreak(z: Reader, i: Inst.Index, target: Inst.Index) bool {
+        return z.breakOperand(i, target) == .void_value;
+    }
+
+    fn breakOperand(z: Reader, i: Inst.Index, target: Inst.Index) ?Inst.Ref {
         const expected: Inst.Tag = if (z.tag(target) == .block_inline) .break_inline else .@"break";
-        if (z.tag(i) != expected) return false;
+        if (z.tag(i) != expected) return null;
         const br = z.data(i).@"break";
-        return br.operand == .void_value and z.zir.extraData(Inst.Break, br.payload_index).data.block_inst == target;
+        if (z.zir.extraData(Inst.Break, br.payload_index).data.block_inst != target) return null;
+        return br.operand;
     }
 };
 
@@ -460,6 +547,30 @@ const Fixture = struct {
         return error.MissingLoop;
     }
 };
+
+test "body edges and exhaustion for each loop form" {
+    const Row = struct { Flow, Flow.Edge, Flow.Edge, Flow.Exhaustion, Flow.Exhaustion };
+    // Form, tail, break, exhaustion alone, exhaustion joined with a break.
+    for ([_]Row{
+        .{ .{ .kind = .counter, .form = .plain }, .advance, .stop, .done, .done },
+        .{ .{ .kind = .poll, .form = .plain }, .advance, .clear, .done, .done },
+        .{ .{ .kind = .counter, .form = .statements }, .advance, .clear, .select, .guard },
+        .{ .{ .kind = .poll, .form = .statements }, .advance, .clear, .select, .guard },
+        .{ .{ .kind = .counter, .form = .value }, .advance, .save, .fallback, .fallback },
+        .{ .{ .kind = .poll, .form = .value }, .advance, .save, .fallback, .fallback },
+        .{ .{ .kind = .counter, .form = .terminating }, .advance, .save, .guard, .guard },
+        .{ .{ .kind = .poll, .form = .terminating }, .advance, .save, .guard, .guard },
+        .{ .{ .kind = .transfer, .form = .plain }, .clear, .clear, .done, .done },
+        .{ .{ .kind = .transfer, .form = .statements }, .clear, .clear, .select, .guard },
+    }) |row| {
+        const flow, const tail, const stop, const alone, const joined = row;
+        try testing.expectEqual(Flow.Edge.advance, flow.edge(.@"continue"));
+        try testing.expectEqual(tail, flow.edge(.fallthrough));
+        try testing.expectEqual(stop, flow.edge(.@"break"));
+        try testing.expectEqual(alone, flow.exhaustion(false));
+        try testing.expectEqual(joined, flow.exhaustion(true));
+    }
+}
 
 test "single assignment uses the captured array element" {
     var f = try Fixture.init("fn sum(xs: [3]u8) u8 { var s: u8 = 0; for (xs) |x| s = x; return s; }");
@@ -590,7 +701,13 @@ test "an inferred variable consumes one statement including its resolved allocat
     try testing.expectEqual(3, (try f.read()).statements.len);
 }
 
-test "reject extra inputs, unsupported captures and unaccounted statements" {
+test "deferred calls register without consuming the next statement's instruction" {
+    var f = try Fixture.init("fn sum(xs: [3]usize) usize { var s: usize = xs[0]; for (xs) |x| { defer touch(x); s += x; } return s; } fn touch(_: usize) void {}");
+    defer f.deinit();
+    try testing.expectEqual(2, (try f.read()).statements.len);
+}
+
+test "reject extra inputs and unsupported captures" {
     inline for (.{
         "inline for (xs, xs) |x, y| s += x + y;",
         "inline for (&xs) |*x| s += x.*;",
@@ -601,10 +718,9 @@ test "reject extra inputs, unsupported captures and unaccounted statements" {
         "for (xs, 0..3) |x, i| s += x + i;",
         "for (xs, xs, 0..3) |x, y, i| s += x + y + i;",
         "for (xs, xs, xs) |x, y, z| s += x + y + z;",
-        "for (xs) |x| { defer touch(x); s += x; }",
     }) |stmt| {
         errdefer print("failed fixture: {s}\n", .{stmt});
-        var f = try Fixture.init("fn sum(xs: [3]usize) usize { var s: usize = xs[0]; " ++ stmt ++ " return s; } fn touch(_: usize) void {}");
+        var f = try Fixture.init("fn sum(xs: [3]usize) usize { var s: usize = xs[0]; " ++ stmt ++ " return s; }");
         defer f.deinit();
         try testing.expectError(error.UnsupportedBody, f.read());
     }

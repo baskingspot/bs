@@ -893,7 +893,7 @@ test "typed aggregate addresses feed read-only arguments and iteration without g
     try testing.expectError(error.UnsupportedBody, s.compile(prefix ++ "const a:[1]u8=.{1}; a[0]=2; return a[0]; }", "main"));
     try checkSource(&s, prefix ++ "const a=[_]u8{1}; var b:[1]u8=a; b[0]=2; return a[0]; }", "main", 1);
     try checkSource(&s, prefix ++ "var a:[1]u8=.{1}; const b=a; a[0]=2; return b[0]; }", "main", 1);
-    try testing.expectError(error.UnsupportedBody, s.compile(prefix ++ "var a:[2]u8=.{3,5}; var n:u8=0; for(a)|x| { n+=x; a[1]=11; } return n; }", "main"));
+    try checkSource(&s, prefix ++ "var a:[2]u8=.{3,5}; var n:u8=0; for(a)|x| { n+=x; a[1]=11; } return n+a[1]; }", "main", 19);
     try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "const a:[1]u8=[_]u16{3}; return a[0]; }", "main"));
     const explicit = try s.compile(prefix ++ "const r:R=R{.x=7,.y=3}; var a:[2]u8=[_]u8{1,5}; a[0]=r.x; var n:u8=0; for(a)|x| n+=x; return n; }", "main");
     defer gpa.free(explicit);
@@ -2786,6 +2786,69 @@ test "a while saves the enclosing block result before cleanup and skips the fall
     try testing.expectEqual(70, try replay.execute(&.{ 0, 0 }, &.{done}, &scratch, 64));
 }
 
+test "for values save either break operand before cleanup and call else only on exhaustion" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\fn mark(x: usize) usize { return x; }
+        \\export fn pick(n: usize, skip: usize, hit: usize) usize {
+        \\    defer _ = mark(99);
+        \\    const value = for (0..n) |i| {
+        \\        defer _ = mark(i + 10);
+        \\        defer _ = mark(i + 20);
+        \\        if (i < skip) continue;
+        \\        if (i == hit) break mark(30 + i);
+        \\        break mark(40 + i);
+        \\    } else mark(80);
+        \\    return value;
+        \\}
+        \\export fn start() usize { return pick(2, 1, 1); }
+    , "start");
+    const replay = try s.state.building.units.get("pick").?.state.ready.prepareReplay();
+    var scratch: [128]u64 = undefined;
+    for (0..5) |n| for (0..5) |skip| for (0..5) |hit| {
+        const result = if (skip >= n) 80 else skip + @as(usize, if (skip == hit) 30 else 40);
+        var trace: [10]u64 = undefined;
+        var len: usize = 0;
+        for (0..@min(n, skip + 1)) |i| {
+            if (i == skip) {
+                trace[len] = result;
+                len += 1;
+            }
+            trace[len..][0..2].* = .{ 20 + i, 10 + i };
+            len += 2;
+        }
+        if (skip >= n) {
+            trace[len] = result;
+            len += 1;
+        }
+        trace[len] = 99;
+        var calls: [trace.len]ir.Call = undefined;
+        for (trace[0 .. len + 1], 0..) |*arg, i| calls[i] = .{ .arguments = arg[0..1], .result = arg.* + 256 };
+        try testing.expectEqual(result + 256, try replay.execute(&.{ n, skip, hit }, calls[0 .. len + 1], &scratch, 128));
+    };
+}
+
+test "terminal break supplies the value and only exhaustion returns from the function" {
+    inline for (.{ "for (0..n) |i|", "while (i < n) : (i += 1)", "for (0..0) |i|" }, 0..) |loop, index| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        const counter = if (index == 1) "var i: usize = 0;" else "";
+        try s.begin("export fn pick(n: usize, skip: usize) usize {" ++ counter ++ "const value = " ++ loop ++
+            \\ { if (i < skip) continue; break i; } else return n + 99;
+            \\    return value + 10;
+            \\}
+            \\export fn start() usize { return pick(2, 1); }
+        , "start");
+        const replay = try s.state.building.units.get("pick").?.state.ready.prepareReplay();
+        var scratch: [64]u64 = undefined;
+        for (0..5) |n| for (0..5) |skip| {
+            const count = if (index == 2) 0 else n;
+            try testing.expectEqual(if (skip < count) skip + 10 else n + 99, try replay.execute(&.{ n, skip }, &.{}, &scratch, 128));
+        };
+    }
+}
+
 test "while and for statements run else only on exhaustion and clean each scope once" {
     inline for (.{ false, true }) |each| try checkExhaustion(each);
 }
@@ -2850,6 +2913,76 @@ test "for else distinguishes static exhaustion, terminal break and switch break"
     for ([_]usize{ 21, 27, 27, 11 }, 0..) |expected, n| {
         try testing.expectEqual(expected, try replay.execute(&.{n}, &.{}, &scratch, 64));
     }
+}
+
+test "inner exhaustion continues once and only outer exhaustion calls the void fallback" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\fn done(_: usize) void {}
+        \\export fn select(n: usize) usize {
+        \\    for (0..n) |i| {
+        \\        for (0..i) |_| { return i; } else continue;
+        \\    } else done(n);
+        \\    return 99;
+        \\}
+        \\export fn start() usize { return select(3); }
+    , "start");
+    const replay = try s.state.building.units.get("select").?.state.ready.prepareReplay();
+    var scratch: [64]u64 = undefined;
+    const done: ir.Call = .{ .arguments = &.{1}, .result = 0 };
+    try testing.expectEqual(99, try replay.execute(&.{1}, &.{done}, &scratch, 64));
+    try testing.expectEqual(1, try replay.execute(&.{3}, &.{}, &scratch, 64));
+}
+
+test "terminal outer transfers distinguish both exhaustion arms and skip the tail" {
+    inline for (.{ "break", "continue" }) |action| inline for (.{ true, false }) |each| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        const outer = if (each) "outer: for (0..n) |i| {" else "var i: usize = 0; outer: while (i < n) : (i += 1) {";
+        const inner = if (each) "for (0..m) |j| {" else "var j: usize = 0; while (j < m) : (j += 1) {";
+        try s.begin(
+            \\fn mark(n: usize) usize { return n; }
+            \\export fn nested(n: usize, m: usize) usize {
+            \\    var score: usize = 0;
+        ++ outer ++ "defer _ = mark(score);" ++ inner ++
+            \\            score += 1;
+            \\            if (j < i) continue;
+            \\            score += 10;
+        ++ action ++
+            \\ :outer;
+            \\        } else { score += 100; }
+            \\        score += 1000;
+            \\    } else { score += 10000; }
+            \\    return score;
+            \\}
+            \\export fn start() usize { return nested(4, 2); }
+        , "start");
+        const replay = try s.state.building.units.get("nested").?.state.ready.prepareReplay();
+        var scratch: [128]u64 = undefined;
+        for (0..6) |n| for (0..6) |m| {
+            // The first matching index is i. Short rows exhaust instead.
+            var expected: usize = 0;
+            var marks: [5]u64 = undefined;
+            var calls: [5]ir.Call = undefined;
+            var visits: usize = 0;
+            for (0..n) |i| {
+                defer {
+                    marks[i] = expected;
+                    calls[i] = .{ .arguments = marks[i..][0..1], .result = 0 };
+                    visits += 1;
+                }
+                expected += @min(m, i + 1);
+                if (i >= m) {
+                    expected += 1100;
+                } else {
+                    expected += 10;
+                    if (std.mem.eql(u8, action, "break")) break;
+                }
+            } else expected += 10000;
+            try testing.expectEqual(expected, try replay.execute(&.{ n, m }, calls[0..visits], &scratch, 256));
+        };
+    };
 }
 
 test "nested for else carries the unique prefix across input bytes" {
@@ -3485,7 +3618,7 @@ test "inner terminal transfers can supply the outer loop's only update" {
     , "answer");
     defer gpa.free(image);
     if (native) try execute(image, .{ .exited = 42 });
-    try testing.expectError(error.UnsupportedBody, s.compile(
+    const local = try s.compile(
         \\export fn answer() u8 {
         \\    var i: u8 = 0;
         \\    while (i < 4) : (i += 1) {
@@ -3493,7 +3626,9 @@ test "inner terminal transfers can supply the outer loop's only update" {
         \\    }
         \\    return i;
         \\}
-    , "answer"));
+    , "answer");
+    defer gpa.free(local);
+    if (native) try execute(local, .{ .exited = 4 });
     try testing.expectError(error.UnsupportedBody, s.compile(
         \\export fn answer() u8 {
         \\    var i: u8 = 0;
@@ -3592,7 +3727,9 @@ test "while control transfers the current locals and runs only the selected call
     const image = try s.finish();
     defer gpa.free(image);
     if (native) try execute(image, .{ .exited = 83 });
-    try testing.expectError(error.UnsupportedBody, s.compile("export fn answer() u8 { var n: u8 = 0; outer: while (n < 42) { n += 1; break :outer; } return n; }", "answer"));
+    const local = try s.compile("export fn answer() u8 { var n: u8 = 0; outer: while (n < 42) { n += 1; break :outer; } return n; }", "answer");
+    defer gpa.free(local);
+    if (native) try execute(local, .{ .exited = 1 });
 }
 
 test "boolean locals cannot implicitly convert to or from integers" {

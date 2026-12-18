@@ -21,6 +21,7 @@ locals: usize,
 has_return: bool,
 local_break: bool,
 outer_break: bool,
+copy_input: bool,
 
 const Keys = struct {
     refs: [max]Inst.Ref = undefined,
@@ -31,10 +32,14 @@ const Keys = struct {
     }
 };
 
-pub const Target = enum { scalar, scratch, cursor, ignore };
+pub const Target = enum { scalar, scratch, cursor, input, ignore };
 
 fn record(w: *LoopWrites, ref: Inst.Ref, target: Target) !void {
     const keys = switch (target) {
+        .input => {
+            w.copy_input = true;
+            return;
+        },
         .ignore => return,
         .scalar => &w.scalars,
         .scratch => &w.scratch,
@@ -52,6 +57,7 @@ pub fn forUpdates(block: Inst.Index, each: iteration.Loop) Program.LoopUpdates {
         .continue_block = each.continue_block,
         .parts = .{ each.body, &.{} },
         .ends_break = each.ends_break,
+        .outer_target = each.outer_target,
         .condition_ref = .none,
         .produces_value = each.fallback != null,
         .fallback = each.fallback,
@@ -76,6 +82,7 @@ pub fn analyze(input: Input, updates: Program.LoopUpdates, bindings: anytype) !L
         .has_return = false,
         .local_break = false,
         .outer_break = false,
+        .copy_input = false,
     };
     writes.local_break = try writes.walk(&input, updates, bindings, 0);
     return writes;
@@ -94,7 +101,20 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Program.LoopUpdates, bindi
         .@"break" => if (try p.breakTarget(inst) == updates.block) {
             has_break = true;
         },
-        .field_call => bindings.loopReceiver(inst),
+        inline .call, .field_call => |tag| {
+            if (tag == .field_call) bindings.loopReceiver(inst);
+            const Call = if (tag == .call) Inst.Call else Inst.FieldCall;
+            const call = p.zir.extraData(Call, p.data(inst).pl_node.payload_index);
+            const count = call.data.flags.args_len;
+            if (count == 0) continue;
+            // Argument bodies are contiguous after their end offsets. A
+            // fallback inside one still transfers to the enclosing loop.
+            const end = p.zir.extra[call.end + count - 1];
+            var args = updates;
+            args.ends_break = false;
+            args.parts = .{ p.zir.bodySlice(call.end + count, end - count), &.{} };
+            if (try w.walk(input, args, bindings, depth + 1)) has_break = true;
+        },
         .store_node => {
             const store = p.storeOperands(inst);
             try w.record(store.lhs, try bindings.loopStore(input.snapshot, store));
@@ -107,12 +127,14 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Program.LoopUpdates, bindi
         .loop, .block_inline => {
             const stmt = p.data(inst).pl_node.src_node.toAbsolute(input.baseline);
             var buf: [2]Ast.Node.Index = undefined;
-            const loop = if (p.tree.fullFor(stmt) != null)
-                forUpdates(inst, try iteration.decode(p.tree, p.zir, stmt, inst, &buf))
-            else if (p.tree.fullWhile(stmt) != null)
+            const loop = if (p.tree.fullFor(stmt) != null) nested: {
+                const each = try iteration.decode(p.tree, p.zir, stmt, inst, &buf);
+                break :nested forUpdates(inst, each);
+            } else if (p.tree.fullWhile(stmt) != null)
                 try p.loopUpdates(inst, stmt, input.baseline, false)
             else
                 continue;
+            if (loop.outer_target == updates.block) has_break = true;
             _ = try w.walk(input, loop, bindings, depth + 1);
             if (loop.exhaustion.len != 0) {
                 var handler = loop;

@@ -35,6 +35,7 @@ const Int = @import("types").Int;
 const Literal = Int.Literal;
 const Layout = @import("types").Layout;
 const union_decl = @import("union_decl");
+const value_flow = @import("value_flow");
 const vector_scan = @import("vector_scan");
 const Number = @import("wide_literal").Number;
 
@@ -601,7 +602,7 @@ type_result: bool,
 inline_line: ?u32,
 inline_result: ?ir.Ref,
 loop_return: ?struct { header: ir.Ref, carried: []const *ir.Ref, limit: ?ir.Ref, slot: u8 } = null,
-loop_continue: ?struct { header: ir.Ref, target: Inst.Index, exit: ?Inst.Index, on_break: LoopEdge, limit: ?ir.Ref, step: []const Inst.Index, carried: []const *ir.Ref, keys: []const Inst.Ref, base: usize } = null,
+loop_continue: ?struct { header: ir.Ref, target: Inst.Index, exit: ?Inst.Index, flow: iteration.Flow, limit: ?ir.Ref, step: []const Inst.Index, carried: []const *ir.Ref, keys: []const Inst.Ref, base: usize } = null,
 error_names: ?*ErrorNames = null,
 body_result: ?Program.Result = null,
 optional_literal_result: bool,
@@ -2601,6 +2602,12 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 continue;
             },
             .store_node, .store_to_inferred_ptr, .validate_ptr_array_init, .validate_ptr_struct_init => {
+                // A for expression initializes its own counter even when
+                // nested inside another store or declaration.
+                if (p.tag(inst) == .store_node and iteration.isCounter(p.zir, p.storeOperands(inst))) {
+                    const node = p.data(inst).pl_node.src_node.toAbsolute(s.baseline);
+                    if (p.tree.fullFor(node) != null) continue;
+                }
                 if ((result.recordPayload() != null or result == .error_tagged or result == .array) and count == statements.len and store == null and p.tag(body[body.len - 1]) == .ret_load) {
                     if (p.tag(inst) == .store_to_inferred_ptr) return unsupported;
                     if (!try components.collect(s.arena, &p.zir, inst)) store = p.storeOperands(inst);
@@ -2848,10 +2855,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 continue;
             }
             if (p.tag(block) == .loop or (p.tag(block) == .block_inline and (p.tree.fullFor(stmt) != null or p.tree.fullWhile(stmt) != null))) {
-                if (p.tree.fullFor(stmt) != null) {
-                    try s.checkCounter(store orelse return unsupported);
-                    store = null;
-                } else if (s.value_block) |target| {
+                if (p.tree.fullFor(stmt) == null) if (s.value_block) |target| {
                     // A final while followed by `break :label fallback` has
                     // the same exits as a while expression with an else arm.
                     const last = body[body.len - 1];
@@ -2867,7 +2871,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                         }
                         continue;
                     }
-                }
+                };
                 if (try s.lowerLoop(stmt, block, result, null)) return true;
                 continue;
             }
@@ -3075,10 +3079,6 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             if (p.tag(block) != .block) return unsupported;
             if (try s.guardPayload(block, result, depth)) return true;
             continue;
-        }
-        if (p.tree.fullFor(ungroup(p.tree, init_node)) != null) {
-            try s.checkCounter(store orelse return unsupported);
-            store = null;
         }
         if (try s.registerNamespaces(inst)) continue;
         if (ref.toIndex()) |i| if (p.tag(i) == .as_node and !s.locals.contains(ref)) {
@@ -10858,7 +10858,7 @@ const LoopValue = struct {
     literals: std.ArrayList(struct { ref: ir.Ref, n: Literal }) = .empty,
 
     fn arm(v: *LoopValue, s: *Sema, operand: Inst.Ref) !ir.Ref {
-        const local = try s.infer(operand, v.depth + 1, v.arg_type);
+        const local = try s.infer(s.armOperand(operand), v.depth + 1, v.arg_type);
         // A later break or the else arm can supply a literal's type.
         if (local == .integer and local.integer == .literal) {
             const ref = try s.add(undefined);
@@ -10877,11 +10877,16 @@ const LoopValue = struct {
         if (fallback) |operand| {
             const zero = try s.coerce(.{ .literal = 0 }, byte);
             const split = (try s.compare(.neq, active, zero, byte)).runtime;
-            const yes = try s.endArm(try v.arm(s, operand));
-            try s.beginElse(split);
-            const no = try s.endArm(param);
-            const ty = v.ty orelse return error.UnsupportedExpression;
-            v.ref = try s.merge(split, yes, no, ty.storage());
+            if (operand == .unreachable_value) {
+                try s.endTrap();
+                try s.beginElse(split);
+            } else {
+                const yes = try s.endArm(try v.arm(s, operand));
+                try s.beginElse(split);
+                const no = try s.endArm(param);
+                const ty = v.ty orelse return error.UnsupportedExpression;
+                v.ref = try s.merge(split, yes, no, ty.storage());
+            }
         }
         const ty = v.ty orelse return error.UnsupportedExpression;
         for (v.literals.items) |literal| {
@@ -10980,17 +10985,34 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     var start: ?Operand = null;
     var limit: ?ir.Ref = null;
     var index: ir.Ref = undefined;
-    var updates: Program.LoopUpdates = undefined;
+    var updates = if (each) |e| LoopWrites.forUpdates(block, e) else try p.loopUpdates(block, stmt, s.baseline, value != null);
     var carried: [ir.max_loop_values]*ir.Ref = undefined;
     var len: u8 = 0;
     var snapshot: Inst.Ref = .none;
     var ends_return = false;
+    const transfer = updates.outer_target;
+    if (transfer) |target| {
+        const parent = s.loop_continue orelse return error.UnsupportedBody;
+        if (s.folded_return != null or (target != parent.target and target != parent.exit)) return error.UnsupportedBody;
+    }
+    if (value != null and updates.fallback != null) updates.exhaustion = &.{};
+    const handler = if (updates.exhaustion.len == 0) null else if (each != null)
+        p.tree.fullFor(stmt).?.ast.else_expr.unwrap()
+    else
+        p.tree.fullWhile(stmt).?.ast.else_expr.unwrap();
+    if (handler) |node| {
+        if (s.folded_return != null or outer_block != null) return error.UnsupportedBody;
+        if (value != null and (s.body_result == null or p.tree.nodeTag(ungroup(p.tree, node)) != .@"return")) return error.UnsupportedExpression;
+    }
+    var flow: iteration.Flow = .{
+        .kind = if (transfer != null) .transfer else if (each != null) .counter else .poll,
+        .form = if (value != null)
+            (if (handler != null or updates.fallback == .unreachable_value) .terminating else .value)
+        else if (handler != null) .statements else .plain,
+    };
     if (each) |e| {
-        if ((value != null) != (e.fallback != null)) {
-            const handler = p.tree.fullFor(stmt).?.ast.else_expr.unwrap() orelse return error.UnsupportedExpression;
-            if (value == null or s.body_result == null or p.tree.nodeTag(ungroup(p.tree, handler)) != .@"return") return error.UnsupportedExpression;
-        }
-        if (e.exhaustion.len != 0 and s.folded_return != null) return error.UnsupportedBody;
+        if (value != null and handler == null and e.fallback == null) return error.UnsupportedExpression;
+        if (value == null and e.ends_break and p.data(e.body[e.body.len - 1]).@"break".operand != .void_value) return error.UnsupportedBody;
         if (e.range_end) |stop| {
             // Snapshot both bounds before the header. A descending range
             // overflows usize even if its body would immediately break.
@@ -11002,7 +11024,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 const count = s.knownInt(length) orelse return error.UnsupportedCondition;
                 if (count == 0) return false;
                 try iteration.validateStatements(p.tree, p.zir, e.body, e.statements, .{ .inline_body = s.baseline });
-                return s.unrollLoop(LoopWrites.forUpdates(block, e), result, e.statements, null, .{ .first = @intCast(first), .count = @intCast(count), .index = e.index });
+                return s.unrollLoop(updates, result, e.statements, null, .{ .first = @intCast(first), .count = @intCast(count), .index = e.index });
             }
             limit = length.value.ref;
         } else if (p.tag(block) == .block_inline) {
@@ -11014,7 +11036,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             } else 0;
             if (iterable.tuple.len == 0) return false;
             try iteration.validateStatements(p.tree, p.zir, e.body, e.statements, .{ .inline_body = s.baseline });
-            return s.unrollLoop(LoopWrites.forUpdates(block, e), result, e.statements, null, .{
+            return s.unrollLoop(updates, result, e.statements, null, .{
                 .first = @intCast(first),
                 .count = iterable.tuple.len,
                 .index = e.index,
@@ -11028,7 +11050,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 if (value != null or e.exhaustion.len != 0 or !e.by_ref or e.paired != null or e.index_start != null or base != e.iterable) return error.UnsupportedBody;
                 try iteration.validateStatements(p.tree, p.zir, e.body, e.statements, .{ .inline_body = s.baseline });
                 const array = iterable.comptime_array;
-                return s.unrollLoop(LoopWrites.forUpdates(block, e), result, e.statements, null, .{
+                return s.unrollLoop(updates, result, e.statements, null, .{
                     .first = 0,
                     .count = array.values.len,
                     .index = e.index,
@@ -11071,29 +11093,27 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 start = Operand.typed(usize_type, try s.coerce(try s.expression(offset, 0, usize_type), usize_type));
             }
         }
-        if (s.knownInt(.typed(usize_type, limit.?)) == 0) {
-            if (e.exhaustion.len != 0) return s.selectedStatements(block, p.tree.fullFor(stmt).?.ast.else_expr.unwrap().?, e.exhaustion, result, 0);
-            if (value) |v| {
+        if (s.knownInt(.typed(usize_type, limit.?)) == 0) switch (flow.exhaustion(false)) {
+            .select => return s.selectedStatements(block, handler.?, updates.exhaustion, result, 0),
+            .fallback => {
+                const v = value.?;
                 v.ref = try v.arm(s, e.fallback.?);
                 if (v.ty == null) return error.UnsupportedExpression;
-            }
-            return false;
-        }
+                return false;
+            },
+            .done => return false,
+            .guard => {},
+        };
         try iteration.validateStatements(p.tree, p.zir, e.body, e.statements, .{ .runtime_body = s.baseline });
         ends_return = e.statements.len != 0 and p.tree.nodeTag(ungroup(p.tree, e.statements[e.statements.len - 1])) == .@"return";
         index = try s.coerce(.{ .literal = 0 }, usize_type);
         carried[0] = &index;
         len = 1;
-        updates = LoopWrites.forUpdates(block, e);
-    } else {
-        updates = try p.loopUpdates(block, stmt, s.baseline, value != null);
-        if (updates.exhaustion.len != 0 and (s.folded_return != null or outer_block != null)) return error.UnsupportedBody;
-        if (p.tag(block) == .block_inline or s.folded_return != null) {
-            const loop = p.tree.fullWhile(stmt).?.ast;
-            const body = p.tree.blockStatements(&buf, loop.then_expr) orelse &.{loop.then_expr};
-            const terminal = iteration.loopExit(p.tree, body) != null;
-            return s.unrollLoop(updates, result, body[0 .. body.len - @intFromBool(terminal)], loop.cont_expr.unwrap(), null);
-        }
+    } else if (p.tag(block) == .block_inline or s.folded_return != null) {
+        const loop = p.tree.fullWhile(stmt).?.ast;
+        const body = p.tree.blockStatements(&buf, loop.then_expr) orelse &.{loop.then_expr};
+        const terminal = iteration.loopExit(p.tree, body) != null;
+        return s.unrollLoop(updates, result, body[0 .. body.len - @intFromBool(terminal)], loop.cont_expr.unwrap(), null);
     }
     s.runtime_depth += 1;
     defer s.runtime_depth -= 1;
@@ -11103,7 +11123,6 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     const parts = updates.parts;
     const condition_ref = updates.condition_ref;
     const always = condition_ref == .bool_true;
-    var ends_break = updates.ends_break;
     const writes = LoopWrites.analyze(.{
         .program = p,
         .baseline = s.baseline,
@@ -11113,13 +11132,18 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         if (err == error.TooManyLoopValues) s.reason = .{ .loop_limit = carried.len };
         return err;
     };
+    // A by-value array load precedes every iteration, including writes
+    // to elements whose payloads have not been captured yet.
+    if (writes.copy_input) seq = (try s.arrayCopy(seq)).sequence;
     if (writes.outer_break) {
         // A plain break would need a distinct edge to the fallback.
         if (writes.local_break) return error.UnsupportedBody;
         value = candidate;
+        flow.form = .value;
         updates.fallback = try p.result(p.blockBody(outer_block.?));
     }
-    const breaks = writes.local_break or writes.outer_break;
+    if (transfer != null and (writes.local_break or value != null)) return error.UnsupportedBody;
+    const breaks = writes.local_break or writes.outer_break or transfer != null;
     // The last block must repeat to the header. Route a terminal return
     // through the same saved result as a return from an expanded call.
     const returns = ends_return or ((s.inline_depth != 0 or s.loop_return != null) and writes.has_return);
@@ -11172,10 +11196,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     // The flag also supplies the required header parameter for loops whose
     // only state lives in memory or in the functions they call.
     var active: ir.Ref = undefined;
-    // A for break sets the counter to the limit. Only an else arm needs
-    // to distinguish that exit from reaching the limit by advancing.
-    const on_break: LoopEdge = if (value != null or updates.exhaustion.len != 0) .skip_else else .stop;
-    const needs_active = if (each != null) breaks and on_break == .skip_else else has_break or always or len == 0;
+    const needs_active = (breaks and flow.edge(.@"break").clearsActive()) or (returns and limit == null) or always or len == 0;
     if (needs_active) {
         if (len == carried.len) {
             s.reason = .{ .loop_limit = carried.len - 1 };
@@ -11240,6 +11261,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     var count: usize = 0;
     var cleanup: []const Inst.Index = &.{};
     var terminal: ?Inst.Index = null;
+    var tail = flow.edge(if (updates.ends_break) .@"break" else .fallthrough);
     var components: aggregate.Stores = .empty;
     const enclosing = s.loop_continue;
     defer s.loop_continue = enclosing;
@@ -11252,15 +11274,19 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         .step = parts[1],
         .target = updates.continue_block,
         .exit = if (writes.local_break and value == null) updates.block else null,
-        .on_break = on_break,
+        .flow = flow,
     };
     var closed: ?ir.Ref = null;
     for (parts[0], 0..) |inst, pos| {
         while (count < statements.len and p.tree.nodeTag(statements[count]) == .@"defer") : (count += 1) {
             // An assignment immediately before return cannot change the
             // next iteration's inputs. Other exits need a visible effect.
-            if (!scopedAction(p.tree, statements[count]) and !(ends_return and count + 2 == statements.len)) return error.UnsupportedBody;
-            try s.deferred.append(s.arena, statements[count]);
+            const registration = statements[count];
+            if (!scopedAction(p.tree, registration)) {
+                if (!ends_return or count + 2 != statements.len) return error.UnsupportedBody;
+                if (!iteration.assignment(p.tree, p.tree.nodeData(registration).node)) return error.UnsupportedBody;
+            }
+            try s.deferred.append(s.arena, registration);
         }
         switch (p.tag(inst)) {
             .block => {
@@ -11304,7 +11330,9 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(rhs))).?;
                 if (isTry(p.tree, rhs)) {
                     if (try s.lowerTry(rhs, operand, result, .discard)) return error.UnsupportedBody;
-                } else if (error_flow.isCall(p.tag(operand)) and !s.locals.contains(ref)) {
+                } else if (s.locals.contains(ref)) {
+                    try s.bindDiscard(ref);
+                } else if (error_flow.isCall(p.tag(operand))) {
                     try s.discardCall(operand);
                 } else try s.checkPrototype(ref);
             },
@@ -11393,22 +11421,17 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                         try s.lowerTry(node, inner, result, .statement)
                     else
                         try s.lowerLoop(node, inner, result, null);
-                    if (terminated) return error.UnsupportedBody;
-                    continue;
+                    if (!terminated) continue;
+                    closed = try s.closedRepeat(header);
+                    break;
                 }
                 const guard = p.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
                 const node = ungroup(p.tree, statements[count - 1]);
                 if (p.tag(guard) == .switch_block) {
                     const key, const sw = try s.decodeSwitch(guard, 0, .loop_statement);
-                    if (try s.statementSwitch(guard, node, key, sw, result, 0)) {
-                        // Every arm exited. Don't run the step again.
-                        const last = s.blocks.items.len - 1;
-                        const exit = s.blocks.items[last].exit;
-                        if (exit != .repeat or exit.repeat.target != header) return error.UnsupportedBody;
-                        closed = @intCast(last);
-                        break;
-                    }
-                    continue;
+                    if (!try s.statementSwitch(guard, node, key, sw, result, 0)) continue;
+                    closed = try s.closedRepeat(header);
+                    break;
                 }
                 if (!iteration.guardedExit(p.tree, node) and !iteration.simpleIf(p.tree, node, false)) {
                     // An initializer's selected arm also lacks dbg_var_*
@@ -11423,6 +11446,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                     continue;
                 }
                 const exits = try p.breakTarget(cond.action) != updates.continue_block;
+                const taken = flow.edge(if (exits) .@"break" else .@"continue");
                 const test_edge = try s.conditionBranch(inst, cond.condition, 0);
                 if (test_edge == .known and !test_edge.known) continue;
                 if (exits and value == null) try s.voidBreakOperand(cond.action);
@@ -11434,7 +11458,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 }
                 if (test_edge == .known) {
                     cleanup = actions;
-                    ends_break = exits;
+                    tail = taken;
                     terminal = cond.action;
                     break;
                 }
@@ -11442,11 +11466,12 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 // later writes on the guard's false edge.
                 var saved: [ir.max_loop_values]ir.Ref = undefined;
                 for (carried[0..len], 0..) |current, j| saved[j] = current.*;
-                if (exits) if (value) |v| {
+                if (taken == .save) {
+                    const v = value.?;
                     v.ref = try v.arm(s, p.data(cond.action).@"break".operand);
-                };
+                }
                 try s.emitActions(base, actions, false);
-                _ = try s.repeatLoop(header, carried[0..len], parts[1], limit, if (exits) on_break else .advance, result);
+                _ = try s.repeatLoop(header, carried[0..len], parts[1], limit, taken, result);
                 for (carried[0..len], 0..) |current, j| current.* = saved[j];
                 try s.beginElse(test_edge.runtime);
             },
@@ -11454,10 +11479,11 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         }
     }
     if (components.values.count() != 0) return error.UnsupportedBody;
-    if (ends_break) if (value) |v| {
+    if (tail == .save) {
+        const v = value.?;
         const exit = terminal orelse parts[0][parts[0].len - 1];
         v.ref = try v.arm(s, p.data(exit).@"break".operand);
-    };
+    }
     const back: ir.Ref = closed orelse if (ends_return and terminal == null) ret: {
         const outer_defers = s.exit_defers;
         const errors = s.error_defers;
@@ -11471,9 +11497,12 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         try s.lowerReturn(parts[0][parts[0].len - 1], result);
         break :ret @intCast(s.blocks.items.len - 1);
     } else repeat: {
-        try s.emitActions(base, cleanup, false);
+        // A taken local guard bypasses the terminal transfer. Only the
+        // transfer unwinds both iterations, before either loop can step.
+        const unwind = if (transfer != null and terminal == null) enclosing.?.base else base;
+        try s.emitActions(unwind, cleanup, false);
         s.deferred.shrinkRetainingCapacity(base);
-        break :repeat try s.repeatLoop(header, carried[0..len], parts[1], limit, if (ends_break) on_break else .advance, result);
+        break :repeat try s.repeatLoop(header, carried[0..len], parts[1], limit, tail, result);
     };
     // A copy early in the body can read a local view stored later on the
     // previous iteration. Include that back edge before any cursor escapes.
@@ -11505,14 +11534,27 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         try s.finishExit(saved_result);
         try s.afterGuard(taken.runtime);
     }
-    if (updates.exhaustion.len != 0) {
+    if (transfer) |target| {
+        // Only the explicit exit clears active. Exhaustion (including an
+        // empty input) falls through to the inner else and the outer tail.
+        const parent = enclosing.?;
+        const taken = try s.runtimeCompare(.eq, active, try s.coerce(.{ .literal = 0 }, byte), byte);
+        s.loop_continue = enclosing;
+        // Unlike a statement arm, this path shares the variable table
+        // with exhaustion. Keep writes from the parent's step off it.
+        var saved: [ir.max_loop_values]ir.Ref = undefined;
+        for (parent.carried, 0..) |current, j| saved[j] = current.*;
+        try s.repeatFromArm(target == parent.exit, result);
+        for (parent.carried, 0..) |current, j| current.* = saved[j];
+        try s.afterGuard(taken.runtime);
+    }
+    if (handler) |node| {
         s.loop_continue = enclosing;
         s.in_loop = outer_loop;
         s.snapshot_loop = outer_snapshot;
-        const handler = if (each != null) p.tree.fullFor(stmt).?.ast.else_expr.unwrap().? else p.tree.fullWhile(stmt).?.ast.else_expr.unwrap().?;
-        if (!breaks) return s.selectedStatements(block, handler, updates.exhaustion, result, 0);
+        if (flow.exhaustion(writes.local_break) == .select) return s.selectedStatements(block, node, updates.exhaustion, result, 0);
         const split = (try s.runtimeCompare(.neq, active, try s.coerce(.{ .literal = 0 }, byte), byte)).runtime;
-        if (try s.statementArm(block, handler, updates.exhaustion, result, 0, null)) |left| {
+        if (try s.statementArm(block, node, updates.exhaustion, result, 0, null)) |left| {
             const yes = try s.endArm(active);
             try s.beginElse(split);
             try s.joinAssignments(split, yes, try s.endArm(active), left, s.variables);
@@ -11620,7 +11662,7 @@ pub fn loopStore(s: *const Sema, snapshot: Inst.Ref, store: Inst.Bin) !LoopWrite
     const tag = p.tag(store.lhs.toIndex() orelse return error.UnsupportedBody);
     if (tag == .decl_ref or tag == .array_init_elem_ptr or tag == .struct_init_field_ptr or tag == .optional_payload_safe_ptr) return .ignore;
     if (s.elementTarget(s.fieldRoot(store.lhs))) |target| {
-        if (target.lhs == snapshot) return error.UnsupportedBody;
+        if (target.lhs == snapshot) return .input;
         return .ignore;
     }
     if (tag == .field_ptr) return .ignore;
@@ -11652,9 +11694,33 @@ fn voidBreakOperand(s: *Sema, action: Inst.Index) !void {
     if ((try s.emitCall(call, 0)).ty != .plain_void) return error.TypeMismatch;
 }
 
-const LoopEdge = enum { advance, stop, skip_else };
+// A nested else or switch may already have emitted this iteration's
+// final edge. Reuse it rather than running the step a second time.
+fn closedRepeat(s: *const Sema, header: ir.Ref) !ir.Ref {
+    const last = s.blocks.items.len - 1;
+    const exit = s.blocks.items[last].exit;
+    if (exit != .repeat or exit.repeat.target != header) return error.UnsupportedBody;
+    return @intCast(last);
+}
 
-fn repeatLoop(s: *Sema, header: ir.Ref, carried: []const *ir.Ref, step: []const Inst.Index, limit: ?ir.Ref, edge: LoopEdge, result: Program.Result) !ir.Ref {
+fn repeatFromArm(s: *Sema, exits: bool, result: Program.Result) !void {
+    const loop = s.loop_continue.?;
+    // A statement arm owns a copy of the variable table. Send its
+    // definitions to the header without changing the skipped edge.
+    var refs: [ir.max_loop_values]*ir.Ref = undefined;
+    @memcpy(refs[0..loop.carried.len], loop.carried);
+    var pos: usize = @intFromBool(loop.limit != null);
+    for (loop.keys) |key| {
+        const variable = s.variables.getPtr(key) orelse return error.UnsupportedBody;
+        if (variable.ref == null) return error.UnsupportedBody;
+        refs[pos] = &variable.ref.?;
+        pos += 1;
+    }
+    const edge = loop.flow.edge(if (exits) .@"break" else .@"continue");
+    _ = try s.repeatLoop(loop.header, refs[0..loop.carried.len], loop.step, loop.limit, edge, result);
+}
+
+fn repeatLoop(s: *Sema, header: ir.Ref, carried: []const *ir.Ref, step: []const Inst.Index, limit: ?ir.Ref, edge: iteration.Flow.Edge, result: Program.Result) !ir.Ref {
     const p = &s.file.program;
     const exits = edge != .advance;
     if (!exits) for (step) |inst| switch (p.tag(inst)) {
@@ -11671,7 +11737,7 @@ fn repeatLoop(s: *Sema, header: ir.Ref, carried: []const *ir.Ref, step: []const 
         const index: Operand = .typed(usize_type, carried[0].*);
         s.arguments.items[next] = if (exits) n else (try s.binary(.add, usize_type, index, .{ .literal = 1 })).value.ref;
     }
-    if (edge == .skip_else or (exits and limit == null)) {
+    if (edge.clearsActive()) {
         s.arguments.items[s.arguments.items.len - 1] = try s.coerce(.{ .literal = 0 }, byte);
     }
     const body_end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
@@ -11741,7 +11807,7 @@ fn finishExit(s: *Sema, result: ir.Ref) anyerror!void {
         for (loop.carried, 0..) |current, j| saved[j] = current.*;
         loop.carried[loop.slot].* = try s.coerce(.{ .literal = 1 }, byte);
         loop.carried[loop.slot + 1].* = result;
-        _ = try s.repeatLoop(loop.header, loop.carried, &.{}, loop.limit, .stop, .plain_void);
+        _ = try s.repeatLoop(loop.header, loop.carried, &.{}, loop.limit, if (loop.limit == null) .clear else .stop, .plain_void);
         for (loop.carried, 0..) |current, j| current.* = saved[j];
         return;
     }
@@ -11906,7 +11972,7 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
     const branch_ast = p.tree.fullIf(stmt) orelse return unsupported;
     if (p.tag(block) != .block) return unsupported;
     var cond = try p.conditional(block);
-    const edge = if (branch_ast.error_token) |token| blk: {
+    const split: ValueBranch = if (branch_ast.error_token) |token| blk: {
         if (result == null or !error_flow.callSyntax(p.tree, branch_ast.ast.cond_expr)) return unsupported;
         const test_inst = cond.condition.toIndex() orelse return unsupported;
         if (p.tag(test_inst) != .is_non_err) return unsupported;
@@ -11926,9 +11992,9 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
             cond.no = try p.afterCapture(cond.no);
         }
         const success = try s.compare(.eq, status, try s.coerce(.{ .literal = 0 }, byte), byte);
-        if (success == .runtime or success.known) try s.bindPayload(payload.toRef(), call);
-        break :blk success;
-    } else try s.conditionBranch(block, cond.condition, 0);
+        break :blk .{ .edge = success, .payload = .{ .ref = payload.toRef(), .call = call } };
+    } else .{ .edge = try s.conditionBranch(block, cond.condition, 0) };
+    const edge = split.edge;
     if (edge == .runtime and s.folded_return != null) return error.RuntimeArgument;
     if (edge == .runtime and s.value_block != null) {
         // Lower the returning arm in isolation. The other arm keeps the
@@ -11940,6 +12006,7 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
     }
     if (edge == .known) {
         // Keep writes in the current scope and never demand the other arm.
+        try split.bindSuccess(s);
         const target = if (edge.known) branch_ast.ast.then_expr else branch_ast.ast.else_expr.unwrap() orelse return false;
         return s.selectedStatements(block, target, if (edge.known) cond.yes else cond.no, result, depth);
     }
@@ -11964,8 +12031,7 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
         var second = fallback_node;
         var taken = cond.yes;
         var other = cond.no;
-        // An error union payload load already belongs to the success edge.
-        if (branch_ast.error_token == null) if (fallback_node) |fallback| {
+        if (fallback_node) |fallback| {
             const last = cond.no[cond.no.len - 1];
             const exits = switch (p.tag(last)) {
                 .ret_node, .ret_err_value, .@"unreachable" => p.tag(cond.yes[cond.yes.len - 1]) == .@"break",
@@ -11983,18 +12049,22 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
                 first = fallback;
                 std.mem.swap([]const Inst.Index, &taken, &other);
             }
-        };
+        }
+        // Inversion changes emission order, but only the then arm may load the payload.
+        if (first == branch_ast.ast.then_expr) try split.bindSuccess(s);
         const fallback = second orelse return s.guardedStatements(block, edge.runtime, first, taken, ty, depth);
         if (try s.statementArm(block, first, taken, ty, depth, null)) |left| {
             const operand = s.blocks.items[edge.runtime].exit.branch.lhs;
             const yes = try s.endArm(operand);
             try s.beginElse(edge.runtime);
+            if (fallback == branch_ast.ast.then_expr) try split.bindSuccess(s);
             const right = try s.statementArm(block, fallback, other, ty, depth, null) orelse return unsupported;
             const no = try s.endArm(operand);
             try s.joinAssignments(edge.runtime, yes, no, left, right);
             return false;
         }
         try s.afterGuard(edge.runtime);
+        if (fallback == branch_ast.ast.then_expr) try split.bindSuccess(s);
         const pending = s.early_returns.items.len;
         if (!try s.selectedStatements(block, fallback, other, ty, depth)) return false;
         try s.joinReturns(pending);
@@ -12085,18 +12155,7 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
         if (try s.statementsBeforeReturn(inner[0 .. inner.len - 1], body, ty, depth + 1, null)) return true;
         if (exits) try s.voidBreakOperand(last);
         try s.leaveScope(loop.base);
-        // A statement arm owns a copy of the variable table. Send its
-        // definitions to the header without changing the skipped edge.
-        var refs: [ir.max_loop_values]*ir.Ref = undefined;
-        @memcpy(refs[0..loop.carried.len], loop.carried);
-        var pos: usize = @intFromBool(loop.limit != null);
-        for (loop.keys) |key| {
-            const variable = s.variables.getPtr(key) orelse return error.UnsupportedBody;
-            if (variable.ref == null) return error.UnsupportedBody;
-            refs[pos] = &variable.ref.?;
-            pos += 1;
-        }
-        _ = try s.repeatLoop(loop.header, refs[0..loop.carried.len], loop.step, loop.limit, if (exits) loop.on_break else .advance, ty);
+        try s.repeatFromArm(exits, ty);
         return true;
     }
     const terminated = if (result) |ty| try s.lowerStatements(inner, body, ty, depth + 1) else try s.wrapStatements(inner, body, depth + 1);
@@ -17674,20 +17733,53 @@ fn switchRange(s: *Sema, key: Typed, range: switch_cases.Range) !ir.Ref {
     return (try s.compare(.lte, distance.value.ref, span, unsigned)).runtime;
 }
 
-fn conditionalOperand(s: *Sema, ref: Inst.Ref, depth: u32, scalar: ?Program.Scalar, slice: ?Program.Result.Slice) !Local {
-    const target = slice orelse return s.infer(ref, depth, scalar);
+fn armOperand(s: *Sema, ref: Inst.Ref) Inst.Ref {
     const p = &s.file.program;
     // AstGen pushes the enclosing call or assignment's result location
-    // into each arm. The caller already resolved that slice type.
-    var operand = ref;
+    // into each arm. The consumer checks the type of the joined value.
     if (ref.toIndex()) |i| if (p.tag(i) == .as_node and !s.locals.contains(ref)) {
         const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
         if (cast.dest_type.toIndex()) |dest| switch (p.tag(dest)) {
-            .call, .field_call, .elem_type => operand = cast.operand,
+            .call, .field_call, .elem_type => return cast.operand,
             else => {},
         };
     };
-    return .{ .sequence = try s.sequenceAs(operand, target.elem, target.passing, target.alignment, depth) };
+    return ref;
+}
+
+fn conditionalOperand(s: *Sema, ref: Inst.Ref, depth: u32, scalar: ?Program.Scalar, slice: ?Program.Result.Slice) !Local {
+    const target = slice orelse return s.infer(ref, depth, scalar);
+    return .{ .sequence = try s.sequenceAs(s.armOperand(ref), target.elem, target.passing, target.alignment, depth) };
+}
+
+fn valueTarget(p: *const Program, body: []const Inst.Index) ?u32 {
+    const last = body[body.len - 1];
+    const tag = p.tag(last);
+    if (tag != .@"break" and tag != .break_inline) return null;
+    return @backingInt(p.exitTarget(last, tag) catch unreachable);
+}
+
+// Emit the terminating arm first, with its own bindings and cleanups.
+fn valueExit(s: *Sema, block: Inst.Index, node: Ast.Node.Index, edge: Edge, body: []const Inst.Index, on_true: bool, depth: u32) !void {
+    if (try s.errorArm(edge, body, on_true)) return;
+    const p = &s.file.program;
+    if (!on_true and s.returnGuard(block.toRef()) != null) {
+        _ = try s.guardReturn(edge, body, s.body_result orelse return error.UnsupportedExpression, false);
+        return;
+    }
+    const target = if (p.tree.fullIf(node)) |stmt|
+        if (on_true) stmt.ast.then_expr else stmt.ast.else_expr.unwrap() orelse return error.UnsupportedBody
+    else if (!on_true and (p.tree.nodeTag(node) == .@"catch" or p.tree.nodeTag(node) == .@"orelse"))
+        p.tree.nodeData(node).node_and_node[1]
+    else
+        return error.UnsupportedExpression;
+    if (!on_true) s.invertBranch(edge.runtime);
+    const location = s.location;
+    defer s.location = location;
+    s.runtime_depth += 1;
+    defer s.runtime_depth -= 1;
+    try s.terminalStatements(block, target, body, s.body_result orelse return error.UnsupportedBody, depth);
+    try s.afterGuard(edge.runtime);
 }
 
 fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scalar, slice: ?Program.Result.Slice) anyerror!Local {
@@ -17715,35 +17807,28 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
     const cond = try p.conditional(i);
     const value_branch = try s.valueBranch(i, cond.condition, cond.yes, depth);
     const edge = value_branch.edge;
-    if (edge == .runtime and s.value_block != null and p.tag(cond.yes[cond.yes.len - 1]) == .ret_node) {
-        const stmt = p.tree.fullIf(p.data(i).pl_node.src_node.toAbsolute(s.baseline)) orelse return error.UnsupportedBody;
-        if (s.inline_depth != 0 or p.tree.nodeTag(stmt.ast.then_expr) != .@"return") return error.UnsupportedBody;
-        _ = try s.guardReturn(edge, cond.yes, s.body_result orelse return error.UnsupportedBody, true);
-        return s.infer(try p.result(cond.no), depth + 1, arg_type);
-    }
-    if (try s.errorArm(edge, cond.yes, true)) return s.infer(try p.result(cond.no), depth + 1, arg_type);
-    const failure_exits = if (edge == .runtime and s.returnGuard(i.toRef()) != null) blk: {
-        _ = try s.guardReturn(edge, cond.no, s.body_result orelse return error.UnsupportedExpression, false);
-        break :blk true;
-    } else if (edge == .runtime and (fallbackTag(p.tree, node) == .@"continue" or fallbackTag(p.tree, node) == .@"break")) blk: {
-        // Only success produces a value. Lower the other arm with its own
-        // variables so the loop step cannot change the success path.
-        s.invertBranch(edge.runtime);
-        const handler = p.tree.nodeData(node).node_and_node[1];
-        if (try s.statementArm(i, handler, cond.no, s.body_result orelse return error.UnsupportedBody, depth, null) != null) return error.UnsupportedBody;
-        try s.beginElse(edge.runtime);
-        break :blk true;
-    } else try s.errorArm(edge, cond.no, false);
-    try value_branch.bindSuccess(s);
-    if (failure_exits) return s.infer(try p.result(cond.yes), depth + 1, arg_type);
-    if (edge == .known) {
-        const selected = try p.result(if (edge.known) cond.yes else cond.no);
-        if (namespace.structIndex(&p.zir, selected)) |owner| {
-            try s.checkLocal(owner);
-            return .{ .type_value = .{ .ref = selected } };
-        }
-        if (localMethod(p, selected)) |method| try s.checkLocal(method.owner);
-        return s.conditionalOperand(selected, depth + 1, arg_type, slice);
+    const flow = value_flow.plan(if (edge == .known) edge.known else null, @backingInt(i), valueTarget(p, cond.yes), valueTarget(p, cond.no));
+    switch (flow.result()) {
+        .none => {
+            // A selected trap or compile error still owns its diagnostic.
+            if (edge == .known) _ = try s.errorArm(edge, if (edge.known) cond.yes else cond.no, edge.known);
+            return error.UnsupportedExpression;
+        },
+        .yes, .no => |arm| {
+            if (flow.yes == .exit) try s.valueExit(i, node, edge, cond.yes, true, depth);
+            if (flow.no == .exit) try s.valueExit(i, node, edge, cond.no, false, depth);
+            if (arm == .yes) try value_branch.bindSuccess(s);
+            const selected = try p.result(if (arm == .yes) cond.yes else cond.no);
+            if (edge == .known) {
+                if (namespace.structIndex(&p.zir, selected)) |owner| {
+                    try s.checkLocal(owner);
+                    return .{ .type_value = .{ .ref = selected } };
+                }
+                if (localMethod(p, selected)) |method| try s.checkLocal(method.owner);
+            }
+            return s.conditionalOperand(selected, depth + 1, arg_type, slice);
+        },
+        .join => try value_branch.bindSuccess(s),
     }
     const split = edge.runtime;
     var then_ref = try p.result(cond.yes);

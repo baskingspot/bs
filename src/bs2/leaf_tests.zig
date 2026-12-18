@@ -7,6 +7,7 @@ pub const target = @import("common/target/root.zig");
 pub const half = @import("compiler/half/root.zig");
 pub const memory = @import("compiler/memory/root.zig");
 pub const types = @import("compiler/types/root.zig");
+pub const value_flow = @import("compiler/value_flow/root.zig");
 pub const toolchain = @import("driver/toolchain/root.zig");
 pub const depfile = @import("interop/depfile/root.zig");
 pub const translate_c = @import("interop/translate_c/root.zig");

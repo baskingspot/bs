@@ -9,6 +9,69 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a catch exit runs the error cleanup only on failure and skips its continuation" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(p: *u8, fail: bool) error{Bad}!u8 {
+        \\    p.* += 1;
+        \\    if (fail) return error.Bad;
+        \\    return 9;
+        \\}
+        \\fn run(p: *u8, fail: bool) error{Lost}!u8 {
+        \\    errdefer p.* += 10;
+        \\    const x = read(p, fail) catch {
+        \\        p.* *= 3;
+        \\        return error.Lost;
+        \\    };
+        \\    p.* += x;
+        \\    return x;
+        \\}
+        \\export fn start() u8 {
+        \\    var p: u8 = 0;
+        \\    const a = run(&p, true) catch 4;
+        \\    if (a != 4 or p != 13) return 1;
+        \\    const b = run(&p, false) catch 5;
+        \\    return b + p;
+        \\}
+    , "start", 32);
+}
+
+test "returning conditional arms run their stores once and leave only the live value" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(p: *u8, fail: bool) error{Bad}!u64 {
+        \\    p.* += 1;
+        \\    if (fail) return error.Bad;
+        \\    return 33;
+        \\}
+        \\fn read(p: *u8, fail: bool) u8 {
+        \\    const size = get(p, fail) catch {
+        \\        p.* += 7;
+        \\        return 11;
+        \\    };
+        \\    p.* += 3;
+        \\    return @intCast(size + p.*);
+        \\}
+        \\fn choose(p: *u8, n: u8) u8 {
+        \\    const a = if (n == 0) { p.* += 2; return 13; } else n;
+        \\    const b = if (a == 1) a else { p.* += 5; return 17; };
+        \\    p.* += 9;
+        \\    return b + 20;
+        \\}
+        \\export fn start() u8 {
+        \\    var x: u8 = 0;
+        \\    if (read(&x, true) != 11 or x != 8) return 1;
+        \\    if (read(&x, false) != 45 or x != 12) return 2;
+        \\    if (choose(&x, 0) != 13 or x != 14) return 3;
+        \\    if (choose(&x, 2) != 17 or x != 19) return 4;
+        \\    if (choose(&x, 1) != 21 or x != 28) return 5;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "fallible wide reads preserve both words and remap errors through inline and private calls" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -556,6 +619,30 @@ test "catch break preserves the previous assignment and skips the loop step" {
     , "start", 42);
 }
 
+test "slice call arguments skip the call on continue and skip the step on break" {
+    inline for (.{ "continue", "break" }, .{ 34, 12 }) |jump, expected| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        try tests.checkSource(&s,
+            \\fn pick(i: u8) ?[]const u8 {
+            \\    if (i == 1) return null;
+            \\    return "ok";
+            \\}
+            \\fn size(s: []const u8) u8 { return @intCast(s.len); }
+            \\export fn start() u8 {
+            \\    var i: u8 = 0;
+            \\    var n: u8 = 0;
+            \\    while (i < 3) : (i += 1) {
+            \\        n += size(pick(i) orelse
+        ++ " " ++ jump ++
+            \\);
+            \\    }
+            \\    return i * 10 + n;
+            \\}
+        , "start", expected);
+    }
+}
+
 test "unbraced try guards preserve C integer types and propagate only taken errors" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -644,6 +731,30 @@ test "error union if evaluates once and continues a while with the success arm's
         \\    return sum + calls * 20;
         \\}
     , "start", 78);
+}
+
+test "error union if loads the slice only after the error arm transfers control" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ "continue", "break", "return sum + 100" }, .{ 24, 12, 112 }) |transfer, expected| {
+        try tests.checkSource(&s,
+            \\fn read(i: u8) error{Skip}![]const u8 {
+            \\    if (i == 1) return error.Skip;
+            \\    return "ok";
+            \\}
+            \\export fn start() u8 {
+            \\    var sum: u8 = 0;
+            \\    var i: u8 = 0;
+            \\    while (i < 3) : (i += 1) {
+            \\        if (read(i)) |v| { sum += @as(u8, @intCast(v.len)); } else |_|
+        ++ transfer ++
+            \\;
+            \\        sum += 10;
+            \\    }
+            \\    return sum;
+            \\}
+        , "start", expected);
+    }
 }
 
 test "for assignments rejoin in parallel and else continue keeps only its own updates" {

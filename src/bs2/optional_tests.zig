@@ -9,6 +9,45 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "conditional values exclude loop exits on either side and skip dead peers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    var i: u8 = 0;
+        \\    while (i < 6) : (i += 1) {
+        \\        const x = if (i == 1) continue else i;
+        \\        const y = if (x < 4) x else break;
+        \\        const z = if (true) y else @compileError("dead peer");
+        \\        n += if (z == 0) @as(u8, 7) else z;
+        \\    }
+        \\    return n;
+        \\}
+    , "start", 12);
+}
+
+test "orelse continue in a slice argument skips the call on null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(i: u8) ?[]const u8 {
+        \\    if (i == 1) return null;
+        \\    return "x";
+        \\}
+        \\fn score(bytes: []const u8) u8 { return @intCast(bytes.len); }
+        \\export fn start() u8 {
+        \\    var i: u8 = 0;
+        \\    var n: u8 = 0;
+        \\    while (i < 3) : (i += 1) {
+        \\        const v = score(pick(i) orelse continue);
+        \\        n += v;
+        \\    }
+        \\    return n;
+        \\}
+    , "start", 2);
+}
+
 test "C null is absent in ?*T but a present payload in ?[*c]T" {
     var s = Session.init(gpa);
     defer s.deinit();

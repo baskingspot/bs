@@ -158,12 +158,13 @@ test "discarded calls and scoped cleanups follow the taken loop exit" {
     const prefix =
         \\var events: u32 = 0;
         \\fn mark(id: u32) u32 { events = events * 10 + id; return events; }
+        \\fn record(id: u32) void { _ = mark(id); }
         \\fn work(stop: bool) u32 {
         \\    defer _ = mark(9);
         \\    var i: u32 = 0;
         \\    while (i < 3) : (i += 1) {
         \\        _ = mark(1);
-        \\        defer _ = mark(i + 2);
+        \\        defer record(i + 2);
         \\        if (i == 0) continue;
         \\        defer _ = mark(4);
         \\        if (stop) return mark(5);
