@@ -568,14 +568,14 @@ fn localOrdinal(s: *Sema, owner: Inst.Index) !usize {
     return error.UnknownNamespace;
 }
 
-fn localMethod(s: *Sema, e: Files.Decl.Enclosing, index: Inst.Index) !Files.Decl {
-    const p = &s.file.program;
+fn bindMethod(s: *Sema, file: *const Files.File, e: Files.Decl.Enclosing, index: Inst.Index) !Files.Decl {
+    const p = &file.program;
     const method = namespace.method(&p.zir, index) orelse return error.ExpectedFunction;
     try p.checkDecl(method.decl);
     return .{
-        .file = s.file,
+        .file = file,
         .decl = method.decl,
-        .symbol = try s.symbols.print(":local:{d}:{s}:{d}:{s}", .{ e.parent.len, e.parent, e.ordinal, method.name }),
+        .symbol = try s.symbols.print("{s}:{s}", .{ e.prefix, method.name }),
         .enclosing = e,
         .instance = &.{},
     };
@@ -587,17 +587,20 @@ fn resolve(s: *Sema, target: names.Path, local: ?usize, reached: *std.ArrayList(
         if (ordinal >= s.namespaces.items.len) return error.UnknownNamespace;
         const ns = s.namespaces.items[ordinal];
         const index = try p.findMember(ns.decls, target.start.decl) orelse return error.UnknownFunction;
-        return s.localMethod(.{ .source = s.caller.source(), .parent = s.caller.symbol, .ordinal = ordinal, .owner = ns.owner }, index);
+        const prefix = try s.symbols.print(":local:{d}:{s}:{d}", .{ s.caller.symbol.len, s.caller.symbol, ordinal });
+        return s.bindMethod(s.file, .{ .source = s.caller.source(), .prefix = prefix, .owner = ns.owner }, index);
     }
     // A bare call in a method can name a sibling or a file declaration.
     // AstGen has already rejected ambiguous references.
     if (s.caller.enclosing) |e| {
         if (target.start == .decl and target.fields.len == 0) {
             const ns = p.zir.getStructDecl(e.owner);
-            if (try p.findMember(ns.decls, target.start.decl)) |index| return s.localMethod(e, index);
+            if (try p.findMember(ns.decls, target.start.decl)) |index| return s.bindMethod(s.file, e, index);
         }
     }
-    return s.files.bind(.call, s.arena, s.file, target, reached, origin);
+    const function = try s.files.bind(.call, s.arena, s.file, target, reached, origin);
+    const member = function.member orelse return function.file.declaration(function.index);
+    return s.bindMethod(function.file, .{ .source = null, .prefix = function.file.symbols[function.index], .owner = member.owner }, member.index);
 }
 
 fn bindData(s: *Sema, name: []const u8, order: u32) !?Binding {
@@ -3845,7 +3848,13 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32) anyerror!CallResult {
         } else if (try s.localAt(call.data.obj_ptr, depth + 1)) |obj| {
             if (obj != .record) return error.UnsupportedExpression;
             receiver = obj.record;
-            target = .decl(try s.arena.print("{s}:{s}", .{ obj.record.ty.name, member }));
+            if (obj.record.ty.name.len == 0) {
+                local = try s.localOrdinal(obj.record.ty.inst);
+                target = .decl(member);
+            } else {
+                fields[0] = member;
+                target = .{ .start = .{ .decl = obj.record.ty.name }, .fields = fields[0..1] };
+            }
         } else target = try names.read(&p.zir, call.data.obj_ptr, member, &fields);
         break :field try p.arguments(call.end, call.data.flags.args_len, &buf);
     };

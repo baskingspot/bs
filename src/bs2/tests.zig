@@ -89,7 +89,7 @@ pub fn prepareGraph(fresh: *Session, entry: []const u8) !ir.Program.Replay {
 
 // Reused units retain machine code, not IR. Execute the clean graph before
 // codegen and require the incremental build to produce that exact image.
-fn checkFiles(s: *Session, files: []const Session.Source, entry: []const u8, expected: Outcome) !void {
+pub fn checkFiles(s: *Session, files: []const Session.Source, entry: []const u8, expected: Outcome) !void {
     const image = try s.compileFiles(files, entry);
     defer s.gpa.free(image);
     var fresh = Session.init(s.gpa);

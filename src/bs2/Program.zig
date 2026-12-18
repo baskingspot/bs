@@ -1,5 +1,5 @@
-//! One immutable source file. Index declarations and method names here;
-//! only reached functions have their signatures and bodies analyzed.
+//! Index one source file. Resolve methods only when a caller needs them,
+//! independently of whether the enclosing struct has a supported layout.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -44,8 +44,8 @@ const LocalRecords = struct {
     types: std.AutoHashMapUnmanaged(Inst.Index, ?*const Record) = .empty,
 };
 
-/// Let the frontend free temporary buffers as it goes. Only the declaration
-/// and import indexes live in the same arena as the source.
+/// Let the frontend free temporary buffers as it goes. The declaration and
+/// import indexes and cached record layouts live as long as the source.
 /// On Syntax or Lowering the caller owns failure's path and message via gpa.
 pub fn parse(gpa: Allocator, arena: Allocator, file_path: []const u8, source: [:0]const u8, failure: *?Diagnostic) !Program {
     var tree = try Ast.parse(gpa, source, .{ .language = .newest });
@@ -131,7 +131,9 @@ pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *
         const name = zir.nullTerminatedString(decl.name);
         if (std.mem.findScalar(u8, name, ':') != null) return error.UnsupportedName;
         const value = try p.indexDecl(arena, name, decl) orelse continue;
-        if (p.tag(value) == .extended and p.data(value).extended.opcode == .struct_decl) try p.indexRecord(arena, name, value);
+        if (p.tag(value) == .extended and p.data(value).extended.opcode == .struct_decl) {
+            if (try p.makeRecord(arena, name, value)) |record| try p.records.put(arena, name, record);
+        }
     }
     p.checks = checks.items;
     return p;
@@ -188,18 +190,6 @@ fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst
         .baseline = container.fields_baseline_src_node,
     };
     return record;
-}
-
-fn indexRecord(p: *Program, arena: Allocator, name: []const u8, value: Inst.Index) !void {
-    const record = try p.makeRecord(arena, name, value) orelse return;
-    try p.records.put(arena, name, record);
-    for (p.zir.getStructDecl(value).decls) |idx| {
-        const method = p.zir.getDeclaration(idx);
-        if (method.kind != .@"const" or method.linkage != .normal) continue;
-        const member_name = p.zir.nullTerminatedString(method.name);
-        if (std.mem.findScalar(u8, member_name, ':') != null) return error.UnsupportedName;
-        _ = try p.indexDecl(arena, try arena.print("{s}:{s}", .{ name, member_name }), method);
-    }
 }
 
 pub fn deinit(p: *Program, gpa: Allocator) void {

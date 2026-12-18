@@ -110,14 +110,16 @@ pub const Decl = struct {
     instance: []const Program.Argument,
 
     pub const Enclosing = struct {
-        source: []const u8,
-        parent: []const u8,
-        ordinal: usize,
+        // Local methods can capture values folded from their enclosing body.
+        // A file-scope struct's methods depend only on their own definitions.
+        source: ?[]const u8,
+        prefix: []const u8,
         owner: Inst.Index,
     };
 
     pub fn source(d: Decl) []const u8 {
-        return if (d.enclosing) |e| e.source else d.file.program.tree.getNodeSource(d.decl.src_node);
+        if (d.enclosing) |e| if (e.source) |body| return body;
+        return d.file.program.tree.getNodeSource(d.decl.src_node);
     }
 
     pub fn init(file: *const File, decl: Program.Decl, symbol: []const u8) Decl {
@@ -178,6 +180,12 @@ pub const Origin = struct {
 
 const ScalarDecl = struct { file: *const File, decl: Program.Decl };
 
+const Function = struct {
+    file: *const File,
+    index: usize,
+    member: ?struct { owner: Inst.Index, index: Inst.Index },
+};
+
 /// One step in evaluation order. Names borrow the current file's ZIR.
 pub const Namespace = struct {
     file: usize,
@@ -194,7 +202,7 @@ pub const Namespace = struct {
 /// A scalar stops at its declaration so Sema checks each alias initializer.
 /// An alias returns its final namespace, or null for a function alias.
 pub fn bind(files: *Files, comptime kind: enum { call, scalar, alias }, scratch: Allocator, caller: *const File, target: names.Path, reached: *std.ArrayList(Namespace), origin: *Origin) !(switch (kind) {
-    .call => Decl,
+    .call => Function,
     .scalar => ScalarDecl,
     .alias => ?Namespace,
 }) {
@@ -240,7 +248,7 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, alias }, scratch:
                 if (kind == .scalar) return .{ .file = file, .decl = decl };
                 if (decl.linkage == .@"extern" or p.tree.nodeTag(decl.src_node) == .fn_decl) {
                     if (kind == .alias) return null;
-                    return file.declaration(index);
+                    return .{ .file = file, .index = index, .member = null };
                 }
             }
             if (decl.kind != .@"const" or decl.type_body != null) return error.ExpectedNamespace;
@@ -266,16 +274,18 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, alias }, scratch:
                     else => return error.ExpectedNamespace,
                 }
             }
-            if (kind == .scalar and rest + 1 == fields.len) {
-                if (ref.toIndex()) |i| if (p.tag(i) == .extended) {
-                    const member = try p.member(name, fields[rest]);
+            if (kind != .alias and rest + 1 == fields.len and body.len == 2 and ref == body[0].toRef()) {
+                if (namespace.structIndex(&p.zir, ref)) |i| {
                     origin.* = origins[rest];
-                    const found = member orelse return error.MissingMember;
+                    const member = try p.findMember(p.zir.getStructDecl(i).decls, fields[rest]) orelse
+                        return if (kind == .call) error.UnknownFunction else error.MissingMember;
+                    const found = p.zir.getDeclaration(member);
                     if (file != caller and !found.is_pub) return error.PrivateFunction;
                     try p.checkDecl(found);
                     try reached.append(scratch, .{ .file = files.by_path.getIndex(file.path).?, .container = i, .name = p.decls.keys()[index] });
+                    if (kind == .call) return .{ .file = file, .index = index, .member = .{ .owner = i, .index = member } };
                     return .{ .file = file, .decl = found };
-                };
+                }
             }
             const alias = names.read(&p.zir, ref, null, fields[0..rest]) catch return error.ExpectedNamespace;
             start = alias.start;
