@@ -7661,21 +7661,7 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: pointer.Info, source: Local, f
     const between_slices = target.size == .slice and source == .sequence and !source.sequence.array_ptr;
     if (target.alignment() > from.alignment()) {
         if (!flags.align_cast) return error.TypeMismatch;
-        // Zig exempts empty slice-to-slice casts, not pointers to [0]T.
-        // Check zero on the empty edge without changing the returned address.
-        var checked = view.ptr;
-        if (between_slices) {
-            const zero = try s.coerce(.{ .literal = 0 }, usize_type);
-            const empty = try s.compare(.eq, source.sequence.len, zero, usize_type);
-            if (empty == .known) {
-                if (empty.known) checked = zero;
-            } else {
-                const yes = try s.endArm(zero);
-                try s.beginElse(empty.runtime);
-                checked = try s.merge(empty.runtime, yes, try s.endArm(view.ptr), .qword);
-            }
-        }
-        try s.requireAlignment(checked, target.alignment());
+        try s.requireCastAlignment(view.ptr, if (between_slices) source.sequence.len else null, target.alignment());
     }
     const elem: Program.Element = .{ .scalar = .{ .integer = target.child } };
     // Only a slice promises that its elements cover every source byte.
@@ -15956,10 +15942,12 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, elem: Program.Element, depth: u32) !Loc
     return if (address) arrayAddress(value.sequence) else value;
 }
 
+fn alignmentBytes(elem: Program.Element, alignment: ?std.mem.Alignment) usize {
+    return if (alignment) |a| a.toByteUnits() else elem.layout().alignment;
+}
+
 fn checkAlignment(elem: Program.Element, from: ?std.mem.Alignment, to: ?std.mem.Alignment) !void {
-    const required = if (to) |a| a.toByteUnits() else elem.layout().alignment;
-    const available = if (from) |a| a.toByteUnits() else elem.layout().alignment;
-    if (required > available) return error.TypeMismatch;
+    if (alignmentBytes(elem, to) > alignmentBytes(elem, from)) return error.TypeMismatch;
 }
 
 fn arrayFromInt(s: *Sema, dest: Inst.Index, op: Inst.Index, depth: u32) !Local {
@@ -16021,7 +16009,7 @@ fn manyArgument(s: *Sema, arg: Inst.Ref, elem: Program.Element, passing: pointer
     const terminated = passing.terminated();
     const p = &s.file.program;
     if (PointerCast.read(p, arg)) |cast| return cast.contextual(s, arg, elem, passing, alignment, depth);
-    const required = if (alignment) |a| a.toByteUnits() else elem.layout().alignment;
+    const required = alignmentBytes(elem, alignment);
     if (passing.isC()) {
         if (elem != .scalar or elem.scalar != .integer) return error.UnsupportedSignature;
         if (try s.cInteger(arg, depth)) |n| {
@@ -16046,6 +16034,8 @@ fn manyArgument(s: *Sema, arg: Inst.Ref, elem: Program.Element, passing: pointer
         .optional_many => |many| if (passing.isC()) many else return error.TypeMismatch,
         .optional_single => |v| if (passing.isC() and !v.ty.is_c) Many{ .elem = v.ty.child, .ptr = v.ptr, .writable = v.ty.writable, .local_storage = v.local_storage } else return error.TypeMismatch,
         .sequence => |seq| blk: {
+            // @alignCast alone cannot change a slice or array pointer to [*]T.
+            if (aligned != null) return error.TypeMismatch;
             // Zig permits a sentinel slice to decay directly only when the
             // destination many pointer requires its sentinel.
             if (!terminated and !seq.array_ptr) return error.TypeMismatch;
@@ -16056,13 +16046,34 @@ fn manyArgument(s: *Sema, arg: Inst.Ref, elem: Program.Element, passing: pointer
     if (!ptr.elem.same(elem) or (writable and !ptr.writable)) return error.TypeMismatch;
     // Zig accepts a C pointer as a sentinel pointer after the non-null check below.
     if (terminated and !ptr.terminated and !ptr.is_c) return error.TypeMismatch;
-    if (aligned != null) try s.requireAlignment(ptr.ptr, required) else try checkAlignment(elem, ptr.alignment, alignment);
+    if (required > alignmentBytes(elem, ptr.alignment)) {
+        if (aligned == null) return error.TypeMismatch;
+        try s.requireAlignment(ptr.ptr, required);
+    }
     ptr.alignment = alignment;
     ptr.writable = writable;
     ptr.terminated = terminated;
     if (ptr.is_c and !passing.isC()) try s.rejectAddress(.eq, ptr.ptr);
     ptr.is_c = passing.isC();
     return .{ .slice_ptr = ptr };
+}
+
+// Zig exempts empty slice-to-slice casts, not pointers to [0]T.
+// Check zero on the empty edge without changing the returned address.
+fn requireCastAlignment(s: *Sema, address: ir.Ref, slice_len: ?ir.Ref, alignment: usize) !void {
+    var checked = address;
+    if (slice_len) |len| {
+        const zero = try s.coerce(.{ .literal = 0 }, usize_type);
+        const empty = try s.compare(.eq, len, zero, usize_type);
+        if (empty == .known) {
+            if (empty.known) return;
+        } else {
+            const yes = try s.endArm(zero);
+            try s.beginElse(empty.runtime);
+            checked = try s.merge(empty.runtime, yes, try s.endArm(address), .qword);
+        }
+    }
+    try s.requireAlignment(checked, alignment);
 }
 
 fn requireAlignment(s: *Sema, address: ir.Ref, alignment: usize) !void {
@@ -16151,8 +16162,18 @@ fn sequenceAs(s: *Sema, arg: Inst.Ref, elem: Program.Element, passing: pointer.P
         return s.coerceSequence(arg, value.sequence, elem, passing, alignment);
     };
     if (PointerCast.read(p, arg)) |cast| return (try cast.contextual(s, arg, elem, passing, alignment, depth)).sequence;
-    const value = try s.borrowSource(arg, elem, depth);
+    const aligned = if (passing.isSlice()) PointerCast.alignOperand(p, arg) else null;
+    var value = try s.borrowSource(aligned orelse arg, elem, depth);
     if (value != .sequence) return error.TypeMismatch;
+    if (aligned != null) {
+        const seq = &value.sequence;
+        const required = alignmentBytes(elem, alignment);
+        if (required > alignmentBytes(seq.elem, seq.alignment))
+            try s.requireCastAlignment(seq.ptr, if (seq.array_ptr) null else seq.len, required);
+        // The cast produces a slice. Even *const [0]T must retain const.
+        seq.array_ptr = false;
+        seq.alignment = alignment;
+    }
     const writable = passing.isWritableSequence();
     // A pointer to a sentinel-free [0]T needs no storage. Do not let a
     // stack address escape or apply this coercion to an empty subslice.
@@ -16160,7 +16181,7 @@ fn sequenceAs(s: *Sema, arg: Inst.Ref, elem: Program.Element, passing: pointer.P
         s.knownInt(.typed(usize_type, value.sequence.len)) == 0 and value.sequence.elem.same(elem))
     {
         // Linux checks the address even for a zero-byte write.
-        const boundary = if (alignment) |a| a.toByteUnits() else elem.layout().alignment;
+        const boundary = alignmentBytes(elem, alignment);
         return .{
             .elem = elem,
             .array = false,

@@ -2034,6 +2034,38 @@ test "aligned slice parameters check callers and narrow subslices after edits" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "4" ++ tail, "main"));
 }
 
+test "call arguments weaken alignment and check explicit increases after edits" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const head =
+        \\fn write(p: []align(4) u8) void {
+        \\    if (p.len != 0) p[0] += 10;
+        \\}
+        \\fn writePtr(p: [*]align(4) u8) void { p[0] += 20; }
+        \\fn weak(p: []u8, i: usize) void {
+    ;
+    const tail =
+        \\}
+        \\export fn main() u8 {
+        \\    var a = [_]u32{ 7, 13 };
+        \\    const bytes: []align(4) u8 = @ptrCast(&a);
+        \\    weak(bytes, 1);
+        \\    return bytes[4];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "write(@alignCast(p[i * 4 ..]));" ++ tail, "main", 23);
+    try tests.checkSource(&s, head ++ "write(@alignCast(p[i..]));" ++ tail, "main", error.ReachedUnreachable);
+    try tests.checkSource(&s, head ++ "write(@alignCast(p[i..i]));" ++ tail, "main", 13);
+    try tests.checkSource(&s, head ++ "writePtr(@alignCast(p[i * 4 ..].ptr));" ++ tail, "main", 33);
+    try tests.checkSource(&s, head ++ "writePtr(@alignCast(p[i..i].ptr));" ++ tail, "main", error.ReachedUnreachable);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "write(p[i * 4 ..]);" ++ tail, "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "writePtr(p[i * 4 ..].ptr);" ++ tail, "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "write(@alignCast(@as([]const u8, p[i..])));" ++ tail, "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "writePtr(@alignCast(p[i..][0..1]));" ++ tail, "main"));
+}
+
 test "aligned slice coercion checks the offset and preserves aliases" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
