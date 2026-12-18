@@ -482,6 +482,26 @@ test "metadata projections preserve layout, field order and literal defaults" {
     , "start", 43);
 }
 
+test "reified union fields retain layout and source order during reflection" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const U = @Union(.@"extern", null, &.{"z", "a"}, &.{u16, u64}, &@splat(.{}));
+        \\    const info = @typeInfo(U).@"union";
+        \\    if (info.layout != .@"extern" or info.decl_names.len != 0) return 1;
+        \\    if (info.field_types[1] != u64) return 2;
+        \\    var n: u8 = 0;
+        \\    inline for (info.field_names, info.field_types, info.field_attrs) |name, T, attrs| {
+        \\        if (attrs.@"align" != null) return 3;
+        \\        if (name[0] == 'z' and T != u16) return 4;
+        \\        n = n * 10 + @sizeOf(T);
+        \\    }
+        \\    return n;
+        \\}
+    , "start", 28);
+}
+
 test "field queries use declared names and types, independent of layout" {
     var s = Session.init(gpa);
     defer s.deinit();

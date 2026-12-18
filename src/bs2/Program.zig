@@ -3258,7 +3258,10 @@ pub const UnionInfo = struct {
     tag: ?*const Enum,
     names: []const []const u8,
     file: *const Files.File,
-    owner: Inst.Index,
+    origin: union(enum) {
+        declared: Inst.Index,
+        reified: struct { layout: std.lang.Type.ContainerLayout, node: Ast.Node.Index },
+    },
     types: []const Inst.Ref,
 };
 

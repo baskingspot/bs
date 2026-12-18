@@ -524,7 +524,17 @@ const UnionType = struct {
     }
 
     fn info(ty: *const UnionType) Program.UnionInfo {
-        return .{ .tag = ty.tag, .names = ty.fields.keys(), .file = ty.file, .owner = ty.owner, .types = ty.fields.values() };
+        const p = &ty.file.program;
+        return .{
+            .tag = ty.tag,
+            .names = ty.fields.keys(),
+            .file = ty.file,
+            .origin = if (ty.reified()) .{ .reified = .{
+                .layout = if (ty.overlay != null) .@"packed" else if (ty.kind == .@"extern") .@"extern" else .auto,
+                .node = p.zir.extraData(Inst.ReifyUnion, p.data(ty.owner).extended.operand).data.node,
+            } } else .{ .declared = ty.owner },
+            .types = ty.fields.values(),
+        };
     }
 
     fn identity(ty: *const UnionType) *const Inst.Data {
@@ -21181,29 +21191,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         return s.tupleElement(base, try s.tupleIndex(start_ref, depth, tupleLen(base)));
     }
     if (op == .elem_ptr_load or op == .elem_ptr_node) {
-        if (reflectedFieldCount(base)) |len| {
-            const index = try s.tupleIndex(start_ref, depth, len);
-            switch (base) {
-                .record_fields => |list| {
-                    const attrs: RecordAttributes = .{ .owner = list.owner, .index = index };
-                    return if (list.attrs) .{ .record_attrs = attrs } else attrs.fieldType(s);
-                },
-                .union_fields => |list| return if (list.attrs) .union_attrs else s.unionFieldType(list.info, index),
-                .reified_fields => |list| return if (list.attrs) .{ .reified_attrs = &list.fields[index] } else switch (list.fields[index].ty) {
-                    .scalar => |ty| .{ .type_value = ty },
-                    .record => |rec| .{ .nominal_type = .{ .file = s.files.by_path.get(rec.file).?, .index = rec.inst } },
-                },
-                .function_params => |list| {
-                    const param = list.params[index];
-                    return if (list.attrs) .{ .param_attrs = param.is_noalias } else .{ .reflected_type = param.ty };
-                },
-                .tuple_fields => |list| {
-                    const field = list.fields[index];
-                    return if (list.attrs) .{ .tuple_attrs = field } else .{ .type_value = field.ty };
-                },
-                else => unreachable,
-            }
-        }
+        if (ReflectedList.from(base)) |list| return list.at(s, try s.tupleIndex(start_ref, depth, list.len()));
     }
     if ((base == .indirect_vector or base == .indirect_vector_slot) and op == .elem_ptr_load) {
         const v = if (base == .indirect_vector) base.indirect_vector else base.indirect_vector_slot;
@@ -21223,14 +21211,6 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         };
         const ty = try v.ty.lane.child().scalar();
         return .typed(ty, try s.add(.{ .width = ty.storage(), .kind = .{ .constant = @intCast(n.small) } }));
-    }
-    if (base == .enum_values and (op == .elem_ptr_load or op == .elem_ptr_node)) {
-        const index = try s.tupleIndex(start_ref, depth, base.enum_values.fields.count());
-        return numberLocal(base.enum_values.number(index));
-    }
-    if (base == .field_names and (op == .elem_ptr_load or op == .elem_ptr_node)) {
-        const index = try s.tupleIndex(start_ref, depth, base.field_names.len());
-        return s.fieldNameValue(base.field_names, index);
     }
     if (base == .process and base.process.field == .vector and op == .slice_start) {
         var view = base.process;
@@ -24853,8 +24833,7 @@ const ForInput = struct {
         many: Many,
         strings: struct { ptr: ir.Ref, nullable: bool },
         bytes: []const u8,
-        field_names: Program.StructFields,
-        record_fields: @FieldType(Local, "record_fields"),
+        reflected: ReflectedList,
         tuple: []const Local,
         tuple_storage: TupleStorage,
         array: struct { lane: Int, values: []?Literal },
@@ -24893,6 +24872,12 @@ const ForInputs = struct {
             const base = s.recordSource(elem.iterable);
             const iterable = if (f.unroll) try s.infer(elem.iterable, 0, null) else try s.loopInput(base);
             if (elem.by_ref) item.borrow = elem.iterable;
+            if (ReflectedList.from(iterable)) |list| {
+                if (!f.unroll or elem.by_ref) return error.UnsupportedBody;
+                item.len = try s.coerce(.{ .literal = list.len() }, usize_type);
+                item.value = .{ .reflected = list };
+                continue;
+            }
             switch (iterable) {
                 .sequence => |seq| {
                     if (elem.by_ref and seq.array and !isAddress(p, elem.iterable.toIndex().?)) return error.TypeMismatch;
@@ -24929,16 +24914,6 @@ const ForInputs = struct {
                     };
                     item.len = table.len;
                     item.value = .{ .strings = .{ .ptr = table.ptr, .nullable = nullable } };
-                },
-                .field_names => |fields| {
-                    if (!f.unroll or elem.by_ref) return error.UnsupportedBody;
-                    item.len = try s.coerce(.{ .literal = fields.len() }, usize_type);
-                    item.value = .{ .field_names = fields };
-                },
-                .record_fields => |fields| {
-                    if (!f.unroll or elem.by_ref) return error.UnsupportedBody;
-                    item.len = try s.coerce(.{ .literal = fields.owner.schema().field_names.len }, usize_type);
-                    item.value = .{ .record_fields = fields };
                 },
                 inline .tuple, .type_list => |tuple| {
                     if (!f.unroll or elem.by_ref) return error.UnsupportedBody;
@@ -25031,12 +25006,8 @@ const ForInputs = struct {
                 },
                 .strings => |table| try s.stringAt(table.ptr, try s.coerce(position, usize_type), table.nullable),
                 .bytes => |bytes| .{ .integer = .typed(byte, try s.coerce(.{ .literal = bytes[@intCast(position.literal)] }, byte)) },
-                .field_names => |fields| try s.fieldNameValue(fields, @intCast(position.literal)),
+                .reflected => |list| try list.at(s, @intCast(position.literal)),
                 .tuple => |tuple| tuple[@intCast(position.literal)],
-                .record_fields => |fields| blk: {
-                    const attr: RecordAttributes = .{ .owner = fields.owner, .index = @intCast(position.literal) };
-                    break :blk if (fields.attrs) .{ .record_attrs = attr } else try attr.fieldType(s);
-                },
                 .tuple_storage => |slots| if (item.borrow != .none)
                     (try slots.project(s, @intCast(position.literal))).value()
                 else
@@ -35099,23 +35070,73 @@ fn errorNames(s: *Sema, info: Local) !Local {
     return .{ .error_names = info.error_set_info.members };
 }
 
-fn reflectedFieldCount(base: Local) ?usize {
-    return switch (base) {
-        .record_fields => |list| list.owner.schema().field_names.len,
-        .reified_fields => |list| list.fields.len,
-        .union_fields => |list| list.info.names.len,
-        .function_params => |list| list.params.len,
-        .tuple_fields => |list| list.fields.len,
-        else => null,
-    };
-}
+// Indexing and inline iteration both project one item at a time. Merely
+// reading a length must not demand the types of unused fields.
+const ReflectedList = union(enum) {
+    field_names: Program.StructFields,
+    enum_values: *const Enum,
+    record_fields: @FieldType(Local, "record_fields"),
+    reified_fields: @FieldType(Local, "reified_fields"),
+    union_fields: @FieldType(Local, "union_fields"),
+    function_params: @FieldType(Local, "function_params"),
+    tuple_fields: @FieldType(Local, "tuple_fields"),
+
+    fn from(base: Local) ?ReflectedList {
+        return switch (base) {
+            inline .field_names, .enum_values, .record_fields, .reified_fields, .union_fields, .function_params, .tuple_fields => |list, tag| @unionInit(ReflectedList, @tagName(tag), list),
+            else => null,
+        };
+    }
+
+    fn len(list: ReflectedList) usize {
+        return switch (list) {
+            .field_names => |names_list| names_list.len(),
+            .enum_values => |e| e.fields.count(),
+            .record_fields => |r| r.owner.schema().field_names.len,
+            .union_fields => |u| u.info.names.len,
+            .function_params => |f| f.params.len,
+            inline .reified_fields, .tuple_fields => |t| t.fields.len,
+        };
+    }
+
+    fn at(list: ReflectedList, s: *Sema, index: usize) !Local {
+        switch (list) {
+            .field_names => |fields| return s.fieldNameValue(fields, index),
+            .enum_values => |e| return numberLocal(e.number(index)),
+            .record_fields => |r| {
+                const attrs: RecordAttributes = .{ .owner = r.owner, .index = index };
+                return if (r.attrs) .{ .record_attrs = attrs } else attrs.fieldType(s);
+            },
+            .union_fields => |u| return if (u.attrs) .union_attrs else s.unionFieldType(u.info, index),
+            .reified_fields => |r| return if (r.attrs) .{ .reified_attrs = &r.fields[index] } else switch (r.fields[index].ty) {
+                .scalar => |ty| .{ .type_value = ty },
+                .record => |rec| .{ .nominal_type = .{ .file = s.files.by_path.get(rec.file).?, .index = rec.inst } },
+            },
+            .function_params => |f| {
+                const param = f.params[index];
+                return if (f.attrs) .{ .param_attrs = param.is_noalias } else .{ .reflected_type = param.ty };
+            },
+            .tuple_fields => |t| {
+                const field = t.fields[index];
+                return if (t.attrs) .{ .tuple_attrs = field } else .{ .type_value = field.ty };
+            },
+        }
+    }
+};
 
 fn unionFieldType(s: *Sema, src: Program.UnionInfo, index: usize) !Local {
     const ref = src.types[index];
     const zir = &src.file.program.zir;
     if (namespace.containerIndex(zir, ref)) |owner| return .{ .nominal_type = .{ .file = src.file, .index = owner } };
-    var walk: ScalarWalk = .{ .container = .{ .owner = src.owner, .scope = .file } };
-    const query: LayoutQuery = .{ .sema = s, .file = src.file, .scalar = .{ .walk = &walk, .baseline = zir.getUnionDecl(src.owner).fields_baseline_src_node } };
+    var walk: ScalarWalk = .{};
+    const baseline = switch (src.origin) {
+        .declared => |owner| blk: {
+            walk.container = .{ .owner = owner, .scope = .file };
+            break :blk zir.getUnionDecl(owner).fields_baseline_src_node;
+        },
+        .reified => |r| r.node,
+    };
+    const query: LayoutQuery = .{ .sema = s, .file = src.file, .scalar = .{ .walk = &walk, .baseline = baseline } };
     if (try query.singlePointer(ref, 0)) |one| {
         const ptr = try query.singleReflection(one, 0);
         try s.visit(walk.reached.items);
@@ -35133,9 +35154,14 @@ fn unionInfoField(s: *Sema, ty: Program.UnionInfo, name: []const u8) !Local {
     }
     if (std.mem.eql(u8, name, "field_names")) return .{ .field_names = .{ .anonymous = .{ .labels = ty.names } } };
     const zir = &ty.file.program.zir;
-    const decl = zir.getUnionDecl(ty.owner);
-    if (std.mem.eql(u8, name, "layout")) return .{ .container_layout = if (decl.kind == .@"extern") .@"extern" else .auto };
-    if (std.mem.eql(u8, name, "decl_names")) return s.publicNames(zir, decl.decls);
+    if (std.mem.eql(u8, name, "layout")) return .{ .container_layout = switch (ty.origin) {
+        .declared => |owner| zir.getUnionDecl(owner).kind.layout(),
+        .reified => |r| r.layout,
+    } };
+    if (std.mem.eql(u8, name, "decl_names")) return s.publicNames(zir, switch (ty.origin) {
+        .declared => |owner| zir.getUnionDecl(owner).decls,
+        .reified => &.{},
+    });
     const attrs = std.mem.eql(u8, name, "field_attrs");
     if (attrs or std.mem.eql(u8, name, "field_types")) return .{ .union_fields = .{ .info = ty, .attrs = attrs } };
     return error.UnsupportedExpression;
@@ -35509,7 +35535,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (obj == .anonymous_storage) return obj.anonymous_storage.slots.read(s, try obj.anonymous_storage.ty.index(name));
     if (obj == .tuple or obj == .tuple_storage) return s.tupleMember(obj, name);
     if (std.mem.eql(u8, name, "len")) {
-        if (reflectedFieldCount(obj)) |len| return .typed(.{ .integer = usize_type }, try s.add(try s.constant(len, usize_type)));
+        if (ReflectedList.from(obj)) |list| return .typed(.{ .integer = usize_type }, try s.add(try s.constant(list.len(), usize_type)));
     }
     if ((obj == .union_attrs or obj == .tuple_attrs) and std.mem.eql(u8, name, "align")) return .{ .pointer_alignment = null };
     if (obj == .reified_attrs) {
@@ -35530,10 +35556,6 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (obj == .param_attrs and std.mem.eql(u8, name, "noalias")) return .{ .boolean = try s.add(try s.constant(@intFromBool(obj.param_attrs), byte)) };
     if (obj == .type_list and std.mem.eql(u8, name, "len")) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.type_list.values.len, usize_type)));
     if (obj == .tuple_attrs and std.mem.eql(u8, name, "comptime")) return .{ .boolean = try s.coerce(.{ .literal = @intFromBool(obj.tuple_attrs.fixed != null) }, byte) };
-    if (obj == .enum_values and std.mem.eql(u8, name, "len")) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.enum_values.fields.count(), usize_type)));
-    if (obj == .field_names and std.mem.eql(u8, name, "len")) {
-        return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.field_names.len(), usize_type)));
-    }
     if (obj == .enum_type) return s.enumValue(i, obj.enum_type, .{ .enum_literal = name });
     if (obj == .sequence) {
         const seq = obj.sequence;
