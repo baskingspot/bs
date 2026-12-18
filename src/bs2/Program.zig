@@ -541,11 +541,11 @@ pub const Signature = struct {
 
     pub fn specializeResult(sig: *Signature, spec: generic.Signature) !void {
         if (spec.result == .ref and spec.result.ref == .void_type) {
-            sig.result = if (spec.inferred_error_set) .error_void else .plain_void;
+            sig.result = if (spec.fallible) .error_void else .plain_void;
             return;
         }
         const ty = try resolveType(spec.result, sig.instance, sig);
-        sig.result = if (spec.inferred_error_set) try Result.errorScalar(ty) else .{ .scalar = ty };
+        sig.result = if (spec.fallible) try Result.errorScalar(ty) else .{ .scalar = ty };
     }
 
     pub fn runtime(sig: *const Signature, index: usize) bool {
@@ -653,7 +653,7 @@ pub fn functionInfo(p: *const Program, decl: Decl, instance: []const Argument, i
         if (decl.linkage != .normal or info.inferred_error_set or info.ret_ty_is_generic) return error.UnsupportedSignature;
         break :blk .{ .scalar = scalar };
     } else if (try error_flow.returnType(p.zir, info)) |ty| blk: {
-        if (ty.error_set != .none or decl.linkage != .normal) return error.UnsupportedSignature;
+        if (decl.linkage != .normal or (ty.error_set != .none and ty.error_set != .anyerror_type)) return error.UnsupportedSignature;
         if (ty.payload == .void_type) break :blk .error_void;
         break :blk try Result.errorScalar(try Scalar.fromRef(ty.payload));
     } else switch (info.ret_ty_ref) {

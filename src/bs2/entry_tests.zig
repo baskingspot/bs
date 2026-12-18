@@ -29,6 +29,9 @@ test "main edits change startup without changing the status of other entries" {
         .{ other ++ "pub fn main() !void { try fail(); } fn fail() !void { return error.SkipZigTest; }", 1 },
         .{ other ++ "pub fn main() !u8 { return 255; }", 255 },
         .{ other ++ "pub fn main() !u8 { return try get(); } fn get() !u8 { return error.SkipZigTest; }", 1 },
+        .{ other ++ "pub fn main() anyerror!void {}", 0 },
+        .{ other ++ "pub fn main() anyerror!u8 { return 37; }", 37 },
+        .{ other ++ "pub fn main() anyerror!u8 { return error.Bad; }", 1 },
         .{ other ++ "export fn main() u32 { return 258; }", 2 },
         .{ other ++ "pub fn main() u8 { return other(); }", 2 },
     };
@@ -68,6 +71,7 @@ test "only a public root main with a supported signature is an implicit Zig entr
     try testing.expectError(error.UnsupportedEntry, executable(&s, "pub fn main() u32 { return 4; }"));
     try testing.expectError(error.UnsupportedEntry, executable(&s, "pub fn main() !i8 { return 4; }"));
     try testing.expectError(error.UnsupportedEntry, executable(&s, "pub fn main() !bool { return true; }"));
+    try testing.expectError(error.UnsupportedEntry, executable(&s, "pub fn main() anyerror!u16 { return 4; }"));
     try testing.expectError(error.UnsupportedEntry, executable(&s, "pub fn main() i8 { return 4; }"));
     try testing.expectError(error.UnsupportedEntry, executable(&s, "pub fn main() bool { return true; }"));
     try testing.expectError(error.UnsupportedEntry, executable(&s, "pub fn main(x: u8) u8 { return x; }"));

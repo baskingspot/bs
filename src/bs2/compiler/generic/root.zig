@@ -29,7 +29,7 @@ pub const Parameter = struct {
 pub const Signature = struct {
     params: []const Parameter,
     result: Type,
-    inferred_error_set: bool,
+    fallible: bool,
 };
 
 pub const Error = error{UnsupportedSignature};
@@ -78,10 +78,23 @@ pub fn decode(zir: Zir, func: Inst.Index, buf: []Parameter) Error!Signature {
             .ty = ty,
         };
     }
+    const body = info.ret_ty_body;
+    // The payload must account for all work before the union, including @TypeOf's block.
+    if (!info.inferred_error_set and body.len >= 2 and tags[@backingInt(body[body.len - 2])] == .error_union_type) {
+        const index = body[body.len - 2];
+        const inst = zir.instructions.get(@backingInt(index));
+        const bin = zir.extraData(Inst.Bin, inst.data.pl_node.payload_index).data;
+        if (try operand(zir, func, body[body.len - 1]) != index.toRef() or bin.lhs != .anyerror_type) return error.UnsupportedSignature;
+        return .{
+            .params = buf[0..params.len],
+            .result = try typeExpr(zir, body[0 .. body.len - 2], bin.rhs, params),
+            .fallible = true,
+        };
+    }
     return .{
         .params = buf[0..params.len],
-        .result = if (info.ret_ty_body.len == 0) try direct(info.ret_ty_ref, params) else try typeBody(zir, func, info.ret_ty_body, params),
-        .inferred_error_set = info.inferred_error_set,
+        .result = if (body.len == 0) try direct(info.ret_ty_ref, params) else try typeBody(zir, func, body, params),
+        .fallible = info.inferred_error_set,
     };
 }
 
@@ -91,8 +104,12 @@ fn direct(ref: Inst.Ref, params: []const Inst.Index) Error!Type {
 }
 
 fn typeBody(zir: Zir, owner: Inst.Index, body: []const Inst.Index, params: []const Inst.Index) Error!Type {
-    if (body.len == 1) return direct(try operand(zir, owner, body[0]), params);
-    if (body.len != 2 or try operand(zir, owner, body[1]) != body[0].toRef()) return error.UnsupportedSignature;
+    return typeExpr(zir, body[0 .. body.len - 1], try operand(zir, owner, body[body.len - 1]), params);
+}
+
+fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []const Inst.Index) Error!Type {
+    if (body.len == 0) return direct(result, params);
+    if (body.len != 1 or result != body[0].toRef()) return error.UnsupportedSignature;
     const inst = zir.instructions.get(@backingInt(body[0]));
     switch (inst.tag) {
         .int_type, .decl_val => return .{ .ref = body[0].toRef() },
@@ -167,7 +184,7 @@ test "type argument supplies both parameter and return type" {
     try testing.expect(!sig.params[1].is_comptime);
     try testing.expectEqual(0, sig.params[1].ty.parameter);
     try testing.expectEqual(0, sig.result.parameter);
-    try testing.expect(!sig.inferred_error_set);
+    try testing.expect(!sig.fallible);
 }
 
 test "anytype and TypeOf bind by source position" {
@@ -179,7 +196,16 @@ test "anytype and TypeOf bind by source position" {
     try testing.expect(!sig.params[1].is_comptime and sig.params[1].ty == .any_type);
     try testing.expectEqual(1, sig.params[2].ty.type_of);
     try testing.expectEqual(2, sig.result.type_of);
-    try testing.expect(sig.inferred_error_set);
+    try testing.expect(sig.fallible);
+}
+
+test "explicit anyerror preserves the payload's type query" {
+    var zir = try lower("inline fn id(x: anytype) anyerror!@TypeOf(x) { return x; }");
+    defer zir.deinit(testing.allocator);
+    var buf: [1]Parameter = undefined;
+    const sig = try decode(zir, function(zir), &buf);
+    try testing.expect(sig.fallible);
+    try testing.expectEqual(0, sig.result.type_of);
 }
 
 test "concrete references survive alongside comptime values" {
@@ -201,6 +227,8 @@ test "do not erase work in type bodies or calling conventions" {
         "fn f(x: anytype, _: @TypeOf(x + 1)) void {}",
         "fn f(x: anytype) @TypeOf(x, x) { return x; }",
         "fn f(x: anytype) @TypeOf(1) { return x; }",
+        "fn f(x: anytype) anyerror!@TypeOf(x + 1) { return x; }",
+        "const E = error{Bad}; fn f(comptime T: type) E!T { unreachable; }",
         "fn f(comptime T: type) *T { unreachable; }",
         "fn f(_: anytype) callconv(.c) void {}",
     }) |source| {

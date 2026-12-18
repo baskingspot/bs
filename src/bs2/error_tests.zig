@@ -103,6 +103,32 @@ test "statement blocks share outer writes, isolate sibling locals and propagate 
     if (tests.native) try tests.executeOutput(image, .{ .exited = 1 }, "\x00\x01\x02");
 }
 
+test "a tuple discard in a test evaluates each operand before the next statement" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectEqual(null, try s.supply(
+        \\fn read(x: u8) u8 { return x; }
+        \\test "discard" {
+        \\    var a: u8 = 250;
+        \\    var b: i16 = a;
+        \\    _ = .{ &a, &b };
+        \\    _ = .{ read(a), read(7), read(19) };
+        \\    if (b != 250) return error.Bad;
+        \\    return error.SkipZigTest;
+        \\}
+    ));
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+    try testing.expectEqual(2, try job.input.execute(&.{}, &.{
+        .{ .arguments = &.{250}, .result = 250 },
+        .{ .arguments = &.{7}, .result = 7 },
+        .{ .arguments = &.{19}, .result = 19 },
+    }, scratch, 3));
+}
+
 test "nested discarded calls run once in order up to the taken return" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -298,6 +324,41 @@ test "interpreter checks both sides of the private error result convention" {
     }
 }
 
+test "explicit anyerror carries the same status and payload through IR and native calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectEqual(null, try s.supply(
+        \\fn get(comptime T: type, x: T) anyerror!T {
+        \\    if (x == 7) return error.Bad;
+        \\    if (x == 3) return error.SkipZigTest;
+        \\    return x;
+        \\}
+        \\fn check(x: u16) anyerror!void { const n = try get(u16, x); if (n != 513) return error.Bad; }
+        \\test "failure" { try check(7); }
+        \\test "skip" { try check(3); }
+        \\test "success" { try check(513); }
+    ));
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var checked = false;
+    while (try s.next(a)) |job| {
+        if (job.input.result == .qword) {
+            const scratch = try a.alloc(u64, job.input.values.len);
+            for ([_]u64{ 7, 3, 513 }, [_]u64{ 1, 2, 0x20100 }) |x, expected| {
+                try testing.expectEqual(expected, try job.input.execute(&.{x}, &.{}, scratch, 8));
+            }
+            checked = true;
+        }
+        try testing.expect(try s.accept(try job.run()));
+    }
+    try testing.expect(checked);
+    const image = try s.finish();
+    defer gpa.free(image);
+    if (tests.native) try tests.executeOutput(image, .{ .exited = 1 }, "\x01\x02\x00");
+}
+
 test "try reuses a caller only while the payload signature holds" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -309,6 +370,8 @@ test "try reuses a caller only while the payload signature holds" {
         .{ "fn get() !u8 { return 1; }", 0, "\x00\x00" },
         .{ "fn get() !u8 { return 255; }", 2, "\x00\x00" },
         .{ "fn get() !i8 { return -1; }", 1, "\x02\x00" },
+        .{ "fn get() anyerror!u8 { return 255; }", 1, "\x00\x00" },
+        .{ "fn get() anyerror!u8 { return 2; }", 2, "\x00\x00" },
         .{ "fn get() !u32 { return 4294967295; }", 1, "\x00\x00" },
     };
     for (edits) |edit| {
@@ -332,9 +395,10 @@ test "private payloads reject unsupported signatures and dropped results" {
     var s = Session.init(gpa);
     defer s.deinit();
     const caller = "test { const n = try get(); _ = n; }";
-    inline for (.{ "!u64", "!i64", "!usize", "anyerror!u8" }) |ty| {
+    inline for (.{ "!u64", "!i64", "!usize", "anyerror!u64", "error{Bad}!u8" }) |ty| {
         try testing.expectError(error.UnsupportedSignature, compile(&s, "fn get() " ++ ty ++ " { return 1; }" ++ caller));
     }
+    try testing.expectError(error.UnsupportedSignature, compile(&s, "const E = error{Bad}; fn get() E!u8 { return 1; }" ++ caller));
     try testing.expectError(error.UnsupportedSignature, s.compile("export fn start() !u8 { return 1; }", "start"));
     const helper = "fn get() !u8 { return 1; }";
     inline for (.{ "_ = get();", "try get();", "return get();" }) |stmt| {

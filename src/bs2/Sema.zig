@@ -286,6 +286,24 @@ fn wrapBlock(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.In
     return s.finish(.qword);
 }
 
+// AstGen emits one ensure_result_non_error per anonymous tuple element.
+// Keep the statement open until its last operand, without building a tuple.
+fn discardOperand(s: *Sema, stmt: Ast.Node.Index, inst: Inst.Index, index: *usize) ?Ast.Node.Index {
+    const p = &s.file.program;
+    const tree = p.tree;
+    if (tree.nodeTag(stmt) != .assign) return null;
+    const lhs, const rhs = tree.nodeData(stmt).node_and_node;
+    if (tree.nodeTag(lhs) != .identifier or !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(lhs)), "_")) return null;
+    var buf: [2]Ast.Node.Index = undefined;
+    const tuple = tree.fullArrayInit(&buf, rhs) orelse return rhs;
+    if (tuple.ast.type_expr != .none or index.* >= tuple.ast.elements.len) return null;
+    const element = tuple.ast.elements[index.*];
+    if (p.data(inst).un_node.src_node.toAbsolute(s.baseline) != element) return null;
+    index.* += 1;
+    if (index.* == tuple.ast.elements.len) index.* = 0;
+    return element;
+}
+
 fn wrapStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.Index, depth: u32) anyerror!bool {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
@@ -386,21 +404,9 @@ fn wrapStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const In
                 if ((try s.emitCall(i, 0)).ty != .plain_void) return error.TypeMismatch;
             },
             .ensure_result_non_error => {
-                if (tree.nodeTag(stmt) != .assign) return error.UnsupportedBody;
+                const rhs = s.discardOperand(stmt, i, &discarded) orelse return error.UnsupportedBody;
+                if (discarded != 0) count -= 1;
                 const ref = p.data(i).un_node.operand;
-                const rhs = tree.nodeData(stmt).node_and_node[1];
-                // AstGen emits one discard per tuple operand, in source order.
-                if (discarded == 0) {
-                    var buf: [2]Ast.Node.Index = undefined;
-                    if (tree.fullArrayInit(&buf, rhs)) |tuple| {
-                        if (tuple.ast.type_expr != .none) return error.UnsupportedBody;
-                        discarded = tuple.ast.elements.len;
-                    }
-                }
-                if (discarded != 0) {
-                    discarded -= 1;
-                    if (discarded != 0) count -= 1;
-                }
                 if (tree.nodeTag(rhs) == .@"try") {
                     if (try s.lowerTry(rhs, ref.toIndex() orelse return error.UnsupportedBody, null, .discard)) return true;
                 } else try s.bindLocal(ref);
@@ -734,6 +740,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
     const p = &s.file.program;
     const unsupported = if (result == .error_void) error.UnsupportedTest else error.UnsupportedBody;
     var count: usize = 0;
+    var discarded: usize = 0;
     var store: ?Inst.Bin = null;
     var components: aggregate.Stores = .empty;
     for (body) |inst| {
@@ -799,6 +806,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             else => continue,
         }
         if (count >= statements.len) return unsupported;
+        if (discarded != 0 and p.tag(inst) != .ensure_result_non_error) return unsupported;
         const stmt = statements[count];
         count += 1;
         if (p.tag(inst) == .call or p.tag(inst) == .field_call) {
@@ -809,9 +817,8 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             continue;
         }
         if (p.tag(inst) == .ensure_result_non_error) {
-            if (p.tree.nodeTag(stmt) != .assign) return unsupported;
-            const lhs, const rhs = p.tree.nodeData(stmt).node_and_node;
-            if (p.tree.nodeTag(lhs) != .identifier or !std.mem.eql(u8, p.tree.tokenSlice(p.tree.nodeMainToken(lhs)), "_")) return unsupported;
+            const rhs = s.discardOperand(stmt, inst, &discarded) orelse return unsupported;
+            if (discarded != 0) count -= 1;
             s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(rhs))).?;
             var ref = p.data(inst).un_node.operand;
             if (isTry(p.tree, rhs)) {
@@ -827,8 +834,8 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             if (s.locals.contains(ref)) continue;
             if (ref.toIndex()) |i| {
                 if (p.tag(i) == .call or p.tag(i) == .field_call) {
-                    const discarded = try s.callResult(i, 0);
-                    if (discarded == .emitted and discarded.emitted.ty.fallible()) return error.TypeMismatch;
+                    const call = try s.callResult(i, 0);
+                    if (call == .emitted and call.emitted.ty.fallible()) return error.TypeMismatch;
                     continue;
                 }
             }
@@ -3292,7 +3299,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32) anyerror!CallResult {
         }
         slots += 1;
     }
-    const literal = if (spec) |g| !g.inferred_error_set and sig.comptimeInt(g.result) else false;
+    const literal = if (spec) |g| !g.fallible and sig.comptimeInt(g.result) else false;
     if (literal) {
         if (slots != 0) return error.RuntimeArgument;
         const func = (try callee.result(decl.decl.value_body.?)).toIndex().?;
