@@ -631,7 +631,7 @@ test "check-only replies replace watches across failed updates and hash bytes af
     const Replay = struct {
         const Self = @This();
 
-        lib: enum { missing, broken, plain, embeds } = .embeds,
+        lib: enum { missing, broken, plain, embeds, named } = .embeds,
         blob: ?[]const u8 = "\x00\xff",
         cpu: *const std.Target.Cpu.Model = &std.Target.x86.cpu.x86_64,
 
@@ -642,12 +642,13 @@ test "check-only replies replace watches across failed updates and hash bytes af
                 .missing => return error.FileNotFound,
                 .broken => "pub fn first() u8 { @compileError(\"stop\"); }",
                 .plain => "pub fn first() u8 { return 0; }",
+                .named => "pub fn first() u8 { return @embedFile(\"payload\")[0]; }",
                 .embeds =>
                 \\const data = @embedFile("assets/data.bin");
                 \\pub fn first() u8 { return data[0]; }
                 ,
             }, 0);
-            try testing.expectEqualStrings("vendor/assets/data.bin", path);
+            try testing.expectEqualStrings(if (h.lib == .named) "generated/data.bin" else "vendor/assets/data.bin", path);
             return gpa.dupeSentinel(u8, h.blob orelse return error.FileNotFound, 0);
         }
 
@@ -666,7 +667,9 @@ test "check-only replies replace watches across failed updates and hash bytes af
     var args = std.heap.ArenaAllocator.init(testing.allocator);
     defer args.deinit();
     const command = try cli.parse(args.allocator(), &.{
-        "build-exe", "--dep", "lib", "-Mapp=src/app.zig", "-Mlib=vendor/lib.zig", "--listen=-", "-fno-emit-bin",
+        "build-exe",  "--dep",         "lib",                  "-Mapp=src/app.zig",
+        "--dep",      "payload=asset", "-Mlib=vendor/lib.zig", "-Masset=generated/data.bin",
+        "--listen=-", "-fno-emit-bin",
     });
     try command.build_exe.graph.locate(args.allocator(), "/work");
     var session = Session.init(testing.allocator);
@@ -688,6 +691,8 @@ test "check-only replies replace watches across failed updates and hash bytes af
         .{},
         .{ .blob = null },
         .{ .lib = .plain, .blob = null },
+        .{ .lib = .named, .blob = null },
+        .{ .lib = .named, .blob = "\x00\xfe" },
         .{ .blob = null },
         .{ .blob = "\x00\xfe" },
         .{ .cpu = &std.Target.x86.cpu.x86_64_v2 },
@@ -701,11 +706,16 @@ test "check-only replies replace watches across failed updates and hash bytes af
         session.cpu = host.cpu;
         // Predict dependencies from the logical files, never from observed reads.
         const sources = "\x01src/app.zig\x00\x01vendor/lib.zig";
-        const watches = if (host.lib == .embeds) sources ++ "\x00\x01vendor/assets/data.bin" else sources;
+        const watches = switch (host.lib) {
+            .embeds => sources ++ "\x00\x01vendor/assets/data.bin",
+            .named => sources ++ "\x00\x01generated/data.bin",
+            else => sources,
+        };
         const failure: ?[]const u8 = switch (host.lib) {
             .missing => "cannot read vendor/lib.zig: FileNotFound",
             .broken => "stop",
             .plain => null,
+            .named => if (host.blob == null) "cannot read generated/data.bin: FileNotFound" else null,
             .embeds => if (host.blob == null) "cannot read vendor/assets/data.bin: FileNotFound" else null,
         };
         try testing.expectEqual(protocol.Request.update, try wire.next(&input));

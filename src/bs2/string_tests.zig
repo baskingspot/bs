@@ -49,6 +49,38 @@ test "local embedFile rebinds the path when its source moves and checks speciali
     }
 }
 
+test "a module can shadow an embedded sibling for one revision" {
+    const paths = @import("import_path");
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const named = "mod:asset:input.bin";
+    var name = named.*;
+    var graph = std.heap.ArenaAllocator.init(testing.allocator);
+    defer graph.deinit();
+    const a = graph.allocator();
+    var deps: paths.Deps = .empty;
+    try deps.put(a, "payload", "asset");
+    var modules: paths.Modules = .empty;
+    try modules.put(a, "app", .{ .root = "root.zig", .deps = deps });
+    try modules.put(a, "asset", .{ .root = &name, .deps = .empty });
+    for ([_]bool{ false, true, false }, 0..) |shadow, i| {
+        _ = try s.request("root.zig", "main");
+        if (shadow) s.setModules(modules);
+        const path = if (shadow) named else "payload";
+        const data: [:0]const u8 = if (shadow) "\xff\x00" else "\x0a\x00";
+        try testing.expectEqualStrings(path, (try s.supply("export fn main() u8 { return @embedFile(\"payload\")[0]; }")).?);
+        try testing.expect(s.wantsBytes());
+        try testing.expectEqual(null, try s.supply(data));
+        // Discovery has released the borrowed module graph.
+        if (shadow) @memset(&name, 0);
+        try testing.expectEqualStrings(data, s.state.building.files.embeds.get(path) orelse return error.MissingFile);
+        try testing.expectEqualStrings(data, s.state.building.data.values()[0].bytes[0..data.len]);
+        try s.generate();
+        testing.allocator.free(try s.finish());
+        try testing.expectEqual(@as(usize, @intFromBool(i != 0)), s.committed.?.reused);
+    }
+}
+
 test "embedFile reobserves binary data after edits and a missing file" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

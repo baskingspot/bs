@@ -29,7 +29,8 @@ pub const usage =
     \\run and test use temporary binaries unless given an explicit path.
     \\Objects and static libraries contain all exports. No entry point is required.
     \\Zig sources: --zig-lib-dir <dir> overrides ZIG_LIB_DIR and zig env for std imports.
-    \\Replace <root.zig> with ([--dep [alias=]name]... -Mname=file.zig)...; the first module is main.
+    \\Replace <root.zig> with ([--dep [alias=]name]... -Mname=file)...; the first module is main.
+    \\Main requires a .zig file. A dependency can name a binary file for @embedFile.
     \\Executable options: -fentry=<export>, -target <triple> (default native), -mcpu baseline|x86_64_v2, -O Debug
     \\Additional inputs for build-exe, run and test: [file.c | file.cpp | file.o | lib.a]...
     \\For C and C++ sources: [-I dir]... [-D name[=value]]... (joined forms also accepted)
@@ -81,7 +82,9 @@ pub const Graph = struct {
         const id, const file = std.mem.cutScalar(u8, spec, '=') orelse return error.InvalidRoot;
         if (id.len == 0 or std.mem.findAny(u8, id, "/:") != null) return error.InvalidModule;
         const base = Io.Dir.path.basename(file);
-        if (!std.mem.endsWith(u8, base, ".zig") or std.mem.findScalar(u8, base, ':') != null) return error.InvalidRoot;
+        // Dependencies can name arbitrary files for @embedFile.
+        if (g.modules.count() == 0 and !std.mem.endsWith(u8, base, ".zig")) return error.InvalidRoot;
+        if (!import_path.isMain(base) or !import_path.canonical(base)) return error.InvalidRoot;
         if (g.modules.contains(id)) return error.DuplicateModule;
         const logical = if (g.modules.count() == 0) base else try arena.print("mod:{s}:{s}", .{ id, base });
         try g.modules.put(arena, id, .{ .root = logical, .deps = deps });
@@ -226,7 +229,8 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     var emit: Emit = .default;
     var no_exec = false;
     var run_args: []const []const u8 = &.{};
-    var target: ?[]const u8 = null;
+    var triple: []const u8 = "native";
+    var target_seen = false;
     var cpu: ?*const std.Target.Cpu.Model = null;
     var debug = false;
     var listen = false;
@@ -245,10 +249,13 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             break;
         }
         if (std.mem.eql(u8, arg, "-target")) {
-            if (target != null) return error.DuplicateOption;
+            if (target_seen) return error.DuplicateOption;
             i += 1;
             if (i == args.len or args[i].len == 0 or args[i][0] == '-') return error.MissingTarget;
-            target = args[i];
+            // Maker emits -target per module. A session has one platform.
+            if (graph.modules.count() != 0 and !std.mem.eql(u8, triple, args[i])) return error.UnsupportedOption;
+            triple = args[i];
+            target_seen = true;
         } else if (!translate and (std.mem.eql(u8, arg, "-mcpu") or std.mem.startsWith(u8, arg, "-mcpu="))) {
             const name = std.mem.cutPrefix(u8, arg, "-mcpu=") orelse blk: {
                 i += 1;
@@ -346,6 +353,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             root = graph.roots.items[0];
             deps = .empty;
             debug = false;
+            target_seen = false;
         } else if (std.mem.cutPrefix(u8, arg, "-fentry=")) |name| {
             if (!executable or is_test) return error.UnsupportedOption;
             if (entry != null) return error.DuplicateOption;
@@ -386,7 +394,6 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
         }
     }
     const file = root orelse if (library and objects.items.len != 0) "" else return error.MissingRoot;
-    const triple = target orelse "native";
     if (translate) return .{ .translate_c = .{ .header = file, .target = triple, .options = options.items } };
     const zig_lib_dir = maker.fetchRemove(.@"--zig-lib-dir");
     if (deps.count() != 0) return error.MissingModule;
@@ -640,6 +647,32 @@ test "Zig source commands retain --zig-lib-dir without enabling Maker options" {
     try testing.expectError(error.DuplicateOption, parse(a, &.{ "run", "a.zig", "--zig-lib-dir", "a", "--zig-lib-dir", "b" }));
     try testing.expectError(error.MissingArgument, parse(a, &.{ "test", "a.zig", "--zig-lib-dir" }));
     try testing.expectError(error.UnsupportedOption, parse(a, &.{ "run", "a.zig", "--zig-lib-dir", "lib", "--cache-dir", "cache" }));
+}
+
+test "Maker repeats the root target across a diamond with private options modules" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const platform = [_][]const u8{ "-Odebug", "-target", "x86_64-linux", "-mcpu", "baseline" };
+    const args = [_][]const u8{"test"} ++ platform ++
+        .{ "--dep", "left", "--dep", "right", "-Mroot=root.zig" } ++ platform ++
+        .{ "--dep", "common", "--dep", "settings", "-Mleft=left/root.zig" } ++ platform ++
+        .{ "--dep", "common", "--dep", "settings=settings0", "-Mright=right/root.zig" } ++ platform ++
+        .{ "-Mcommon=base/root.zig", "-Msettings=a/options.zig", "-Msettings0=b/options.zig", "--listen=-" };
+    const b = (try parse(a, &args)).@"test";
+    try testing.expectEqualStrings("x86_64-linux", b.target);
+    const graph = &b.graph.modules;
+    for ([_][]const u8{ "left", "right" }, [_][]const u8{ "a/options.zig", "b/options.zig" }) |side, expected| {
+        const parent = import_path.lookup(graph, "root.zig", side).?;
+        try testing.expectEqualStrings("mod:common:root.zig", import_path.lookup(graph, parent, "common").?);
+        const settings = import_path.lookup(graph, parent, "settings").?;
+        const host, _ = b.graph.source(b.root, settings);
+        try testing.expectEqualStrings(expected, host);
+    }
+    const root = [_][]const u8{ "test", "-target", "x86_64-linux", "--dep", "lib", "-Mroot=root.zig" };
+    try testing.expectError(error.DuplicateOption, parse(a, &(root ++ .{ "-target", "x86_64-linux", "-target", "x86_64-linux", "-Mlib=lib.zig" })));
+    try testing.expectError(error.UnsupportedOption, parse(a, &(root ++ .{ "-target", "aarch64-linux", "-Mlib=lib.zig" })));
+    try testing.expectError(error.UnsupportedOption, parse(a, &.{ "test", "--dep", "lib", "-Mroot=root.zig", "-target", "aarch64-linux", "-Mlib=lib.zig" }));
 }
 
 test "module options bind to the next -M, including forward references and cycles" {

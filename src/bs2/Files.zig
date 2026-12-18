@@ -512,8 +512,9 @@ fn specialModule(name: []const u8) bool {
 
 pub fn embed(files: *Files, arena: Allocator, importer: []const u8, literal: []const u8) ![:0]const u8 {
     // A module name denotes its root file, never a same-named sibling.
-    if (specialModule(literal) or import_path.lookup(&files.modules, importer, literal) != null) return error.UnsupportedImport;
-    const path = import_path.embed(arena, importer, literal) catch |err| switch (err) {
+    if (specialModule(literal)) return error.UnsupportedImport;
+    const named = import_path.lookup(&files.modules, importer, literal);
+    const path = named orelse import_path.embed(arena, importer, literal) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.UnsupportedImport,
     };
@@ -522,7 +523,8 @@ pub fn embed(files: *Files, arena: Allocator, importer: []const u8, literal: []c
         try files.embeds.put(arena, file.path, file.program.tree.source);
         return file.program.tree.source;
     }
-    files.missing = .{ .path = path, .kind = .bytes };
+    // The snapshot keeps this key after discovery releases the module graph.
+    files.missing = .{ .path = if (named != null) try arena.dupe(u8, path) else path, .kind = .bytes };
     return error.MissingFile;
 }
 
