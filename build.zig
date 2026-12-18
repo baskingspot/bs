@@ -953,7 +953,8 @@ pub fn build(b: *std.Build) void {
     if (optimize != .debug) {
         const fail = b.addFail("Tests require Debug. Omit -Doptimize or use -Doptimize=debug.");
         for (b.top_level_steps.values()) |top| {
-            if (!std.mem.startsWith(u8, top.step.name, "test")) continue;
+            const name = top.step.name;
+            if (!std.mem.startsWith(u8, name, "test") and !std.mem.eql(u8, name, "coverage-bs2") and !std.mem.eql(u8, name, "bench-bs2")) continue;
             top.step.dependencies.clearRetainingCapacity();
             top.step.dependOn(&fail.step);
         }
@@ -988,7 +989,28 @@ const Bs2Domains = struct {
             .target = d.target,
             .optimize = .debug,
         });
-        d.suite.dependOn(&d.b.addRunArtifact(d.b.addTest(.{ .name = name, .root_module = module })).step);
+        // Session execution takes as long as compilation. Share one binary
+        // across independent processes so each has its own std.testing state.
+        const sharded = std.mem.eql(u8, name, "session_tests") and d.target.result.os.tag == .linux and d.target.result.cpu.arch == .x86_64;
+        if (sharded) module.addAnonymousImport("zig_test_runner", .{
+            .root_source_file = std.Build.LazyPath.zig_lib.path(d.b, "compiler/test_runner.zig"),
+        });
+        const tests = d.b.addTest(.{
+            .name = name,
+            .root_module = module,
+            .test_runner = if (sharded) .{ .path = d.b.path("tools/session_runner.zig"), .mode = .server } else null,
+        });
+        // Maker defaults to three async workers on a four-core orb.
+        const count: usize = if (sharded) 3 else 1;
+        for (0..count) |i| {
+            const run = d.b.addRunArtifact(tests);
+            if (sharded) {
+                const shard = d.b.fmt("{d}/{d}", .{ i + 1, count });
+                run.setName(d.b.fmt("run test session_tests {s}", .{shard}));
+                run.addArg(d.b.fmt("--shard={s}", .{shard}));
+            }
+            d.suite.dependOn(&run.step);
+        }
         return module;
     }
 };

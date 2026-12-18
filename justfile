@@ -18,7 +18,7 @@ build *ARGS:
 release-build TARGET DIR:
     zig build install -Doptimize=fast -Dstrip -Dtarget={{ TARGET }} --prefix {{ DIR }}
 
-[doc("Debug edit loop: run native unit, property, model and simulation tests without building bs or its test programs")]
+[doc("Debug edit loop: run native unit, property, model and simulation tests, plus bs2's Linux smoke tests")]
 [group("test")]
 unit *ARGS:
     zig build test-unit --summary failures {{ ARGS }}
