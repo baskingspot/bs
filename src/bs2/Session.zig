@@ -47,6 +47,7 @@ pub const TestSelection = union(enum) {
 
 gpa: Allocator,
 abi: std.Target.Abi,
+linux_range: std.SemanticVersion.Range,
 cpu: *const std.Target.Cpu.Model,
 jobs: Scheduler,
 committed: ?Snapshot,
@@ -72,6 +73,7 @@ pub fn init(gpa: Allocator) Session {
     return .{
         .gpa = gpa,
         .abi = Files.empty.abi,
+        .linux_range = Files.empty.linux_range,
         .cpu = Files.empty.cpu,
         .jobs = .empty,
         .committed = null,
@@ -708,6 +710,7 @@ pub fn request(s: *Session, root: []const u8, entry: ?[]const u8) ![]const u8 {
     errdefer s.cancel();
     const d = &s.state.discovering;
     d.snapshot.files.abi = s.abi;
+    d.snapshot.files.linux_range = s.linux_range;
     d.snapshot.files.cpu = s.cpu;
     const arena = d.snapshot.arena.allocator();
     if (entry) |name| d.snapshot.entry = try arena.dupe(u8, name);

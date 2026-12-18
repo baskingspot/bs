@@ -187,16 +187,25 @@ test "graph relocates forward data pointers separately from function tokens" {
 pub fn checkFiles(s: *Session, files: []const Session.Source, entry: []const u8, expected: Outcome) !void {
     const image = try s.compileFiles(files, entry);
     defer s.gpa.free(image);
-    try checkImage(files, entry, expected, image);
+    try checkTargetImage(s, files, entry, expected, image);
+}
+
+pub fn checkImage(files: []const Session.Source, entry: []const u8, expected: Outcome, image: []const u8) !void {
+    try checkTargetImage(null, files, entry, expected, image);
 }
 
 // Reused units retain machine code, not IR. Execute the clean graph before
 // codegen and require the incremental build to produce that exact image.
-pub fn checkImage(files: []const Session.Source, entry: []const u8, expected: Outcome, image: []const u8) !void {
+fn checkTargetImage(target: ?*const Session, files: []const Session.Source, entry: []const u8, expected: Outcome, image: []const u8) !void {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);
     var fresh = Session.init(heap.allocator());
     defer fresh.deinit();
+    if (target) |s| {
+        fresh.abi = s.abi;
+        fresh.cpu = s.cpu;
+        fresh.linux_range = s.linux_range;
+    }
     try fresh.beginFiles(files, entry);
     var frames: [8]ir.Frame = undefined;
     var scratch: [256]u64 = undefined;

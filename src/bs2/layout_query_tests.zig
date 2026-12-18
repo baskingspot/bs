@@ -143,6 +143,67 @@ test "local array and slice fields follow the captured record across edits" {
     try tests.checkSource(&s, head ++ "u32" ++ tail, "start", 39);
 }
 
+test "conditional field layout follows type and membership edits in the declaring file" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 { return @sizeOf(lib.R) + @alignOf(lib.R); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const enabled = api.Kind != void and @hasField(api.Kind, "ready");
+        \\pub const R = struct { flag: u8, state: if (enabled) api.State else void };
+        },
+        .{ .path = "api.zig", .bytes = "pub const Kind = void;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 2);
+    const enabled = "pub const Kind = enum { ready }; ";
+    files[2].bytes = enabled ++ "pub const State = struct { n: u64 };";
+    try tests.checkFiles(&s, &files, "start", 24);
+    files[2].bytes = enabled ++ "pub const State = struct { n: u16 };";
+    try tests.checkFiles(&s, &files, "start", 6);
+    files[2].bytes = "pub const Kind = enum { pending };";
+    try tests.checkFiles(&s, &files, "start", 2);
+    files[1].bytes =
+        \\const api = @import("api.zig");
+        \\pub const R = struct { flag: u8 = 0, state: if (void == api.Kind) void else api.State };
+    ;
+    files[2].bytes = "pub const Kind = void;";
+    try tests.checkFiles(&s, &files, "start", 2);
+    files[2].bytes = enabled ++ "pub const State = struct { n: u32 };";
+    try tests.checkFiles(&s, &files, "start", 12);
+}
+
+test "selected record includes optional callbacks, computed array and target switch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const arch = @import("builtin").cpu.arch;
+        \\const Word = u32;
+        \\const Mask = [bits / @bitSizeOf(Word)]Word;
+        \\const Action = struct {
+        \\    const Handler = *align(1) const fn (u8) callconv(.c) void;
+        \\    const Other = *const fn (u32, ?*anyopaque) callconv(.c) void;
+        \\    callback: extern union { one: ?Handler, two: ?Other },
+        \\    mask: Mask,
+        \\    flags: switch (arch) { .x86_64 => u64, else => u16 },
+        \\};
+        \\pub const R = struct { action: if (disabled) void else Action };
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "const lib = @import(\"lib.zig\"); export fn start() u8 { return @sizeOf(lib.R); }" },
+        .{ .path = "lib.zig", .bytes = source ++ "const disabled = false; const bits = 96;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 32);
+    files[1].bytes = source ++ "const disabled = false; const bits = 32;";
+    try tests.checkFiles(&s, &files, "start", 24);
+    files[1].bytes = source ++ "const disabled = true; const bits = 32;";
+    try tests.checkFiles(&s, &files, "start", 0);
+    try tests.checkSource(&s, source ++ "const disabled = false; const bits = 96; export fn start() u8 { return @sizeOf(R); }", "start", 32);
+}
+
 test "record field alignment changes borrow type even when offsets and stride stay fixed" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

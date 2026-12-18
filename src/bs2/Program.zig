@@ -527,7 +527,10 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
     if (@TypeOf(resolver) != @TypeOf(null) and container == .main_struct_inst) {
         if ((try p.result(body)).toIndex()) |i| if (p.tag(i) == .field_ptr_load or p.tag(i) == .import or
             (p.tag(i) == .extended and p.data(i).extended.opcode == .struct_decl))
-            return .{ .record = try resolver.fileRecord(f.ty, .value) orelse return error.UnsupportedSignature };
+        {
+            if (try resolver.fileRecord(f.ty, .value)) |r| return .{ .record = r };
+            return resolver.namedField(arena, f);
+        };
     }
     // A named container can embed its file's @This() by value, even when
     // the alias follows the container in source order.
@@ -539,6 +542,8 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
     if (body.len == 1) return .{ .scalar = try Scalar.fromRef(try p.result(body)) };
     if (f.default_body == null and body.len == 2 and try p.result(body) == body[0].toRef() and p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .union_decl)
         return .{ .tagged = try p.taggedField(name, body[0]) };
+    if (@TypeOf(resolver) != @TypeOf(null) and container == .main_struct_inst)
+        return resolver.namedField(arena, f);
     const owner = try p.enumDecl(f.ty);
     return p.enumField(owner.name, owner.inst);
 }
@@ -2837,8 +2842,11 @@ pub fn genericSignature(p: *const Program, decl: Decl, buf: []generic.Parameter,
     if (!generic.isRegular(p.zir, func) and !generic.isInline(p.zir, func)) return null;
     const info = p.zir.getFnInfo(func);
     // A comptime-only return forces expansion even without generic parameters.
-    if ((info.ret_ty_ref == .type_type and info.total_params_len == 0) or (info.ret_ty_body.len == 2 and p.optionalComptimeInt(info.ret_ty_body[0].toRef()))) {
+    if (info.ret_ty_ref == .type_type or (info.ret_ty_body.len == 2 and p.optionalComptimeInt(info.ret_ty_body[0].toRef()))) {
         const signature = try generic.decodeAt(p.zir, func, buf, site);
+        if (info.ret_ty_ref == .type_type) for (buf[0..info.total_params_len], info.param_body[0..info.total_params_len]) |*param, inst| {
+            if (p.tag(inst) == .param) param.is_comptime = true;
+        };
         return signature;
     }
     for (info.param_body[0..info.total_params_len]) |param| {
@@ -3869,7 +3877,8 @@ pub const Signature = struct {
 
     pub fn namedComptime(p: *const Program, param: generic.Parameter) bool {
         if (!param.is_comptime or param.ty != .ref) return false;
-        return param.optional or p.tag(param.ty.ref.toIndex() orelse return false) == .decl_val;
+        const i = param.ty.ref.toIndex() orelse return false;
+        return param.optional or p.tag(i) == .decl_val or (p.tag(i) == .field_ptr_load and !p.pointerSizeType(param.ty.ref));
     }
 
     fn errorParameter(sig: *Signature, index: usize) Scalar {
@@ -5728,6 +5737,71 @@ pub fn cpuNamespace(p: *const Program, operand: Inst.Ref, scope: ?names.Containe
     return if (p.builtinNamespace(target.start)) target.start else null;
 }
 
+/// A contextual SemanticVersion literal. Check every argument instruction
+/// before using the fields, including those outside the initializer itself.
+pub fn versionArgument(p: *const Program, call: Inst.Index, body: []const Inst.Index) !std.SemanticVersion {
+    const init = (try p.scalarBody(body)).toIndex() orelse return error.UnsupportedExpression;
+    var fields: [3]aggregate.InitField = undefined;
+    const literal = try aggregate.structInit(&p.zir, init, &fields);
+    if (literal.fields.len != fields.len or literal.ty != call.toRef()) return error.TypeMismatch;
+    var version: std.SemanticVersion = .{ .major = 0, .minor = 0, .patch = 0 };
+    inline for (.{ "major", "minor", "patch" }) |name| {
+        for (literal.fields) |field| {
+            if (!std.mem.eql(u8, field.name, name)) continue;
+            @field(version, name) = std.math.cast(usize, try p.integer(try p.unalias(field.operand, null))) orelse return error.OutOfRange;
+            break;
+        } else return error.MissingMember;
+    }
+    return version;
+}
+
+/// Only a break from the first guard to the returned comptime block
+/// decides the result without evaluating the rest of the predicate.
+pub fn versionGuard(p: *const Program, decl: Decl) !IfStatement {
+    const info = p.inlineBody(decl) orelse return error.UnsupportedExpression;
+    if (info.total_params_len != 1 or info.ret_ty_ref != .bool_type or p.tag(info.param_body[0]) != .param_comptime) return error.UnsupportedSignature;
+    const param = p.zir.extraData(Inst.Param, p.data(info.param_body[0]).pl_tok.payload_index);
+    const ty = try p.scalarBody(p.zir.bodySlice(param.end, param.data.type.body_len));
+    var fields: [1][]const u8 = undefined;
+    const arg = try names.read(&p.zir, ty, null, &fields);
+    if (!p.stdNamespace(arg.start) or arg.fields.len != 1 or !std.mem.eql(u8, arg.fields[0], "SemanticVersion")) return error.UnsupportedSignature;
+    const ret = info.body[info.body.len - 1];
+    if (p.tag(ret) != .ret_node) return error.UnsupportedExpression;
+    const value = p.data(ret).un_node.operand;
+    const body = p.comptimeBody(value) orelse return error.UnsupportedExpression;
+    for (info.body[0 .. info.body.len - 1]) |inst| {
+        if (inst.toRef() == value) continue;
+        switch (p.tag(inst)) {
+            .dbg_stmt, .restore_err_ret_index_fn_entry, .ref => {},
+            else => return error.UnsupportedExpression,
+        }
+    }
+    const guard = try p.ifBlock(body[0]);
+    try p.checkSelector(p.blockBody(body[0]), guard.condition.toIndex() orelse body[0]);
+    if (try p.exitTarget(guard.action, .break_inline) != value.toIndex().?) return error.UnsupportedExpression;
+    return guard;
+}
+
+pub fn osVersion(p: *const Program, ref: Inst.Ref, range: std.SemanticVersion.Range) !?bool {
+    const i = ref.toIndex() orelse return error.UnsupportedExpression;
+    if (p.tag(i) != .field_call) return error.UnsupportedExpression;
+    const call = p.zir.extraData(Inst.FieldCall, p.data(i).pl_node.payload_index);
+    if (call.data.flags.args_len != 2 or !std.mem.eql(u8, p.zir.nullTerminatedString(call.data.field_name_start), "isAtLeast")) return error.UnsupportedExpression;
+    var scratch: [2][]const u8 = undefined;
+    const path = try names.read(&p.zir, try p.unalias(call.data.obj_ptr, null), null, &scratch);
+    if (!p.builtinNamespace(path.start) or path.fields.len == 0 or !std.mem.eql(u8, path.fields[path.fields.len - 1], "os")) return error.UnsupportedExpression;
+    if (path.fields.len == 2 and !std.mem.eql(u8, path.fields[0], "target")) return error.UnsupportedExpression;
+    const end = p.zir.extra[call.end];
+    const literal = try p.scalarBody(p.zir.bodySlice(call.end + 2, end - 2));
+    const os = std.meta.stringToEnum(std.Target.Os.Tag, try CpuQuery.literal(p, literal)) orelse return error.InvalidBackendMember;
+    switch (os.versionRangeTag()) {
+        .linux, .semver, .hurd => {},
+        else => return error.UnsupportedExpression,
+    }
+    const version = try p.versionArgument(i, p.zir.bodySlice(call.end + end, p.zir.extra[call.end + 1] - end));
+    return if (os == .linux) range.isAtLeast(version) else false;
+}
+
 pub const CpuQuery = struct {
     receiver: Inst.Ref,
     method: enum { has, hasAll, hasAny },
@@ -5795,7 +5869,7 @@ pub fn checkSelector(p: *const Program, body: []const Inst.Index, selected: Inst
     for (body[0 .. body.len - 1]) |inst| {
         if (inst == selected) continue;
         switch (p.tag(inst)) {
-            .decl_val, .decl_ref, .ref, .import, .field_ptr, .field_ptr_load, .enum_literal, .cmp_eq, .cmp_neq, .dbg_stmt => {},
+            .decl_val, .decl_ref, .ref, .import, .field_ptr, .field_ptr_load, .enum_literal, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .bit_size_of, .dbg_stmt => {},
             .field_call => if (p.callStatement(inst)) return error.UnsupportedExpression,
             else => return error.UnsupportedExpression,
         }

@@ -45,6 +45,120 @@ test "@Enum reflects mode, empty namespace and signed tags and admits nonexhaust
     try tests.checkSource(&s, source, "start", 42);
 }
 
+test "version-selected defaults distinguish false from null and follow imported guards" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const Self = @This();
+        \\const E = @import("api.zig").Choice;
+        \\choice: E = .default,
+        \\marker: u8 = 42,
+        \\var state: Self = .{};
+        \\export fn start() u8 { return if (state.choice == .disabled) 7 else state.marker; }
+    ;
+    const api =
+        \\const b = @import("builtin");
+        \\const policy = @import("policy.zig");
+        \\const available = b.os.isAtLeast(.linux, .{ .minor = minor, .patch = 0, .major = major }) orelse fallback;
+        \\const enabled = available and (b.abi.isAndroid() or policy.allow(.{ .major = 2, .minor = 32, .patch = 0 }));
+        \\pub const Choice = if (enabled) enum {
+        \\    enabled, disabled,
+        \\    pub const default: Choice = .enabled;
+        \\} else enum {
+        \\    disabled,
+        \\    pub const default: Choice = .disabled;
+        \\};
+    ;
+    const policy =
+        \\pub inline fn allow(comptime version: @import("std").SemanticVersion) bool {
+        \\    return comptime blk: {
+        \\        if (!@import("builtin").link_libc) break :blk answer;
+        \\        break :blk version.major > 1;
+        \\    };
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = undefined },
+        .{ .path = "policy.zig", .bytes = "const answer = true;" ++ policy },
+    };
+    // Zig 0.17.1's x86_64-linux range is 5.10.0 through 7.2.0.
+    inline for (.{ "5", "6", "8", "6" }, .{ "10", "6", "0", "6" }, .{ "false", "false", "true", "true" }, .{ 42, 7, 7, 42 }) |major, minor, fallback, expected| {
+        files[1].bytes = "const major = " ++ major ++ "; const minor = " ++ minor ++ "; const fallback = " ++ fallback ++ ";" ++ api;
+        try tests.checkFiles(&s, &files, "start", expected);
+    }
+    files[2].bytes = "const answer = false;" ++ policy;
+    try tests.checkFiles(&s, &files, "start", 7);
+    files[2].bytes = "const answer = true;" ++ policy;
+    try tests.checkFiles(&s, &files, "start", 42);
+    // Change only the target: 6.6 now lies above its maximum.
+    s.linux_range.max = .{ .major = 6, .minor = 5, .patch = 99 };
+    try tests.checkFiles(&s, &files, "start", 7);
+}
+
+test "file singleton keeps the signed tag of a target-selected enum" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const os = @import("builtin").os.tag;
+        \\const Self = @This();
+        \\const Pid = if (os == .linux) enum(i32) { unknown = -7, _ } else @compileError("dead");
+        \\const Id = Pid;
+        \\const initial: Id = .unknown;
+        \\pid: Id = initial,
+        \\var state: Self = .{};
+        \\export fn start() u8 {
+        \\    return if (state.pid == Pid.unknown and @backingInt(state.pid) == -7) 42 else 1;
+        \\}
+    , "start", 42);
+}
+
+test "conditional enum fields follow the selected declaration through aliases and edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const Self = @This();
+        \\const api = @import("api.zig");
+        \\const Alias = api.Selected;
+        \\x: Alias = .default,
+        \\y: Alias,
+        \\marker: u8 = 42,
+        \\var state: Self = .{ .y = api.Selected.disabled };
+        \\export fn start() u8 {
+        \\    if (state.y != Alias.disabled) return 1;
+        \\    if (state.x == .disabled) return state.marker;
+        \\    return @backingInt(state.x);
+        \\}
+    ;
+    const choice =
+        \\const choose = if (@import("builtin").link_libc) false else flag;
+        \\pub const Selected = E;
+        \\const E = if (choose) enum(u8) {
+        \\    disabled, enabled = 17,
+        \\    pub const default: Selected = .enabled;
+        \\} else enum {
+        \\    disabled,
+        \\    pub const default: E = .disabled;
+        \\};
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = undefined },
+    };
+    inline for (.{ "true", "false", "true" }, .{ 17, 42, 17 }) |flag, expected| {
+        files[1].bytes = "const flag = " ++ flag ++ ";" ++ choice;
+        try tests.checkFiles(&s, &files, "start", expected);
+    }
+    files[1].bytes =
+        \\pub const Selected = if (true) enum(u8) {
+        \\    disabled, enabled = 17,
+        \\    pub const default: Other = .enabled;
+        \\} else @compileError("dead");
+        \\const Other = enum(u8) { disabled, enabled = 17 };
+    ;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "file singleton tags follow imported enum defaults, backing and identity across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

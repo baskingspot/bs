@@ -28,6 +28,8 @@ pub const root = "root.zig";
 /// has file pointers; binding starts once the queue is drained.
 by_path: std.array_hash_map.String(*File),
 abi: std.Target.Abi,
+linux_range: std.SemanticVersion.Range,
+binding_predicate: bool,
 cpu: *const std.Target.Cpu.Model,
 is_test: bool,
 observed: usize,
@@ -82,12 +84,15 @@ pub fn errorCodes(files: *Files, arena: Allocator) !*const error_flow.Codes {
 pub const Need = struct { path: []const u8, kind: enum { source, bytes } };
 
 pub fn sameTarget(files: *const Files, other: *const Files) bool {
-    return files.abi == other.abi and files.cpu == other.cpu and files.is_test == other.is_test;
+    return files.abi == other.abi and files.cpu == other.cpu and files.is_test == other.is_test and
+        files.linux_range.min.order(other.linux_range.min) == .eq and files.linux_range.max.order(other.linux_range.max) == .eq;
 }
 
 pub const empty: Files = .{
     .by_path = .empty,
     .abi = .default(.x86_64, .linux),
+    .linux_range = std.Target.Os.Tag.linux.defaultVersionRange(.x86_64, .default(.x86_64, .linux)).version_range.linux.range,
+    .binding_predicate = false,
     .cpu = &std.Target.x86.cpu.x86_64,
     .is_test = false,
     .observed = 0,
@@ -422,10 +427,16 @@ pub fn platformComparison(files: *const Files, p: *const Program, i: Inst.Index,
     return comparison;
 }
 
-fn condition(files: *const Files, p: *const Program, operand: Inst.Ref, budget: *usize) !bool {
+const Selector = struct {
+    scratch: Allocator,
+    reached: *std.ArrayList(Namespace),
+    remaining: usize = Program.alias_limit,
+};
+
+fn condition(files: *Files, p: *const Program, operand: Inst.Ref, budget: *Selector) anyerror!bool {
     // Bound total work even when both operands refer back to earlier aliases.
-    if (budget.* == 0) return error.NameTooDeep;
-    budget.* -= 1;
+    if (budget.remaining == 0) return error.NameTooDeep;
+    budget.remaining -= 1;
     const ref = try p.unalias(operand, null);
     if (ref == .bool_true or ref == .bool_false) return ref == .bool_true;
     const i = ref.toIndex() orelse return error.UnsupportedExpression;
@@ -438,19 +449,71 @@ fn condition(files: *const Files, p: *const Program, operand: Inst.Ref, budget: 
             const rhs = p.zir.bodySlice(branch.end, branch.data.body_len);
             return files.condition(p, try p.scalarBody(rhs), budget);
         },
-        .switch_block => {
-            const arm = try p.targetArm(files.abi, i);
-            return files.condition(p, try p.scalarBody(arm), budget);
+        .block, .block_inline, .switch_block => {
+            const arm = try files.selectedArm(p, i, budget);
+            const body = if (arm.len > 1 and p.tag(arm[0]) == .optional_payload_unsafe) arm[1..] else arm;
+            return files.condition(p, try p.scalarBody(body), budget);
+        },
+        .as_node => {
+            const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+            if (cast.dest_type != .bool_type) return error.TypeMismatch;
+            return files.condition(p, cast.operand, budget);
+        },
+        .is_non_null, .optional_payload_unsafe => |tag| {
+            const value = try p.osVersion(p.data(i).un_node.operand, files.linux_range);
+            if (tag == .is_non_null) return value != null;
+            return value orelse error.UnsupportedExpression;
         },
         else => {},
     }
     if (try p.fileCpuQuery(i, null)) |query| return query.resolve(p, files.cpu);
-    const cmp = files.platformComparison(p, i, null) orelse return error.UnsupportedExpression;
-    return (try cmp.resolve(.builtin)).?;
+    if (files.platformComparison(p, i, null)) |cmp| return (try cmp.resolve(.builtin)).?;
+    if (Program.comparisonOp(p.tag(i))) |op| {
+        const bin = p.storeOperands(i);
+        const left = bin.lhs.toIndex() orelse return error.UnsupportedExpression;
+        const right = bin.rhs.toIndex() orelse return error.UnsupportedExpression;
+        if (p.tag(left) != .bit_size_of or p.tag(right) != .bit_size_of) return error.UnsupportedExpression;
+        const lhs = try Program.intType(p.data(left).un_node.operand);
+        const rhs = try Program.intType(p.data(right).un_node.operand);
+        return std.math.compare(lhs.bits(), op, rhs.bits());
+    }
+    if (p.tag(i) == .field_call or p.tag(i) == .call) return files.versionPredicate(p, i, budget);
+    return error.UnsupportedExpression;
+}
+
+// An inline predicate can decide from a target guard before using its
+// version argument. Bind the actual declaration and follow the early break.
+fn versionPredicate(files: *Files, p: *const Program, i: Inst.Index, budget: *Selector) !bool {
+    const call = try names.setCall(&p.zir, i);
+    _ = try p.versionArgument(i, call.argument);
+    var fields: [names.max_fields][]const u8 = undefined;
+    const path = try names.read(&p.zir, call.callee, call.field, &fields);
+    const file = files.by_path.get(p.file_path).?;
+    var origin: Origin = .empty;
+    // Resolving the callee's namespace can itself select a declaration.
+    if (files.binding_predicate) return error.NameTooDeep;
+    files.binding_predicate = true;
+    defer files.binding_predicate = false;
+    const bound = try files.bind(.call, budget.scratch, file, path, budget.reached, &origin);
+    if (bound.member != null or bound.receiver != null or bound.factory_method != null) return error.UnsupportedExpression;
+    const callee = &bound.file.program;
+    const guard = try callee.versionGuard(callee.decls.values()[bound.index]);
+    if (!try files.condition(callee, guard.condition, budget)) return error.UnsupportedExpression;
+    return files.condition(callee, try callee.scalarBody(guard.yes), budget);
+}
+
+fn selectedArm(files: *Files, p: *const Program, i: Inst.Index, budget: *Selector) anyerror![]const Inst.Index {
+    if (p.tag(i) == .switch_block) return p.targetArm(files.abi, i);
+    const branch = try p.conditional(i);
+    try p.checkSelector(p.blockBody(i), branch.condition.toIndex() orelse i);
+    const arm = if (try files.condition(p, branch.condition, budget)) branch.yes else branch.no;
+    const exit: Inst.Tag = if (p.tag(i) == .block_inline) .break_inline else .@"break";
+    if (try p.exitTarget(arm[arm.len - 1], exit) != i) return error.UnsupportedExpression;
+    return arm;
 }
 
 /// Keep the selected body's instructions so consumers still check effects.
-pub fn selectedBody(files: *const Files, p: *const Program, init_body: []const Inst.Index) ![]const Inst.Index {
+pub fn selectedBody(files: *Files, scratch: Allocator, p: *const Program, init_body: []const Inst.Index, reached: *std.ArrayList(Namespace)) ![]const Inst.Index {
     var body = init_body;
     for (0..64) |_| {
         const ref = try p.result(body);
@@ -460,14 +523,8 @@ pub fn selectedBody(files: *const Files, p: *const Program, init_body: []const I
             else => return body,
         }
         try p.checkSelector(body, i);
-        if (p.tag(i) == .switch_block) {
-            body = try p.targetArm(files.abi, i);
-        } else {
-            const branch = try p.conditional(i);
-            try p.checkSelector(p.blockBody(i), branch.condition.toIndex() orelse i);
-            var budget: usize = Program.alias_limit;
-            body = if (try files.condition(p, branch.condition, &budget)) branch.yes else branch.no;
-        }
+        var budget: Selector = .{ .scratch = scratch, .reached = reached };
+        body = try files.selectedArm(p, i, &budget);
     }
     return error.NameTooDeep;
 }
@@ -537,7 +594,7 @@ pub fn memberType(files: *Files, scratch: Allocator, caller: *const File, enclos
                 if (qualified and file != user and !decl.is_pub) return error.PrivateFunction;
                 try p.checkDecl(decl);
                 if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.ExpectedNamespace;
-                const body = try files.selectedBody(p, decl.value_body orelse return error.ExpectedNamespace);
+                const body = try files.selectedBody(scratch, p, decl.value_body orelse return error.ExpectedNamespace, reached);
                 const ty = try p.result(body);
                 if (!try p.membershipType(body, ty)) {
                     try checkAlias(p, body, ty);
@@ -627,7 +684,7 @@ pub fn bind(files: *Files, comptime kind: enum { call, factory, scalar, projecti
                     return .{ .file = file, .decl = decl, .index = null, .field = fields[rest] };
                 return error.ExpectedNamespace;
             }
-            const body = try files.selectedBody(p, decl.value_body orelse return error.ExpectedNamespace);
+            const body = try files.selectedBody(scratch, p, decl.value_body orelse return error.ExpectedNamespace, reached);
             const ref = try p.result(body);
             if (direct_method and decl.type_body == null) {
                 if (try files.bindFactory(scratch, file, body, reached)) |bound| {

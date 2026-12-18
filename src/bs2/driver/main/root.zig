@@ -172,6 +172,7 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     const cwd = Dir.cwd();
     var session = Session.init(init.gpa);
     session.abi = platform.abi;
+    session.linux_range = platform.os.version_range.linux.range;
     session.cpu = opts.cpu orelse platform.cpu.model;
     defer session.deinit();
     if (command.listener() != null) {

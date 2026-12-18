@@ -4710,6 +4710,31 @@ const LayoutQuery = struct {
 
     const UnionShape = union(enum) { bits: Shape, storage: Layout.Union };
 
+    // A nullable single pointer still occupies one word. Its prototype can
+    // refer back to the record whose layout we're computing.
+    fn optionalPointer(q: LayoutQuery, owner: Inst.Index, ty: Inst.Ref, depth: u32) !bool {
+        const p = &q.file.program;
+        const i = ty.toIndex() orelse return false;
+        if (p.tag(i) != .optional_type) return false;
+        var child = p.data(i).un_node.operand;
+        if (child.toIndex()) |idx| if (p.tag(idx) == .decl_val) {
+            const name = try p.declName(child);
+            const member = try names.findMember(&p.zir, .file, p.zir.typeDecls(owner), name) orelse
+                try names.findMember(&p.zir, .file, p.zir.typeDecls(q.scalar.?.walk.owner() orelse return false), name) orelse return false;
+            const alias = p.zir.getDeclaration(member);
+            try p.checkDecl(alias);
+            if (alias.kind != .@"const" or alias.type_body != null or alias.linkage != .normal) return false;
+            const body = alias.value_body orelse return false;
+            child = try p.result(body);
+            if (body.len == 3 and p.tag(body[0]) == .block_inline) {
+                if (body[1].toRef() != child or p.tag(body[1]) != .ptr_type) return false;
+                const ptr = p.data(body[1]).ptr_type;
+                if (p.zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type != body[0].toRef()) return false;
+            } else if (body.len != 2 or body[0].toRef() != child) return false;
+        };
+        return try q.singlePointer(child, depth) != null;
+    }
+
     fn unionShape(q: LayoutQuery, owner: Inst.Index, depth: u32, shapes: *Shapes) !UnionShape {
         const p = &q.file.program;
         const decl = p.zir.getUnionDecl(owner);
@@ -4737,9 +4762,10 @@ const LayoutQuery = struct {
                 };
                 break :blk ref;
             } else if (decl.kind == .tagged_enum or explicit_tag != null) Inst.Ref.void_type else return error.UnsupportedUnionType;
-            if (decl.kind == .@"extern") try checkExternField(p, ty);
+            const nullable = decl.kind == .@"extern" and q.scalar != null and try q.optionalPointer(owner, ty, depth);
+            if (decl.kind == .@"extern" and !nullable) try checkExternField(p, ty);
             if (ty == .noreturn_type and decl.kind.layout() == .auto) continue;
-            const child = if (try pointer.decode(&p.zir, ty)) |ptr| blk: {
+            const child = if (nullable) try pointerShape(false, true) else if (try pointer.decode(&p.zir, ty)) |ptr| blk: {
                 if (ptr.passing.isSlice()) {
                     if (decl.kind.layout() != .auto) return error.UnsupportedUnionType;
                     const target = backend.target(q.sema.files.abi, q.sema.files.cpu);
@@ -4790,6 +4816,33 @@ const LayoutQuery = struct {
         return if (p.tag(i) == .extended) i else null;
     }
 
+    // A type with defaults may have no materializable Record. A size query
+    // needs just the selected fields, without evaluating any defaults.
+    fn conditionalShape(q: LayoutQuery, ref: Inst.Ref, depth: u32) anyerror!?Shape {
+        const s = q.sema;
+        const path = try s.importPath(ref) orelse return null;
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        var origin: Files.Origin = .empty;
+        const ns = s.files.bind(.alias, s.arena, q.file, path, &reached, &origin) catch |err| switch (err) {
+            error.ExpectedNamespace, error.UnsupportedSignature => return null,
+            else => return err,
+        } orelse return null;
+        const p = &s.files.by_path.values()[ns.file].program;
+        const decl = p.zir.getStructDecl(ns.container);
+        if (decl.layout != .auto) return null;
+        // Imported records without defaults already went through valueRecord.
+        if (p != &q.file.program and decl.field_default_body_lens == null) return null;
+        var fields = decl.iterateFields();
+        while (fields.next()) |field| {
+            const i = (try p.result(field.type_body)).toIndex() orelse continue;
+            if (p.tag(i) == .block or p.tag(i) == .switch_block) break;
+        } else return null;
+        const layout = try PointerLayout.resolve(s, ns, depth);
+        try s.visit(reached.items);
+        try s.visit(layout.reached);
+        return .{ .layout = layout.layout, .bits = null };
+    }
+
     fn containerShape(q: LayoutQuery, i: Inst.Index, depth: u32, shapes: *Shapes) anyerror!?Shape {
         const p = &q.file.program;
         const arena = q.sema.arena;
@@ -4806,7 +4859,10 @@ const LayoutQuery = struct {
         }
         if (p.data(inst).extended.opcode != .struct_decl) return null;
         const decl = p.zir.getStructDecl(inst);
-        if (decl.layout == .auto) return null;
+        if (decl.layout == .auto) {
+            if (q.scalar == null and p.tag(i) == .decl_val) return q.conditionalShape(i.toRef(), depth);
+            return null;
+        }
         try shapes.put(arena, inst, null);
         if (decl.layout == .@"extern" and (decl.captures.len != 0 or decl.field_align_body_lens != null or decl.field_comptime_bits != null)) return error.UnsupportedDeclaration;
         var fields = decl.iterateFields();
@@ -4944,11 +5000,19 @@ const LayoutQuery = struct {
             },
             .field_ptr_load => if (q.scalar == null) {
                 if (try q.sema.tryImportRecord(ref)) |record| return q.recordLayout(record);
+                if (try q.conditionalShape(ref, depth)) |info| return info;
             },
             .decl_val, .extended => {
                 const record = if (q.scalar == null and q.sema.file == q.file) try q.sema.bodyRecord(i) else try p.recordType(i);
                 if (record) |r| return q.recordLayout(r);
                 if (try q.containerShape(i, depth, shapes)) |info| return info;
+                if (q.scalar == null and q.file == q.sema.file and p.tag(i) == .decl_val and p.decls.contains(try p.declName(ref))) {
+                    if (try q.sema.nominalLocal(ref)) |local| {
+                        const ty = local.nominal_type;
+                        if (try ty.file.program.recordType(ty.index)) |r| return q.recordLayout(r);
+                        if (ty.file == q.file) if (try q.containerShape(ty.index, depth, shapes)) |info| return info;
+                    }
+                }
             },
             else => {},
         };
@@ -5493,6 +5557,16 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
         },
         .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => |tag| {
             const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+            if ((tag == .cmp_eq or tag == .cmp_neq) and (bin.lhs == .void_type or bin.rhs == .void_type)) {
+                const other = if (bin.lhs == .void_type) bin.rhs else bin.lhs;
+                var fields: [names.max_fields][]const u8 = undefined;
+                if (names.readLexical(&p.zir, other, null, &fields)) |path| {
+                    var origin: Files.Origin = .empty;
+                    const def = try s.files.memberType(s.arena, file, walk.container, path, &walk.reached, &origin);
+                    if (namespace.containerIndex(&def.file.program.zir, def.ref) != null or def.ref == .void_type)
+                        return .{ .boolean = (def.ref == .void_type) == (tag == .cmp_eq) };
+                } else |err| if (err != error.ExpectedName) return err;
+            }
             const lhs = try s.scalarExpr(file, bin.lhs, walk, depth + 1, baseline);
             const rhs = try s.scalarExpr(file, bin.rhs, walk, depth + 1, baseline);
             const op = Program.comparisonOp(tag).?;
@@ -5817,6 +5891,7 @@ fn zonRecord(s: *Sema, z: *const Zoir, node: Zoir.Node, ptr: ir.Ref, offset: u32
                 if (child != .enum_literal) return error.TypeMismatch;
                 const e = try s.fieldEnum(record, field.ty);
                 const number = e.fields.get(child.enum_literal.get(z)) orelse return error.MissingMember;
+                if (tag.ty.bits() == 0) continue;
                 const value = try s.coerce(.{ .literal = number }, tag.ty);
                 _ = try s.add(.{ .width = Program.storageWidth(tag.ty), .kind = .{ .store = .{ .ptr = ptr, .offset = pos, .value = value } } });
             },
@@ -5872,20 +5947,7 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
             // appending another declaration read on every successful replay.
             const owner_file = s.files.by_path.get(tag.file).?;
             const ty = try s.fileEnum(owner_file, tag.inst, tag.name);
-            var ref = initializer;
-            for (0..Program.alias_limit) |_| {
-                const name = p.declName(ref) catch break;
-                const decl = p.decls.get(name) orelse return error.MissingMember;
-                try p.checkDecl(decl);
-                if (decl.kind != .@"const" or decl.linkage != .normal) return error.UnsupportedExpression;
-                if (decl.type_body) |body| {
-                    if (body.len != 2 or try p.result(body) != body[0].toRef()) return error.TypeMismatch;
-                    const owner = p.enumDecl(body[0].toRef()) catch return error.TypeMismatch;
-                    if (file != owner_file or owner.inst != tag.inst) return error.TypeMismatch;
-                }
-                ref = try p.scalarBody(decl.value_body orelse return error.UnsupportedExpression);
-            } else return error.NameTooDeep;
-            const n = try s.tagInitializer(file, ty, ref, &walk);
+            const n = try s.tagInitializer(file, ty, initializer, &walk);
             break :blk .{ .integer = .{ .number = n, .ty = tag.ty } };
         },
         .record, .optional_many, .many_z => return error.UnsupportedBody,
@@ -7327,7 +7389,7 @@ fn parameterEnum(s: *Sema, param: Inst.Index, name: ?[]const u8) anyerror!Local 
         return s.optionalEnum(param, named.enum_type, if (name) |member| .{ .enum_literal = member } else null);
     }
     if (p.pointerSizeType(ref)) return .{ .pointer_size = std.meta.stringToEnum(pointer.Size, name.?) orelse return error.MissingMember };
-    const e = if (p.tag(ref.toIndex().?) == .decl_val) blk: {
+    const e = if (p.tag(ref.toIndex().?) == .decl_val or p.tag(ref.toIndex().?) == .field_ptr_load) blk: {
         const named = try s.namedType(s.file, ref, null);
         if (named != .enum_type) return error.TypeMismatch;
         break :blk named.enum_type;
@@ -7484,7 +7546,7 @@ const NamedParams = struct {
         const name = def.enum_name orelse return error.UnsupportedSignature;
         const i = def.extended().?;
         const e = try s.fileEnum(def.file, i, name);
-        if (e.tag.bits() == 0 or e.tag.bits() > 64) return error.UnsupportedSignature;
+        if (e.tag.bits() > 64) return error.UnsupportedSignature;
         if (params.call) |call| try call.appendSlice(s.arena, reached.items) else try s.visit(reached.items);
         return .{ .tag = .{ .file = def.file.path, .name = try arena.dupe(u8, name), .ty = e.tag, .inst = i } };
     }
@@ -8093,6 +8155,7 @@ fn resolveType(s: *Sema, owner: *const Files.File, target: names.Path, call: ?*s
 const TypeDefinition = struct {
     file: *const Files.File,
     ref: Inst.Ref,
+    baseline: Ast.Node.Index = .root,
     enum_name: ?[]const u8 = null,
     union_name: ?[]const u8 = null,
 
@@ -8113,11 +8176,11 @@ fn typeDefinition(s: *Sema, owner: *const Files.File, target: names.Path, reache
         const parent = if (bound.index == null) reached.items[reached.items.len - 1] else null;
         const decl = if (parent) |ns| try file.program.nestedAlias(.local, file.program.zir.typeDecls(ns.container), bound.decl, s.files.abi) else bound.decl;
         if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.UnsupportedSignature;
-        const body = try s.files.selectedBody(&file.program, decl.value_body orelse return error.UnsupportedSignature);
+        const body = try s.files.selectedBody(s.arena, &file.program, decl.value_body orelse return error.UnsupportedSignature, reached);
         const ref = try file.program.result(body);
         if (ref.toIndex() == null and body.len == 1) return .{ .file = file, .ref = ref };
-        if (ref.toIndex()) |i| if (file.program.tag(i) == .vector_type) {
-            return .{ .file = file, .ref = try file.program.scalarBody(body) };
+        if (ref.toIndex()) |i| if (file.program.tag(i) == .vector_type or (parent == null and file.program.tag(i) == .array_type)) {
+            return .{ .file = file, .ref = try file.program.scalarBody(body), .baseline = decl.src_node };
         };
         if (body.len == 2 and body[0].toRef() == ref and (file.program.tag(body[0]) == .extended or file.program.tag(body[0]) == .ptr_type)) {
             var def: TypeDefinition = .{ .file = file, .ref = ref };
@@ -8362,8 +8425,9 @@ fn unionPayloadType(s: *Sema, file: *const Files.File, owner: Inst.Index, ref: I
         if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return error.UnsupportedUnionType;
         try s.checkConstantError(file, decl);
         const init_body = decl.value_body orelse return error.UnsupportedUnionType;
-        const body = try s.files.selectedBody(p, init_body);
-        if (body.ptr != init_body.ptr) try s.visit(&.{});
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        const body = try s.files.selectedBody(s.arena, p, init_body, &reached);
+        if (body.ptr != init_body.ptr) try s.visit(reached.items);
         ty = try p.result(body);
         if (body.len != 1 and (body.len != 2 or ty != body[0].toRef())) return error.UnsupportedUnionType;
     }
@@ -8691,7 +8755,11 @@ fn rootContainer(s: *Sema, name: []const u8) anyerror!?Local {
         const decl = p.decls.values()[index];
         if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
         const init_body = decl.value_body orelse return null;
-        const body = s.files.selectedBody(p, init_body) catch return null;
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        const body = s.files.selectedBody(s.arena, p, init_body, &reached) catch |err| switch (err) {
+            error.MissingFile, error.OutOfMemory => return err,
+            else => return null,
+        };
         if (body.len < 2) return null;
         const i = body[body.len - 2];
         if ((p.result(body) catch return null) != i.toRef()) return null;
@@ -8699,7 +8767,7 @@ fn rootContainer(s: *Sema, name: []const u8) anyerror!?Local {
         if (body.ptr != init_body.ptr) {
             if (p.tag(i) != .extended or p.data(i).extended.opcode != .enum_decl) return null;
             // The declaration source alone cannot replay the selector's aliases.
-            try s.visit(&.{});
+            try s.visit(reached.items);
         }
         if (try s.findLocal(i.toRef())) |local| {
             if (local != .enum_type and local != .union_type and local != .struct_type) return null;
@@ -8938,7 +9006,7 @@ fn enumValue(s: *Sema, site: anytype, ty: *const Enum, value: Local) !Local {
             if (tag.ty != ty) return error.TypeMismatch;
             break :blk tag.number();
         },
-        .enum_literal => |name| ty.fields.get(name) orelse {
+        .enum_literal => |name| try s.tagMember(s.file, ty, name) orelse {
             try s.enumDiagnostic(site, "enum has no member named '{s}'", .{name});
             return error.MissingMember;
         },
@@ -13807,7 +13875,10 @@ fn importRecord(s: *Sema, target: names.Path, order: u32, previous: ?u32, scope:
     const ns = try s.files.bind(.alias, s.arena, owner, target, &reached, &origin) orelse return error.UnsupportedSignature;
     const file = s.files.by_path.values()[ns.file];
     const record = try file.program.recordType(ns.container) orelse try PointerLayout.valueRecord(s, ns, &reached) orelse return error.UnsupportedSignature;
-    try s.trackLayout(target, order, previous, scope, record, reached.items);
+    // Resolving nested layouts may have recorded visits of its own. They
+    // precede this import and can't be inserted into a replay's old order.
+    if (previous != null and s.evaluations.items.len != 0) return error.UnsupportedExpression;
+    try s.trackLayout(target, if (previous == null) s.next_order else order, previous, scope, record, reached.items);
     return record;
 }
 
@@ -14805,16 +14876,56 @@ fn literalName(p: *const Program, ref: Inst.Ref) ![]const u8 {
     };
 }
 
-fn tagInitializer(s: *Sema, file: *const Files.File, ty: *const Enum, ref: Inst.Ref, walk: *ScalarWalk) !Literal {
-    const p = &file.program;
-    const i = ref.toIndex() orelse return error.TypeMismatch;
-    if (p.tag(i) != .field_ptr_load) return ty.fields.get(try literalName(p, ref)) orelse error.MissingMember;
-    const item = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+// A declaration literal can name a typed constant in the selected enum.
+// Resolve its annotation in the defining file, never the initializer's file.
+fn tagMember(s: *Sema, file: *const Files.File, ty: *const Enum, name: []const u8) !?Literal {
+    if (ty.fields.get(name)) |n| return n;
+    const owner = ty.key.file;
+    const p = &owner.program;
+    if (p.data(ty.key.index).extended.opcode != .enum_decl) return null;
+    const members = p.zir.typeDecls(ty.key.index);
+    const index = try names.findMember(&p.zir, .file, members, name) orelse return null;
+    const decl = p.zir.getDeclaration(index);
+    if (owner != file and !decl.is_pub) return error.PrivateFunction;
+    try p.checkDecl(decl);
+    if (decl.kind != .@"const" or decl.linkage != .normal) return error.TypeMismatch;
+    const annotation = try p.scalarBody(decl.type_body orelse return error.TypeMismatch);
+    if (!names.isThis(&p.zir, annotation)) {
+        var fields: [names.max_fields][]const u8 = undefined;
+        const target = try names.read(&p.zir, annotation, null, &fields);
+        if (target.start == .decl and try names.findMember(&p.zir, .file, members, target.start.decl) != null) return error.UnsupportedSignature;
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        const def = try s.typeDefinition(owner, target, &reached);
+        if (def.file != owner or def.ref != ty.key.index.toRef()) return error.TypeMismatch;
+        try s.visit(reached.items);
+    }
+    const value = try p.scalarBody(decl.value_body orelse return error.TypeMismatch);
+    return ty.fields.get(try literalName(p, value)) orelse error.MissingMember;
+}
+
+fn checkTagOwner(s: *Sema, file: *const Files.File, ty: *const Enum, ref: Inst.Ref, walk: *ScalarWalk) !void {
     var fields: [names.max_fields][]const u8 = undefined;
-    const target = try names.read(&p.zir, item.lhs, null, &fields);
+    const target = try names.read(&file.program.zir, ref, null, &fields);
     const def = try s.typeDefinition(file, target, &walk.reached);
     if (def.file != ty.key.file or def.ref != ty.key.index.toRef()) return error.TypeMismatch;
-    return ty.fields.get(p.zir.nullTerminatedString(item.field_name_start)) orelse error.MissingMember;
+}
+
+fn tagInitializer(s: *Sema, file: *const Files.File, ty: *const Enum, initializer: Inst.Ref, walk: *ScalarWalk) !Literal {
+    const p = &file.program;
+    var ref = initializer;
+    for (0..Program.alias_limit) |_| {
+        if (p.tag(ref.toIndex() orelse return error.TypeMismatch) != .decl_val) break;
+        const decl = p.decls.get(try p.declName(ref)) orelse return error.MissingMember;
+        try p.checkDecl(decl);
+        if (decl.kind != .@"const" or decl.linkage != .normal) return error.UnsupportedExpression;
+        if (decl.type_body) |body| try s.checkTagOwner(file, ty, try p.scalarBody(body), walk);
+        ref = try p.scalarBody(decl.value_body orelse return error.UnsupportedExpression);
+    } else return error.NameTooDeep;
+    const i = ref.toIndex() orelse return error.TypeMismatch;
+    if (p.tag(i) != .field_ptr_load) return try s.tagMember(file, ty, try literalName(p, ref)) orelse error.MissingMember;
+    const item = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+    try s.checkTagOwner(file, ty, item.lhs, walk);
+    return try s.tagMember(file, ty, p.zir.nullTerminatedString(item.field_name_start)) orelse error.MissingMember;
 }
 
 fn enumLiteral(p: *const Program, ty: *const Enum, ref: Inst.Ref) !i128 {
@@ -14824,7 +14935,10 @@ fn enumLiteral(p: *const Program, ty: *const Enum, ref: Inst.Ref) !i128 {
 fn enumFieldValue(s: *Sema, ty: *const Enum, ref: Inst.Ref, depth: u32) !ir.Ref {
     const p = &s.file.program;
     const tag = p.tag(ref.toIndex() orelse return error.TypeMismatch);
-    if (tag == .decl_literal or tag == .enum_literal) return s.add(try s.constant(try enumLiteral(p, ty, ref), ty.tag));
+    if (tag == .decl_literal or tag == .enum_literal) {
+        const n = try s.tagMember(s.file, ty, try literalName(p, ref)) orelse return error.MissingMember;
+        return s.add(try s.constant(n, ty.tag));
+    }
     const local = try s.infer(ref, depth + 1, null);
     if (local != .enum_value or local.enum_value.ty != ty) return error.TypeMismatch;
     return local.enum_value.ref;
@@ -15675,13 +15789,14 @@ fn storeField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record
 }
 
 fn loadTag(s: *Sema, ptr: ir.Ref, offset: u32, e: *const Enum) !Local {
-    if (e.tag.bits() == 0) return error.UnsupportedEnum;
+    if (e.tag.bits() == 0) return .{ .enum_value = .{ .ty = e, .ref = try s.add(try s.constant(0, e.tag)) } };
     const width = Program.storageWidth(try e.runtimeTag());
     return .{ .enum_value = .{ .ty = e, .ref = try s.add(.{ .width = width, .kind = .{ .load = .{ .ptr = ptr, .offset = offset } } }) } };
 }
 
 fn storeTag(s: *Sema, ptr: ir.Ref, offset: u32, e: *const Enum, operand: Inst.Ref, depth: u32) !void {
     const bits = try s.enumFieldValue(e, operand, depth);
+    if (e.tag.bits() == 0) return;
     _ = try s.add(.{ .width = Program.storageWidth(e.tag), .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = bits } } });
 }
 
@@ -16233,6 +16348,7 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             continue;
         }
         if (field.ty == .scalar and field.ty.scalar.zeroBit()) continue;
+        if (field.ty == .tag and field.ty.tag.ty.bits() == 0) continue;
         const value = switch (default) {
             .float => |x| try s.add(.{ .width = x.width, .kind = .{ .constant = x.bits } }),
             .boolean => |b| try s.coerce(.{ .literal = @intFromBool(b) }, byte),
@@ -17907,6 +18023,10 @@ const PointerLayout = struct {
         }
         const ty = p.typeValue(child);
         if (ty == .layout_int) return payloadLayout(integerLayout(s, ty.layout_int), child != ref);
+        if (ref == .void_type) {
+            field.value = .void_value;
+            return .{ .size = 0, .alignment = 1 };
+        }
         if (child.toIndex() == null) {
             if (child != ref) if (try p.optionalPayload(ref)) |payload| return payload.optionalLayout();
             const scalar = try Program.Scalar.fromRef(child);
@@ -17945,12 +18065,20 @@ const PointerLayout = struct {
             return Program.ErrorSet.layout;
         }
         const def = try s.typeDefinition(file, path, reached);
+        if (def.ref.toIndex()) |idx| if (def.file.program.tag(idx) == .array_type) {
+            var walk: ScalarWalk = .{};
+            const query: LayoutQuery = .{ .sema = s, .file = def.file, .scalar = .{ .walk = &walk, .baseline = def.baseline } };
+            var shapes: LayoutQuery.Shapes = .empty;
+            const info = try query.shape(def.ref, depth + 1, &shapes);
+            try reached.appendSlice(s.arena, walk.reached.items);
+            return info.layout;
+        };
         if (def.extended()) |i| {
             if (def.union_name) |name| return taggedStorage(s, def.file, i, name, field, reached);
             if (def.file.program.data(i).extended.opcode != .enum_decl) return error.UnsupportedSignature;
             const e = try s.fileEnum(def.file, i, def.enum_name);
             field.enumeration = e;
-            if (e.tag.bits() != 0 and e.tag.bits() <= 64 and std.mem.findScalar(u8, def.enum_name.?, ':') == null) {
+            if (e.tag.bits() <= 64 and std.mem.findScalar(u8, def.enum_name.?, ':') == null) {
                 field.value = .{ .tag = .{ .file = def.file.path, .name = def.enum_name.?, .ty = e.tag, .inst = i } };
             }
             return integerLayout(s, e.tag);
@@ -18144,6 +18272,31 @@ const PointerLayout = struct {
         return .{ .ref = ref };
     }
 
+    // Evaluate the selector, not the selected type. A named arm must still
+    // go through storage in the declaring file, including on replay.
+    fn fieldType(q: LayoutQuery, f: aggregate.Field, depth: u32) !Inst.Ref {
+        const p = &q.file.program;
+        const root = f.ty.toIndex() orelse return f.ty;
+        if (p.tag(root) != .block and p.tag(root) != .switch_block) return f.ty;
+        const ctx = q.scalar.?;
+        var ref = try p.scalarBody(f.type_body);
+        var level = depth;
+        while (ref.toIndex()) |idx| : (level += 1) {
+            if (level >= 64) return error.ExpressionTooDeep;
+            ref = switch (p.tag(idx)) {
+                .block => try q.sema.selectedScalar(q.file, idx, ctx.walk, level, ctx.baseline),
+                .switch_block => try p.scalarBody(try p.targetArm(q.sema.files.abi, idx)),
+                .as_node => blk: {
+                    const cast = p.zir.extraData(Inst.As, p.data(idx).pl_node.payload_index).data;
+                    if (cast.dest_type != .type_type) return error.TypeMismatch;
+                    break :blk cast.operand;
+                },
+                else => break,
+            };
+        }
+        return ref;
+    }
+
     fn resolve(s: *Sema, ns: Files.Namespace, depth: u32) !PointerLayout {
         if (depth >= 64) return error.ExpressionTooDeep;
         const file = s.files.by_path.values()[ns.file];
@@ -18159,14 +18312,24 @@ const PointerLayout = struct {
             .@"packed" => return error.UnsupportedDeclaration,
         };
         const count = decl.field_names.len;
-        const raw = try aggregate.fields(&p.zir, ns.container, try s.arena.alloc(aggregate.Field, count));
+        const raw = try s.arena.alloc(aggregate.Field, count);
+        _ = try aggregate.fields(&p.zir, ns.container, raw);
         const fields = try s.arena.alloc(Field, count);
         const layouts = try s.arena.alloc(Layout, count);
         var reached: std.ArrayList(Files.Namespace) = .empty;
         for (raw, fields, layouts) |*f, *field, *layout| {
+            var walk: ScalarWalk = .{ .container = if (ns.container == .main_struct_inst) null else .{ .owner = ns.container, .scope = .file } };
+            const q: LayoutQuery = .{ .sema = s, .file = file, .scalar = .{ .walk = &walk, .baseline = decl.fields_baseline_src_node } };
+            f.ty = try fieldType(q, f.*, depth);
             field.* = .{ .raw = f };
+            const first = f.type_body[0];
             if (f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .field_call) {
                 layout.* = (try factoryRecord(s, s.arena, file, ns.container, f.*, &reached)).layout;
+            } else if (f.type_body.len == 2 and first.toRef() == f.ty and p.tag(first) == .extended and
+                p.data(first).extended.opcode == .union_decl and p.zir.getUnionDecl(first).kind == .@"extern")
+            {
+                var shapes: LayoutQuery.Shapes = .empty;
+                layout.* = (try q.containerShape(first, depth + 1, &shapes)).?.layout;
             } else {
                 if (order == .@"extern") {
                     if (f.type_body.len != 1) return error.UnsupportedDeclaration;
@@ -18177,6 +18340,7 @@ const PointerLayout = struct {
                 // cannot be represented as a record value.
                 if (field.value == .layout_only) field.value = (p.sliceField(f.type_body, f.ty) catch null) orelse .layout_only;
             }
+            try reached.appendSlice(s.arena, walk.reached.items);
             if (f.align_body) |body| {
                 const alignment = (try p.fieldAlignment(ns.container, body, null)).toByteUnits();
                 field.underaligned = alignment < layout.alignment;
@@ -22288,6 +22452,9 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
 const Comparison = union(enum) { scalar: Edge, mask: ir.Ref, lanes: []const ir.Ref };
 
 fn comparisonOperand(s: *Sema, ref: Inst.Ref, peer: Inst.Ref, depth: u32) !Local {
+    if (peer.toIndex()) |i| if (s.file.program.tag(i) == .param or s.file.program.tag(i) == .param_comptime) {
+        if (try s.endianValue(i, ref)) |value| return value;
+    };
     if (ref.toIndex()) |i| if (s.file.program.tag(i) == .load or s.file.program.tag(i) == .as_node) if (s.unionVariable(i)) |v| {
         if (v.error_type) |slot| if (slot.ty.fallible()) {
             const call = try s.savedUnion(i);
@@ -23178,6 +23345,9 @@ fn aggregateLoadType(s: *Sema, local: Local) !?Program.TypeValue {
 
 fn queryOperand(s: *Sema, arg: Inst.Ref) !Local {
     const p = &s.file.program;
+    if (arg.toIndex()) |i| if (p.tag(i) == .decl_val) {
+        if (try s.nominalLocal(arg)) |ty| return ty;
+    };
     if (arg.toIndex()) |i| if (p.tag(i) == .load) {
         const ptr = p.data(i).un_node.operand;
         const owner = if (s.locals.contains(ptr)) s else s.outer orelse s;
@@ -24509,6 +24679,16 @@ fn comptimeEnum(s: *Sema, call: Inst.Index, ty: *const Enum, value: Local) !Prog
     return .{ .enum_arg = ty.fields.keys()[field] };
 }
 
+fn endianValue(s: *Sema, site: Inst.Index, arg: Inst.Ref) !?Local {
+    const operand = try s.platformOperand(arg) orelse return null;
+    if (operand.field != .endian) return null;
+    // Preserve nominal identity even when another enum also has a .little tag.
+    const ty = try s.resolveType(s.file, .init(.{ .import = "std" }, &.{ "lang", "Endian" }), null);
+    if (ty != .enum_type) return error.TypeMismatch;
+    const value = try s.enumValue(site, ty.enum_type, .{ .enum_literal = @tagName(operand.field.endian) });
+    return value;
+}
+
 fn enumArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, depth: u32, expected: ?*const Enum) !Local {
     const p = &s.file.program;
     const i = arg.toIndex() orelse return error.TypeMismatch;
@@ -24523,14 +24703,7 @@ fn enumArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, depth: u32, expected:
             if (try s.findLocal(arg)) |value| return value;
             return s.contextualCall(i, depth, .{ .enum_type = ty });
         },
-        .decl_val, .field_call => {
-            if (try s.platformOperand(arg)) |operand| if (operand.field == .endian) {
-                // Preserve nominal identity even when another enum also has a .little tag.
-                const ty = try s.resolveType(s.file, .init(.{ .import = "std" }, &.{ "lang", "Endian" }), null);
-                if (ty != .enum_type) return error.TypeMismatch;
-                return s.enumValue(call, ty.enum_type, .{ .enum_literal = @tagName(operand.field.endian) });
-            };
-        },
+        .decl_val, .field_call => if (try s.endianValue(call, arg)) |value| return value,
         .decl_literal => {
             const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
             if (field.lhs == call.toRef()) return .{ .enum_literal = p.zir.nullTerminatedString(field.field_name_start) };
@@ -26085,6 +26258,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 break :blk .{ .function = key };
             } else if (Program.Signature.namedComptime(callee, param)) blk: {
                 const expected = try s.namedType(decl.file, param.ty.ref, null);
+                if (expected != .enum_type and callee.tag(param.ty.ref.toIndex().?) == .field_ptr_load) return error.UnsupportedSignature;
                 if (expected != .enum_type) return error.TypeMismatch;
                 if (param.optional and arg == .null_value) break :blk .null_enum;
                 const start = s.values.items.len;
@@ -26816,7 +26990,20 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
         child.folded_return = &returned;
         if (!try child.lowerStatements(statements, info.body, .plain_void, 0)) return error.UnsupportedBody;
         const last = (returned orelse return error.UnsupportedBody).toIndex().?;
-        const operand = p.data(last).un_node.operand;
+        var operand = p.data(last).un_node.operand;
+        if (child.type_result) if (operand.toIndex()) |inst| if (p.tag(inst) == .block) {
+            const cond = try p.conditional(inst);
+            const edge = try child.branch(try p.scalarResult(p.blockBody(inst), cond.condition), 0);
+            if (edge != .known) return error.RuntimeArgument;
+            const arm = if (edge.known) cond.yes else cond.no;
+            if (try p.breakTarget(arm[arm.len - 1]) != inst) return error.UnsupportedBody;
+            operand = try p.scalarBody(arm);
+            if (operand.toIndex()) |cast| if (p.tag(cast) == .as_node) {
+                const as = p.zir.extraData(Inst.As, p.data(cast).pl_node.payload_index).data;
+                if (as.dest_type != .type_type) return error.TypeMismatch;
+                operand = as.operand;
+            };
+        };
         if (kind == .widened_bytes) return .{ .widened_bytes = (try child.widenBytes(operand, 0)).widened_bytes };
         if (child.type_result) if (operand.toIndex()) |inst| {
             if (error_flow.isCall(p.tag(inst))) try child.bindLocal(operand);
@@ -28256,10 +28443,7 @@ fn recordField(s: *Sema, record: RecordValue, f: Program.Record.Field, base: Ins
             .writer = if (record.writable(base)) owner else .none,
             .local_storage = record.borrow == .none or record.local_projection,
         } },
-        .tag => |tag| .{ .enum_value = .{
-            .ty = try s.fieldEnum(record.ty, f.ty),
-            .ref = try s.add(.{ .width = Program.storageWidth(tag.ty), .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } }),
-        } },
+        .tag => try s.loadTag(record.ptr, f.offset, try s.fieldEnum(record.ty, f.ty)),
         .optional => |payload| try s.loadOptional(record.ptr, f.offset, payload),
         .optional_error => |codes| try s.loadOptionalError(record.ptr, f.offset, codes),
         .scalar => |ty| .typed(ty, if (ty.zeroBit()) try s.add(try s.constant(0, Program.zero_bit)) else try s.add(.{ .width = ty.storage(), .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } })),

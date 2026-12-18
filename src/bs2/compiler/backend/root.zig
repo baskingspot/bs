@@ -78,7 +78,7 @@ fn platformField(fields: []const []const u8, abi: ?std.Target.Abi) ?Field {
 }
 
 // Include the deprecated 0.17 spellings (isRISCV, isAARCH64, etc.) too.
-fn predicate(comptime receiver: anytype, method: []const u8) ?bool {
+fn predicate(receiver: anytype, method: []const u8) ?bool {
     const T = @TypeOf(receiver);
     inline for (@typeInfo(T).@"enum".decl_names) |name| {
         if (comptime std.mem.startsWith(u8, name, "is") and @TypeOf(@field(T, name)) == fn (T) callconv(.@"inline") bool) {
@@ -122,6 +122,7 @@ pub const Query = struct {
             const result = switch (operand.field) {
                 .arch => predicate(arch, q.kind.method),
                 .os => predicate(os, q.kind.method),
+                .abi => |value| predicate(value, q.kind.method),
                 .optimize => |mode| if (std.mem.eql(u8, q.kind.method, "runtimeSafety")) mode.runtimeSafety() else null,
                 else => null,
             };
