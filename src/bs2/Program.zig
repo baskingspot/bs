@@ -6249,7 +6249,7 @@ fn parameterScalar(p: *const Program, ref: Inst.Ref) !?Scalar {
     return p.privateScalar(ref);
 }
 
-fn callbackScalar(p: *const Program, ref: Inst.Ref, comptime position: enum { parameter, result }) !Scalar {
+pub fn callbackScalar(p: *const Program, ref: Inst.Ref, comptime position: enum { parameter, result }) !Scalar {
     const private = if (position == .parameter) try p.parameterScalar(ref) else try p.privateScalar(ref);
     const scalar = private orelse try Scalar.fromRef(ref);
     if (scalar == .optional) return error.UnsupportedSignature;

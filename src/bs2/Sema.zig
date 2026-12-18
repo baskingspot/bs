@@ -9120,7 +9120,7 @@ const NamedParams = struct {
 
     fn unsupportedCallback(params: *const NamedParams) bool {
         if (params.union_result != null) return true;
-        for (params.records, params.vectors) |r, v| if (r != null or v != null) return true;
+        for (params.vectors) |v| if (v != null) return true;
         return false;
     }
 
@@ -9884,6 +9884,7 @@ const NamedParams = struct {
                 return .{ .record = record };
             },
             .vector => |v| return .{ .scalar = try sig.vectorLane(index, v) },
+            .parameter_scalar => |ty| return .{ .scalar = ty },
             .integer => |ty| if (ty.bits() <= 64) ty else blk: {
                 params.records[index] = .{ .integer = ty };
                 break :blk usize_type;
@@ -9975,7 +9976,7 @@ const PackedType = struct {
         return slot orelse error.MissingMember;
     }
 };
-pub const NamedType = union(enum) { integer: Int, vector: Program.Vector, slice: pointer.Info, enum_type: *const Enum, union_type: *const UnionType, packed_type: PackedType, record: *const Program.Record, file_record, minimal };
+pub const NamedType = union(enum) { integer: Int, parameter_scalar: Program.Scalar, vector: Program.Vector, slice: pointer.Info, enum_type: *const Enum, union_type: *const UnionType, packed_type: PackedType, record: *const Program.Record, file_record, minimal };
 
 fn sliceAlias(p: *const Program, ref: Inst.Ref) !?pointer.Info {
     const ty = try pointer.decode(&p.zir, ref) orelse return null;
@@ -10127,7 +10128,12 @@ fn resolveType(s: *Sema, owner: *const Files.File, target: names.Path, call: ?*s
     const p = &def.file.program;
     const ty: NamedType = if (def.ref.toIndex() != null and p.tag(def.ref.toIndex().?) == .vector_type)
         .{ .vector = try p.literalVector(def.ref.toIndex().?) }
-    else if (try sliceAlias(p, def.ref)) |info| .{ .slice = info } else .{ .integer = try Program.intType(def.ref) };
+    else if (try sliceAlias(p, def.ref)) |info|
+        .{ .slice = info }
+    else if (Program.intType(def.ref)) |int|
+        .{ .integer = int }
+    else |_|
+        .{ .parameter_scalar = try p.callbackScalar(def.ref, .parameter) };
     // Call replay resolves the signature again. The function body
     // itself depends on the type just like any other scalar read.
     if (call) |namespaces| {
@@ -10240,7 +10246,7 @@ fn typeDefinition(s: *Sema, owner: *const Files.File, target: names.Path, reache
         if (ref.toIndex()) |i| if (file.program.tag(i) == .vector_type or (parent == null and file.program.tag(i) == .array_type)) {
             return .{ .file = file, .ref = try file.program.scalarBody(body), .baseline = decl.src_node };
         };
-        if (body.len == 2 and body[0].toRef() == ref and (file.program.tag(body[0]) == .extended or file.program.tag(body[0]) == .ptr_type)) {
+        if (body.len == 2 and body[0].toRef() == ref and (file.program.tag(body[0]) == .extended or file.program.tag(body[0]) == .ptr_type or file.program.tag(body[0]) == .int_type)) {
             var def: TypeDefinition = .{ .file = file, .ref = ref };
             if (def.extended()) |i| switch (file.program.data(i).extended.opcode) {
                 .enum_decl, .union_decl => |op| {
@@ -15245,10 +15251,11 @@ fn errorIdentity(s: *Sema, value: Local) !ir.Ref {
     };
 }
 
-// Enum and union types are canonical only within this lowering. Keep them beside
+// Nominal types are canonical only within this lowering. Keep them beside
 // the ABI signature, never in a cached record or a replay dependency.
 const CallbackParams = struct {
     signature: *const Program.Signature,
+    records: [Program.max_parameters]?PackedParam = @splat(null),
     enums: [Program.max_parameters]?*const Enum = @splat(null),
     result_enum: ?*const Enum = null,
     unions: [Program.max_parameters]?*NamedParams.UnionArg = @splat(null),
@@ -15256,6 +15263,10 @@ const CallbackParams = struct {
     fn matches(expected: CallbackParams, s: *Sema, actual: CallbackParams, nested: bool) anyerror!bool {
         if (expected.result_enum != actual.result_enum) return false;
         for (expected.enums, actual.enums) |a, b| if (a != b) return false;
+        for (expected.records, actual.records) |a, b| {
+            if (a == null and b == null) continue;
+            if (a == null or b == null or !a.?.same(b.?)) return false;
+        }
         for (expected.unions, actual.unions) |a, b| {
             if (a == null and b == null) continue;
             if (a == null or b == null or a.?.fields != b.?.fields) return false;
@@ -15327,8 +15338,9 @@ fn callbackParams(s: *Sema, proto: *const Program.Signature) !CallbackParams {
             .{ .record = try params.fileRecord(named.ref, .value) orelse return error.UnsupportedSignature }
         else
             try params.resolve(sig, index, named.ref, &sig.passing[index]);
-        if (elem != .record and params.enums[index] == null and params.unions[index] == null) return error.UnsupportedSignature;
+        if ((!proto.passing[index].isSlice() and sig.passing[index] != .value) or sig.vector_lens[index] != 0) return error.UnsupportedSignature;
         if (reached.items.len != 0) try s.visit(reached.items);
+        result.records[index] = params.records[index];
         result.enums[index] = params.enums[index];
         result.unions[index] = params.unions[index];
         sig.setElement(index, elem);
@@ -15633,13 +15645,13 @@ fn bindFunctionAddress(s: *Sema, target: names.Path, scope: CallScope, use: Func
     if (use == .infer) {
         if (bound.decl.linkage != .normal or named.unsupportedCallback() or bound.file.program.inlineBody(bound.decl) != null) return error.UnsupportedSignature;
         if (named.result != null) return error.UnsupportedSignature;
-        for (named.enums, named.unions) |e, u| if (e != null or u != null) return error.UnsupportedSignature;
+        for (named.enums, named.unions, named.records) |e, u, r| if (e != null or u != null or r != null) return error.UnsupportedSignature;
     }
     if (use == .check) {
         const params = try s.callbackParams(use.check);
         if (use.check.codeAlignmentBytes() > info.signature.codeAlignmentBytes()) return error.TypeMismatch;
         if (bound.decl.linkage != .normal or named.unsupportedCallback()) return error.TypeMismatch;
-        if (!try params.matches(s, .{ .signature = &info.signature, .enums = named.enums, .result_enum = named.result, .unions = named.unions }, false)) return error.TypeMismatch;
+        if (!try params.matches(s, .{ .signature = &info.signature, .enums = named.enums, .result_enum = named.result, .unions = named.unions, .records = named.records }, false)) return error.TypeMismatch;
     }
     return .{
         .decl = bound,
@@ -33823,6 +33835,11 @@ fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *Call
     for (0..sig.count) |index| {
         const span = try sig.place(&frame.layout, index);
         var op = args.operand(call, index, 0);
+        if (params.records[index]) |record| {
+            if (op.value != null) return error.UnsupportedSignature;
+            frame.putWord(span, try s.packedArgument(call, op.ref, record, depth + 1), false);
+            continue;
+        }
         if (params.unions[index]) |u| {
             if (op.value != null) return error.UnsupportedSignature;
             const value = try s.unionArgument(call, op.ref, u.fields, depth + 1, false);

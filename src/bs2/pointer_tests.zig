@@ -2943,6 +2943,71 @@ test "indirect writes cannot invalidate a by-value array iteration" {
     try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "for (a" ++ tail, "start"));
 }
 
+test "callback integer aliases match the underlying scalar" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\fn read(n: i32) u8 { return @intCast(50 + n); }
+        \\fn apply(cb: *const fn (Device.Handle) u8) u8 { return cb(-7); }
+        \\export fn start() u8 { return apply(read); }
+    ;
+    const head = "const Device = struct { pub const Handle = ";
+    const source = head ++ "i32; };" ++ body;
+    try tests.checkSource(&s, source, "start", 43);
+    const image = try s.compile(source, "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 43 });
+    inline for (.{ "u32", "i16" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.begin(head ++ ty ++ "; };" ++ body, "start"));
+    }
+}
+
+test "callback packed snapshots and scalar aliases use distinct argument slots" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Wide = packed struct { lo: u64, hi: u8 };
+        \\const Enabled = bool;
+        \\const Weight = f32;
+        \\const Pair = u128;
+        \\const Tail = u7;
+        \\fn read(w: Wide, ok: bool, n: f32, x: u128, tail: Tail) u8 {
+        \\    if (!ok or n != 1.5 or x != 0x10000000000000003 or w.lo != 17) return 0;
+        \\    return w.hi + tail;
+        \\}
+        \\fn apply(cb: *const fn (Wide, Enabled, Weight, Pair, u7) u8) u8 {
+        \\    const w = Wide{ .lo = 17, .hi = 73 };
+        \\    return cb(w, true, 1.5, 0x10000000000000003, 8);
+        \\}
+        \\export fn start() u8 { return apply(read); }
+    ;
+    try tests.checkSource(&s, source, "start", 81);
+    const image = try s.compile(source, "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 81 });
+}
+
+test "callback packed parameters retain their declaration and carrier" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Flags = packed struct { a: bool = true, b: bool = false, c: bool = false, d: bool = false };
+        \\const Alias = Flags;
+        \\const Other = packed struct { a: bool, b: bool, c: bool, d: bool };
+        \\fn read(f: Flags, n: u8) u8 { return if (f.a and f.c and !f.d) n else 0; }
+        \\export fn start() u8 { return apply(read); }
+        \\fn apply(cb: *const fn (
+    ;
+    const source = prefix ++ "Alias, u8) u8) u8 { return cb(.{ .c = true }, 59); }";
+    try tests.checkSource(&s, source, "start", 59);
+    const image = try s.compile(source, "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 59 });
+    inline for (.{ "Other", "u8", "i8" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ ty ++ ", u8) u8) u8 { _ = cb; return 0; }", "start"));
+    }
+}
+
 test "callback binding checks array lengths, elements and both words of u128" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
