@@ -806,6 +806,8 @@ const Local = union(enum) {
     undef_integer: struct { ty: Int, address: ir.Ref },
     undef_error: error_flow.Set,
     undef_union: Program.Result,
+    undef_function: *const FunctionType,
+    undef_callback: FunctionPointerType,
     extern_function: FunctionPointer,
     function_pointer: FunctionPointer,
     optional_callback: FunctionPointer,
@@ -2500,7 +2502,7 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) !Local {
 fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
     if (ref == .undef_bool or ref == .undef_usize or ref == .undef_u1) return error.Uninitialized;
     if (s.locals.get(ref)) |local| {
-        if (local == .undef or local == .undef_integer or local == .undef_error or local == .undef_union) return error.Uninitialized;
+        if (local == .undef or local == .undef_integer or local == .undef_error or local == .undef_union or local == .undef_function or local == .undef_callback) return error.Uninitialized;
         if (local == .comptime_slice) return .{ .sequence = local.comptime_slice.value.* };
         // A borrowed field or recovered parent may outlive a descriptor write.
         if (local == .record and local.record.borrow != .none) if (local.record.writer) |base| {
@@ -7917,7 +7919,7 @@ fn undefinedValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
     var scope: ?*Sema = s;
     while (scope) |frame| : (scope = frame.outer) {
         if (frame.locals.get(ref)) |local| return switch (local) {
-            .undef, .undef_error, .undef_union => local,
+            .undef, .undef_error, .undef_union, .undef_function, .undef_callback => local,
             .undef_integer => |v| .{ .undef = try scalarTypeValue(.{ .integer = v.ty }) },
             else => null,
         };
@@ -7940,7 +7942,15 @@ fn undefinedValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
     if (cast.operand == .undef) {
         if (try s.unionTarget(cast.dest_type)) |target| return .{ .undef_union = target.ty };
         const query: LayoutQuery = .{ .sema = s, .file = s.file };
-        if (try query.singlePointer(cast.dest_type, depth)) |one| return .{ .undef = try query.singlePointerType(one, depth) };
+        if (try query.singlePointer(cast.dest_type, depth)) |one| {
+            if (!one.writable and !one.is_volatile and !one.allow_zero) {
+                if (try p.callbackType(cast.dest_type.toIndex().?, null)) |sig| return .{ .undef_callback = .{ .callback = sig } };
+                if (try s.findLocal(try p.typeOperand(one.child))) |child| if (child == .function_type) {
+                    return .{ .undef_callback = .{ .external = .{ .ty = child.function_type, .alignment = one.alignment } } };
+                };
+            }
+            return .{ .undef = try query.singlePointerType(one, depth) };
+        }
     }
     const source = if (cast.operand == .undef) null else try s.undefinedValue(cast.operand, depth + 1) orelse return null;
     const binding: Local = if (cast.dest_type.toIndex()) |dest| switch (p.tag(dest)) {
@@ -7951,6 +7961,8 @@ fn undefinedValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
         if (source) |from| if (from != .undef_error or !from.undef_error.subsetOf(binding.error_set)) return error.TypeMismatch;
         return .{ .undef_error = binding.error_set };
     }
+    if (source == null and binding == .function_type) return .{ .undef_function = binding.function_type };
+    if (source == null and binding == .function_pointer_type) return .{ .undef_callback = binding.function_pointer_type };
     if (binding != .type_value) return error.TypeMismatch;
     const target = binding.type_value;
     if (source == null and (target.is(.comptime_int_type) or target == .layout_int or target == .pointer or target == .single_pointer)) return .{ .undef = target };
@@ -15153,11 +15165,21 @@ fn callbackArgument(s: *Sema, arg: Inst.Ref, expected: *const Program.Signature,
     if (arg.toIndex()) |i| if (p.tag(i) == .ptr_from_int) return s.addressFromInt(i, expected.codeAlignmentBytes(), depth, false);
     if (PointerCast.read(p, arg)) |cast| {
         const source = try cast.operand(s, depth);
-        if (source != .pointer or source.pointer.ty != byte) return error.UnsupportedExpression;
-        const ptr = source.pointer;
+        const ptr: FieldAddress = switch (source) {
+            .pointer => |ptr| if (ptr.ty == byte) try .fromLocal(source) else return error.UnsupportedExpression,
+            .sequence => |seq| if (seq.array_ptr) .{
+                .ptr = seq.ptr,
+                .elem = seq.elem,
+                .alignment = seq.alignment,
+                .allow_zero = seq.allow_zero,
+                .writable = seq.writer != .none,
+                .local = seq.local_storage,
+            } else return error.TypeMismatch,
+            else => return error.UnsupportedExpression,
+        };
         if (ptr.is_volatile and !cast.flags.volatile_cast) return error.TypeMismatch;
         if (ptr.allow_zero) try s.rejectAddress(.eq, ptr.ptr);
-        if (expected.codeAlignmentBytes() > alignmentBytes(ptr.element(), ptr.field_alignment)) {
+        if (expected.codeAlignmentBytes() > alignmentBytes(ptr.elem, ptr.alignment)) {
             if (!cast.flags.align_cast) return error.TypeMismatch;
             try s.requireAlignment(ptr.ptr, expected.codeAlignmentBytes());
         }
@@ -29995,6 +30017,19 @@ fn extendedPeer(a: ?Inst.Ref, b: Inst.Ref) Inst.Ref {
     return if (a == .f128_type or b == .f128_type) .f128_type else .f80_type;
 }
 
+fn functionOperandType(s: *Sema, arg: Inst.Ref, value: Local) !?Local {
+    return switch (value) {
+        .undef_function => |ty| .{ .function_type = ty },
+        .undef_callback => |ptr| .{ .function_pointer_type = ptr },
+        .function_pointer => |fp| .{ .function_pointer_type = .{ .callback = fp.signature } },
+        .function => |f| if (isAddress(&s.file.program, arg.toIndex().?))
+            .{ .function_pointer_type = .{ .callback = try s.queryCallbackSignature(try s.callbackBinding(f, .infer)) } }
+        else
+            .{ .function_type = try s.functionType(f) },
+        else => null,
+    };
+}
+
 fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter, instance: []const Program.Argument) anyerror!Local {
     if (s.query_depth >= 64) return error.ExpressionTooDeep;
     s.query_depth += 1;
@@ -30198,23 +30233,22 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             return .{ .type_value = .{ .ref = .void_type } };
         }
         if (args.len == 1 and local == .extern_function) return .{ .function_type = try s.callbackPrototype(local.extern_function.signature) };
-        if (index == 0 and local == .function_pointer) {
+        if (index == 0) if (try s.functionOperandType(arg, local)) |first| {
+            var peer = first;
             for (args[1..]) |other| {
-                const v = try s.queryOperand(other);
-                if (v != .function_pointer or !local.function_pointer.signature.eql(v.function_pointer.signature)) return error.UnsupportedSignature;
+                const next = try s.functionOperandType(other, try s.queryOperand(other)) orelse return error.TypeMismatch;
+                if (peer == .function_pointer_type and next == .function_pointer_type) {
+                    if (!try peer.function_pointer_type.same(next.function_pointer_type, s, i)) return error.TypeMismatch;
+                    continue;
+                }
+                const a = if (peer == .function_type) peer.function_type else try peer.function_pointer_type.child(s);
+                const b = if (next == .function_type) next.function_type else try next.function_pointer_type.child(s);
+                if (!try a.same(b.*, s, i)) return error.TypeMismatch;
+                if (next == .function_pointer_type) peer = next;
             }
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
-            return .{ .function_pointer_type = .{ .callback = local.function_pointer.signature } };
-        }
-        if (args.len == 1 and local == .function) {
-            if (isAddress(p, arg.toIndex().?)) {
-                const binding = try s.callbackBinding(local.function, .infer);
-                return .{ .function_pointer_type = .{ .callback = try s.queryCallbackSignature(binding) } };
-            }
-            const ty = try s.functionType(local.function);
-            try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
-            return .{ .function_type = ty };
-        }
+            return peer;
+        };
         const is_type = local == .function_type or local == .function_pointer_type or local == .type_value or local == .error_set or local == .inferred_set or local == .error_union_type or local == .optional_union_type or local == .optional_error_type or local == .nominal_type or local == .enum_type;
         if (index == singletons and nulls == 0) type_peer = is_type;
         if (type_peer != is_type) return error.TypeMismatch;

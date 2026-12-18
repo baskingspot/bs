@@ -236,6 +236,53 @@ test "reified functions reject mismatched or invalid attributes" {
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "&.{.{ .@\"noalias\" = true }}, u8, .{}" ++ suffix, "start"));
 }
 
+test "array addresses survive casts to constant and variable callback pointers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var bytes: [4]u8 = undefined;
+        \\export fn probe() u8 {
+        \\    const f = @as(*align(1) const fn () callconv(.c) void, @ptrCast(&bytes));
+        \\    var g = @as(*align(1) const fn () callconv(.c) void, @ptrCast(&bytes));
+        \\    _ = &g;
+        \\    if (@intFromPtr(f) != @intFromPtr(&bytes)) return 1;
+        \\    if (@intFromPtr(g) != @intFromPtr(&bytes)) return 2;
+        \\    return 42;
+        \\}
+    , "probe", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\var bytes: [4]u8 = undefined;
+        \\export fn probe() usize {
+        \\    const f: *align(4) const fn () void = @ptrCast(&bytes);
+        \\    return @intFromPtr(f);
+        \\}
+    , "probe"));
+}
+
+test "function bodies peer with matching callback pointers in either order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn f() u32 { return 0; }
+        \\export fn probe() u8 {
+        \\    const T = fn () u32;
+        \\    const a: T = undefined;
+        \\    const b: *const T = undefined;
+        \\    if (@TypeOf(a, b) != *const fn () u32) return 1;
+        \\    if (@TypeOf(b, a) != *const fn () u32) return 2;
+        \\    if (@TypeOf(f, &f) != *const fn () u32) return 3;
+        \\    return 42;
+        \\}
+    , "probe", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn probe() u8 {
+        \\    const a: fn () u32 = undefined;
+        \\    const b: *const fn () u16 = undefined;
+        \\    return @intFromBool(@TypeOf(a, b) == *const fn () u16);
+        \\}
+    , "probe"));
+}
+
 test "C callback types retain convention and alignment across erased addresses and generic calls" {
     var s = Session.init(gpa);
     defer s.deinit();
