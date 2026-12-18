@@ -824,6 +824,9 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             .slice, .slice_string, .record_slice => .{ .size = 16, .alignment = 8 },
             .void_value => .{ .size = 0, .alignment = 1 },
         };
+        // A nominal capture has the carrier's layout, not its operations.
+        if (context != null and context.?.nominal != null and f.type_body.len == 2 and
+            generic.captureSlot(p.zir, f.type_body[0]) != null) field.ty = .layout_only;
     }
     if (container.field_align_body_lens != null) for (raw, fields, layouts) |f, *field, *slot| {
         const body = f.align_body orelse continue;
@@ -1802,8 +1805,11 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         try p.recordType(owner orelse .main_struct_inst)
     else
         try p.argumentRecord(try p.declName(ty))) orelse blk: {
-        if (@TypeOf(resolver) == @TypeOf(null) or owner != null or !try p.fileType(ty)) return error.UnsupportedSignature;
-        break :blk try resolver.globalRecord();
+        if (@TypeOf(resolver) == @TypeOf(null) or owner != null) return error.UnsupportedSignature;
+        if (try p.fileType(ty)) break :blk try resolver.globalRecord(.main_struct_inst, null);
+        const name = try p.declName(ty);
+        const container = try p.recordDecl(p.decls.get(name) orelse return error.UnsupportedSignature);
+        break :blk try resolver.globalRecord(container, name);
     };
     if (record.layout.size == 0) return error.UnsupportedSignature;
     // A file container can initialize its singleton from a named constant.
@@ -1832,6 +1838,7 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         if (field.ty == .record) {
             const child = field.ty.record;
             for (child.fields) |member| {
+                if (member.ty == .record and member.ty.record.factory != null) continue;
                 if (child.factory != null and member.ty == .layout_only) continue;
                 if (member.ty == .record_pointer and member.ty.record_pointer.optional) continue;
                 if (member.ty != .scalar or (member.ty.scalar != .integer and member.ty.scalar != .boolean)) return error.UnsupportedSignature;
@@ -2013,7 +2020,7 @@ pub fn arrayType(p: *const Program, ref: Inst.Ref) !Inst.ArrayTypeSentinel {
     return .{ .len = ty.lhs, .elem_type = ty.rhs, .sentinel = .none };
 }
 
-pub fn recordFields(p: *const Program, elem: Element, operand: Inst.Ref, fields: []aggregate.InitField) ![]const aggregate.InitField {
+pub fn recordFields(p: *const Program, elem: Element, operand: Inst.Ref, fields: []aggregate.InitField, default_owner: ?Inst.Index) ![]const aggregate.InitField {
     const value = operand.toIndex() orelse return error.UnsupportedExpression;
     const record: aggregate.StructInit = switch (p.tag(value)) {
         // An anonymous .{} takes its type from this element's result location.
@@ -2022,6 +2029,8 @@ pub fn recordFields(p: *const Program, elem: Element, operand: Inst.Ref, fields:
         else => try aggregate.structInit(&p.zir, value, fields),
     };
     if (record.ty.toIndex()) |ty| {
+        // AstGen uses the containing struct as the result location of a field default.
+        if (ty == default_owner) return record.fields;
         if (p.tag(ty) == .array_init_elem_type or p.tag(ty) == .struct_init_field_type or p.tag(ty) == .declaration) return record.fields;
     }
     if (record.ty != .none and !std.meta.eql(try p.element(record.ty), elem)) return error.TypeMismatch;
@@ -3256,6 +3265,9 @@ fn helperResult(p: *const Program, signature: generic.Signature, resolver: anyty
 }
 
 pub const Factory = struct {
+    pub const Nominal = struct { file: []const u8, inst: Inst.Index };
+    // Layout uses the integer carrier, but constructors still take the declared type.
+    nominal: ?Nominal = null,
     origin: Origin,
     owner: Inst.Index,
     params: []const Inst.Index,

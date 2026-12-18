@@ -536,7 +536,7 @@ const Snapshot = struct {
                         }
                         if (str == .literal) bindings[index].kind.string.literal = slot.value_ptr.bytes[0..str.literal.len];
                     },
-                    .global => |global| try constant_data.globals(a, scratch, &s.files, &s.data, .{ .decl = binding.decl, .global = global }),
+                    .global => |global| try constant_data.globals(a, scratch, &s.files, &s.data, .{ .decl = binding.decl, .global = global, .sema = &sema }),
                     .data => |array| {
                         // Code depends on shape alone. Always link this revision's bytes.
                         const slot = try s.data.getOrPut(a, symbol);

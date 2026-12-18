@@ -1070,6 +1070,79 @@ test "a file singleton follows imported field layout changes" {
     try testing.expectError(error.MissingMember, s.compileFiles(&files, "start"));
 }
 
+test "global record defaults construct captured enum and packed values across files" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const Self = @This();
+        \\const lib = @import("lib.zig");
+        \\lock: lib.Lock = .init,
+        \\event: lib.Event = .init,
+        \\marker: u32 = 42,
+        \\var state: Self = .{};
+        \\export fn start() u32 { return state.marker; }
+    ;
+    const prefix =
+        \\const box = @import("box.zig");
+        \\pub const Lock = extern struct {
+        \\    word: box.Value(State),
+        \\    const State = enum(u32) { free, busy = 19 };
+        \\    pub const init: Lock = .{ .word = .init(
+    ;
+    const middle =
+        \\) };
+        \\};
+        \\pub const Event = struct {
+        \\    pair: box.Value(State),
+        \\    epoch: box.Value(u32),
+        \\    const State = packed struct(u32) { a: u16, b: u16 };
+        \\    pub const init: Event = .{ .pair = .init(
+    ;
+    const suffix = "), .epoch = .init(0x87654321) }; };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = prefix ++ ".free" ++ middle ++ ".{ .a = 0, .b = 0 }" ++ suffix },
+        .{ .path = "box.zig", .bytes =
+        \\pub fn Value(comptime T: type) type {
+        \\    return extern struct {
+        \\        raw: T,
+        \\        const Self = @This();
+        \\        pub fn init(value: T) Self { return .{ .raw = value }; }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    try testing.expectEqualSlices(u8, std.mem.asBytes(&[4]u32{ 0, 0, 0x87654321, 42 }), s.committed.?.data.get("root.zig:state").?.bytes);
+    const pair = ".{ .b = 0xa12b, .a = 0x36f4 }";
+    inline for (.{
+        .{ ".absent", pair, error.MissingMember },
+        .{ "19", pair, error.TypeMismatch },
+        .{ ".busy", "0", error.TypeMismatch },
+        .{ ".busy", ".{ .a = 65536, .b = 0 }", error.OutOfRange },
+        .{ ".busy", ".{ .b = 0 }", error.MissingMember },
+    }) |bad| {
+        files[1].bytes = prefix ++ bad[0] ++ middle ++ bad[1] ++ suffix;
+        try testing.expectError(bad[2], s.beginFiles(&files, "start"));
+    }
+    files[1].bytes = prefix ++ ".busy" ++ middle ++ pair ++ suffix;
+    try tests.checkFiles(&s, &files, "start", 42);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try testing.expectEqualSlices(u8, std.mem.asBytes(&[4]u32{ 19, 0xa12b36f4, 0x87654321, 42 }), s.committed.?.data.get("root.zig:state").?.bytes);
+    files[0].bytes =
+        \\const lib = @import("lib.zig");
+        \\const State = struct {
+        \\    lock: lib.Lock = .{ .word = .init(.free) },
+        \\    event: lib.Event = .{ .pair = .init(.{ .a = 1, .b = 2 }), .epoch = .init(3) },
+        \\    marker: u32 = 42,
+        \\};
+        \\var state: State = .{};
+        \\export fn start() u32 { return state.marker; }
+    ;
+    try tests.checkFiles(&s, &files, "start", 42);
+    try testing.expectEqualSlices(u8, std.mem.asBytes(&[4]u32{ 0, 0x20001, 3, 42 }), s.committed.?.data.get("root.zig:state").?.bytes);
+}
+
 test "global field constructors read scalar arguments in the caller" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -4584,7 +4584,7 @@ const LayoutQuery = struct {
 
     pub fn globalFields(q: LayoutQuery, record: *const Program.Record, value: Inst.Ref) ![]aggregate.InitField {
         const fields = try q.sema.evaluation.symbols.alloc(aggregate.InitField, record.fields.len);
-        const items = try q.file.program.recordFields(.{ .record = record }, value, fields);
+        const items = try q.file.program.recordFields(.{ .record = record }, value, fields, null);
         return fields[0..items.len];
     }
 
@@ -4619,7 +4619,7 @@ const LayoutQuery = struct {
     pub fn globalTags(q: LayoutQuery, record: *const Program.Record, value: Inst.Ref, count: usize) ![]const u64 {
         const s = q.sema;
         const p = &q.file.program;
-        const items = try p.recordFields(.{ .record = record }, value, try s.arena.alloc(aggregate.InitField, record.fields.len));
+        const items = try p.recordFields(.{ .record = record }, value, try s.arena.alloc(aggregate.InitField, record.fields.len), null);
         const tags = try s.evaluation.symbols.alloc(u64, count);
         var index: usize = 0;
         for (record.fields) |field| {
@@ -4637,26 +4637,20 @@ const LayoutQuery = struct {
         return tags;
     }
 
-    pub fn globalRecord(q: LayoutQuery) !*const Program.Record {
+    pub fn globalRecord(q: LayoutQuery, container: Inst.Index, name: ?[]const u8) !*const Program.Record {
         const p = &q.file.program;
-        if (p.zir.getStructDecl(.main_struct_inst).field_align_body_lens != null) return error.UnsupportedSignature;
-        if (try selectedFields(p, .main_struct_inst)) {
+        if (p.zir.getStructDecl(container).field_align_body_lens != null) return error.UnsupportedSignature;
+        if (name != null or try selectedFields(p, container)) {
             const s = q.sema;
-            const ns: Files.Namespace = .{ .file = s.files.by_path.getIndex(q.file.path).?, .container = .main_struct_inst, .name = null };
+            const ns: Files.Namespace = .{ .file = s.files.by_path.getIndex(q.file.path).?, .container = container, .name = name };
             const layout = try PointerLayout.resolve(s, ns, 0);
             try q.scalar.?.walk.reached.appendSlice(s.arena, layout.reached);
             return layout.materialize(s, ns, .global);
         }
-        var params: NamedParams = .{ .sema = q.sema, .file = q.file, .enclosing = null, .call = &q.scalar.?.walk.reached };
+        var params: NamedParams = .{ .sema = q.sema, .file = q.file, .enclosing = null, .call = &q.scalar.?.walk.reached, .global_fields = true };
         // A frozen address outlives the evaluator. Keep its layout in the
         // revision, with children owned by their defining files.
-        const record = try p.makeRecord(q.sema.evaluation.symbols, "", .main_struct_inst, null, &params) orelse return error.UnsupportedSignature;
-        for (record.fields) |field| if (field.ty == .record) {
-            const child = field.ty.record;
-            const file = q.sema.files.by_path.get(child.file).?;
-            if (try file.program.recordType(child.inst) != child and child.kind != .@"extern") return error.UnsupportedSignature;
-        };
-        return record;
+        return try p.makeRecord(q.sema.evaluation.symbols, "", container, null, &params) orelse error.UnsupportedSignature;
     }
 
     fn memberQuery(q: LayoutQuery, i: Inst.Index, depth: u32) anyerror!FieldResult {
@@ -7756,6 +7750,7 @@ const NamedParams = struct {
     sema: *Sema,
     file: *const Files.File,
     enclosing: ?Files.Decl.Enclosing,
+    global_fields: bool = false,
     call: ?*std.ArrayList(Files.Namespace) = null,
     inline_namespace: ?usize = null,
     vectors: [Program.max_parameters]?ir.Width = @splat(null),
@@ -7856,6 +7851,11 @@ const NamedParams = struct {
         const p = &s.files.by_path.values()[ns.file].program;
         const record = try p.recordType(ns.container) orelse blk: {
             if (role == .value) {
+                if (params.global_fields) {
+                    const layout = try PointerLayout.resolve(s, ns, 0);
+                    try reached.appendSlice(s.arena, layout.reached);
+                    break :blk try layout.materialize(s, ns, .global);
+                }
                 if (try PointerLayout.valueRecord(s, ns, &reached)) |value| break :blk value;
                 return if (ns.container == .main_struct_inst) error.UnsupportedSignature else null;
             }
@@ -7952,9 +7952,7 @@ const NamedParams = struct {
 
     pub fn factoryRecord(params: *NamedParams, arena: Allocator, field: aggregate.Field) anyerror!*const Program.Record {
         const record = try PointerLayout.factoryRecord(params.sema, arena, params.file, .main_struct_inst, field, params.call orelse return error.UnsupportedSignature);
-        // PointerLayout can erase an enum or packed argument to its backing
-        // integer. Only a primitive type itself can use that integer as a value.
-        if (record.factory.?.args[0].type_arg != .single_pointer) {
+        if (record.factory.?.nominal == null and record.factory.?.args[0].type_arg != .single_pointer) {
             const call = try names.setCall(&params.file.program.zir, field.ty.toIndex().?);
             if (call.argument.len != 1) return error.UnsupportedSignature;
         }
@@ -16512,6 +16510,19 @@ fn packedFields(s: *Sema, def: TypeDefinition, decl: anytype, walk: *ScalarWalk,
     return .{ .def = def, .carrier = try Int.init(.unsigned, int.bits()), .backing = int, .fields = members, .overlay = overlay, .baseline = decl.fields_baseline_src_node };
 }
 
+pub fn constructorBits(s: *Sema, file: *const Files.File, ty: Program.Factory.Nominal, arg: Inst.Ref) anyerror!u64 {
+    const owner = s.files.by_path.get(ty.file).?;
+    if (owner.program.data(ty.inst).extended.opcode == .enum_decl) {
+        const e = try s.fileEnum(owner, ty.inst, null);
+        return (try s.constant(try enumLiteral(&file.program, e, arg), e.tag)).kind.constant;
+    }
+    var walk: ScalarWalk = .{};
+    const record = try s.packedLayout(.{ .file = owner, .ref = ty.inst.toRef() }, &walk, 0);
+    const literal = try s.readStruct(&file.program, arg.toIndex() orelse return error.TypeMismatch);
+    const value = try s.packedRecord(record, .{ .file = file, .fields = literal.fields, .baseline = record.baseline }, &walk, 0);
+    return value.raw;
+}
+
 fn packedRecord(s: *Sema, record: PackedType, input: PackedInit, walk: *ScalarWalk, depth: u32) !PackedValue {
     if (depth >= 64) return error.ExpressionTooDeep;
     if (record.carrier.bits() > 64 and input.slots == null and input.words == null) return error.UnsupportedDeclaration;
@@ -16624,7 +16635,7 @@ fn initRecordElement(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.
     const initial = if (p.tag(i) == .validate_ptr_struct_init)
         try (stores orelse return error.UnsupportedBody).record(&p.zir, i, fields)
     else
-        try p.recordFields(.{ .record = record }, operand, fields);
+        try p.recordFields(.{ .record = record }, operand, fields, null);
     return s.initRecord(ptr, offset, record, initial, stores, depth);
 }
 
@@ -19378,8 +19389,8 @@ const PointerLayout = struct {
         return error.ExpressionTooDeep;
     }
 
-    // Only the carrier crosses files here. Never expose a lexical type as
-    // an integer field or interpret a caller instruction in the factory.
+    // Layout needs the carrier. Preserve the declaration separately so the
+    // initializer never interprets a caller instruction in the factory.
     fn factoryRecord(s: *Sema, arena: Allocator, file: *const Files.File, owner: Inst.Index, field: aggregate.Field, reached: *std.ArrayList(Files.Namespace)) !*const Program.Record {
         const p = &file.program;
         const i = field.ty.toIndex().?;
@@ -19397,10 +19408,12 @@ const PointerLayout = struct {
         const sig = try callee.genericSignature(callee.decls.values()[target.index], &params, null, null, &site) orelse return error.UnsupportedSignature;
         if (sig.params.len != 1 or !sig.params[0].is_comptime or !sig.params[0].isTypeArgument()) return error.UnsupportedSignature;
 
-        const arg = try factoryArgument(s, file, scope, i, call.argument, reached);
+        var nominal: ?Program.Factory.Nominal = null;
+        const arg = try factoryArgument(s, file, scope, i, call.argument, reached, &nominal);
         const args = try arena.dupe(Program.Argument, &.{.{ .type_arg = arg }});
         const factory = try arena.create(Program.Factory);
         factory.* = try callee.returnedStruct(target.index, args) orelse return error.UnsupportedSignature;
+        factory.nominal = nominal;
         const decl = callee.zir.getStructDecl(factory.owner);
         if (decl.layout != .@"extern") return error.UnsupportedSignature;
         for (decl.decls) |member| {
@@ -19412,7 +19425,7 @@ const PointerLayout = struct {
         return record;
     }
 
-    fn factoryArgument(s: *Sema, file: *const Files.File, scope: ?names.Container, i: Inst.Index, body: []const Inst.Index, reached: *std.ArrayList(Files.Namespace)) !Program.TypeValue {
+    fn factoryArgument(s: *Sema, file: *const Files.File, scope: ?names.Container, i: Inst.Index, body: []const Inst.Index, reached: *std.ArrayList(Files.Namespace), nominal: *?Program.Factory.Nominal) !Program.TypeValue {
         const p = &file.program;
         var origin: Files.Origin = .empty;
         var ref = try Program.generic.operand(p.zir, i, body[body.len - 1]);
@@ -19440,6 +19453,7 @@ const PointerLayout = struct {
             if (ref.toIndex()) |idx| {
                 const source = &actual.file.program;
                 if (source.tag(idx) != .extended) return error.UnsupportedSignature;
+                nominal.* = .{ .file = actual.file.path, .inst = idx };
                 switch (source.data(idx).extended.opcode) {
                     .enum_decl => {
                         _ = try s.fileEnum(actual.file, idx, null);
