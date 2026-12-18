@@ -584,6 +584,26 @@ test "extern prototypes bind calls without demanding a body" {
     try testing.expect(std.mem.find(u8, obj, "\x00mix\x00") != null);
 }
 
+test "translated integer typedef edits replay the resolved extern signature" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const caller = "export fn wrap() u16 { return @import(\"api.zig\").add(201); }";
+    const api = "pub const Value = Raw; pub extern fn add(x: Value) Value;";
+    inline for (.{ "u8", "c_ushort", "Value", "c_ushort", "u8" }, [_]?usize{ 0, 0, null, 1, 0 }) |ty, reused| {
+        _ = try s.request("root.zig", null);
+        try testing.expectEqualStrings("api.zig", (try s.supply(caller)).?);
+        const result = s.supply("pub const Raw = " ++ ty ++ ";" ++ api);
+        if (reused == null) {
+            try testing.expectError(error.UnsupportedSignature, result);
+        } else {
+            try testing.expectEqual(null, try result);
+            try s.generate();
+            gpa.free(try s.finish());
+            try testing.expectEqual(reused, s.committed.?.reused);
+        }
+    }
+}
+
 test "unused declarations keep their names and visibility across demand and replay" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);

@@ -301,17 +301,28 @@ pub fn build(b: *std.Build) void {
             bad.expectStdErrMatch("type 'u8' cannot represent integer value '256'");
             build_test.dependOn(&bad.step);
         }
-        _ = project.add("caller.zig", "extern fn offset() u8; export fn main() u8 { return @import(\"api\").base() + offset(); }");
-        _ = project.add("api.h", "unsigned char base(void);\n");
+        _ = project.add("caller.zig",
+            \\extern fn offset() u8;
+            \\export fn main() u8 {
+            \\    var x: u8 = 1;
+            \\    const seen = @import("api").base(offset(), &x, &x);
+            \\    return if (x == 3) seen else 0;
+            \\}
+        );
+        _ = project.add("api.h", "typedef unsigned char Byte; Byte base(Byte delta, const Byte *src, Byte *dst);\n");
         _ = project.add("delta.h", "#define BASE 31\n");
         _ = project.add("include/base.h", "#error expected the object's header first\n");
         _ = project.add("base.c",
+            \\#include "api.h"
             \\#include <base.h>
             \\#if !defined(FIRST) || defined(SECOND) || EXTRA != 7
             \\#error wrong flags for base.c
             \\#endif
             \\unsigned char adjust(void);
-            \\unsigned char base(void) { return BASE + EXTRA + adjust(); }
+            \\Byte base(Byte delta, const Byte *src, Byte *dst) {
+            \\    *dst = delta;
+            \\    return BASE + EXTRA + adjust() + *src;
+            \\}
         );
         _ = project.add("adjust.c",
             \\#if defined(FIRST) || EXTRA != 9

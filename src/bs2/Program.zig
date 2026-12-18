@@ -1177,6 +1177,26 @@ pub fn function(p: *const Program, decl: Decl, instance: []const Argument) !Func
     return p.resolveFunction(decl, instance, null, null);
 }
 
+// translate-c emits each typedef as a file-local const. Follow only bare
+// aliases, on both first analysis and replay, so the signature owns no ZIR.
+fn externType(p: *const Program, operand: Inst.Ref) !Inst.Ref {
+    var ref = operand;
+    var remaining = p.decls.count();
+    while (ref.toIndex()) |i| {
+        if (p.tag(i) != .decl_val) break;
+        if (remaining == 0) return error.UnsupportedSignature;
+        remaining -= 1;
+        const decl = p.decls.get(try p.declName(ref)) orelse return error.UnsupportedSignature;
+        try p.checkDecl(decl);
+        if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.UnsupportedSignature;
+        const body = decl.value_body orelse return error.UnsupportedSignature;
+        ref = try p.result(body);
+        if (body.len != 1 and !(body.len == 2 and ref == body[0].toRef())) return error.UnsupportedSignature;
+    }
+    if (ref != operand) _ = try intType(ref);
+    return ref;
+}
+
 pub fn resolveFunction(p: *const Program, decl: Decl, instance: []const Argument, expansion: ?Zir.FnInfo, resolver: anytype) !Function {
     const external = decl.linkage == .@"extern";
     var noalias_bits: u32 = 0;
@@ -1257,7 +1277,7 @@ fn functionResult(p: *const Program, decl: Decl, info: Zir.FnInfo) !Result {
         break :blk try Result.errorScalar(try p.typeValue(ty.payload).scalar(), set);
     } else switch (info.ret_ty_ref) {
         .void_type => .plain_void,
-        else => .{ .scalar = try Scalar.fromRef(info.ret_ty_ref) },
+        else => |ref| .{ .scalar = try Scalar.fromRef(if (decl.linkage == .@"extern") try p.externType(ref) else ref) },
     };
 }
 
@@ -1284,11 +1304,12 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
             continue;
         }
         var passing: pointer.Passing = .value;
-        if (try pointer.decode(&p.zir, ref)) |ptr| {
+        if (try pointer.decodeParameter(&p.zir, ref, external)) |ptr| {
             passing = ptr.passing;
             if (passing.isSlice()) slots += 1;
             ref = ptr.elem;
         }
+        if (external) ref = try p.externType(ref);
         slots += 1;
         if (slots > ir.max_arguments) return error.UnsupportedSignature;
         const elem: Element = if (passing == .read_only or passing == .writable or passing == .mutable_slice)

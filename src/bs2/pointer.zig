@@ -43,6 +43,10 @@ pub const Pointer = struct {
 pub const Type = struct { passing: Passing, elem: Inst.Ref };
 
 pub fn decode(zir: *const Zir, ref: Inst.Ref) !?Type {
+    return decodeParameter(zir, ref, false);
+}
+
+pub fn decodeParameter(zir: *const Zir, ref: Inst.Ref, external: bool) !?Type {
     if (ref == .slice_const_u8_type) return .{ .passing = .slice, .elem = .u8_type };
     if (ref == .manyptr_const_u8_type) return .{ .passing = .many, .elem = .u8_type };
     if (ref == .manyptr_u8_type) return .{ .passing = .mutable_many, .elem = .u8_type };
@@ -52,11 +56,13 @@ pub fn decode(zir: *const Zir, ref: Inst.Ref) !?Type {
     var flags = ptr.flags;
     flags.is_mutable = false;
     if (@as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
+    // An extern call can pass a single borrow to a C pointer parameter.
+    // This does not introduce nullable or indexable pointers in Zig bodies.
+    if (ptr.size == .c and !external) return error.UnsupportedSignature;
     const passing: Passing = switch (ptr.size) {
-        .one => if (ptr.flags.is_mutable) .writable else .read_only,
+        .one, .c => if (ptr.flags.is_mutable) .writable else .read_only,
         .many => if (ptr.flags.is_mutable) .mutable_many else .many,
         .slice => if (ptr.flags.is_mutable) .mutable_slice else .slice,
-        else => return error.UnsupportedSignature,
     };
     return .{ .passing = passing, .elem = zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type };
 }

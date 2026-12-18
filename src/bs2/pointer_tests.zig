@@ -362,6 +362,36 @@ test "extern calls borrow the same live object in a register and a stack slot" {
     try testing.expectEqual(42, (try machine.step()).done);
 }
 
+test "translated C pointer edits recheck the borrowed typedef and const access" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const caller =
+        \\export fn wrap(src: *const u8, dst: *u8) u8 {
+        \\    @import("api.zig").copy(src, dst);
+        \\    return dst.*;
+        \\}
+    ;
+    const api = "pub const Byte = Raw; pub extern fn copy(src: [*c]const Byte, dst: [*c]Byte) void;";
+    for ([_]struct { [:0]const u8, ?usize }{
+        .{ "pub const Raw = u8;" ++ api, 0 },
+        .{ "pub const Raw = i8;" ++ api, null },
+        .{ "pub const Byte = u8; pub extern fn copy(src: [*c]Byte, dst: [*c]Byte) void;", null },
+        .{ "pub const Byte = u8; pub extern fn copy(src: [*c]const Byte, dst: [*c]Byte) void;", 1 },
+    }) |case| {
+        const header, const reused = case;
+        _ = try s.request("root.zig", null);
+        try testing.expectEqualStrings("api.zig", (try s.supply(caller)).?);
+        if (reused == null) {
+            try testing.expectError(error.TypeMismatch, s.supply(header));
+        } else {
+            try testing.expectEqual(null, try s.supply(header));
+            try s.generate();
+            testing.allocator.free(try s.finish());
+            try testing.expectEqual(reused, s.committed.?.reused);
+        }
+    }
+}
+
 test "extern signature edits recheck pointer access and identity at equal ABI width" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -383,7 +413,7 @@ test "C signatures reject pointer results, non-integer borrows and aggregate con
     defer s.deinit();
     const start = "export fn start() u8 { return 0; }";
     const record = "const R = extern struct { x: u8 };";
-    inline for (.{ "[]const u8", "R", "*R", "*bool", "**u8", "[*]u8", "*volatile u8", "*allowzero u8", "*align(1) u32" }) |ty| {
+    inline for (.{ "[]const u8", "R", "*R", "*bool", "**u8", "[*]u8", "[*c]volatile u8", "[*c]R", "*volatile u8", "*allowzero u8", "*align(1) u32" }) |ty| {
         try testing.expectError(error.UnsupportedSignature, s.begin(record ++ "export fn f(_: " ++ ty ++ ") u8 { return 0; }" ++ start, "start"));
         try testing.expectError(error.UnsupportedSignature, s.begin(record ++ "extern fn f(" ++ ty ++ ") u8; export fn start() u8 { return f(); }", "start"));
     }
