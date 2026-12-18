@@ -2354,6 +2354,37 @@ test "fallible slice calls evaluate once and keep the caller's mutable borrow" {
     try tests.checkSource(&s, source, "main", 702);
 }
 
+test "fields of catch results evaluate the receiver once and keep the selected slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn read(xs: []u8, n: *u8, ok: bool) error{Bad}![]u8 {
+        \\    n.* += 1;
+        \\    if (!ok) return error.Bad;
+        \\    return xs;
+        \\}
+        \\fn size(xs: []u8, n: *u8, ok: bool) usize {
+        \\    return (read(xs, n, ok) catch return 7).len;
+        \\}
+        \\fn choose(xs: []u8, n: *u8, ok: bool, fallback: []u8) usize {
+        \\    return (read(xs, n, ok) catch fallback).len;
+        \\}
+        \\export fn main() usize {
+        \\    var xs = [_]u8{1, 2, 3};
+        \\    var n: u8 = 0;
+        \\    const ptr = (read(&xs, &n, true) catch unreachable).ptr;
+        \\    ptr[1] = 42;
+        \\    if (size(&xs, &n, true) != 3) return 1;
+        \\    if (size(&xs, &n, false) != 7) return 2;
+        \\    if (choose(&xs, &n, false, xs[2..]) != 1) return 3;
+        \\    if (choose(&xs, &n, true, xs[2..]) != 3) return 4;
+        \\    if (n != 5) return 5;
+        \\    return xs[1];
+        \\}
+    ;
+    try tests.checkSource(&s, source, "main", 42);
+}
+
 test "generic fallible slices preserve caller storage and replay private error sets" {
     var s = Session.init(gpa);
     defer s.deinit();

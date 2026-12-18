@@ -392,6 +392,16 @@ pub fn isCall(tag: Inst.Tag) bool {
 
 pub const TryCall = struct { call: Inst.Index, stored: bool, defers: []const Inst.Index };
 
+// Field receivers request a reference. AstGen wraps the error union in
+// a ref, but the call or saved value still owns the result storage.
+fn unionOperand(zir: Zir, ref: Inst.Ref, by_ref: bool) ?Inst.Index {
+    const i = ref.toIndex() orelse return null;
+    if (!by_ref) return i;
+    const inst = zir.instructions.get(@backingInt(i));
+    if (inst.tag != .ref) return null;
+    return inst.data.un_tok.operand.toIndex();
+}
+
 /// Pass the `try` syntax node and its ZIR result (the operand of
 /// ensure_result_used for a statement or dbg_var_val for a const binding).
 pub fn tryOperand(tree: Ast, zir: Zir, node: Ast.Node.Index, i: Inst.Index) error{UnsupportedBody}!TryCall {
@@ -401,13 +411,8 @@ pub fn tryOperand(tree: Ast, zir: Zir, node: Ast.Node.Index, i: Inst.Index) erro
     const inst = zir.instructions.get(@backingInt(i));
     if (inst.tag != .@"try" and inst.tag != .try_ptr) return error.UnsupportedBody;
     const unwrap = zir.extraData(Inst.Try, inst.data.pl_node.payload_index);
-    const operand = unwrap.data.operand.toIndex() orelse return error.UnsupportedBody;
+    const call = unionOperand(zir, unwrap.data.operand, inst.tag == .try_ptr) orelse return error.UnsupportedBody;
     const tags = zir.instructions.items(.tag);
-    const call = if (inst.tag == .try_ptr) blk: {
-        const ref = zir.instructions.get(@backingInt(operand));
-        if (ref.tag != .ref) return error.UnsupportedBody;
-        break :blk ref.data.un_tok.operand.toIndex() orelse return error.UnsupportedBody;
-    } else operand;
     if (!stored and !isCall(tags[@backingInt(call)])) return error.UnsupportedBody;
 
     if (unwrap.data.body_len < 3) return error.UnsupportedBody;
@@ -427,17 +432,19 @@ pub fn tryOperand(tree: Ast, zir: Zir, node: Ast.Node.Index, i: Inst.Index) erro
 pub fn catchOperand(tree: Ast, zir: Zir, baseline: Ast.Node.Index, condition: Inst.Ref, yes: []const Inst.Index) error{UnsupportedExpression}!?struct { operand: Inst.Index, stored: bool, payload: Inst.Ref, traps: bool, capture: bool } {
     const i = condition.toIndex() orelse return null;
     const test_inst = zir.instructions.get(@backingInt(i));
-    if (test_inst.tag != .is_non_err) return null;
+    const by_ref = test_inst.tag == .is_non_err_ptr;
+    if (!by_ref and test_inst.tag != .is_non_err) return null;
     const test_data = test_inst.data.un_node;
     const node = test_data.src_node.toAbsolute(baseline);
     if (tree.nodeTag(node) != .@"catch") return error.UnsupportedExpression;
-    const operand = test_data.operand.toIndex() orelse return error.UnsupportedExpression;
+    const operand = unionOperand(zir, test_data.operand, by_ref) orelse return error.UnsupportedExpression;
     const tag = zir.instructions.items(.tag)[@backingInt(operand)];
     const lhs = tree.nodeData(node).node_and_node[0];
     const stored = tree.nodeTag(lhs) == .identifier;
     if (!stored and (!isCall(tag) or !callSyntax(tree, lhs))) return error.UnsupportedExpression;
     const payload = zir.instructions.get(@backingInt(yes[0]));
-    if (payload.tag != .err_union_payload_unsafe or payload.data.un_node.operand != test_data.operand) return error.UnsupportedExpression;
+    const payload_tag: Inst.Tag = if (by_ref) .err_union_payload_unsafe_ptr else .err_union_payload_unsafe;
+    if (payload.tag != payload_tag or payload.data.un_node.operand != test_data.operand) return error.UnsupportedExpression;
     return .{
         .operand = operand,
         .stored = stored,

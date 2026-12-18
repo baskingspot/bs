@@ -10683,7 +10683,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             if (local != .sequence or !local.sequence.array_ptr) return null;
             break :blk local;
         },
-        .abs, .array_cat, .array_init_anon, .as_node, .optional_payload_safe, .optional_payload_unsafe, .optional_payload_safe_ptr => try s.infer(base, depth + 1, null),
+        .abs, .array_cat, .array_init_anon, .as_node, .block, .optional_payload_safe, .optional_payload_unsafe, .optional_payload_safe_ptr => try s.infer(base, depth + 1, null),
         .struct_init, .struct_init_ref => blk: {
             const n = p.zir.extraData(Inst.StructInit, p.data(inst).pl_node.payload_index).data.fields_len;
             const literal = try aggregate.structInitOrRef(&p.zir, inst, try s.arena.alloc(aggregate.InitField, n));
@@ -16054,6 +16054,17 @@ const ValueBranch = struct {
     fn bindSuccess(split: ValueBranch, s: *Sema) !void {
         if (split.edge == .known and !split.edge.known) return;
         if (split.payload) |payload| try s.bindPayload(payload.ref, payload.call);
+    }
+
+    fn fallback(split: ValueBranch, p: *const Program, body: []const Inst.Index) !Inst.Ref {
+        const ref = try p.result(body);
+        const payload = split.payload orelse return ref;
+        // bindSuccess supplies the ordinary payload value. Remove the matching
+        // receiver reference from the fallback before resolving peer types.
+        if (p.tag(payload.ref.toIndex().?) != .err_union_payload_unsafe_ptr) return ref;
+        const i = ref.toIndex() orelse return error.UnsupportedExpression;
+        if (p.tag(i) != .ref) return error.UnsupportedExpression;
+        return p.data(i).un_tok.operand;
     }
 };
 
@@ -26114,12 +26125,15 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
     const cond = try p.conditional(i);
     if (cond.condition.toIndex()) |test_inst| if (p.tag(test_inst) == .is_non_err_ptr and fallbackTag(p.tree, node) == .unreachable_literal) {
         const operand = p.data(test_inst).un_node.operand;
-        if (p.tag(cond.yes[0]) != .err_union_payload_unsafe_ptr or p.data(cond.yes[0]).un_node.operand != operand or try p.result(cond.yes) != cond.yes[0].toRef()) return error.UnsupportedExpression;
         const stored = operand.toIndex() orelse return error.UnsupportedExpression;
-        if (s.knownSuccess(stored)) |payload| return payload;
-        const call = try s.savedUnion(stored);
-        try s.trapOnError(call);
-        return payloadPointer(call, p.tag(stored) == .alloc_mut);
+        // A mutable slot supplies an actual payload address. The ref AstGen
+        // inserts for a field receiver still needs the ordinary value branch.
+        if (p.tag(stored) == .alloc_mut) {
+            if (p.tag(cond.yes[0]) != .err_union_payload_unsafe_ptr or p.data(cond.yes[0]).un_node.operand != operand or try p.result(cond.yes) != cond.yes[0].toRef()) return error.UnsupportedExpression;
+            const call = try s.savedUnion(stored);
+            try s.trapOnError(call);
+            return payloadPointer(call, true);
+        }
     };
     const value_branch = try s.valueBranch(i, cond.condition, cond.yes, depth);
     const edge = value_branch.edge;
@@ -26134,7 +26148,7 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
             if (flow.yes == .exit) try s.valueExit(i, node, edge, cond.yes, true, depth);
             if (flow.no == .exit) try s.valueExit(i, node, edge, cond.no, false, depth);
             if (arm == .yes) try value_branch.bindSuccess(s);
-            const selected = try p.result(if (arm == .yes) cond.yes else cond.no);
+            const selected = if (arm == .yes) try p.result(cond.yes) else try value_branch.fallback(p, cond.no);
             if (edge == .known) {
                 if (namespace.structIndex(&p.zir, selected)) |owner| {
                     try s.checkLocal(owner);
@@ -26146,7 +26160,7 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
         },
         .join => try value_branch.bindSuccess(s),
     }
-    return s.joinValues(i, edge.runtime, try p.result(cond.yes), try p.result(cond.no), depth, arg_type, slice);
+    return s.joinValues(i, edge.runtime, try p.result(cond.yes), try value_branch.fallback(p, cond.no), depth, arg_type, slice);
 }
 
 fn joinValues(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: Inst.Ref, else_value: Inst.Ref, depth: u32, arg_type: ?Program.Scalar, slice: ?Program.Result.Slice) anyerror!Local {
