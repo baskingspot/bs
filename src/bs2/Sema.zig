@@ -5806,6 +5806,8 @@ const LayoutQuery = struct {
             if (p.tag(i) == .decl_val and q.scalar == null) if (q.sema.caller.context(q.sema.symbols)) |c| {
                 if (try c.factory.memberType(p, try p.declName(ref))) |ty| return p.element(ty);
             };
+            if (p.tag(i) == .decl_val and q.scalar == null and q.file == q.sema.file)
+                return q.sema.recordElement(ref);
         }
         return p.element(ref);
     }

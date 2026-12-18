@@ -25,6 +25,27 @@ test "calls through a local alias of a nested imported namespace" {
     try helpers.checkFiles(&s, &.{ root, lib, api }, "main", 42);
 }
 
+test "local arrays follow imported record aliases across stride edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const os = @import("os.zig");
+        \\const Entry = os.Entry;
+        \\export fn main() u8 {
+        \\    var a: [3]Entry = undefined;
+        \\    a[2].events = 7;
+        \\    return @intCast(@intFromPtr(&a[2]) - @intFromPtr(&a[0]) + a[2].events);
+        \\}
+    };
+    const small: Session.Source = .{ .path = "os.zig", .bytes = "pub const Entry = extern struct { fd: i32, events: u16 };" };
+    const large: Session.Source = .{ .path = "os.zig", .bytes = "pub const Entry = extern struct { fd: i64, events: u16 };" };
+    try helpers.checkFiles(&s, &.{ root, small }, "main", 23);
+    try helpers.checkFiles(&s, &.{ root, large }, "main", 39);
+    try testing.expectEqual(0, s.committed.?.reused);
+    try helpers.checkFiles(&s, &.{ root, large }, "main", 39);
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
 test "ZON floating fields and lanes round integers beyond the literal carrier" {
     var s = Session.init(gpa);
     defer s.deinit();
