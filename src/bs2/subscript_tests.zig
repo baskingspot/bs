@@ -692,6 +692,65 @@ test "returned mutable views alias their source and cannot restore write access"
     try testing.expectError(error.TypeMismatch, s.begin("fn tail(comptime T: type, x: []const T) []T { return x[1..]; }" ++ main, "main"));
 }
 
+test "conditional slices carry both words across aliases and execute only the selected call once" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Bytes = []const u8;
+        \\var trace: u16 = 0;
+        \\fn cond(x: bool) bool { trace = trace * 10 + 1; return x; }
+        \\fn mark(n: u8, bytes: Bytes) Bytes { trace = trace * 10 + n; return bytes; }
+        \\fn pick(x: bool) usize {
+        \\    const selected: Bytes = if (cond(x)) mark(2, "A") else mark(3, "xyz");
+        \\    const alias = selected;
+        \\    return alias.len + alias[alias.len - 1];
+        \\}
+        \\export fn main() u16 {
+        \\    if (pick(true) != 66) return 1;
+        \\    if (pick(false) != 125) return 2;
+        \\    return trace;
+        \\}
+    , "main", 1213);
+}
+
+test "conditional slice assignment snapshots the selected descriptor" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Bytes = []const u8;
+        \\fn size(xs: Bytes) usize { return xs.len; }
+        \\fn pick(x: bool) usize {
+        \\    var view: Bytes = "start";
+        \\    view = if (x) "A" else "z";
+        \\    const old = view;
+        \\    view = if (x) "" else "abc";
+        \\    return old[0] + size(if (x) old else view);
+        \\}
+        \\export fn main() usize { return pick(true) + pick(false); }
+    , "main", 66 + 125);
+}
+
+test "conditional slices preserve a borrow from either arm through a call and alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn id(xs: []const u8) []const u8 { return xs; }
+        \\fn pick(x: bool) []const u8 {
+        \\    const buf = [_]u8{1, 2};
+        \\    const view: []const u8 = if (x)
+    ;
+    const suffix =
+        \\;
+        \\    const alias = view;
+        \\    return alias;
+        \\}
+        \\export fn main() u8 { return pick(false)[0]; }
+    ;
+    inline for (.{ " id(&buf) else \"x\"", " \"x\" else id(buf[1..])", " \"x\" else &.{@intFromBool(x), buf[0]}" }) |arms| {
+        try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ arms ++ suffix, "main"));
+    }
+}
+
 test "slice results invalidate callers on a stride change and cannot outlive local storage" {
     var s = Session.init(gpa);
     defer s.deinit();

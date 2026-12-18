@@ -5,6 +5,35 @@ const Session = @import("Session.zig");
 const execute = @import("tests.zig").execute;
 const native = @import("tests.zig").native;
 
+test "a labeled switch binds the shift count only on the break path" {
+    const check = @import("tests.zig").checkSource;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try check(&s,
+        \\fn shift(x: u5, n: usize, left: bool) u5 {
+        \\    const count = valid: switch (@typeInfo(u5)) {
+        \\        .int => |info| {
+        \\            if (n < info.bits) break :valid @as(u3, @intCast(n));
+        \\            if (info.signedness == .unsigned) return 0;
+        \\            return x >> (info.bits - 1);
+        \\        },
+        \\        else => unreachable,
+        \\    };
+        \\    return if (left) x << count else x >> count;
+        \\}
+        \\fn rotate(x: u5, n: usize) u5 {
+        \\    const r = @mod(n, 5);
+        \\    return shift(x, r, true) | shift(x, 5 - r, false);
+        \\}
+        \\export fn start() u8 {
+        \\    if (rotate(19, 4294967297) != 14 or rotate(19, 0) != 19) return 1;
+        \\    if (shift(19, 256, true) != 0) return 2;
+        \\    if (comptime rotate(19, 5) != 19) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "signed shifts check logical counts and preserve sign padding in folded and runtime values" {
     const check = @import("tests.zig").checkSource;
     var s = Session.init(testing.allocator);

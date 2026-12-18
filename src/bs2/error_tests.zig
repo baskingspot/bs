@@ -43,6 +43,36 @@ test "a fixed anyerror parameter keeps its identity across calls to one generic 
     , "start", 37);
 }
 
+test "catch continue leaves the iteration before stepping and skips later defers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var events: u32 = 0;
+        \\fn mark(id: u32) u32 { events = events * 10 + id; return events; }
+        \\fn read(i: u32) !u32 {
+        \\    if (i == 2) return error.Skip;
+        \\    return i + 4;
+        \\}
+        \\fn work() u32 {
+        \\    defer _ = mark(9);
+        \\    var sum: u32 = 0;
+        \\    var i: u32 = 1;
+        \\    while (i <= 3) : (i += 1) {
+        \\        defer _ = mark(i);
+        \\        sum += 1;
+        \\        const n = read(i) catch continue;
+        \\        defer _ = mark(n);
+        \\        sum += n;
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn start() u8 {
+        \\    if (work() != 15) return 0;
+        \\    return @intFromBool(events == 512739);
+        \\}
+    , "start", 1);
+}
+
 test "error union if evaluates once and continues a while with the success arm's writes" {
     var s = Session.init(gpa);
     defer s.deinit();

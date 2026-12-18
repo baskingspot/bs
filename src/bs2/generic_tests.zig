@@ -221,6 +221,23 @@ test "free constructor preserves the returned factory's captures across method c
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
     files[1].bytes = "const extra = 1;\n" ++ reset ++ "one" ++ tail;
     try tests.checkFiles(&s, &files, "start", 6);
+
+    // Each trip must start with a fresh mutable cursor, even after exhaustion.
+    files[0].bytes =
+        \\const lib = @import("lib.zig");
+        \\fn first(bytes: []const u8) u8 { return bytes[0]; }
+        \\export fn start() u8 {
+        \\    var hash: u8 = 0;
+        \\    for (0..2) |i| {
+        \\        var it = lib.make(u8, "abg", @intCast(i));
+        \\        while (it.take()) |part| {
+        \\            hash = hash *% 3 +% first(if (part.len == 0) "." else part);
+        \\        }
+        \\    }
+        \\    return hash;
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", ((@as(u8, '.') *% 3 +% 'g') *% 3 +% 'a') *% 3 +% 'g');
 }
 
 test "dependent parameters preserve signedness and logical width across replay" {

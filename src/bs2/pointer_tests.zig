@@ -8,6 +8,63 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "constCast preserves the slice before result coercion and aliases the original storage" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const head =
+        \\fn edit(xs: [:0]const u16) usize {
+        \\    const same = @constCast(xs);
+        \\    if (@TypeOf(same) != [:0]u16) return 99;
+        \\    const plain: []u16 = @constCast(xs);
+    ;
+    const tail =
+        \\    return same.len + same[same.len];
+        \\}
+        \\export fn main() usize {
+        \\    var a = [2:0]u16{ 1, 2 };
+        \\    const n = edit(&a);
+        \\    return n + a[1];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "plain[1] = 40;" ++ tail, "main", 42);
+    try tests.checkSource(&s, head ++ "plain[1] = 51;" ++ tail, "main", 53);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "xs[1] = plain[0];" ++ tail, "main"));
+    try tests.checkSource(&s,
+        \\export fn main() usize {
+        \\    const a = [_]u32{1};
+        \\    const words: []const u32 = &a;
+        \\    const bytes: []align(4) const u8 = @ptrCast(words);
+        \\    const view = @constCast(bytes);
+        \\    if (@TypeOf(view) != []align(4) u8) return 99;
+        \\    return view.len;
+        \\}
+    , "main", 4);
+}
+
+test "constCast cannot strengthen a slice, mutate its source type or extend its lifetime" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const head = "fn f(x: []const u8) usize { const y: ";
+    const tail = "; return y.len; } export fn main() usize { return f(\"x\"); }";
+    try tests.checkSource(&s, head ++ "[]u8 = @constCast(x)" ++ tail, "main", 1);
+    inline for (.{ "[]align(4) u8 = @constCast(x)", "[:0]u8 = @constCast(x)", "[]u16 = @constCast(x)", "[]u8 = x", "[]u8 = @as([]const u8, @constCast(x))" }) |init| {
+        try testing.expectError(error.TypeMismatch, s.begin(head ++ init ++ tail, "main"));
+    }
+    try testing.expectError(error.UnsupportedExpression, s.begin(head ++ "[]u8 = @volatileCast(x)" ++ tail, "main"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn escape() []u8 {
+        \\    var a = [_]u8{42};
+        \\    const x: []const u8 = &a;
+        \\    return @constCast(x);
+        \\}
+        \\export fn main() u8 { return escape()[0]; }
+    , "main"));
+}
+
 test "integer slice byte casts alias the selected words without changing their extent" {
     const source =
         \\fn bytes(xs: []u16) []align(2) u8 { return @ptrCast(xs); }

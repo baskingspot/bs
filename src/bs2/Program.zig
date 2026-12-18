@@ -2151,8 +2151,8 @@ fn namedResult(p: *const Program, ref: Inst.Ref, optional: bool, resolver: anyty
     if (p.tag(i) != .decl_val and p.tag(i) != .field_ptr_load) return null;
     if (try p.resultRecord(ref, resolver, context)) |r| return if (optional) .{ .optional_record = r } else .{ .record = r };
     if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
-    const int = try resolver.resolveResult(ref, optional);
-    return .{ .scalar = if (optional) .{ .optional = .{ .integer = int } } else .{ .integer = int } };
+    const resolved = try resolver.resolveResult(ref, optional);
+    return resolved;
 }
 
 pub fn optionalSlice(p: *const Program, ref: Inst.Ref) !?Result.Slice {
@@ -2444,7 +2444,7 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
         .int, .negate, .bool_not, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
         .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
         .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => {},
-        .size_of, .align_of, .bit_size_of, .offset_of, .str, .array_type, .array_type_sentinel, .vector_type, .int_type => {},
+        .size_of, .align_of, .bit_size_of, .offset_of, .str, .array_type, .array_type_sentinel, .vector_type, .int_type, .ptr_type => {},
         else => return error.UnsupportedExpression,
     };
     return result_ref;
