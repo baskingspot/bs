@@ -76,6 +76,55 @@ test "a namespace option projects in the selected initializer and field default 
     try testing.expectError(error.OutOfRange, s.compileFiles(&files, "start"));
 }
 
+test "a runtime failure reads the whole namespace record selected by a root override" {
+    const root =
+        \\const lib = @import("lib.zig");
+        \\var events: u8 = 0;
+        \\fn check(ok: bool) !void {
+        \\    if (!ok) {
+        \\        const config = lib.Options.config;
+        \\        events += config.code;
+        \\        return error.Bad;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    check(true) catch return 2;
+        \\    if (events != 0) return 3;
+        \\    check(false) catch return events;
+        \\    return 4;
+        \\}
+    ;
+    const lib =
+        \\const root = @import("root");
+        \\pub const Config = @import("Config.zig");
+        \\pub const Options = struct {
+        \\    const fallback = 17;
+        \\    pub const config: Config = if (@hasDecl(root, "custom")) root.custom else Config.init(fallback);
+        \\};
+    ;
+    const config =
+        \\code: u8,
+        \\pub fn init(code: u8) @This() { return .{ .code = code }; }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = lib },
+        .{ .path = "Config.zig", .bytes = config },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 17);
+    files[0].bytes = root ++ "pub const custom: lib.Config = .{ .code = 42 };";
+    files[2].bytes = "code: u8,"; // The override no longer needs init.
+    try tests.checkFiles(&s, &files, "start", 42);
+    try testing.expectEqual(1, s.committed.?.reused);
+    files[0].bytes = root ++ "pub const custom: lib.Config = .{ .code = 256 };";
+    try testing.expectError(error.OutOfRange, s.compileFiles(&files, "start"));
+    files[0].bytes = root;
+    files[2].bytes = config;
+    try tests.checkFiles(&s, &files, "start", 17);
+}
+
 test "scalar projection replays the selected initializer and declaration default" {
     const root = "const lib = @import(\"lib.zig\"); export fn start() u8 { return lib.settings.limit; }";
     const lib =

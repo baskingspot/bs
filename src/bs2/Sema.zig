@@ -1730,10 +1730,14 @@ pub fn wrapRecord(s: *Sema, parent: ?*Sema, value: Inst.Index, expected: ?*const
     s.baseline = if (parent) |outer| outer.baseline else s.caller.decl.src_node;
     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(s.baseline))).?;
     const record = if (expected) |ty| switch (p.tag(value)) {
-        .struct_init, .struct_init_empty => blk: {
+        .struct_init, .struct_init_empty, .struct_init_empty_result => blk: {
             const literal = try s.readStruct(p, value);
             const t = literal.ty.toIndex() orelse return error.TypeMismatch;
-            if (parent == null and p.tag(t) != .struct_init_field_type and try p.recordType(t) != ty) return error.TypeMismatch;
+            // Anonymous initializers take their type from the field or declaration.
+            if (parent == null) switch (p.tag(t)) {
+                .struct_init_field_type, .declaration => {},
+                else => if (try p.recordType(t) != ty) return error.TypeMismatch,
+            };
             break :blk (try s.recordInit(.{ .record = ty }, literal.fields, null, 0)).record;
         },
         else => try s.recordOperand(value.toRef(), ty, 0),
@@ -3769,7 +3773,23 @@ fn selectedScalar(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Scala
     const value = try s.scalarExpr(file, condition, walk, depth + 1, baseline);
     const body = if ((try s.coerceScalar(value, .boolean)).boolean) cond.yes else cond.no;
     if (try p.breakTarget(body[body.len - 1]) != i) return error.UnsupportedExpression;
-    return p.scalarBody(body);
+    const ref = try p.result(body);
+    errdefer s.expressionFailure(file, baseline, ref);
+    return p.scalarResult(body, ref);
+}
+
+// Select in the declaration's namespace, whether the consumer needs one
+// field or a copy of the entire value. Only the chosen arm can demand imports.
+fn recordInitializer(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: *u32) !Inst.Index {
+    const p = &bound.file.program;
+    walk.container = if (bound.owner) |owner| .{ .owner = owner, .scope = .file } else null;
+    var ref = try p.scalarBody(bound.decl.value_body orelse return error.UnsupportedExpression);
+    while (ref.toIndex()) |i| {
+        if (p.tag(i) != .block) return i;
+        depth.* += 1;
+        ref = try s.selectedScalar(bound.file, i, walk, depth.*, bound.decl.src_node);
+    }
+    return error.UnsupportedExpression;
 }
 
 /// Follow the selected initializer without requiring a runtime layout for
@@ -3783,7 +3803,6 @@ fn projectedScalar(s: *Sema, bound: Files.ScalarDecl, name: []const u8, walk: *S
     const record = source.zir.getStructDecl(index);
     var depth = initial_depth;
     while (depth < 64) : (depth += 1) {
-        walk.container = if (current.owner) |owner| .{ .owner = owner, .scope = .file } else null;
         const p = &current.file.program;
         const decl = current.decl;
         if (decl.kind != .@"const" or decl.linkage != .normal) return error.UnsupportedExpression;
@@ -3791,16 +3810,10 @@ fn projectedScalar(s: *Sema, bound: Files.ScalarDecl, name: []const u8, walk: *S
             const actual = try s.packedDefinition(current.file, try p.scalarBody(ty), walk);
             if (actual.file != def.file or actual.ref != def.ref) return error.TypeMismatch;
         };
-        var ref = try p.scalarBody(decl.value_body orelse return error.UnsupportedExpression);
-        while (ref.toIndex()) |i| {
-            if (p.tag(i) != .block) break;
-            depth += 1;
-            ref = try s.selectedScalar(current.file, i, walk, depth, decl.src_node);
-        }
-        const i = ref.toIndex() orelse return error.UnsupportedExpression;
+        const i = try s.recordInitializer(current, walk, &depth);
         if (p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load) {
             var fields: [names.max_fields][]const u8 = undefined;
-            current = try s.bindConstant(current.file, try names.read(&p.zir, ref, null, &fields), walk, null);
+            current = try s.bindConstant(current.file, try names.read(&p.zir, i.toRef(), null, &fields), walk, null);
             if (current.field != null or current.receiver != null) return error.UnsupportedExpression;
             continue;
         }
@@ -4396,6 +4409,42 @@ fn memberType(s: *Sema, p: *const Program, e: Program.Enclosing, index: Inst.Ind
     return null;
 }
 
+fn recordConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk) !?Local {
+    const decl = bound.decl;
+    if (bound.field != null or decl.kind != .@"const" or decl.linkage != .normal) return null;
+    const annotation = decl.type_body orelse return null;
+    const p = &bound.file.program;
+    const ty = (p.scalarBody(annotation) catch return null).toIndex() orelse return null;
+    if (p.tag(ty) != .decl_val and p.tag(ty) != .field_ptr_load) return null;
+    const owner = if (bound.index) |index| bound.file.declaration(index) else blk: {
+        const container = bound.owner orelse return null;
+        // A lexical sibling uses the caller's scope. An imported member
+        // belongs to the last namespace reached before resolving its type.
+        const scope: Program.Enclosing = if (walk.reached.getLastOrNull()) |ns| .{
+            .source = null,
+            .prefix = try s.symbols.print("{s}:{s}", .{ bound.file.path, ns.name.? }),
+            .owner = container,
+            .factory = null,
+        } else s.caller.enclosing.?;
+        if (scope.factory != null) return null;
+        break :blk Files.Decl{ .file = bound.file, .decl = decl, .symbol = scope.prefix, .enclosing = scope, .instance = &.{} };
+    };
+    var params: NamedParams = .{ .sema = s, .file = bound.file, .enclosing = owner.enclosing, .call = &walk.reached };
+    const record = try params.fileRecord(ty.toRef(), .value) orelse return null;
+    walk.captures = null;
+    try s.checkConstantError(bound.file, decl);
+    var depth: u32 = 0;
+    const value = try s.recordInitializer(bound, walk, &depth);
+    errdefer {
+        s.expressionFailure(bound.file, decl.src_node, value.toRef());
+        if (expression_site.Scalar.initializer.node(p.tree, decl.src_node)) |node| s.conversionFailure(bound.file, node);
+    }
+    if (record.hasBorrow(.any)) return error.UnsupportedSignature;
+    try s.visit(walk.reached.items);
+    const frozen = try s.frozenReceiver(owner, value, record);
+    return .{ .record = .{ .ptr = try s.materializeRecord(frozen), .ty = record } };
+}
+
 fn rootLocal(s: *Sema, i: Inst.Index) !Local {
     if (try s.platformCondition(i)) |yes| return .{ .boolean = try s.coerce(.{ .literal = @intFromBool(yes) }, byte) };
     var fields: [names.max_fields][]const u8 = undefined;
@@ -4458,6 +4507,7 @@ fn rootLocal(s: *Sema, i: Inst.Index) !Local {
     if (target.fields.len != 0) if (bound.index) |index| {
         if (try s.dataBinding(target, .lexical, s.next_order, bound.file.declaration(index), walk.reached)) |binding| return s.dataLocal(binding);
     };
+    if (try s.recordConstant(bound, &walk)) |local| return local;
     const value = s.resolveScalar(bound, &walk, 0) catch |err| {
         if (s.reason == null) s.reason = switch (err) {
             error.TypeMismatch => .constant_type_mismatch,
