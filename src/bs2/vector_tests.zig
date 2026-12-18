@@ -8,6 +8,50 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "integer vector bits use logical widths and preserve lane order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn probe(x: i5) u8 {
+        \\    const V = @Vector(4, i5);
+        \\    const a: V = .{ 0, x, 4, -1 };
+        \\    const b: V = .{ -1, 3, 6, 8 };
+        \\    const l: @Vector(4, u3) = @clz(a);
+        \\    const r = @ctz(a);
+        \\    const p = @popCount(a);
+        \\    const nested = @clz(p);
+        \\    if (l[0] != 5 or l[1] != 0 or l[2] != 2) return 1;
+        \\    if (r[0] != 5 or r[1] != 4 or r[2] != 2) return 2;
+        \\    if (p[1] != 1 or p[3] != 5 or nested[1] != 2) return 3;
+        \\    const inv = ~a;
+        \\    const both = a & b;
+        \\    const either = a | b;
+        \\    const diff = a ^ b;
+        \\    if (inv[1] != 15 or inv[2] != -5 or both[2] != 4) return 4;
+        \\    if (either[1] != -13 or diff[2] != 2 or diff[3] != -9) return 5;
+        \\    return 0;
+        \\}
+        \\export fn main() u8 { return probe(-16); }
+    , "main", 0);
+}
+
+test "vector and snapshots bytes before a mutating right splat and widens once" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn change(a: []u8) u9 { a[0] += 1; return 271; }
+        \\fn probe(a: []u8) u8 {
+        \\    const b = @as(@Vector(8, u8), a[0..8].*) & @as(@Vector(8, u9), @splat(change(a)));
+        \\    if (b[0] != 13 or b[7] != 7 or a[0] != 30) return 1;
+        \\    return 0;
+        \\}
+        \\export fn main() u8 {
+        \\    var a = [_]u8{ 29, 1, 2, 3, 4, 5, 6, 7 };
+        \\    return probe(&a);
+        \\}
+    , "main", 0);
+}
+
 test "a private vector argument snapshots both halves before a later call writes the source" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

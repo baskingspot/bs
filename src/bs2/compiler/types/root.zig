@@ -287,6 +287,11 @@ pub const Int = enum(i18) {
         return Int.init(.unsigned, std.math.log2_int_ceil(u16, @max(1, t.bits()))) catch unreachable;
     }
 
+    /// Unlike a shift amount, a bit count can equal the input width.
+    pub fn bitCount(t: Int) Int {
+        return Int.init(.unsigned, @bitSizeOf(u16) - @clz(t.bits())) catch unreachable;
+    }
+
     // A sign and one guard bit beyond u128 let 1 << 128 reach the range check.
     pub const Literal = i130;
 
@@ -308,6 +313,13 @@ pub const Int = enum(i18) {
         return src.signedness() == .unsigned and src.bits() < dst.bits();
     }
 
+    pub fn peer(lhs: Int, rhs: Int) error{UnsupportedMixedSign}!Int {
+        // Equal ranges keep the first type, even when their ABI is identical.
+        if (rhs.canCoerceTo(lhs)) return lhs;
+        if (lhs.canCoerceTo(rhs)) return rhs;
+        return error.UnsupportedMixedSign;
+    }
+
     pub fn abiSize(t: Int, target: *const std.Target) u16 {
         return std.zig.target.intByteSize(target, t.bits());
     }
@@ -316,6 +328,24 @@ pub const Int = enum(i18) {
         return std.zig.target.intAlignment(target, t.bits());
     }
 };
+
+test "integer peers preserve equal ranges and require a lossless conversion" {
+    const unsigned = try Int.init(.unsigned, 5);
+    const signed = try Int.init(.signed, 6);
+    try testing.expectEqual(signed, try unsigned.peer(signed));
+    try testing.expectEqual(signed, try signed.peer(unsigned));
+    try testing.expectEqual(Int.usize, try Int.usize.peer(.c_ulong));
+    try testing.expectEqual(Int.c_ulong, try Int.c_ulong.peer(.usize));
+    try testing.expectError(error.UnsupportedMixedSign, signed.peer(signed.magnitude()));
+}
+
+test "bit count types match Zig across lane and limb boundaries" {
+    inline for (.{ u0, u1, i5, u7, i8, u16, i33, u63, i64, u65, u128 }) |T| {
+        const t = try Int.init(@typeInfo(T).int.signedness, @bitSizeOf(T));
+        const Count = @TypeOf(@clz(@as(T, 0)));
+        try testing.expectEqual(try Int.init(@typeInfo(Count).int.signedness, @bitSizeOf(Count)), t.bitCount());
+    }
+}
 
 test "canonical widths cover Zig's integer type domain" {
     try testing.expectError(error.InvalidWidth, Int.init(.signed, 0));

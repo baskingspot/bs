@@ -558,7 +558,11 @@ const Local = union(enum) {
     }
 
     fn numericVector(local: Local) bool {
-        return local == .int_vector or local == .byte_vector or local == .float_vector;
+        return local.integerVector() or local == .float_vector;
+    }
+
+    fn integerVector(local: Local) bool {
+        return local == .int_vector or local == .byte_vector;
     }
 
     fn borrowed(ty: Program.Parameter, param: Inst.Index, ptr: ir.Ref) Local {
@@ -7226,6 +7230,13 @@ fn unaryInput(s: *Sema, arg: Inst.Ref, depth: u32) !Local {
     return value;
 }
 
+fn unaryBits(s: *Sema, tag: Inst.Tag, ty: Int, ref: ir.Ref) !ir.Ref {
+    if (tag != .bit_not) return (try s.countBits(tag, ref, @intCast(ty.bits()))).value.ref;
+    // Signed padding tracks the sign bit, so invert it too.
+    const ones = if (ty.signedness() == .signed) -1 else ty.maximum();
+    return (try s.binary(.xor, ty, .typed(ty, ref), .{ .literal = ones })).value.ref;
+}
+
 fn countBits(s: *Sema, tag: Inst.Tag, ref: ir.Ref, bits: u8) !Operand {
     const count: ir.BitCount = .{
         .op = switch (tag) {
@@ -7588,31 +7599,39 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             return .{ .wide = try s.wideCast(value, ty, tag == .int_cast) };
         },
         .shl, .shr, .shl_sat => return s.inferShift(i, depth),
-        .bit_not => {
+        .bit_not, .clz, .ctz, .pop_count => |tag| {
             const arg = p.data(i).un_node.operand;
             const value = try s.unaryInput(arg, depth + 1);
             if (value == .boolean) {
+                if (tag != .bit_not) return error.TypeMismatch;
                 const inverted = try s.binary(.xor, byte, .typed(byte, value.boolean), .{ .literal = 1 });
                 return .{ .boolean = inverted.value.ref };
             }
+            if (value.integerVector()) {
+                const lane = vectorInt(value);
+                const refs = try s.arena.alloc(ir.Ref, vectorLen(value));
+                for (refs, 0..) |*r, n| r.* = try s.unaryBits(tag, lane, try s.vectorLane(value, @intCast(n)));
+                return .{ .int_vector = .{ .lane = if (tag == .bit_not) lane else lane.bitCount(), .refs = refs } };
+            }
             if (value == .wide) {
                 const x = value.wide;
+                if (tag != .bit_not) return .{ .integer = .typed(x.ty.bitCount(), (try s.wideCount(tag, x)).value.ref) };
                 const ones = if (x.ty.signedness() == .signed) -1 else x.ty.maximum();
                 const mask = try s.wideOperand(.{ .integer = .{ .literal = ones } }, x.ty);
                 return .{ .wide = try s.wideArithmetic(.xor, x, mask) };
             }
             const operand = try s.integerOperand(arg, value);
             if (operand == .literal) {
+                if (tag != .bit_not) {
+                    s.reason = .expected_fixed_integer;
+                    return error.UntypedBitCount;
+                }
                 s.reason = .untyped_bit_not;
                 return error.UntypedBitNot;
             }
             const ty = operand.value.ty;
             if (ty == Program.zero_bit) return value;
-            const width = s.values.items[operand.value.ref].width;
-            // Signed padding tracks the sign bit, so invert it too.
-            const mask = if (ty.signedness() == .signed) width.mask() else ir.lowMask(@intCast(ty.bits()));
-            const inverted = try s.binary(.xor, width.integer(), .typed(width.integer(), operand.value.ref), .{ .literal = mask });
-            return .{ .integer = .typed(ty, inverted.value.ref) };
+            return .{ .integer = .typed(if (tag == .bit_not) ty else ty.bitCount(), try s.unaryBits(tag, ty, operand.value.ref)) };
         },
         .negate, .negate_wrap, .abs => |tag| {
             const value = try s.unaryInput(p.data(i).un_node.operand, depth + 1);
@@ -7670,12 +7689,24 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 const ty = widePeer(lhs, rhs);
                 return .{ .wide = try s.wideArithmetic(tag, try s.wideOperand(lhs, ty), try s.wideOperand(rhs, ty)) };
             }
-            if (lhs == .int_vector and rhs == .int_vector) return s.vectorArithmetic(tag, lhs.int_vector, rhs.int_vector);
             if (tag == .bit_and or tag == .bit_or or tag == .xor) {
-                if (tag != .bit_and) return error.TypeMismatch;
-                if (lhs != .byte_vector or rhs != .byte_vector) return error.TypeMismatch;
+                if (!lhs.integerVector() or !rhs.integerVector()) return error.TypeMismatch;
+                if (vectorLen(lhs) != vectorLen(rhs)) return error.TypeMismatch;
+                if (tag != .bit_and or lhs != .byte_vector or rhs != .byte_vector or vectorInt(lhs) != vectorInt(rhs)) {
+                    const lane = try vectorInt(lhs).peer(vectorInt(rhs));
+                    const op: ir.Op = switch (tag) {
+                        inline .bit_and, .bit_or, .xor => |bitwise| @field(ir.Op, @tagName(bitwise)),
+                        else => unreachable,
+                    };
+                    const refs = try s.arena.alloc(ir.Ref, vectorLen(lhs));
+                    for (refs, 0..) |*r, n| {
+                        const a = Operand.typed(vectorInt(lhs), try s.vectorLane(lhs, @intCast(n)));
+                        const b = Operand.typed(vectorInt(rhs), try s.vectorLane(rhs, @intCast(n)));
+                        r.* = (try s.binary(op, lane, a, b)).value.ref;
+                    }
+                    return .{ .int_vector = .{ .lane = lane, .refs = refs } };
+                }
                 var result = lhs.byte_vector;
-                if (!s.matchesVector(rhs, result.mask_width, result.lane)) return error.TypeMismatch;
                 const dst = try s.stackSpace(try Layout.vector(@backingInt(result.mask_width), .{ .numeric = 8 }));
                 const ptr = try s.add(.{ .width = .qword, .kind = .{ .and_bytes = .{
                     .lhs = result.operand,
@@ -7686,6 +7717,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 result.operand = .{ .kind = .address, .ref = ptr };
                 return .{ .byte_vector = result };
             }
+            if (lhs == .int_vector and rhs == .int_vector) return s.vectorArithmetic(tag, lhs.int_vector, rhs.int_vector);
             if ((tag == .add or tag == .sub) and lhs == .slice_ptr and rhs == .integer) {
                 var ptr = lhs.slice_ptr;
                 // An offset can change explicit alignment and the remaining extent.
@@ -8344,16 +8376,17 @@ fn packedOperand(s: *Sema, ref: Inst.Ref, depth: u32) !Local {
         const seq = local.vector_storage;
         if (seq.elem.scalar == .float) return s.loadVector(seq);
         const lane = seq.elem.scalar.integer;
-        if (lane.bits() != 8) return error.UnsupportedVectorValue;
-        var snapshot = try s.snapshotVector(seq.ptr, try maskWidth(try seq.fixedLen(s)));
+        if (lane.bits() != 8) return s.loadVector(seq);
+        const width = maskWidth(try seq.fixedLen(s)) catch return s.loadVector(seq);
+        var snapshot = try s.snapshotVector(seq.ptr, width);
         snapshot.byte_vector.lane = lane;
         return snapshot;
     };
     const value = try s.infer(ref, depth, null);
     if (value != .int_vector) return value;
     const v = value.int_vector;
-    if (v.lane.bits() != 8) return error.UnsupportedVectorValue;
-    const width = try maskWidth(@intCast(v.refs.len));
+    if (v.lane.bits() != 8) return value;
+    const width = maskWidth(@intCast(v.refs.len)) catch return value;
     // Materialize the literal only for a packed consumer. Indexing can
     // use the original SSA value, even when the lane is runtime-known.
     const ptr = (try s.vectorArray(value)).ptr;
@@ -15755,10 +15788,8 @@ fn lowerReturn(s: *Sema, last: Inst.Index, result: Program.Result) !void {
 fn commonType(lhs: Operand, rhs: Operand) !?Int {
     if (lhs == .literal) return if (rhs == .literal) null else rhs.value.ty;
     if (rhs == .literal) return lhs.value.ty;
-    // Equal ranges keep the first type, even when their ABI is identical.
-    if (rhs.value.ty.canCoerceTo(lhs.value.ty)) return lhs.value.ty;
-    if (lhs.value.ty.canCoerceTo(rhs.value.ty)) return rhs.value.ty;
-    return error.UnsupportedMixedSign;
+    const peer = try lhs.value.ty.peer(rhs.value.ty);
+    return peer;
 }
 
 // Lay out a failing arm first so the other arm can continue without a join.
@@ -16434,6 +16465,7 @@ fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, dept
         return .{ .scalar = try s.compare(op, left.function_pointer.ptr, rhs, usize_type) };
     }
     const right = try s.comparisonOperand(bin.rhs, bin.lhs, depth + 1);
+    if (left == .int_vector or right == .int_vector) return error.UnsupportedVectorValue;
     if (left == .float_vector and right == .float_vector) {
         if (left.float_vector.len != right.float_vector.len) return error.TypeMismatch;
         const lanes = try s.arena.alloc(ir.Ref, left.float_vector.len);
@@ -21267,23 +21299,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             const operand = try s.expression(d.un_node.operand, depth + 1, null);
             return s.negate(operand, tag == .negate_wrap);
         },
-        .bit_not => return s.integerOperand(ref, try s.infer(ref, depth, null)),
-        .clz, .ctz, .pop_count => |tag| {
-            const arg = d.un_node.operand;
-            const value = try s.unaryInput(arg, depth + 1);
-            const input = if (value == .wide) value.wide.ty else blk: {
-                const operand = try s.integerOperand(arg, value);
-                if (operand == .literal) {
-                    s.reason = .expected_fixed_integer;
-                    return error.UntypedBitCount;
-                }
-                if (operand.value.ty == Program.zero_bit) return operand;
-                break :blk operand.value.ty;
-            };
-            const bits: u8 = @intCast(input.bits());
-            const count = if (value == .wide) try s.wideCount(tag, value.wide) else try s.countBits(tag, value.integer.value.ref, bits);
-            return .typed(try Int.init(.unsigned, @bitSizeOf(u8) - @clz(bits)), count.value.ref);
-        },
+        .bit_not, .clz, .ctz, .pop_count => return s.integerOperand(ref, try s.infer(ref, depth, null)),
         .byte_swap, .bit_reverse => |tag| return s.reverseBits(try s.expression(d.un_node.operand, depth + 1, null), if (tag == .byte_swap) .byte_swap else .bit_reverse),
         // Keep spilled intermediates until the complete expression narrows.
         .add, .sub, .mul => return s.integerOperand(ref, try s.infer(ref, depth, null)),
