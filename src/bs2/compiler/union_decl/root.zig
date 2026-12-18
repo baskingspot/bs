@@ -40,8 +40,8 @@ pub fn read(zir: *const Zir, owner: Inst.Index) !Declaration {
         .tagged_explicit => .{ .explicit = try result(zir, owner, decl.arg_type_body.?, .type) },
         else => return error.UnsupportedUnionLayout,
     };
-    if (decl.captures.len != 0) return error.UnsupportedUnionCapture;
-    if (decl.decls.len != 0) return error.UnsupportedUnionMember;
+    // Captures can belong solely to lazy namespace declarations. Reject
+    // a capture only when a field or tag actually reads it.
     if (decl.field_align_body_lens != null) return error.UnsupportedUnionAlignment;
     if (decl.field_names.len == 0) return error.EmptyUnion;
     return .{
@@ -57,8 +57,14 @@ fn result(zir: *const Zir, owner: Inst.Index, body: []const Inst.Index, comptime
     const unsupported = if (kind == .type) error.UnsupportedUnionType else error.UnsupportedUnionValue;
     for (body[0 .. body.len - 1]) |i| switch (zir.instructions.items(.tag)[@backingInt(i)]) {
         .dbg_stmt => {},
-        .decl_val, .int_type, .ptr_type => if (kind != .type) return unsupported,
-        .int, .negate => if (kind != .value) return unsupported,
+        .extended => switch (zir.instructions.items(.data)[@backingInt(i)].extended.opcode) {
+            .closure_get => return error.UnsupportedUnionCapture,
+            .this, .struct_decl, .union_decl, .enum_decl => if (kind != .type) return unsupported,
+            else => return unsupported,
+        },
+        .decl_val, .int_type, .ptr_type, .array_type => if (kind != .type) return unsupported,
+        .int => {}, // Also an array length.
+        .negate => if (kind != .value) return unsupported,
         else => return unsupported,
     };
     const last = zir.instructions.get(@backingInt(body[body.len - 1]));
@@ -129,14 +135,16 @@ test "unsupported declarations and field bodies fail at their own boundary" {
         .{ "const U = packed union { a: u8 };", error.UnsupportedUnionLayout },
         .{ "const U = extern union { a: u8 };", error.UnsupportedUnionLayout },
         .{ "const U = union(enum) { a: u8 align(8) };", error.UnsupportedUnionAlignment },
-        .{ "const U = union(enum) { a, const x = 1; };", error.UnsupportedUnionMember },
-        .{ "fn U(comptime T: type) type { return union(enum) { a: T }; }", error.UnsupportedUnionCapture },
         .{ "fn tag() type { return u8; } const U = union(tag()) { a: u8 };", error.UnsupportedUnionType },
     }) |case| {
         var zir = try generate(case[0]);
         defer zir.deinit(testing.allocator);
         try testing.expectError(case[1], firstUnion(&zir));
     }
+    var captured = try generate("fn U(comptime T: type) type { return union(enum) { a: T }; }");
+    defer captured.deinit(testing.allocator);
+    var union_type = try firstUnion(&captured);
+    try testing.expectError(error.UnsupportedUnionCapture, union_type.next());
     inline for (.{
         .{ "union(enum) { a, b: blk: { run(); break :blk u8; } }", error.UnsupportedUnionType },
         .{ "union(enum(u8)) { a, b = tag() }", error.UnsupportedUnionValue },

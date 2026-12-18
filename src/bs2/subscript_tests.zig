@@ -16,6 +16,37 @@ fn run(s: *Session, source: [:0]const u8, expected: std.process.Child.Term) !voi
     if (tests.native) try tests.execute(image, expected);
 }
 
+test "local records take nested array rows by value" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ "", "extern " }) |layout| {
+        try tests.checkSource(&s, "export fn main() u16 { const R = " ++ layout ++
+            \\struct { a: [2][3]u16 };
+            \\    var rows = [_][3]u16{ .{ 1, 2, 3 }, [3]u16{ 4, 5, 6 } };
+            \\    const r = R{ .a = rows };
+            \\    rows[1][2] = 9;
+            \\    return r.a[0][1] * 10 + r.a[1][2];
+            \\}
+        , "main", 26);
+    }
+    try tests.checkSource(&s,
+        \\fn read() u8 {
+        \\    var row = [2]u8{ 5, 7 };
+        \\    var rows: [3][2]u8 = @splat(row);
+        \\    row[0] = 1;
+        \\    rows[0][1] = 2;
+        \\    return rows[1][0] * 10 + rows[2][1];
+        \\}
+        \\export fn main() u8 { return read() + comptime read(); }
+    , "main", 114);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn main() u8 {
+        \\    const rows = [_][2]u8{ [3]u8{ 1, 2, 3 } };
+        \\    return rows[0][0];
+        \\}
+    , "main"));
+}
+
 test "record swaps through overlapping views preserve equal-key order" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -722,6 +722,127 @@ test "local tagged union switch selects the active scalar payload" {
     , "start", 7);
 }
 
+test "tagged union construction leaves namespace members cold until lookup" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const start = "export fn start() u8 { ";
+    const decl = "const U = union(enum) { a: u8, pub const n = 3; }; ";
+    const init = "const v = U{ .a = 7 }; _ = v; ";
+    try tests.checkSource(&session, start ++ decl ++ init ++ "return 7; }", "start", 7);
+    const head = "const U = union(enum) { a: u8, const cold = @compileError(\"cold\"); pub const n = ";
+    const local = start ++ head ++ "3; }; " ++ init;
+    try tests.checkSource(&session, local ++ "return U.n; }", "start", 3);
+    try testing.expectError(error.MissingMember, session.compile(local ++ "return U.missing; }", "start"));
+    try testing.expectError(error.ComptimeError, session.compile(local ++ "return U.cold; }", "start"));
+    try testing.expectError(error.OutOfRange, session.compile(start ++ decl ++ "const v = U{ .a = 256 }; _ = v; return 7; }", "start"));
+}
+
+test "union layout, construction and methods follow namespace edits" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head = "const U = union(enum) { a: u16, b, const cold = @compileError(\"cold\"); pub const n = ";
+    const tail =
+        \\; pub fn get() u8 { return n; } };
+        \\export fn start() u8 { return read(); }
+        \\fn read() u8 {
+        \\    const v = U{ .a = 7 };
+        \\    _ = v;
+        \\    return U.get() + U.n + @sizeOf(U) + @alignOf(U);
+        \\}
+    ;
+    try tests.checkSource(&session, head ++ "4" ++ tail, "start", 14);
+    try tests.checkSource(&session, head ++ "9" ++ tail, "start", 24);
+    try testing.expectEqual(1, session.committed.?.reused);
+    try testing.expectError(error.ComptimeError, session.compile(head ++ "cold" ++ tail, "start"));
+    try tests.checkSource(&session, head ++ "9" ++ tail, "start", 24);
+    try testing.expectEqual(3, session.committed.?.reused);
+}
+
+test "local union method captures survive replay after ZIR relocation" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const source =
+        \\export fn start() u8 {
+        \\    const x = 5;
+        \\    const U = union(enum) { a: u8, fn get() u8 { return x; } };
+        \\    const v = U{ .a = 7 };
+        \\    _ = v;
+        \\    return U.get();
+        \\}
+    ;
+    try tests.checkSource(&session, source, "start", 5);
+    try tests.checkSource(&session, "const pad = 42;" ++ source, "start", 5);
+    try testing.expectEqual(2, session.committed.?.reused);
+}
+
+test "tagged union constructs and projects only the active payload" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const prefix =
+        \\export fn start() u8 { return read(37); }
+        \\fn read(x: u8) u8 {
+        \\    const U = union(enum) { dead: noreturn, data: u8, bytes: [17]u8, empty, const n = 5; };
+        \\    const v = U{ .data = x };
+    ;
+    try tests.checkSource(&session, prefix ++ "return v.data + U.n; }", "start", 42);
+    try tests.checkSource(&session, prefix ++ "return switch (v) { .data => |n| n, else => 0 }; }", "start", 37);
+    try testing.expectError(error.InactiveUnionField, session.compile(prefix ++ "return v.bytes[0]; }", "start"));
+    try testing.expectError(error.MissingMember, session.compile(prefix ++ "return v.other; }", "start"));
+}
+
+test "union payload aliases follow file edits without forcing unrelated storage" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const body =
+        \\const U = union(enum) { data: Word, end, const Word = Width; };
+        \\export fn start() u16 { return read(); }
+        \\fn read() u16 {
+        \\    const v = U{ .data = 300 };
+        \\    return v.data;
+        \\}
+    ;
+    try tests.checkSource(&session, "const Width = u16;" ++ body, "start", 300);
+    try testing.expectError(error.OutOfRange, session.compile("const Width = u8;" ++ body, "start"));
+    try testing.expectError(error.UnsupportedUnionType, session.compile("const Width = 42;" ++ body, "start"));
+    try tests.checkSource(&session, "const Width = u16;" ++ body, "start", 300);
+    try testing.expectEqual(2, session.committed.?.reused);
+}
+
+test "only a void union alternative accepts a bare tag" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head = "export fn start() u8 { const U = union(enum) { empty, data: u8, other: Other, const Other = enum { a, b }; }; const v: U = .";
+    const tail = "; return switch (v) { .empty => 7, else => 2 }; }";
+    try tests.checkSource(&session, head ++ "empty" ++ tail, "start", 7);
+    try testing.expectError(error.TypeMismatch, session.compile(head ++ "data" ++ tail, "start"));
+}
+
+test "nested tagged unions project through result locations and type fields" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\export fn start() u8 {
+        \\    const U = union(enum) { a: u32, b: union(enum) { c: u8, d: u16 } };
+        \\    const v = U{ .b = .{ .c = 41 } };
+        \\    const T = union(enum) { word: type, empty };
+        \\    const t = T{ .word = u8 };
+        \\    if (t.word != u8) return 0;
+        \\    return v.b.c;
+        \\}
+    , "start", 41);
+}
+
+test "tagged union builtin checks the selected payload and field" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head = "const U = union(enum) { none, value: u8, other: u16 }; export fn start() u8 { const v = @unionInit(U, ";
+    const tail = "); return v.value; }";
+    try tests.checkSource(&session, head ++ "\"value\", 42" ++ tail, "start", 42);
+    try testing.expectError(error.InactiveUnionField, session.compile(head ++ "\"other\", 42" ++ tail, "start"));
+    try testing.expectError(error.MissingMember, session.compile(head ++ "\"missing\", 42" ++ tail, "start"));
+    try testing.expectError(error.OutOfRange, session.compile(head ++ "\"value\", 256" ++ tail, "start"));
+}
+
 test "local tagged unions check payload bounds and inactive labels" {
     var session = Session.init(gpa);
     defer session.deinit();

@@ -476,8 +476,7 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, projection, alias
             if (kind == .scalar or kind == .projection or (kind == .call and rest + 1 == fields.len)) {
                 const owner = if (factory) |f| f.owner else if (body.len == 2 and ref == body[0].toRef()) blk: {
                     if (kind == .call and p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .enum_decl) break :blk body[0];
-                    if (kind != .call and p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .union_decl) break :blk body[0];
-                    break :blk namespace.structIndex(&p.zir, ref);
+                    break :blk namespace.ownerIndex(&p.zir, ref);
                 } else null;
                 var container = owner;
                 var prefix = p.decls.keys()[index];

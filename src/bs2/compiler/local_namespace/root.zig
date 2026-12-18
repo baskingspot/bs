@@ -1,4 +1,4 @@
-//! Local struct namespaces in successful AstGen output. All slices borrow
+//! Local struct and union namespaces in successful AstGen output. All slices borrow
 //! the ZIR. Instruction identities are local to one lowering of one file.
 
 const std = @import("std");
@@ -22,6 +22,24 @@ pub fn structIndex(zir: *const Zir, ref: Inst.Ref) ?Inst.Index {
     return i;
 }
 
+pub fn ownerIndex(zir: *const Zir, ref: Inst.Ref) ?Inst.Index {
+    const i = ref.toIndex() orelse return null;
+    const inst = zir.instructions.get(@backingInt(i));
+    if (inst.tag != .extended) return null;
+    return switch (inst.data.extended.opcode) {
+        .struct_decl, .union_decl => i,
+        else => null,
+    };
+}
+
+pub fn captures(zir: *const Zir, owner: Inst.Index) []const Inst.Capture {
+    return switch (zir.instructions.items(.data)[@backingInt(owner)].extended.opcode) {
+        .union_decl => zir.getUnionDecl(owner).captures,
+        .struct_decl => zir.getStructDecl(owner).captures,
+        else => unreachable,
+    };
+}
+
 /// Scan the enclosing body, not the instruction table. An alias can give
 /// the same owner another name. Track the enclosing source even without
 /// captures: AstGen substitutes trivial refs such as .zero directly.
@@ -29,9 +47,8 @@ pub fn binding(zir: *const Zir, i: Inst.Index) ?Namespace {
     const inst = zir.instructions.get(@backingInt(i));
     if (inst.tag != .dbg_var_val) return null;
     const local = inst.data.str_op;
-    const owner = structIndex(zir, local.operand) orelse return null;
-    const decl = zir.getStructDecl(owner);
-    return .{ .name = local.getStr(zir.*), .owner = owner, .decls = decl.decls, .captures = decl.captures };
+    const owner = ownerIndex(zir, local.operand) orelse return null;
+    return .{ .name = local.getStr(zir.*), .owner = owner, .decls = zir.typeDecls(owner), .captures = captures(zir, owner) };
 }
 
 /// FieldCall.obj_ptr for S.foo() refers to a .ref of the initializer,
