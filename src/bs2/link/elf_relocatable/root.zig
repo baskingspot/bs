@@ -149,7 +149,7 @@ const Layout = struct {
         for (data) |d| for (d.pointers) |p| {
             if (p.weak_addend != null or p.encoding == .pc32) return error.UnsupportedRelocation;
             const target = l.symbols.get(p.target) orelse return error.MissingSymbol;
-            if (p.target_offset >= target.entry.size) return error.InvalidAtom;
+            if (p.target_offset > target.entry.size) return error.InvalidAtom;
             if (target.entry.info.type == .FUNC and p.target_offset != 0) return error.UnsupportedRelocation;
         };
         for (atoms) |a| for (a.calls) |ref| {
@@ -454,7 +454,7 @@ test "pointer targets must exist and fit their own atom" {
     p.target_offset = 1;
     try testing.expectError(error.UnsupportedRelocation, link(gpa, &.{f}, &.{d}));
     p.target = "p";
-    p.target_offset = 8;
+    p.target_offset = 9;
     try testing.expectError(error.InvalidAtom, link(gpa, &.{}, &.{ d, .initialized("next", .data, "x", 1, &.{}) }));
     p.target_offset = 0;
     p.offset = 1;
@@ -496,9 +496,9 @@ test "DWARF relocates both section offsets and the full text range" {
     try testing.expectEqual(5, count);
 }
 
-test "data-only self reference needs one relocation section and no DWARF" {
+test "data-only end pointer needs one relocation section and no DWARF" {
     const image = try link(testing.allocator, &.{}, &.{
-        .initialized("p", .data, "........", 8, &.{.{ .offset = 0, .target = "p", .encoding = .abs64, .target_offset = 7 }}),
+        .initialized("p", .data, "........", 8, &.{.{ .offset = 0, .target = "p", .encoding = .abs64, .target_offset = 8 }}),
     });
     defer testing.allocator.free(image);
     const h = std.mem.bytesAsValue(Elf.Ehdr, image[0..@sizeOf(Elf.Ehdr)]);
@@ -507,7 +507,7 @@ test "data-only self reference needs one relocation section and no DWARF" {
     const s = sh[9];
     try testing.expect(s.type == .RELA and s.info == rw and s.size == 24);
     const r = std.mem.bytesAsValue(Elf.Rela, image[s.offset..][0..@sizeOf(Elf.Rela)]);
-    try testing.expect(r.info.sym == 1 and r.offset == 0 and r.addend == 7);
+    try testing.expect(r.info.sym == 1 and r.offset == 0 and r.addend == 8);
 }
 
 test "data alone needs no compilation unit or section symbols" {

@@ -118,7 +118,8 @@ pub fn resolve(gpa: Allocator, initial: []const atom.Atom, objects: []const Inpu
             if (pending.kind == .code) return error.WrongSymbolKind;
             const d = r.data.items[sym.data.index];
             const at = @as(i128, sym.data.offset) + pending.delta;
-            if (at < 0 or at >= d.size() or at > std.math.maxInt(u32)) return error.UnsupportedRelocation;
+            // A stored C pointer can mark the end of an array without accessing it.
+            if (at < 0 or at > d.size() or (at == d.size() and !pending.pointer) or at > std.math.maxInt(u32)) return error.UnsupportedRelocation;
             pending.target.* = d.name;
             pending.offset.* = @intCast(at);
         }
@@ -173,6 +174,7 @@ const Resolver = struct {
         discarded: bool = false,
         text: ?*atom.TextReloc = null,
         kind: enum { code, data, either },
+        pointer: bool = false,
     }) = .empty,
     atoms: std.ArrayList(atom.Atom) = .empty,
     data: std.ArrayList(atom.Data) = .empty,
@@ -378,6 +380,7 @@ const Resolver = struct {
                         .target = &ref.target,
                         .offset = &ref.target_offset,
                         .delta = rel.addend,
+                        .pointer = true,
                         .kind = switch (sym.info.type) {
                             .FUNC => .code,
                             .OBJECT => .data,
@@ -1218,9 +1221,9 @@ test "adjacent PC32 slots keep the text base and the full RELA addend" {
 
 test "section and local object pointers can refer back to their own storage" {
     var b = pointers();
-    b[108] = 3; // SECTION + 15
+    b[108] = 3; // SECTION + 16, one past the table
     b[110] = 5;
-    b[632] = 15;
+    b[632] = 16;
     b[132] = 1; // LOCAL OBJECT at 3, addend -3
     b[134] = 5;
     b[136] = 3;
@@ -1232,10 +1235,10 @@ test "section and local object pointers can refer back to their own storage" {
     try testing.expectEqual(1, result.data.len);
     const d = result.data[0];
     try testing.expectEqualDeep(@as([]const atom.Pointer, &.{
-        .{ .target = d.name, .offset = 0, .encoding = .abs64, .target_offset = 15 },
+        .{ .target = d.name, .offset = 0, .encoding = .abs64, .target_offset = 16 },
         .{ .target = d.name, .offset = 8, .encoding = .abs64, .target_offset = 0 },
     }), d.pointers);
-    b[632] = 16;
+    b[632] = 17;
     try testing.expectError(error.UnsupportedRelocation, elf_object.Reader.init(&b));
 }
 
@@ -1266,9 +1269,17 @@ test "pointer fields reject overlap, overrun, wrong kinds and overflowing addend
     b[108] = 0x11;
     try testing.expectError(error.WrongSymbolKind, resolve(testing.allocator, &.{}, &inputs, &.{}, "c"));
     b[108] = 0x10;
-    for ([_]i64{ std.math.minInt(i64), -5, 4, std.math.maxInt(i64) }) |addend| {
+    for ([_]i64{ std.math.minInt(i64), -5, 5, std.math.maxInt(i64) }) |addend| {
         std.mem.writeInt(i64, b[656..664], addend, .little);
         try testing.expectError(error.UnsupportedRelocation, resolve(testing.allocator, &.{}, &inputs, &.{}, "c"));
+    }
+    // d occupies bytes 4..8. Both untyped and typed references can hold d + sizeof(d).
+    std.mem.writeInt(i64, b[656..664], 4, .little);
+    for ([_]u8{ 0x10, 0x11 }) |info| {
+        b[132] = info;
+        var result = try resolve(testing.allocator, &.{}, &inputs, &.{}, "c");
+        defer result.deinit();
+        try testing.expectEqual(8, result.data[0].pointers[1].target_offset);
     }
 }
 

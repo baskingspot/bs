@@ -32,6 +32,7 @@ pub const TextReloc = struct {
 };
 
 /// An absolute address, or a signed 32-bit displacement from the field.
+/// An absolute pointer may denote one past the end of a data atom.
 /// For PC32 the target is the first span of an intact text section and
 /// target_offset is the RELA addend, including any jump-table slot bias.
 pub const Pointer = struct {

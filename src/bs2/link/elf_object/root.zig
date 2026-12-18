@@ -333,7 +333,7 @@ pub const Reader = struct {
                     if (!definedDataTarget(target)) return error.UnsupportedRelocation;
                     const section = try reader.dataSection(target);
                     const at = @as(i128, target.value) + rel.addend;
-                    if (at < 0 or at >= section.size or at > std.math.maxInt(u32)) return error.UnsupportedRelocation;
+                    if (at < 0 or at > section.size or at > std.math.maxInt(u32)) return error.UnsupportedRelocation;
                 }
             }
         }

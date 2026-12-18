@@ -238,7 +238,7 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
                 std.mem.writeInt(i32, image[at + p.offset ..][0..4], std.math.cast(i32, delta) orelse return error.InvalidAtom, .little);
                 continue;
             }
-            if (p.target_offset >= dest.size) return error.InvalidAtom;
+            if (p.target_offset > dest.size or (p.target_offset == dest.size and dest.start < end)) return error.InvalidAtom;
             const address = base + @as(u64, @intCast(dest.start)) + p.target_offset;
             std.mem.writeInt(u64, image[at + p.offset ..][0..8], address, .little);
         }
@@ -644,7 +644,7 @@ test "absolute slots use final virtual addresses across RX, R, RW and zero fill"
         }),
         .initialized("answer", .rodata, slots, 1, &.{
             .{ .offset = 0, .target = "table", .encoding = .abs64, .target_offset = 0 },
-            .{ .offset = 8, .target = "zero", .encoding = .abs64, .target_offset = 7 },
+            .{ .offset = 8, .target = "zero", .encoding = .abs64, .target_offset = 8 },
         }),
     }, "main");
     defer gpa.free(image);
@@ -652,7 +652,7 @@ test "absolute slots use final virtual addresses across RX, R, RW and zero fill"
     try testing.expectEqual(0x40012f, std.mem.readInt(u64, image[0x2001..0x2009], .little));
     try testing.expectEqual(0x40100c, std.mem.readInt(u64, image[0x2009..0x2011], .little));
     try testing.expectEqual(0x402000, std.mem.readInt(u64, image[0x1000..0x1008], .little));
-    try testing.expectEqual(0x402027, std.mem.readInt(u64, image[0x1008..0x1010], .little));
+    try testing.expectEqual(0x402028, std.mem.readInt(u64, image[0x1008..0x1010], .little));
     try testing.expectEqual('!', image[0x2000]);
     try testing.expectEqual('.', image[0x1010]);
 }
