@@ -45,20 +45,25 @@ const RecordValue = struct {
     ty: *const Program.Record,
     ptr: ir.Ref,
     producer: ?usize = null,
+    // Even a read-only projection can observe later writes through this binding.
     writer: ?Inst.Ref = null,
-    borrowed: bool = false,
+    borrow: enum { none, read_only, writable } = .none,
     // A callee may project any slice, even after a descriptor assignment.
     borrows_local: bool = false,
 
     fn borrowLocal(r: *RecordValue, in_loop: bool) !void {
         // On a back edge even earlier reads can observe this descriptor.
-        if (r.borrowed or (in_loop and !r.borrows_local)) return error.UnsupportedBody;
+        if (r.borrow != .none or (in_loop and !r.borrows_local)) return error.UnsupportedBody;
         r.borrows_local = true;
     }
 
     fn writable(r: RecordValue, base: Inst.Ref) bool {
         // A const binding can still hold a mutable pointer, never a mutable copy.
-        return r.writer != null and (r.borrowed or r.writer == base);
+        return switch (r.borrow) {
+            .none => r.writer == base,
+            .read_only => false,
+            .writable => true,
+        };
     }
 };
 // comptime_int has no storage width. Keep these locals in the wrapper's
@@ -1708,7 +1713,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
             .ty = ty.elem.record,
             .ptr = try s.parameter(.qword),
             .writer = if (ty.passing == .writable) param.toRef() else null,
-            .borrowed = true,
+            .borrow = if (ty.passing == .writable) .writable else .read_only,
         } } else if (ty.passing == .read_only or ty.passing == .writable or ty.passing.isMany() or ty.passing == .many_string)
             .borrowed(ty, try s.parameter(.qword))
         else if (ty.passing.isSlice() or ty.passing.isArray())
@@ -3940,7 +3945,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (s.locals.get(ptr)) |local| {
                 if (local == .packed_value or local == .pointer_attrs) return local;
                 if (local == .comptime_integer) return s.loadVariable(ptr);
-                if (local == .record and !local.record.borrowed) return s.recordCopy(local.record);
+                if (local == .record and local.record.borrow == .none) return s.recordCopy(local.record);
                 if (local == .sequence and local.sequence.array and local.sequence.writer != .none) return s.arrayCopy(local.sequence);
             }
             break :blk false;
@@ -4409,7 +4414,7 @@ fn recordSource(s: *const Sema, ref: Inst.Ref) Inst.Ref {
 }
 
 fn inferVariable(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref) !?Variable {
-    if (s.locals.get(s.recordSource(rhs))) |initial| if (initial == .record and !initial.record.borrowed) {
+    if (s.locals.get(s.recordSource(rhs))) |initial| if (initial == .record and initial.record.borrow == .none) {
         try s.bindMutableAggregate(dest, try s.recordCopy(initial.record));
         return null;
     };
@@ -5802,7 +5807,7 @@ fn arrayCopy(s: *Sema, seq: Sequence) !Local {
 fn recordArgument(s: *Sema, record: RecordValue) !ir.Ref {
     // Later arguments or the callee itself can write through an alias.
     // Only an immutable value already has its own stable storage.
-    if (record.writer == null and !record.borrowed) return record.ptr;
+    if (record.writer == null and record.borrow == .none) return record.ptr;
     return (try s.recordCopy(record)).record.ptr;
 }
 
@@ -5810,7 +5815,7 @@ fn recordCopy(s: *Sema, record: RecordValue) !Local {
     var copy = record;
     copy.ptr = try s.stackSpace(record.ty.layout);
     copy.writer = null;
-    copy.borrowed = false;
+    copy.borrow = .none;
     try s.copyRecordFields(copy.ptr, record);
     return .{ .record = copy };
 }
@@ -5907,7 +5912,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         return s.storeCursor(cursor, seq);
     }
     if (s.locals.get(store.lhs)) |dest| if (dest == .record) {
-        if (dest.record.borrowed or !dest.record.writable(store.lhs)) return error.TypeMismatch;
+        if (dest.record.borrow != .none or !dest.record.writable(store.lhs)) return error.TypeMismatch;
         const src = try s.recordOperand(store.rhs, dest.record.ty, 0);
         if (dest.record.ty.factory != null) {
             const a = dest.record.producer orelse return error.UnsupportedBody;
@@ -8710,7 +8715,7 @@ fn recordOperand(s: *Sema, arg: Inst.Ref, ty: *const Program.Record, depth: u32)
         .struct_init, .struct_init_empty => try s.aggregateInit(inst, depth, null),
         else => return error.TypeMismatch,
     };
-    if (obj != .record or obj.record.borrowed) return error.TypeMismatch;
+    if (obj != .record or obj.record.borrow != .none) return error.TypeMismatch;
     if (!ty.sameType(obj.record.ty)) return error.TypeMismatch;
     return obj.record;
 }
@@ -9388,7 +9393,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     break :blk .{ .inline_mask = value.bool_vector };
                 }
                 if (value == .record and value.record.ty.local() != null) {
-                    if (callee != p or value.record.borrowed or expansion != null) return error.UnsupportedSignature;
+                    if (callee != p or value.record.borrow != .none or expansion != null) return error.UnsupportedSignature;
                     inferred = try s.recordArgument(value.record);
                     borrows_local = borrows_local or value.record.borrows_local;
                     break :blk .{ .inferred_record = value.record.ty };
@@ -10251,9 +10256,8 @@ fn recordField(s: *Sema, record: RecordValue, f: Program.Record.Field, base: Ins
             .record = .{
                 .ty = child,
                 .ptr = try s.fieldPtr(record.ptr, f.offset),
-                // A setter can retain a slice in the enclosing binding.
-                .writer = if (record.writable(base)) record.writer else null,
-                .borrowed = true,
+                .writer = record.writer,
+                .borrow = if (record.writable(base)) .writable else .read_only,
                 .borrows_local = record.borrows_local and child.hasSlice(.any),
             },
         },

@@ -110,6 +110,33 @@ test "a later argument can change the slice borrowed through an earlier pointer"
     try testing.expectEqual(4, s.committed.?.reused);
 }
 
+test "a nested pointer receiver observes a later setter through another alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Box = struct {
+        \\    state: State,
+        \\    const State = struct {
+        \\        path: ?[]const u8 = null,
+        \\        fn create() State { return .{}; }
+        \\        fn set(s: *State, x: []const u8) u8 { s.path = x; return 1; }
+        \\        fn get(s: *const State, _: u8) ?[]const u8 { return s.path; }
+        \\        fn snapshot(s: State, _: u8) ?[]const u8 { return s.path; }
+        \\    };
+        \\};
+        \\export fn start() u8 { return read().?[0]; }
+        \\fn read() ?[]const u8 {
+        \\    var b = Box{ .state = .create() };
+        \\    if (b.state.set("K") == 0) return null;
+        \\    var a = [_]u8{5}; a[0] = 4;
+        \\    const p = &b;
+    ;
+    const safe = prefix ++ "return p.state.snapshot(b.state.set(&a)); }";
+    try tests.checkSource(&s, safe, "start", 'K');
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "return p.state.get(b.state.set(&a)); }", "start"));
+    try tests.checkSource(&s, safe, "start", 'K');
+}
+
 test "optional nested records keep both slices and discard only the payload" {
     var s = Session.init(gpa);
     defer s.deinit();
