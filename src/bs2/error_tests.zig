@@ -1229,6 +1229,30 @@ test "a resuming catch carries its writes to the next iteration" {
     , "main", 3);
 }
 
+test "discarded catch evaluates the operand once and demands labels only on failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var count: u32 = 0;
+        \\fn next(ok: bool) error{End}!u32 {
+        \\    count += 1;
+        \\    if (!ok) return error.End;
+        \\    return 55;
+        \\}
+        \\fn read(ok: bool) u32 {
+        \\    _ = next(ok) catch |err| switch (err) { error.End => return 7 };
+        \\    return 3;
+        \\}
+        \\export fn start() u32 {
+        \\    const x: anyerror!u32 = 1;
+        \\    _ = x catch |err| switch (err) { comptime unreachable => unreachable, else => unreachable };
+        \\    const a = read(true);
+        \\    const b = read(false);
+        \\    return count * 100 + a * 10 + b;
+        \\}
+    , "start", 237);
+}
+
 test "catch switch runs stores before a bare return only on failure" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -3573,6 +3597,36 @@ test "known guards retain loop calls before the labeled exit and skip later call
         \\    return data[0] + data[1];
         \\}
     , "start", 42);
+}
+
+test "a captured error breaks past the success effects and keeps its type in a generic call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn code(err: anytype) u32 {
+        \\    if (@typeInfo(@TypeOf(err)) != .error_set) unreachable;
+        \\    if (err == error.Bad) return 3;
+        \\    return 7;
+        \\}
+        \\fn read(input: anytype) u32 {
+        \\    var n: u32 = 1;
+        \\    done: {
+        \\        const payload = input catch |err| {
+        \\            n = code(err);
+        \\            break :done;
+        \\        };
+        \\        _ = payload;
+        \\        n += 8;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u32 {
+        \\    const a: error{Other,Bad}!void = error.Bad;
+        \\    const b: error{Other,Bad}!void = {};
+        \\    const c: error{Other,Bad}!void = error.Other;
+        \\    return read(a) * 100 + read(b) * 10 + read(c);
+        \\}
+    , "start", 397);
 }
 
 test "runtime labeled break joins the exchange count and skips loop writes" {

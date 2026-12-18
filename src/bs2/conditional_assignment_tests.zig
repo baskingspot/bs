@@ -64,6 +64,50 @@ test "a hint belongs to one branch entry and needs a BranchHint member" {
     try tests.checkSource(&s, "export fn start() u8 { if (true" ++ rhs, "start", 7);
 }
 
+test "guarded breaks join in the declared enum type on both sides of the boundary" {
+    const source =
+        \\export fn pick(n: u8) u16 {
+        \\    const E = enum { low, high };
+        \\    const tag: E = b: {
+        \\        if (n < 93) { break :b .low; }
+        \\        break :b .high;
+        \\    };
+        \\    if (tag == .low) return 11;
+        \\    return 317;
+        \\}
+    ;
+    var expected: [256]usize = @splat(317);
+    @memset(expected[0..93], 11);
+    try checkPick(source, &expected, 8);
+}
+
+test "local literal edits select a break before evaluating its folded switch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "ab", "ac", "zb" }, .{ 17, 29, 41 }) |bytes, expected| {
+        try tests.checkSource(&s,
+            \\export fn start() u8 {
+            \\    const S = struct {
+            \\        const text =
+        ++ "\"" ++ bytes ++ "\";" ++
+            \\        inline fn choose(x: anytype) @TypeOf(x) {
+            \\            return switch (x) { 3 => 17, 4 => 29, else => unreachable };
+            \\        }
+            \\        fn read() u8 {
+            \\            const n = b: {
+            \\                if (text[0] == 'a' and text[1] == 'b') break :b choose(3);
+            \\                if (text[0] == 'a') break :b choose(4);
+            \\                return 41;
+            \\            };
+            \\            return n;
+            \\        }
+            \\    };
+            \\    return S.read();
+            \\}
+        , "start", expected);
+    }
+}
+
 test "grouping a labeled initializer preserves its write and break value" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
