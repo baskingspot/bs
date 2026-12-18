@@ -5,6 +5,187 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "forward slices and a wide literal through inline tuple expansion across format edits" {
+    const body =
+        \\export fn start() u8 { return read(u8, fmt, "*9", 3); }
+        \\fn read(comptime T: type, comptime pattern: []const u8, xs: []const T, n: T) T {
+        \\    return pick(T, pattern, xs, .{ n, wide(18446744073709551615) }, n);
+        \\}
+        \\fn wide(x: anytype) @TypeOf(x) { return x; }
+        \\fn first(comptime pattern: []const u8) comptime_int { return pattern[0]; }
+        \\inline fn pick(comptime T: type, comptime pattern: []const u8, xs: []const T, args: anytype, bias: T) T {
+        \\    if (args[1] != 18446744073709551615) return 0;
+        \\    const key = first(pattern);
+        \\    if (key == 'L') return xs[0] + args[0];
+        \\    if (key == 'R') return xs[1] - bias;
+        \\    @compileError("invalid pattern");
+        \\}
+    ;
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const left = "const fmt = \"L\";\n" ++ body;
+    const right = "const fmt = \"R\";\n" ++ body;
+    for ([_]struct { [:0]const u8, u8 }{ .{ left, 45 }, .{ right, 54 } }) |case| {
+        const image = try session.compile(case[0], "start");
+        defer gpa.free(image);
+        try testing.expectEqual(2, session.committed.?.units.count());
+        if (tests.native) try tests.execute(image, .{ .exited = case[1] });
+    }
+    try testing.expectError(error.ComptimeError, session.compile("const fmt = \"X\";\n" ++ body, "start"));
+    const recovered = try session.compile(right, "start");
+    defer gpa.free(recovered);
+    if (tests.native) try tests.execute(recovered, .{ .exited = 54 });
+}
+
+test "comptime byte slices specialize by content across named edits and replay" {
+    const body =
+        \\fn read(comptime fmt: []const u8) usize { return if (fmt[0] == 0) fmt.len + fmt[1] else @compileError("bad prefix"); }
+        \\fn wrap(comptime fmt: []const u8) usize { return read(fmt); }
+        \\export fn start() usize { return wrap("\x00A") + wrap(word); }
+    ;
+    var session = Session.init(gpa);
+    defer session.deinit();
+    for ([_]struct { [:0]const u8, usize, usize }{
+        .{ "const word = \"\\x00B\";\n" ++ body, 5, 0 },
+        .{ "const word = \"\\x00A\";\n" ++ body, 3, 2 },
+        .{ "const word = \"\\x00\\x41\";\n" ++ body, 3, 3 },
+        .{ "const word = \"\\x00C\";\n" ++ body, 5, 2 },
+    }) |case| {
+        const image = try session.compile(case[0], "start");
+        defer gpa.free(image);
+        try testing.expectEqual(case[1], session.committed.?.units.count());
+        try testing.expectEqual(case[2], session.committed.?.reused);
+        var clean = Session.init(gpa);
+        defer clean.deinit();
+        const fresh = try clean.compile(case[0], "start");
+        defer gpa.free(fresh);
+        try testing.expectEqualSlices(u8, fresh, image);
+    }
+}
+
+test "inline tuples evaluate all elements once in argument order" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const image = try session.compile(
+        \\fn first() u8 { return 2; }
+        \\fn unused() u8 { return 9; }
+        \\fn last() u8 { return 4; }
+        \\fn after() u8 { return 1; }
+        \\inline fn read(xs: anytype, n: u8) u8 {
+        \\    if (xs.len != 4) return 99;
+        \\    if (xs[1]) return xs[3] * 10 + xs[0] + xs[0] + n;
+        \\    return 88;
+        \\}
+        \\export fn start() u8 { return read(.{ first(), true, unused(), last() }, after()); }
+    , "start");
+    defer gpa.free(image);
+    const calls = session.committed.?.units.get("start").?.relocations;
+    try testing.expectEqual(4, calls.len);
+    for (calls, [_][]const u8{ "root.zig:first", "root.zig:unused", "root.zig:last", "root.zig:after" }) |call, expected| {
+        try testing.expectEqualStrings(expected, call.target);
+    }
+    if (tests.native) try tests.execute(image, .{ .exited = 45 });
+}
+
+test "inline tuples preserve scalar types and static indices across forwarding" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    _ = try session.request("root.zig", null);
+    try testing.expectEqual(null, try session.supply(
+        \\inline fn equal(xs: anytype) bool { return xs[0] == xs[xs.len - 1]; }
+        \\inline fn check(expected: anytype, actual: anytype) u8 {
+        \\    const pair = .{ expected, actual };
+        \\    return if (equal(pair)) 42 else 8;
+        \\}
+        \\export fn start(x: u16) u8 { return check(300, x); }
+    ));
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const job = (try session.next(arena.allocator())).?;
+    const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+    try testing.expectEqual(42, try job.input.execute(&.{300}, &.{}, scratch, 16));
+    try testing.expectEqual(8, try job.input.execute(&.{44}, &.{}, scratch, 16));
+}
+
+test "private tuples forward runtime slots and specialize by shape, type and literal" {
+    const body =
+        \\fn pick(a: i32, xs: anytype, b: i32) i32 {
+        \\    if (xs.len == 3) return a - b + xs[0] + xs[1] + 3;
+        \\    return a - b + xs[0] + xs[1] + 2;
+        \\}
+        \\fn pass(xs: anytype) i32 { return pick(20, xs, 3); }
+        \\export fn start() i32 { return pass(.{
+    ;
+    const a = body ++ "@as(i16, -4), 6 }); }";
+    const b = body ++ "@as(i16, -2), 6 }); }";
+    try checkRevisions(&.{
+        .{ a, 21, 3, 0 },
+        .{ b, 23, 3, 2 },
+        .{ b, 23, 3, 3 },
+        .{ body ++ "@as(i16, -2), 9 }); }", 26, 3, 0 },
+        .{ body ++ "@as(i32, -2), 9 }); }", 26, 3, 0 },
+        .{ body ++ "@as(i32, -2), 9, true }); }", 27, 3, 0 },
+    });
+}
+
+test "comptime forwarding binds tuple words after all parameters" {
+    try checkRevisions(&.{.{
+        \\fn pick(xs: anytype, n: u8) u8 {
+        \\    if (xs[0]) return xs[1] + xs[2] + n;
+        \\    @compileError("bad flag");
+        \\}
+        \\fn pass(xs: anytype) u8 { return pick(xs, 3); }
+        \\export fn start() u8 { return comptime pass(.{ true, 4, @as(u8, 35) }); }
+        ,
+        42,
+        1,
+        0,
+    }});
+}
+
+test "tuple boundaries distinguish instances with identical flattened fields" {
+    const body = "fn count(x: anytype, y: anytype) usize { return 10 * x.len + y.len; }\n";
+    try checkRevisions(&.{
+        .{ body ++ "export fn start() usize { return count(.{}, .{ 4, 5 }); }", 2, 2, 0 },
+        .{ body ++ "export fn start() usize { return count(.{4}, .{5}); }", 11, 2, 0 },
+        .{ body ++ "export fn start() usize { return count(.{ 4, 5 }, .{}); }", 20, 2, 0 },
+    });
+}
+
+test "private tuple slots include adjacent parameters and evaluate unused fields once" {
+    const prefix =
+        \\fn first() u8 { return 2; }
+        \\fn unused() u8 { return 9; }
+        \\fn last() u8 { return 4; }
+        \\fn after() u8 { return 1; }
+        \\fn read(xs: anytype, n: u8) u8 { return xs[15] * 10 + xs[0] + xs[0] + n; }
+        \\fn run(x: u8) u8 { return read(.{ first(), 3, unused(), x, x, x, x, x, x, x, x, x, x, x, x, last(),
+    ;
+    const suffix = " }, after()); } export fn start() u8 { return run(7); }";
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const image = try session.compile(prefix ++ suffix, "start");
+    defer gpa.free(image);
+    const calls = session.committed.?.units.get("root.zig:run").?.relocations;
+    try testing.expectEqual(5, calls.len);
+    for (calls[0..4], [_][]const u8{ "root.zig:first", "root.zig:unused", "root.zig:last", "root.zig:after" }) |call, expected| {
+        try testing.expectEqualStrings(expected, call.target);
+    }
+    if (tests.native) try tests.execute(image, .{ .exited = 45 });
+    try testing.expectError(error.UnsupportedSignature, session.compile(prefix ++ "x" ++ suffix, "start"));
+    try testing.expectError(error.UnsupportedSignature, session.compile(prefix ++ "x, x" ++ suffix, "start"));
+}
+
+test "tuple reads require static in-range indices" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const body = "fn pick(xs: anytype, i: usize) u8 { return xs[i]; }";
+    const call = "fn index() usize { return 1; } export fn start() u8 { return pick(.{ 7, 9 }, index()); }";
+    try testing.expectError(error.RuntimeArgument, session.compile("inline " ++ body ++ call, "start"));
+    try testing.expectError(error.RuntimeArgument, session.compile(body ++ call, "start"));
+    try testing.expectError(error.IndexOutOfBounds, session.compile("inline " ++ body ++ "export fn start() u8 { return pick(.{ 7, 9 }, 2); }", "start"));
+}
+
 test "inline calls rejoin the caller and follow body and convention edits" {
     const body = "fn f(x: u8) u8 { if (x == 0) return 7; return if (x == 1) 8 else x; }\n";
     const calls = "fn run(x: u8) u8 { return f(x) + f(x + 1); } export fn start() u8 { return run(0) + run(1); }";
@@ -160,6 +341,54 @@ test "generic instances follow demand, signatures and body edits" {
         .{ wide ++ one, 31, 2, 1 },
         .{ wide ++ both, 45, 3, 1 },
     });
+}
+
+test "generic slices share an instance per element type across edits" {
+    const params = "fn pick(comptime T: type, a: []const T, b: []const T) ";
+    const guard = "{ if (a.len != b.len) return a[1]; ";
+    const pick = params ++ "T " ++ guard ++ "return b[0]; }\n";
+    const calls =
+        \\export fn start() u16 {
+        \\    const xs = [_]u16{ 9, 530, 33 };
+        \\    return pick(u16, xs[0..], xs[1..]) - 500 + pick(u8, "xy", "\x05z") + pick(u8, "x\x07", "");
+        \\}
+    ;
+    try checkRevisions(&.{
+        .{ pick ++ calls, 42, 3, 0 },
+        .{ "const pad = 0;\n" ++ pick ++ calls, 42, 3, 3 },
+        .{ params ++ "T " ++ guard ++ "return b[1]; }\n" ++ calls, 159, 3, 1 },
+        .{ params ++ "u16 " ++ guard ++ "return b[1]; }\n" ++ calls, 159, 3, 0 },
+    });
+}
+
+test "generic slices require matching integer elements and runtime storage" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const size = "fn size(comptime T: type, xs: []const T) usize { return xs.len; }\n";
+    const call = "export fn start() usize { return size(u8, \"abc\"); }";
+    const image = try session.compile(size ++ call, "start");
+    defer gpa.free(image);
+    try testing.expectError(error.TypeMismatch, session.compile(size ++ "export fn start() usize { return size(i8, \"abc\"); }", "start"));
+    try testing.expectError(error.UnsupportedSignature, session.compile("fn size(comptime T: type, xs: []T) usize { return xs.len; }\n" ++ call, "start"));
+    try testing.expectError(error.UnsupportedSignature, session.compile("fn size(comptime T: type, comptime xs: []const T) usize { return xs.len; }\n" ++ call, "start"));
+    try testing.expectError(error.UnsupportedSignature, session.compile("fn size(comptime T: type, xs: []const T) @TypeOf(xs) { return xs[0]; }\n" ++ call, "start"));
+}
+
+test "generic slices count two runtime slots and type arguments count none" {
+    const pair = "_: []const T, _: []const T, ";
+    const params = "fn last(comptime T: type, " ++ pair ++ pair ++ pair ++ "_: []const T, xs: []const T";
+    const body = ") usize { return xs.len; } export fn start() usize { return last(u8, \"\", \"\", \"\", \"\", \"\", \"\", \"\", \"end\"";
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const image = try session.compile(params ++ body ++ "); }", "start");
+    defer gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 3 });
+    const replay = try session.compile("const pad = 0;\n" ++ params ++ body ++ "); }", "start");
+    defer gpa.free(replay);
+    try testing.expectEqual(2, session.committed.?.reused);
+    if (tests.native) try tests.execute(replay, .{ .exited = 3 });
+    try testing.expectError(error.UnsupportedSignature, session.compile(params ++ ", _: u8" ++ body ++ ", 0); }", "start"));
+    try testing.expectError(error.UnsupportedSignature, session.compile(params ++ ", _: []const T" ++ body ++ ", \"\"); }", "start"));
 }
 
 fn checkRevisions(cases: []const struct { [:0]const u8, u8, usize, usize }) !void {

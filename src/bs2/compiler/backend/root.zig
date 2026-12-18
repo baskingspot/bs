@@ -11,7 +11,15 @@ const names = @import("names");
 
 const arch: std.Target.Cpu.Arch = .x86_64;
 const os: std.Target.Os.Tag = .linux;
-const Field = union(enum) { zig_backend, optimize, object_format, arch, os, endian, boolean: bool };
+const Field = union(enum) {
+    zig_backend: std.lang.CompilerBackend,
+    optimize: std.lang.Optimize,
+    object_format: std.Target.ObjectFormat,
+    arch: std.Target.Cpu.Arch,
+    os: std.Target.Os.Tag,
+    endian: std.lang.Endian,
+    boolean: bool,
+};
 
 pub const Comparison = struct {
     namespace: @FieldType(names.Path, "start"),
@@ -28,13 +36,8 @@ pub const Comparison = struct {
     pub fn resolve(c: Comparison, namespace: enum { builtin, other }) error{InvalidBackendMember}!?bool {
         if (namespace == .other) return null;
         const result = switch (c.field) {
-            .zig_backend => try matches(std.lang.CompilerBackend.stage2_x86_64, c.member),
-            .optimize => try matches(std.lang.Optimize.debug, c.member),
-            .object_format => try matches(std.Target.ObjectFormat.default(os, arch), c.member),
-            .arch => try matches(arch, c.member),
-            .os => try matches(os, c.member),
-            .endian => try matches(arch.endian(), c.member),
             .boolean => |value| value,
+            inline else => |value| try matches(value, c.member),
         };
         return result != c.unequal;
     }
@@ -51,12 +54,12 @@ fn pathIs(fields: []const []const u8, expected: []const []const u8) bool {
 }
 
 fn platformField(fields: []const []const u8) ?Field {
-    if (pathIs(fields, &.{"zig_backend"})) return .zig_backend;
-    if (pathIs(fields, &.{"mode"}) or pathIs(fields, &.{"optimize"})) return .optimize;
-    if (pathIs(fields, &.{"object_format"}) or pathIs(fields, &.{ "target", "ofmt" })) return .object_format;
+    if (pathIs(fields, &.{"zig_backend"})) return .{ .zig_backend = .stage2_x86_64 };
+    if (pathIs(fields, &.{"mode"}) or pathIs(fields, &.{"optimize"})) return .{ .optimize = .debug };
+    if (pathIs(fields, &.{"object_format"}) or pathIs(fields, &.{ "target", "ofmt" })) return .{ .object_format = .default(os, arch) };
     const rest = if (fields.len > 0 and std.mem.eql(u8, fields[0], "target")) fields[1..] else fields;
-    if (pathIs(rest, &.{ "cpu", "arch" })) return .arch;
-    if (pathIs(rest, &.{ "os", "tag" })) return .os;
+    if (pathIs(rest, &.{ "cpu", "arch" })) return .{ .arch = arch };
+    if (pathIs(rest, &.{ "os", "tag" })) return .{ .os = os };
     return null;
 }
 
@@ -98,8 +101,21 @@ pub fn read(zir: *const Zir, index: Inst.Index) ?Comparison {
     const bin = zir.extraData(Inst.Bin, inst.data.pl_node.payload_index).data;
     const lhs = zir.instructions.get(@backingInt(bin.lhs.toIndex() orelse return null));
     const rhs = zir.instructions.get(@backingInt(bin.rhs.toIndex() orelse return null));
-    const field, const ref, const literal = if (lhs.tag == .enum_literal) .{ rhs, bin.rhs, lhs } else .{ lhs, bin.lhs, rhs };
+    const ref, const literal = if (lhs.tag == .enum_literal) .{ bin.rhs, lhs } else .{ bin.lhs, rhs };
     if (literal.tag != .enum_literal) return null;
+    const operand = readEnum(zir, ref) orelse return null;
+    return .{
+        .namespace = operand.namespace,
+        .field = operand.field,
+        .member = literal.data.str_tok.get(zir.*),
+        .unequal = inst.tag == .cmp_neq,
+    };
+}
+
+/// The caller must establish that the namespace resolves to builtin.
+pub fn readEnum(zir: *const Zir, ref: Inst.Ref) ?struct { namespace: @FieldType(names.Path, "start"), field: Field } {
+    const field = zir.instructions.get(@backingInt(ref.toIndex() orelse return null));
+    var scratch: [3][]const u8 = undefined;
     const path = switch (field.tag) {
         .field_ptr_load => names.read(zir, ref, null, &scratch) catch return null,
         .field_call => blk: {
@@ -113,9 +129,7 @@ pub fn read(zir: *const Zir, index: Inst.Index) ?Comparison {
     if (field.tag == .field_call and kind != .arch) return null;
     return .{
         .namespace = path.start,
-        .field = if (field.tag == .field_call) .endian else kind,
-        .member = literal.data.str_tok.get(zir.*),
-        .unequal = inst.tag == .cmp_neq,
+        .field = if (field.tag == .field_call) .{ .endian = arch.endian() } else kind,
     };
 }
 

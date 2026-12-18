@@ -376,6 +376,10 @@ const Snapshot = struct {
                     read.* = .layout(p.records.get(read.owner).?);
                     continue;
                 }
+                if (read.fact == .enum_source) {
+                    if (reuse) read.* = .enumSource(p, p.decls.getIndex(read.owner).?);
+                    continue;
+                }
                 read.owner = try a.dupe(u8, read.owner);
                 read.name = try a.dupe(u8, read.name);
             }
@@ -711,6 +715,7 @@ test {
     _ = @import("bool_comparison_tests.zig");
     _ = @import("comptime_tests.zig");
     _ = @import("entry_tests.zig");
+    _ = @import("enum_tests.zig");
     _ = @import("error_tests.zig");
     _ = @import("float_tests.zig");
     _ = @import("generic_tests.zig");

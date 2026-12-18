@@ -7,6 +7,65 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "imported target switches replay only the selected scalar" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const flags = @import("std").flags;
+        \\export fn main() u8 { return if (flags.enabled) flags.number else 3; }
+    };
+    const prefix =
+        \\const b = @import("builtin");
+        \\const platform = b;
+        \\pub const enabled = switch (platform.zig_backend) {
+        \\    .stage2_aarch64, .stage2_spirv => false,
+        \\    else => !false,
+        \\};
+        \\pub const number: u8 = switch (@import("builtin").target.cpu.arch) {
+        \\    .aarch64 => @compileError("inactive"),
+        \\    .x86, .x86_64 => @import("leaf.zig").n + 2,
+        \\    else =>
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for ([_]struct { [:0]const u8, [:0]const u8, u8, usize }{
+        .{ prefix ++ " @import(\"missing.zig\").n };", "pub const n = 11;", 13, 0 },
+        .{ prefix ++ " 99 };", "pub const n = 11;", 13, 1 },
+        .{ prefix ++ " 99 };", "pub const n = 40;", 42, 0 },
+        .{ "pub const enabled = switch (@import(\"builtin\").zig_backend) { .stage2_x86_64 => false, else => true };", "", 3, 0 },
+        .{ prefix ++ " 99 };", "pub const n = 11;", 13, 0 },
+    }) |edit| {
+        const files = [_]Session.Source{
+            root,
+            .{ .path = "std:std.zig", .bytes = "pub const flags = @import(\"flags.zig\");" },
+            .{ .path = "std:flags.zig", .bytes = edit[0] },
+            .{ .path = "std:leaf.zig", .bytes = edit[1] },
+        };
+        const image = try s.compileFiles(&files, "main");
+        defer gpa.free(image);
+        try testing.expectEqual(edit[3], s.committed.?.reused);
+        var fresh = Session.init(gpa);
+        defer fresh.deinit();
+        try fresh.beginFiles(&files, "main");
+        try tests.checkScalarRevision(&fresh, image, edit[2], null);
+    }
+}
+
+test "target switches require a builtin binding, valid labels and a valid selected result" {
+    const binding = "const builtin = @import(\"builtin\");";
+    const start = "const n: u8 = switch (builtin.os.tag) { .linux => 7, ";
+    const end = "else => 0 }; export fn main() u8 { return n; }";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compile(binding ++ start ++ end, "main");
+    defer gpa.free(image);
+    for ([_][:0]const u8{
+        "const builtin = struct {};" ++ start ++ end,
+        binding ++ start ++ ".x86_64 => 1, " ++ end,
+        binding ++ start ++ ".windows, .linux => 1, " ++ end,
+        binding ++ "const n: u8 = switch (builtin.os.tag) { .linux => @compileError(\"active\"), " ++ end,
+    }) |source| try testing.expectError(error.UnsupportedExpression, s.begin(source, "main"));
+    try testing.expectError(error.OutOfRange, s.begin(binding ++ "const n: u8 = switch (builtin.os.tag) { .linux => 256, " ++ end, "main"));
+}
+
 const Edit = struct {
     enabled: bool = true,
     right: bool = false,

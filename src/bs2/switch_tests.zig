@@ -6,6 +6,63 @@ const ir = @import("ir");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "sparse enum arms read tuple elements inside a type info capture" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\const Mode = enum(u8) { a = 3, b = 17, c = 209 };
+        \\fn score(comptime T: type, xs: anytype) u16 {
+        \\    const key: Mode = @fromBackingInt(xs[0]);
+        \\    return switch (@typeInfo(T)) {
+        \\        .int => |info| switch (key) {
+        \\            Mode.a => info.bits,
+        \\            .b, .c => info.bits + xs[1],
+        \\        },
+        \\        else => @compileError("unused"),
+        \\    };
+        \\}
+        \\fn check(x: u8) u16 { return score(i16, .{ x, 7 }); }
+        \\export fn answer() u16 { return check(3) + check(17) + check(209); }
+    , "answer");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 62 });
+}
+
+test "selected integer captures follow imported type edits and leave other arms lazy" {
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const T = @import("types.zig").Number;
+        \\fn score(comptime U: type) u16 {
+        \\    const width = switch (@typeInfo(U)) {
+        \\        .int => |info| info.bits,
+        \\        .bool => 3,
+        \\        else => @compileError("inactive"),
+        \\    };
+        \\    return switch (@typeInfo(U)) {
+        \\        .int => |info| switch (info.signedness) {
+        \\            .signed => width + 1,
+        \\            .unsigned => width,
+        \\        },
+        \\        .bool => width,
+        \\        else => @compileError("inactive"),
+        \\    };
+        \\}
+        \\export fn answer() u16 { return score(T); }
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ .{ "u8", 8 }, .{ "i8", 9 }, .{ "i32", 33 }, .{ "bool", 3 }, .{ "u8", 8 } }) |edit| {
+        const files = [_]Session.Source{ root, .{ .path = "types.zig", .bytes = "pub const Number = " ++ edit[0] ++ ";" } };
+        const image = try s.compileFiles(&files, "answer");
+        defer testing.allocator.free(image);
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        const clean = try fresh.compileFiles(&files, "answer");
+        defer testing.allocator.free(clean);
+        try testing.expectEqualSlices(u8, clean, image);
+        if (tests.native) try tests.execute(image, .{ .exited = edit[1] });
+    }
+}
+
 test "type info selects only the specialized expression or statement body" {
     const source =
         \\fn score(comptime T: type, x: u8) u8 {

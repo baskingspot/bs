@@ -13,7 +13,7 @@ test "known statement arms keep writes and calls only on the selected path" {
         \\    if (@inComptime()) {
         \\        n += 3;
         \\        n *= 4;
-        \\    } else {
+        \\    } else if (false) cold() else if (true) {
         \\        n += 10;
         \\        if (true) check(n) else cold();
         \\    }
@@ -22,7 +22,7 @@ test "known statement arms keep writes and calls only on the selected path" {
         \\test {
         \\    comptime {
         \\        var n: u8 = 7;
-        \\        if (false) cold() else {
+        \\        if (false) cold() else if (true) {
         \\            n += 2;
         \\            n *= 3;
         \\        }

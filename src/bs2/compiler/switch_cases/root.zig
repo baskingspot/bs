@@ -1,4 +1,4 @@
-//! Integer and type info switches in successful Zig 0.17 AstGen output.
+//! Integer, enum and type info switches in successful Zig 0.17 AstGen output.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -24,7 +24,7 @@ pub const Case = struct {
 pub const Range = struct { first: i128, last: i128 };
 
 pub const Arm = struct {
-    /// Includes the final break or compile_error. Only Sema knows which
+    /// Includes the final break, return or compile_error. Only Sema knows which
     /// arms are demanded, so keep the failing instruction as their result.
     body: []const Inst.Index,
     result: Inst.Ref,
@@ -33,6 +33,7 @@ pub const Arm = struct {
 pub const Selection = struct {
     index: Zir.UnwrappedSwitchBlock.Case.Index,
     body: []const Inst.Index,
+    captures_int: bool,
 
     pub fn expression(sel: Selection, zir: Zir, target: Inst.Index) !Inst.Ref {
         const reader: Reader = .{ .zir = zir, .target = target, .offset = 0 };
@@ -41,6 +42,7 @@ pub const Selection = struct {
 
     /// AstGen numbers single and grouped cases independently in source order.
     pub fn statement(sel: Selection, tree: frontend.Ast, node: frontend.Ast.Node.Index) !frontend.Ast.Node.Index {
+        if (sel.captures_int) return error.UnsupportedBody;
         const sw = tree.fullSwitch(node) orelse return error.UnsupportedBody;
         var ordinal: usize = 0;
         for (sw.ast.cases) |case| {
@@ -60,9 +62,11 @@ pub const Selection = struct {
 /// Validate the entire label set, but borrow only the selected body. Enum
 /// literals are packed into ItemInfo and have no trailing instruction body.
 pub fn selectEnum(zir: Zir, block: Zir.UnwrappedSwitchBlock, key: anytype) !Selection {
-    const Enum = @TypeOf(key);
     if (block.has_continue or block.has_under or block.anyRanges()) return error.UnsupportedExpression;
-    var seen: std.EnumSet(Enum) = .empty;
+    // Index named members, never the entire u64 domain of CompilerBackend.
+    const fields = @typeInfo(@TypeOf(key)).@"enum";
+    const members = std.StaticStringMap(@TypeOf(key)).initEnum();
+    var seen: std.bit_set.Static(fields.field_names.len) = .empty;
     var selected: ?Selection = null;
     var offset = block.end;
     var it = block.iterateCases();
@@ -71,34 +75,44 @@ pub fn selectEnum(zir: Zir, block: Zir.UnwrappedSwitchBlock, key: anytype) !Sele
         for (c.item_infos) |item| {
             if (item.kind != .enum_literal) return error.UnsupportedExpression;
             const name = zir.nullTerminatedString(item.unwrap().enum_literal);
-            const tag = std.meta.stringToEnum(Enum, name) orelse return error.UnsupportedExpression;
-            if (seen.contains(tag)) return error.UnsupportedExpression;
-            seen.insert(tag);
-            if (tag != key) continue;
-            if (info.capture != .none or info.has_tag_capture) return error.UnsupportedExpression;
-            selected = .{ .index = c.index, .body = zir.bodySlice(offset, info.body_len) };
+            const index = members.getIndex(name) orelse return error.UnsupportedExpression;
+            if (seen.isSet(index)) return error.UnsupportedExpression;
+            seen.set(index);
+            if (members.values()[index] != key) continue;
+            if (info.has_tag_capture) return error.UnsupportedExpression;
+            if (info.capture != .none and (@TypeOf(key) != std.lang.TypeId or key != .int or
+                info.capture != .by_val or c.item_infos.len != 1)) return error.UnsupportedExpression;
+            selected = .{ .index = c.index, .body = zir.bodySlice(offset, info.body_len), .captures_int = info.capture == .by_val };
         }
         offset += info.body_len;
     }
-    if (seen.eql(.full) != (block.else_case == null)) return error.UnsupportedExpression;
+    const covered = fields.mode == .exhaustive and seen.eql(.full);
+    if (covered != (block.else_case == null)) return error.UnsupportedExpression;
     if (selected) |sel| return sel;
     const other = block.else_case.?;
     if (other.capture != .none or other.has_tag_capture) return error.UnsupportedExpression;
-    return .{ .index = other.index, .body = other.body };
+    return .{ .index = other.index, .body = other.body, .captures_int = false };
 }
 
 /// Cases and ranges live in arena (including partial allocations on error).
 /// Bodies and refs borrow zir. AstGen groups scalar cases before multi cases.
 pub fn decode(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32) !Switch {
+    return decodeCases(arena, zir, i, max_items, null);
+}
+
+pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, labels: anytype) !Switch {
+    const is_enum = @TypeOf(labels) != @TypeOf(null);
     if (zir.instructions.items(.tag)[@backingInt(i)] != .switch_block) return error.UnsupportedExpression;
     const block = zir.getSwitchBlock(i);
     if (block.has_continue or block.has_under) return error.UnsupportedExpression;
     const count = block.totalItemsLen();
     if (count > max_items) return error.ExpressionTooDeep;
-    const fallback = block.else_case orelse return error.UnsupportedExpression;
-    if (fallback.capture != .none or fallback.is_inline or fallback.has_tag_capture) return error.UnsupportedExpression;
-    var reader: Reader = .{ .zir = zir, .target = i, .offset = block.end };
-    const other = try reader.arm(fallback.body);
+    if (is_enum and block.anyRanges()) return error.UnsupportedExpression;
+    var reader: Reader = .{ .zir = zir, .target = i, .offset = block.end, .returns = is_enum and labels.returns };
+    const other: ?Arm = if (block.else_case) |fallback| blk: {
+        if (fallback.capture != .none or fallback.is_inline or fallback.has_tag_capture) return error.UnsupportedExpression;
+        break :blk try reader.arm(fallback.body);
+    } else if (is_enum) null else return error.UnsupportedExpression;
     const cases = try arena.alloc(Case, block.prong_infos.len);
     const ranges = try arena.alloc(Range, count);
     var used: usize = 0;
@@ -111,7 +125,18 @@ pub fn decode(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32) !Switch
         const items = ranges[used..][0 .. c.item_infos.len + c.range_infos.len];
         // The payload follows the arm with all singletons, then endpoint pairs.
         for (c.item_infos, 0..) |item, n| {
-            const value = try reader.literal(item);
+            const value = if (is_enum) switch (item.unwrap()) {
+                .enum_literal => |name| try labels.member(zir.nullTerminatedString(name)),
+                .body_len => |len| blk: {
+                    const body = reader.take(len);
+                    for (body[0 .. len - 1]) |inst| switch (zir.instructions.items(.tag)[@backingInt(inst)]) {
+                        .dbg_stmt, .decl_ref, .decl_val, .ref, .field_ptr_load, .decl_literal => {},
+                        else => return error.UnsupportedExpression,
+                    };
+                    break :blk try labels.qualified(try reader.result(body, .break_inline));
+                },
+                else => return error.UnsupportedExpression,
+            } else try reader.literal(item);
             items[n] = .{ .first = value, .last = value };
         }
         for (c.range_infos, items[c.item_infos.len..]) |pair, *range| {
@@ -123,19 +148,31 @@ pub fn decode(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32) !Switch
         for (items) |item| {
             if (item.first > item.last) return error.UnsupportedExpression;
             for (ranges[0..used]) |prev| {
-                if (item.first <= prev.last and prev.first <= item.last) return error.UnsupportedExpression;
+                if (item.first <= prev.last and prev.first <= item.last)
+                    return if (is_enum) error.DuplicateSwitchValue else error.UnsupportedExpression;
             }
             used += 1;
         }
         case.* = .{ .ranges = items, .arm = arm };
     }
-    return .{ .operand = block.main_operand, .cases = cases, .fallback = other };
+    if (is_enum) {
+        // All labels are distinct members. Only after proving coverage can
+        // the final arm serve as the default without a redundant comparison.
+        if (used == labels.count) {
+            if (other != null) return error.UnreachableElse;
+            const last = cases.len - 1;
+            return .{ .operand = block.main_operand, .cases = cases[0..last], .fallback = cases[last].arm };
+        }
+        if (other == null) return error.MissingSwitchCase;
+    }
+    return .{ .operand = block.main_operand, .cases = cases, .fallback = other.? };
 }
 
 const Reader = struct {
     zir: Zir,
     target: Inst.Index,
     offset: usize,
+    returns: bool = false,
 
     fn take(r: *Reader, len: u32) []const Inst.Index {
         const body = r.zir.bodySlice(r.offset, len);
@@ -158,17 +195,33 @@ const Reader = struct {
             if (r.zir.instructions.items(.tag)[@backingInt(last)] == .compile_error)
                 return .{ .body = body, .result = last.toRef() };
         }
-        const value = try r.result(body, .@"break");
+        const value = if (r.returns) blk: {
+            if (body.len == 0) return error.UnsupportedBody;
+            const end = r.zir.instructions.get(@backingInt(body[body.len - 1]));
+            if (end.tag != .ret_node) return error.UnsupportedBody;
+            break :blk end.data.un_node.operand;
+        } else try r.result(body, .@"break");
         if (value == .void_value) return error.UnsupportedExpression;
         // Sema follows the result ref. Never let it skip an independent
         // statement, a nested block or a store through a result pointer.
-        for (body[0 .. body.len - 1]) |i| switch (r.zir.instructions.items(.tag)[@backingInt(i)]) {
+        for (body[0 .. body.len - 1], body[1..]) |i, next| switch (r.zir.instructions.items(.tag)[@backingInt(i)]) {
+            .restore_err_ret_index_unconditional, .restore_err_ret_index_fn_entry => if (!r.returns) return error.UnsupportedExpression,
             .call => {
                 const payload = r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index;
                 if (r.zir.extraData(Inst.Call, payload).data.flags.ensure_result_used) return error.UnsupportedExpression;
             },
             .dbg_stmt, .int, .decl_val, .load, .as_node, .as_shift_operand, .int_cast, .truncate => {},
-            .typeof_log2_int_type, .field_ptr_load, .ref, .int_from_bool, .enum_literal => {},
+            .typeof_log2_int_type, .field_ptr_load, .ref, .int_from_bool, .enum_literal, .backing_int, .int_from_enum => {},
+            .dbg_var_val, .size_of, .bit_size_of, .align_of, .elem_ptr_load => {},
+            .switch_block => if (value != i.toRef()) return error.UnsupportedExpression,
+            .block_comptime => {
+                // Layout builtins wrap their type operand in a comptime block.
+                const query = r.zir.instructions.get(@backingInt(next));
+                switch (query.tag) {
+                    .size_of, .bit_size_of, .align_of => if (query.data.un_node.operand != i.toRef()) return error.UnsupportedExpression,
+                    else => return error.UnsupportedExpression,
+                }
+            },
             .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .bool_not => {},
             .negate, .negate_wrap, .bit_not, .bit_and, .bit_or, .xor, .shl, .shr => {},
             .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat => {},
@@ -234,7 +287,7 @@ test "type info checks later labels even when the first case matches" {
         ".int => 1, .float, .int => 2, else => 3",
         ".int => 1, .unknown => 2, else => 3",
         ".int => 1, .bool => 2",
-        ".int => |n| n.bits, else => 3",
+        ".int, .bool => |n| n.bits, else => 3",
     }) |prongs| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();

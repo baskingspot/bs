@@ -3,6 +3,7 @@ const testing = @import("std").testing;
 pub const aggregate = @import("compiler/aggregate/root.zig");
 pub const backend = @import("compiler/backend/root.zig");
 pub const comptime_call = @import("compiler/comptime_call/root.zig");
+pub const enum_decl = @import("compiler/enum_decl/root.zig");
 pub const error_flow = @import("compiler/error_flow/root.zig");
 pub const generic = @import("compiler/generic/root.zig");
 pub const iteration = @import("compiler/iteration/root.zig");

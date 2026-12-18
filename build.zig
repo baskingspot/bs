@@ -174,7 +174,7 @@ pub fn build(b: *std.Build) void {
     const names = domains.add("compiler/names");
     names.addImport(frontend.name, frontend.module);
     bs2.addImport("names", names);
-    inline for (.{ "aggregate", "iteration", "subscript", "switch_cases", "error_flow", "generic", "local_namespace", "backend", "comptime_call" }) |name| {
+    inline for (.{ "aggregate", "iteration", "subscript", "switch_cases", "error_flow", "generic", "local_namespace", "backend", "comptime_call", "enum_decl" }) |name| {
         const module = domains.add("compiler/" ++ name);
         module.addImport(frontend.name, frontend.module);
         if (comptime std.mem.eql(u8, name, "backend")) module.addImport("names", names);
@@ -446,6 +446,9 @@ pub fn build(b: *std.Build) void {
             \\const expect = @import("std").testing.expect;
             \\fn next(x: u8) u8 { return x + 1; }
             \\test "selected pass" {
+            \\    if (!@import("std").testing.backend_can_print) return error.Wrong;
+            \\    if (!@import("std").meta.hasUniqueRepresentation(u8)) return error.Wrong;
+            \\    if (@import("std").meta.hasUniqueRepresentation(bool)) return error.Wrong;
             \\    const x = lib.leaf();
             \\    if (x != 40) return error.Wrong;
             \\    try expect(next(x) == 41);

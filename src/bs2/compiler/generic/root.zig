@@ -13,6 +13,7 @@ pub const Type = union(enum) {
     ref: Inst.Ref,
     any_type,
     parameter: usize,
+    const_slice: usize,
     type_of: usize,
 };
 
@@ -23,6 +24,10 @@ pub const Parameter = struct {
 
     pub fn isTypeArgument(param: Parameter) bool {
         return param.is_comptime and param.ty == .ref and param.ty.ref == .type_type;
+    }
+
+    pub fn isStringArgument(param: Parameter) bool {
+        return param.is_comptime and param.ty == .ref and param.ty.ref == .slice_const_u8_type;
     }
 };
 
@@ -113,6 +118,16 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
     const inst = zir.instructions.get(@backingInt(body[0]));
     switch (inst.tag) {
         .int_type, .decl_val => return .{ .ref = body[0].toRef() },
+        .ptr_type => {
+            const ptr = inst.data.ptr_type;
+            if (ptr.size != .slice or @as(u8, @bitCast(ptr.flags)) != 0) return error.UnsupportedSignature;
+            const elem = zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type;
+            if (elem == .u8_type) return .{ .ref = .slice_const_u8_type };
+            return switch (try direct(elem, params)) {
+                .parameter => |i| .{ .const_slice = i },
+                else => error.UnsupportedSignature,
+            };
+        },
         .typeof_builtin => {
             // @TypeOf evaluates a separate block. Only a bare parameter
             // exits it without any computation before the break.

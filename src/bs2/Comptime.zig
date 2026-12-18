@@ -150,7 +150,7 @@ const Graph = struct {
             if (binding.dependency.kind != .call or binding.decl.decl.linkage == .@"extern") continue;
             var decl = binding.decl;
             decl.symbol = try ctx.symbols.dupe(u8, decl.symbol);
-            decl.instance = try ctx.symbols.dupe(Program.Argument, decl.instance);
+            decl.instance = try Program.Argument.clone(ctx.symbols, decl.instance);
             try ctx.queries.append(ctx.scratch, decl);
         }
         var calls: std.ArrayList(ir.Program.Target) = .empty;

@@ -1,0 +1,54 @@
+//! Scalar enum declarations in successful AstGen output. All refs and
+//! names borrow the current ZIR; the caller resolves types and values.
+
+const std = @import("std");
+const testing = std.testing;
+
+const frontend = @import("frontend");
+const Zir = frontend.Zir;
+const Inst = Zir.Inst;
+
+pub const Declaration = struct {
+    node: frontend.Ast.Node.Index,
+    tag: ?Inst.Ref,
+    fields: Zir.UnwrappedEnumDecl.FieldIterator,
+};
+
+pub fn read(zir: *const Zir, owner: Inst.Index) !Declaration {
+    const decl = zir.getEnumDecl(owner);
+    if (decl.nonexhaustive or decl.decls.len != 0 or decl.captures.len != 0 or decl.field_names.len == 0) return error.UnsupportedEnum;
+    return .{
+        .node = decl.src_node,
+        .tag = if (decl.tag_type_body) |body| try result(zir, body) else null,
+        .fields = decl.iterateFields(),
+    };
+}
+
+/// Never skip an effect or control flow to reach a literal.
+pub fn result(zir: *const Zir, body: []const Inst.Index) !Inst.Ref {
+    for (body[0 .. body.len - 1]) |i| switch (zir.instructions.items(.tag)[@backingInt(i)]) {
+        .int, .negate, .int_type, .dbg_stmt => {},
+        else => return error.UnsupportedEnum,
+    };
+    const last = zir.instructions.get(@backingInt(body[body.len - 1]));
+    if (last.tag != .break_inline) return error.UnsupportedEnum;
+    return last.data.@"break".operand;
+}
+
+test "explicit and implicit fields stay in source order" {
+    const gpa = testing.allocator;
+    var tree = try frontend.Ast.parse(gpa, "const E = enum(i8) { a = -1, b, c = 1 };", .{ .language = .zig_0_17 });
+    defer tree.deinit(gpa);
+    var zir = try frontend.AstGen.generate(gpa, tree);
+    defer zir.deinit(gpa);
+    try testing.expect(!zir.hasCompileErrors());
+    const body = zir.getDeclaration(zir.getStructDecl(.main_struct_inst).decls[0]).value_body.?;
+    const owner = zir.instructions.get(@backingInt(body[body.len - 1])).data.@"break".operand.toIndex().?;
+    var decl = try read(&zir, owner);
+    try testing.expectEqual(.i8_type, decl.tag.?);
+    for ([_]?Inst.Ref{ .negative_one, null, .one }) |expected| {
+        const field = decl.fields.next().?;
+        try testing.expectEqual(expected, if (field.value_body) |b| try result(&zir, b) else null);
+    }
+    try testing.expectEqual(null, decl.fields.next());
+}

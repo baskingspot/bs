@@ -95,6 +95,10 @@ Scalar parameters are known during comptime analysis. Cache each lowered body by
 
 Generic instances distinguish explicit types, inferred `anytype` arguments and comptime scalar values. An `inline fn` expands in its caller's IR with its own source bindings. Its early returns join before control returns to the caller. An in-memory check covers every byte input across nested guarded returns. Scalar `@TypeOf` queries infer a single or peer type without running the queried calls. A switch over `@typeInfo` can select the corresponding scalar case.
 
+For `comptime` byte strings and `anytype` tuples, the instance owns the bytes, tuple boundaries, literal values and runtime field types. Only runtime fields take argument slots. A string used as data can change its contents without changing the reader. A string used to specialize code requires an exact byte match on replay, including embedded zeros.
+
+Scalar enums retain declaration identity across aliases. A use depends on the entire definition: adding a field can change both implicit numbering and which backing integers are valid. `@fromBackingInt` checks sparse tags before a switch can treat its last arm as exhaustive. A C caller checked all 65,536 values of a `u16` for each of three tags through two string-specialized tuple calls, against both bs2 and Zig 0.17.1 objects.
+
 Grow frames and scratch at suspension rather than reserving the maximum on every invocation. Building an object with 1,024 exports folding one call each took 200 ms instead of 410 ms with the full reservation (nine interleaved Debug runs, medians, byte-identical output).
 
 Runtime signature checks cannot validate a folded result after an imported helper's body changes. Reanalyze the unit containing the evaluation on edits and retain unrelated units. Removing this check incorrectly reused both functions in a three-file edit instead of just the runtime helper. An identical executable request still takes the relink path.
