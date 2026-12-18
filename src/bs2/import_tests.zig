@@ -326,8 +326,12 @@ test "module-local aliases and same-named siblings rebind across edits and rollb
     defer assert(heap.deinit() == 0);
     var retained = Session.init(heap.allocator());
     defer retained.deinit();
-    for ([_]struct { []const u8, [:0]const u8, usize }{
-        .{ "left", one, 0 }, .{ "left", two, 4 }, .{ "right", one, 4 }, .{ "left", one, 4 },
+    // Redirect the lazy sibling first without invalidating the eager root.
+    for ([_]struct { []const u8, [:0]const u8, usize, []const u8 }{
+        .{ "left", one, 0, "right" },
+        .{ "left", two, 4, "right" },
+        .{ "right", one, 4, "right" },
+        .{ "left", one, 4, "left" },
     }) |edit| {
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
@@ -338,7 +342,7 @@ test "module-local aliases and same-named siblings rebind across edits and rollb
             try modules.put(a, id, .{ .root = try a.print("mod:{s}:std.zig", .{id}), .deps = .empty });
         }
         try modules.getPtr("main").?.deps.put(a, "api", "std");
-        try modules.getPtr("main").?.deps.put(a, "unused", if (std.mem.eql(u8, edit[0], "left")) "right" else "left");
+        try modules.getPtr("main").?.deps.put(a, "unused", edit[3]);
         try modules.getPtr("std").?.deps.put(a, "api", edit[0]);
         const expected = if (std.mem.eql(u8, edit[0], "left")) "mod:left:std.zig" else "mod:right:std.zig";
         var fresh = Session.init(retained.gpa);

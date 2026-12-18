@@ -8,6 +8,70 @@ const relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "lazy replay stops at the changed importer and keeps only eager exports" {
+    // The unused eager import supplies the entry. The lazy export would collide.
+    const prefix = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "const unused = @import(\"entry.zig\");" },
+        .{ .path = "entry.zig", .bytes = "export fn main() u8 { return @import(\"std\").api.read(); }" },
+        .{ .path = "std:std.zig", .bytes =
+        \\export fn main() u8 { return 99; }
+        \\pub const api = @import("middle.zig");
+        },
+    };
+    const source = "pub fn read() u8 { return @import(\"leaf.zig\").value; }";
+    const embedded = "pub fn read() u8 { return @embedFile(\"data.zig\")[0]; }";
+    const leaf: Session.Source = .{ .path = "std:leaf.zig", .bytes = "pub const value: u8 = 17;" };
+    const data: Session.Source = .{ .path = "std:data.zig", .bytes = "\x00" };
+    const Step = struct {
+        last: Session.Source,
+        action: enum { build, missing, cancel, relink } = .build,
+        reused: usize = 0,
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    steps: for ([_]Step{
+        .{ .last = leaf },
+        .{ .last = leaf, .action = .missing },
+        .{ .last = data, .action = .cancel },
+        .{ .last = leaf, .action = .relink, .reused = 2 },
+        .{ .last = data, .reused = 1 },
+        .{ .last = .{ .path = data.path, .bytes = "\xff" }, .reused = 2 },
+    }) |step| {
+        const bytes = std.mem.eql(u8, step.last.path, data.path);
+        const files = prefix ++ [_]Session.Source{
+            .{ .path = "std:middle.zig", .bytes = if (bytes) embedded else source },
+            step.last,
+        };
+        if (step.action == .missing) {
+            try testing.expectError(error.MissingFile, s.beginFiles(files[0 .. files.len - 1], "main"));
+            continue;
+        }
+        var request: ?[]const u8 = try s.request("root.zig", "main");
+        for (files, 0..) |file, i| {
+            const last = i == files.len - 1;
+            try testing.expectEqualStrings(file.path, request.?);
+            try testing.expectEqual(bytes and last, s.wantsBytes());
+            if (step.action == .relink) try testing.expectEqual(0, s.state.discovering.snapshot.units.count());
+            if (step.action == .cancel and last) {
+                s.cancel();
+                continue :steps;
+            }
+            request = try s.supply(file.bytes);
+        }
+        try testing.expectEqual(null, request);
+        try testing.expectEqual(step.action == .relink, s.state == .relink);
+        try s.generate();
+        const image = try s.finish();
+        defer s.gpa.free(image);
+        var fresh = Session.init(s.gpa);
+        defer fresh.deinit();
+        const clean = try fresh.compileFiles(&files, "main");
+        defer s.gpa.free(clean);
+        try testing.expectEqualSlices(u8, clean, image);
+        try testing.expectEqual(step.reused, s.committed.?.reused);
+    }
+}
+
 test "a missing re-export rolls back the namespace gate and its reader together" {
     const root =
         \\const lib = @import("std");

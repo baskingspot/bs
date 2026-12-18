@@ -613,10 +613,19 @@ fn supplyInput(s: *Session, input: Files.Input) !?[]const u8 {
     try files.observe(s.gpa, arena, input, previous, &s.diagnostic);
     if (files.observed < files.by_path.count()) return files.by_path.keys()[files.observed];
     // Unchanged Zig sources say nothing about this revision's embedded bytes.
-    if (d.selection == null and previous.sameTarget(files) and previous.embeds.count() == 0 and files.parsed == 0 and files.by_path.count() == previous.by_path.count() and
+    if (d.selection == null and previous.sameTarget(files) and previous.embeds.count() == 0 and files.parsed == 0 and
         s.committed.?.tests == null and std.mem.eql(u8, files.by_path.keys()[0], previous.by_path.keys()[0]) and
         sameEntry(&d.snapshot, &s.committed.?))
     {
+        // An identical prefix makes the same next demand. Freeze the eager
+        // exports before observing lazy files, then resume analysis from
+        // those roots only if an observation changes.
+        if (files.observed < previous.observed) {
+            if (d.queue == null) d.queue = try d.snapshot.roots(null);
+            const path = previous.by_path.keys()[files.observed];
+            try files.enqueue(arena, path);
+            return path;
+        }
         d.snapshot.release(previous);
         s.state = .relink;
         return null;
