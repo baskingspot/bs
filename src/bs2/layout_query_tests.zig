@@ -31,6 +31,22 @@ test "layout queries distinguish logical bits from ABI storage and fold before c
     }
 }
 
+test "union layout separates payload size, alignment and packed width" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\export fn start() usize {
+        \\    const Bits = packed union { a: i13, b: u13 };
+        \\    return @sizeOf([2]U) * 10000 + @alignOf(U) * 1000 + @sizeOf(Bits) * 100 + @bitSizeOf(Bits);
+        \\}
+    ;
+    try check(&s, "const U = extern union { a: [9]u8, b: u32 };" ++ body, 24 * 10000 + 4000 + 213);
+    try check(&s, "const U = extern union { a: [9]u8, b: *u8 };" ++ body, 32 * 10000 + 8000 + 213);
+    try check(&s, "const U = union { a: u32, b: u16 };" ++ body, 16 * 10000 + 4000 + 213);
+    try check(&s, "const U = union { a: void };" ++ body, 1000 + 213);
+    try testing.expectError(error.TypeMismatch, s.begin("const U = packed union(u16) { a: i13, b: u13 };" ++ body, "start"));
+}
+
 test "vector aliases keep lane identity and layout through scalar replay and specialization" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

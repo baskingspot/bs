@@ -382,11 +382,12 @@ pub fn fixedArray(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: 
     }
     const array = zir.instructions.get(@backingInt(body[index]));
     if (array.tag != .array_type) return null;
+    const bin = zir.extraData(Inst.Bin, array.data.pl_node.payload_index).data;
     for (body[0..index]) |i| switch (zir.instructions.items(.tag)[@backingInt(i)]) {
+        .array_type => if (i.toRef() != bin.rhs) return error.UnsupportedSignature,
         .int, .int_type, .type_info, .ref, .field_ptr, .field_ptr_load, .div_exact, .add, .mul, .size_of, .bit_size_of => {},
         else => return error.UnsupportedSignature,
     };
-    const bin = zir.extraData(Inst.Bin, array.data.pl_node.payload_index).data;
     return .{
         .mode = if (inst.tag == .array_type) .value else if (inst.data.ptr_type.flags.is_mutable) .writable else .read_only,
         .params = params,

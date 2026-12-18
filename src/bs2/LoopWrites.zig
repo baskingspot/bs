@@ -144,6 +144,8 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Program.LoopUpdates, bindi
             arms.ends_break = false;
             if (p.tree.blockStatements(&buf, node) != null) {
                 arms.parts = .{ p.blockBody(inst), &.{} };
+            } else if (p.tree.nodeTag(node) == .@"catch") {
+                arms.parts = .{ (try p.conditional(inst)).no, &.{} };
             } else if (p.tree.fullIf(node) == null) {
                 continue;
             } else if (iteration.guardedExit(p.tree, node)) {

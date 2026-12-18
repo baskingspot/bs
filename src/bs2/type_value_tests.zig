@@ -111,6 +111,28 @@ test "a generic sentinel view borrows the many pointer's storage" {
     , "start"));
 }
 
+test "a reflected optional child supplies a generic slice sentinel" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = reflectionFiles(
+        \\fn View(comptime T: type) type {
+        \\    const info = @typeInfo(T).pointer;
+        \\    const end: ?info.child = switch (info.size) {
+        \\        .many => info.sentinel() orelse @compileError("missing sentinel"),
+        \\        else => null,
+        \\    };
+        \\    return @Pointer(.slice, info.attrs, info.child, end);
+        \\}
+        \\export fn start() u8 {
+        \\    if (View([*:0]const u8) != [:0]const u8) return 1;
+        \\    if (View([]u16) != []u16) return 2;
+        \\    if (View([]const usize) != []const usize) return 3;
+        \\    return 42;
+        \\}
+    );
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "pointer metadata methods follow edits to the selected return" {
     var session = Session.init(gpa);
     defer session.deinit();

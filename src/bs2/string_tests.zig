@@ -27,6 +27,20 @@ test "imported byte slices relink changed bytes and invalidate changed lengths" 
     try testing.expectError(error.IndexOutOfBounds, s.compileFiles(&.{ last, .{ .path = "config.zig", .bytes = "pub const label: []const u8 = \"ab\";" } }, "main"));
 }
 
+test "queued specialization keeps computed bytes while another function requests a file" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\fn read() u8 { return @embedFile("binary")[0]; }
+        \\fn second(comptime bytes: []const u8) u8 { return bytes[1]; }
+        \\fn run(comptime prefix: []const u8) u8 {
+        \\    return read() + second(prefix ++ "!");
+        \\}
+        \\export fn main() u8 { return run("a"); }
+    };
+    try tests.checkFiles(&s, &.{ root, .{ .path = "binary", .bytes = "\x09" } }, "main", 42);
+}
+
 test "local embedFile rebinds the path when its source moves and checks specialized bytes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

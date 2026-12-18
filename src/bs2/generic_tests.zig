@@ -72,6 +72,11 @@ test "factory declaration literals give each variable its own initialized record
         \\    a.value = 70001;
         \\    if (a.value != 70001 or a.items.len != 0) return 1;
         \\    if (b.value != c.value) return 2;
+        \\    for ("ABC") |byte| {
+        \\        var local: Box(u8) = .seed;
+        \\        local.value += byte;
+        \\        if (local.value != c.value + byte or local.items.len != 0) return 3;
+        \\    }
         \\    return c.value;
         \\}
     ;
@@ -921,6 +926,39 @@ test "named factory methods rebind typed record captures across edits" {
     try tests.checkSource(&s, prefix ++ ".flip = true, .seed = 10 });", "start", 27);
     try testing.expectEqual(3, s.committed.?.units.count());
     try testing.expectEqual(2, s.committed.?.reused);
+}
+
+test "factory slice elements keep their stride and child type across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Slice = []T;
+        \\        items: Slice,
+        \\        capacity: usize,
+        \\        fn init(buffer: Slice) Self {
+        \\            return .{ .items = buffer, .capacity = buffer.len };
+        \\        }
+        \\        fn second(self: *const Self) ?T { return self.items[1]; }
+        \\    };
+        \\}
+        \\const Words = List([]const u16);
+        \\export fn start() u8 {
+        \\    var a = [_][]const u8{ "x", "ab" };
+        \\    var b = [_][]const u16{ &[_]u16{1}, &[_]u16{2, 513} };
+        \\    const x = List([]const u8).init(&a);
+        \\    const y = Words.init(&b);
+        \\    if (x.capacity != 2) return 1;
+        \\    if (y.second()) |words| {
+        \\        if (words[1] != 513) return 2;
+        \\    } else return 3;
+        \\    if (x.second()) |bytes| return bytes[
+    ;
+    try tests.checkSource(&s, source ++ "0]; return 4; }", "start", 'a');
+    try tests.checkSource(&s, source ++ "1]; return 4; }", "start", 'b');
+    try testing.expectEqual(4, s.committed.?.reused);
 }
 
 test "factory slice parameters preserve element stride and access per specialization" {
@@ -2011,6 +2049,25 @@ test "private tuples forward byte slices and reuse code across length edits" {
         .{ b, 125, 4, 3 },
         .{ b, 125, 4, 4 },
     });
+}
+
+test "tuple forwarding preserves byte array pointer types and aliases" {
+    var session = Session.init(testing.allocator);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\fn pick(xs: anytype) u8 {
+        \\    const p = xs[0];
+        \\    if (!@typeInfo(@TypeOf(p)).pointer.attrs.@"const") p[1] = 40;
+        \\    const bytes: []const u8 = p;
+        \\    return bytes[1];
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [_]u8{ 0, 1 };
+        \\    const b = [_]u8{ 0, 2 };
+        \\    if (pick(.{&a}) != 40) return 99;
+        \\    return a[1] + pick(.{&b});
+        \\}
+    , "start", 42);
 }
 
 test "inline tuple forwarding keeps mutable and const slice instances distinct" {

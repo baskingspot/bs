@@ -95,7 +95,7 @@ pub const RecordOutput = struct {
                 ty = .{ .scalar = payload };
             }
             if (ty == .slice) {
-                if (ty.slice.writable or ty.slice.optional or ty.slice.elem != ir.Width.byte.integer()) return error.UnsupportedBody;
+                if (ty.slice.writable or ty.slice.optional or !ty.slice.elem.same(.byte)) return error.UnsupportedBody;
                 const len = try mem.load(address + base + 8, 8);
                 if (len > remaining) return error.NoSpaceLeft;
                 remaining -= len;
@@ -105,8 +105,8 @@ pub const RecordOutput = struct {
                 try out.words.append(arena, .{ .offset = base + 8, .width = .qword, .bits = len, .bytes = null });
                 continue;
             }
-            const width = if (ty == .array) ty.array.elem.storage() else try ty.storage();
-            const count = if (ty == .array) ty.array.len else 1;
+            const width = if (ty == .array) ty.array.leaf.elem.storage() else try ty.storage();
+            const count = if (ty == .array) ty.array.count() else 1;
             if (count > max_values / 2 -| out.words.items.len) return error.NoSpaceLeft;
             const size = @backingInt(width) / 8;
             for (0..count) |j| {

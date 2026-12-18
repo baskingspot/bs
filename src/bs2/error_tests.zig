@@ -9,6 +9,42 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "loop catch returns on the first failed call, including in an unbraced arm" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn put(n: *u8, limit: u8) error{Full}!void {
+        \\    if (n.* == limit) return error.Full;
+        \\    n.* += 1;
+        \\}
+        \\fn run(input: []const u8, limit: u8) u8 {
+        \\    var n: u8 = 0;
+        \\    for (input) |c| {
+        \\        if (c == 'b') put(&n, limit) catch return 10 + n;
+        \\        put(&n, limit) catch return 20 + n;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn main() u8 { return run("abc", 1) + run("abc", 2) + run("abc", 4); }
+    , "main", 37);
+}
+
+test "a resuming catch carries its writes to the next iteration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(c: u8) error{Bad}!void { if (c == 'b') return error.Bad; }
+        \\fn count(input: []const u8) u8 {
+        \\    var n: u8 = 0;
+        \\    for (input) |c| {
+        \\        check(c) catch { n += 1; };
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn main() u8 { return count("babbc"); }
+    , "main", 3);
+}
+
 test "catch switch runs stores before a bare return only on failure" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -1958,11 +1994,29 @@ test "runtime labeled break joins the exchange count and skips loop writes" {
     , "start", 1);
 }
 
+test "a final labeled break runs only the exiting scope's defers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var trace: u8 = 0;
+        \\fn mark(n: u8) void { trace = trace * 10 + n; }
+        \\export fn start() u8 {
+        \\    defer mark(3);
+        \\    done: {
+        \\        defer mark(2);
+        \\        defer mark(1);
+        \\        break :done;
+        \\    }
+        \\    return trace;
+        \\}
+    , "start", 12);
+}
+
 test "statement blocks reject unsupported effects" {
     var s = Session.init(gpa);
     defer s.deinit();
     try testing.expectError(error.UnsupportedBody, s.compile("export fn start() u8 { { defer unreachable; } return 1; }", "start"));
-    try testing.expectError(error.UnsupportedBody, s.compile("export fn start() u8 { done: { break :done; } return 1; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.compile("export fn start() u8 { done: { break :done 2; } return 1; }", "start"));
 }
 
 test "nested try propagates the first error and reuses callers after a body edit" {

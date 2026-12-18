@@ -358,7 +358,7 @@ fn matches(tree: Ast, node: Node, tag: Inst.Tag, loop_body: bool) bool {
         .builtin_call => return loop_body and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@call"),
         .store_node => return assignment(tree, node),
         .ensure_result_non_error => return loop_body and tree.nodeTag(node) == .assign,
-        .ensure_result_used => return if (loop_body) tree.nodeTag(node) == .@"try" or tree.fullIf(node) != null else simpleIf(tree, node, false),
+        .ensure_result_used => return if (loop_body) tree.nodeTag(node) == .@"try" or tree.nodeTag(node) == .@"catch" or tree.fullIf(node) != null else simpleIf(tree, node, false),
         .dbg_var_val => {
             if (tree.nodeTag(node) != .simple_var_decl) return false;
             const local = tree.simpleVarDecl(node);

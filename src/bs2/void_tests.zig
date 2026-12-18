@@ -76,6 +76,34 @@ test "test roots call empty and fallthrough functions and propagate only errors"
     if (tests.native) try tests.executeOutput(image, .{ .exited = 0 }, "\x00\x02");
 }
 
+test "a noreturn call closes the remaining path of a scalar function" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const caller =
+        \\fn pick(b: bool) u8 { if (b) return 42; stop(); }
+        \\export fn start() u8 { return pick(true); }
+    ;
+    const image = try s.compile(caller ++ "fn stop() noreturn { unreachable; }", "start");
+    defer gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+    try testing.expectError(error.UnsupportedBody, s.begin(caller ++ "fn stop() void {}", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(caller ++ "fn stop() noreturn { return 1; }", "start"));
+}
+
+test "grouped calls and tuple discards run once in statement order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn digit(p: *u8, n: u8) void { p.* = p.* * 10 + n; }
+        \\export fn start() u8 {
+        \\    var x: u8 = 0;
+        \\    ((digit(&x, 1)));
+        \\    _ = ((.{ (digit(&x, 2)), digit(&x, 3) }));
+        \\    return x;
+        \\}
+    , "start", 123);
+}
+
 test "void calls preserve effects across early returns and signature replay" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -6,6 +6,51 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "method scalar reads replay sibling declarations in the current revision" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn main() u8 { return lib.Table.read(); }
+    };
+    const prefix =
+        \\const offset: u8 = 2;
+        \\pub const Table = struct {
+        \\    pub fn read() u8 { return value; }
+        \\    const value: u8 = base + offset;
+    ;
+    inline for (.{ "const base: u8 = 40;", "const base: u8 = 11;", "const other = 1; const base: u8 = 11;" }, .{ 42, 13, 13 }, .{ 0, 1, 2 }) |edit, expected, reused| {
+        const lib: Session.Source = .{ .path = "lib.zig", .bytes = prefix ++ edit ++ "};" };
+        try tests.checkFiles(&s, &.{ root, lib }, "main", expected);
+        try testing.expectEqual(reused, s.committed.?.reused);
+    }
+    const invalid: Session.Source = .{ .path = "lib.zig", .bytes = prefix ++ "const base: u8 = 256; };" };
+    try testing.expectError(error.OutOfRange, s.compileFiles(&.{ root, invalid }, "main"));
+}
+
+test "a projected constructor rechecks its private splat operand" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\export fn main() u8 {
+        \\    const item = @import("lib.zig").bundle.item;
+        \\    return item.table[1][2];
+        \\}
+    };
+    const prefix =
+        \\const Bundle = struct { item: Item };
+        \\pub const bundle = Bundle{ .item = Item.init() };
+        \\const Item = struct {
+        \\    table: [2][3]u8,
+        \\    fn init() Item { return Item{ .table = @splat(@splat(fill)) }; }
+        \\    const fill: u8 =
+    ;
+    inline for (.{ "42", "13" }, .{ 42, 13 }) |edit, expected| {
+        const lib: Session.Source = .{ .path = "lib.zig", .bytes = prefix ++ edit ++ "; };" };
+        try tests.checkFiles(&s, &.{ root, lib }, "main", expected);
+    }
+}
+
 test "scalar projection replays the selected initializer and declaration default" {
     const root = "const lib = @import(\"lib.zig\"); export fn start() u8 { return lib.settings.limit; }";
     const lib =

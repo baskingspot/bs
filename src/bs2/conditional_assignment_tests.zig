@@ -7,6 +7,21 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "grouping a labeled initializer preserves its write and break value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var x: u8 = 7;
+        \\    const y = ((val: {
+        \\        x += 5;
+        \\        break :val x + 1;
+        \\    }));
+        \\    return x + y;
+        \\}
+    , "start", 25);
+}
+
 test "a labeled arm stores before its break and only on the selected edge" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

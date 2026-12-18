@@ -176,7 +176,7 @@ pub const Decl = struct {
                     .literal => |n| try name.writer.print("l{d}", .{n}),
                     .runtime => |ty| try writeScalar(&name.writer, ty),
                     .slice => |slice| try writeType(&name.writer, .{ .pointer = slice }),
-                    .string_ptr => |len| try name.writer.print("s{d}", .{len}),
+                    .array_ptr => |array| try writeArray(&name.writer, array),
                 };
                 try name.writer.writeByte(')');
             },
@@ -262,13 +262,22 @@ pub const Origin = struct {
     }
 };
 
-pub const ScalarDecl = struct { file: *const File, decl: Program.Decl, index: ?usize, field: ?[]const u8 = null };
+const Receiver = struct { initializer: Inst.Index, path: []const []const u8 };
+
+pub const ScalarDecl = struct {
+    file: *const File,
+    decl: Program.Decl,
+    index: ?usize,
+    owner: ?Inst.Index = null,
+    field: ?[]const u8 = null,
+    receiver: ?Receiver = null,
+};
 
 const Function = struct {
     file: *const File,
     index: usize,
     member: ?struct { owner: Inst.Index, index: Inst.Index, factory: ?Program.Factory },
-    receiver: ?struct { initializer: Inst.Index, path: []const []const u8 } = null,
+    receiver: ?Receiver = null,
 };
 
 /// One step in evaluation order. Names borrow the current file's ZIR.
@@ -403,18 +412,15 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, projection, alias
             const body = try files.selectedBody(p, decl.value_body orelse return error.ExpectedNamespace);
             const ref = try p.result(body);
             const factory = if (direct_method and decl.type_body == null) try p.factory(scratch, body, files.abi) else null;
-            if (kind == .call and rest < fields.len and decl.linkage == .normal and factory == null) {
+            if ((kind == .call or kind == .projection) and rest < fields.len and decl.linkage == .normal and factory == null) {
                 const value = if (decl.type_body != null) try p.scalarResult(body, ref) else ref;
                 if (value.toIndex()) |i| if ((decl.type_body == null and p.tag(i) == .struct_init) or
                     (direct_method and (p.tag(i) == .call or p.tag(i) == .field_call)))
                 {
                     if (decl.type_body == null) _ = try p.scalarResult(body, ref);
-                    return .{
-                        .file = file,
-                        .index = index,
-                        .member = null,
-                        .receiver = .{ .initializer = i, .path = try scratch.dupe([]const u8, fields[rest..]) },
-                    };
+                    const receiver: Receiver = .{ .initializer = i, .path = try scratch.dupe([]const u8, fields[rest..]) };
+                    if (kind == .projection) return .{ .file = file, .decl = decl, .index = index, .receiver = receiver };
+                    return .{ .file = file, .index = index, .member = null, .receiver = receiver };
                 };
             }
             if (decl.type_body != null) return error.ExpectedNamespace;
@@ -469,7 +475,7 @@ pub fn bind(files: *Files, comptime kind: enum { call, scalar, projection, alias
                     try p.checkDecl(found);
                     try reached.append(scratch, .{ .file = files.by_path.getIndex(file.path).?, .container = i, .name = prefix });
                     if (kind == .call) return .{ .file = file, .index = index, .member = .{ .owner = i, .index = member, .factory = factory } };
-                    if (rest + 1 == fields.len) return .{ .file = file, .decl = found, .index = null };
+                    if (rest + 1 == fields.len) return .{ .file = file, .decl = found, .index = null, .owner = i };
                     if (found.kind != .@"const" or found.type_body != null or found.linkage != .normal) return error.ExpectedNamespace;
                     const nested = found.value_body orelse return error.ExpectedNamespace;
                     if (nested.len != 2 or try p.result(nested) != nested[0].toRef()) return error.ExpectedNamespace;

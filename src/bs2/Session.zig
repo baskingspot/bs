@@ -285,7 +285,7 @@ const Snapshot = struct {
         const result = if (queue.main) |m| m.result else (try root.program.function(main.decl, &.{})).signature.result;
         switch (result) {
             .uint128, .record, .optional_record, .array, .slice, .optional_slice, .single, .optional_many, .error_single, .error_slice, .error_record, .error_tagged => return error.UnsupportedEntry,
-            .plain_void => {}, // Sema returns zero for void.
+            .never, .plain_void => {}, // Only void reaches startup again, with zero.
             .error_void => s.startup.result = .error_void,
             .scalar, .error_scalar => {
                 const ty = if (result == .scalar) result.scalar else result.error_scalar.payload;

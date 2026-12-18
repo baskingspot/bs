@@ -9,6 +9,49 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "a projected constant preserves nested array rows across constructor evaluation" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const lib: Session.Source = .{ .path = "lib.zig", .bytes =
+        \\const Item = struct {
+        \\    table: [4][256]u32, pad: ?u8,
+        \\    fn init(column: u8) Item {
+        \\        var item = Item{ .table = @splat(@splat(5)), .pad = 7 };
+        \\        item.table[3][column] = 30;
+        \\        return item;
+        \\    }
+        \\};
+        \\const Bundle = struct { item: Item };
+        \\pub const bundle = Bundle{ .item = Item.init(255) };
+    };
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\export fn main() u8 {
+        \\    const item = @import("lib.zig").bundle.item;
+        \\    if (item.table.len != 4 or item.table[0].len != 256) return 0;
+        \\    return @intCast(item.table[3][255] + item.table[0][255] + item.pad.?);
+        \\}
+    };
+    const image = try s.compileFiles(&.{ root, lib }, "main");
+    defer gpa.free(image);
+    if (helpers.native) try helpers.execute(image, .{ .exited = 42 });
+}
+
+test "equal storage does not make nested array fields interchangeable" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ "[2][3]u16", "[3][2]u16", "[2][3]i16" }, 0..) |ty, i| {
+        const source = "const R = struct { a: [2][3]u16, b: " ++ ty ++ " };\n" ++
+            \\export fn main() u16 {
+            \\    var r = R{ .a = @splat(@splat(7)), .b = @splat(@splat(1)) };
+            \\    const before = r.a[0];
+            \\    r.a = r.b;
+            \\    return before[0] + r.a[0][0];
+            \\}
+        ;
+        if (i == 0) try helpers.checkSource(&s, source, "main", 8) else try testing.expectError(error.TypeMismatch, s.compile(source, "main"));
+    }
+}
+
 test "a nested constant receiver writes through a borrowed slice across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -44,7 +87,8 @@ test "a constant receiver executes its constructor in the declaring file on ever
     const root: Session.Source = .{ .path = "root.zig", .bytes =
         \\const lib = @import("lib.zig");
         \\export fn main() u8 {
-        \\    const first = lib.bundle.item.read();
+        \\    const item = lib.bundle.item;
+        \\    const first = item.read();
         \\    if (first != lib.bundle.item.read()) return 0;
         \\    return first;
         \\}
