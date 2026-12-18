@@ -2375,7 +2375,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                         try s.assignComptimeRecord(record, store.rhs);
                         continue;
                     },
-                    .comptime_integer, .comptime_strings, .comptime_optional, .comptime_address, .optional_slot, .union_slot, .packed_ptr, .pointer, .cursor => {},
+                    .comptime_integer, .comptime_strings, .comptime_optional, .comptime_address, .optional_slot, .union_slot, .packed_ptr, .pointer, .cursor, .vector_storage => {},
                     else => return error.TypeMismatch,
                 };
                 try s.assign(store, null);
@@ -31756,6 +31756,8 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
                 if (s.locals.get(ptr)) |local| switch (local) {
                     .comptime_integer => return .{ .type_value = .{ .ref = .comptime_int_type } },
                     .extended_slot => |slot| return .{ .type_value = .{ .ref = slot.ty } },
+                    .vector_storage => |seq| if (p.tag(i) == .typeof or p.tag(i) == .extended)
+                        return .{ .type_value = try vectorTypeValue(try seq.fixedLen(s), seq.elem.scalar) },
                     .integer_slot => |slot| return .{ .type_value = if (p.tag(i) == .typeof_log2_int_type)
                         .{ .small = slot.ty.shiftCount() }
                     else
@@ -32642,7 +32644,11 @@ fn inlineVector(s: *Sema, value: Local, ordinary: bool) !Program.Argument {
     }
     if (!ordinary and value == .float_vector) {
         const refs = value.float_vector;
-        for (refs) |ref| if (s.values.items[ref].kind != .constant) return error.RuntimeArgument;
+        // During comptime replay, array-to-vector loads belong to the same
+        // graph as the inlined body. They need not be literal constants.
+        if (s.evaluation.depth == 0) {
+            for (refs) |ref| if (s.values.items[ref].kind != .constant) return error.RuntimeArgument;
+        }
         return .{ .inline_vector = .{ .float = .{ .width = s.vectorElement(value).scalar.float, .refs = refs } } };
     }
     if (value == .int_vector) {
@@ -34888,7 +34894,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 inline_only = true;
                 const lanes = try s.coerceVector(try op.vectorInput(s, ty, depth), ty);
                 if (lanes == .bool_vector) break :blk try s.inlineVector(try s.unpackMask(lanes.bool_vector), ordinary);
-                if (!lanes.integerVector() and lanes != .wide_vector and lanes != .bool_lanes) return error.UnsupportedVectorValue;
+                if (!lanes.hasLanes() and lanes != .wide_vector) return error.UnsupportedVectorValue;
                 break :blk try s.inlineVector(lanes, ordinary);
             } else if (sig.wideInt(callee, param)) |ty| blk: {
                 break :blk s.integerArgument(arg, depth + 1, ty) catch |err| {

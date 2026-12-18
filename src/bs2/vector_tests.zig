@@ -11,6 +11,47 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime vector remainder assignment checks every divisor" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u32 {
+        \\    return comptime blk: {
+        \\        var v = @Vector(2, u32){ 0, 17 };
+        \\        v %= @Vector(2, u32){ 1,
+    ;
+    const suffix = " }; break :blk v[1]; }; }";
+    try tests.checkSource(&s, prefix ++ "5" ++ suffix, "start", 2);
+    try testing.expectError(error.DivisionByZero, s.begin(prefix ++ "0" ++ suffix, "start"));
+}
+
+test "runtime vector division checks even an unused quotient" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn probe(d: u32) u32 {
+        \\    const v = @divExact(@Vector(2, u32){ 12, 15 }, @Vector(2, u32){ 3, d });
+        \\    return v[0];
+        \\}
+        \\export fn start() u32 { return probe(
+    ;
+    try tests.checkSource(&s, prefix ++ "5); }", "start", 4);
+    try tests.checkSource(&s, prefix ++ "0); }", "start", error.DivisionByZero);
+    try tests.checkSource(&s, prefix ++ "2); }", "start", error.UnexpectedRemainder);
+}
+
+test "comptime division retains dependent float vector lanes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn probe(comptime T: type, x: @Vector(2, T), y: @Vector(2, T)) bool {
+        \\    const v = @divFloor(x, y);
+        \\    return v[0] == 2 and v[1] == -3;
+        \\}
+        \\export fn start() u8 { return @intFromBool(comptime probe(f16, [2]f16{ 5, -5 }, [2]f16{ 2, 2 })); }
+    , "start", 1);
+}
+
 test "select preserves each float's bits for every two-lane mask" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
