@@ -1067,6 +1067,9 @@ next_order: u32,
 replaying: bool,
 reads: std.ArrayList(Program.Read),
 locals: std.AutoHashMapUnmanaged(Inst.Ref, Local),
+// Borrow the initializer refs of const arrays in this lowering only. A
+// comptime slice can select literals without reading poisoned neighbors.
+const_arrays: std.AutoHashMapUnmanaged(Inst.Ref, []const Inst.Ref),
 scratch_tables: std.AutoHashMapUnmanaged(Table, call_borrow.ScratchTable),
 resolved_enums: std.AutoHashMapUnmanaged(Enum.Key, *const Enum),
 resolved_unions: std.AutoHashMapUnmanaged(UnionType.Key, *const UnionType),
@@ -1211,6 +1214,7 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .replaying = false,
         .reads = .empty,
         .locals = .empty,
+        .const_arrays = .empty,
         .scratch_tables = .empty,
         .resolved_enums = .empty,
         .resolved_unions = .empty,
@@ -4177,7 +4181,7 @@ fn opaqueType(s: *Sema, i: Inst.Index) ?Local {
 fn nominalIdentity(s: *const Sema, local: Local) ?NominalType {
     return switch (local) {
         .nominal_type => |t| t,
-        .enum_type => |e| if (e.key.capture == null) .{ .file = e.key.file, .index = e.key.index } else null,
+        .enum_type => |e| if (e.key.capture == null and e.key.file.program.data(e.key.index).extended.opcode == .enum_decl) .{ .file = e.key.file, .index = e.key.index } else null,
         .record_type => |t| if (t.record.factory == null) .{ .file = s.files.by_path.get(t.record.file).?, .index = t.record.inst } else null,
         .struct_type => |t| if (t.declaration()) |d| .{ .file = d.file, .index = d.inst } else null,
         else => null,
@@ -7936,8 +7940,72 @@ fn enumNumber(s: *Sema, ty: *const Enum, body: []const Inst.Index) anyerror!Numb
     };
 }
 
+fn enumOperands(s: *Sema, ref: Inst.Ref, tag: ?Int) ![]const Inst.Ref {
+    const p = &s.file.program;
+    const block = ref.toIndex() orelse return error.UnsupportedEnum;
+    if (p.tag(block) != .block_comptime) return error.UnsupportedEnum;
+    const header = p.zir.extraData(Inst.BlockComptime, p.data(block).pl_node.payload_index);
+    const body = p.zir.bodySlice(header.end, header.data.body_len);
+    for (body[0 .. body.len - 1]) |inst| switch (p.tag(inst)) {
+        .validate_ref_ty, .validate_array_init_ref_ty, .array_init_elem_type, .array_init_ref, .str, .int, .negate, .slice_end => {},
+        else => return error.UnsupportedEnum,
+    };
+    const i = (try p.result(body)).toIndex() orelse return error.UnsupportedEnum;
+    if (try aggregate.referenceOperands(&p.zir, i)) |refs| return refs;
+    const op = subscript.read(&p.zir, i) orelse return error.UnsupportedEnum;
+    if (op != .slice_end) return error.UnsupportedEnum;
+    const slice = op.slice_end;
+    const base = slice.lhs.toIndex() orelse return error.UnsupportedEnum;
+    if (p.tag(base) != .make_ptr_const) return error.UnsupportedEnum;
+    const operands = s.const_arrays.get(p.data(base).un_node.operand) orelse return error.UnsupportedEnum;
+    const local = s.locals.get(slice.lhs) orelse return error.UnsupportedEnum;
+    if (!local.arrayValue()) return error.UnsupportedEnum;
+    const elem = local.sequence.elem;
+    if (tag) |t| {
+        if (elem != .scalar or elem.scalar != .integer or elem.scalar.integer != t) return error.TypeMismatch;
+    } else if (elem != .slice or elem.slice.elem != byte or elem.slice.writable) return error.TypeMismatch;
+    const start = try p.integer(slice.start);
+    const end = try p.integer(slice.end);
+    if (start < 0 or end < start or end > operands.len) return error.IndexOutOfBounds;
+    return operands[@intCast(start)..@intCast(end)];
+}
+
+fn reifyEnum(s: *Sema, i: Inst.Index) !*const Enum {
+    const p = &s.file.program;
+    const args = p.zir.extraData(Inst.ReifyEnum, p.data(i).extended.operand).data;
+    const backing = p.typeValue(args.tag_ty);
+    const tag = if (backing == .layout_int) backing.layout_int else try backing.integer();
+    if (tag.bits() > 64) return error.UnsupportedEnum;
+    const mode = std.meta.stringToEnum(std.lang.Type.Enum.Mode, try literalName(p, args.mode)) orelse return error.TypeMismatch;
+    const name_refs = try s.enumOperands(args.field_names, null);
+    const value_refs = try s.enumOperands(args.field_values, tag);
+    // Check array types at each instantiation. Only literal inputs are
+    // supported, so the site determines the same fields across inlinings.
+    const key: Enum.Key = .{ .file = s.file, .index = i, .capture = null };
+    if (s.resolved_enums.get(key)) |ty| return ty;
+    const labels = try s.arena.alloc([]const u8, name_refs.len);
+    for (labels, name_refs) |*label, ref| {
+        const str = ref.toIndex() orelse return error.UnsupportedEnum;
+        if (p.tag(str) != .str) return error.UnsupportedEnum;
+        label.* = p.data(str).str.get(p.zir);
+    }
+    const values = try s.arena.alloc(Int.Literal, value_refs.len);
+    for (values, value_refs) |*value, ref| value.* = try p.integer(ref);
+    const ty = try s.arena.create(Enum);
+    ty.* = .{
+        .key = key,
+        .name = null,
+        .tag = tag,
+        .nonexhaustive = mode == .nonexhaustive,
+        .fields = try enum_tags.reify(s.arena, tag, mode == .nonexhaustive, labels, values),
+    };
+    try s.resolved_enums.put(s.arena, key, ty);
+    return ty;
+}
+
 fn fileEnum(s: *Sema, file: *const Files.File, i: Inst.Index, name: ?[]const u8) !*const Enum {
     const p = &file.program;
+    if (p.data(i).extended.opcode != .enum_decl) return error.UnsupportedEnum;
     const captures = p.zir.getEnumDecl(i).captures;
     const capture: ?Int = if (captures.len == 0) null else blk: {
         if (captures.len != 1 or file != s.file) return error.UnsupportedEnum;
@@ -10388,6 +10456,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 if (info.attrs.allow_zero and info.terminated) return error.UnsupportedSignature;
                 return .{ .type_value = .{ .pointer = info } };
             }
+            if (opcode == .reify_enum) return .{ .enum_type = try s.reifyEnum(i) };
             if (opcode == .enum_decl) return .{ .enum_type = try s.fileEnum(s.file, i, null) };
             if (s.opaqueType(i)) |ty| return ty;
             if (opcode == .union_decl) return s.unionType(s.file, i);
@@ -13892,7 +13961,10 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
             if (try s.literalVector(ty)) |v| return try s.vectorLiteral(v, operands, 0);
             const array = try query.arrayValue(ty, operands);
             const dest = aggregate.Stores.destination(&p.zir, i);
-            if ((array.elem == .scalar or array.elem == .address) and p.tag(dest.toIndex().?) == .alloc) return try s.immutableArray(array, 0);
+            if (p.tag(dest.toIndex().?) == .alloc) {
+                if (array.elem == .scalar or array.elem == .slice) try s.const_arrays.put(s.arena, dest, operands);
+                if (array.elem == .scalar or array.elem == .address) return try s.immutableArray(array, 0);
+            }
             return try s.initArray(array, stores, 0);
         },
         .validate_ptr_struct_init => {
@@ -21901,6 +21973,7 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             const code = capture.names.lookup(literal.error_literal.name) orelse 0;
             return s.compare(op, capture.ref, try s.coerce(.{ .literal = code }, byte), byte);
         }
+        if (left == .enum_mode and right == .enum_mode) return .{ .known = (left.enum_mode == right.enum_mode) == (op == .eq) };
         inline for (.{ .type_info, .signedness, .pointer_size, .enum_mode }) |kind| if (left == kind or right == kind) {
             const raw = @field(if (left == kind) left else right, @tagName(kind));
             const value = if (kind == .type_info) try typeId(raw.*) else raw;
@@ -26748,7 +26821,8 @@ fn enumInfoField(s: *Sema, ty: *const Enum, name: []const u8) !Local {
 
 fn declNames(s: *Sema, ty: NominalType, name: []const u8) !Local {
     if (!std.mem.eql(u8, name, "decl_names")) return error.UnsupportedExpression;
-    if (ty.file.program.data(ty.index).extended.opcode == .union_decl) return .{ .field_names = .{ .anonymous = .{ .labels = &.{} } } };
+    const opcode = ty.file.program.data(ty.index).extended.opcode;
+    if (opcode == .union_decl or opcode == .reify_enum) return .{ .field_names = .{ .anonymous = .{ .labels = &.{} } } };
     const zir = &ty.file.program.zir;
     return s.publicNames(zir, zir.typeDecls(ty.index));
 }
@@ -26941,6 +27015,16 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (base.toIndex()) |call| if (error_flow.isCall(p.tag(call))) return s.comptimeValue(i);
     };
     const name = p.zir.nullTerminatedString(field.field_name_start);
+    if (std.meta.stringToEnum(std.lang.Type.Enum.Mode, name)) |mode| qualified: {
+        var scratch: [4][]const u8 = undefined;
+        const path = names.read(&p.zir, field.lhs, null, &scratch) catch break :qualified;
+        if (path.fields.len != 4 or !p.stdNamespace(path.start)) break :qualified;
+        for (path.fields, [_][]const u8{ "builtin", "Type", "Enum", "Mode" }) |part, expected| {
+            if (!std.mem.eql(u8, part, expected)) break :qualified;
+        }
+        if (path.start == .decl) try s.reads.append(s.arena, Program.Read.declSource(p, p.decls.getIndex(path.start.decl).?));
+        return .{ .enum_mode = mode };
+    }
     const owner_ref = if (s.namespaceOwner(field.lhs)) |owner| owner.toRef() else field.lhs;
     if (try s.localUnion(owner_ref)) |u| if (u.tag) |tag| {
         if (tag.fields.contains(name)) return s.enumValue(i, tag, .{ .enum_literal = name });

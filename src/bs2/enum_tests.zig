@@ -6,6 +6,45 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "@Enum preserves site identity and reads only the selected const elements across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u8 {
+        \\    const A = @Enum(u8, .exhaustive, &.{"a", "b"}, &.{1, 5});
+        \\    const Alias = A;
+        \\    const names: [3][]const u8 = .{"a", "b", undefined};
+    ;
+    const suffix =
+        \\    const B = @Enum(u8, .exhaustive, names[0..2], values[1..3]);
+        \\    if (Alias != A or A == B) return 0;
+        \\    if (@backingInt(A.b) != 5 or @backingInt(B.a) != 1) return 2;
+        \\    return @backingInt(B.b);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "const values: [3]u8 = .{undefined, 1, 5};" ++ suffix, "start", 5);
+    try testing.expectError(error.DuplicateEnumTag, s.compile(prefix ++ "const values: [3]u8 = .{undefined, 1, 1};" ++ suffix, "start"));
+    try tests.checkSource(&s, prefix ++ "const values: [3]u8 = .{undefined, 1, 42};" ++ suffix, "start", 42);
+}
+
+test "@Enum reflects mode, empty namespace and signed tags and admits nonexhaustive holes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const std = @import("std");
+        \\export fn start() u8 {
+        \\    const E = @Enum(i8, .nonexhaustive, &.{"low", "high"}, &.{-3, 5});
+        \\    const info = @typeInfo(E).@"enum";
+        \\    if (info.mode != std.builtin.Type.Enum.Mode.nonexhaustive) return 1;
+        \\    if (info.decl_names.len != 0 or @backingInt(E.low) != -3) return 2;
+        \\    const One = @Enum(u0, .exhaustive, &.{"only"}, &.{0});
+        \\    if (@backingInt(One.only) != 0) return 3;
+        \\    return @intCast(@backingInt(@as(E, @fromBackingInt(@intCast(42)))));
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "inferred enums retain declaration identity and backing type across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
