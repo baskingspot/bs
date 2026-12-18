@@ -4702,13 +4702,9 @@ pub const Signature = struct {
             child = row.elem_type;
         };
         const elem = try arrayTypeValue(sig.instance, p, array.params, child);
-        const scalar: Scalar = if (elem.is(.void_type)) .void_value else if (elem == .ref and floatWidth(elem.ref) != null)
-            .{ .float = floatWidth(elem.ref).? }
-        else blk: {
-            const int = try elem.integer();
-            if (int != zero_bit and int.bits() != @backingInt(storageWidth(int))) return error.UnsupportedSignature;
-            break :blk .{ .integer = int };
-        };
+        const scalar: Scalar = if (elem.is(.void_type)) .void_value else try elem.scalar();
+        if (scalar == .optional) return error.UnsupportedSignature;
+        if (scalar == .integer and !scalar.zeroBit() and scalar.integer.bits() != @backingInt(scalar.storage())) return error.UnsupportedSignature;
         _ = try (try scalar.layout().array(@max(1, row_len))).array(len);
         sig.arrayParameter(index, .{ .elem = scalar, .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature }, .value);
         sig.aggregate_info[index].array.row_len = row_len;

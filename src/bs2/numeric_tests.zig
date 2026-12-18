@@ -945,6 +945,41 @@ test "byte array bit casts snapshot the bytes in target order and evaluate initi
     }, scratch, 8, &mem, &.{}));
 }
 
+test "nested array bit casts concatenate logical bits in row order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn bits(a: [2][3]bool) u6 { return @bitCast(a); }
+        \\export fn start() u8 {
+        \\    const a: [2][3]bool = .{ .{ true, false, false }, .{ false, true, true } };
+        \\    const result = comptime bits(a);
+        \\    if (result != 0b110_001) return 0;
+        \\    return bits(a);
+        \\}
+    , "start", 0b110_001);
+    try testing.expectError(error.InvalidBitCast, s.begin(
+        \\export fn start() u16 {
+        \\    const a: [1][2]bool = .{.{ true, false }};
+        \\    return @bitCast(a);
+        \\}
+    , "start"));
+    try tests.checkSource(&s,
+        \\fn check() bool {
+        \\    const a: [2][1][3]u12 = .{
+        \\        .{.{ 0x321, 0x654, 0x987 }},
+        \\        .{.{ 0xcba, 0xfed, 0x81a }},
+        \\    };
+        \\    const n: u72 = @bitCast(a);
+        \\    const signed: i72 = @bitCast(a);
+        \\    return n == 0x81a_fed_cba_987_654_321 and signed < 0;
+        \\}
+        \\export fn start() u8 {
+        \\    if (!comptime check()) return 0;
+        \\    return @intFromBool(check());
+        \\}
+    , "start", 1);
+}
+
 test "padded integer bit casts load only the bytes in the array" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

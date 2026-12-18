@@ -8324,6 +8324,10 @@ const CastBits = struct {
     stride: u16,
     offset: u16 = 0,
 
+    fn needsPacking(input: Local) bool {
+        return input.hasLanes() or (input.arrayValue() and input.sequence.elem == .row);
+    }
+
     fn laneBits(elem: Program.Scalar) !u16 {
         return switch (elem) {
             .boolean => 1,
@@ -8347,10 +8351,18 @@ const CastBits = struct {
         }
         if (input.arrayValue()) {
             const seq = input.sequence;
-            if (seq.elem != .scalar) return error.UnsupportedExpression;
-            const len = @as(u64, try seq.fixedLen(s)) + @intFromBool(seq.sentinel != null);
-            if (len * try laneBits(seq.elem.scalar) != bits) return error.InvalidBitCast;
-            return CastBits.init(s, try s.loadLanes(seq.ptr, seq.elem.scalar, @intCast(len), false), bits);
+            var len = @as(u64, try seq.fixedLen(s)) + @intFromBool(seq.sentinel != null);
+            const lane = switch (seq.elem) {
+                .scalar => |elem| elem,
+                .row => |row| blk: {
+                    len *= row.count();
+                    break :blk row.leaf.elem;
+                },
+                else => return error.UnsupportedExpression,
+            };
+            const stride = try laneBits(lane);
+            if (len * stride != bits) return error.InvalidBitCast;
+            return .{ .refs = try s.loadLaneRefs(seq.ptr, lane, @intCast(len), false), .stride = stride };
         }
         if (input.hasLanes()) {
             const stride = try laneBits(s.vectorElement(input).scalar);
@@ -8475,7 +8487,7 @@ fn byteArray(s: *const Sema, value: Local, bits: u16) !Sequence {
 
 fn wideBitCast(s: *Sema, ref: Inst.Ref, to: Int, depth: u32) !Local {
     const input = try s.bitCastInput(ref, depth);
-    if (input.hasLanes()) return .{ .wide = try s.castVectorPair(input, to) };
+    if (CastBits.needsPacking(input)) return .{ .wide = try s.castVectorPair(input, to) };
     if (input == .extended_pair) return .{ .wide = try s.reinterpretPair(input.extended_pair.bits, to) };
     if (input == .extended_float) switch (input.extended_float) {
         inline else => |x| {
@@ -8501,8 +8513,9 @@ fn reinterpretPair(s: *Sema, w: Wide, to: Int) !Wide {
 
 fn integerBitCast(s: *Sema, ref: Inst.Ref, to: Int, depth: u32) !Operand {
     const input = try s.bitCastInput(ref, depth);
-    if (input.hasLanes()) {
+    if (CastBits.needsPacking(input)) {
         var src = try CastBits.init(s, input, to.bits());
+        if (to.bits() == 0) return .typed(to, try s.coerce(.{ .literal = 0 }, to));
         return .typed(to, try src.scalar(s, to));
     }
     if (input == .wide) return error.InvalidBitCast;
@@ -12772,7 +12785,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 }
             } else if (s.outer) |outer| {
                 if (outer.locals.get(ptr)) |local| {
-                    if (local.hasLanes()) return (try s.findLocal(ptr)).?;
+                    if (local.hasLanes() or local.arrayValue()) return (try s.findLocal(ptr)).?;
                     if (destructurable(local) or local == .comptime_integer or local == .comptime_optional) return s.loadVariable(ptr);
                 }
                 if (outer.variables.get(ptr)) |v| if (v.comptime_depth != null) return s.loadVariable(ptr);
@@ -17817,15 +17830,19 @@ fn vectorParameter(s: *Sema, ptr: ir.Ref, lane: Program.Scalar, len: u32) !Local
 }
 
 fn loadLanes(s: *Sema, ptr: ir.Ref, lane: Program.Scalar, len: usize, is_volatile: bool) !Local {
+    return .lanes(lane, try s.loadLaneRefs(ptr, lane, len, is_volatile));
+}
+
+fn loadLaneRefs(s: *Sema, ptr: ir.Ref, lane: Program.Scalar, len: usize, is_volatile: bool) ![]const ir.Ref {
     const refs = try s.arena.alloc(ir.Ref, len);
     if (lane.zeroBit()) {
         @memset(refs, try s.add(try s.constant(0, Program.zero_bit)));
-        return .lanes(lane, refs);
+        return refs;
     }
     for (refs, 0..) |*ref, n| {
         ref.* = try s.add(.{ .width = lane.storage(), .kind = .{ .load = .{ .ptr = ptr, .offset = @intCast(n * lane.layout().size), .is_volatile = is_volatile } } });
     }
-    return .lanes(lane, refs);
+    return refs;
 }
 
 fn vectorElement(s: *Sema, value: Local) Program.Element {
@@ -18484,6 +18501,7 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
             if (try s.literalVector(ty)) |v| return try s.vectorLiteral(v, operands, 0);
             const array = try query.arrayValue(ty, operands);
             const dest = aggregate.Stores.destination(&p.zir, i);
+            if (array.elem == .row) return try s.initRows(array, stores, p.tag(dest.toIndex().?) == .alloc);
             if (p.tag(dest.toIndex().?) == .alloc) {
                 if (array.elem == .scalar or array.elem == .slice) try s.const_arrays.put(s.arena, dest, operands);
                 if (array.elem == .scalar or array.elem == .address) return try s.immutableArray(array, 0);
@@ -19916,6 +19934,31 @@ fn initRecordElement(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.
     else
         try p.recordFields(.{ .record = record }, operand, fields, null);
     return s.initRecord(ptr, offset, record, initial, stores, depth);
+}
+
+// Keep literal rows contiguous so comptime can capture one immutable array.
+// Check each dimension before flattening and retain the shape for subscripts.
+fn initRows(s: *Sema, array: Program.Array, stores: *aggregate.Stores, immutable: bool) !Local {
+    const p = &s.file.program;
+    var flat = array;
+    dimensions: while (flat.elem == .row) {
+        const row = flat.elem.row;
+        for (flat.storage.operands) |op| {
+            const child = op.toIndex() orelse break :dimensions;
+            if (p.tag(child) != .validate_ptr_array_init) break :dimensions;
+            if (aggregate.Stores.components(&p.zir, child).len != row.len()) return error.ArrayLengthMismatch;
+        }
+        const children = try s.arena.alloc(Inst.Ref, flat.len() * row.len());
+        for (flat.storage.operands, 0..) |op, n| {
+            const entries = aggregate.Stores.components(&p.zir, op.toIndex().?);
+            for (entries, 0..) |entry, j| children[n * row.len() + j] = try stores.take(entry.toRef());
+        }
+        flat = .literal(row.element(), children, null);
+    }
+    var value = if (immutable and flat.elem == .scalar) try s.immutableArray(flat, 0) else try s.initArray(flat, stores, 0);
+    value.sequence.elem = array.elem;
+    value.sequence.len = try s.coerce(.{ .literal = array.len() }, usize_type);
+    return value;
 }
 
 fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: u32) anyerror!Local {
