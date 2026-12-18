@@ -402,18 +402,23 @@ pub const Op = enum {
 };
 pub const Ref = u32;
 /// Scalar slots after lowering (a private slice consumes two).
-pub const max_arguments = 16;
+pub const max_arguments = 21;
 
 /// Width alone cannot distinguish a C float from its integer bit carrier.
-/// Private calls use integer carriers throughout.
+/// Private scalar floats use integer carriers; vectors use the SSE bank.
 pub const FloatAbi = struct {
     args: std.bit_set.Static(max_arguments),
+    /// One qword reference to an immutable 16-byte snapshot in the IR.
+    /// Native calls transfer the contents by value, never the reference.
+    vectors: std.bit_set.Static(max_arguments),
     result: bool,
 
-    pub const empty: FloatAbi = .{ .args = .empty, .result = false };
+    pub const empty: FloatAbi = .{ .args = .empty, .vectors = .empty, .result = false };
 
     fn validate(abi: FloatAbi, len: u8, result: Width) !void {
         if (abi.args.findLastSet()) |last| if (last >= len) return error.InvalidRef;
+        if (abi.vectors.findLastSet()) |last| if (last >= len) return error.InvalidRef;
+        if (abi.vectors.intersectWith(abi.args).count() != 0) return error.InvalidRef;
         if (abi.result and result != .dword and result != .qword) return error.WidthMismatch;
     }
 };
@@ -805,6 +810,7 @@ pub const Function = struct {
                 .parameter => |slot| {
                     if (index != 0 or slot != i or slot != parameters or slot >= max_arguments) return error.InvalidRef;
                     if (floats.args.isSet(slot) and v.width != .dword and v.width != .qword) return error.WidthMismatch;
+                    if (floats.vectors.isSet(slot) and v.width != .qword) return error.WidthMismatch;
                     parameters += 1;
                 },
                 .constant => |n| if (n > v.width.mask()) return error.OutOfRange,
@@ -912,7 +918,13 @@ pub const Function = struct {
                     }
                     if (call.len > max_arguments or call.start > f.arguments.len or call.len > f.arguments.len - call.start) return error.InvalidRef;
                     try call.floats.validate(call.len, v.width);
+                    if (call.signed.findLastSet()) |last| if (last >= call.len) return error.InvalidRef;
+                    if (call.signed.intersectWith(call.floats.vectors.unionWith(call.floats.args)).count() != 0) return error.InvalidRef;
                     for (f.arguments[call.start..][0..call.len], 0..) |ref, slot| {
+                        if (call.floats.vectors.isSet(slot)) {
+                            try f.vectorAddress(chain, index, i, ref, .word);
+                            continue;
+                        }
                         const width = try f.widthOf(chain, index, i, ref);
                         if (call.floats.args.isSet(slot) and width != .dword and width != .qword) return error.WidthMismatch;
                     }
@@ -1324,7 +1336,7 @@ fn validateCall(caller: Function, site: Ref, callee: Function) !void {
     const call = v.kind.call;
     try callee.checkArity(call.len);
     const floats = callee.floats orelse FloatAbi.empty;
-    if (call.floats.result != floats.result or !call.floats.args.eql(floats.args)) return error.CallMismatch;
+    if (!std.meta.eql(call.floats, floats)) return error.CallMismatch;
     if (callee.result != v.width) return error.WidthMismatch;
     for (caller.arguments[call.start..][0..call.len], 0..) |ref, slot| {
         if (caller.values[ref].width != callee.values[slot].width) return error.WidthMismatch;
@@ -1842,11 +1854,15 @@ test "suspended calls stage ordered arguments and check each frame before execut
     try testing.expectEqualSlices(u64, &args, inner.arguments);
     // Equal-width words can still arrive in different register banks.
     var other = leaf;
-    other.floats = .{ .args = .empty, .result = true };
+    other.floats = .{ .args = .empty, .vectors = .empty, .result = true };
     var rejected = m;
     try testing.expectError(error.CallMismatch, rejected.enter(11, other, &.{24}));
     other.floats.?.result = false;
     other.floats.?.args.set(1);
+    rejected = m;
+    try testing.expectError(error.CallMismatch, rejected.enter(11, other, &.{24}));
+    other.floats.?.args = .empty;
+    other.floats.?.vectors.set(1);
     rejected = m;
     try testing.expectError(error.CallMismatch, rejected.enter(11, other, &.{24}));
     try m.enter(11, leaf, &.{24});
@@ -1965,6 +1981,31 @@ test "memory operands require dominating definitions, exact widths and encodable
         try testing.expectError(error.WidthMismatch, f.validate());
         values = original;
     }
+}
+
+test "vector calls require a full snapshot and a distinct in-range slot" {
+    var values = [_]Value{
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 16, .alignment = 1 } } },
+        .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+    };
+    const f: Function = .{ .values = &values, .arguments = &.{0}, .blocks = &.{returns(2, 1)}, .result = .qword };
+    const abi = &values[1].kind.call.floats;
+    abi.vectors.set(0);
+    try f.validate();
+    values[1].kind.call.signed.set(20);
+    try testing.expectError(error.InvalidRef, f.validate());
+    values[1].kind.call.signed.unset(20);
+    values[1].kind.call.signed.set(0);
+    try testing.expectError(error.InvalidRef, f.validate());
+    values[1].kind.call.signed = .empty;
+    abi.args.set(0);
+    try testing.expectError(error.InvalidRef, f.validate());
+    abi.args = .empty;
+    abi.vectors.set(1);
+    try testing.expectError(error.InvalidRef, f.validate());
+    abi.vectors.unset(1);
+    values[0].kind.alloc.size = 15;
+    try testing.expectError(error.OutOfBounds, f.validate());
 }
 
 test "vector snapshots require a readable source and a full local destination" {

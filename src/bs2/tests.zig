@@ -1065,7 +1065,7 @@ test "extern declarations enforce the supported C signature before linking" {
     var s = Session.init(gpa);
     defer s.deinit();
     const caller = "export fn main() u8 { return f(); }";
-    inline for (.{ "(u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8) u8", "(...) u8", "() i128", "(*bool) u8", "([]const u8) u8", "() callconv(.naked) u8" }) |sig| {
+    inline for (.{ "(u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8) u8", "(...) u8", "() i128", "(*bool) u8", "([]const u8) u8", "() callconv(.naked) u8" }) |sig| {
         try testing.expectError(error.UnsupportedSignature, s.begin("extern fn f" ++ sig ++ ";" ++ caller, "main"));
     }
     try testing.expectError(error.ArgumentCount, s.begin("extern fn f(u32) u8;" ++ caller, "main"));

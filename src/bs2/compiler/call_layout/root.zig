@@ -9,6 +9,7 @@ const Passing = @import("pointer_type").Passing;
 
 pub const CallLayout = struct {
     count: u8,
+    vectors: std.bit_set.Static(ir.max_arguments),
 
     pub const max_parameters = 21;
     pub const Span = struct { start: u8, len: u8 };
@@ -16,19 +17,22 @@ pub const CallLayout = struct {
     pub const Shape = union(enum) {
         erased,
         callback,
+        vector,
         wide,
         passing: Passing,
     };
 
-    pub const empty: CallLayout = .{ .count = 0 };
+    pub const empty: CallLayout = .{ .count = 0, .vectors = .empty };
 
     pub fn place(layout: *CallLayout, shape: Shape) !Span {
-        return layout.append(switch (shape) {
+        const span = try layout.append(switch (shape) {
             .erased => 0,
-            .callback => 1,
+            .callback, .vector => 1,
             .wide => 2,
             .passing => |mode| mode.words(),
         });
+        if (shape == .vector) layout.vectors.set(span.start);
+        return span;
     }
 
     pub fn field(layout: *CallLayout, tag: Field) !Span {
@@ -57,6 +61,7 @@ test "every placement from every reachable prefix matches a flat word list" {
     const cases = [_]Case{
         .{ .shape = .erased, .words = "" },
         .{ .shape = .callback, .words = "f" },
+        .{ .shape = .vector, .words = "x" },
         .{ .shape = .wide, .words = "lh" },
         .{ .shape = .{ .passing = .value }, .words = "v" },
         .{ .shape = .{ .passing = .read_only }, .words = "p" },
@@ -64,20 +69,21 @@ test "every placement from every reachable prefix matches a flat word list" {
         .{ .shape = .{ .passing = .mutable_slice }, .words = "pn" },
         .{ .shape = .{ .passing = .minimal }, .words = "pnen" },
     };
-    for (0..17) |prefix| {
+    for (0..ir.max_arguments + 1) |prefix| {
         var base: CallLayout = .empty;
         for (0..prefix) |_| _ = try base.place(.{ .passing = .value });
         for (cases) |case| {
             var layout = base;
             const actual = layout.place(case.shape);
             try check(&layout, prefix, case.words, actual);
+            try testing.expectEqual(if (case.shape == .vector and prefix < ir.max_arguments) @as(?usize, prefix) else null, layout.vectors.findFirstSet());
         }
         for ([_]CallLayout.Field{ .literal, .runtime, .slice, .array_ptr }, [_][]const u8{ "", "v", "pn", "p" }) |tag, words| {
             var layout = base;
             const actual = layout.field(tag);
             try check(&layout, prefix, words, actual);
         }
-        if (prefix == 16) {
+        if (prefix == ir.max_arguments) {
             try testing.expectError(error.UnsupportedSignature, base.hiddenReturn());
             try testing.expectEqual(prefix, base.count);
         } else {
@@ -89,7 +95,7 @@ test "every placement from every reachable prefix matches a flat word list" {
 
 fn check(layout: *const CallLayout, prefix: usize, words: []const u8, actual: error{UnsupportedSignature}!CallLayout.Span) !void {
     const testing = std.testing;
-    if (prefix + words.len > 16) {
+    if (prefix + words.len > ir.max_arguments) {
         try testing.expectError(error.UnsupportedSignature, actual);
         try testing.expectEqual(prefix, layout.count);
     } else {

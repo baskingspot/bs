@@ -2486,6 +2486,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     s.return_enum = named.result;
     s.beginFunction();
     var tuples: [Program.max_parameters][]Local = undefined;
+    var vector_slots: [Program.max_parameters]ir.Ref = undefined;
     var empty_records: std.bit_set.Static(Program.max_parameters) = .empty;
     var layout: Program.CallLayout = .empty;
     for (info.params, 0..) |param, index| {
@@ -2513,6 +2514,10 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         if (!info.signature.runtime(index)) continue;
         const span = try info.signature.place(&layout, index);
         const slot = span.start;
+        if (info.signature.vectors.isSet(index)) {
+            vector_slots[index] = try s.parameter(slot, .qword);
+            continue;
+        }
         if (info.signature.callbacks.isSet(index)) {
             const sig = info.signature.aggregate_info[index].callback;
             if (sig.result.errors()) |set| {
@@ -2585,6 +2590,9 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
             const local = s.locals.getPtr(param.toRef()).?;
             local.* = try s.closedErrorParameter(ty.*, local.error_identity);
         };
+        if (info.signature.vectors.isSet(index)) {
+            try s.locals.put(s.arena, param.toRef(), try s.vectorParameter(vector_slots[index], info.signature.scalars[index]));
+        }
         if (empty_records.isSet(index)) {
             const record = info.signature.parameter(index).elem.record;
             try s.locals.put(s.arena, param.toRef(), .{ .record = .{ .ty = record, .ptr = try s.stackSpace(record.layout) } });
@@ -2601,7 +2609,10 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     try s.bindInstance(info.params, &info.signature, &tuples);
     try s.borrowParameters(info.params);
     var input = try s.functionBody(info.body, result);
-    if (s.caller.decl.linkage == .@"export") input.floats = info.signature.floats;
+    if (s.caller.decl.linkage == .@"export" or layout.vectors.count() != 0) {
+        input.floats = info.signature.floats;
+        input.floats.?.vectors = layout.vectors;
+    }
     return input;
 }
 
@@ -5979,7 +5990,7 @@ const NamedParams = struct {
         return .fromSlice(result.type_value.pointer);
     }
 
-    pub fn resolve(params: *NamedParams, index: usize, ref: Inst.Ref, passing: *pointer.Passing) !Program.Element {
+    pub fn resolve(params: *NamedParams, sig: *Program.Signature, index: usize, ref: Inst.Ref, passing: *pointer.Passing) !Program.Element {
         if (params.inline_namespace) |ordinal| {
             const s = params.sema;
             const p = &params.file.program;
@@ -6017,6 +6028,7 @@ const NamedParams = struct {
                 break :blk usize_type;
             },
             .record => |record| return .{ .record = record },
+            .vector => |v| return .{ .scalar = try sig.vectorLane(index, v) },
             .integer => |ty| ty,
             .slice => |info| blk: {
                 passing.* = info.passing();
@@ -6042,7 +6054,7 @@ const NamedParams = struct {
 };
 
 const PackedType = struct { def: TypeDefinition, carrier: Int };
-const NamedType = union(enum) { integer: Int, slice: pointer.Info, enum_type: *const Enum, union_type: *const UnionType, packed_type: PackedType, record: *const Program.Record, minimal };
+const NamedType = union(enum) { integer: Int, vector: Program.Vector, slice: pointer.Info, enum_type: *const Enum, union_type: *const UnionType, packed_type: PackedType, record: *const Program.Record, minimal };
 
 fn sliceAlias(p: *const Program, ref: Inst.Ref) !?pointer.Info {
     const ty = try pointer.decode(&p.zir, ref) orelse return null;
@@ -6177,15 +6189,21 @@ fn resolveType(s: *Sema, owner: *const Files.File, target: names.Path, call: ?*s
         try s.visit(reached.items);
         return .{ .enum_type = try s.fileEnum(def.file, i, def.enum_name) };
     }
-    const slice = try sliceAlias(&def.file.program, def.ref);
-    const ty: NamedType = if (slice) |info| .{ .slice = info } else .{ .integer = try Program.intType(def.ref) };
+    const p = &def.file.program;
+    const ty: NamedType = if (def.ref.toIndex() != null and p.tag(def.ref.toIndex().?) == .vector_type)
+        .{ .vector = try p.literalVector(def.ref.toIndex().?) }
+    else if (try sliceAlias(p, def.ref)) |info| .{ .slice = info } else .{ .integer = try Program.intType(def.ref) };
     // Call replay resolves the signature again. The function body
     // itself depends on the type just like any other scalar read.
     if (call) |namespaces| {
         try namespaces.appendSlice(s.arena, reached.items);
     } else {
         try s.scalars.append(s.arena, .{
-            .read = .{ .target = try target.clone(s.arena), .source = .constant, .order = s.next_order, .value = .{ .type_value = if (slice) |info| .{ .pointer = info } else .{ .ref = def.ref } } },
+            .read = .{ .target = try target.clone(s.arena), .source = .constant, .order = s.next_order, .value = .{ .type_value = switch (ty) {
+                .vector => |v| .{ .vector = v },
+                .slice => |info| .{ .pointer = info },
+                else => .{ .ref = def.ref },
+            } } },
             .reached = reached.items,
         });
         s.next_order += 1;
@@ -6218,6 +6236,8 @@ fn typeDefinition(s: *Sema, owner: *const Files.File, target: names.Path, reache
         const body = try s.files.selectedBody(&file.program, decl.value_body orelse return error.UnsupportedSignature);
         const ref = try file.program.result(body);
         if (ref.toIndex() == null and body.len == 1) return .{ .file = file, .ref = ref };
+        if (body.len == 3 and file.program.tag(body[0]) == .int and file.program.tag(body[1]) == .vector_type and body[1].toRef() == ref)
+            return .{ .file = file, .ref = ref };
         if (body.len == 2 and body[0].toRef() == ref and (file.program.tag(body[0]) == .extended or file.program.tag(body[0]) == .ptr_type)) {
             var def: TypeDefinition = .{ .file = file, .ref = ref };
             if (def.extended() != null and file.program.data(body[0]).extended.opcode == .enum_decl) {
@@ -8383,7 +8403,7 @@ fn callbackParams(s: *Sema, proto: *const Program.Signature) !CallbackParams {
             sig.setElement(index, try params.fileRecord(named.ref, .callback) orelse return error.UnsupportedSignature);
             continue;
         }
-        const elem = try params.resolve(index, named.ref, &sig.passing[index]);
+        const elem = try params.resolve(sig, index, named.ref, &sig.passing[index]);
         if (elem != .record and params.enums[index] == null) return error.UnsupportedSignature;
         if (reached.items.len != 0) try s.visit(reached.items);
         result.enums[index] = params.enums[index];
@@ -9705,12 +9725,21 @@ fn vectorLane(s: *Sema, value: Local, index: u32) !ir.Ref {
 
 // A vector load captures every lane before another operand can mutate the source.
 fn loadVector(s: *Sema, seq: Sequence) !Local {
-    const refs = try s.arena.alloc(ir.Ref, try seq.fixedLen(s));
+    return s.loadLanes(seq.ptr, seq.elem.scalar, try seq.fixedLen(s));
+}
+
+fn vectorParameter(s: *Sema, ptr: ir.Ref, lane: Program.Scalar) !Local {
+    if (lane == .integer and lane.integer == byte) return .{ .byte_vector = .{ .mask_width = .word, .operand = .{ .kind = .address, .ref = ptr } } };
+    return s.loadLanes(ptr, lane, 16 / lane.layout().size);
+}
+
+fn loadLanes(s: *Sema, ptr: ir.Ref, lane: Program.Scalar, len: usize) !Local {
+    const refs = try s.arena.alloc(ir.Ref, len);
     for (refs, 0..) |*ref, n| {
-        ref.* = try s.add(.{ .width = seq.elem.scalar.storage(), .kind = .{ .load = .{ .ptr = seq.ptr, .offset = @intCast(n * seq.elem.layout().size) } } });
+        ref.* = try s.add(.{ .width = lane.storage(), .kind = .{ .load = .{ .ptr = ptr, .offset = @intCast(n * lane.layout().size) } } });
     }
-    if (seq.elem.scalar == .float) return .{ .float_vector = refs };
-    return .{ .int_vector = .{ .lane = seq.elem.scalar.integer, .refs = refs } };
+    if (lane == .float) return .{ .float_vector = refs };
+    return .{ .int_vector = .{ .lane = lane.integer, .refs = refs } };
 }
 
 fn vectorElement(s: *Sema, value: Local) Program.Element {
@@ -17565,7 +17594,8 @@ const CallContext = struct {
     dest: ?Program.ErrorSet = null,
 };
 
-fn callValue(s: *Sema, target: ?ir.Ref, sig: *const Program.Signature, inputs: []const ir.Ref, signed: std.bit_set.Static(ir.max_arguments)) !ir.Ref {
+fn callValue(s: *Sema, target: ?ir.Ref, sig: *const Program.Signature, frame: *CallArguments) !ir.Ref {
+    const inputs = frame.words();
     // Both direct and indirect calls can write through an alias of a
     // by-value iterable. Only direct calls leave a binding to inspect.
     if (s.snapshot_loop) for (0..sig.count) |arg| {
@@ -17581,8 +17611,8 @@ fn callValue(s: *Sema, target: ?ir.Ref, sig: *const Program.Signature, inputs: [
         .target = target,
         .start = start,
         .len = @intCast(inputs.len),
-        .signed = signed,
-        .floats = sig.floats,
+        .signed = frame.signed,
+        .floats = .{ .args = sig.floats.args, .result = sig.floats.result, .vectors = frame.layout.vectors },
     } } });
 }
 
@@ -17891,6 +17921,35 @@ const CallOperand = struct {
         return nodes[op.index - op.skip];
     }
 
+    fn vector(op: *const CallOperand, s: *Sema, lane: Program.Scalar, depth: u32) !ir.Ref {
+        const p = &s.file.program;
+        const ty: Program.Vector = .{ .len = 16 / lane.layout().size, .lane = try (try scalarTypeValue(lane)).vectorLane() };
+        const value = blk: {
+            if (op.ref.toIndex()) |i| if (!s.locals.contains(op.ref)) switch (p.tag(i)) {
+                .splat => {
+                    const args = p.storeOperands(i);
+                    if (args.lhs == op.call.toRef()) break :blk try s.vectorSplat(ty, args.rhs, depth);
+                },
+                .array_init => {
+                    const literal = try p.arrayInit(i);
+                    if (literal.ty == op.call.toRef()) break :blk try s.vectorLiteral(ty, literal.operands, depth);
+                },
+                else => {},
+            };
+            const src = try s.infer(op.ref, depth + 1, null);
+            if (src == .widened_bytes and isWordVector(.{ .vector = ty })) break :blk src;
+            if (!src.numericVector()) return error.TypeMismatch;
+            break :blk try s.coerceVector(src, ty);
+        };
+        if (value == .byte_vector and value.byte_vector.operand.kind == .address) return value.byte_vector.operand.ref;
+        if (value == .widened_bytes) {
+            const ptr = try s.stackSpace(.{ .size = 16, .alignment = 16 });
+            _ = try s.add(.{ .width = .qword, .kind = .{ .store_widened_bytes = .{ .src = value.widened_bytes, .dst = ptr } } });
+            return ptr;
+        }
+        return (try s.vectorArray(value)).ptr;
+    }
+
     fn scalar(op: *const CallOperand, s: *Sema, ty: Program.Scalar, depth: u32) !ir.Ref {
         if (op.inferred != .none) return op.inferred.word;
         return s.scalarValue(ty, op.ref, depth + 1) catch |err| {
@@ -17929,6 +17988,15 @@ const CallArguments = struct {
         const index = op.index;
         const arg = op.ref;
         const slot = span.start;
+        if (sig.vectors.isSet(index)) {
+            if (arg == .undef and sig.discarded.isSet(index)) {
+                a.placeholders.set(index);
+                a.inputs[slot] = try s.stackSpace(.{ .size = 16, .alignment = 16 });
+                return null;
+            }
+            a.inputs[slot] = try op.vector(s, sig.scalars[index], depth);
+            return null;
+        }
         if (sig.void_params.isSet(index)) {
             if (try s.infer(arg, depth + 1, null) != .void_value) return error.TypeMismatch;
             return null;
@@ -18098,7 +18166,7 @@ fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: []con
     const output = try frame.finish(s, sig.result, ctx.payload);
     if (s.query_depth == 0) s.retention.calls_indirect = true;
     if (s.retention.check_indirect == null) s.retention.check_indirect = output.borrow.check;
-    const raw = try s.callValue(callee.ptr, sig, frame.words(), frame.signed);
+    const raw = try s.callValue(callee.ptr, sig, &frame);
     const value = if (ctx.names != null) try s.translateErrors(sig.result, raw, sig.result.storage(), ctx) else raw;
     return .{ .emitted = .{ .ty = sig.result, .value = value, .result_ptr = output.result_ptr, .borrows_local = output.borrow.local, .context_owner = output.borrow.context_owner, .owns_table = output.owns_table } };
 }
@@ -18562,7 +18630,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 break :blk .{ .inferred = ty };
             } else if (param.is_comptime) .{ .value_arg = undefined } else .fixed;
             if (instance[index] == .inline_tuple or instance[index] == .inline_struct or instance[index] == .inline_mask or instance[index] == .inline_vector) continue;
-            if (instance[index] == .fixed and wordVectorParameter(param.ty, instance)) {
+            if (instance[index] == .fixed and wordVectorParameter(param.ty, instance) and std.meta.eql(param.ty, spec.?.result)) {
                 named.widened.set(index);
                 sig.passing[index] = .value;
                 sig.scalars[index] = .{ .integer = usize_type };
@@ -18761,7 +18829,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         .decl = decl,
         .reached = reached.items,
     });
-    const raw = try s.callValue(null, &sig, frame.words(), frame.signed);
+    const raw = try s.callValue(null, &sig, &frame);
     const value = if (codes != null) try s.translateErrors(sig.result, raw, sig.result.storage(), call_context) else raw;
     if (named.result) |ty| return .enumResult(ty, sig.result, value);
     return .{ .emitted = .{ .ty = sig.result, .value = value, .result_ptr = output.result_ptr, .borrows_local = result_borrow.local, .owns_table = output.owns_table, .context_owner = result_borrow.context_owner, .binding = s.bindings.items.len - 1 } };
@@ -18849,6 +18917,10 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
         }
         const span = try sig.place(&layout, index);
         const slot = span.start;
+        if (sig.vectors.isSet(index)) {
+            try child.locals.put(s.arena, param.toRef(), try child.vectorParameter(inputs[slot], sig.scalars[index]));
+            continue;
+        }
         if (sig.callbacks.isSet(index)) {
             try child.locals.put(s.arena, param.toRef(), .{ .function_pointer = .{ .ptr = inputs[slot], .signature = sig.aggregate_info[index].callback } });
             continue;

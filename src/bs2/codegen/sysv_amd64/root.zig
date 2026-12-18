@@ -1,4 +1,4 @@
-//! Scalar System V AMD64 calls. Assign each argument once in source order.
+//! System V AMD64 calls. Assign each argument once in source order.
 //! The integer and SSE banks spill independently into one stack sequence.
 
 const std = @import("std");
@@ -17,7 +17,14 @@ pub const Arguments = struct {
 
     pub const empty: Arguments = .{ .gp = 0, .xmm = 0, .stack = 0 };
 
-    /// One cursor per signature, with at most 255 scalar arguments.
+    /// A native vector occupies one SSE register or two aligned stack slots.
+    pub fn vector(a: *Arguments) Location {
+        if (a.xmm < xmm_count) return a.next(true);
+        a.stack = std.mem.alignForward(u8, a.stack, 2);
+        defer a.stack += 2;
+        return .{ .stack = a.stack };
+    }
+
     pub fn next(a: *Arguments, float: bool) Location {
         if (float and a.xmm < xmm_count) {
             defer a.xmm += 1;
@@ -32,15 +39,40 @@ pub const Arguments = struct {
     }
 };
 
-/// Size the outgoing area before emitting any transfers.
+/// Scalar-only fast path. Vector padding depends on argument order.
 pub fn stackSlots(total: u8, floats: u8) u8 {
     return (total - floats -| gp_count) + (floats -| xmm_count);
 }
 
+test "mixed argument locations match independent bank ranks and a byte stack" {
+    // Count earlier arguments of each class directly, including spilled ones.
+    for ([_][]const u8{ "vvvvvvvvvvvvvvvvvvvvv", "gvgvgvgvgvgvgvvv", "ffffvfvfvfgvvgvf", "ggggggggvvvvvvvvvvgvf", "gggggggvvvvvvvvvgvgvv" }) |classes| {
+        var args: Arguments = .empty;
+        var bytes: usize = 0;
+        for (classes, 0..) |class, i| {
+            const integers = std.mem.countScalar(u8, classes[0..i], 'g');
+            const rank = if (class == 'g') integers else i - integers;
+            const expected: Location = if (class == 'g' and rank < 6)
+                .{ .gp = @intCast(rank) }
+            else if (class != 'g' and rank < 8)
+                .{ .xmm = @intCast(rank) }
+            else blk: {
+                const size: usize = if (class == 'v') 16 else 8;
+                while (bytes % size != 0) bytes += 1;
+                const offset = bytes;
+                bytes += size;
+                break :blk .{ .stack = @intCast(offset / 8) };
+            };
+            try testing.expectEqualDeep(expected, if (class == 'v') args.vector() else args.next(class == 'f'));
+            try testing.expectEqual(bytes / 8, args.stack);
+        }
+    }
+}
+
 test "every reachable prefix assigns the next scalar to the first unoccupied slot" {
     // Two prefixes with the same class counts have identical remaining banks.
-    // Check both transitions from each state through the IR's 16-slot limit.
-    for (0..16) |n| {
+    // Check both transitions through the cursor's full range.
+    for (0..255) |n| {
         for (0..n + 1) |f| {
             const g = n - f;
             var prefix: Arguments = .empty;

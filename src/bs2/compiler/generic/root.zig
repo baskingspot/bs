@@ -452,6 +452,10 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
     if (body.len == 0) return direct(result, params);
     if (try fixedArray(zir, body, result, params)) |array| return .{ .array = array };
     const last = body[body.len - 1];
+    if (result == last.toRef() and zir.instructions.items(.tag)[@backingInt(last)] == .vector_type) {
+        for (body[0 .. body.len - 1]) |step| if (zir.instructions.items(.tag)[@backingInt(step)] != .int) return error.UnsupportedSignature;
+        return .{ .ref = result };
+    }
     if (zir.instructions.items(.tag)[@backingInt(last)] == .call)
         return .{ .type_call = try directCall(zir, body, result, params) };
     // Leave qualified names to the declaring file's resolver.

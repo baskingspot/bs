@@ -1803,6 +1803,12 @@ pub const Lane = union(enum) {
 
 pub const Vector = struct { len: u32, lane: Lane };
 
+pub fn literalVector(p: *const Program, i: Inst.Index) !Vector {
+    const args = p.storeOperands(i);
+    const len = std.math.cast(u32, try p.integer(args.lhs)) orelse return error.UnsupportedSignature;
+    return .{ .len = len, .lane = try p.typeValue(args.rhs).vectorLane() };
+}
+
 // A padded integer or vector may be an instruction in the caller.
 // Keep its identity, never that file's instruction index, across replay.
 pub const TypeValue = union(enum) {
@@ -2836,6 +2842,8 @@ pub const Signature = struct {
     nested_slices: std.bit_set.Static(max_parameters),
     writable_children: std.bit_set.Static(max_parameters),
     floats: ir.FloatAbi,
+    // Source positions, before erasure and multi-word expansion. scalars holds the lane.
+    vectors: std.bit_set.Static(max_parameters),
     count: u8,
     result: Result,
     instance: []const Argument,
@@ -2857,6 +2865,7 @@ pub const Signature = struct {
             .nested_slices = .empty,
             .writable_children = .empty,
             .floats = .empty,
+            .vectors = .empty,
             .count = @intCast(count),
             .result = result_type,
             .instance = instance,
@@ -3008,6 +3017,14 @@ pub const Signature = struct {
         sig.error_params.set(index);
         sig.aggregate_info[index] = .{ .error_type = null };
         return .{ .integer = .usize };
+    }
+
+    pub fn vectorLane(sig: *Signature, index: usize, v: Vector) !Scalar {
+        const lane = try v.lane.child().scalar();
+        if (lane != .integer and lane != .float) return error.UnsupportedSignature;
+        if (try v.lane.bits() != @backingInt(lane.storage()) or v.len != 16 / lane.layout().size) return error.UnsupportedSignature;
+        sig.vectors.set(index);
+        return lane;
     }
 
     pub fn comptimeVector(sig: *const Signature, param: generic.Parameter) ?Vector {
@@ -3187,12 +3204,14 @@ pub const Signature = struct {
             if (p.zir.extraData(Inst.Param, p.data(param.inst).pl_tok.payload_index).data.name == .empty) sig.discarded.set(index);
             if (param.ty == .parameter) {
                 const ty = sig.instance[param.ty.parameter];
+                if (ty == .type_arg and ty.type_arg == .vector) break :blk try sig.vectorLane(index, ty.type_arg.vector);
                 if (ty == .type_arg and ty.type_arg == .pointer) {
                     const slice = try Element.Slice.fromInfo(ty.type_arg.pointer);
                     sig.passing[index] = ty.type_arg.pointer.passing();
                     break :blk .{ .integer = slice.elem };
                 }
             }
+            if (param.ty == .ref) if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .vector_type) break :blk try sig.vectorLane(index, try p.literalVector(i));
             if (param.ty == .ref and param.ty.ref == .anyerror_type) break :blk sig.errorParameter(index);
             if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .ref) {
                 if (param.ty.ref.toIndex()) |i| if (p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load) {
@@ -3200,7 +3219,7 @@ pub const Signature = struct {
                         sig.aggregate_info[index] = .{ .record = record };
                         return;
                     };
-                    const elem = try resolver.resolve(index, param.ty.ref, &sig.passing[index]);
+                    const elem = try resolver.resolve(sig, index, param.ty.ref, &sig.passing[index]);
                     if (elem == .record) {
                         sig.aggregate_info[index] = .{ .record = elem.record };
                         return;
@@ -3343,6 +3362,7 @@ pub const Signature = struct {
             return .{ .start = start, .len = next.count - start };
         }
         if (!sig.runtime(index)) return layout.place(.erased);
+        if (sig.vectors.isSet(index)) return layout.place(.vector);
         if (sig.callbacks.isSet(index)) return layout.place(.callback);
         return layout.place(sig.parameter(index).shape());
     }
@@ -3377,7 +3397,7 @@ pub const Signature = struct {
     }
 
     fn scalarParameter(sig: *const Signature, index: usize) !Scalar {
-        if (sig.passing[index] != .value or sig.error_params.isSet(index)) return error.UnsupportedSignature;
+        if (sig.passing[index] != .value or sig.error_params.isSet(index) or sig.vectors.isSet(index)) return error.UnsupportedSignature;
         return sig.scalars[index];
     }
 
@@ -3452,6 +3472,7 @@ pub const Signature = struct {
         if (!a.optional_pointers.eql(b.optional_pointers)) return false;
         if (!a.callbacks.eql(b.callbacks)) return false;
         if (!a.discarded.eql(b.discarded)) return false;
+        if (!a.vectors.eql(b.vectors)) return false;
         if (a.floats.result != b.floats.result or !a.floats.args.eql(b.floats.args)) return false;
         for (0..a.count) |index| {
             if (a.void_params.isSet(index)) continue;
@@ -4194,8 +4215,9 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
         } else p.element(ref) catch |err| blk: {
             if (@TypeOf(resolver) == @TypeOf(null) or passing != .value or decl.linkage != .normal) return err;
             const i = ref.toIndex() orelse return err;
+            if (p.tag(i) == .vector_type) break :blk .{ .scalar = try sig.vectorLane(index, try p.literalVector(i)) };
             if (!p.namedSignatureType(i)) return err;
-            break :blk try resolver.resolve(index, ref, &passing);
+            break :blk try resolver.resolve(&sig, index, ref, &passing);
         };
         if (decl.linkage == .@"export" and elem == .record and !passing.isC()) return error.UnsupportedSignature;
         if (decl.linkage != .normal and elem == .scalar and elem.scalar == .float) {

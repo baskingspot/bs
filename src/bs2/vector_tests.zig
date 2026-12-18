@@ -8,6 +8,54 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a private vector argument snapshots both halves before a later call writes the source" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn change(buf: []u8) u8 { buf[15] = 0; return 2; }
+        \\noinline fn read(v: @Vector(16, u8), x: u8) u8 { return v[0] + v[15] + x; }
+        \\fn run(buf: []u8) u8 { return read(@as(@Vector(16, u8), buf[0..16].*), change(buf)); }
+        \\export fn main() u8 { var buf: [16]u8 = @splat(9); buf[15] = 31; return run(&buf); }
+    , "main", 42);
+}
+
+test "private vector spill follows eight SSE inputs including discarded operands" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\noinline fn read(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64,
+        \\    a: V, _: V, _: V, _: V, _: V, _: V, _: V, h: V, i: V, j: V) u8 {
+        \\    return a[1] + h[9] + i[15] - j[2];
+        \\}
+        \\fn run(x: u8) u8 {
+        \\    return read(1,2,3,4,5,6,7,8, @splat(x), undefined, undefined, undefined, undefined, undefined, undefined, @splat(2), @splat(13), @splat(3));
+        \\}
+        \\export fn main() u8 { return run(30); }
+    ;
+    const source = "const V = @Vector(16, u8);" ++ body;
+    const image = try s.compile(source, "main");
+    defer testing.allocator.free(image);
+    try tests.checkImage(&.{.{ .path = "root.zig", .bytes = source }}, "main", 42, image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+    try testing.expectError(error.UnsupportedSignature, s.begin("const V = @Vector(32, u8);" ++ body, "main"));
+}
+
+test "generic native vectors follow erased and two-word inputs" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\noinline fn read(comptime T: type, bytes: []const u8, a: T, b: @Vector(4, f32), c: @Vector(2, i64)) u8 {
+        \\    if (b[3] != 2.5 or c[1] != -5) return 1;
+        \\    return @intCast(a[7] + bytes.len);
+        \\}
+        \\fn run(x: u16) u8 {
+        \\    const a: @Vector(8, u16) = @splat(x);
+        \\    return read(@Vector(8, u16), "ok", a, @splat(2.5), .{ 6, -5 });
+        \\}
+        \\export fn main() u8 { return run(40); }
+    , "main", 42);
+}
+
 test "shuffle snapshots array bytes and signed widening owns its lanes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

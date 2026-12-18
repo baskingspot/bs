@@ -816,7 +816,7 @@ test "source parameters and runtime words have independent limits" {
     ;
     const end = " 4, 32); }";
     try tests.checkSource(&s, prefix ++ "comptime d: T," ++ body ++ end, "start", 42);
-    try testing.expectError(error.UnsupportedSignature, s.compile(prefix ++ "d: T," ++ body ++ end, "start"));
+    try tests.checkSource(&s, prefix ++ "d: T," ++ body ++ end, "start", 42);
     try testing.expectError(error.UnsupportedSignature, s.compile(prefix ++ "comptime _: T, comptime d: T," ++ body ++ " 0," ++ end, "start"));
     const records =
         \\fn last(_: anytype, _: anytype, _: anytype, _: anytype,
@@ -833,7 +833,7 @@ test "source parameters and runtime words have independent limits" {
     ;
     const finish = " r); } export fn start() u8 { return run(u8); }";
     try tests.checkSource(&s, records ++ caller ++ finish, "start", 42);
-    try testing.expectError(error.UnsupportedSignature, s.compile(records ++ "_: anytype," ++ caller ++ " r," ++ finish, "start"));
+    try tests.checkSource(&s, records ++ "_: anytype," ++ caller ++ " r," ++ finish, "start", 42);
 }
 
 test "discarded undefined scalars preserve stack arguments across edits" {
@@ -875,10 +875,12 @@ test "a slice and discarded scalars leave one last runtime slot" {
     const source =
         \\const data = [_]u8{13, 29};
         \\noinline fn last(xs: []const u8,
+        \\    _: u64, _: u64, _: u64, _: u64, _: u64,
         \\    _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64,
         \\    _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, x: u8) u8 { return xs[1] + x; }
         \\export fn start() u8 {
         \\    return last(data[0..], undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+        \\        undefined, undefined, undefined, undefined, undefined,
         \\        undefined, undefined, undefined, undefined, undefined, undefined, 7);
         \\}
     ;
@@ -2862,8 +2864,8 @@ test "tuple slices count both words and preserve caller borrows through forwardi
     var s = Session.init(heap.allocator());
     defer s.deinit();
     const prefix =
-        \\fn read(n: usize, xs: anytype) usize { return n + xs[7].len + xs[7][0]; }
-        \\fn run(a: []const u8, b: []const u8) usize { return read(4, .{ a, a, a, a, a, a, true,
+        \\fn read(n: usize, xs: anytype) usize { return n + xs[10].len + xs[10][0]; }
+        \\fn run(a: []const u8, b: []const u8) usize { return read(4, .{ a, a, a, a, a, a, a, a, true, false,
     ;
     const suffix = " }); } export fn start() usize { return run(\"xx\", \"cat\"); }";
     try tests.checkSource(&s, prefix ++ "b" ++ suffix, "start", 106);
@@ -2911,8 +2913,8 @@ test "private tuple slots include adjacent parameters and evaluate unused fields
         \\fn unused() u8 { return 9; }
         \\fn last() u8 { return 4; }
         \\fn after() u8 { return 1; }
-        \\fn read(xs: anytype, n: u8) u8 { return xs[15] * 10 + xs[0] + xs[0] + n; }
-        \\fn run(x: u8) u8 { return read(.{ first(), 3, unused(), x, x, x, x, x, x, x, x, x, x, x, x, last(),
+        \\fn read(xs: anytype, n: u8) u8 { return xs[20] * 10 + xs[0] + xs[0] + n; }
+        \\fn run(x: u8) u8 { return read(.{ first(), 3, unused(), x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, last(),
     ;
     const suffix = " }, after()); } export fn start() u8 { return run(7); }";
     var heap = tests.simulationHeap();
@@ -4094,8 +4096,8 @@ test "generic slices require matching integer elements and runtime storage" {
 
 test "generic slices count two runtime slots and type arguments count none" {
     const pair = "_: []const T, _: []const T, ";
-    const params = "fn last(comptime T: type, " ++ pair ++ pair ++ pair ++ "_: []const T, xs: []const T";
-    const body = ") usize { return xs.len; } export fn start() usize { return last(u8, \"\", \"\", \"\", \"\", \"\", \"\", \"\", \"end\"";
+    const params = "fn last(comptime T: type, _: u8, " ++ pair ++ pair ++ pair ++ pair ++ "_: []const T, xs: []const T";
+    const body = ") usize { return xs.len; } export fn start() usize { return last(u8, 1, \"\", \"\", \"\", \"\", \"\", \"\", \"\", \"\", \"\", \"end\"";
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
     const gpa = heap.allocator();
