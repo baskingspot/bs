@@ -1464,15 +1464,16 @@ test "loop charges entry, every guard and body, and the exit before writing scra
         var arguments = [_]Ref{ 0, 3 };
         const f: Function = .{ .values = &values, .arguments = &arguments, .blocks = &blocks, .result = width };
         var scratch: [values.len]u64 = @splat(999);
-        try testing.expectError(error.BudgetExceeded, f.execute(&.{1}, &.{}, &scratch, 0));
+        const replay = try f.prepareReplay();
+        try testing.expectError(error.BudgetExceeded, replay.execute(&.{1}, &.{}, &scratch, 0));
         try testing.expectEqual(999, scratch[0]);
         for (0..256) |n| {
             const inputs = [_]u64{@intCast(n)};
             const fuel = 3 + 2 * n;
             scratch[4] = 999;
-            try testing.expectError(error.BudgetExceeded, f.execute(&inputs, &.{}, &scratch, fuel - 1));
+            try testing.expectError(error.BudgetExceeded, replay.execute(&inputs, &.{}, &scratch, fuel - 1));
             try testing.expectEqual(999, scratch[4]);
-            try testing.expectEqual(1, try f.execute(&inputs, &.{}, &scratch, fuel));
+            try testing.expectEqual(1, try replay.execute(&inputs, &.{}, &scratch, fuel));
         }
         arguments[1] = 2;
         try testing.expectError(error.BudgetExceeded, f.execute(&.{7}, &.{}, &scratch, 100));

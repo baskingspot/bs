@@ -1,4 +1,5 @@
 const std = @import("std");
+const assert = std.debug.assert;
 const testing = std.testing;
 
 const Session = @import("Session.zig");
@@ -199,9 +200,11 @@ test "sub-byte compound assignments agree with wider arithmetic and Zig for ever
 }
 
 fn checkSubbyte(comptime T: type) !void {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
     const max = std.math.maxInt(T);
     inline for (.{ "+", "-", "*", "+%", "-%", "*%", "+|", "-|", "*|" }, 0..) |symbol, op| {
-        var s = Session.init(testing.allocator);
+        var s = Session.init(heap.allocator());
         defer s.deinit();
         try s.begin(comptime std.fmt.comptimePrint(
             \\export fn calc(a: u8, b: u8) u16 {{
@@ -212,7 +215,7 @@ fn checkSubbyte(comptime T: type) !void {
             \\}}
             \\export fn start() u16 {{ return calc(0, 0); }}
         , .{ @typeName(T), symbol }), "start");
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena = std.heap.ArenaAllocator.init(s.gpa);
         defer arena.deinit();
         const job = (try s.next(arena.allocator())).?;
         const replay = try job.input.prepareReplay();
@@ -302,6 +305,8 @@ test "signed operations agree with Zig on every byte pair and wider boundaries" 
 }
 
 fn checkSigned(comptime T: type) !void {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
     const U = @Int(.unsigned, @bitSizeOf(T));
     const edges = [_]T{ std.math.minInt(T), -7, -3, -1, 0, 1, 3, 7, @bitSizeOf(T) - 1, std.math.maxInt(T) };
     const inputs = if (T == i8) blk: {
@@ -310,12 +315,13 @@ fn checkSigned(comptime T: type) !void {
         break :blk all;
     } else edges;
     inline for (.{ "x +| y", "x -| y", "x *| y", "x << @intCast(y)", "x >> @intCast(y)", "@divTrunc(x,y)", "@divFloor(x,y)", "@rem(x,y)", "@mod(x,y)" }, 0..) |expr, op| {
-        var s = Session.init(testing.allocator);
+        var s = Session.init(heap.allocator());
         defer s.deinit();
         try s.begin("export fn calc(x: " ++ @typeName(T) ++ ", y: " ++ @typeName(T) ++ ") i64 { return " ++ expr ++ "; } export fn start() i64 { return calc(1, 1); }", "start");
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        var arena = std.heap.ArenaAllocator.init(s.gpa);
         defer arena.deinit();
         const job = (try s.next(arena.allocator())).?;
+        const replay = try job.input.prepareReplay();
         const page = try mapLeaf(job);
         defer std.posix.munmap(page);
         const run: *const fn (T, T) callconv(.c) i64 = @ptrCast(page.ptr);
@@ -324,7 +330,7 @@ fn checkSigned(comptime T: type) !void {
             if ((op == 3 or op == 4) and (y < 0 or y >= @bitSizeOf(T))) continue;
             const args = [_]u64{ @as(U, @bitCast(x)), @as(U, @bitCast(y)) };
             if (op >= 5 and (y == 0 or (x == std.math.minInt(T) and y == -1))) {
-                try testing.expectError(if (y == 0) error.DivisionByZero else error.Overflow, job.input.execute(&args, &.{}, scratch, 1));
+                try testing.expectError(if (y == 0) error.DivisionByZero else error.Overflow, replay.execute(&args, &.{}, scratch, 1));
                 continue;
             }
             const expected: i64 = switch (op) {
@@ -339,7 +345,7 @@ fn checkSigned(comptime T: type) !void {
                 8 => @mod(x, y),
                 else => unreachable,
             };
-            if (T != i8) try testing.expectEqual(@as(u64, @bitCast(expected)), try job.input.execute(&args, &.{}, scratch, 1));
+            if (T != i8) try testing.expectEqual(@as(u64, @bitCast(expected)), try replay.execute(&args, &.{}, scratch, 1));
             try testing.expectEqual(expected, run(x, y));
         };
     }
