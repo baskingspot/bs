@@ -485,6 +485,8 @@ pub const Value = struct {
         and_bytes: struct { lhs: ByteVector, rhs: ByteVector, dst: Ref, mask_width: Width },
         /// Replace a private 128-bit chunk with unsigned lane magnitudes and return its address.
         abs_vector: struct { ptr: Ref, lane: Width },
+        /// Four lhs lanes followed by four rhs lanes in arguments. Return dst.
+        binary_dwords: struct { start: Ref, dst: Ref, op: Op },
         /// Bit i records equality at lane i at this point, independent of later writes.
         eq_bytes: struct { lhs: ByteVector, rhs: ByteVector },
         reduce_mask: struct { mask: Ref, op: Reduce },
@@ -568,7 +570,7 @@ pub const Block = struct {
 
 pub const Function = struct {
     values: []const Value,
-    /// Calls and loop transfers select their operands by start and len.
+    /// Calls, transfers and packed arithmetic select contiguous operands here.
     arguments: []const Ref,
     blocks: []const Block,
     result: Width,
@@ -839,6 +841,17 @@ pub const Function = struct {
                     try f.vectorAddress(chain, index, i, r.ptr, .word);
                     if (f.values[r.ptr].kind != .alloc) return error.InvalidRef;
                 },
+                .binary_dwords => |r| {
+                    if (v.width != .qword) return error.WidthMismatch;
+                    try f.vectorAddress(chain, index, i, r.dst, .word);
+                    if (f.values[r.dst].kind != .alloc) return error.InvalidRef;
+                    if (r.start > f.arguments.len or f.arguments.len - r.start < 8) return error.InvalidRef;
+                    for (f.arguments[r.start..][0..8]) |ref| if (try f.widthOf(chain, index, i, ref) != .dword) return error.WidthMismatch;
+                    switch (r.op) {
+                        .add, .sub, .mul, .add_signed, .sub_signed, .mul_signed, .add_wrap, .sub_wrap, .mul_wrap => {},
+                        else => return error.InvalidRef,
+                    }
+                },
                 inline .eq_bytes, .and_bytes => |r, tag| {
                     const width = if (tag == .eq_bytes) v.width else r.mask_width;
                     if (width != .byte and width != .word) return error.WidthMismatch;
@@ -1104,6 +1117,15 @@ pub const Function = struct {
                         while (offset < 16) : (offset += size) {
                             const bits = try mem.load(ptr + offset, size);
                             try mem.store(ptr + offset, size, @abs(r.lane.signedValue(bits)));
+                        }
+                        break :blk ptr;
+                    },
+                    .binary_dwords => |r| blk: {
+                        frame.overflow_site = 0;
+                        const ptr = scratch[r.dst];
+                        const lanes = f.arguments[r.start..][0..8];
+                        for (0..4) |j| {
+                            try mem.store(ptr + 4 * j, 4, try r.op.eval(.dword, scratch[lanes[j]], scratch[lanes[4 + j]]));
                         }
                         break :blk ptr;
                     },

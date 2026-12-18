@@ -127,6 +127,110 @@ test "raising the branch quota cannot raise the vector scratch limit" {
     , "main"));
 }
 
+test "vector constants check array elements before widening and every lane before folding" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "export fn main() u32 { const a: @Vector(2, u32) = [2]u8{ 1, ";
+    const suffix = " }; const b = @Vector(2, u32){ 6, 4294967295 }; const v = a ";
+    try testing.expectError(error.OutOfRange, s.begin(prefix ++ "256" ++ suffix ++ "+% b; return v[1]; }", "main"));
+    try testing.expectError(error.Overflow, s.begin(prefix ++ "43" ++ suffix ++ "+ b; return v[0]; }", "main"));
+    try tests.checkSource(&s, prefix ++ "43" ++ suffix ++ "+% b; return v[1]; }", "main", 42);
+}
+
+test "packed products preserve even and odd lanes and live XMM arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\export fn probe(a: f32, b: f32, c: f32, d: f32, e: f32, x: i32, y: i32, i: u8) i32 {
+        \\    const l = @Vector(4, i32){ x, y, -7, 13 };
+        \\    const r = @Vector(4, i32){ y, 23, x, -19 };
+        \\    const p = l * r;
+        \\    if (a + b + c + d + e != 31) return 999;
+        \\    if (i == 0) return p[0];
+        \\    if (i == 1) return p[1];
+        \\    if (i == 2) return p[2];
+        \\    return p[3];
+        \\}
+    ));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const page = try mapLeaf((try s.next(arena.allocator())).?);
+    defer std.posix.munmap(page);
+    // Two PMULUDQ instructions, one per pair of lanes on baseline SSE2.
+    try testing.expectEqual(2, std.mem.count(u8, page, "\x66\x0f\xf4"));
+    const run: *const fn (f32, f32, f32, f32, f32, i32, i32, u8) callconv(.c) i32 = @ptrCast(page.ptr);
+    var rng = std.Random.DefaultPrng.init(0x32da);
+    for (0..1024) |_| {
+        const x: i32 = rng.random().int(i16);
+        const y: i32 = rng.random().int(i16);
+        for ([_]i32{ x * y, y * 23, -7 * x, -247 }, 0..) |want, i| {
+            try testing.expectEqual(want, run(1, 2, 4, 8, 16, x, y, @intCast(i)));
+        }
+    }
+}
+
+test "packed dword arithmetic checks every lane across operator edits" {
+    const prefix =
+        \\fn probe(x: i32) u8 {
+        \\    var a: @Vector(5, i32) = [5]i32{ 7, 2, -3, -4, x };
+        \\    var b: @Vector(5, i32) = [5]i32{ 6, 3, -7, 5, -1 };
+        \\    _ = .{ &a, &b };
+        \\    var v: @Vector(5, i32) =
+    ;
+    const suffix =
+        \\;
+        \\    _ = &v;
+        \\    return @intCast(@abs(v[0]));
+        \\}
+        \\export fn main() u8 { return probe(-2147483648); }
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const edits = [_]struct { [:0]const u8, tests.Outcome }{
+        .{ prefix ++ "a *% b" ++ suffix, 42 },
+        .{ prefix ++ "a * b" ++ suffix, error.Overflow },
+        .{ prefix ++ "a - b" ++ suffix, 1 },
+        .{ prefix ++ "a + b" ++ suffix, error.Overflow },
+        .{ prefix ++ "a +% b" ++ suffix, 13 },
+        .{ prefix ++ "-a" ++ suffix, error.Overflow },
+        .{ prefix ++ "-%a" ++ suffix, 7 },
+    };
+    for (edits, 0..) |edit, i| {
+        const source, const expected = edit;
+        try s.begin(source, "main");
+        try testing.expectEqual(@as(usize, @intFromBool(i != 0)), s.state.building.reused);
+        try s.generate();
+        const image = try s.finish();
+        defer testing.allocator.free(image);
+        try tests.checkImage(&.{.{ .path = "root.zig", .bytes = source }}, "main", expected, image);
+        if (tests.native) try tests.execute(image, if (expected) |n| .{ .exited = @intCast(n) } else |_| .{ .signal = .ILL });
+    }
+}
+
+test "unsigned dword carry, borrow and full product differ from signed overflow" {
+    const prefix =
+        \\fn probe(x: u32) u32 {
+        \\    const a = @Vector(4, u32){ 10, x, 9, 8 };
+        \\    const b = @Vector(4, u32){ 2, 2, 1, 4 };
+        \\    const v =
+    ;
+    const suffix = "; return v[1]; } export fn main() u32 { return probe(4294967295); }";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "a + b", "b - a", "a * b" }) |expr| {
+        const source = prefix ++ expr ++ suffix;
+        const image = try s.compile(source, "main");
+        defer testing.allocator.free(image);
+        try tests.checkImage(&.{.{ .path = "root.zig", .bytes = source }}, "main", error.Overflow, image);
+        if (tests.native) try tests.execute(image, .{ .signal = .ILL });
+    }
+    try tests.checkSource(&s, prefix ++ "a - b" ++ suffix, "main", 4294967293);
+    try tests.checkSource(&s, prefix ++ "a +% b" ++ suffix, "main", 1);
+    try tests.checkSource(&s, prefix ++ "b -% a" ++ suffix, "main", 3);
+    try tests.checkSource(&s, prefix ++ "a *% b" ++ suffix, "main", 4294967294);
+}
+
 test "packed integer abs preserves lane order, minima and partial chunks" {
     inline for (.{ i8, i16, i32, i64 }) |T| try checkAbs(T);
 }

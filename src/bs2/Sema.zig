@@ -6639,11 +6639,19 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             return .{ .wide = try s.maskPair(ty, value.wide.lo, value.wide.hi) };
         },
         .shl, .shr, .shl_sat => return s.inferShift(i, depth),
-        .negate, .abs => |tag| {
+        .negate, .negate_wrap, .abs => |tag| {
             const value = try s.infer(p.data(i).un_node.operand, depth + 1, null);
             if (tag == .negate) if (literalNumber(value)) |n| return numberLocal(try n.negate(s.arena));
             if (tag == .abs and (value == .int_vector or value == .byte_vector)) return s.vectorAbs(value);
-            if (value == .integer) return .{ .integer = if (tag == .abs) try s.integerAbs(value.integer) else try s.negate(value.integer, false) };
+            if (value == .int_vector) {
+                const v = value.int_vector;
+                if (tag == .negate and v.lane.signedness() == .unsigned) return error.TypeMismatch;
+                const zeros = try s.arena.alloc(ir.Ref, v.refs.len);
+                @memset(zeros, try s.add(try s.constant(0, v.lane)));
+                return s.vectorArithmetic(if (tag == .negate) .sub else .subwrap, .{ .lane = v.lane, .refs = zeros }, v);
+            }
+            if (value == .integer) return .{ .integer = if (tag == .abs) try s.integerAbs(value.integer) else try s.negate(value.integer, tag == .negate_wrap) };
+            if (tag == .negate_wrap) return error.TypeMismatch;
             if (value == .float_literal) return .{ .float_literal = if (tag == .abs) @abs(value.float_literal) else -value.float_literal };
             if (value == .float128) return .{ .float128 = if (tag == .abs) @abs(value.float128) else -value.float128 };
             if (value == .float_vector) {
@@ -6669,6 +6677,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 const ty = if (lhs == .wide) lhs.wide.ty else rhs.wide.ty;
                 return .{ .wide = try s.wideArithmetic(tag, try s.wideOperand(lhs, ty), try s.wideOperand(rhs, ty)) };
             }
+            if (lhs == .int_vector and rhs == .int_vector) return s.vectorArithmetic(tag, lhs.int_vector, rhs.int_vector);
             if (tag == .bit_and or tag == .bit_or or tag == .xor) {
                 if (tag != .bit_and) return error.TypeMismatch;
                 if (lhs != .byte_vector or rhs != .byte_vector) return error.TypeMismatch;
@@ -7362,28 +7371,67 @@ fn vectorAbs(s: *Sema, value: Local) !Local {
     if (v.lane.signedness() == .unsigned) return value;
     const width = Program.storageWidth(v.lane);
     if (v.lane.bits() != @backingInt(width)) return error.UnsupportedVectorValue;
+    return s.vectorChunks(v, null);
+}
+
+fn vectorArithmetic(s: *Sema, tag: Inst.Tag, a: Program.IntVector, b: Program.IntVector) !Local {
+    if (a.lane != b.lane or a.refs.len != b.refs.len) return error.TypeMismatch;
+    if (a.lane.bits() != 32) return error.UnsupportedVectorValue;
+    const signed = a.lane.signedness() == .signed;
+    const op: ir.Op = switch (tag) {
+        .add => if (signed) .add_signed else .add,
+        .sub => if (signed) .sub_signed else .sub,
+        .mul => if (signed) .mul_signed else .mul,
+        .addwrap => .add_wrap,
+        .subwrap => .sub_wrap,
+        .mulwrap => .mul_wrap,
+        else => return error.UnsupportedVectorValue,
+    };
+    for (a.refs, b.refs) |l, r| {
+        if (s.values.items[l].kind != .constant or s.values.items[r].kind != .constant)
+            return s.vectorChunks(a, .{ .op = op, .refs = b.refs });
+    }
+    const refs = try s.arena.alloc(ir.Ref, a.refs.len);
+    for (refs, a.refs, b.refs) |*out, l, r| out.* = (try s.binaryRefs(op, a.lane, l, r, null, null)).value.ref;
+    return .{ .int_vector = .{ .lane = a.lane, .refs = refs } };
+}
+
+fn vectorChunks(s: *Sema, v: Program.IntVector, binary_op: ?struct { op: ir.Op, refs: []const ir.Ref }) !Local {
+    const width = Program.storageWidth(v.lane);
     const size = @backingInt(width) / 8;
     const refs = try s.arena.alloc(ir.Ref, v.refs.len);
     var first: usize = 0;
     while (first < refs.len) {
         const count = @min(16 / size, refs.len - first);
         const ptr = try s.stackSpace(.{ .size = 16, .alignment = 16 });
-        // Initialize the tail without reading beyond the last source lane.
-        if (count * size < 16) {
-            const zero = try s.add(.{ .width = .qword, .kind = .{ .constant = 0 } });
-            if (count * size < 8) _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = 0, .value = zero } } });
-            _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = 8, .value = zero } } });
-        }
-        for (v.refs[first..][0..count], 0..) |ref, n| {
-            _ = try s.add(.{ .width = width, .kind = .{ .store = .{ .ptr = ptr, .offset = @intCast(n * size), .value = ref } } });
-        }
-        const result = try s.add(.{ .width = .qword, .kind = .{ .abs_vector = .{ .ptr = ptr, .lane = width } } });
+        const result = if (binary_op) |b| blk: {
+            // Keep both inputs in SSA. The backend packs them directly into
+            // registers. Zero both tails so padding cannot raise overflow.
+            const start = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
+            var args: [8]ir.Ref = undefined;
+            if (count < 4) @memset(&args, try s.add(try s.constant(0, v.lane)));
+            @memcpy(args[0..count], v.refs[first..][0..count]);
+            @memcpy(args[4..][0..count], b.refs[first..][0..count]);
+            try s.arguments.appendSlice(s.arena, &args);
+            break :blk try s.add(.{ .width = .qword, .kind = .{ .binary_dwords = .{ .op = b.op, .start = start, .dst = ptr } } });
+        } else blk: {
+            // Initialize the tail without reading beyond the last source lane.
+            if (count * size < 16) {
+                const zero = try s.add(.{ .width = .qword, .kind = .{ .constant = 0 } });
+                if (count * size < 8) _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = 0, .value = zero } } });
+                _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = 8, .value = zero } } });
+            }
+            for (v.refs[first..][0..count], 0..) |ref, n| {
+                _ = try s.add(.{ .width = width, .kind = .{ .store = .{ .ptr = ptr, .offset = @intCast(n * size), .value = ref } } });
+            }
+            break :blk try s.add(.{ .width = .qword, .kind = .{ .abs_vector = .{ .ptr = ptr, .lane = width } } });
+        };
         for (refs[first..][0..count], 0..) |*ref, n| {
             ref.* = try s.add(.{ .width = width, .kind = .{ .load = .{ .ptr = result, .offset = @intCast(n * size) } } });
         }
         first += count;
     }
-    return .{ .int_vector = .{ .lane = v.lane.magnitude(), .refs = refs } };
+    return .{ .int_vector = .{ .lane = if (binary_op == null) v.lane.magnitude() else v.lane, .refs = refs } };
 }
 
 fn vectorLiteral(s: *Sema, v: Program.Vector, operands: []const Inst.Ref, depth: u32) !Local {
@@ -9019,12 +9067,17 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
         const tuple = try s.coerceTuple(fields, local_rhs orelse try s.infer(rhs, 0, null));
         return tuple;
     };
-    if (s.vectorSource(rhs)) |local| {
-        if (local.numericVector() or local == .vector_storage) {
-            if (try s.literalVector(ty)) |dest| {
-                const vector = try s.coerceVector(try s.infer(rhs, 0, null), dest);
-                return vector;
-            }
+    const arithmetic_result = switch (p.tag(i)) {
+        .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .negate, .negate_wrap => true,
+        else => false,
+    };
+    const vector_source = if (s.vectorSource(rhs)) |local| local.numericVector() or local == .vector_storage else false;
+    if (arithmetic_result or vector_source) {
+        if (try s.literalVector(ty)) |dest| {
+            const value = try s.infer(rhs, 0, null);
+            if (!value.numericVector()) return error.TypeMismatch;
+            const vector = try s.coerceVector(value, dest);
+            return vector;
         }
     }
     if (s.boundArray(rhs)) |seq| {
@@ -9040,7 +9093,7 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
                 const array = try s.checkArrayValue(ty, bound);
                 return array;
             }
-        } else if (p.tag(i) == .load or p.tag(i) == .abs or p.tag(i) == .as_node) {
+        } else if (arithmetic_result or p.tag(i) == .load or p.tag(i) == .abs or p.tag(i) == .as_node) {
             const array = try s.checkArrayValue(ty, try s.infer(rhs, 0, null));
             return array;
         }
@@ -9179,8 +9232,11 @@ fn aggregateInit(s: *Sema, i: Inst.Index, depth: u32, declared: ?Inst.Ref) anyer
     }
     if (declared) |dest| if (try s.literalVector(dest)) |v| {
         const src = try query.arrayValue(literal.ty, literal.operands);
-        if (!src.elem.same(.{ .scalar = try v.lane.child().scalar() })) return error.TypeMismatch;
-        return s.vectorLiteral(v, literal.operands, depth);
+        if (src.elem.same(.{ .scalar = try v.lane.child().scalar() })) return s.vectorLiteral(v, literal.operands, depth);
+        if (src.elem != .scalar or src.elem.scalar != .integer) return error.TypeMismatch;
+        // Check each initializer against the array's type before widening.
+        const from: Program.Vector = .{ .len = v.len, .lane = .{ .small = src.elem.scalar.integer } };
+        return s.coerceVector(try s.vectorLiteral(from, literal.operands, depth), v);
     };
     return s.initArray(try query.array(literal, declared), null, depth);
 }

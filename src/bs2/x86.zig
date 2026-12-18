@@ -21,8 +21,8 @@ fn isMultiply(op: ir.Op) bool {
 }
 
 // Calls, arithmetic and widening replace RAX. Constants can be rematerialized
-// and incoming parameters stay in their registers until the first call,
-// except RDX, RCX and XMM0/1 which arithmetic and comparisons can overwrite.
+// and incoming parameters stay in their registers until the first clobber.
+// Scalar arithmetic uses RDX, RCX and XMM0/1; packed dwords also use XMM2–4.
 const Frame = struct {
     incoming: [ir.max_arguments]sysv.Location = undefined,
     values: []const ir.Value,
@@ -101,7 +101,7 @@ const Frame = struct {
                     .loop_param => |loop| {
                         // A later call in the loop precedes even the guard on re-entry.
                         if (i == start and f.args_intact) for (f.values[i..input.blocks[loop.back].end]) |body| {
-                            if (body.kind == .call or body.kind == .syscall or body.kind == .poison or
+                            if (body.kind == .call or body.kind == .syscall or body.kind == .poison or body.kind == .binary_dwords or
                                 (body.kind == .float_unary and body.kind.float_unary.op.libcall(body.width) != null))
                             {
                                 f.args_intact = false;
@@ -131,6 +131,13 @@ const Frame = struct {
                     },
                     .comptime_call, .comptime_quota, .comptime_move, .comptime_snapshot => return error.UnsupportedExecution,
                     .abs_vector => |r| try f.use(r.ptr, false),
+                    .binary_dwords => |r| {
+                        // XMM2 through XMM4 can hold incoming arguments.
+                        if (floats_in.args.count() > 2) f.args_intact = false;
+                        f.rax = null;
+                        for (input.arguments[r.start..][0..8]) |ref| try f.use(ref, false);
+                        try f.reserve(r.dst);
+                    },
                     inline .snapshot_bytes, .store_widened_bytes => |r| {
                         try f.use(r.src, false);
                         try f.reserve(r.dst);
@@ -339,6 +346,91 @@ const Emitter = struct {
 
     fn loadVector(e: *Emitter, width: ir.Width, reg: x86.Xmm) !void {
         try e.put(if (width == .byte) .{ .movq_xmm_m64_rax = reg } else .{ .movdqu_xmm_m128_rax = reg });
+    }
+
+    fn packedOp(e: *Emitter, op: x86.Packed, dst: x86.Xmm, src: x86.Xmm) !void {
+        try e.put(.{ .packed_rr = .{ .op = op, .dst = dst, .src = src } });
+    }
+
+    fn packDwords(e: *Emitter, dst: x86.Xmm, lanes: *const [4]ir.Ref) !void {
+        try e.load(lanes[0]);
+        try e.toXmm(.dword, dst);
+        if (std.mem.allEqual(ir.Ref, lanes, lanes[0])) return e.put(.{ .pshufd = .{ .dst = dst, .src = dst, .mask = 0 } });
+        try e.load(lanes[1]);
+        try e.toXmm(.dword, .xmm2);
+        try e.packedOp(.punpckldq, dst, .xmm2);
+        try e.load(lanes[2]);
+        try e.toXmm(.dword, .xmm2);
+        try e.load(lanes[3]);
+        try e.toXmm(.dword, .xmm3);
+        try e.packedOp(.punpckldq, .xmm2, .xmm3);
+        try e.packedOp(.punpcklqdq, dst, .xmm2);
+    }
+
+    // SSE2 multiplies even lanes to full qwords. Collect the low halves
+    // in source order and, for checked products, compare all high halves.
+    fn multiplyDwords(e: *Emitter, op: ir.Op) !void {
+        try e.put(.{ .pshufd = .{ .dst = .xmm2, .src = .xmm0, .mask = 0xf5 } });
+        try e.put(.{ .pshufd = .{ .dst = .xmm3, .src = .xmm1, .mask = 0xf5 } });
+        try e.packedOp(.pmuludq, .xmm2, .xmm3);
+        try e.packedOp(.movdqa, .xmm3, .xmm0);
+        try e.packedOp(.pmuludq, .xmm3, .xmm1);
+        if (op != .mul_wrap) {
+            try e.packedOp(.movdqa, .xmm4, .xmm3);
+            try e.put(.{ .shufps = .{ .dst = .xmm4, .src = .xmm2, .mask = 0xdd } });
+            try e.put(.{ .pshufd = .{ .dst = .xmm4, .src = .xmm4, .mask = 0xd8 } });
+        }
+        try e.put(.{ .shufps = .{ .dst = .xmm3, .src = .xmm2, .mask = 0x88 } });
+        if (op == .mul_signed) {
+            // Each negative factor contributes -2^32 times the other factor.
+            try e.packedOp(.movdqa, .xmm2, .xmm0);
+            try e.put(.{ .psrad_31 = .xmm2 });
+            try e.packedOp(.pand, .xmm2, .xmm1);
+            try e.packedOp(.psubd, .xmm4, .xmm2);
+            try e.put(.{ .psrad_31 = .xmm1 });
+            try e.packedOp(.pand, .xmm1, .xmm0);
+            try e.packedOp(.psubd, .xmm4, .xmm1);
+        }
+        try e.put(.{ .pshufd = .{ .dst = .xmm0, .src = .xmm3, .mask = 0xd8 } });
+        if (op == .mul_wrap) return;
+        if (op == .mul_signed) {
+            try e.packedOp(.movdqa, .xmm1, .xmm0);
+            try e.put(.{ .psrad_31 = .xmm1 });
+        } else try e.packedOp(.pxor, .xmm1, .xmm1);
+        try e.packedOp(.pcmpeqd, .xmm4, .xmm1);
+        try e.put(.{ .movmskps_eax = .xmm4 });
+        try e.put(.{ .cmp_eax = 15 });
+        try e.put(.{ .je_rel8 = 2 });
+        try e.put(.ud2);
+    }
+
+    fn binaryDwords(e: *Emitter, op: ir.Op) !void {
+        if (isMultiply(op)) return e.multiplyDwords(op);
+        const add = op == .add or op == .add_signed or op == .add_wrap;
+        const wrap = op == .add_wrap or op == .sub_wrap;
+        if (!wrap) try e.packedOp(.movdqa, .xmm2, .xmm0);
+        try e.packedOp(if (add) .paddd else .psubd, .xmm0, .xmm1);
+        if (wrap) return;
+        if (op == .add_signed or op == .sub_signed) {
+            // Overflow flips the left sign when input signs agree for
+            // addition or differ for subtraction. Only sign bits matter.
+            try e.packedOp(.pxor, .xmm1, if (add) .xmm0 else .xmm2);
+            try e.packedOp(.pxor, .xmm2, .xmm0);
+            try e.packedOp(.pand, .xmm2, .xmm1);
+            try e.put(.{ .movmskps_eax = .xmm2 });
+        } else {
+            // Bias for a signed comparison: carry iff lhs > sum, borrow iff difference > lhs.
+            try e.packedOp(.pcmpeqd, .xmm1, .xmm1);
+            try e.put(.{ .pslld_31 = .xmm1 });
+            try e.packedOp(.pxor, .xmm2, .xmm1);
+            try e.packedOp(.pxor, .xmm1, .xmm0);
+            const mask: x86.Xmm = if (add) .xmm2 else .xmm1;
+            try e.packedOp(.pcmpgtd, mask, if (add) .xmm1 else .xmm2);
+            try e.put(.{ .movmskps_eax = mask });
+        }
+        try e.put(.test_eax_eax);
+        try e.put(.{ .je_rel8 = 2 });
+        try e.put(.ud2);
     }
 
     fn widen(e: *Emitter, from: ir.Width) !void {
@@ -1056,7 +1148,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 .store_widened_bytes => |r| {
                     try e.load(r.src);
                     try e.loadVector(.byte, .xmm0);
-                    try e.put(.pxor_xmm1_xmm1);
+                    try e.packedOp(.pxor, .xmm1, .xmm1);
                     try e.put(.punpcklbw_xmm0_xmm1);
                     try e.load(r.dst);
                     try e.put(.movdqu_m128_rax_xmm0);
@@ -1067,30 +1159,38 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.load(r.dst);
                     try e.put(if (r.mask_width == .byte) .movq_m64_rax_xmm0 else .movdqu_m128_rax_xmm0);
                 },
+                .binary_dwords => |r| {
+                    const lanes = input.arguments[r.start..][0..8];
+                    try e.packDwords(.xmm0, lanes[0..4]);
+                    try e.packDwords(.xmm1, lanes[4..8]);
+                    try e.binaryDwords(r.op);
+                    try e.load(r.dst);
+                    try e.put(.movdqu_m128_rax_xmm0);
+                },
                 .abs_vector => |r| {
                     try e.load(r.ptr);
                     try e.loadVector(.word, .xmm0);
                     // SSE2: (x ^ sign) - sign wraps independently in each lane.
                     if (r.lane == .qword) {
                         // Duplicate each high dword before broadcasting its sign.
-                        try e.put(.{ .pshufd_xmm1_xmm0 = 0xf5 });
-                        try e.put(.{ .psrad_xmm1 = 31 });
+                        try e.put(.{ .pshufd = .{ .dst = .xmm1, .src = .xmm0, .mask = 0xf5 } });
+                        try e.put(.{ .psrad_31 = .xmm1 });
                     } else {
-                        try e.put(.pxor_xmm1_xmm1);
-                        try e.put(switch (r.lane) {
-                            .byte => .pcmpgtb_xmm1_xmm0,
-                            .word => .pcmpgtw_xmm1_xmm0,
-                            .dword => .pcmpgtd_xmm1_xmm0,
+                        try e.packedOp(.pxor, .xmm1, .xmm1);
+                        try e.packedOp(switch (r.lane) {
+                            .byte => .pcmpgtb,
+                            .word => .pcmpgtw,
+                            .dword => .pcmpgtd,
                             .qword => unreachable,
-                        });
+                        }, .xmm1, .xmm0);
                     }
-                    try e.put(.pxor_xmm0_xmm1);
-                    try e.put(switch (r.lane) {
-                        .byte => .psubb_xmm0_xmm1,
-                        .word => .psubw_xmm0_xmm1,
-                        .dword => .psubd_xmm0_xmm1,
-                        .qword => .psubq_xmm0_xmm1,
-                    });
+                    try e.packedOp(.pxor, .xmm0, .xmm1);
+                    try e.packedOp(switch (r.lane) {
+                        .byte => .psubb,
+                        .word => .psubw,
+                        .dword => .psubd,
+                        .qword => .psubq,
+                    }, .xmm0, .xmm1);
                     try e.put(.movdqu_m128_rax_xmm0);
                 },
                 inline .eq_bytes, .and_bytes => |r, tag| {
@@ -1104,12 +1204,12 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                                 // Baseline x86_64 has SSE2, not SSSE3's pshufb.
                                 try e.put(.{ .punpcklbw_self = reg });
                                 try e.put(.{ .pshuflw_zero = reg });
-                                if (width == .word) try e.put(.{ .pshufd_zero = reg });
+                                if (width == .word) try e.put(.{ .pshufd = .{ .dst = reg, .src = reg, .mask = 0 } });
                             },
                         }
                     }
                     if (tag == .and_bytes) {
-                        try e.put(.pand_xmm0_xmm1);
+                        try e.packedOp(.pand, .xmm0, .xmm1);
                         try e.load(r.dst);
                         try e.put(if (width == .byte) .movq_m64_rax_xmm0 else .movdqu_m128_rax_xmm0);
                     } else {
