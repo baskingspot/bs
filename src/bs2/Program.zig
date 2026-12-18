@@ -593,7 +593,23 @@ pub const Record = struct {
 pub const Element = union(enum) {
     scalar: Scalar,
     record: *const Record,
+    slice: Slice,
     type_value,
+
+    pub const Slice = struct {
+        elem: Int,
+        writable: bool,
+
+        pub fn fromInfo(ptr: pointer.Info) !Slice {
+            if (ptr.size != .slice or ptr.terminated or ptr.attrs.alignment != null) return error.UnsupportedSignature;
+            return .{ .elem = ptr.child, .writable = !ptr.attrs.is_const };
+        }
+    };
+
+    pub fn sliceType(ptr: pointer.Type) !Element {
+        if (ptr.passing != .slice and ptr.passing != .mutable_slice) return error.UnsupportedSignature;
+        return .{ .slice = .{ .elem = try intType(ptr.elem), .writable = ptr.passing == .mutable_slice } };
+    }
 
     pub fn same(a: Element, b: Element) bool {
         if (a == .record and b == .record) return a.record.same(b.record);
@@ -601,6 +617,7 @@ pub const Element = union(enum) {
     }
 
     pub fn layout(e: Element) Layout {
+        if (e == .slice) return .{ .size = 16, .alignment = 8 };
         if (e == .type_value) return .{ .size = 8, .alignment = 8 };
         return if (e == .record) e.record.layout else e.scalar.layout();
     }
@@ -1582,6 +1599,8 @@ pub const Signature = struct {
     error_params: std.bit_set.Static(ir.max_arguments),
     discarded: std.bit_set.Static(ir.max_arguments),
     type_slices: std.bit_set.Static(ir.max_arguments),
+    nested_slices: std.bit_set.Static(ir.max_arguments),
+    writable_children: std.bit_set.Static(ir.max_arguments),
     floats: ir.FloatAbi,
     count: u8,
     result: Result,
@@ -1596,6 +1615,8 @@ pub const Signature = struct {
             .error_params = .empty,
             .discarded = .empty,
             .type_slices = .empty,
+            .nested_slices = .empty,
+            .writable_children = .empty,
             .floats = .empty,
             .count = @intCast(count),
             .result = result_type,
@@ -1633,6 +1654,16 @@ pub const Signature = struct {
             const ty = try proto.parameter(zir, param);
             if (sig.isVoid(ty) != actual.void_params.isSet(i)) return error.TypeMismatch;
             if (actual.void_params.isSet(i)) continue;
+            if (ty == .parameter) {
+                const arg = sig.instance[ty.parameter];
+                if (arg == .type_arg and arg.type_arg == .pointer and arg.type_arg.pointer.size == .slice) {
+                    const expected = arg.type_arg.pointer;
+                    const got = actual.parameter(i);
+                    if (got.passing != expected.passing() or got.alignment != expected.attrs.alignment or
+                        !got.elem.same(.{ .scalar = .{ .integer = expected.child } })) return error.TypeMismatch;
+                    continue;
+                }
+            }
             if (actual.error_params.isSet(i) or actual.passing[i] != .value or actual.aggregate_info[i].record != null or
                 !std.meta.eql(try p.resolveType(ty, sig), actual.scalars[i])) return error.TypeMismatch;
         }
@@ -1818,6 +1849,11 @@ pub const Signature = struct {
                 sig.type_slices.set(index);
                 return;
             }
+            if (param.ty.slice.parameter) |i| {
+                const ty = sig.instance[i];
+                if (ty == .type_arg and ty.type_arg == .pointer)
+                    return sig.nestedSlice(index, try Element.Slice.fromInfo(ty.type_arg.pointer));
+            }
             sig.scalars[index] = try sig.sliceElement(param.ty.slice.parameter);
             return;
         }
@@ -1978,9 +2014,20 @@ pub const Signature = struct {
         };
     }
 
+    fn nestedSlice(sig: *Signature, index: usize, child: Element.Slice) void {
+        sig.nested_slices.set(index);
+        sig.writable_children.setValue(index, child.writable);
+        sig.scalars[index] = .{ .integer = child.elem };
+    }
+
     pub fn parameter(sig: *const Signature, index: usize) Parameter {
         assert(sig.runtime(index) or sig.instance[index] == .value_arg);
         if (sig.type_slices.isSet(index)) return .{ .elem = .type_value, .passing = .slice, .array_len = 0 };
+        if (sig.nested_slices.isSet(index)) return .{
+            .elem = .{ .slice = .{ .elem = sig.scalars[index].integer, .writable = sig.writable_children.isSet(index) } },
+            .passing = sig.passing[index],
+            .array_len = 0,
+        };
         const info = sig.aggregate_info[index];
         if (sig.passing[index].isArray()) return .{
             .elem = .{ .scalar = sig.scalars[index] },
@@ -2344,11 +2391,16 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
                 ref = try c.factory.capturedByte(p, param_body[0]);
             };
         }
-        if ((passing == .many or passing == .slice) and !external) {
+        var nested: ?Element = null;
+        if ((passing == .many or passing == .slice or passing == .mutable_slice) and !external) {
             if (try pointer.decode(&p.zir, ref)) |child| {
-                if (child.passing != .many_z or child.elem != .u8_type) return error.UnsupportedSignature;
-                passing = if (passing == .many) .many_string else .slice_string;
-                ref = .usize_type;
+                if (passing.isSlice() and child.passing.isSlice()) {
+                    nested = try Element.sliceType(child);
+                } else {
+                    if (passing == .mutable_slice or child.passing != .many_z or child.elem != .u8_type) return error.UnsupportedSignature;
+                    passing = if (passing == .many) .many_string else .slice_string;
+                    ref = .usize_type;
+                }
             }
         }
         if (decl.linkage != .normal and passing.isSlice()) return error.UnsupportedSignature;
@@ -2359,7 +2411,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
             try resolver.selfType(ref, index == 0)
         else
             null;
-        const elem: Element = if (ref == .anyerror_type and passing == .value and decl.linkage == .normal)
+        const elem: Element = nested orelse if (ref == .anyerror_type and passing == .value and decl.linkage == .normal)
             .{ .scalar = sig.errorParameter(index) }
         else if (external)
             try p.externType(ref, passing)
@@ -2387,6 +2439,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
         sig.passing[index] = passing;
         sig.aggregate_info[index] = .{ .record = if (elem == .record) elem.record else null };
         if (elem == .scalar) sig.scalars[index] = elem.scalar;
+        if (elem == .slice) sig.nestedSlice(index, elem.slice);
         slots = try afterWords(slots, sig.parameter(index).words());
     }
     if (sig.result.indirectLayout() != null) {

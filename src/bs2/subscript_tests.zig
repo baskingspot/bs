@@ -16,6 +16,195 @@ fn run(s: *Session, source: [:0]const u8, expected: std.process.Child.Term) !voi
     if (tests.native) try tests.execute(image, expected);
 }
 
+test "dynamic slice selection and swaps preserve the captured descriptor" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\fn exchange(rows: [][]const u8, i: usize, j: usize) usize {
+        \\    const selected = if (i < j) rows[i] else rows[j];
+        \\    const old = rows[i];
+        \\    rows[i] = rows[j];
+        \\    rows[j] = old;
+        \\    var score = selected.len * 256 + selected[0];
+        \\    for (rows, rows) |word, peer| {
+        \\        score = score * 1024 + word.len * 256 + peer[0];
+        \\    }
+        \\    return score;
+        \\}
+        \\export fn probe(i: usize, j: usize) usize {
+        \\    var rows = [_][]const u8{ "q", "abc", "XY" };
+        \\    return exchange(&rows, i, j);
+        \\}
+        \\export fn main() usize { return probe(2, 0); }
+    , "main");
+    var frames: [2]ir.Frame = undefined;
+    var scratch: [256]u64 = undefined;
+    var cells: [128]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "probe", &mem);
+    for (0..4) |i| for (0..4) |j| {
+        var invocation = mem;
+        const result = graph.execute(&.{ i, j }, &frames, &scratch, .{ .blocks = 64 }, &invocation);
+        const words = [_][]const u8{ "q", "abc", "XY" };
+        if (i >= words.len or j >= words.len) {
+            try testing.expectError(error.OutOfBounds, result);
+            continue;
+        }
+        const first = words[@min(i, j)];
+        var expected = first.len * 256 + first[0];
+        for (0..words.len) |k| {
+            const word = words[if (k == i) j else if (k == j) i else k];
+            expected = expected * 1024 + word.len * 256 + word[0];
+        }
+        try testing.expectEqual(expected, try result);
+    };
+}
+
+test "slice callbacks read captured words after their slots change" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn count(comptime T: type, rows: []T, comptime size: fn (T) usize) usize {
+        \\    var saved: [1]T = undefined;
+        \\    var total: usize = 0;
+        \\    for (rows, 0..) |word, i| {
+        \\        rows[i] = rows[0];
+        \\        saved[0] = word;
+        \\        total += size(saved[0]);
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn main() usize {
+        \\    const original = [_][]const u8{"X", "abc"};
+        \\    var copy = original;
+        \\    const n = count([]const u8, &copy, length);
+        \\    return n + copy[1][0] + original[1].len;
+        \\}
+    ;
+    try run(&s, body ++ "fn length(word: []const u8) usize { return word.len; }", .{ .exited = 95 });
+    try testing.expectError(error.TypeMismatch, s.begin(body ++ "fn length(word: []u8) usize { return word.len; }", "main"));
+}
+
+test "a descriptor from another table cannot escape through a swap" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn publish(dst: [][]const u8, src: []const []const u8, i: usize) void {
+        \\    const word = if (i == 0) dst[0] else src[0];
+        \\    dst[0] = word;
+        \\}
+        \\export fn main() usize {
+        \\    var dst = [_][]const u8{"a"};
+        \\    publish(&dst, &.{"bc"}, 1);
+        \\    return dst[0].len;
+        \\}
+    , "main"));
+}
+
+test "nested slice calls preserve independent access to slots and bytes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn empty(rows: [][]u8) usize { return rows.len; }
+        \\fn poke(rows: []const []u8) void { rows[0][1] = 42; }
+        \\fn replace(rows: [][]const u8) void { rows[1] = "xy"; }
+        \\fn read(rows: []const []const u8) usize { return rows[0][1]; }
+        \\fn size(comptime T: type, rows: []const T) usize { return rows[1].len; }
+        \\export fn main() usize {
+        \\    var bytes: [2]u8 = undefined;
+        \\    var rows: [1][]u8 = undefined;
+        \\    rows[0] = &bytes;
+        \\    poke(&rows);
+        \\    var words = [_][]const u8{ "a", "b" };
+        \\    replace(&words);
+        \\    return empty(&.{}) + read(&rows) + read(&.{"AB"}) + words[1][1] + size([]const u8, &.{"z", "cat"});
+        \\}
+    , "main", 232);
+}
+
+test "nested slice coercion cannot grant writes to either level" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const main = "export fn main() usize { var a: [2]u8 = undefined; var rows: [1][]u8 = undefined; rows[0] = &a; f(&rows); return rows[0].len; }";
+    try testing.expectError(error.TypeMismatch, s.begin("fn f(rows: [][]const u8) void { rows[0] = \"hi\"; }" ++ main, "main"));
+    try testing.expectError(error.UnsupportedBody, s.begin("fn f(rows: []const []const u8) void { rows[0] = \"hi\"; }" ++ main, "main"));
+    try testing.expectError(error.UnsupportedBody, s.begin("fn f(rows: []const []const u8) void { rows[0][0] = 1; }" ++ main, "main"));
+}
+
+test "nested calls cannot return or publish a stack borrow" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn first(rows: []const []const u8) []const u8 { return rows[0]; }
+        \\fn leak() []const u8 {
+        \\    var bytes: [2]u8 = undefined;
+        \\    bytes[0] = 42;
+        \\    return first(&.{&bytes});
+        \\}
+        \\export fn main() u8 { return leak()[0]; }
+    , "main"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn leak(rows: [][]const u8) void {
+        \\    var bytes: [2]u8 = undefined;
+        \\    bytes[0] = 42;
+        \\    rows[0] = &bytes;
+        \\}
+        \\export fn main() usize { var rows: [1][]const u8 = undefined; leak(&rows); return rows[0].len; }
+    , "main"));
+}
+
+test "local slice slots snapshot both words and check both dimensions" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\export fn probe(slot: usize, n: usize, end: usize, j: usize) usize {
+        \\    var words: [2][]const u8 = undefined;
+        \\    words[0] = "abc";
+        \\    words[1] = "z";
+        \\    const old = words[slot];
+        \\    const replacement: []const u8 = "WXYZ";
+        \\    words[slot] = replacement[0..n];
+        \\    var sum = old.len * 1000 + old[0];
+        \\    for (words[0..end]) |word| sum = sum * 10 + word.len;
+        \\    return sum + words[slot][j];
+        \\}
+        \\export fn main() usize { return probe(0, 2, 2, 1); }
+    , "main");
+    var frames: [1]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "probe", &mem);
+    for (0..3) |slot| for (0..6) |n| for (0..4) |end| for (0..5) |j| {
+        var invocation = mem;
+        const result = graph.execute(&.{ slot, n, end, j }, &frames, &scratch, .{ .blocks = 32 }, &invocation);
+        var words = [_][]const u8{ "abc", "z" };
+        if (slot >= words.len or n > 4 or end > words.len or j >= n) {
+            try testing.expectError(error.OutOfBounds, result);
+            continue;
+        }
+        var expected = words[slot].len * 1000 + words[slot][0];
+        words[slot] = "WXYZ"[0..n];
+        for (words[0..end]) |word| expected = expected * 10 + word.len;
+        try testing.expectEqual(expected + words[slot][j], try result);
+    };
+}
+
+test "a local borrow cannot escape through a slice slot" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.UnsupportedBody, s.compile(
+        \\fn leak() []const u8 {
+        \\    var bytes: [1]u8 = undefined;
+        \\    bytes[0] = 42;
+        \\    var words: [1][]const u8 = undefined;
+        \\    words[0] = &bytes;
+        \\    return words[0];
+        \\}
+        \\export fn main() u8 { return leak()[0]; }
+    , "main"));
+}
+
 test "indexing a tuple literal evaluates even unselected fields once in source order" {
     var s = Session.init(gpa);
     defer s.deinit();
