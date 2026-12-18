@@ -357,9 +357,9 @@ pub const Reader = struct {
             try reader.checkSplit(text_count, rela_count);
             return reader;
         }
-        // Section-relative labels require takeSpan to retain the padding
-        // between functions even if there are no local helpers.
-        if (reader.text_offsets) reader.helpers = &.{};
+        // Section-relative labels and aligned bs2 line programs include
+        // padding between functions even when there are no local helpers.
+        if (reader.text_offsets or (sections.len > 1 and sections[1].addralign > 1 and try reader.bs2Lines() != null)) reader.helpers = &.{};
         for (symbols, 0..) |fun, i| {
             if (fun.info.type == .FUNC and fun.info.bind == .LOCAL and fun.shndx != elf.SHN_UNDEF) {
                 reader.helpers = symbols[i..];

@@ -12,6 +12,8 @@ const Inst = Zir.Inst;
 params: []const Parameter,
 result: Inst.Ref,
 noalias_bits: u32,
+alignment: ?Inst.Ref,
+alignment_body: []const Inst.Index,
 
 pub const Parameter = union(enum) { ref: Inst.Ref, array: generic.Array };
 
@@ -24,10 +26,12 @@ pub fn decode(zir: Zir, body: []const Inst.Index, buf: []Parameter) !?Callback {
     const end = body[body.len - 1];
     if (tags[@backingInt(end)] != .break_inline) return error.UnsupportedSignature;
     const index = data[@backingInt(end)].@"break".operand.toIndex() orelse return null;
-    const proto = try decodePointer(zir, index, buf, &.{}) orelse return null;
+    var proto = try decodePointer(zir, index, buf, &.{}) orelse return null;
     const ptr = data[@backingInt(index)].ptr_type;
     const elem = zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type;
-    if (body.len != 3 or body[0].toRef() != elem or body[1] != index) return error.UnsupportedSignature;
+    if (body.len < 3 or body[0].toRef() != elem or body[body.len - 2] != index) return error.UnsupportedSignature;
+    proto.alignment_body = body[1 .. body.len - 2];
+    if (proto.alignment_body.len != 0 and proto.alignment != body[body.len - 3].toRef()) return error.UnsupportedSignature;
     return proto;
 }
 
@@ -39,10 +43,13 @@ pub fn decodePointer(zir: Zir, index: Inst.Index, buf: []Parameter, outer: []con
     const data = zir.instructions.items(.data);
     if (tags[@backingInt(index)] != .ptr_type) return null;
     const ptr = data[@backingInt(index)].ptr_type;
-    const block = zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type.toIndex() orelse return null;
-    const proto = try decodeFunction(zir, block, buf, outer) orelse return null;
-    if (ptr.flags.has_align) return error.UnsupportedAlignment;
-    if (ptr.size != .one or @as(u8, @bitCast(ptr.flags)) != 0) return error.UnsupportedSignature;
+    const pointer = zir.extraData(Inst.PtrType, ptr.payload_index);
+    const block = pointer.data.elem_type.toIndex() orelse return null;
+    var proto = try decodeFunction(zir, block, buf, outer) orelse return null;
+    var flags = ptr.flags;
+    flags.has_align = false;
+    if (ptr.size != .one or @as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
+    if (ptr.flags.has_align) proto.alignment = zir.refSlice(pointer.end, 1)[0];
     return proto;
 }
 
@@ -84,7 +91,7 @@ pub fn decodeFunction(zir: Zir, block: Inst.Index, buf: []Parameter, outer: []co
             out.* = .{ .ref = try checkType(zir, body, ref, outer) };
         }
     }
-    return .{ .params = buf[0..n], .result = result, .noalias_bits = generic.noaliasBits(zir, func, info) };
+    return .{ .params = buf[0..n], .result = result, .noalias_bits = generic.noaliasBits(zir, func, info), .alignment = null, .alignment_body = &.{} };
 }
 
 // Do not drop comptime work when handing just the final operand to Program.

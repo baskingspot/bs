@@ -41,14 +41,14 @@ pub const Dwarf = struct {
         d.header_size = @intCast(size);
     }
 
-    pub fn measure(d: *Dwarf, atoms: []const Atom, name: []const u8) !void {
+    pub fn measure(d: *Dwarf, atoms: []const Atom, name: []const u8, low: usize) !void {
         const size = 11 + 1 + name.len + 1 + 4 + 8 + 8;
         if (size >= 0xfffffff0) return error.ImageTooLarge;
         d.info_size = @intCast(size);
         // Avoid a virtual drain for every opcode and LEB128 byte while sizing.
         var scratch: [256]u8 = undefined;
         var counter = Writer.Discarding.init(&scratch);
-        try writeLines(&counter.writer, atoms, &d.files, d.header_size, 0);
+        try writeLines(&counter.writer, atoms, &d.files, d.header_size, low);
         const lines = counter.fullCount() + 4;
         if (lines >= 0xfffffff0) return error.ImageTooLarge;
         d.line_size = @intCast(lines);
@@ -162,7 +162,8 @@ fn writeLines(w: *Writer, atoms: []const Atom, files: *const Files, header_size:
     try w.writeInt(u64, first, .little);
     var file: usize = 1;
     var line: i64 = 1;
-    for (atoms) |atom| {
+    var pc = first;
+    for (atoms, 0..) |atom, i| {
         try setFile(w, files, &file, atom.file);
         try writeRow(w, &line, atom.line);
         var offset: usize = 0;
@@ -180,7 +181,10 @@ fn writeLines(w: *Writer, atoms: []const Atom, files: *const Files, header_size:
             try writeRow(w, &line, loc.line);
         }
         try w.writeByte(2); // advance_pc
-        try w.writeLeb128(atom.code.len - offset);
+        const end = pc + atom.code.len;
+        const next = if (i + 1 < atoms.len) try atoms[i + 1].place(end, std.math.maxInt(usize)) else end;
+        try w.writeLeb128(next - pc - offset);
+        pc = next;
     }
     try w.writeAll("\x00\x01\x01"); // end_sequence
 }
@@ -201,7 +205,7 @@ test "line rows switch files, move backwards and end at the text boundary" {
     var d: Dwarf = .empty;
     defer d.deinit(testing.allocator);
     for (atoms) |a| try d.addFiles(testing.allocator, a);
-    try d.measure(&atoms, "a.zig");
+    try d.measure(&atoms, "a.zig", 0);
     var buf: [256]u8 = undefined;
     var w = Writer.fixed(&buf);
     try d.write(&w, &atoms, "a.zig", 42, 48);

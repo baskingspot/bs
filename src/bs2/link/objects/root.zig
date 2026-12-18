@@ -376,8 +376,11 @@ const Resolver = struct {
             }
             if (f.comdat) r.groups.getPtr(f.name).?.end = r.pending.items.len;
             if (atom_index == r.atoms.items.len) _ = try r.atoms.addOne(r.out);
+            // Align the section once. Later spans carry their own padding.
+            const alignment = if (reader.split or atom_index == first) @max(1, reader.sections[f.section].addralign) else 1;
             r.atoms.items[atom_index] = .{
                 .name = name,
+                .alignment = std.math.cast(u32, alignment) orelse return error.UnsupportedObject,
                 .aliases = aliases,
                 .weak = if (f.weak) .shadowed else null,
                 .code = relaxed orelse f.code,

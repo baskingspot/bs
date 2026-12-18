@@ -102,6 +102,8 @@ pub const Atom = struct {
     name: []const u8,
     /// Additional global names for exactly this function's span.
     aliases: ?[]const []const u8 = null,
+    /// Optional byte alignment requested by the declaration or input section.
+    alignment: ?u32 = null,
     code: []const u8,
     /// Calls and data references in patch order.
     calls: []const TextReloc,
@@ -116,7 +118,16 @@ pub const Atom = struct {
     /// changes use absolute source locations instead of declaration deltas.
     locations: ?[]const Location = null,
 
+    /// First aligned address where this validated span fits in [cursor, limit).
+    /// Use virtual addresses for executables and section offsets for objects.
+    pub fn place(a: Atom, cursor: usize, limit: usize) !usize {
+        const padding = (0 -% cursor) & ((a.alignment orelse 1) - 1);
+        if (cursor > limit or padding > limit - cursor or a.code.len > limit - cursor - padding) return error.ImageTooLarge;
+        return cursor + padding;
+    }
+
     pub fn validate(a: Atom) !void {
+        if (a.alignment) |alignment| if (alignment == 0 or !std.math.isPowerOfTwo(alignment)) return error.InvalidAtom;
         if (a.line == 0 or a.code.len == 0 or !validName(a.name)) return error.InvalidAtom;
         for (a.aliases orelse &.{}) |alias| {
             if (a.weak != null or !validName(alias) or std.mem.findScalar(u8, alias, ':') != null) return error.InvalidAtom;
@@ -140,6 +151,24 @@ pub const Atom = struct {
         }
     }
 };
+
+test "code placement charges padding and bytes against the same bound" {
+    var a: Atom = .{ .name = "f", .code = "abc", .calls = &.{}, .file = "a.zig", .line = 1 };
+    for ([_]u32{ 0, 3, 12 }) |bad| {
+        a.alignment = bad;
+        try testing.expectError(error.InvalidAtom, a.validate());
+    }
+    for ([_]u32{ 1, 2, 16, 128 }) |alignment| {
+        a.alignment = alignment;
+        for (0..257) |cursor| {
+            var expected = cursor;
+            while (expected % alignment != 0) expected += 1;
+            try testing.expectEqual(expected, try a.place(cursor, expected + 3));
+            try testing.expectError(error.ImageTooLarge, a.place(cursor, expected + 2));
+        }
+        try testing.expectError(error.ImageTooLarge, a.place(std.math.maxInt(usize) - 1, std.math.maxInt(usize)));
+    }
+}
 
 test "line rows stay inside the code and representable source lines" {
     var rows = [_]Atom.Row{ .{ .offset = 1, .line_delta = 1 }, .{ .offset = 2, .line_delta = 0 } };

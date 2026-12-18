@@ -743,7 +743,8 @@ test "callback decoding distinguishes unsupported features from ordinary fields"
     try testing.expectEqual(0, empty.params.len);
     try testing.expectEqual(.void_type, empty.result);
     try testing.expectError(error.UnsupportedVarArgs, Callback.decode(zir, fields.next().?.type_body, &buf));
-    try testing.expectError(error.UnsupportedAlignment, Callback.decode(zir, fields.next().?.type_body, &buf));
+    const aligned = (try Callback.decode(zir, fields.next().?.type_body, &buf)).?;
+    try testing.expectEqual(8, zir.instructions.items(.data)[@backingInt(aligned.alignment.?.toIndex().?)].int);
     try testing.expectError(error.UnsupportedCallConv, Callback.decode(zir, fields.next().?.type_body, &buf));
     for (0..4) |_| try testing.expectError(error.UnsupportedSignature, Callback.decode(zir, fields.next().?.type_body, &buf));
 }

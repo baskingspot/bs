@@ -205,7 +205,9 @@ test "a data-only object defines each exported integer once with its ELF storage
         \\export var first: u8 = 1;
         \\export var counter: i32 align(64) = -1234;
         \\export var blank: u64 = 0;
-        \\export const @"if": u16 align(32) = 0xabcd;
+        \\export var explicit: u32 linksection(writable) = 0;
+        \\const writable = ".data";
+        \\export const @"if": u16 align(32) linksection(".rodata") = 0xabcd;
     ));
     try s.generate();
     const image = try s.finish();
@@ -215,6 +217,7 @@ test "a data-only object defines each exported integer once with its ELF storage
         .{ .name = "first", .alignment = 1, .writable = true, .bytes = "\x01" },
         .{ .name = "counter", .alignment = 64, .writable = true, .bytes = "\x2e\xfb\xff\xff" },
         .{ .name = "blank", .alignment = 8, .writable = true, .bytes = null },
+        .{ .name = "explicit", .alignment = 4, .writable = true, .bytes = "\x00\x00\x00\x00" },
         .{ .name = "if", .alignment = 32, .writable = false, .bytes = "\xcd\xab" },
     };
     var seen: [expected.len]bool = @splat(false);
@@ -232,6 +235,8 @@ test "a data-only object defines each exported integer once with its ELF storage
                 try testing.expect(!found.* and sym.info.bind == .GLOBAL and sym.shndx != 0);
                 found.* = true;
                 const section = sections[sym.shndx];
+                const section_names = image[sections[h.shstrndx].offset..];
+                try testing.expectEqualStrings(if (!want.writable) ".rodata" else if (want.bytes == null) ".bss" else ".data", std.mem.sliceTo(section_names[section.name..], 0));
                 try testing.expect(section.flags.shf.ALLOC and section.flags.shf.WRITE == want.writable);
                 try testing.expect(section.addralign >= want.alignment and sym.value % want.alignment == 0);
                 if (want.bytes) |bytes| {
@@ -290,6 +295,145 @@ test "generic address space uses ordinary storage and calls across declaration e
     try testing.expectError(error.UnsupportedDeclaration, s.begin(source ++ " addrspace(.generic) linksection(\".custom\") = 3;", "start"));
     try tests.checkSource(&s, source ++ " addrspace(.generic) = 12;", "start", 19);
     try testing.expect(s.committed.?.reused > 0);
+}
+
+test "one executable honors alignment and placement of code, immutable and writable data" {
+    const source =
+        \\export fn bump() align(8192) addrspace(.generic) linksection(code) u8 {
+        \\    count += seed;
+        \\    return count;
+        \\}
+        \\export const seed: u8 align(64) addrspace(.generic) linksection(".rodata") = 21;
+        \\export var count: u8 align(128) addrspace(.generic) linksection(".data") = 0;
+        \\const code = ".text";
+        \\pub fn main() u8 { return bump() + bump(); }
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.requestMain("root.zig");
+    try testing.expectEqual(null, try s.supply(source));
+    try s.generate();
+    const image = try s.finish();
+    defer testing.allocator.free(image);
+    const Elf = std.elf.Elf64;
+    const h = std.mem.bytesAsValue(Elf.Ehdr, image[0..@sizeOf(Elf.Ehdr)]);
+    const sections = std.mem.bytesAsSlice(Elf.Shdr, image[h.shoff..][0 .. @as(usize, h.shnum) * h.shentsize]);
+    const names = image[sections[h.shstrndx].offset..];
+    const expected = [_]struct { []const u8, []const u8, u64 }{
+        .{ "bump", ".text", 8192 }, .{ "seed", ".rodata", 64 }, .{ "count", ".data", 128 },
+    };
+    var seen: [expected.len]bool = @splat(false);
+    for (sections) |table| {
+        if (table.type != .SYMTAB) continue;
+        const strings = image[sections[table.link].offset..];
+        for (std.mem.bytesAsSlice(Elf.Sym, image[table.offset..][0..table.size])) |sym| {
+            for (expected, &seen) |want, *found| {
+                const symbol, const section, const alignment = want;
+                if (!std.mem.eql(u8, symbol, std.mem.sliceTo(strings[sym.name..], 0))) continue;
+                try testing.expect(!found.* and sym.value % alignment == 0);
+                try testing.expectEqualStrings(section, std.mem.sliceTo(names[sections[sym.shndx].name..], 0));
+                found.* = true;
+            }
+        }
+    }
+    try testing.expect(std.mem.allEqual(bool, &seen, true));
+    if (tests.native) try tests.execute(image, .{ .exited = 63 });
+}
+
+test "replayed private code and data reject invalid attributes independently" {
+    inline for (.{
+        .{ "fn f()", " u8 { return 9; }", "f()", ".text" },
+        .{ "const n: u8", " = 9;", "n", ".rodata" },
+        .{ "var n: u8", " = 9;", "n", ".data" },
+    }) |case| {
+        const prefix, const suffix, const expr, const section = case;
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        const head = "export fn start() u8 { return " ++ expr ++ "; } " ++ prefix ++ " align(";
+        const tail = " linksection(section)" ++ suffix ++ " const section = ";
+        const valid = tail ++ "\"" ++ section ++ "\";";
+        try tests.checkSource(&s, head ++ "32)" ++ valid, "start", 9);
+        try testing.expectError(error.OutOfRange, s.begin(head ++ "3)" ++ valid, "start"));
+        try testing.expectError(error.UnsupportedDeclaration, s.begin(head ++ "32) addrspace(.gs)" ++ valid, "start"));
+        try testing.expectError(error.UnsupportedDeclaration, s.begin(head ++ "32)" ++ tail ++ "\".other\";", "start"));
+        try tests.checkSource(&s, head ++ "64)" ++ valid, "start", 9);
+    }
+}
+
+test "folded local constants recheck placement when only the section alias changes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\export fn start() u8 {
+        \\    const S = struct { const n: u8 align(32) linksection(section) = 9; };
+        \\    return S.n;
+        \\}
+        \\const section =
+    ;
+    try tests.checkSource(&s, source ++ "\".rodata\";", "start", 9);
+    try testing.expectError(error.UnsupportedDeclaration, s.begin(source ++ "\".data\";", "start"));
+}
+
+test "target-selected strings track the selected arm and its optional payload across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const platform = @import("builtin");
+        \\const word = words.?[1];
+        \\export fn start() u8 {
+        \\    if (null == words) return 41;
+        \\    return word[2];
+        \\}
+        \\const words: ?[2][]const u8 = switch (platform.target.cpu.arch) {
+        \\    .aarch64 => .{ "other", "abc" },
+        \\    .x86_64 =>
+    ;
+    const end = ", else => null };";
+    try tests.checkSource(&s, source ++ ".{ \"foo\", \"zig\" }" ++ end, "start", 'g');
+    try tests.checkSource(&s, source ++ ".{ \"foo\", \"zap\" }" ++ end, "start", 'p');
+    try tests.checkSource(&s, source ++ "null" ++ end, "start", 41);
+}
+
+test "nested statics and callbacks honor target-selected sections through anytype" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const target_info = @import("builtin");
+        \\const code = names.?[0];
+        \\const writable = names.?[1];
+        \\export fn start() u8 {
+        \\    const State = struct {
+        \\        const seed: u8 addrspace(.generic) linksection(".rodata") = 13;
+        \\        var count: u8 linksection(writable) = 0;
+        \\        fn next() linksection(code) u8 { return 5; }
+        \\        fn read(ptr: anytype) u8 { return ptr.*; }
+        \\        fn invoke(f: anytype) u8 { return f(); }
+        \\    };
+        \\    State.count = State.read(&State.seed) + State.invoke(&State.next);
+        \\    return State.read(&State.count) + (comptime State.read(&State.seed)) + comptime State.invoke(&State.next);
+        \\}
+        \\const names: ?[2][]const u8 = switch (target_info.target.ofmt) { .elf =>
+    ;
+    const end = ", else => null };";
+    try tests.checkSource(&s, source ++ ".{ \".text\", \".data\" }" ++ end, "start", 36);
+    inline for (.{ ".{ \".data\", \".text\" }", ".{ \".text\", \".bss\" }", ".{ \".other\", \".data\" }", "null" }) |arm| {
+        try testing.expectError(error.UnsupportedDeclaration, s.begin(source ++ arm ++ end, "start"));
+    }
+}
+
+test "placed integer constants recheck section aliases when rebinding addresses" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const seed: u8 linksection(section) = 43;
+        \\fn read(p: anytype) u8 { return p.*; }
+        \\export fn start() u8 { return read(&seed); }
+        \\const section =
+    ;
+    try tests.checkSource(&s, source ++ "\".rodata\";", "start", 43);
+    inline for (.{ "\".data\"", "blk: { break :blk \".rodata\"; }", "section" }) |name| {
+        try testing.expectError(error.UnsupportedDeclaration, s.begin(source ++ name ++ ";", "start"));
+    }
 }
 
 test "nested functions check the whole address space before runtime and comptime calls" {

@@ -1019,13 +1019,13 @@ test "unused declarations keep their names and visibility across demand and repl
         .{ read, "pub const f: u8 = 17;", null, 0 },
         .{ read, external, error.UnsupportedDeclaration, 0 },
         .{ unused, aligned, null, 0 },
-        .{ call, aligned, error.UnsupportedDeclaration, 0 },
+        .{ call, aligned, null, 0 },
         .{ call, repaired, null, 0 },
-        .{ call, aligned, error.UnsupportedDeclaration, 0 },
+        .{ call, aligned, null, 0 },
         .{ call, external, error.UnsupportedDeclaration, 0 },
         .{ call, "extern var f: u8;", error.PrivateFunction, 0 },
         .{ call, "fn f() align(8) u8 { return 17; }", error.PrivateFunction, 0 },
-        .{ call, repaired ++ "extern var other: u8;", null, 2 },
+        .{ call, aligned ++ "extern var other: u8;", null, 2 },
     };
     for (cases) |case| {
         const root, const lib, const failure, const reused = case;
@@ -1049,6 +1049,84 @@ test "unused declarations keep their names and visibility across demand and repl
     }
 }
 
+test "alignment-only edits move callback addresses and invalidate their consumers" {
+    const gpa = testing.allocator;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\export fn main() u8 {
+        \\    if (@TypeOf(leaf) != fn () u8) return 1;
+        \\    const p: *align(1) const fn () u8 = &leaf;
+        \\    return invoke(p) + @as(u8, @intFromBool(@TypeOf(&leaf) == *align(4096) const fn () u8));
+        \\}
+        \\fn invoke(p: *align(1) const fn () u8) u8 {
+        \\    const checked: *align(4096) const fn () u8 = @alignCast(p);
+        \\    return checked();
+        \\}
+        \\fn leaf() align(
+    ;
+    const suffix = ") u8 { return 29; }";
+    const edits = [_]struct { [:0]const u8, u64, std.process.Child.Term }{
+        .{ prefix ++ "4096" ++ suffix, 0x401000, .{ .exited = 30 } },
+        .{ prefix ++ "8192" ++ suffix, 0x402000, .{ .exited = 29 } },
+        .{ prefix ++ "1024" ++ suffix, 0x400400, .{ .signal = .ILL } },
+    };
+    for (edits, 0..) |edit, i| {
+        const source, const address, const term = edit;
+        const image = try s.compile(source, "main");
+        defer gpa.free(image);
+        try compareFresh(gpa, source, "main", image);
+        try testing.expectEqual(@intFromBool(i != 0), s.committed.?.reused);
+        const Elf = std.elf.Elf64;
+        const h = std.mem.bytesAsValue(Elf.Ehdr, image[0..@sizeOf(Elf.Ehdr)]);
+        const sections = std.mem.bytesAsSlice(Elf.Shdr, image[h.shoff..][0 .. @as(usize, h.shnum) * h.shentsize]);
+        for (sections) |table| {
+            if (table.type != .SYMTAB) continue;
+            const names = image[sections[table.link].offset..];
+            for (std.mem.bytesAsSlice(Elf.Sym, image[table.offset..][0..table.size])) |sym| {
+                if (!std.mem.eql(u8, std.mem.sliceTo(names[sym.name..], 0), "root.zig:leaf")) continue;
+                try testing.expectEqual(address, sym.value);
+                break;
+            } else return error.MissingSymbol;
+            break;
+        } else return error.MissingSymbol;
+        if (native) try execute(image, term);
+    }
+}
+
+test "callback equality weakens alignment without changing the inferred address type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn strong() align(32) u8 { return 7; }
+        \\fn weak() align(1) u8 { return 9; }
+        \\fn check(a: *align(32) const fn () u8, b: *align(1) const fn () u8) u8 {
+        \\    if (a != b or b != a) return 1;
+        \\    if (a == &weak or &weak == a) return 2;
+        \\    return a();
+        \\}
+        \\export fn main() u8 {
+        \\    const p = &strong;
+        \\    if (@TypeOf(p) != *align(32) const fn () u8) return 3;
+        \\    if (p != &strong) return 4;
+        \\    return check(p, p);
+        \\}
+    ;
+    const image = try s.compile(source, "main");
+    defer testing.allocator.free(image);
+    if (native) try execute(image, .{ .exited = 7 });
+}
+
+test "callback alignment cannot increase implicitly or change the prototype" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "fn f() align(1) u8 { return 3; } fn take(p: *align(4) const fn () u8) u8 { return p(); } ";
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "export fn main() u8 { return take(f); }", "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "export fn main() u8 { const p = &f; return take(p); }", "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "export fn main() u8 { return take(@alignCast(f)); }", "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "fn g() u16 { return 4; } export fn main() u8 { return take(@alignCast(&g)); }", "main"));
+}
+
 test "unused declarations still undergo lowering and cannot hide required roots" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -1059,13 +1137,13 @@ test "unused declarations still undergo lowering and cannot hide required roots"
     try testing.expectError(error.Lowering, s.begin("extern var f: u8; fn f() void {}" ++ main, "main"));
     try testing.expectError(error.UnsupportedName, s.begin("extern var @\"a:b\": u8;" ++ main, "main"));
     try testing.expectError(error.OutOfRange, s.begin("export var x: u8 = 256;" ++ main, "main"));
-    try testing.expectError(error.UnsupportedDeclaration, s.begin("export fn f() align(32) u8 { return 1; }" ++ main, "main"));
+    try testing.expectError(error.UnsupportedDeclaration, s.begin("export fn f() linksection(\"custom\") u8 { return 1; }" ++ main, "main"));
     try testing.expectError(error.UnsupportedDeclaration, s.begin("extern fn f() align(32) u8; export fn main() u8 { return f(); }", "main"));
     try testing.expectError(error.UnsupportedDeclaration, s.begin("const a align(32) = [_]u8{1,2}; export fn main() u8 { return a[0]; }", "main"));
     try testing.expectError(error.UnsupportedDeclaration, s.begin("const a align(32) = \"abc\"; export fn main() u8 { return a[0]; }", "main"));
-    try testing.expectError(error.UnsupportedDeclaration, s.begin("export fn main() u8 { const S = struct { fn f() align(32) u8 { return 1; } }; return S.f(); }", "main"));
+    try testing.expectError(error.OutOfRange, s.begin("export fn main() u8 { const S = struct { fn f() align(3) u8 { return 1; } }; return S.f(); }", "main"));
     _ = try s.requestMain("root.zig");
-    try testing.expectError(error.UnsupportedDeclaration, s.supply("pub fn main() align(64) u8 { return 1; }"));
+    try testing.expectError(error.OutOfRange, s.supply("pub fn main() align(0) u8 { return 1; }"));
 }
 
 test "extern declarations enforce the supported C signature before linking" {
@@ -1495,9 +1573,9 @@ test "direct and archived text retain the same line program as in-memory functio
     const gpa = testing.allocator;
     const elf = @import("elf");
     const functions = [_]atoms.Atom{
-        .{ .name = "leaf", .file = "src/lib.zig", .line = 140, .code = "abc", .calls = &.{}, .rows = &.{.{ .offset = 2, .line_delta = 3 }} },
+        .{ .name = "leaf", .file = "src/lib.zig", .line = 140, .alignment = 256, .code = "abc", .calls = &.{}, .rows = &.{.{ .offset = 2, .line_delta = 3 }} },
         .{ .name = "lib:helper", .file = "other.zig", .line = 7, .code = "de", .calls = &.{} },
-        .{ .name = "last", .file = "src/lib.zig", .line = 23, .code = "f", .calls = &.{} },
+        .{ .name = "last", .file = "src/lib.zig", .line = 23, .alignment = 128, .code = "f", .calls = &.{} },
     };
     // Both optional data relocation sections follow the DWARF sections.
     const pointers = &[_]atoms.Pointer{.{ .offset = 0, .target = "leaf", .encoding = .abs64, .target_offset = 0 }};

@@ -185,6 +185,8 @@ pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *
         // Most fieldless declarations are namespaces. Wait for a type use.
         if (zir.getStructDecl(container).field_names.len != 0) try structures.append(arena, i);
     }
+    // Section names can refer to constants declared after the export.
+    for (p.decls.values()) |decl| if (decl.linkage == .@"export" and decl.linksection_body != null) try p.checkDecl(decl);
     // A field can name an enum declared later in the file.
     for (structures.items) |i| {
         const decl = zir.getDeclaration(i);
@@ -202,18 +204,33 @@ pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *
 }
 
 pub fn exportedData(p: *const Program, decl: Decl) bool {
-    return decl.linkage == .@"export" and p.tree.tokenTag(p.tree.nodeMainToken(decl.src_node)) != .keyword_fn;
+    return decl.linkage == .@"export" and !p.isFunctionDecl(decl);
 }
 
-// An exported constant has a linkable address even if every Zig use is a read.
+// Exported and explicitly placed constants have linkable addresses even if
+// every Zig use is a read.
 pub fn hasStorage(p: *const Program, decl: Decl) bool {
-    return decl.kind == .@"var" or p.exportedData(decl);
+    return decl.kind == .@"var" or p.exportedData(decl) or (decl.type_body != null and (decl.linksection_body != null or decl.align_body != null));
 }
 
 /// Unsupported declarations still occupy their names. Check visibility before
 /// demanding one, and never interpret extern data as a function prototype.
 pub fn checkDecl(p: *const Program, decl: Decl) !void {
-    if (decl.lib_name != .empty or (decl.align_body != null and !p.exportedData(decl)) or decl.linksection_body != null) return error.UnsupportedDeclaration;
+    try p.checkAttributes(decl);
+    if (decl.linksection_body) |body| {
+        const expected: []const u8 = if (p.isFunctionDecl(decl)) ".text" else if (decl.kind == .@"var") ".data" else ".rodata";
+        const section = p.sectionName(body) catch return error.UnsupportedDeclaration;
+        if (!std.mem.eql(u8, section, expected)) return error.UnsupportedDeclaration;
+    }
+}
+
+fn isFunctionDecl(p: *const Program, decl: Decl) bool {
+    return p.tree.tokenTag(p.tree.nodeMainToken(decl.src_node)) == .keyword_fn;
+}
+
+// Only section name resolution needs forward references.
+fn checkAttributes(p: *const Program, decl: Decl) !void {
+    if (decl.lib_name != .empty) return error.UnsupportedDeclaration;
     if (decl.addrspace_body) |body| {
         // On x86_64 .generic is the default for both code and data. Require
         // AstGen's entire literal body so no comptime work is skipped.
@@ -224,14 +241,22 @@ pub fn checkDecl(p: *const Program, decl: Decl) !void {
         if (ty.opcode != .std_lang_value or ty.small != @backingInt(Inst.StdLangValue.address_space) or
             field.lhs != body[0].toRef() or !std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "generic")) return error.UnsupportedDeclaration;
     }
-    if (decl.linkage == .@"extern" and p.tree.tokenTag(p.tree.nodeMainToken(decl.src_node)) != .keyword_fn) return error.UnsupportedDeclaration;
+    if (decl.linkage == .@"extern" and !p.isFunctionDecl(decl)) return error.UnsupportedDeclaration;
+    if (decl.align_body == null and decl.linksection_body == null) return;
+    if (decl.linkage == .@"extern" or decl.is_threadlocal) return error.UnsupportedDeclaration;
+    if (!p.isFunctionDecl(decl)) {
+        const ty = decl.type_body orelse return error.UnsupportedDeclaration;
+        if (ty.len != 1) return error.UnsupportedDeclaration;
+        _ = intType(try p.result(ty)) catch return error.UnsupportedDeclaration;
+    }
+    _ = try p.declAlignment(decl);
 }
 
 fn indexDecl(p: *Program, arena: Allocator, name: []const u8, decl: Decl) !?Inst.Index {
     const slot = try p.decls.getOrPut(arena, name);
     if (slot.found_existing) return error.DuplicateName;
     slot.value_ptr.* = decl;
-    p.checkDecl(decl) catch |err| {
+    p.checkAttributes(decl) catch |err| {
         if (decl.linkage == .@"export") return err;
         return null;
     };
@@ -1388,7 +1413,8 @@ pub const Global = struct {
     }
 };
 
-pub fn localUndefined(p: *const Program, body: []const Inst.Index, declared: Inst.Ref, owner: Inst.Index) !Global {
+pub fn localUndefined(p: *const Program, decl: Decl, declared: Inst.Ref, owner: Inst.Index) !Global {
+    const body = decl.type_body.?;
     const ptr = try pointer.decode(&p.zir, declared);
     const child = if (ptr) |info| info.elem else declared;
     // Only the type name and its pointer constructor may precede the break.
@@ -1408,7 +1434,7 @@ pub fn localUndefined(p: *const Program, body: []const Inst.Index, declared: Ins
         break :blk .{ .record = ty };
     };
     if (ptr) |info| if (!info.passing.isSingle() and elem != .scalar) return error.UnsupportedSignature;
-    return .{ .ty = elem, .indirect = if (ptr) |info| info.passing else null, .operand = .undef, .owner = owner, .alignment = null, .read_only = false, .tags = &.{} };
+    return .{ .ty = elem, .indirect = if (ptr) |info| info.passing else null, .operand = .undef, .owner = owner, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
 }
 
 pub const StaticPointer = struct {
@@ -1460,10 +1486,7 @@ fn scalarGlobal(p: *const Program, decl: Decl, body: []const Inst.Index, declare
         .indirect = null,
         .operand = operand,
         .owner = null,
-        .alignment = if (decl.align_body) |align_body| explicit: {
-            for (align_body[0 .. align_body.len - 1]) |i| if (p.tag(i) != .int) return error.UnsupportedExpression;
-            break :explicit try pointer.byteAlignment(try p.integer(try p.result(align_body)));
-        } else null,
+        .alignment = try p.declAlignment(decl),
         .read_only = decl.kind == .@"const",
         .tags = &.{},
     };
@@ -1556,18 +1579,101 @@ fn fileType(p: *const Program, ty: Inst.Ref) !bool {
     return p.thisAliasDecl(p.decls.get(try p.declName(ty)) orelse return false);
 }
 
-pub const StringInit = union(enum) { literal: []const u8, array: []const u8, embed: []const u8 };
+pub const StringInit = union(enum) { literal: []const u8, array: []const u8, slice: []const u8, embed: []const u8 };
+
+pub const StringTable = struct {
+    namespace: @FieldType(names.Path, "start"),
+    elements: ?[]const Inst.Ref,
+};
+
+/// Evaluate a target switch with a contextual ?[N][]const u8 result. Only
+/// the selected prong is live. Check every element before projecting one.
+pub fn optionalStrings(p: *const Program, decl: Decl) !?StringTable {
+    const annotation = decl.type_body orelse return null;
+    const ty = (try p.result(annotation)).toIndex() orelse return null;
+    if (p.tag(ty) != .optional_type) return null;
+    const child = p.data(ty).un_node.operand.toIndex() orelse return null;
+    if (p.tag(child) != .array_type) return null;
+    const array = p.storeOperands(child);
+    const elem = try pointer.decode(&p.zir, array.rhs) orelse return null;
+    if (elem.passing != .slice or elem.elem != .u8_type) return null;
+    if (decl.kind != .@"const" or decl.linkage != .normal or decl.linksection_body != null) return error.UnsupportedDeclaration;
+    try p.checkAttributes(decl);
+    for (annotation[0 .. annotation.len - 1]) |inst| switch (p.tag(inst)) {
+        .int, .ptr_type, .array_type, .optional_type => {},
+        else => return error.UnsupportedExpression,
+    };
+    const len = std.math.cast(usize, try p.integer(array.lhs)) orelse return error.OutOfRange;
+    const init = decl.value_body orelse return error.UnsupportedExpression;
+    const root = (try p.result(init)).toIndex() orelse return error.UnsupportedExpression;
+    if (p.tag(root) != .switch_block) return error.UnsupportedExpression;
+    try p.checkSelector(init, root);
+    const block = p.zir.getSwitchBlock(root);
+    const target = backend.readEnum(&p.zir, block.main_operand, null) orelse return error.UnsupportedExpression;
+    if (!p.builtinNamespace(target.namespace)) return error.UnsupportedExpression;
+    const selected = try switch_cases.selectEnumField(p.zir, block, target.field);
+    if (selected.capture != .none) return error.UnsupportedExpression;
+    const body = selected.body;
+    const ref = try p.result(body);
+    if (ref.toIndex()) |i| if (p.tag(i) == .array_init) {
+        const init_array = try aggregate.arrayInit(&p.zir, i);
+        if (init_array.operands.len != len or body.len != 3 + 2 * len or p.tag(body[0]) != .validate_array_init_result_ty) return error.TypeMismatch;
+        for (init_array.operands, 0..) |op, n| {
+            if (p.tag(body[1 + n * 2]) != .array_init_elem_type or op != body[2 + n * 2].toRef() or p.tag(body[2 + n * 2]) != .str) return error.UnsupportedExpression;
+        }
+        return .{ .namespace = target.namespace, .elements = init_array.operands };
+    };
+    if (try p.scalarBody(body) != .null_value) return error.UnsupportedExpression;
+    return .{ .namespace = target.namespace, .elements = null };
+}
+
+fn stringElement(p: *const Program, body: []const Inst.Index) !?[]const u8 {
+    if ((body.len != 4 and body.len != 5) or p.tag(body[0]) != .decl_ref or p.tag(body[1]) != .optional_payload_safe_ptr) return null;
+    const i = body[body.len - 2];
+    if (p.tag(i) != .elem_ptr_load or try p.result(body) != i.toRef()) return null;
+    const bin = p.storeOperands(i);
+    if (p.data(body[1]).un_node.operand != body[0].toRef() or bin.lhs != body[1].toRef() or
+        (body.len == 5 and p.tag(body[2]) != .int)) return null;
+    const decl = p.decls.get(try p.declName(body[0].toRef())) orelse return null;
+    const table = try p.optionalStrings(decl) orelse return null;
+    const elements = table.elements orelse return error.TypeMismatch;
+    const index = std.math.cast(usize, try p.integer(bin.rhs)) orelse return error.OutOfRange;
+    if (index >= elements.len) return error.OutOfRange;
+    return p.data(elements[index].toIndex().?).str.get(p.zir);
+}
+
+fn sectionName(p: *const Program, expr: []const Inst.Index) ![]const u8 {
+    var body = expr;
+    for (0..alias_limit) |_| {
+        const i = (try p.result(body)).toIndex() orelse return error.UnsupportedExpression;
+        if (try p.stringElement(body)) |bytes| return bytes;
+        if (body.len != 2 or body[0] != i) return error.UnsupportedExpression;
+        if (p.tag(i) == .str) return p.data(i).str.get(p.zir);
+        if (p.tag(i) != .decl_val) return error.UnsupportedExpression;
+        const decl = p.decls.get(try p.declName(i.toRef())) orelse return error.UnknownNamespace;
+        if (decl.kind != .@"const" or decl.linkage != .normal or decl.linksection_body != null) return error.UnsupportedDeclaration;
+        try p.checkAttributes(decl);
+        if (try p.constantString(decl)) |str| return switch (str) {
+            .literal, .slice => |bytes| bytes,
+            else => error.UnsupportedExpression,
+        };
+        if (decl.type_body != null) return error.UnsupportedExpression;
+        body = decl.value_body orelse return error.UnsupportedExpression;
+    }
+    return error.NameTooDeep;
+}
 
 pub fn constantString(p: *const Program, decl: Decl) !?StringInit {
     if (decl.kind != .@"const" or decl.linkage != .normal) return null;
     const body = decl.value_body orelse return null;
-    if (body.len < 2 or p.tag(body[0]) != .str) return null;
+    if (body.len < 2 or (p.tag(body[0]) != .str and p.tag(body[0]) != .decl_ref)) return null;
     if (decl.type_body) |ty| {
         const ref = try p.result(ty);
         if (ty.len != 1 and !(ty.len == 2 and ty[0].toRef() == ref)) return null;
         const ptr = try pointer.decode(&p.zir, ref) orelse return null;
         if (ptr.passing != .slice or ptr.elem != .u8_type) return null;
     }
+    if (p.tag(body[0]) == .decl_ref) return if (try p.stringElement(body)) |bytes| .{ .slice = bytes } else null;
     const bytes = p.data(body[0]).str.get(p.zir);
     if (body.len == 2 and try p.result(body) == body[0].toRef()) return .{ .literal = bytes };
     if (decl.type_body == null and body.len == 3 and p.tag(body[1]) == .deref and p.data(body[1]).un_node.operand == body[0].toRef() and
@@ -2629,6 +2735,7 @@ pub const Argument = union(enum) {
     inferred_record: RecordType,
     inferred_array: ArrayInfo,
     inferred_pointer: pointer.Info,
+    inferred_single: Element.Address,
     inferred_packed_pointer: PackedPointer,
 
     pub const PackedPointer = struct { carrier: Int, child: Int, offset: u16 };
@@ -3500,6 +3607,24 @@ pub fn namedField(p: *const Program, i: Inst.Index) !struct { object: Inst.Ref, 
     return .{ .object = field.lhs, .name = name };
 }
 
+pub fn declAlignment(p: *const Program, decl: Decl) !?std.mem.Alignment {
+    const body = decl.align_body orelse return null;
+    const alignment = try p.codeAlignment(body[0 .. body.len - 1], try p.result(body));
+    return alignment;
+}
+
+fn codeAlignment(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !std.mem.Alignment {
+    const inner = p.comptimeBody(ref);
+    if (inner != null and body.len > 1) return error.UnsupportedAlignment;
+    const steps = if (inner) |b| b[0 .. b.len - 1] else body;
+    for (steps) |i| switch (p.tag(i)) {
+        .int, .size_of, .bit_size_of, .mul, .add, .div_exact => {},
+        else => return error.UnsupportedAlignment,
+    };
+    const value = if (inner) |b| try p.result(b) else ref;
+    return pointer.byteAlignment(try Signature.dimension(&.{}, p, &.{}, value, 0));
+}
+
 pub const Signature = struct {
     // Every cached call retains this column. Fixed arrays have scalar
     // elements, so their extent can occupy the record pointer's slot.
@@ -3532,6 +3657,13 @@ pub const Signature = struct {
     variadic: bool,
     result: Result,
     instance: []const Argument,
+    // Explicit align(1) and the x86 default are distinct pointer types
+    // with the same guarantee. Neither changes the bare fn type.
+    code_alignment: ?std.mem.Alignment = null,
+
+    pub fn codeAlignmentBytes(sig: *const Signature) usize {
+        return if (sig.code_alignment) |a| a.toByteUnits() else 1;
+    }
 
     pub fn init(count: usize, result_type: Result, instance: []const Argument) Signature {
         return .{
@@ -3873,7 +4005,7 @@ pub const Signature = struct {
             return;
         }
         if (arg == .function) {
-            if (!param.is_comptime or (param.ty != .prototype and param.ty != .any_type)) return error.UnsupportedSignature;
+            if (param.ty != .any_type and !(param.is_comptime and param.ty == .prototype)) return error.UnsupportedSignature;
             return;
         }
         if (arg == .void_value) {
@@ -3903,6 +4035,12 @@ pub const Signature = struct {
         }
         sig.aggregate_info[index] = .{ .record = null };
         sig.passing[index] = .value;
+        if (arg == .inferred_single) {
+            if (param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
+            sig.passing[index] = arg.inferred_single.passing;
+            sig.scalars[index] = .{ .integer = arg.inferred_single.child };
+            return;
+        }
         if (arg == .inferred_packed_pointer) {
             if (param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
             sig.passing[index] = .writable;
@@ -4249,7 +4387,7 @@ pub const Signature = struct {
     pub fn runtime(sig: *const Signature, index: usize) bool {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
-            .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_packed_pointer, .inferred_array, .inferred_record => true,
+            .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record => true,
             .target_cpu, .type_arg, .record_type, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_enum, .inline_union, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function => false,
         };
     }
@@ -4375,7 +4513,7 @@ pub const Signature = struct {
     }
 
     pub fn eql(a: *const Signature, b: *const Signature) bool {
-        return a.result.same(b.result) and a.sameParameters(b, .replay);
+        return a.code_alignment == b.code_alignment and a.result.same(b.result) and a.sameParameters(b, .replay);
     }
 
     fn sameParameters(a: *const Signature, b: *const Signature, comptime mode: enum { replay, callback }) bool {
@@ -4584,6 +4722,7 @@ pub fn resolveFunction(p: *const Program, decl: Decl, instance: []const Argument
         const spec = try p.genericSignature(decl, &buf, resolver, context, site) orelse return error.UnsupportedSignature;
         if (params.len != instance.len) return error.UnsupportedSignature;
         var sig: Signature = .init(params.len, undefined, instance);
+        sig.code_alignment = try p.declAlignment(decl);
         var layout: CallLayout = .empty;
         for (spec.params, instance, 0..) |param, arg, index| {
             errdefer site.* = .{ .parameter = index };
@@ -4974,6 +5113,7 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
         break :result try p.callbackResult(proto.result, resolver);
     };
     var sig: Signature = .init(proto.params.len, result_type, &.{});
+    if (proto.alignment) |ref| sig.code_alignment = try p.codeAlignment(proto.alignment_body, ref);
     var layout: CallLayout = .empty;
     for (proto.params, 0..) |param, i| {
         if (param == .array) {
@@ -5078,6 +5218,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
         return err;
     };
     var sig: Signature = .init(info.total_params_len, result_type, &.{});
+    sig.code_alignment = try p.declAlignment(decl);
     if (variadic) {
         errdefer site.* = .result;
         if (info.inferred_error_set or info.ret_ty_body.len != 0) return error.UnsupportedSignature;
@@ -5667,7 +5808,7 @@ fn isImport(p: *const Program, name: []const u8, module: []const u8) bool {
     var current = name;
     for (0..64) |_| {
         const decl = p.decls.get(current) orelse return false;
-        if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return false;
+        if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null or decl.linksection_body != null) return false;
         p.checkDecl(decl) catch return false;
         const body = decl.value_body orelse return false;
         if (body.len != 2 or (p.result(body) catch return false) != body[0].toRef()) return false;
@@ -5686,7 +5827,7 @@ fn isImport(p: *const Program, name: []const u8, module: []const u8) bool {
 pub const Read = struct {
     owner: []const u8,
     name: []const u8,
-    fact: union(enum) { record: *const Record, builtin, decl_source },
+    fact: union(enum) { record: *const Record, builtin, decl_source, local_section },
 
     // Earlier declarations can move every instruction in an unchanged body.
     local_offset: ?i64 = null,
@@ -5712,7 +5853,17 @@ pub const Read = struct {
         return .{ .owner = p.decls.keys()[index], .name = source, .fact = .decl_source };
     }
 
+    pub fn localSection(index: Inst.Index, caller: Decl) Read {
+        return .{ .owner = "", .name = "", .fact = .local_section, .local_offset = @as(i64, @backingInt(index)) - anchor(caller) };
+    }
+
     pub fn rebind(r: *Read, p: *const Program, caller: Decl, context: ?Context) !bool {
+        if (r.fact == .local_section) {
+            const n = std.math.cast(u32, anchor(caller) + r.local_offset.?) orelse return false;
+            if (n >= p.zir.instructions.len or p.tag(@fromBackingInt(n)) != .declaration) return false;
+            p.checkDecl(p.zir.getDeclaration(@fromBackingInt(n))) catch return false;
+            return true;
+        }
         if (r.fact == .builtin) return p.isBuiltin(r.name);
         if (r.fact == .decl_source) {
             const current = declSource(p, p.decls.getIndex(r.owner) orelse return false);

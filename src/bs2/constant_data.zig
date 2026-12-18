@@ -114,7 +114,7 @@ pub fn globals(arena: Allocator, scratch: Allocator, atoms: *std.array_hash_map.
         if (slot.found_existing) continue;
         addresses.clearRetainingCapacity();
         const kind: Data.Kind = if (current.decl.decl.kind == .@"const") .rodata else .data;
-        var data = try storage(arena, scratch, &current.decl.file.program, symbol, kind, current.global, &addresses);
+        var data = try storage(arena, scratch, current, kind, &addresses);
         if (current.global.alignment) |alignment| data.alignment = alignment.toByteUnits();
         const pointers = try arena.alloc(Pointer, addresses.items.len);
         for (addresses.items, pointers) |address, *ptr| {
@@ -129,10 +129,13 @@ pub fn globals(arena: Allocator, scratch: Allocator, atoms: *std.array_hash_map.
     }
 }
 
-fn storage(arena: Allocator, scratch: Allocator, p: *const Program, symbol: []const u8, kind: Data.Kind, global: Program.Global, addresses: *std.ArrayList(Address)) !Data {
+fn storage(arena: Allocator, scratch: Allocator, cell: Cell, kind: Data.Kind, addresses: *std.ArrayList(Address)) !Data {
+    const p = &cell.decl.file.program;
+    const symbol = cell.decl.symbol;
+    const global = cell.global;
     var layout = global.ty.layout();
     if (global.indirect) |passing| layout = .{ .size = if (passing.isSlice()) 16 else 8, .alignment = 8 };
-    if (kind == .data and global.operand == .zero and global.ty == .scalar) return .bss(symbol, layout.size, layout.alignment);
+    if (kind == .data and global.operand == .zero and global.ty == .scalar and cell.decl.decl.linksection_body == null) return .bss(symbol, layout.size, layout.alignment);
     if (global.operand == .undef) {
         const bytes = try arena.alloc(u8, layout.size);
         @memset(bytes, 0xaa);

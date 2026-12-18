@@ -93,7 +93,7 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     var shadowed: usize = 0;
     for (atoms) |atom| {
         try atom.validate();
-        if (atom.code.len > std.math.maxInt(i32) - end) return error.ImageTooLarge;
+        end = try atom.place(base + end, base + std.math.maxInt(i32)) - base;
         const aliases = atom.aliases orelse &.{};
         for (0..aliases.len + 1) |i| {
             const name = if (i == 0) atom.name else aliases[i - 1];
@@ -136,7 +136,8 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     }
     const entry_offset = (offsets.get(entry) orelse return error.MissingSymbol).start;
     const cu_name = entry_file orelse return error.WrongSymbolKind;
-    try dwarf.measure(atoms, cu_name);
+    const low = base + @as(usize, @intCast(offsets.get(atoms[0].name).?.start));
+    try dwarf.measure(atoms, cu_name, low);
     const shoff = std.mem.alignForward(usize, file_end, 8);
     const sym = shoff + sections * @sizeOf(Elf.Shdr);
     const str = sym + (offsets.count() - shadowed + 2) * @sizeOf(Elf.Sym);
@@ -206,7 +207,8 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     const displacement = text + startup.callOffset();
     std.mem.writeInt(i32, image[displacement..][0..4], entry_offset - @as(i32, @intCast(displacement + 4)), .little);
     for (atoms) |atom| {
-        const at = w.end;
+        const at: usize = @intCast(offsets.get(atom.name).?.start);
+        try w.splatByteAll(0xcc, at - w.end);
         try w.writeAll(atom.code);
         for (atom.calls) |ref| {
             const address: i64 = if (offsets.get(ref.target)) |dest| addr: {
@@ -283,10 +285,9 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     try w.splatByteAll(0, @sizeOf(Elf.Sym));
     try w.writeStruct(function(1, text, start.len), .little);
     var name: usize = table_names.len;
-    var pc: usize = first;
     for (atoms) |atom| {
-        defer pc += atom.code.len;
         if (atom.weak == .shadowed) continue;
+        const pc: usize = @intCast(offsets.get(atom.name).?.start);
         var symbol = function(name, pc, atom.code.len);
         if (atom.weak == .selected) symbol.info.bind = .WEAK;
         try w.writeStruct(symbol, .little);
@@ -322,7 +323,7 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         try w.writeAll(d.name);
         try w.writeByte(0);
     }
-    try dwarf.write(&w, atoms, cu_name, base + first, base + end);
+    try dwarf.write(&w, atoms, cu_name, low, base + end);
     assert(w.end == image.len);
     return image;
 }
@@ -411,6 +412,7 @@ test "generated calls reach the named function in shuffled ELF layouts" {
             }
             try w.writeByte(0xc3);
             atom.* = .{ .name = labels[i], .file = "a.zig", .line = 1, .code = w.buffered(), .calls = edges };
+            atom.alignment = @as(u32, 1) << random.intRangeAtMost(u5, 0, 12);
         }
         var shuffled = atoms;
         random.shuffle(Atom, &shuffled);
@@ -431,6 +433,7 @@ test "generated calls reach the named function in shuffled ELF layouts" {
         var pc = call_pc + 15;
         var addresses: [labels.len]i64 = undefined;
         for (shuffled) |atom| {
+            while ((load.vaddr + pc) % atom.alignment.? != 0) : (pc += 1) try testing.expectEqual(0xcc, bytes[pc]);
             try testing.expectEqual(0xb0, bytes[pc]);
             const id = bytes[pc + 1];
             try testing.expectEqualStrings(atom.name, labels[id]);

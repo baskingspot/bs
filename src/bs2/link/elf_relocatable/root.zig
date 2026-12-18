@@ -121,11 +121,13 @@ const Layout = struct {
         }
         // Bound each payload to 32 bits before doing layout arithmetic in usize.
         var code: usize = 0;
+        var code_alignment: usize = 1;
         var refs: usize = 0;
         for (atoms) |a| {
             try a.validate();
             if (a.weak != null) return error.UnsupportedRelocation;
-            if (a.code.len > std.math.maxInt(u32) - code) return error.ImageTooLarge;
+            if (a.alignment) |alignment| code_alignment = @max(code_alignment, alignment);
+            code = try a.place(code, std.math.maxInt(u32));
             try l.add(gpa, a.name, text, code, a.code.len);
             for (a.aliases orelse &.{}) |alias| try l.add(gpa, alias, text, code, a.code.len);
             try l.dwarf.addFiles(gpa, a);
@@ -179,7 +181,7 @@ const Layout = struct {
             if (parts.get(kind).pointers != 0) l.shnum += 1;
         }
         l.size = @sizeOf(Elf.Ehdr) + l.shnum * @sizeOf(Elf.Shdr);
-        try l.place(text, ".text", 1, code);
+        try l.place(text, ".text", code_alignment, code);
         sh[text].flags.shf = .{ .ALLOC = true, .EXECINSTR = true };
         inline for ([_]atom.Data.Kind{ .rodata, .data, .bss }) |kind| {
             const index = comptime data_sections.get(kind);
@@ -204,7 +206,7 @@ const Layout = struct {
         sh[strtab].type = .STRTAB;
         try l.place(stack, ".note.GNU-stack", 1, 0);
         if (atoms.len == 0) return;
-        try l.dwarf.measure(atoms, atoms[0].file);
+        try l.dwarf.measure(atoms, atoms[0].file, 0);
         try l.place(abbrev, ".debug_abbrev", 1, Dwarf.cu_abbrev.len);
         try l.place(info, ".debug_info", 1, l.dwarf.info_size);
         try l.place(line, ".debug_line", 1, l.dwarf.line_size);
@@ -234,7 +236,8 @@ const Layout = struct {
         for (sh) |s| try w.writeStruct(s, .little);
         var relocations = Writer.fixed(image[sh[rela].offset..sh[symtab].offset]);
         for (atoms) |a| {
-            const base = w.end - sh[text].offset;
+            const base = l.symbols.get(a.name).?.entry.value;
+            try w.splatByteAll(0xcc, sh[text].offset + base - w.end);
             try w.writeAll(a.code);
             for (a.calls) |ref| {
                 const s = l.symbols.get(ref.target).?;
@@ -300,7 +303,7 @@ test "relocations follow local-first symbols and use section-relative offsets" {
             .call("a:g", 1),
             .call("ext", 6),
         } },
-        .{ .name = "a:g", .file = "a", .line = 2, .code = "\xe8....\x8b\x05....\x48\x8d\x05....\xc3", .calls = &.{
+        .{ .name = "a:g", .file = "a", .line = 2, .alignment = 4096, .code = "\xe8....\x8b\x05....\x48\x8d\x05....\xc3", .calls = &.{
             .call("ext", 1),
             .data("a:d", 7, 2, 0),
             .{ .kind = .code_address, .target = "ext", .offset = 14, .target_offset = 0, .trailing = 0 },
@@ -324,13 +327,15 @@ test "relocations follow local-first symbols and use section-relative offsets" {
         try testing.expectEqualStrings(name, std.mem.sliceTo(strings[s.name..], 0));
         try testing.expect(s.info.bind == (if (i < table.info) std.elf.STB.LOCAL else std.elf.STB.GLOBAL));
     }
-    try testing.expect(syms[8].shndx == 0 and syms[4].value == 11);
+    try testing.expect(syms[8].shndx == 0 and syms[4].value == 4096);
+    try testing.expect(sh[text].addralign == 4096 and sh[text].offset % 4096 == 0);
+    try testing.expectEqual(0xe8, image[sh[text].offset + 4096]);
     const ro = sh[syms[5].shndx];
     try testing.expect(ro.addralign == 16 and ro.offset % 16 == 0 and !ro.flags.shf.WRITE);
     try testing.expectEqual(16, syms[5].value);
     try testing.expectEqualStrings("x" ++ @as([15]u8, @splat(0)) ++ "abcd", image[ro.offset..][0..ro.size]);
     try testing.expectEqual(5, rels.len);
-    for (rels, [_]u64{ 1, 6, 12, 18, 25 }, [_]u32{ 4, 8, 8, 5, 8 }, [_]u32{ 2, 4, 4, 2, 2 }) |rel, offset, index, kind| {
+    for (rels, [_]u64{ 1, 6, 4097, 4103, 4110 }, [_]u32{ 4, 8, 8, 5, 8 }, [_]u32{ 2, 4, 4, 2, 2 }) |rel, offset, index, kind| {
         try testing.expect(rel.offset == offset and rel.info.sym == index);
         try testing.expectEqual(@as(i64, if (index == 5) -2 else -4), rel.addend);
         try testing.expectEqual(kind, rel.info.type);

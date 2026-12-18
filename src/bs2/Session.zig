@@ -84,6 +84,7 @@ pub fn init(gpa: Allocator) Session {
 
 const Unit = struct {
     file: []const u8,
+    alignment: ?u32,
     source: []const u8,
     instance_quota: u32,
     reads: []const Program.Read,
@@ -564,6 +565,7 @@ const Snapshot = struct {
                 .file = file.path,
                 .source = source,
                 .instance_quota = quota,
+                .alignment = if (try p.declAlignment(decl)) |alignment| @intCast(alignment.toByteUnits()) else null,
                 .line = decl.src_line + 1,
                 .observed_column = if (reuse) old.?.observed_column else if (sema.observed_position) decl.src_column else null,
                 .rows = if (reuse) try a.dupe(Atom.Row, old.?.rows) else &.{},
@@ -974,6 +976,7 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
         atom.* = .{
             .name = name,
             .file = u.file,
+            .alignment = u.alignment,
             .calls = u.relocations,
             .aliases = u.aliases.items,
             .line = u.line,
