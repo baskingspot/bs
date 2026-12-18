@@ -3412,6 +3412,71 @@ test "a loop guard returns the updated local before the continue expression" {
     }
 }
 
+test "loop header carries exactly the distinct entry variables written anywhere in the body or step" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    // Each initial value is a bit identifying the variable on the entry edge.
+    const fragments = [_]struct { []const u8, u8 }{
+        .{ "a += 1; a += 2;", 1 },
+        .{ "if (i == 9) { { b += 1; } }", 2 },
+        .{ "if (i == 10) { c += 1; } else { a += 1; }", 5 },
+        .{ "while (i == 11) { b += 1; break; }", 2 },
+        .{ "if (i == 8) { b += 1; } else if (i == 9) { c += 1; }", 6 },
+        .{ "for (0..2) |_| { c += 1; }", 4 },
+        .{ "if (i != 0) { switch (i) { 8 => { a += 1; }, 9, 10 => { b += 1; }, else => { c += 1; } } }", 7 },
+    };
+    for (fragments) |left| for (fragments) |right| {
+        var arena = std.heap.ArenaAllocator.init(heap.allocator());
+        defer arena.deinit();
+        const source = try arena.allocator().printSentinel(
+            \\export fn start() u8 {{
+            \\    var i: u8 = 8; var a: u8 = 1; var b: u8 = 2; var c: u8 = 4;
+            \\    while (i < 12) : (i += 1) {{
+            \\        var local: u8 = 16; local += 1;
+            \\        {s} {s}
+            \\    }}
+            \\    a += 1; b += 1; c += 1;
+            \\    return a + b + c;
+            \\}}
+        , .{ left[0], right[0] }, 0);
+        errdefer print("{s}\n", .{source});
+        var s = Session.init(arena.allocator());
+        defer s.deinit();
+        try s.begin(source, "start");
+        const f = (try s.next(arena.allocator())).?.input;
+        const edge = f.blocks[0].exit.enter;
+        var actual: u64 = 0;
+        for (f.arguments[edge.start..][0..edge.len]) |ref| actual |= f.values[ref].kind.constant;
+        const expected = left[1] | right[1] | 8;
+        try testing.expectEqual(expected, actual);
+        try testing.expectEqual(@popCount(expected), edge.len);
+    };
+}
+
+test "loop header carries a full transfer with duplicates but rejects one more distinct write" {
+    for ([_]usize{ ir.max_loop_values, ir.max_loop_values + 1 }) |n| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        var buf: [2048]u8 = undefined;
+        var w = Io.Writer.fixed(&buf);
+        try w.writeAll("export fn start() u8 {");
+        for (0..n) |i| try w.print("var x{d}: u8 = 0;", .{i});
+        try w.writeAll("while (x0 < 2) {");
+        for (0..n) |i| try w.print("x{d} += 1;", .{i});
+        try w.writeAll("x0 += 1; } return x0; }\x00");
+        const source = buf[0 .. w.end - 1 :0];
+        var s = Session.init(arena.allocator());
+        defer s.deinit();
+        if (n > ir.max_loop_values) {
+            try testing.expectError(error.TooManyLoopValues, s.begin(source, "start"));
+        } else {
+            try s.begin(source, "start");
+            const f = (try s.next(arena.allocator())).?.input;
+            try testing.expectEqual(n, f.blocks[0].exit.enter.len);
+        }
+    }
+}
+
 test "loop assignments see earlier writes and transfer the final values together" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);

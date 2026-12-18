@@ -37,6 +37,7 @@ const vector_scan = @import("vector_scan");
 const Comptime = @import("Comptime.zig");
 const constant_data = @import("constant_data.zig");
 const Files = @import("Files.zig");
+const LoopWrites = @import("LoopWrites.zig");
 const pointer = @import("pointer.zig");
 const Pointer = pointer.Pointer;
 const PointerMethod = @import("PointerMethod.zig");
@@ -6055,7 +6056,7 @@ fn memoryLoop(s: *Sema, seq: Sequence, input: MemoryInput, reverse: bool) !void 
     try s.beginElse(guard);
 }
 
-fn elementTarget(s: *Sema, lhs: Inst.Ref) ?Inst.Bin {
+fn elementTarget(s: *const Sema, lhs: Inst.Ref) ?Inst.Bin {
     const p = &s.file.program;
     const op = subscript.read(&p.zir, lhs.toIndex() orelse return null) orelse return null;
     if (op != .elem_ptr_node) return null;
@@ -6563,7 +6564,7 @@ fn fallbackTag(tree: Ast, node: Ast.Node.Index) ?Ast.Node.Tag {
     };
 }
 
-fn returnGuard(s: *const Sema, ref: Inst.Ref) ?Inst.Index {
+pub fn returnGuard(s: *const Sema, ref: Inst.Ref) ?Inst.Index {
     const p = &s.file.program;
     const block = ref.toIndex() orelse return null;
     if (p.tag(block) != .block or s.locals.contains(ref)) return null;
@@ -6816,18 +6817,6 @@ fn loopValue(s: *Sema, block: Inst.Index, depth: u32, arg_type: ?Program.Scalar)
     return Local.typed(value.ty.?, value.ref);
 }
 
-fn forUpdates(block: Inst.Index, each: iteration.Loop) Program.LoopUpdates {
-    return .{
-        .block = block,
-        .continue_block = each.continue_block,
-        .parts = .{ each.body, &.{} },
-        .ends_break = each.ends_break,
-        .condition_ref = .none,
-        .produces_value = each.fallback != null,
-        .fallback = each.fallback,
-    };
-}
-
 fn loopInput(s: *Sema, ref: Inst.Ref) !Local {
     const i = ref.toIndex() orelse return error.UnsupportedExpression;
     if (s.file.program.tag(i) == .field_ptr_load) return s.infer(ref, 0, null);
@@ -6922,7 +6911,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 const count = s.knownInt(length) orelse return error.UnsupportedCondition;
                 if (count == 0) return false;
                 try iteration.validateStatements(p.tree, p.zir, e.body, e.statements, .inline_body);
-                return s.unrollLoop(forUpdates(block, e), result, e.statements, null, .{ .first = @intCast(first), .count = @intCast(count), .index = e.index });
+                return s.unrollLoop(LoopWrites.forUpdates(block, e), result, e.statements, null, .{ .first = @intCast(first), .count = @intCast(count), .index = e.index });
             }
             limit = length.value.ref;
         } else {
@@ -6933,7 +6922,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 if (value != null or !e.by_ref or e.paired != null or e.index_start != null or base != e.iterable) return error.UnsupportedBody;
                 try iteration.validateStatements(p.tree, p.zir, e.body, e.statements, .inline_body);
                 const array = iterable.comptime_array;
-                return s.unrollLoop(forUpdates(block, e), result, e.statements, null, .{
+                return s.unrollLoop(LoopWrites.forUpdates(block, e), result, e.statements, null, .{
                     .first = 0,
                     .count = array.values.len,
                     .index = e.index,
@@ -6982,7 +6971,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         index = try s.coerce(.{ .literal = 0 }, usize_type);
         carried[0] = &index;
         len = 1;
-        updates = forUpdates(block, e);
+        updates = LoopWrites.forUpdates(block, e);
     } else {
         updates = try p.loopUpdates(block, stmt, s.baseline, value != null);
         if (updates.poll != null and (s.folded_return != null or outer_block != null)) return error.UnsupportedBody;
@@ -7002,15 +6991,22 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     const condition_ref = updates.condition_ref;
     const always = condition_ref == .bool_true;
     var ends_break = updates.ends_break;
-    var writes: LoopWrites = .{ .outer_block = outer_block };
-    const local_break = try s.loopWrites(updates, snapshot, &writes, 0);
+    const writes = LoopWrites.analyze(.{
+        .program = p,
+        .baseline = s.baseline,
+        .snapshot = snapshot,
+        .outer_block = outer_block,
+    }, updates, @as(*const Sema, s)) catch |err| {
+        if (err == error.TooManyLoopValues) s.reason = .{ .loop_limit = carried.len };
+        return err;
+    };
     if (writes.outer_break) {
         // A plain break would need a distinct edge to the fallback.
-        if (local_break) return error.UnsupportedBody;
+        if (writes.local_break) return error.UnsupportedBody;
         value = candidate;
         updates.fallback = try p.result(p.blockBody(outer_block.?));
     }
-    const breaks = local_break or writes.outer_break;
+    const breaks = writes.local_break or writes.outer_break;
     const returns = s.inline_depth != 0 and writes.has_return;
     const has_break = breaks or returns;
     // Reserve even nested declarations before taking pointers into the
@@ -7018,8 +7014,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     const outer = s.variables.count();
     try s.variables.ensureUnusedCapacity(s.arena, writes.locals);
     defer s.variables.shrinkRetainingCapacity(outer);
-    for (writes.keys[0..writes.len]) |key| {
-        if (s.cursorAt(key) != null) continue;
+    for (writes.scalars.slice()) |key| {
         if (len == carried.len) {
             s.reason = .{ .loop_limit = carried.len };
             return error.TooManyLoopValues;
@@ -7126,7 +7121,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     s.loop_continue = .{
         .header = header,
         .base = base,
-        .keys = writes.keys[0..writes.len],
+        .keys = writes.scalars.slice(),
         .carried = carried[0..len],
         .limit = limit,
         .step = parts[1],
@@ -7225,7 +7220,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 const guard = p.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
                 const node = statements[count - 1];
                 if (!iteration.guardedExit(p.tree, node) and !iteration.simpleIf(p.tree, node, false)) {
-                    // The initializer's selected arm still lacks dbg_var_*
+                    // An initializer's selected arm also lacks dbg_var_*
                     // bindings. Match its locals at stores, as at the top level.
                     const arm_result = if (p.arrayBlock(s.caller.decl) != null) null else result;
                     if (try s.statementIf(guard, node, arm_result, 0)) return error.UnsupportedBody;
@@ -7277,14 +7272,11 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     const back = try s.repeatLoop(header, carried[0..len], parts[1], limit, ends_break, result);
     // A copy early in the body can read a local view stored later on the
     // previous iteration. Include that back edge before any cursor escapes.
-    for (writes.keys[0..writes.len]) |key| {
-        const cursor = s.cursorAt(key) orelse continue;
-        if (!cursor.local_storage) continue;
+    for (writes.cursors.slice()) |key| {
+        if (!s.cursorAt(key).?.local_storage) continue;
         // A guard may already have returned the previous iteration's view.
         if (writes.has_return and result.slicePayload() != null) return error.UnsupportedBody;
-        for (writes.keys[0..writes.len]) |other| {
-            if (s.cursorAt(other)) |dst| dst.local_storage = true;
-        }
+        for (writes.cursors.slice()) |other| s.cursorAt(other).?.local_storage = true;
         break;
     }
     // A call can write through an alias of the by-value iterable.
@@ -7389,133 +7381,27 @@ fn chargeRepeat(s: *Sema, block: Inst.Index) !void {
     s.evaluation.branches_left -= 1;
 }
 
-const LoopWrites = struct {
-    keys: [ir.max_loop_values]Inst.Ref = undefined,
-    len: u8 = 0,
-    locals: usize = 0,
-    has_return: bool = false,
-    outer_block: ?Inst.Index = null,
-    outer_break: bool = false,
-
-    fn record(writes: *LoopWrites, s: *Sema, snapshot: Inst.Ref, store: Inst.Bin) !void {
-        // Memory stores don't need a loop-carried scalar.
-        const target_tag = s.file.program.tag(store.lhs.toIndex() orelse return error.UnsupportedBody);
-        if (target_tag == .decl_ref or target_tag == .field_ptr) return;
-        if (s.elementTarget(store.lhs)) |target| {
-            if (target.lhs == snapshot) return error.UnsupportedBody;
-            return;
-        }
-        // A pointer capture isn't bound until the header defines its index.
-        if (target_tag == .ref_deref or s.pointerAt(store.lhs) != null) {
-            if (snapshot != .none) return error.UnsupportedBody;
-            return;
-        }
-        if (s.variables.get(store.lhs)) |variable| {
-            if (variable.comptime_depth != null or variable.ref == null) return error.UnsupportedBody;
-        } else if (s.cursorAt(store.lhs) == null) {
-            if (iteration.isCounter(s.file.program.zir, store)) return;
-            if (target_tag == .alloc_mut or target_tag == .alloc_comptime_mut or target_tag == .resolve_inferred_alloc) return;
-            return error.UnsupportedBody;
-        }
-        if (std.mem.findScalar(Inst.Ref, writes.keys[0..writes.len], store.lhs) != null) return;
-        if (writes.len == writes.keys.len) {
-            s.reason = .{ .loop_limit = writes.keys.len };
-            return error.TooManyLoopValues;
-        }
-        writes.keys[writes.len] = store.lhs;
-        writes.len += 1;
-    }
-};
-
-// Every enclosing header carries a scalar written by an inner loop, even
-// if the inner loop never runs. A break flag belongs only to its own header.
-fn loopWrites(s: *Sema, updates: Program.LoopUpdates, snapshot: Inst.Ref, writes: *LoopWrites, depth: u32) error{ UnsupportedBody, UnsupportedExpression, TooManyLoopValues, ExpressionTooDeep }!bool {
-    if (depth >= 64) return error.ExpressionTooDeep;
+pub fn loopStore(s: *const Sema, snapshot: Inst.Ref, store: Inst.Bin) !LoopWrites.Target {
     const p = &s.file.program;
-    var has_break = updates.ends_break;
-    for (updates.parts) |part| for (part) |inst| {
-        if (p.tag(inst) == .dbg_var_ptr or p.tag(inst) == .alloc_comptime_mut) writes.locals += 1;
-        if (p.tag(inst) == .block and s.returnGuard(inst.toRef()) != null) writes.has_return = true;
-        if (p.tag(inst) == .@"try" or p.tag(inst) == .try_ptr) writes.has_return = true;
-        if (p.tag(inst) == .loop or p.tag(inst) == .block_inline) {
-            const stmt = p.data(inst).pl_node.src_node.toAbsolute(s.baseline);
-            var buf: [2]Ast.Node.Index = undefined;
-            const loop = if (p.tree.fullFor(stmt) != null)
-                forUpdates(inst, try iteration.decode(p.tree, p.zir, stmt, inst, &buf))
-            else if (p.tree.fullWhile(stmt) != null)
-                try p.loopUpdates(inst, stmt, s.baseline, false)
-            else
-                continue;
-            _ = try s.loopWrites(loop, snapshot, writes, depth + 1);
-            if (loop.poll) |poll| {
-                var handler = loop;
-                handler.parts = .{ poll.handler, &.{} };
-                _ = try s.loopWrites(handler, snapshot, writes, depth + 1);
-            }
-            continue;
-        }
-        // Walk the definitions, not their uses: an unbraced else-if feeds
-        // a break, a statement feeds ensure_result_used, and a scope neither.
-        switch (p.tag(inst)) {
-            .block, .switch_block => {},
-            .store_node => {
-                try writes.record(s, snapshot, p.storeOperands(inst));
-                continue;
-            },
-            .ret_node, .ret_err_value, .condbr => {
-                writes.has_return = true;
-                continue;
-            },
-            else => continue,
-        }
-        var arms = updates;
-        arms.ends_break = false;
-        if (p.tag(inst) == .switch_block) {
-            const sw = p.zir.getSwitchBlock(inst);
-            var offset = sw.end;
-            var cases = sw.iterateCases();
-            while (cases.next()) |case| {
-                const body = p.zir.bodySlice(offset, case.prong_info.body_len);
-                offset += case.prong_info.body_len;
-                for (case.item_infos) |item| offset += item.bodyLen() orelse 0;
-                for (case.range_infos) |pair| {
-                    offset += pair[0].bodyLen() orelse 0;
-                    offset += pair[1].bodyLen() orelse 0;
-                }
-                arms.parts = .{ body, &.{} };
-                if (try s.loopWrites(arms, snapshot, writes, depth + 1)) return error.UnsupportedBody;
-            }
-            if (sw.else_case) |other| {
-                arms.parts = .{ other.body, &.{} };
-                if (try s.loopWrites(arms, snapshot, writes, depth + 1)) return error.UnsupportedBody;
-            }
-            continue;
-        }
-        const node = p.data(inst).pl_node.src_node.toAbsolute(s.baseline);
-        var buf: [2]Ast.Node.Index = undefined;
-        if (p.tree.blockStatements(&buf, node) != null) {
-            arms.parts = .{ p.blockBody(inst), &.{} };
-            if (try s.loopWrites(arms, snapshot, writes, depth + 1)) has_break = true;
-            continue;
-        }
-        if (p.tree.fullIf(node) == null) continue;
-        if (iteration.guardedExit(p.tree, node)) {
-            const action = (try p.ifBlock(inst)).action;
-            if (p.tag(action) == .break_inline) continue;
-            const target = try p.breakTarget(action);
-            if (depth == 0 and target == writes.outer_block) {
-                writes.outer_break = true;
-                continue;
-            }
-            if (!updates.produces_value and p.data(action).@"break".operand != .void_value) return error.UnsupportedBody;
-            if (target == updates.block) has_break = true else if (target != updates.continue_block) return error.UnsupportedBody;
-            continue;
-        }
-        const cond = try p.conditional(inst);
-        arms.parts = .{ cond.yes, cond.no };
-        if (try s.loopWrites(arms, snapshot, writes, depth + 1)) has_break = true;
-    };
-    return has_break;
+    const tag = p.tag(store.lhs.toIndex() orelse return error.UnsupportedBody);
+    if (tag == .decl_ref or tag == .field_ptr) return .ignore;
+    if (s.elementTarget(store.lhs)) |target| {
+        if (target.lhs == snapshot) return error.UnsupportedBody;
+        return .ignore;
+    }
+    // A pointer capture isn't bound until the header defines its index.
+    if (tag == .ref_deref or s.pointerAt(store.lhs) != null) {
+        if (snapshot != .none) return error.UnsupportedBody;
+        return .ignore;
+    }
+    if (s.variables.get(store.lhs)) |variable| {
+        if (variable.comptime_depth != null or variable.ref == null) return error.UnsupportedBody;
+        return .scalar;
+    }
+    if (s.cursorAt(store.lhs) != null) return .cursor;
+    if (iteration.isCounter(p.zir, store)) return .ignore;
+    if (tag == .alloc_mut or tag == .alloc_comptime_mut or tag == .resolve_inferred_alloc) return .ignore;
+    return error.UnsupportedBody;
 }
 
 fn repeatLoop(s: *Sema, header: ir.Ref, carried: []const *ir.Ref, step: []const Inst.Index, limit: ?ir.Ref, exits: bool, result: Program.Result) !ir.Ref {
@@ -7908,7 +7794,6 @@ fn selectedStatements(s: *Sema, block: Inst.Index, target: Ast.Node.Index, body:
         }
         var pos: usize = @intFromBool(loop.limit != null);
         for (loop.keys) |key| {
-            if (s.cursorAt(key) != null) continue;
             const variable = s.variables.getPtr(key) orelse return error.UnsupportedBody;
             if (variable.ref == null) return error.UnsupportedBody;
             refs[pos] = &variable.ref.?;

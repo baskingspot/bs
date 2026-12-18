@@ -1,0 +1,160 @@
+//! Summarize a loop before its header exists. Only writes to bindings live
+//! on entry matter. Scalars travel on the edge in first-write order; slice
+//! cursors live in memory but can pass a local view to the next iteration.
+
+const std = @import("std");
+
+const Ast = @import("frontend").Ast;
+const Inst = @import("frontend").Zir.Inst;
+const max = @import("ir").max_loop_values;
+const iteration = @import("iteration");
+
+const Program = @import("Program.zig");
+
+const LoopWrites = @This();
+
+scalars: Keys,
+cursors: Keys,
+locals: usize,
+has_return: bool,
+local_break: bool,
+outer_break: bool,
+
+const Keys = struct {
+    refs: [max]Inst.Ref = undefined,
+    len: u8 = 0,
+
+    pub fn slice(keys: *const Keys) []const Inst.Ref {
+        return keys.refs[0..keys.len];
+    }
+};
+
+pub const Target = enum { scalar, cursor, ignore };
+
+fn record(w: *LoopWrites, ref: Inst.Ref, target: Target) !void {
+    const keys = switch (target) {
+        .ignore => return,
+        .scalar => &w.scalars,
+        .cursor => &w.cursors,
+    };
+    if (std.mem.findScalar(Inst.Ref, keys.slice(), ref) != null) return;
+    if (w.scalars.len + w.cursors.len == max) return error.TooManyLoopValues;
+    keys.refs[keys.len] = ref;
+    keys.len += 1;
+}
+
+pub fn forUpdates(block: Inst.Index, each: iteration.Loop) Program.LoopUpdates {
+    return .{
+        .block = block,
+        .continue_block = each.continue_block,
+        .parts = .{ each.body, &.{} },
+        .ends_break = each.ends_break,
+        .condition_ref = .none,
+        .produces_value = each.fallback != null,
+        .fallback = each.fallback,
+    };
+}
+
+pub const Input = struct {
+    program: *const Program,
+    baseline: Ast.Node.Index,
+    snapshot: Inst.Ref,
+    outer_block: ?Inst.Index,
+};
+
+pub fn analyze(input: Input, updates: Program.LoopUpdates, bindings: anytype) !LoopWrites {
+    var writes: LoopWrites = .{
+        .scalars = .{},
+        .cursors = .{},
+        .locals = 0,
+        .has_return = false,
+        .local_break = false,
+        .outer_break = false,
+    };
+    writes.local_break = try writes.walk(&input, updates, bindings, 0);
+    return writes;
+}
+
+// A nested loop contributes writes and returns, but consumes its own breaks.
+fn walk(w: *LoopWrites, input: *const Input, updates: Program.LoopUpdates, bindings: anytype, depth: u32) error{ UnsupportedBody, UnsupportedExpression, TooManyLoopValues, ExpressionTooDeep }!bool {
+    if (depth >= 64) return error.ExpressionTooDeep;
+    const p = input.program;
+    var has_break = updates.ends_break;
+    // Walk definitions: an unbraced else-if feeds a break, a statement
+    // feeds ensure_result_used, and a scope feeds neither.
+    for (updates.parts) |part| for (part) |inst| switch (p.tag(inst)) {
+        .dbg_var_ptr, .alloc_comptime_mut => w.locals += 1,
+        .@"try", .try_ptr, .ret_node, .ret_err_value, .condbr => w.has_return = true,
+        .store_node => {
+            const store = p.storeOperands(inst);
+            try w.record(store.lhs, try bindings.loopStore(input.snapshot, store));
+        },
+        .loop, .block_inline => {
+            const stmt = p.data(inst).pl_node.src_node.toAbsolute(input.baseline);
+            var buf: [2]Ast.Node.Index = undefined;
+            const loop = if (p.tree.fullFor(stmt) != null)
+                forUpdates(inst, try iteration.decode(p.tree, p.zir, stmt, inst, &buf))
+            else if (p.tree.fullWhile(stmt) != null)
+                try p.loopUpdates(inst, stmt, input.baseline, false)
+            else
+                continue;
+            _ = try w.walk(input, loop, bindings, depth + 1);
+            if (loop.poll) |poll| {
+                var handler = loop;
+                handler.parts = .{ poll.handler, &.{} };
+                _ = try w.walk(input, handler, bindings, depth + 1);
+            }
+        },
+        .switch_block => {
+            var arms = updates;
+            arms.ends_break = false;
+            const sw = p.zir.getSwitchBlock(inst);
+            var offset = sw.end;
+            var cases = sw.iterateCases();
+            while (cases.next()) |case| {
+                const body = p.zir.bodySlice(offset, case.prong_info.body_len);
+                offset += case.prong_info.body_len;
+                for (case.item_infos) |item| offset += item.bodyLen() orelse 0;
+                for (case.range_infos) |pair| {
+                    offset += pair[0].bodyLen() orelse 0;
+                    offset += pair[1].bodyLen() orelse 0;
+                }
+                arms.parts = .{ body, &.{} };
+                if (try w.walk(input, arms, bindings, depth + 1)) return error.UnsupportedBody;
+            }
+            if (sw.else_case) |other| {
+                arms.parts = .{ other.body, &.{} };
+                if (try w.walk(input, arms, bindings, depth + 1)) return error.UnsupportedBody;
+            }
+        },
+        .block => {
+            if (bindings.returnGuard(inst.toRef()) != null) w.has_return = true;
+            const node = p.data(inst).pl_node.src_node.toAbsolute(input.baseline);
+            var buf: [2]Ast.Node.Index = undefined;
+            var arms = updates;
+            arms.ends_break = false;
+            if (p.tree.blockStatements(&buf, node) != null) {
+                arms.parts = .{ p.blockBody(inst), &.{} };
+            } else if (p.tree.fullIf(node) == null) {
+                continue;
+            } else if (iteration.guardedExit(p.tree, node)) {
+                const action = (try p.ifBlock(inst)).action;
+                if (p.tag(action) == .break_inline) continue;
+                const target = try p.breakTarget(action);
+                if (depth == 0 and target == input.outer_block) {
+                    w.outer_break = true;
+                    continue;
+                }
+                if (!updates.produces_value and p.data(action).@"break".operand != .void_value) return error.UnsupportedBody;
+                if (target == updates.block) has_break = true else if (target != updates.continue_block) return error.UnsupportedBody;
+                continue;
+            } else {
+                const cond = try p.conditional(inst);
+                arms.parts = .{ cond.yes, cond.no };
+            }
+            if (try w.walk(input, arms, bindings, depth + 1)) has_break = true;
+        },
+        else => {},
+    };
+    return has_break;
+}
