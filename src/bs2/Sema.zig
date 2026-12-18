@@ -31,7 +31,7 @@ const PackedInitialization = @import("packed_value").Initialization;
 const PackedLayout = @import("packed_value").Layout;
 const PackedPieces = @import("packed_value").Pieces;
 const PackedValue = @import("packed_value").Value;
-const Stride = @import("pointer_type").Stride;
+const pointer_type = @import("pointer_type");
 const Location = @import("source").Location;
 const subscript = @import("subscript");
 const switch_cases = @import("switch_cases");
@@ -17009,7 +17009,7 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, source: 
     // Only a slice promises that its elements cover every source byte.
     if (view.extent) |n| {
         const same = if (view.elem == .record and elem == .record) view.elem.record.sameType(elem.record) else view.elem.same(elem);
-        const scale = try Stride.cast(view.elem.layout().size, elem.layout().size, same);
+        const scale = try pointer_type.Stride.cast(view.elem.layout().size, elem.layout().size, same);
         var count = n;
         if (mode.isSlice() and scale.div != 1) {
             // A fixed-length subslice still has a runtime address. An invalid
@@ -28927,14 +28927,19 @@ fn aggregatePeer(s: *Sema, local: Local) !?Program.AggregatePeer {
     return null;
 }
 
-// An empty tuple supplies no element type. Defer its conversion until the
-// other operands have selected a slice, in both @TypeOf and runtime joins.
+// Neither null nor an empty tuple supplies an element type. Resolve the
+// typed peers first: a later C pointer can absorb null in either order.
 const PointerPeers = struct {
     resolved: ?PointerPeer = null,
+    has_null: bool = false,
     tuple: bool = false,
     comptime_tuple: bool = false,
 
     fn add(peers: *PointerPeers, s: *Sema, value: Local) !void {
+        if (value == .null_value) {
+            peers.has_null = true;
+            return;
+        }
         if (value == .empty_tuple_ptr or value == .tuple_pointer) {
             peers.tuple = true;
             if (value == .empty_tuple_ptr or !value.tuple_pointer.local_storage) peers.comptime_tuple = true;
@@ -28946,6 +28951,7 @@ const PointerPeers = struct {
 
     fn result(peers: PointerPeers) !PointerPeer {
         var peer = peers.resolved orelse return error.TypeMismatch;
+        if (peers.has_null and pointer_type.nullPeer(peer.size()) != .zero_address) return error.TypeMismatch;
         if (peers.tuple) {
             if (!peer.sizes.contains(.slice)) return error.TypeMismatch;
             peer.sentinel = null;
@@ -28969,6 +28975,7 @@ const PointerPeers = struct {
 
     fn arm(peers: *PointerPeers, s: *Sema, value: Local) !Arm {
         try peers.add(s, value);
+        if (value == .null_value) return .{ .ptr = try s.coerce(.{ .literal = 0 }, usize_type) };
         // Define both words in the arm that owns them. Empty slices have
         // a non-null address, independent of the tuple's original storage.
         if (value == .empty_tuple_ptr) return .{
@@ -29159,7 +29166,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
     var error_peers: ErrorPeers = .{};
     var optional_peer = false;
     var payload: ?Program.Payload = null;
-    var has_null = false;
+    var nulls: usize = 0;
     var singletons: usize = 0;
     var type_peer = false;
     for (args, 0..) |arg, index| {
@@ -29250,16 +29257,16 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
         }
         if (local == .null_value or local == .undefined_value) {
             if (type_peer and local == .null_value) return error.UnsupportedSignature;
-            has_null = has_null or local == .null_value;
+            if (local == .null_value) nulls += 1;
             singletons += 1;
             continue;
         }
         if (args.len == 1 and local == .undef) return .{ .type_value = local.undef };
         if (((local == .pointer or local == .tuple_pointer or local == .empty_tuple_ptr) and args.len > 1) or local == .optional_slice or local == .slice_ptr or (local == .sequence and !local.sequence.array)) {
-            if (index != 0) return error.TypeMismatch;
-            var pointers: PointerPeers = .{};
+            if (index != nulls) return error.TypeMismatch;
+            var pointers: PointerPeers = .{ .has_null = nulls != 0 };
             try pointers.add(s, local);
-            for (args[1..]) |other| {
+            for (args[index + 1 ..]) |other| {
                 try pointers.add(s, try s.addressOperand(try s.queryOperand(other)));
             }
             const peer = try pointers.result();
@@ -29318,7 +29325,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             return .{ .function_type = ty };
         }
         const is_type = local == .function_type or local == .function_pointer_type or local == .type_value or local == .error_set or local == .inferred_set or local == .error_union_type or local == .optional_union_type or local == .optional_error_type or local == .nominal_type or local == .enum_type;
-        if (index == singletons and !has_null) type_peer = is_type;
+        if (index == singletons and nulls == 0) type_peer = is_type;
         if (type_peer != is_type) return error.TypeMismatch;
         if (type_peer) continue;
         if (args.len == 1 and local == .packed_words and local.packed_words.ty == .integer) {
@@ -29405,6 +29412,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
         }
     }
     try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
+    const has_null = nulls != 0;
     if (extended) |ty| {
         if (type_peer or optional_peer or enum_peer != null or error_peers.has_void or error_peers.sets.items.len != 0 or payload != null or has_null) return error.TypeMismatch;
         if (ty == .f128_type) try peers.checkFloat(f128) else try peers.checkFloat(f80);

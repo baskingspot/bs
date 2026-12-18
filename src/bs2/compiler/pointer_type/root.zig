@@ -145,6 +145,11 @@ pub const Passing = enum {
 };
 
 pub const Size = std.lang.Type.Pointer.Size;
+
+pub fn nullPeer(size: Size) enum { zero_address, optional } {
+    return if (size == .c) .zero_address else .optional;
+}
+
 pub const Attributes = struct { is_const: bool, is_volatile: bool, allow_zero: bool, alignment: ?std.mem.Alignment = null };
 
 /// File-independent type of an integer slice, many pointer or C pointer.
@@ -229,6 +234,20 @@ test "address peers preserve zero and const independently of order" {
     try testing.expectEqual(Passing.zero_read_only, try Passing.zero_writable.addressPeer(.read_only));
     try testing.expectEqual(Passing.zero_many, try Passing.zero_mutable_many.addressPeer(.many_z));
     try testing.expectError(error.TypeMismatch, Passing.zero_writable.addressPeer(.zero_many));
+}
+
+test "only C pointers absorb null without an optional, even with allowzero" {
+    const MutableC = @Pointer(.c, .{}, u8, null);
+    const ConstC = @Pointer(.c, .{ .@"const" = true }, u8, null);
+    inline for (.{ MutableC, ConstC, [*]allowzero u8, *allowzero u8, []u8 }) |P| {
+        const p: P = undefined;
+        const T = @TypeOf(p, null);
+        try testing.expect(T == @TypeOf(null, p));
+        try testing.expect(switch (nullPeer(@typeInfo(P).pointer.size)) {
+            .zero_address => T == P,
+            .optional => T == ?P,
+        });
+    }
 }
 
 test "C address peers match Zig in both orders" {

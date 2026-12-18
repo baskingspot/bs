@@ -3695,6 +3695,27 @@ test "a C peer keeps const and selects the address from the taken arm" {
     , "start", 42);
 }
 
+test "null peers keep the C pointer type and select a zero address in either order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(flag: bool, p: [*c]const u8) u8 {
+        \\    const absent = null;
+        \\    if (@TypeOf(p, absent) != [*c]const u8 or @TypeOf(absent, p) != [*c]const u8) return 1;
+        \\    const a = if (flag) p else absent;
+        \\    const b = if (flag) absent else p;
+        \\    if (@TypeOf(a) != [*c]const u8 or @TypeOf(b) != [*c]const u8) return 2;
+        \\    if (a == null) return b[0];
+        \\    if (b != null) return 3;
+        \\    return a[0] + 2;
+        \\}
+        \\export fn start() u8 {
+        \\    var x: u8 = 10;
+        \\    return choose(true, &x) + 3 * choose(false, &x);
+        \\}
+    , "start", 42);
+}
+
 test "C pointers reject invalid borrows, null conversions and stack escapes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
