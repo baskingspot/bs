@@ -1720,11 +1720,11 @@ pub fn staticPointer(p: *const Program, decl: Decl) !?StaticPointer {
 
 fn scalarGlobal(p: *const Program, decl: Decl, body: []const Inst.Index, declared: Inst.Ref, operand: Inst.Ref) !Global {
     for (body) |i| switch (p.tag(i)) {
-        .int, .negate => {},
+        .int, .negate, .int_type => {},
         else => return error.UnsupportedExpression,
     };
     return .{
-        .ty = .{ .scalar = try Scalar.fromRef(declared) },
+        .ty = .{ .scalar = if (p.countType(declared)) |int| .{ .integer = int } else try Scalar.fromRef(declared) },
         .indirect = null,
         .operand = operand,
         .owner = null,
@@ -1946,12 +1946,13 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
             }
         }
         if (annotation.len != 2 or annotation[0].toRef() != declared) return error.UnsupportedDeclaration;
+        if (p.countType(declared) != null) return p.scalarGlobal(decl, body[0 .. body.len - 1], declared, operand);
         break :blk declared;
     } else blk: {
         if (operand == .bool_true or operand == .bool_false) return p.scalarGlobal(decl, body[0 .. body.len - 1], .bool_type, operand);
         if (operand.toIndex()) |i| if (p.tag(i) == .as_node and body.len >= 2 and body[body.len - 2] == i) {
             const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
-            if (cast.dest_type.toIndex() != null) return error.UnsupportedDeclaration;
+            if (cast.dest_type.toIndex() != null and p.countType(cast.dest_type) == null) return error.UnsupportedDeclaration;
             return p.scalarGlobal(decl, body[0 .. body.len - 2], cast.dest_type, cast.operand);
         };
         // T{ ... } starts with the type name. recordFields checks the
@@ -6402,12 +6403,10 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             const i = ref.toIndex().?;
             if (try resolver.enumPointer(index, if (generic.captureSlot(p.zir, i)) |slot| .{ .capture = slot } else .{ .named = i })) |elem| break :blk elem;
             if (generic.captureSlot(p.zir, i)) |slot| if (try resolver.capturedRecord(slot)) |r| break :blk .{ .record = r };
-            if (p.tag(i) == .decl_val) {
-                if (try resolver.siblingResult(ref)) |sibling| if (sibling == .record) break :blk .{ .record = sibling.record };
-                if (try p.recordType(i)) |record| break :blk .{ .record = record };
-            }
-            if (index == 0 and passing == .writable and resolver.packedSelf(ref))
+            if (p.tag(i) == .decl_val) if (try resolver.siblingResult(ref)) |sibling| if (sibling == .record) break :blk .{ .record = sibling.record };
+            if (try resolver.packedPointee(ref, index == 0 and passing == .writable))
                 break :blk try resolver.resolve(&sig, index, ref, &passing);
+            if (p.tag(i) == .decl_val) if (try p.recordType(i)) |record| break :blk .{ .record = record };
             break :blk try resolver.fileRecord(ref, .pointer) orelse return error.UnsupportedSignature;
         } else if ((passing.isSlice() and ref.toIndex() == null) or
             (decl.linkage == .normal and passing.isMany() and (ref == .u0_type or ref == .void_type)))

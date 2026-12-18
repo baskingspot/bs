@@ -100,6 +100,12 @@ pub const Initialization = struct {
         while (pieces.next()) |piece| state.written[piece.host / 64] |= piece.hostMask();
     }
 
+    /// Even a conditional assignment can invalidate a previous proof.
+    pub fn forget(state: *Initialization, offset: u16, bits: u16) void {
+        var pieces: Pieces = .init(offset, bits);
+        while (pieces.next()) |piece| state.written[piece.host / 64] &= ~piece.hostMask();
+    }
+
     pub fn contains(state: Initialization, offset: u16, bits: u16) bool {
         var pieces: Pieces = .init(offset, bits);
         while (pieces.next()) |piece| {
@@ -114,13 +120,14 @@ pub const Initialization = struct {
 };
 
 test "overlapping writes prove only the bits written on every path" {
-    const Event = struct { start: u16, end: u16, kind: enum { write, branch, query } };
+    const Event = struct { start: u16, end: u16, kind: enum { write, branch, query, forget } };
     const events = [_]Event{
         .{ .start = 0, .end = 64, .kind = .write },
         .{ .start = 61, .end = 129, .kind = .write },
         .{ .start = 129, .end = 131, .kind = .write },
         .{ .start = 0, .end = 131, .kind = .branch },
         .{ .start = 63, .end = 65, .kind = .query },
+        .{ .start = 62, .end = 66, .kind = .forget },
         .{ .start = 131, .end = 131, .kind = .write },
     };
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -130,8 +137,13 @@ test "overlapping writes prove only the bits written on every path" {
         const state = try Initialization.create(arena.allocator(), try Int.init(.unsigned, 131), 4);
         var known: [131]bool = @splat(false);
         for ([_]Event{ a, b, c }) |event| {
-            state.write(event.start, event.end - event.start, if (event.kind == .branch) 5 else 4, event.kind == .query);
-            if (event.kind == .write) @memset(known[event.start..event.end], true);
+            if (event.kind == .forget) {
+                state.forget(event.start, event.end - event.start);
+                @memset(known[event.start..event.end], false);
+            } else {
+                state.write(event.start, event.end - event.start, if (event.kind == .branch) 5 else 4, event.kind == .query);
+                if (event.kind == .write) @memset(known[event.start..event.end], true);
+            }
             try testing.expectEqual(std.mem.allEqual(bool, &known, false), state.empty());
             for (events) |read| {
                 const expected = std.mem.allEqual(bool, known[read.start..read.end], true);

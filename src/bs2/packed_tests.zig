@@ -8,6 +8,86 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "packed literals read narrow mutable globals at runtime" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var x = @as(u4, 9);
+        \\const P = packed struct { lo: u4, hi: u4 };
+        \\export fn probe() u8 {
+        \\    const a = P{ .hi = x, .lo = 3 };
+        \\    x = 5;
+        \\    const b = P{ .lo = x, .hi = a.hi };
+        \\    return @bitCast(b);
+        \\}
+    , "probe", 0x95);
+}
+
+test "a packed root literal initializes an independent mutable copy" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = packed struct { a: u3, b: u3, c: u2 };
+        \\const original = P{ .c = 3, .b = 2, .a = 1 };
+        \\fn middle(p: *const P) u3 { return p.b; }
+        \\export fn probe() u8 {
+        \\    var copy = original;
+        \\    if (middle(&copy) != 2) return 0;
+        \\    copy.b += 1;
+        \\    return @bitCast(copy);
+        \\}
+    , "probe", 0xd9);
+}
+
+test "a zero-bit packed field is known without capturing runtime storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(ok: bool) void { if (!ok) unreachable; }
+        \\export fn probe() u8 {
+        \\    const P = packed struct { empty: u0 };
+        \\    var p = P{ .empty = 0 };
+        \\    _ = &p;
+        \\    comptime check(p.empty == 0);
+        \\    return 42;
+        \\}
+    , "probe", 42);
+}
+
+test "packed assignment invalidates only the omitted undefined fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const P = packed struct { lo: u3, gap: u2 = undefined, hi: u3 };
+        \\fn read(p: *const P) u8 { return p.gap; }
+        \\export fn probe() u8 {
+        \\    var p: P = undefined;
+        \\    p.gap = 3;
+        \\    p = P{ .hi = 6, .lo = 2 };
+    ;
+    try tests.checkSource(&s, prefix ++ "if (p.hi != 6) return 0; return p.lo; }", "probe", 2);
+    try testing.expectError(error.Uninitialized, s.begin(prefix ++ "return p.gap; }", "probe"));
+    try testing.expectError(error.Uninitialized, s.begin(prefix ++ "return read(&p); }", "probe"));
+    try testing.expectError(error.Uninitialized, s.begin(prefix ++ "return @bitCast(p); }", "probe"));
+    try tests.checkSource(&s, prefix ++ "p.gap = 1; return @bitCast(p); }", "probe", 0xca);
+}
+
+test "dereferencing a packed byte view snapshots the copied bits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const P = packed struct { lo: u4, hi: u12 };
+        \\export fn probe() u16 {
+        \\    var raw: u16 = 0xcafe;
+        \\    var bytes: [2]u8 align(2) = undefined;
+        \\    @memcpy(bytes[0..2], @as([*]u8, @ptrCast(&raw)));
+        \\    const p = @as(*P, @ptrCast(&bytes)).*;
+        \\    bytes[1] = 0;
+        \\    return p.hi;
+        \\}
+    , "probe", 0xcaf);
+}
+
 test "generic packed peers keep their declaration and reflected fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
