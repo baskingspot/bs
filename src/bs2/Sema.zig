@@ -102,6 +102,7 @@ caller: Files.Decl,
 queries: std.ArrayList(Binding),
 query_depth: u32,
 inline_depth: u8,
+inline_line: ?u32 = null,
 inline_result: ?ir.Ref,
 early_returns: std.ArrayList(struct { split: ir.Ref, yes: ir.Ref }),
 namespaces: std.ArrayList(namespace.Namespace),
@@ -1833,7 +1834,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         const width = s.values.items[current.*].width;
         current.* = try s.add(.{ .width = width, .kind = .{ .loop_param = undefined } });
     }
-    try s.blocks.append(s.arena, .{ .end = end, .exit = .{ .enter = .carry(header, initial, len) } });
+    try s.blocks.append(s.arena, .{ .line = s.debugLine(), .end = end, .exit = .{ .enter = .carry(header, initial, len) } });
     const edge = if (limit) |n| try s.compare(.lt, index, n, usize_type) else if (has_break) guard: {
         const zero = try s.coerce(.{ .literal = 0 }, byte);
         const live = try s.compare(.neq, active, zero, byte);
@@ -1915,7 +1916,7 @@ fn repeatLoop(s: *Sema, header: ir.Ref, carried: []const *ir.Ref, step: []const 
     const back = std.math.cast(ir.Ref, s.blocks.items.len) orelse return error.FunctionTooLarge;
     for (carried) |current| try s.arguments.append(s.arena, current.*);
     const body_end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
-    try s.blocks.append(s.arena, .{ .end = body_end, .exit = .{ .repeat = .{ .target = header, .start = next, .len = @intCast(carried.len), .exits = exits } } });
+    try s.blocks.append(s.arena, .{ .line = s.debugLine(), .end = body_end, .exit = .{ .repeat = .{ .target = header, .start = next, .len = @intCast(carried.len), .exits = exits } } });
     return back;
 }
 
@@ -1925,12 +1926,12 @@ fn endReturn(s: *Sema, result: ir.Ref) !void {
         return;
     }
     const end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
-    try s.blocks.append(s.arena, .{ .end = end, .exit = .{ .ret = result } });
+    try s.blocks.append(s.arena, .{ .line = s.debugLine(), .end = end, .exit = .{ .ret = result } });
 }
 
 fn endTrap(s: *Sema) !void {
     const end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
-    try s.blocks.append(s.arena, .{ .end = end, .exit = .trap });
+    try s.blocks.append(s.arena, .{ .line = s.debugLine(), .end = end, .exit = .trap });
 }
 
 fn finish(s: *Sema, width: ir.Width) !ir.Function {
@@ -2050,6 +2051,7 @@ fn lowerStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const I
     if (try s.statementsBeforeReturn(statements[0 .. statements.len - @intFromBool(explicit)], body, result, depth)) return true;
     if (explicit) {
         if (body.len == 0) return error.UnsupportedTest;
+        s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(tail.?))).?;
         const last = body[body.len - 1];
         if (p.tree.nodeTag(tail.?) == .unreachable_literal) {
             if (p.tag(last) != .@"unreachable") return error.UnsupportedTest;
@@ -2341,13 +2343,19 @@ fn compare(s: *Sema, op: std.math.CompareOperator, left: ir.Ref, right: ir.Ref, 
     if (l == .constant and r == .constant) return .{ .known = std.math.compare(decode(ty, l.constant), op, decode(ty, r.constant)) };
     const end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
     const first = std.math.cast(ir.Ref, s.blocks.items.len + 1) orelse return error.FunctionTooLarge;
-    try s.blocks.append(s.arena, .{ .end = end, .exit = .{ .branch = .{ .op = op, .signed = ty.signedness() == .signed, .lhs = left, .rhs = right, .yes = first, .no = undefined } } });
+    try s.blocks.append(s.arena, .{ .line = s.debugLine(), .end = end, .exit = .{ .branch = .{ .op = op, .signed = ty.signedness() == .signed, .lhs = left, .rhs = right, .yes = first, .no = undefined } } });
     return .{ .runtime = first - 1 };
+}
+
+fn debugLine(s: *const Sema) ?u32 {
+    if (s.evaluation.depth != 0) return null;
+    return s.inline_line orelse (s.location.line - 1 - s.caller.decl.src_line);
 }
 
 fn add(s: *Sema, value: ir.Value) !ir.Ref {
     const ref = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
     try s.values.append(s.arena, value);
+    s.values.items[ref].line = s.debugLine();
     return ref;
 }
 
@@ -2446,7 +2454,7 @@ fn intCast(s: *Sema, input: Operand, to: Int, checked: bool) !ir.Ref {
 fn endArm(s: *Sema, value: ir.Ref) !ir.Ref {
     const index = std.math.cast(ir.Ref, s.blocks.items.len) orelse return error.FunctionTooLarge;
     const end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
-    try s.blocks.append(s.arena, .{ .end = end, .exit = .{ .jump = .{ .value = value, .target = undefined } } });
+    try s.blocks.append(s.arena, .{ .line = s.debugLine(), .end = end, .exit = .{ .jump = .{ .value = value, .target = undefined } } });
     return index;
 }
 
@@ -2816,6 +2824,8 @@ fn resumeOutput(s: *Sema, from: *const Sema) void {
 fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *const Program.Signature, inputs: []const ir.Ref, literal: bool) !CallResult {
     var child = init(s.arena, s.symbols, s.files, decl, s.evaluation);
     child.inline_depth = s.inline_depth + 1;
+    // An expanded body belongs to the caller's atom, even across files.
+    child.inline_line = s.debugLine();
     child.resumeOutput(s);
     defer s.resumeOutput(&child);
     const p = &decl.file.program;

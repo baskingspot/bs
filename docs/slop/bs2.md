@@ -10,7 +10,7 @@ Design for the `bs2` branch. Run `zig build test-bs2 --summary all` for the firs
 
 `-fno-emit-bin` checks executables, objects, static libraries and tests without generating or linking them. The driver still reports semantic errors. Maker receives a digest for a successful check, even though there is no output file.
 
-Executable and object output share a DWARF 4 writer, with one line row per function. Object files relocate the compilation unit's section offsets, low and high addresses, and the start of the line program. After linking a C caller with a two-file Zig object, `addr2line` resolved both the exported function and its file-local helper to their original source lines.
+Executable and object output share a DWARF 4 writer. The prologue names the declaration. Sema marks definitions and block exits with declaration-relative lines, so moving an unchanged function reuses its code and rows. The x86 emitter records line changes only when it emits instructions. Expanded inline bodies use the caller's line. Object files relocate the compilation unit's section offsets, low and high addresses, and the start of the line program.
 
 `build-exe` and `run` accept explicit `.o` and `.a` paths. An `extern fn` supplies a signature without creating a codegen job. Every link sees the current object bytes, even when the Zig sources are unchanged. A six-argument call and a call through another C function returned 167 with direct objects, a two-member archive and the system linker. Global functions can refer to read-only data, writable data and BSS across objects and archive members. The static linker resolves PC32 displacements and replaces supported GOT loads with direct addresses. A mixed Zig and C image with 1 MiB of zero-filled data took 9,281 bytes on disk.
 

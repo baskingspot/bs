@@ -635,7 +635,71 @@ test "source locations include the declaration offset only on the first line" {
     try testing.expectEqual(4, s.diagnostic.?.location.column);
     const image = try s.compile(prefix ++ header ++ "\n\n   12; }", "b");
     defer gpa.free(image);
-    try testing.expectEqual(4, s.committed.?.units.get("b").?.line);
+    const unit = s.committed.?.units.get("b").?;
+    try testing.expectEqual(2, unit.line);
+    try testing.expectEqual(4, unit.line + unit.rows[0].line_delta);
+}
+
+test "executable and object rows follow call instructions through line-only edits" {
+    const head = "export fn main() u8 {\n    ping();\n";
+    const tail = "    pong();\n    return 7;\n}\nfn ping() void {}\nfn pong() void {}";
+    const edits = [_]struct { src: [:0]const u8, reused: usize, lines: [4]i64 }{
+        .{ .src = head ++ tail, .reused = 0, .lines = .{ 1, 2, 3, 4 } },
+        .{ .src = "\n\n" ++ head ++ tail, .reused = 3, .lines = .{ 3, 4, 5, 6 } },
+        .{ .src = head ++ "\n" ++ tail, .reused = 2, .lines = .{ 1, 2, 4, 5 } },
+    };
+    for ([_]?[]const u8{ "main", null }) |entry| {
+        var s = Session.init(gpa);
+        defer s.deinit();
+        for (edits) |edit| {
+            _ = try s.request("root.zig", entry);
+            try testing.expectEqual(null, try s.supply(edit.src));
+            try s.generate();
+            const image = try s.finish();
+            defer gpa.free(image);
+            try testing.expectEqual(edit.reused, s.committed.?.reused);
+            try checkLines(image, edit.lines);
+        }
+    }
+}
+
+// Decode the writer's DWARF 4 subset independently of IR and relocation offsets.
+// The unrelocated object's address base is zero, just like its .text address.
+fn checkLines(image: []const u8, expected: [4]i64) !void {
+    const Elf = std.elf.Elf64;
+    const h = std.mem.bytesAsValue(Elf.Ehdr, image[0..@sizeOf(Elf.Ehdr)]);
+    const sh = std.mem.bytesAsSlice(Elf.Shdr, image[h.shoff..][0 .. @as(usize, h.shnum) * h.shentsize]);
+    const strings = image[sh[h.shstrndx].offset..];
+    var main: ?u64 = null;
+    var lines: ?[]const u8 = null;
+    for (sh) |section| {
+        const name = std.mem.sliceTo(strings[section.name..], 0);
+        if (std.mem.eql(u8, name, ".debug_line")) lines = image[section.offset..][0..section.size];
+        if (!std.mem.eql(u8, name, ".text")) continue;
+        const text = image[section.offset..][0..section.size];
+        const start = std.mem.find(u8, text, "\x55\x48\x89\xe5\xe8") orelse return error.MissingCall;
+        try testing.expectEqual(0xe8, text[start + 9]);
+        try testing.expectEqualSlices(u8, "\xb0\x07", text[start + 14 ..][0..2]);
+        main = section.addr + start;
+    }
+    var r = Io.Reader.fixed(lines.?);
+    r.toss(6);
+    const header = try r.takeInt(u32, .little);
+    r.toss(header);
+    try testing.expectEqualSlices(u8, "\x00\x09\x02", try r.take(3));
+    var pc = try r.takeInt(u64, .little);
+    var line: i64 = 1;
+    var actual: [4]i64 = @splat(0);
+    while (true) switch (try r.takeByte()) {
+        0 => break,
+        1 => for ([_]usize{ 0, 4, 9, 14 }, &actual) |offset, *at| {
+            if (pc <= main.? + offset) at.* = line;
+        },
+        2 => pc += try r.takeLeb128(u64),
+        3 => line += try r.takeLeb128(i64),
+        else => return error.UnexpectedOpcode,
+    };
+    try testing.expectEqualSlices(i64, &expected, &actual);
 }
 
 test "discard evaluates non-void calls and checks arithmetic on mutable locals" {

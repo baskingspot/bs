@@ -68,7 +68,7 @@ const Unit = struct {
     scalars: []const Sema.ScalarRead,
     imports: []const Sema.ImportRead,
     line: u32,
-    decl_line: u32,
+    rows: []const Atom.Row,
     bindings: []const Sema.Dependency,
     relocations: []Rel32,
     evaluated: bool,
@@ -277,11 +277,8 @@ const Snapshot = struct {
             var sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
             const reuse = old != null and std.mem.eql(u8, old.?.file, file.path) and old.?.valid(p, source) and try sema.replay(old.?.bindings, old.?.scalars, old.?.imports);
             var state: Scheduler.State = undefined;
-            var line: u32 = undefined;
             if (reuse) {
                 state = .{ .done = try a.dupe(u8, old.?.state.done) };
-                // Lines are metadata, not part of the machine code.
-                line = decl.src_line + (old.?.line - old.?.decl_line);
                 s.reused += 1;
             } else {
                 sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
@@ -302,7 +299,6 @@ const Snapshot = struct {
                 const input = try s.pending.allocator().create(ir.Function);
                 input.* = try copyInput(s.pending.allocator(), lowered);
                 state = .{ .ready = input };
-                line = sema.location.line;
             }
             try queue.follow(s, &sema, &targets);
             // Replay keeps the query-only dependencies after the relocations.
@@ -373,8 +369,8 @@ const Snapshot = struct {
             try s.units.put(a, key, .{
                 .file = file.path,
                 .source = source,
-                .line = line,
-                .decl_line = decl.src_line,
+                .line = decl.src_line + 1,
+                .rows = if (reuse) try a.dupe(Atom.Row, old.?.rows) else &.{},
                 .reads = reads,
                 .scalars = scalars,
                 .imports = imports,
@@ -608,7 +604,9 @@ pub fn accept(s: *Session, result: Completion) !bool {
     if (!s.jobs.accept(units, result.ticket, result.code.bytes)) return false;
     errdefer s.cancel();
     const unit = &units[result.ticket.index];
-    unit.state.done = try s.state.building.arena.allocator().dupe(u8, result.code.bytes);
+    const arena = s.state.building.arena.allocator();
+    unit.state.done = try arena.dupe(u8, result.code.bytes);
+    unit.rows = try arena.dupe(Atom.Row, result.code.rows);
     for (unit.relocations, result.code.rel32) |*r, offset| r.offset = offset;
     return true;
 }
@@ -661,6 +659,7 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
             .file = u.file,
             .calls = u.relocations,
             .line = u.line,
+            .rows = u.rows,
             .code = u.state.done,
         };
     }

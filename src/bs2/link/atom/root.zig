@@ -76,15 +76,24 @@ fn validName(name: []const u8) bool {
 }
 
 pub const Atom = struct {
+    pub const Row = struct { offset: usize, line_delta: u32 };
+
     name: []const u8,
     code: []const u8,
     /// Calls and RIP-relative data references in displacement order.
     calls: []const Rel32,
     file: []const u8,
     line: u32,
+    /// Changes after the entry row, relative to the atom's start and line.
+    rows: ?[]const Row = null,
 
     pub fn validate(a: Atom) !void {
         if (a.line == 0 or a.code.len == 0 or !validName(a.name)) return error.InvalidAtom;
+        var prev: usize = 0;
+        for (a.rows orelse &.{}) |row| {
+            if (row.offset <= prev or row.offset >= a.code.len or row.line_delta > std.math.maxInt(u32) - a.line) return error.InvalidAtom;
+            prev = row.offset;
+        }
         var end: usize = 0;
         for (a.calls) |call| {
             if (call.kind == .call and (call.target_offset != 0 or call.trailing != 0)) return error.InvalidCall;
@@ -94,6 +103,19 @@ pub const Atom = struct {
         }
     }
 };
+
+test "line rows stay inside the code and representable source lines" {
+    var rows = [_]Atom.Row{ .{ .offset = 1, .line_delta = 1 }, .{ .offset = 2, .line_delta = 0 } };
+    const a: Atom = .{ .name = "f", .code = "abc", .calls = &.{}, .file = "a.zig", .line = std.math.maxInt(u32) - 1, .rows = &rows };
+    try a.validate();
+    rows[1].line_delta = 2;
+    try testing.expectError(error.InvalidAtom, a.validate());
+    rows[1].line_delta = 0;
+    for ([_]usize{ 0, 1, 3 }) |bad| {
+        rows[1].offset = bad;
+        try testing.expectError(error.InvalidAtom, a.validate());
+    }
+}
 
 test "ordered displacement fields fit without overlap" {
     const offsets = [_]usize{ 0, 1, 3, 4, 5, 6, 7, 8, std.math.maxInt(usize) };

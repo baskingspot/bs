@@ -1,4 +1,4 @@
-//! DWARF 4 for contiguous text, one row per atom. File names stay borrowed.
+//! DWARF 4 for contiguous text. File names and line rows stay borrowed.
 
 const std = @import("std");
 const Io = std.Io;
@@ -107,14 +107,25 @@ fn writeLines(w: *Writer, atoms: []const Atom, files: *const Files, header_size:
             try w.writeLeb128(next);
             file = next;
         }
-        try w.writeByte(3); // advance_line
-        try w.writeLeb128(@as(i64, atom.line) - line);
-        line = atom.line;
-        try w.writeByte(1); // copy
+        try writeRow(w, &line, atom.line);
+        var offset: usize = 0;
+        for (atom.rows orelse &.{}) |row| {
+            try w.writeByte(2); // advance_pc
+            try w.writeLeb128(row.offset - offset);
+            offset = row.offset;
+            try writeRow(w, &line, atom.line + row.line_delta);
+        }
         try w.writeByte(2); // advance_pc
-        try w.writeLeb128(atom.code.len);
+        try w.writeLeb128(atom.code.len - offset);
     }
     try w.writeAll("\x00\x01\x01"); // end_sequence
+}
+
+fn writeRow(w: *Writer, line: *i64, next: i64) !void {
+    try w.writeByte(3); // advance_line
+    try w.writeLeb128(next - line.*);
+    line.* = next;
+    try w.writeByte(1); // copy
 }
 
 test "line rows switch files, move backwards and end at the text boundary" {

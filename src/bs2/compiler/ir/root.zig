@@ -204,6 +204,8 @@ pub const max_loop_values = 16;
 
 /// A definition's index in Function.values is its Ref. All uses point back.
 pub const Value = struct {
+    /// Relative to the declaration. Synthetic values inherit the last row.
+    line: ?u32 = null,
     width: Width,
     kind: union(enum) {
         parameter: u8,
@@ -266,6 +268,8 @@ pub const LoopTransfer = struct {
 pub const Block = struct {
     const Transfer = struct { target: Ref, value: Ref, sign_extend: bool = false };
 
+    /// Source line of the exit, relative to the function declaration.
+    line: ?u32 = null,
     end: Ref,
     exit: union(enum) {
         ret: Ref,

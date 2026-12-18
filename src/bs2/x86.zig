@@ -2,6 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
 
+const Row = @import("atom").Atom.Row;
 const ir = @import("ir");
 const x86 = @import("x86_64");
 
@@ -9,6 +10,7 @@ const register_args = 6;
 
 pub const Code = struct {
     bytes: []const u8,
+    rows: []const Row,
     /// Displacements of calls and RIP-relative data references in definition order.
     rel32: []const usize,
 };
@@ -148,6 +150,13 @@ const Emitter = struct {
     arena: Allocator,
     frame: Frame,
     bytes: std.ArrayList(u8) = .empty,
+    rows: std.ArrayList(Row) = .empty,
+
+    fn record(e: *Emitter, offset: usize, line: u32) !void {
+        if (offset == e.bytes.items.len) return;
+        const previous = if (e.rows.getLastOrNull()) |row| row.line_delta else 0;
+        if (line != previous) try e.rows.append(e.arena, .{ .offset = offset, .line_delta = line });
+    }
 
     fn put(e: *Emitter, inst: x86.Instruction) !void {
         try e.bytes.ensureUnusedCapacity(e.arena, 15);
@@ -607,6 +616,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
             patches[index] = here;
         } else if (index != 0) try e.bind(patches[index], here);
         for (input.values[start..block.end], start..) |v, i| {
+            const offset_before = e.bytes.items.len;
             const slot = e.frame.slots[i];
             switch (v.kind) {
                 .parameter, .constant => continue,
@@ -736,8 +746,10 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 },
             }
             if (slot != 0) try e.store(i);
+            if (v.line) |line| try e.record(offset_before, line);
         }
         start = block.end;
+        const exit_offset = e.bytes.items.len;
         switch (block.exit) {
             .trap => try e.put(.ud2),
             .branch => |b| try e.branch(b, index + 1, patches),
@@ -760,8 +772,9 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 try e.put(.ret);
             },
         }
+        if (block.line) |line| try e.record(exit_offset, line);
     }
-    return .{ .bytes = e.bytes.items, .rel32 = rel32 };
+    return .{ .bytes = e.bytes.items, .rows = e.rows.items, .rel32 = rel32 };
 }
 
 test "Debug Zig calls through a SysV wrapper into Debug Zig with three stack arguments" {
