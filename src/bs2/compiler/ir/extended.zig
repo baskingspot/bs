@@ -1,9 +1,13 @@
+const std = @import("std");
+
 /// The operations supported by both the scalar and two-word float ABIs.
 pub const Op = enum {
     add,
     sub,
     mul,
     div,
+    rem,
+    mod,
 
     pub fn apply(op: Op, a: anytype, b: @TypeOf(a)) @TypeOf(a) {
         return switch (op) {
@@ -11,6 +15,12 @@ pub const Op = enum {
             .sub => a - b,
             .mul => a * b,
             .div => a / b,
+            .rem => @rem(a, b),
+            .mod => blk: {
+                // Zig's x86 backend adjusts a nonzero remainder once, preserving -0.
+                const r = @rem(a, b);
+                break :blk if (r != 0 and std.math.signbit(r) != std.math.signbit(b)) r + b else r;
+            },
         };
     }
 

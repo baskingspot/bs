@@ -83,6 +83,36 @@ test "scalar float division rounds at operand width and reduces before adjusting
     );
 }
 
+test "extended division distinguishes folded modulo from runtime signs and signed zero" {
+    const source =
+        \\fn check(comptime T: type, x: T, y: T, z: T) bool {
+        \\    const U = @Int(.unsigned, @bitSizeOf(T));
+        \\    if (@mod(@as(T, 5), -3) != 2 or @mod(x, -y) != -1) return false;
+        \\    if (@rem(-x, y) != -2 or @mod(-x, y) != 1) return false;
+        \\    if (@divTrunc(-x, y) != -1 or @divFloor(-x, y) != -2) return false;
+        \\    if (@as(U, @bitCast(@mod(@as(T, -6), 3))) != 0) return false;
+        \\    if (@as(U, @bitCast(@mod(-y, y))) != @as(U, @bitCast(z))) return false;
+        \\    const n = @rem(x, z);
+        \\    const m = @mod(x, z);
+        \\    return n != n and m != m and @divFloor(x, z) < -x and @divTrunc(x, z) < -x;
+        \\}
+        \\export fn main() u8 {
+        \\    if (!check(f80, 5, 3, -0.0)) return 1;
+        \\    if (!check(f128, 5, 3, -0.0)) return 2;
+        \\    return 42;
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(source, "main");
+    var cells: [512]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [2048]u64 = undefined;
+    const graph = try tests.prepareGraph(&s, "main", &mem);
+    try testing.expectEqual(42, try graph.execute(&.{}, &frames, &scratch, .{ .blocks = 128 }, &mem));
+}
+
 test "float division rejects ambiguous percent and inexact constant quotients" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

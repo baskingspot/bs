@@ -12479,17 +12479,11 @@ fn binaryValue(s: *Sema, i: Inst.Index, tag: Inst.Tag, lhs: Local, rhs: Local) a
         if (lhs == .extended_pair or rhs == .extended_pair or s.runtimeInteger(lhs) != null or s.runtimeInteger(rhs) != null) {
             const a = try s.extendedOperand(target, lhs);
             const b = try s.extendedOperand(target, rhs);
-            const operation: ir.ExtendedBinary = .{
-                .args = .{ a.lo, a.hi, b.lo, b.hi },
-                .quad = target == .f128_type,
-                .op = switch (float_op) {
-                    inline .add, .sub, .mul, .div => |t| @field(ir.ExtendedOp, @tagName(t)),
-                    else => return error.UnsupportedExpression,
-                },
-            };
-            try s.bindMath(operation.libcall());
-            const lo = try s.add(.{ .width = .qword, .kind = .{ .extended_binary = operation } });
-            return pairLocal(target, a.ty, lo, try s.add(.{ .width = .qword, .kind = .pair_high }));
+            if (float_op == .mod_rem) return error.UnsupportedSignedDivision;
+            if (float_op == .div_exact) return error.UnsupportedExpression;
+            const bits = try s.extendedBinary(float_op.binary().extended(), a, b);
+            const result = pairLocal(target, bits.ty, bits.lo, bits.hi);
+            return if (float_op.rounding()) |round| s.extendedUnary(round, result) else result;
         }
         const a = try s.extendedCast(target, lhs, false);
         const b = try s.extendedCast(target, rhs, false);

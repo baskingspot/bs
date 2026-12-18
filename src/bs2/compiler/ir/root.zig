@@ -143,15 +143,14 @@ pub const FloatOp = enum {
         if (op != .rem and op != .mod) return null;
         return if (width == .qword) "fmod" else "fmodf";
     }
-};
 
-// Zig 0.17.1's constant folder reduces twice for negative dividends.
-// Its x86 backend instead adds the divisor once for opposite nonzero signs.
-fn floatMod(a: anytype, b: @TypeOf(a), folded: bool) @TypeOf(a) {
-    const r = @rem(a, b);
-    if (folded) return if (a < 0) @rem(r + b, b) else r;
-    return if (r != 0 and std.math.signbit(r) != std.math.signbit(b)) r + b else r;
-}
+    pub fn extended(op: FloatOp) ExtendedOp {
+        return switch (op) {
+            .min, .max => unreachable, // Extrema compare before coercing the winner.
+            inline else => |t| @field(ExtendedOp, @tagName(t)),
+        };
+    }
+};
 
 /// A rounded division first produces a quotient at the operand width.
 /// Folding and runtime lowering must apply the same second operation.
@@ -209,12 +208,12 @@ pub const FloatArithmetic = enum {
 };
 
 fn floatArithmetic(op: FloatOp, a: anytype, b: @TypeOf(a), folded: bool) @TypeOf(a) {
-    return switch (op) {
-        inline .add, .sub, .mul, .div => |t| @field(ExtendedOp, @tagName(t)).apply(a, b),
-        .rem => @rem(a, b),
-        .mod => floatMod(a, b, folded),
-        .min, .max => unreachable, // Extrema compare before coercing the winner.
-    };
+    // Zig 0.17.1's constant folder reduces twice for negative dividends.
+    if (folded and op == .mod) {
+        const r = @rem(a, b);
+        return if (a < 0) @rem(r + b, b) else r;
+    }
+    return op.extended().apply(a, b);
 }
 
 pub const ExtendedBinary = struct {
