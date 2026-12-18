@@ -1,4 +1,4 @@
-//! Scalar enums with nonempty declarations and backing integers up to 64 bits.
+//! Enum tag assignment is independent of the runtime register width.
 //! The caller keeps the assigned values in declaration order alongside names.
 
 const std = @import("std");
@@ -6,11 +6,12 @@ const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
 const Int = @import("types").Int;
+const Literal = Int.Literal;
 
 pub const Assignment = struct {
     tag: Int,
     inferred: bool,
-    next: i128,
+    next: ?Literal,
 
     pub fn init(backing: ?Int, count: u32) Assignment {
         return .{
@@ -21,20 +22,20 @@ pub const Assignment = struct {
     }
 
     /// Zig coerces all explicit values before diagnosing any implicit overflow
-    /// or collision. Even one past maxInt(u64) can be replaced by a new literal.
-    pub fn assign(a: *Assignment, explicit: ?i128) error{OutOfRange}!i128 {
+    /// or collision. Even one past maxInt(u128) can be replaced by a new literal.
+    pub fn assign(a: *Assignment, explicit: ?Literal) error{ OutOfRange, UnsupportedEnum }!Literal {
         if (explicit) |n| if (!a.tag.fits(n)) return error.OutOfRange;
-        const n = explicit orelse a.next;
-        a.next = n + 1;
+        const n = explicit orelse a.next orelse return error.UnsupportedEnum;
+        a.next = std.math.add(Literal, n, 1) catch null;
         return n;
     }
 
     pub const Problem = union(enum) { overflow: usize, duplicate: usize, no_holes };
 
-    pub fn finish(a: Assignment, scratch: Allocator, values: []const i128, nonexhaustive: bool) !?Problem {
+    pub fn finish(a: Assignment, scratch: Allocator, values: []const Literal, nonexhaustive: bool) !?Problem {
         // AstGen requires a backing type for both explicit tags and `_`.
         if (a.inferred) return null;
-        var used: std.AutoHashMapUnmanaged(i128, void) = .empty;
+        var used: std.AutoHashMapUnmanaged(Literal, void) = .empty;
         defer used.deinit(scratch);
         try used.ensureTotalCapacity(scratch, @intCast(values.len));
         for (values, 0..) |n, i| {
@@ -47,30 +48,48 @@ pub const Assignment = struct {
 };
 
 fn full(tag: Int, count: usize) bool {
-    return count == @as(u128, 1) << @intCast(tag.bits());
+    return tag.bits() < @bitSizeOf(usize) and count == @as(usize, 1) << @intCast(tag.bits());
 }
 
 pub const Check = union(enum) {
     accept,
     reject,
     interval: struct { first: i128, last: i128 },
-    sparse: []const i128,
+    sparse: []const Literal,
 };
 
 /// Check a backing integer already coerced to tag. For an unknown operand,
 /// sparse borrows the validated values for as long as the caller needs them.
-pub fn validity(tag: Int, values: []const i128, nonexhaustive: bool, known: ?Int.Literal) Check {
+pub fn validity(tag: Int, values: []const Literal, nonexhaustive: bool, known: ?Literal) Check {
     if (nonexhaustive or full(tag, values.len)) return .accept;
-    if (known) |n| return if (std.mem.findScalar(i128, values, @intCast(n)) != null) .accept else .reject;
-    const lo = std.mem.min(i128, values);
-    const hi = std.mem.max(i128, values);
+    if (known) |n| return if (std.mem.findScalar(Literal, values, n) != null) .accept else .reject;
+    if (tag.bits() > 64) return .{ .sparse = values };
+    const lo: i128 = @intCast(std.mem.min(Literal, values));
+    const hi: i128 = @intCast(std.mem.max(Literal, values));
     // Distinct values fill their interval iff its length matches their count.
     if (hi - lo + 1 == values.len) return .{ .interval = .{ .first = lo, .last = hi } };
     return .{ .sparse = values };
 }
 
+test "wide tag boundaries agree with native integers, including a reset after the maximum" {
+    inline for (.{ i33, u33, i65, u65, i95, u95, i127, u127, i128, u128 }) |T| {
+        const int = @typeInfo(T).int;
+        const tag = try Int.init(int.signedness, int.bits);
+        const min = std.math.minInt(T);
+        const max = std.math.maxInt(T);
+        var a: Assignment = .init(tag, 3);
+        try testing.expectError(error.OutOfRange, a.assign(min - 1));
+        try testing.expectError(error.OutOfRange, a.assign(max + 1));
+        const values = [_]Literal{ try a.assign(max), try a.assign(min), try a.assign(null) };
+        try testing.expectEqualSlices(Literal, &.{ max, min, min + 1 }, &values);
+        try testing.expectEqual(null, try a.finish(testing.allocator, &values, true));
+        const overflow = [_]Literal{ try a.assign(max), try a.assign(null) };
+        try testing.expectEqualDeep(@as(?Assignment.Problem, .{ .overflow = 1 }), try a.finish(testing.allocator, &overflow, false));
+    }
+}
+
 test "inferred tags use the smallest unsigned type and need no scratch" {
-    var values: [9]i128 = undefined;
+    var values: [9]Literal = undefined;
     for ([_]u16{ 0, 1, 2, 2, 3, 3, 3, 3, 4 }, 1..) |bits, count| {
         var a: Assignment = .init(null, @intCast(count));
         try testing.expectEqual(.unsigned, a.tag.signedness());
@@ -88,7 +107,7 @@ test "one to three fields over small backing types and adjacent outliers" {
         const tag = try Int.init(@typeInfo(T).int.signedness, @bitSizeOf(T));
         const lo = std.math.minInt(T);
         const hi = std.math.maxInt(T);
-        var options: [hi - lo + 4]?i128 = undefined;
+        var options: [hi - lo + 4]?Literal = undefined;
         options[0] = null;
         for (options[1..], 0..) |*value, i| value.* = lo - 1 + @as(i128, i);
         for (options) |x| {
@@ -107,9 +126,9 @@ test "one to three fields over small backing types and adjacent outliers" {
     }
 }
 
-fn checkFields(tag: Int, lo: i128, hi: i128, fields: []const ?i128, expected: []const i128) !void {
+fn checkFields(tag: Int, lo: i128, hi: i128, fields: []const ?Literal, expected: []const Literal) !void {
     var a: Assignment = .init(tag, @intCast(fields.len));
-    var storage: [3]i128 = undefined;
+    var storage: [3]Literal = undefined;
     const values = storage[0..fields.len];
     for (fields, expected, values) |field, n, *value| {
         if (field != null and (n < lo or n > hi)) return testing.expectError(error.OutOfRange, a.assign(field));
@@ -148,7 +167,7 @@ fn checkFields(tag: Int, lo: i128, hi: i128, fields: []const ?i128, expected: []
                 .accept => true,
                 .reject => unreachable,
                 .interval => |r| n >= r.first and n <= r.last,
-                .sparse => |tags| std.mem.findScalar(i128, tags, n) != null,
+                .sparse => |tags| std.mem.findScalar(Literal, tags, n) != null,
             };
             try testing.expectEqual(open or present, allowed);
         }

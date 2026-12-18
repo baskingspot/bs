@@ -170,7 +170,7 @@ fn selectNamed(zir: Zir, block: Zir.UnwrappedSwitchBlock, members: anytype, seen
             } else {
                 if (members.values()[index] != key) continue;
                 if (info.has_tag_capture) return error.UnsupportedExpression;
-                if (info.capture != .none and (@TypeOf(key) != std.lang.TypeId or (key != .int and key != .vector and key != .float and key != .pointer and key != .@"struct") or
+                if (info.capture != .none and (@TypeOf(key) != std.lang.TypeId or (key != .int and key != .vector and key != .float and key != .pointer and key != .@"struct" and key != .@"enum") or
                     info.capture != .by_val or c.item_infos.len != 1)) return error.UnsupportedExpression;
             }
             selected = .{ .index = c.index, .body = zir.bodySlice(offset, info.body_len), .capture = info.capture, .capture_items = c.item_infos };
@@ -388,7 +388,7 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
                 for (ranges[0..start]) |item| {
                     if (item.first == value) break;
                 } else {
-                    ranges[used] = .{ .first = value, .last = value };
+                    ranges[used] = .{ .first = @intCast(value), .last = @intCast(value) };
                     used += 1;
                 }
             }

@@ -42,6 +42,7 @@ const Number = @import("wide_literal").Number;
 
 const Comptime = @import("Comptime.zig");
 const constant_data = @import("constant_data.zig");
+const Enum = @import("Enum.zig");
 const Files = @import("Files.zig");
 const LoopWrites = @import("LoopWrites.zig");
 const pointer = @import("pointer.zig");
@@ -299,30 +300,6 @@ const Operand = union(enum) {
         return .{ .value = .{ .ty = ty, .ref = ref } };
     }
 };
-// Aliases share one declaration for the lifetime of this lowering.
-pub const Enum = struct {
-    const Key = struct { file: *const Files.File, index: Inst.Index };
-
-    key: Key,
-    name: ?[]const u8,
-    tag: Int,
-    nonexhaustive: bool,
-    fields: std.array_hash_map.String(i128),
-
-    fn scope(e: *const Enum, files: *const Files) !CallScope {
-        return .{ .file_namespace = .{
-            .file = files.by_path.getIndex(e.key.file.path).?,
-            .container = e.key.index,
-            .name = e.name orelse return error.UnsupportedEnum,
-        } };
-    }
-
-    // Layout queries need only the bit count. Values need an IR carrier.
-    fn runtimeTag(e: *const Enum) !Int {
-        if (ir.Width.forBits(e.tag.bits()) == null) return error.UnsupportedEnum;
-        return e.tag;
-    }
-};
 const NumericInfo = struct {
     bits: u16,
     signedness: ?std.lang.Signedness,
@@ -487,13 +464,16 @@ const Local = union(enum) {
     optional_identity: ir.Ref,
     optional_error_type: error_flow.Set,
     enum_value: EnumValue,
+    wide_enum: struct { ty: *const Enum, bits: Wide },
+    indexed_enum: EnumValue,
+    wide_enum_slot: struct { ty: *const Enum, ptr: ir.Ref },
     optional_enum: EnumValue,
     info_type,
     type_info: *const Local,
     struct_type: Program.StructFields,
     struct_info: Program.StructFields,
     enum_info: *const Enum,
-    enum_values: []const i128,
+    enum_values: *const Enum,
     enum_mode: std.lang.Type.Enum.Mode,
     field_names: Program.StructFields,
     tuple_fields: struct { fields: []const TupleField, attrs: bool },
@@ -1216,6 +1196,12 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
     if (in_decl or enum_field or p.tag(root) == .declaration) {
         s.baseline = if (enum_field) blk: {
             const decl = p.zir.getEnumDecl(try p.exitTarget(root, .break_inline));
+            // A local enum can capture its enclosing function's integer type.
+            // Copy the type, never the caller's IR refs, into this evaluation.
+            for (decl.captures) |capture| {
+                const ref = capture.unwrap().instruction.toRef();
+                try s.locals.put(s.arena, ref, parent.locals.get(ref).?);
+            }
             if (decl.tag_type_body) |body| if (body[body.len - 1] == root) break :blk decl.arg_baseline_src_node;
             break :blk decl.fields_baseline_src_node;
         } else s.caller.decl.src_node;
@@ -1713,6 +1699,7 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) !Local {
     const i = captured.instruction;
     const ref = i.toRef();
     switch (p.tag(i)) {
+        .param_comptime => return s.locals.get(ref) orelse error.UnsupportedCapture,
         .decl_val => {
             // Observe a file scalar again in this method, so changing a
             // type alias invalidates its users even on enclosing replay.
@@ -2911,6 +2898,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             .inline_tuple => |addr| if (addr) |ptr| .{ .empty_tuple_ptr = ptr } else continue,
             .tuple => continue,
             .inline_struct => |fields| .{ .struct_type = fields },
+            .inline_enum => |ty| .{ .enum_type = ty },
             .inline_mask => |mask| .{ .bool_vector = mask },
             .inline_vector => |v| switch (v) {
                 .small => |lanes| .{ .int_vector = lanes },
@@ -3590,7 +3578,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     const type_ref = p.data(ptr).un_node.operand;
                     const bound = (s.bindTypedLocal(type_ref, init_store) catch |err| return s.localTypeFailure(local, err)) orelse continue;
                     if (bound.wordPair()) |int| {
-                        try s.bindWide(ref, try s.wideOperand(try s.infer(init_store.rhs, 0, null), int));
+                        try s.bindWide(ref, int, init_store.rhs);
                         continue;
                     }
                     const ty = s.variableType(bound) catch |err| return s.localTypeFailure(local, err);
@@ -3714,6 +3702,7 @@ const NominalType = struct { file: *const Files.File, index: Inst.Index, pointer
 fn nominalIdentity(s: *const Sema, local: Local) ?NominalType {
     return switch (local) {
         .nominal_type => |t| t,
+        .enum_type => |e| if (e.key.capture == null) .{ .file = e.key.file, .index = e.key.index } else null,
         .record_type => |t| if (t.record.factory == null) .{ .file = s.files.by_path.get(t.record.file).?, .index = t.record.inst } else null,
         .struct_type => |t| if (t == .record) .{ .file = t.record.file, .index = t.record.ty.inst } else null,
         else => null,
@@ -7100,50 +7089,71 @@ fn enumBody(s: *Sema, key: Enum.Key, enum_name: ?[]const u8, body: []const Inst.
     return s.evaluate(owner, body[body.len - 1], p.zir.getEnumDecl(key.index).src_node);
 }
 
-fn enumNumber(s: *Sema, ty: *const Enum, body: []const Inst.Index) anyerror!i128 {
+fn enumNumber(s: *Sema, ty: *const Enum, body: []const Inst.Index) anyerror!Number {
     const p = &ty.key.file.program;
     const literal = enum_decl.result(&p.zir, body) catch null;
-    if (literal) |ref| return p.integer(ref);
+    if (literal) |ref| return .{ .small = try p.integer(ref) };
     const value = try s.enumBody(ty.key, ty.name, body);
     return switch (value.result) {
-        .literal => |n| if (n == .small) std.math.cast(i128, n.small) orelse error.OutOfRange else error.OutOfRange,
-        .word => |word| if (word == .scalar and word.scalar == .integer) decode(word.scalar.integer, value.bits) else error.TypeMismatch,
+        .literal => |n| n,
+        .word => |word| if (word == .scalar and word.scalar == .integer) .{ .small = decode(word.scalar.integer, value.bits) } else error.TypeMismatch,
         else => error.TypeMismatch,
     };
 }
 
 fn fileEnum(s: *Sema, file: *const Files.File, i: Inst.Index, name: ?[]const u8) !*const Enum {
-    const key: Enum.Key = .{ .file = file, .index = i };
+    const p = &file.program;
+    const captures = p.zir.getEnumDecl(i).captures;
+    const capture: ?Int = if (captures.len == 0) null else blk: {
+        if (captures.len != 1 or file != s.file) return error.UnsupportedEnum;
+        const item = captures[0].unwrap();
+        if (item != .instruction or p.tag(item.instruction) != .param_comptime) return error.UnsupportedEnum;
+        const local = s.locals.get(item.instruction.toRef()) orelse return error.UnsupportedEnum;
+        if (local != .type_value) return error.UnsupportedEnum;
+        const t = local.type_value;
+        break :blk if (t == .layout_int) t.layout_int else try t.integer();
+    };
+    const key: Enum.Key = .{ .file = file, .index = i, .capture = capture };
     // findLocal can borrow a qualified tag's type from the enclosing
     // lowering. The callee's signature must see that same identity.
     var scope: ?*const Sema = s;
     while (scope) |frame| : (scope = frame.outer) {
         if (frame.resolved_enums.get(key)) |ty| return ty;
     }
-    const p = &file.program;
     var decl = try enum_decl.read(&p.zir, i);
     const count: u32 = @intCast(decl.fields.names.len);
     const backing: ?Int = if (decl.tag_body) |body| tag: {
-        const ref = enum_decl.result(&p.zir, body) catch {
+        const t = if (enum_decl.result(&p.zir, body)) |ref| p.typeValue(ref) else |_| blk: {
             const value = try s.enumBody(key, name, body);
             if (value.result != .type_value) return error.TypeMismatch;
-            break :tag try value.result.type_value.integer();
+            break :blk value.result.type_value;
         };
-        if (ref.toIndex()) |index| {
-            if (p.tag(index) != .int_type) return error.UnsupportedEnum;
-            const t = p.data(index).int_type;
-            if (t.bit_count > 64 or t.bit_count == 0) return error.UnsupportedEnum;
-            break :tag try Int.init(t.signedness, t.bit_count);
-        }
-        break :tag p.typeValue(ref).integer() catch return error.UnsupportedEnum;
+        break :tag if (t == .layout_int) t.layout_int else t.integer() catch return error.UnsupportedEnum;
     } else null;
     var tags = enum_tags.Assignment.init(backing, count);
     const ty = try s.arena.create(Enum);
     ty.* = .{ .key = key, .name = name, .tag = tags.tag, .nonexhaustive = decl.nonexhaustive, .fields = .empty };
     try ty.fields.ensureTotalCapacity(s.arena, count);
+    if (ty.tag.bits() > 128) ty.large_values = try s.arena.alloc(Number, count);
+    var large_keys: std.StringHashMapUnmanaged(void) = .empty;
+    defer large_keys.deinit(s.arena);
     while (decl.fields.next()) |field| {
-        const explicit = if (field.value_body) |body| try s.enumNumber(ty, body) else null;
+        const number = if (field.value_body) |body| try s.enumNumber(ty, body) else null;
+        if (ty.large_values) |values| {
+            const index = ty.fields.count();
+            const n = number orelse if (index == 0) Number{ .small = 0 } else try values[index - 1].arithmetic(s.arena, .add, .{ .small = 1 });
+            // Canonical two's complement checks range and detects collisions
+            // even when one number spilled and the other did not.
+            const bytes = try s.wordBuffer(ty.tag);
+            try n.writeField(bytes, 0, ty.tag);
+            if ((try large_keys.getOrPut(s.arena, bytes)).found_existing) return error.DuplicateEnumTag;
+            values[index] = n;
+            ty.fields.putAssumeCapacityNoClobber(p.zir.nullTerminatedString(field.name), index);
+            continue;
+        }
+        const explicit = if (number) |n| if (n == .small) n.small else return error.OutOfRange else null;
         const n = tags.assign(explicit) catch |err| {
+            if (err == error.UnsupportedEnum) return err;
             s.report(file, decl.fieldSpan(&p.tree, field.idx), .{ .out_of_range = .{ .value = explicit.?, .bits = ty.tag.bits(), .signed = ty.tag.signedness() == .signed } });
             return err;
         };
@@ -7151,7 +7161,7 @@ fn fileEnum(s: *Sema, file: *const Files.File, i: Inst.Index, name: ?[]const u8)
         ty.fields.putAssumeCapacityNoClobber(p.zir.nullTerminatedString(field.name), n);
     }
     const values = ty.fields.values();
-    if (try tags.finish(s.arena, values, ty.nonexhaustive)) |problem| switch (problem) {
+    if (ty.large_values == null) if (try tags.finish(s.arena, values, ty.nonexhaustive)) |problem| switch (problem) {
         .overflow => |index| {
             var buf: [2]Ast.Node.Index = undefined;
             const arg = p.tree.fullContainerDecl(&buf, decl.node).?.ast.arg.unwrap().?;
@@ -7270,7 +7280,7 @@ fn unionType(s: *Sema, i: Inst.Index) !Local {
     var tags = enum_tags.Assignment.init(backing, count);
     const generated = if (decl.tag == .inferred or decl.tag == .backing) blk: {
         const e = try s.arena.create(Enum);
-        e.* = .{ .key = .{ .file = s.file, .index = i }, .name = null, .tag = tags.tag, .nonexhaustive = false, .fields = .empty };
+        e.* = .{ .key = .{ .file = s.file, .index = i, .capture = null }, .name = null, .tag = tags.tag, .nonexhaustive = false, .fields = .empty };
         try e.fields.ensureTotalCapacity(s.arena, count);
         break :blk e;
     } else null;
@@ -7336,7 +7346,7 @@ fn unionFromTag(s: *Sema, u: *const UnionType, value: Local, depth: u32) !Local 
         .enum_value => |v| blk: {
             if (v.ty != e) return error.TypeMismatch;
             const n = s.knownInt(.typed(e.tag, v.ref)) orelse return error.UnsupportedUnionTag;
-            const index = try union_decl.fromTag(e.fields.values(), u.fields.values(), @intCast(n));
+            const index = try union_decl.fromTag(e.fields.values(), u.fields.values(), n);
             break :blk u.fields.keys()[index];
         },
         else => return error.TypeMismatch,
@@ -7580,6 +7590,7 @@ fn enumTarget(s: *Sema, target: Inst.Ref) anyerror!?*const Enum {
     if (ref.toIndex()) |i| if (p.tag(i) == .elem_type) {
         const ptr = s.resultLocationPtr(i) catch return null;
         if (s.variables.get(ptr)) |v| return v.enum_type;
+        if (s.locals.get(ptr)) |v| if (v == .wide_enum_slot) return v.wide_enum_slot.ty;
     };
     if (ref.toIndex()) |i| if (isTypeQuery(p, i)) try s.bindLocal(ref);
     if (try s.findLocal(ref)) |local| return if (local == .enum_type) local.enum_type else null;
@@ -7617,6 +7628,15 @@ fn backingInt(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     const p = &s.file.program;
     const value = try s.infer(p.data(i).un_node.operand, depth + 1, null);
     if (value == .enum_value) return .{ .integer = .typed(value.enum_value.ty.tag, value.enum_value.ref) };
+    if (value == .wide_enum) return .{ .wide = value.wide_enum.bits };
+    if (value == .indexed_enum) {
+        const e = value.indexed_enum;
+        const index = s.knownInt(.typed(usize_type, e.ref)) orelse return error.UnsupportedEnum;
+        return switch (e.ty.number(@intCast(index))) {
+            .small => |n| .{ .wide_int = .{ .ty = e.ty.tag, .number = n } },
+            .spill => |n| .{ .spill = .{ .ty = e.ty.tag, .number = n } },
+        };
+    }
     if (p.tag(i) != .backing_int) return error.TypeMismatch;
     if (value == .union_value) {
         const v = value.union_value;
@@ -7648,11 +7668,31 @@ fn fromBackingInt(s: *Sema, i: Inst.Index, depth: u32) !Local {
         return .{ .packed_value = .{ .ty = ty, .ref = ref } };
     }
     const ty = try s.enumTarget(cast.lhs) orelse return error.UnsupportedEnum;
-    const tag = try ty.runtimeTag();
-    const ref = try s.coerce(try s.expression(cast.rhs, depth + 1, tag), tag);
-    const known = s.knownInt(Operand.typed(tag, ref));
-    const ranges: []const switch_cases.Range = switch (enum_tags.validity(tag, ty.fields.values(), ty.nonexhaustive, known)) {
-        .accept => &.{},
+    const tag = ty.tag;
+    const value: Local = if (tag.isWordPair())
+        .{ .wide_enum = .{ .ty = ty, .bits = try s.wideValue(cast.rhs, depth + 1, tag) } }
+    else
+        .{ .enum_value = .{ .ty = ty, .ref = try s.coerce(try s.expression(cast.rhs, depth + 1, try ty.runtimeTag()), tag) } };
+    if (!ty.nonexhaustive) try s.checkNamedTag(i, depth, ty, value);
+    return value;
+}
+
+fn knownTag(s: *const Sema, value: Local) ?Literal {
+    if (value == .indexed_enum) return s.knownInt(.typed(usize_type, value.indexed_enum.ref));
+    if (value == .wide_enum) return s.knownWide(value.wide_enum.bits);
+    return s.knownInt(.typed(value.enum_value.ty.tag, value.enum_value.ref));
+}
+
+fn wideDifference(s: *Sema, a: Wide, b: Wide) !ir.Ref {
+    return s.wordOp(.bit_or, try s.wordOp(.xor, a.lo, b.lo), try s.wordOp(.xor, a.hi, b.hi));
+}
+
+fn checkNamedTag(s: *Sema, i: Inst.Index, depth: u32, ty: *const Enum, value: Local) !void {
+    const tag = ty.tag;
+    const known = s.knownTag(value);
+    if (ty.fields.count() == 0) return error.InvalidEnumTag;
+    const ranges: []const switch_cases.Range = switch (enum_tags.validity(tag, ty.fields.values(), false, known)) {
+        .accept => return,
         .reject => {
             try s.enumDiagnostic(i, "enum has no tag with value '{d}'", .{known.?});
             return error.InvalidEnumTag;
@@ -7660,20 +7700,28 @@ fn fromBackingInt(s: *Sema, i: Inst.Index, depth: u32) !Local {
         .interval => |r| &.{.{ .first = r.first, .last = r.last }},
         .sparse => |tags| blk: {
             if (tags.len > 63 - depth) return error.ExpressionTooDeep;
+            if (value == .wide_enum) {
+                var invalid = try s.add(try s.constant(std.math.maxInt(u64), usize_type));
+                for (tags) |n| {
+                    const candidate = try s.wideOperand(.{ .integer = .{ .literal = n } }, tag);
+                    const diff = try s.wideDifference(value.wide_enum.bits, candidate);
+                    invalid = try s.wordOp(.bit_and, invalid, try s.nonzeroMask(diff));
+                }
+                const split = (try s.runtimeCompare(.neq, invalid, try s.add(try s.constant(0, usize_type)), usize_type)).runtime;
+                try s.endTrap();
+                return s.beginElse(split);
+            }
             const sparse = try s.arena.alloc(switch_cases.Range, tags.len);
-            for (tags, sparse) |n, *range| range.* = .{ .first = n, .last = n };
+            for (tags, sparse) |n, *range| range.* = .{ .first = @intCast(n), .last = @intCast(n) };
             break :blk sparse;
         },
     };
-    if (ranges.len != 0) {
-        const width = Program.storageWidth(tag);
-        const carrier = if (tag.signedness() == .signed) width.signedInteger() else width.integer();
-        const split = try s.switchBranch(.{ .ty = carrier, .ref = ref }, ranges);
-        s.invertBranch(split);
-        try s.endTrap();
-        try s.beginElse(split);
-    }
-    return .{ .enum_value = .{ .ty = ty, .ref = ref } };
+    const width = Program.storageWidth(tag);
+    const carrier = if (tag.signedness() == .signed) width.signedInteger() else width.integer();
+    const split = try s.switchBranch(.{ .ty = carrier, .ref = value.enum_value.ref }, ranges);
+    s.invertBranch(split);
+    try s.endTrap();
+    try s.beginElse(split);
 }
 
 fn enumDiagnostic(s: *Sema, site: anytype, comptime fmt: []const u8, args: anytype) !void {
@@ -7693,9 +7741,11 @@ fn enumValue(s: *Sema, site: anytype, ty: *const Enum, value: Local) !Local {
                 try s.enumDiagnostic(site, "enum has no member named '{s}'", .{name});
                 return error.MissingMember;
             };
+            if (ty.large_values != null) return .{ .indexed_enum = .{ .ty = ty, .ref = try s.add(try s.constant(n, usize_type)) } };
+            if (ty.tag.isWordPair()) return .{ .wide_enum = .{ .ty = ty, .bits = try s.wideOperand(.{ .integer = .{ .literal = n } }, ty.tag) } };
             return .{ .enum_value = .{ .ty = ty, .ref = try s.add(try s.constant(n, try ty.runtimeTag())) } };
         },
-        .enum_value => |v| {
+        inline .enum_value, .wide_enum, .indexed_enum => |v| {
             if (v.ty == ty) return value;
             try s.enumDiagnostic(site, "incompatible enum types from distinct declarations", .{});
         },
@@ -7736,15 +7786,38 @@ fn shiftCount(s: *Sema, ty: Int, ref: Inst.Ref, depth: u32) anyerror!ir.Ref {
     return count;
 }
 
-fn bindWide(s: *Sema, ref: Inst.Ref, value: Wide) !void {
-    const slot = try s.stackWide(value);
-    try s.locals.put(s.arena, ref, .{ .integer_slot = .{ .ptr = slot.ptr, .ty = slot.ty } });
-}
-
 fn stackWide(s: *Sema, value: Wide) !Pointer {
     const ptr = try s.stackSpace(.{ .size = 16, .alignment = 8 });
     try s.storePair(ptr, 0, value.lo, value.hi);
     return .{ .ptr = ptr, .ty = value.ty, .writable = true, .local_storage = true };
+}
+
+fn storeWideEnum(s: *Sema, ptr: ir.Ref, ty: *const Enum, rhs: Inst.Ref) !void {
+    if (rhs == .undef) return s.poison(ptr, try s.coerce(.{ .literal = 16 }, usize_type));
+    const p = &s.file.program;
+    const i = rhs.toIndex() orelse return error.TypeMismatch;
+    const value: Local = switch (p.tag(i)) {
+        .decl_literal, .enum_literal => .{ .enum_literal = try literalName(p, rhs) },
+        else => try s.infer(rhs, 0, null),
+    };
+    const e = try s.enumValue(s.baseline, ty, value);
+    if (e == .indexed_enum) {
+        _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = 0, .value = e.indexed_enum.ref } } });
+        return;
+    }
+    const bits = e.wide_enum.bits;
+    try s.storePair(ptr, 0, bits.lo, bits.hi);
+}
+
+fn bindWide(s: *Sema, ref: Inst.Ref, ty: Int, rhs: Inst.Ref) !void {
+    const ptr = try s.stackSpace(.{ .size = 16, .alignment = 8 });
+    if (rhs == .undef) {
+        try s.poison(ptr, try s.coerce(.{ .literal = 16 }, usize_type));
+    } else {
+        const value = try s.wideValue(rhs, 0, ty);
+        try s.storePair(ptr, 0, value.lo, value.hi);
+    }
+    try s.locals.put(s.arena, ref, .{ .integer_slot = .{ .ptr = ptr, .ty = ty } });
 }
 
 fn loadWide(s: *Sema, ptr: ir.Ref, ty: Int) !Local {
@@ -8297,7 +8370,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     const ty = try s.namedEnum(.init(.{ .import = "std" }, &.{ "lang", "Signedness" }), false) orelse return error.TypeMismatch;
                     if (ty != v.ty) return error.TypeMismatch;
                     const tag = s.knownInt(.typed(ty.tag, v.ref)) orelse return error.RuntimeArgument;
-                    const index = std.mem.findScalar(i128, ty.fields.values(), @intCast(tag)) orelse return error.InvalidEnumTag;
+                    const index = std.mem.findScalar(Literal, ty.fields.values(), tag) orelse return error.InvalidEnumTag;
                     break :blk std.meta.stringToEnum(std.lang.Signedness, ty.fields.keys()[index]) orelse return error.TypeMismatch;
                 },
                 .enum_literal => |name| std.meta.stringToEnum(std.lang.Signedness, name) orelse return error.TypeMismatch,
@@ -8688,6 +8761,11 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 if (local == .extended_slot) {
                     const slot = local.extended_slot;
                     return .{ .extended_pair = (try s.loadWide(slot.ptr, extendedCarrier(slot.ty))).wide };
+                }
+                if (local == .wide_enum_slot) {
+                    const slot = local.wide_enum_slot;
+                    if (slot.ty.large_values != null) return .{ .indexed_enum = .{ .ty = slot.ty, .ref = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = slot.ptr, .offset = 0 } } }) } };
+                    return .{ .wide_enum = .{ .ty = slot.ty, .bits = (try s.loadWide(slot.ptr, slot.ty.tag)).wide } };
                 }
                 if (local == .vector_storage) return s.loadVector(local.vector_storage);
                 if (local == .tuple_storage) return local.tuple_storage.snapshot(s);
@@ -9544,22 +9622,28 @@ fn tagName(s: *Sema, i: Inst.Index, depth: u32) !Local {
         const tag = v.ty.tag orelse return error.TypeMismatch;
         return s.inlineString(.{ .literal = tag.fields.keys()[v.active] });
     }
-    if (value != .enum_value) return error.TypeMismatch;
-    const e = value.enum_value;
-    if (e.ty.nonexhaustive) return error.UnsupportedEnum;
-    const fields = e.ty.fields;
-    const tag = e.ty.tag;
-    if (s.knownInt(.typed(tag, e.ref))) |n| {
-        const index = std.mem.findScalar(i128, fields.values(), @intCast(n)) orelse return error.InvalidEnumTag;
+    const ty = enumOfValue(value) orelse return error.TypeMismatch;
+    const fields = ty.fields;
+    const tag = ty.tag;
+    if (fields.count() == 0) return error.InvalidEnumTag;
+    if (s.knownTag(value)) |n| {
+        const index = std.mem.findScalar(Literal, fields.values(), n) orelse return error.InvalidEnumTag;
         return s.inlineString(.{ .literal = fields.keys()[index] });
     }
+    if (ty.nonexhaustive and value != .indexed_enum) try s.checkNamedTag(i, depth, ty, value);
 
     // Only runtime names are slices. Exhaustiveness leaves the first field
     // as the only possible match when all other comparisons fail.
     var result = (try s.inlineString(.{ .literal = fields.keys()[0] })).sequence;
     result.array_ptr = false;
     for (fields.keys()[1..], fields.values()[1..]) |name, n| {
-        const split = (try s.runtimeCompare(.eq, e.ref, try s.coerce(.{ .literal = n }, tag), tag)).runtime;
+        const split = if (value == .indexed_enum)
+            (try s.runtimeCompare(.eq, value.indexed_enum.ref, try s.add(try s.constant(n, usize_type)), usize_type)).runtime
+        else if (value == .wide_enum) blk: {
+            const candidate = try s.wideOperand(.{ .integer = .{ .literal = n } }, tag);
+            const diff = try s.wideDifference(value.wide_enum.bits, candidate);
+            break :blk (try s.runtimeCompare(.eq, diff, try s.add(try s.constant(0, usize_type)), usize_type)).runtime;
+        } else (try s.runtimeCompare(.eq, value.enum_value.ref, try s.coerce(.{ .literal = n }, tag), tag)).runtime;
         const item = (try s.inlineString(.{ .literal = name })).sequence;
         const yes = try s.endArm(item.ptr);
         try s.beginElse(split);
@@ -10064,8 +10148,14 @@ fn inferVariable(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref) !?Variable {
         return null;
     }
     if (value == .undef) return .{ .ty = try value.undef.scalar(), .ref = null };
-    if (value == .wide) {
-        try s.bindWide(dest, value.wide);
+    if (value == .wide or value == .wide_enum) {
+        const ptr = try s.stackSpace(.{ .size = 16, .alignment = 8 });
+        const bits = if (value == .wide) value.wide else value.wide_enum.bits;
+        try s.storePair(ptr, 0, bits.lo, bits.hi);
+        try s.locals.put(s.arena, dest, if (value == .wide)
+            .{ .integer_slot = .{ .ptr = ptr, .ty = bits.ty } }
+        else
+            .{ .wide_enum_slot = .{ .ptr = ptr, .ty = value.wide_enum.ty } });
         return null;
     }
     if (value == .pointer) {
@@ -10303,6 +10393,12 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
         }
         if (local == .enum_type) {
             if (p.addresses.contains(store.lhs)) return error.UnsupportedBody;
+            if (local.enum_type.tag.bits() > 64) {
+                const ptr = try s.stackSpace(.{ .size = 16, .alignment = 8 });
+                try s.locals.put(s.arena, store.lhs, .{ .wide_enum_slot = .{ .ty = local.enum_type, .ptr = ptr } });
+                try s.storeWideEnum(ptr, local.enum_type, store.rhs);
+                return null;
+            }
             // A cast in the initializer queries its result location's enum.
             try s.variables.put(s.arena, store.lhs, try Variable.fromEnum(local.enum_type, null));
             try s.assign(store, null);
@@ -11758,7 +11854,9 @@ fn packedField(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWa
         const owner = def.ref.toIndex() orelse return s.packedField(def.file, def.ref, walk, depth);
         const target = &def.file.program;
         if (target.tag(owner) != .extended or target.data(owner).extended.opcode != .enum_decl or target.zir.getEnumDecl(owner).tag_type_body == null) return error.UnsupportedDeclaration;
-        return .{ .tag = try s.fileEnum(def.file, owner, def.enum_name) };
+        const e = try s.fileEnum(def.file, owner, def.enum_name);
+        _ = try e.runtimeTag();
+        return .{ .tag = e };
     }
     return .{ .integer = try scalar.integer() };
 }
@@ -11773,7 +11871,7 @@ fn literalName(p: *const Program, ref: Inst.Ref) ![]const u8 {
 }
 
 fn enumLiteral(p: *const Program, ty: *const Enum, ref: Inst.Ref) !i128 {
-    return ty.fields.get(try literalName(p, ref)) orelse error.MissingMember;
+    return @intCast(ty.fields.get(try literalName(p, ref)) orelse return error.MissingMember);
 }
 
 fn enumFieldValue(s: *Sema, ty: *const Enum, ref: Inst.Ref, depth: u32) !ir.Ref {
@@ -13340,8 +13438,8 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         return .typed(ty, try s.add(.{ .width = ty.storage(), .kind = .{ .constant = @intCast(n.small) } }));
     }
     if (base == .enum_values and (op == .elem_ptr_load or op == .elem_ptr_node)) {
-        const index = try s.tupleIndex(start_ref, depth, base.enum_values.len);
-        return .{ .integer = .{ .literal = base.enum_values[index] } };
+        const index = try s.tupleIndex(start_ref, depth, base.enum_values.fields.count());
+        return numberLocal(base.enum_values.number(index));
     }
     if (base == .field_names and (op == .elem_ptr_load or op == .elem_ptr_node)) {
         const index = try s.tupleIndex(start_ref, depth, base.field_names.len());
@@ -14496,6 +14594,10 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
     if (s.locals.get(store.lhs)) |dest| if (dest == .extended_slot) {
         const slot = dest.extended_slot;
         return s.storeExtended(slot.ptr, slot.ty, try s.infer(store.rhs, 0, null));
+    };
+    if (s.locals.get(store.lhs)) |dest| if (dest == .wide_enum_slot) {
+        const slot = dest.wide_enum_slot;
+        return s.storeWideEnum(slot.ptr, slot.ty, store.rhs);
     };
     if (s.locals.get(store.lhs)) |dest| if (dest == .integer_slot) {
         const slot = dest.integer_slot;
@@ -15821,6 +15923,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             try s.deferred.append(s.arena, registration);
         }
         switch (p.tag(inst)) {
+            .compile_error => return s.compileError(inst),
             .block => {
                 const node = p.data(inst).pl_node.src_node.toAbsolute(s.baseline);
                 if (!iteration.scopeStatement(p.tree, node, statements[count..])) continue;
@@ -15916,7 +16019,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                     else
                         try s.boundType(target);
                     if (bound.wordPair() != null and p.tag(alloc) == .alloc_mut) {
-                        try s.bindWide(store.lhs, try s.wideOperand(try s.infer(store.rhs, 0, null), bound.layout_int));
+                        try s.bindWide(store.lhs, bound.layout_int, store.rhs);
                         continue;
                     }
                     const ty = try s.variableType(bound);
@@ -17880,6 +17983,13 @@ fn compareWords(s: *Sema, op: std.math.CompareOperator, a: ir.Ref, b: ir.Ref, by
     return s.compare(op, diff, zero, usize_type);
 }
 
+fn enumOfValue(value: Local) ?*const Enum {
+    return switch (value) {
+        inline .enum_value, .wide_enum, .indexed_enum => |v| v.ty,
+        else => null,
+    };
+}
+
 fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, left: Local, right: Local) !Edge {
     if (left == .extended_float or right == .extended_float) {
         const x = if (left == .extended_float) left.extended_float else right.extended_float;
@@ -17919,7 +18029,7 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         const ty = widePeer(left, right);
         const a = try s.wideOperand(left, ty);
         const b = try s.wideOperand(right, ty);
-        const diff = try s.wordOp(.bit_or, try s.wordOp(.xor, a.lo, b.lo), try s.wordOp(.xor, a.hi, b.hi));
+        const diff = try s.wideDifference(a, b);
         return s.compare(op, diff, try s.add(try s.constant(0, usize_type)), usize_type);
     }
     if (left == .optional_literal or right == .optional_literal) {
@@ -17983,7 +18093,8 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         if (left == .type_value and right == .type_value) return .{ .known = std.meta.eql(left.type_value, right.type_value) == (op == .eq) };
         if (left == .type_id or right == .type_id) return s.compare(op, try s.typeIdentity(left), try s.typeIdentity(right), usize_type);
         if (left == .enum_type and right == .enum_type) return .{ .known = (left.enum_type == right.enum_type) == (op == .eq) };
-        if ((left == .union_value or right == .union_value or left == .tagged_field or right == .tagged_field) and left != .enum_value and right != .enum_value) {
+        if ((left == .enum_type and right == .type_value) or (right == .enum_type and left == .type_value)) return .{ .known = op == .neq };
+        if ((left == .union_value or right == .union_value or left == .tagged_field or right == .tagged_field) and enumOfValue(left) == null and enumOfValue(right) == null) {
             const value = if (left == .enum_literal) right else left;
             const other = if (left == .enum_literal) left else right;
             if (other != .enum_literal) return error.TypeMismatch;
@@ -18043,14 +18154,18 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         };
         if (left == .boolean and right == .boolean) return s.compare(op, left.boolean, right.boolean, byte);
     }
-    if (left == .enum_value or right == .enum_value) {
+    if (enumOfValue(left) orelse enumOfValue(right)) |ty| {
         if (op != .eq and op != .neq) {
             try s.enumDiagnostic(cmp, "ordering comparison not allowed for enum values", .{});
             return error.UnsupportedCondition;
         }
-        const ty = if (left == .enum_value) left.enum_value.ty else right.enum_value.ty;
         const a = try s.enumValue(cmp, ty, left);
         const b = try s.enumValue(cmp, ty, right);
+        if (a == .indexed_enum) return s.compare(op, a.indexed_enum.ref, b.indexed_enum.ref, usize_type);
+        if (a == .wide_enum) {
+            const diff = try s.wideDifference(a.wide_enum.bits, b.wide_enum.bits);
+            return s.compare(op, diff, try s.add(try s.constant(0, usize_type)), usize_type);
+        }
         return s.compare(op, a.enum_value.ref, b.enum_value.ref, ty.tag);
     }
     if (left == .optional or right == .optional or left == .pointer_alignment or right == .pointer_alignment) {
@@ -18567,7 +18682,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             return .{ .type_value = .{ .ref = .void_type } };
         }
-        const is_type = local == .type_value or local == .error_set or local == .optional_error_type or local == .nominal_type;
+        const is_type = local == .type_value or local == .error_set or local == .optional_error_type or local == .nominal_type or local == .enum_type;
         if (index == 0) type_peer = is_type;
         if (type_peer != is_type) return error.TypeMismatch;
         if (type_peer) continue;
@@ -18646,9 +18761,9 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             if (local != .optional_literal) return error.TypeMismatch;
             continue;
         }
-        if (index == 0 and local == .enum_value) enum_peer = local.enum_value.ty;
+        if (index == 0) enum_peer = enumOfValue(local);
         if (enum_peer) |ty| {
-            if (local != .enum_value or local.enum_value.ty != ty) return error.TypeMismatch;
+            if (enumOfValue(local) != ty) return error.TypeMismatch;
             continue;
         }
         switch (local) {
@@ -18826,6 +18941,7 @@ fn typeArgument(s: *Sema, arg: Inst.Ref, returns_names: bool) !Program.Argument 
             .{ .record_type = try s.recordTypeArgument(fields.record.ty) }
         else
             error.TypeMismatch,
+        .enum_type => |e| .{ .inline_enum = e },
         .type_value => |value| .{ .type_arg = value },
         else => error.TypeMismatch,
     };
@@ -19003,6 +19119,7 @@ fn castType(s: *Sema, target: Program.TypeValue, arg_type: ?Int) !Int {
         .from_backing_int_arg_ty => {
             if (try s.localPackedType(s.file.program.data(dest).un_node.operand)) |ty| return ty.backing;
             const ty = try s.enumTarget(s.file.program.data(dest).un_node.operand) orelse return error.UnsupportedEnum;
+            if (arg_type == ty.tag and ty.tag.isWordPair()) return ty.tag;
             return ty.runtimeTag();
         },
         .call, .field_call, .typeof_log2_int_type, .ret_type, .splat_op_result_ty, .array_init_elem_type, .struct_init_field_type, .slice_sentinel_ty => return arg_type orelse error.UnsupportedExpression,
@@ -19490,10 +19607,9 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, borrows_loca
 
 // Forward by member name, like a literal, never by revision-local tag bits.
 fn comptimeEnum(s: *Sema, call: Inst.Index, ty: *const Enum, value: Local) !Program.Argument {
-    const v = (try s.enumValue(call, ty, value)).enum_value;
-    const n = s.knownInt(.typed(v.ty.tag, v.ref)) orelse return error.RuntimeArgument;
-    const field = std.mem.findScalar(i128, v.ty.fields.values(), @intCast(n)) orelse return error.UnsupportedEnum;
-    return .{ .enum_arg = v.ty.fields.keys()[field] };
+    const n = s.knownTag(try s.enumValue(call, ty, value)) orelse return error.RuntimeArgument;
+    const field = std.mem.findScalar(Literal, ty.fields.values(), n) orelse return error.UnsupportedEnum;
+    return .{ .enum_arg = ty.fields.keys()[field] };
 }
 
 fn enumArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, depth: u32, expected: ?*const Enum) !Local {
@@ -20639,7 +20755,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             }
             if (obj == .enum_type or obj == .enum_value) {
                 const ty = if (obj == .enum_type) obj.enum_type else obj.enum_value.ty;
-                scope = if (ty.name == null and ty.key.file == s.file) .{ .local = try s.localOrdinal(ty.key.index) } else try ty.scope(s.files);
+                scope = if (ty.name == null and ty.key.file == s.file) .{ .local = try s.localOrdinal(ty.key.index) } else .{ .file_namespace = try ty.namespace(s.files) };
                 if (obj == .enum_value) namespace_receiver = obj;
                 target = .decl(member);
                 break :field try p.arguments(call.end, call.data.flags.args_len, &buf);
@@ -20700,7 +20816,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 const tag = target.fields.len - 2;
                 if (try s.namedEnum(.init(target.start, target.fields[0..tag]), true)) |ty| {
                     namespace_receiver = try s.enumValue(i, ty, .{ .enum_literal = target.fields[tag] });
-                    scope = try ty.scope(s.files);
+                    scope = .{ .file_namespace = try ty.namespace(s.files) };
                     target = .decl(member);
                 }
             }
@@ -20731,7 +20847,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             target = .decl(p.zir.nullTerminatedString(field.field_name_start));
             const record = call_context.record;
             if (call_context.enum_type orelse try s.enumTarget(field.lhs)) |ty| {
-                scope = try ty.scope(s.files);
+                scope = .{ .file_namespace = try ty.namespace(s.files) };
             } else if (record != null and record.?.fileOwned()) {
                 scope = .{ .file_record = try s.observeRecord(record.?) };
             } else if (record != null and p.tag(field.lhs.toIndex() orelse return error.UnsupportedExpression) == .ret_type) {
@@ -21066,6 +21182,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 op.inferred = .{ .word = ref };
                 break :blk .{ .inferred = ty };
             } else if (param.is_comptime) .{ .value_arg = undefined } else .fixed;
+            if (instance[index] == .inline_enum) {
+                inline_only = true;
+                continue;
+            }
             if (instance[index] == .inline_tuple or instance[index] == .inline_struct or instance[index] == .inline_mask or instance[index] == .inline_vector) continue;
             if (instance[index] == .fixed and wordVectorParameter(param.ty, instance) and std.meta.eql(param.ty, spec.?.result)) {
                 named.widened.set(index);
@@ -21565,7 +21685,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             .{ .optional_literal = try child.optionalLiteral(operand, 0) }
         else
             .{ .literal = try child.comptimeInteger(try child.infer(operand, 0, null)) };
-        if (result == .type_value and result.type_value != .pointer and result.type_value != .single_pointer and result.type_value != .array and result.type_value != .array_pointer and result.type_value != .optional_comptime_int and !result.type_value.is(.comptime_int_type) and !result.type_value.extendedFloat()) {
+        if (result == .type_value and result.type_value != .layout_int and result.type_value != .pointer and result.type_value != .single_pointer and result.type_value != .array and result.type_value != .array_pointer and result.type_value != .optional_comptime_int and !result.type_value.is(.comptime_int_type) and !result.type_value.extendedFloat()) {
             errdefer {
                 const ret = p.data(last).un_node.src_node.toAbsolute(child.baseline);
                 if (p.tree.nodeData(ret).opt_node.unwrap()) |expr| child.failed_expr = .{ .file = decl.file, .node = expr };
@@ -22202,7 +22322,7 @@ fn enumInfoField(s: *Sema, ty: *const Enum, name: []const u8) !Local {
     if (std.mem.eql(u8, name, "tag_type")) return integerTypeValue(ty.tag);
     if (std.mem.eql(u8, name, "mode")) return .{ .enum_mode = if (ty.nonexhaustive) .nonexhaustive else .exhaustive };
     if (std.mem.eql(u8, name, "field_names")) return .{ .field_names = .{ .anonymous = ty.fields.keys() } };
-    if (std.mem.eql(u8, name, "field_values")) return .{ .enum_values = ty.fields.values() };
+    if (std.mem.eql(u8, name, "field_values")) return .{ .enum_values = ty };
     if (!std.mem.eql(u8, name, "decl_names")) return error.UnsupportedExpression;
     if (ty.key.file.program.data(ty.key.index).extended.opcode == .union_decl) return .{ .field_names = .{ .anonymous = &.{} } };
     const zir = &ty.key.file.program.zir;
@@ -22386,7 +22506,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (obj == .tuple or obj == .tuple_storage) return s.tupleMember(obj, name);
     if (obj == .tuple_attrs and std.mem.eql(u8, name, "comptime")) return .{ .boolean = try s.coerce(.{ .literal = @intFromBool(obj.tuple_attrs.fixed != null) }, byte) };
     if (obj == .tuple_fields and std.mem.eql(u8, name, "len")) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.tuple_fields.fields.len, usize_type)));
-    if (obj == .enum_values and std.mem.eql(u8, name, "len")) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.enum_values.len, usize_type)));
+    if (obj == .enum_values and std.mem.eql(u8, name, "len")) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.enum_values.fields.count(), usize_type)));
     if (obj == .field_names and std.mem.eql(u8, name, "len")) {
         return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.field_names.len(), usize_type)));
     }
@@ -23604,7 +23724,7 @@ const SwitchLabels = struct {
         };
     }
 
-    pub fn openTags(labels: SwitchLabels) ?[]const i128 {
+    pub fn openTags(labels: SwitchLabels) ?[]const Literal {
         if (labels.ty != .enumeration or !labels.ty.enumeration.nonexhaustive) return null;
         return labels.ty.enumeration.fields.values();
     }
@@ -23627,10 +23747,10 @@ const SwitchLabels = struct {
 
     pub fn member(labels: SwitchLabels, name: []const u8) !i128 {
         if (labels.ty != .enumeration) return error.TypeMismatch;
-        return labels.ty.enumeration.fields.get(name) orelse {
+        return @intCast(labels.ty.enumeration.fields.get(name) orelse {
             try labels.sema.enumDiagnostic(labels.owner, "enum has no member named '{s}'", .{name});
             return error.MissingMember;
-        };
+        });
     }
 
     pub fn qualified(labels: SwitchLabels, ref: Inst.Ref) anyerror!i128 {

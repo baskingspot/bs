@@ -2286,7 +2286,7 @@ test "known empty iterables skip unsupported statements" {
         \\    return 42;
         \\}
     , .{ .exited = 42 });
-    try testing.expectError(error.UnsupportedBody, s.compile(
+    try testing.expectError(error.ComptimeError, s.compile(
         \\fn probe(xs: []const u8) u8 {
         \\    for (xs) |x| { _ = x; @compileError("loop reached"); }
         \\    return 42;

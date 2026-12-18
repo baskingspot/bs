@@ -6,6 +6,101 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "enum rules: type parameters retain the nominal enum across reflection and edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn Tag(comptime T: type) type {
+        \\    return switch (@typeInfo(T)) {
+        \\        .@"enum" => |info| info.tag_type,
+        \\        else => @compileError("expected enum"),
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const One = enum { x };
+        \\    if (@TypeOf(One) != type) return 3;
+        \\    if (Tag(One) != u0) return 1;
+        \\    const Huge = enum(u257) { x };
+        \\    if (Tag(Huge) != u257 or @sizeOf(Huge) != @sizeOf(u257)) return 4;
+        \\    if (Tag(E) != i33) return 2;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, "const E = enum(i33) { x };" ++ source, "start", 42);
+    try tests.checkSource(&s, "const E = enum(u33) { x };" ++ source, "start", 2);
+}
+
+test "enum rules: a singleton parameter selects a break before an invalid statement" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn check(e: E) void {
+        \\    while (true) {
+        \\        if (e == E.x) { break; }
+        \\        @compileError("unreachable");
+        \\    }
+        \\}
+        \\export fn start() u8 { check(.x); return 42; }
+    ;
+    try tests.checkSource(&s, "const E = enum { x };" ++ body, "start", 42);
+    try testing.expectError(error.ComptimeError, s.begin("const E = enum(i33) { x = -9 };" ++ body, "start"));
+}
+
+test "enum rules: a captured backing type distinguishes instantiations" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn width(comptime T: type) u8 {
+        \\    const E = enum(T) { a, b };
+        \\    if (@typeInfo(E).@"enum".tag_type != T) return 0;
+        \\    return @bitSizeOf(E);
+        \\}
+        \\export fn start() u8 { return width(i33) + width(u95); }
+    , "start", 128);
+}
+
+test "enum rules: wide tags compare both words and preserve signedness" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const E = enum(u128) { a = 1, b = 0x80000000000000000000000000000001, c = 0xffffffffffffffffffffffffffffffff };
+        \\    var e: E = .a;
+        \\    if (e == .b) return 1;
+        \\    var n: u128 = undefined;
+        \\    n = @backingInt(E.b);
+        \\    e = @fromBackingInt(@intCast(n));
+        \\    if (@tagName(e)[0] != 'b') return 4;
+        \\    e = .c;
+        \\    if (@backingInt(e) != 0xffffffffffffffffffffffffffffffff) return 2;
+        \\    const S = enum(i95) { a = -19807040628566084398385987584, b };
+        \\    if (@backingInt(S.b) != -19807040628566084398385987583) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "enum rules: field indices never escape as 257-bit tags" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const high = "0x10000000000000000000000000000000000000000000000000000000000000000";
+    const source = "const E = enum(u257) { low = 0, high = " ++ high ++ ", next, _ };";
+    try tests.checkSource(&s, source ++
+        \\export fn start() u8 {
+        \\    var e: E = .low;
+        \\    if (e == .high) return 1;
+        \\    e = .high;
+        \\    if (@tagName(e)[0] != 'h') return 2;
+        \\    if (@backingInt(E.high) != 1 << 256) return 3;
+        \\    if (@typeInfo(E).@"enum".field_values[2] != (1 << 256) + 1) return 4;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    const query = "export fn start() u8 { return @sizeOf(E); }";
+    try testing.expectError(error.DuplicateEnumTag, s.begin("const E = enum(u257) { a = " ++ high ++ ", b = 1 << 256 };" ++ query, "start"));
+    try testing.expectError(error.OutOfRange, s.begin("const E = enum(i257) { a = " ++ high ++ " };" ++ query, "start"));
+}
+
 test "@tagName of a literal or a known tag points to a sentinel array" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -1017,6 +1112,8 @@ test "fromBackingInt validates sparse holes and signed interval endpoints in Deb
         .{ "const E = enum(i20) { a = -524288, b = 17 }; ", "i20", "-524288", true },
         .{ "const E = enum(i20) { a = -524288, b = 17 }; ", "i20", "0", false },
         .{ "const E = enum(u33) { _ }; ", "u33", "8589934591", true },
+        .{ "const E = enum(u95) { a = 1, b = 18446744073709551617 }; ", "u95", "18446744073709551617", true },
+        .{ "const E = enum(u95) { a = 1, b = 18446744073709551617 }; ", "u95", "36893488147419103233", false },
     }) |case| {
         const source = case[0] ++ "fn check(x: " ++ case[1] ++ ") u8 { const v: E = @fromBackingInt(x); return if (@backingInt(v) == x) 42 else 1; } export fn start() u8 { return check(" ++ case[2] ++ "); }";
         try tests.checkSource(&s, source, "start", if (case[3]) 42 else error.ReachedUnreachable);

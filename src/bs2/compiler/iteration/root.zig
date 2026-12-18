@@ -328,6 +328,11 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
                 if (scope == .runtime_body and scopeStatement(tree, z.data(inst).pl_node.src_node.toAbsolute(scope.runtime_body), statements[n..])) n += 1;
                 continue;
             },
+            .compile_error => {
+                if (scope != .runtime_body or pos + 1 != body.len or n + 1 != statements.len or z.data(inst).un_node.src_node.toAbsolute(scope.runtime_body) != statements[n]) return error.UnsupportedBody;
+                n += 1;
+                continue;
+            },
             .ret_node, .ret_err_value, .condbr => {
                 if (scope != .runtime_body or pos + 1 != body.len or n + 1 != statements.len or tree.nodeTag(ungroup(tree, statements[n])) != .@"return") return error.UnsupportedBody;
                 n += 1;

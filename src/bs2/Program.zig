@@ -28,6 +28,7 @@ const Layout = @import("types").Layout;
 const union_decl = @import("union_decl");
 const wide_literal = @import("wide_literal");
 
+const Enum = @import("Enum.zig");
 const Files = @import("Files.zig");
 const pointer = @import("pointer.zig");
 
@@ -2177,6 +2178,7 @@ pub const Argument = union(enum) {
     // additionally retains the address, even for a zero-bit tuple.
     inline_tuple: ?ir.Ref,
     inline_struct: StructFields,
+    inline_enum: *const Enum,
     inline_mask: ir.Ref,
     inline_vector: union(enum) { small: IntVector, wide: WideVector },
     enum_arg: []const u8,
@@ -2953,7 +2955,7 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
         },
         .parameter => |i| if (args[i] == .type_arg) args[i].type_arg.valueScalar() else error.UnsupportedSignature,
         .type_of => |i| switch (args[i]) {
-            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function, .inferred_record => error.UnsupportedSignature,
+            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_enum, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function, .inferred_record => error.UnsupportedSignature,
             else => sig.scalarParameter(i),
         },
         .peers => |query| blk: {
@@ -3614,7 +3616,7 @@ pub const Signature = struct {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
             .fixed, .shared_table, .inferred, .inferred_pointer, .inferred_array, .inferred_record => true,
-            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .value_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function => false,
+            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .value_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_struct, .inline_enum, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .function => false,
         };
     }
 
@@ -4711,7 +4713,7 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
         },
         .reify_int => {},
         .float, .float128, .bitcast, .int_cast, .float_cast, .float_from_int, .int_from_float, .abs => {},
-        .int, .negate, .bool_not, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
+        .int, .int_big, .negate, .bool_not, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
         .bit_not, .shl, .shr, .typeof_log2_int_type, .as_shift_operand => {},
         .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
         .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => {},
@@ -5093,7 +5095,7 @@ pub fn loopUpdates(p: *const Program, i: Inst.Index, stmt: Ast.Node.Index, basel
     const tail = try iteration.terminalExit(p.tree, p.zir, stmts, parts[0], i, cond.yes[0], produces_value);
     if (parts[0].len == 0) return error.UnsupportedBody;
     const last = parts[0][parts[0].len - 1];
-    if (tail.statements.len == stmts.len and (try p.exitTarget(last, exit_tag) != cond.yes[0] or p.data(last).@"break".operand != .void_value)) return error.UnsupportedBody;
+    if (tail.statements.len == stmts.len and p.tag(last) != .compile_error and (try p.exitTarget(last, exit_tag) != cond.yes[0] or p.data(last).@"break".operand != .void_value)) return error.UnsupportedBody;
     if (unroll and produces_value) return error.UnsupportedBody;
     const scope: iteration.Scope = if (unroll) .{ .inline_body = baseline } else .{ .runtime_body = baseline };
     try iteration.validateStatements(p.tree, p.zir, parts[0], tail.statements, scope);

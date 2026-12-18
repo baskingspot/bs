@@ -178,7 +178,7 @@ pub const Decl = struct {
             .target_cpu => try name.writer.writeByte('P'),
             .void_value => try name.writer.writeByte('z'),
             .null_enum => try name.writer.writeByte('N'),
-            .inline_tuple, .inline_struct, .inline_mask, .inline_vector => unreachable,
+            .inline_tuple, .inline_struct, .inline_enum, .inline_mask, .inline_vector => unreachable,
             .enum_arg => |member| try name.writer.print("e{d}:{s}", .{ member.len, member }),
             .function => |key| {
                 if (key.local) |e| try name.writer.print("L{d}:{s}", .{ e.prefix.len, e.prefix });

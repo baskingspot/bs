@@ -16,14 +16,14 @@ pub fn checkTag(fields: []const []const u8, tags: []const []const u8) !void {
 }
 
 /// Only a known tag selecting a void payload supplies a complete value.
-pub fn fromTag(values: []const i128, payloads: []const Inst.Ref, value: i128) !usize {
-    const index = std.mem.findScalar(i128, values, value) orelse return error.InvalidEnumTag;
+pub fn fromTag(values: []const i130, payloads: []const Inst.Ref, value: i130) !usize {
+    const index = std.mem.findScalar(i130, values, value) orelse return error.InvalidEnumTag;
     if (payloads[index] != .void_type) return error.TypeMismatch;
     return index;
 }
 
 test "sparse signed tags select payloads by value, not index" {
-    const values: []const i128 = &.{ 2, -3, 42 };
+    const values: []const i130 = &.{ 2, -3, 42 };
     const payloads: []const Inst.Ref = &.{ .u8_type, .void_type, .void_type };
     try testing.expectEqual(1, try fromTag(values, payloads, -3));
     try testing.expectEqual(2, try fromTag(values, payloads, 42));
