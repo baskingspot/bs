@@ -2864,9 +2864,11 @@ pub const Result = union(enum) {
     pub const Single = struct {
         child: Element,
         writable: bool,
+        // For *[const] *[const] Record, writable controls the slot alone.
+        inner_const: bool,
         is_volatile: bool,
         allow_zero: bool,
-        alignment: ?std.mem.Alignment = null,
+        alignment: ?std.mem.Alignment,
         array_len: ?u32,
 
         pub fn scalar(child: Scalar, passing: pointer.Passing) Single {
@@ -2875,7 +2877,7 @@ pub const Result = union(enum) {
 
         fn init(child: Element, passing: pointer.Passing) Single {
             assert(passing.isSingle());
-            return .{ .child = child, .writable = passing.writableSingle(), .is_volatile = passing.isVolatile(), .allow_zero = passing.allowZero(), .array_len = null };
+            return .{ .child = child, .writable = passing.writableSingle(), .inner_const = false, .is_volatile = passing.isVolatile(), .allow_zero = passing.allowZero(), .alignment = null, .array_len = null };
         }
 
         pub fn typeValue(ptr: Single) TypeValue {
@@ -2930,7 +2932,9 @@ pub const Result = union(enum) {
 
     pub fn arrayPointer(ty: FixedArray, mode: generic.Array.Mode) Single {
         assert(mode != .value);
-        return .{ .child = .{ .scalar = ty.elem }, .writable = mode == .writable, .is_volatile = false, .allow_zero = false, .array_len = ty.len };
+        var ptr = Single.scalar(ty.elem, if (mode == .writable) .writable else .read_only);
+        ptr.array_len = ty.len;
+        return ptr;
     }
 
     pub fn borrowsScalar(r: Result) bool {
@@ -6213,6 +6217,39 @@ fn namedErrorResult(p: *const Program, ref: Inst.Ref, set: ?ErrorSet, resolver: 
     };
 }
 
+fn factoryPointerResult(p: *const Program, decl: Decl, expr: []const Inst.Index, resolver: anytype) !?Result {
+    var prefix = expr;
+    var levels: [2]pointer.Passing = undefined;
+    var count: usize = 0;
+    while (prefix.len > 1 and count < levels.len and p.tag(prefix[prefix.len - 1]) == .ptr_type) {
+        const ptr = try pointer.decode(&p.zir, prefix[prefix.len - 1].toRef()) orelse return null;
+        prefix = prefix[0 .. prefix.len - 1];
+        if (ptr.elem != prefix[prefix.len - 1].toRef() or (ptr.passing != .writable and ptr.passing != .read_only)) return null;
+        levels[count] = ptr.passing;
+        count += 1;
+    }
+    if (count == 0 or prefix.len < 3) return null;
+    const last = prefix[prefix.len - 1];
+    const call: generic.Call = switch (p.tag(last)) {
+        .call => try generic.directCall(p.zir, prefix, last.toRef(), &.{}),
+        .field_call => blk: {
+            const field = p.zir.extraData(Inst.FieldCall, p.data(last).pl_node.payload_index);
+            if (p.tag(prefix[prefix.len - 2]) != .dbg_stmt or field.data.obj_ptr != prefix[prefix.len - 3].toRef() or p.tag(prefix[0]) != .decl_ref) return error.UnsupportedSignature;
+            for (prefix[1 .. prefix.len - 2], 0..) |step, i| {
+                if (p.tag(step) != .field_ptr or p.zir.extraData(Inst.Field, p.data(step).pl_node.payload_index).data.lhs != prefix[i].toRef()) return error.UnsupportedSignature;
+            }
+            break :blk .{ .name = p.zir.nullTerminatedString(field.data.field_name_start), .inst = last, .start = field.end, .count = field.data.flags.args_len, .params = &.{} };
+        },
+        else => return null,
+    };
+    const ty = try resolver.computedResult(decl, call, &.{});
+    if (ty != .record) return error.UnsupportedSignature;
+    if (count == 1) return .{ .single = .init(.{ .record = ty.record }, levels[0]) };
+    var slot = Result.Single.init(.{ .record_address = ty.record }, levels[0]);
+    slot.inner_const = levels[1] == .read_only;
+    return .{ .single = slot };
+}
+
 fn namedResult(p: *const Program, ref: Inst.Ref, optional: bool, resolver: anytype, context: ?Context) !?Result {
     const i = ref.toIndex() orelse return null;
     if (@TypeOf(resolver) != @TypeOf(null) and generic.captureSlot(p.zir, i) != null) {
@@ -6441,6 +6478,9 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             if (@TypeOf(resolver) != @TypeOf(null) and p.tag(last) == .call) {
                 const call = try generic.directCall(p.zir, body[0 .. body.len - 1], last.toRef(), &.{});
                 return resolver.computedResult(decl, call, &.{});
+            }
+            if (@TypeOf(resolver) != @TypeOf(null) and p.tag(last) == .ptr_type and body.len >= 5) {
+                if (try p.factoryPointerResult(decl, body[0 .. body.len - 1], resolver)) |ty| return ty;
             }
             if (@TypeOf(resolver) != @TypeOf(null) and body.len == 2 and
                 (p.tag(last) == .typeof_builtin or (p.tag(last) == .extended and p.data(last).extended.opcode == .typeof_peer)))

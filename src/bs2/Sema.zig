@@ -987,6 +987,7 @@ const Local = union(enum) {
     optional_record_address: struct { ptr: ir.Ref, ty: *const Program.Record },
     optional_record_storage: RecordValue,
     record_pointer_slot: RecordValue,
+    record_slot_ptr: struct { slot: RecordValue, writable: bool },
     container_pointer: struct { child: Inst.Index, ptr: ir.Ref, writable: bool, is_volatile: bool, local: bool },
     float_literal: f128,
     extended_float: Program.ExtendedFloat,
@@ -13718,6 +13719,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (s.pointerLocal(operand)) |v| if (v == .scalar_ptr) return s.loadScalar(v.scalar_ptr.ptr, v.scalar_ptr.ty);
             if (s.pointerAt(operand) != null) break :blk false;
             const base = try s.derefBase(operand, depth + 1) orelse return error.TypeMismatch;
+            if (base == .record_slot_ptr) return s.loadRecordSlot(base.record_slot_ptr.slot);
             if (base == .literal_view and base.literal_view.pointer) return base.literal_view.load();
             if (base == .comptime_address) return base.comptime_address.load(s);
             if (base == .pointer_word) return base.pointer_word.load();
@@ -14384,7 +14386,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (target == .single_pointer) {
                 const one = target.single_pointer;
                 if (one.optional or one.child != .scalar) return error.UnsupportedSignature;
-                return s.coerceSingle(cast.operand, depth, .{ .child = .{ .scalar = one.child.scalar }, .writable = one.writable, .is_volatile = one.is_volatile, .allow_zero = one.allow_zero, .alignment = one.alignment, .array_len = null });
+                return s.coerceSingle(cast.operand, depth, .{ .child = .{ .scalar = one.child.scalar }, .writable = one.writable, .inner_const = false, .is_volatile = one.is_volatile, .allow_zero = one.allow_zero, .alignment = one.alignment, .array_len = null });
             }
             if (target == .array_pointer) {
                 const ptr = target.array_pointer;
@@ -16667,7 +16669,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             if (depth >= 64) return error.ExpressionTooDeep;
             if (s.sliceAliasAddress(p.data(inst).un_node.operand)) |addr| return .{ .slice_address = addr };
             const local = try s.derefBase(p.data(inst).un_node.operand, depth + 1) orelse return null;
-            if (local == .pointer or local == .descriptor or local == .packed_ptr or local == .optional_slot) break :blk local;
+            if (local == .pointer or local == .descriptor or local == .packed_ptr or local == .optional_slot or local == .record_slot_ptr) break :blk local;
             if (local == .vector_ptr and !local.vector_ptr.is_volatile) {
                 var slots = local.vector_ptr.slots;
                 if (slots.writer != .none) slots.writer = base;
@@ -18689,7 +18691,7 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, source: 
     const mode = target.passing;
     if (mode.terminated() or mode == .slice_string or (!mode.isSlice() and !mode.isMany())) return error.UnsupportedExpression;
     const elem = target.elem;
-    if (elem != .scalar and elem != .row and elem != .record) return error.UnsupportedExpression;
+    if (elem != .scalar and elem != .row and elem != .record and elem != .record_address) return error.UnsupportedExpression;
     if (elem == .record and elem.record.hasBorrow(.any)) return error.TypeMismatch;
     var view: Many = switch (source) {
         .packed_ptr => |v| blk: {
@@ -24431,6 +24433,14 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
     };
     if (s.pointerAt(store.lhs) != null) return false;
     const target = try s.localAt(store.lhs, 0) orelse return false;
+    if (target == .record_slot_ptr) {
+        const dest = target.record_slot_ptr;
+        if (!dest.writable) return error.TypeMismatch;
+        // The returned slot has no local owner to retain a stack borrow.
+        const slot = dest.slot;
+        if (try s.storeRecordPointer(slot.ptr, 0, slot.ty, .{ .target = null, .writable = slot.borrow == .writable }, store.rhs, 0)) return error.UnsupportedBody;
+        return true;
+    }
     if (target == .vector_storage) {
         if (target.vector_storage.writer != store.lhs) return error.TypeMismatch;
         try s.assignVector(target.vector_storage, store.rhs, 0);
@@ -25835,11 +25845,10 @@ fn writableRecord(s: *Sema, ref: Inst.Ref) !?RecordValue {
 
 fn factoryFieldAddress(s: *Sema, record: *const Program.Record, index: usize, rhs: Inst.Ref) !RecordAddress {
     if (record.factory != null) return error.UnsupportedBody;
-    const file = s.files.by_path.getIndex(record.file).?;
-    const layout = try PointerLayout.resolve(s, .{ .file = file, .container = record.inst, .name = record.name }, 0);
-    const owner = s.files.by_path.values()[file];
+    const field = try PointerLayout.recordMember(s, record, index);
+    const owner = s.files.by_path.get(record.file).?;
     const zir = &owner.program.zir;
-    const raw = layout.fields[index].raw;
+    const raw = field.raw;
     const ptr = try pointer.decode(zir, raw.ty) orelse return error.UnsupportedBody;
     if (ptr.passing != .writable and ptr.passing != .read_only) return error.UnsupportedBody;
     if (!try Program.generic.Callback.factoryPointer(zir, raw.type_body[0 .. raw.type_body.len - 1], raw.ty)) return error.UnsupportedBody;
@@ -30507,6 +30516,12 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 if (s.mayBorrowLocal(ptr)) return error.UnsupportedBody;
                 break :blk ptr;
             };
+            if (single.child == .record_address) {
+                const cast = PointerCast.read(p, ref) orelse return error.UnsupportedBody;
+                const view = (try cast.contextual(s, ref, single.child, .forMany(!single.writable, false), null, depth)).slice_ptr;
+                if (view.local_storage) return error.UnsupportedBody;
+                break :blk view.ptr;
+            }
             if (single.child == .incomplete or single.child == .record) {
                 const addr = try s.recordAddress(ref, single.child, single.writable, false, single.alignment, depth + 1);
                 if (addr.local) return error.UnsupportedBody;
@@ -33166,6 +33181,10 @@ fn singleResult(s: *Sema, ref: Inst.Ref, call: Emitted) !Local {
         } };
     }
     const ty = call.ty.singlePayload().?;
+    if (ty.child == .record_address) return .{ .record_slot_ptr = .{
+        .slot = .{ .ty = ty.child.record_address, .ptr = ptr, .borrow = if (ty.inner_const) .read_only else .writable, .borrows_local = call.borrows_local },
+        .writable = ty.writable,
+    } };
     if (ty.child == .incomplete or ty.child == .record) return recordBorrow(ty.child, ptr, ty.writable, call.borrows_local);
     if (ty.array_len) |len| return .{ .sequence = .{
         .elem = ty.child,
@@ -35504,7 +35523,7 @@ const CallArguments = struct {
         if (result) |ty| {
             // A returned pointer may name the record itself, even when none
             // of its fields borrow local storage.
-            if (ty == .optional_single or ty == .error_optional_single or (ty == .single and ty.single.child == .record) or (ty == .error_single and ty.error_single.payload.child == .incomplete)) for (records) |arg| {
+            if (ty == .optional_single or ty == .error_optional_single or (ty == .single and (ty.single.child == .record or ty.single.child == .record_address)) or (ty == .error_single and ty.error_single.payload.child == .incomplete)) for (records) |arg| {
                 borrow.local = borrow.local or arg.local_address;
             };
             if (ty.indirectLayout()) |layout| {
@@ -36419,6 +36438,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     break :blk .{ .inferred_single = .{
                         .child = ptr.element(),
                         .writable = ptr.writable,
+                        .inner_const = false,
                         .is_volatile = ptr.is_volatile,
                         .allow_zero = ptr.allow_zero,
                         .alignment = ptr.field_alignment,

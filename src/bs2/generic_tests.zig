@@ -776,6 +776,56 @@ test "only a referenced nested record runs checks even when the generic ignores 
     }
 }
 
+test "factory pointer results distinguish the slot from its pointee" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Lib = @import("lib.zig");
+        \\var raw: usize = 0;
+        \\var item: u32 = 42;
+    ;
+    const tail =
+        \\Lib.Box(u32) { return @ptrCast(&raw); }
+        \\export fn start() u32 {
+        \\    raw = @intFromPtr(&item);
+        \\    const ptr = slot().*;
+        \\    ptr.value += 1;
+        \\    return ptr.value;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "fn slot() **" ++ tail },
+        .{ .path = "lib.zig", .bytes = "pub fn Box(comptime T: type) type { return extern struct { value: T }; }" },
+    };
+    try tests.checkFiles(&s, &files, "start", 43);
+    files[0].bytes = head ++ "fn slot() *const *" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 43);
+    files[0].bytes = head ++ "fn slot() **const " ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[0].bytes = head ++ "fn slot() ***" ++ tail;
+    try testing.expectError(error.UnsupportedSignature, s.beginFiles(&files, "start"));
+
+    const store =
+        \\ { return @ptrCast(&raw); }
+        \\export fn start() u32 {
+        \\    var local: Lib.Box(u32) = .{ .value = 7 };
+        \\    slot().* = &local;
+        \\    return 0;
+        \\}
+    ;
+    files[0].bytes = head ++ "fn slot() *const *Lib.Box(u32)" ++ store;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[0].bytes = head ++ "fn slot() **Lib.Box(u32)" ++ store;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    files[0].bytes = head ++ "fn slot() **Lib.Box(i32)" ++ store;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[0].bytes = head ++
+        \\fn one() *Lib.Box(u32) { return @ptrCast(&item); }
+        \\export fn start() u32 { const ptr = one(); return ptr.value; }
+    ;
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "a factory check demands the nested record in its specialization" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
