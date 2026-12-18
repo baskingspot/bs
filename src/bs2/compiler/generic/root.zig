@@ -18,6 +18,7 @@ pub const Type = union(enum) {
     enum_decl: Inst.Index,
     any_type,
     parameter: usize,
+    vector_child: usize,
     slice: Slice,
     array: Array,
     reify_int: struct { params: []const Inst.Index, inst: Inst.Index },
@@ -476,10 +477,36 @@ fn intOperands(zir: Zir, body: []const Inst.Index) Error!void {
     }
 }
 
+pub fn typeInfoOperand(zir: Zir, field: Inst.Field) ?Inst.Ref {
+    const ptr = field.lhs.toIndex() orelse return null;
+    const ref = zir.instructions.get(@backingInt(ptr));
+    if (ref.tag != .ref) return null;
+    const info = zir.instructions.get(@backingInt(ref.data.un_tok.operand.toIndex() orelse return null));
+    if (info.tag != .type_info) return null;
+    return info.data.un_node.operand;
+}
+
+pub fn typeInfoMember(zir: Zir, i: Inst.Index, kind: []const u8, name: []const u8) ?Inst.Ref {
+    const load = zir.instructions.get(@backingInt(i));
+    if (load.tag != .field_ptr_load) return null;
+    const member = zir.extraData(Inst.Field, load.data.pl_node.payload_index).data;
+    const owner = zir.instructions.get(@backingInt(member.lhs.toIndex() orelse return null));
+    if (owner.tag != .field_ptr or !std.mem.eql(u8, zir.nullTerminatedString(member.field_name_start), name)) return null;
+    const field = zir.extraData(Inst.Field, owner.data.pl_node.payload_index).data;
+    if (!std.mem.eql(u8, zir.nullTerminatedString(field.field_name_start), kind)) return null;
+    return typeInfoOperand(zir, field);
+}
+
 fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []const Inst.Index) Error!Type {
     if (body.len == 0) return direct(result, params);
     if (try fixedArray(zir, body, result, params)) |array| return .{ .array = array };
     const last = body[body.len - 1];
+    if (body.len == 4 and result == last.toRef()) {
+        if (typeInfoMember(zir, last, "vector", "child")) |operand_ref| {
+            const ty = try direct(operand_ref, params);
+            if (ty == .parameter) return .{ .vector_child = ty.parameter };
+        }
+    }
     if (result == last.toRef() and zir.instructions.items(.tag)[@backingInt(last)] == .vector_type) {
         for (body[0 .. body.len - 1]) |step| if (zir.instructions.items(.tag)[@backingInt(step)] != .int) return error.UnsupportedSignature;
         return .{ .ref = result };

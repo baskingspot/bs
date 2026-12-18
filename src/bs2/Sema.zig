@@ -8716,7 +8716,7 @@ const NamedParams = struct {
     fn signatureType(params: *NamedParams, ref: Inst.Ref) !NamedType {
         const p = &params.file.program;
         const s = params.sema;
-        if (ref.toIndex()) |i| if (p.typeInfoMember(i, "enum", "tag_type")) |target| {
+        if (ref.toIndex()) |i| if (Program.generic.typeInfoMember(p.zir, i, "enum", "tag_type")) |target| {
             const ty = try s.namedType(params.file, target, params.call);
             if (ty != .enum_type) return error.TypeMismatch;
             return .{ .integer = try ty.enum_type.runtimeTag() };
@@ -13404,7 +13404,14 @@ fn reduceVector(s: *Sema, i: Inst.Index, depth: u32) !Local {
         if (std.meta.stringToEnum(ir.Reduce, @tagName(op))) |mask_op| return .{ .boolean = try s.add(.{ .width = .byte, .kind = .{ .reduce_mask = .{ .mask = matches.bool_vector, .op = mask_op } } }) };
         matches = try s.unpackMask(matches.bool_vector);
     }
-    if (matches == .float_vector or matches.extendedVector() != null) return s.reduceFloat(op, matches);
+    if (matches.extendedVector() != null) return s.reduceFloat(op, matches);
+    if (matches == .vector_arg) matches = try s.argumentLanes(matches.vector_arg);
+    if (matches == .indirect_vector) {
+        const v = matches.indirect_vector;
+        if (try vectorScalar(v.ty) != .boolean) return error.UnsupportedVectorValue;
+        matches = try s.loadLanes(v.ptr, .boolean, v.ty.len, false);
+    }
+    if (matches == .float_vector) return s.reduceFloat(op, matches);
     const tag: ?Inst.Tag = switch (op) {
         .Add => .addwrap,
         .Mul => .mulwrap,
@@ -31323,9 +31330,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             // data address here would lose the numbers before the operator runs.
             if (s.evaluation.depth != 0 and g.wrapper == .plain) {
                 if (sig.indirect_vectors[index]) |source| if (instance[source] == .type_arg) {
-                    if (g.result == .type_call or (g.result == .parameter and g.result.parameter == source)) {
+                    if (g.result == .type_call or (g.result == .vector_child and g.result.vector_child == source) or (g.result == .parameter and g.result.parameter == source)) {
                         instance[index] = try s.vectorArgument(i, arg, depth + 1, instance[source].type_arg.vector);
-                        if (g.result == .type_call) inline_only = true;
+                        if (g.result != .parameter) inline_only = true;
                         continue;
                     }
                 };
@@ -33166,7 +33173,7 @@ fn typeInfoField(s: *Sema, field: Inst.Field) !?Local {
     const binding = if (s.locals.get(source)) |local|
         if (local == .type_info) local.type_info.* else return null
     else
-        try s.reflectionBinding(p.typeInfoOperand(field) orelse return null);
+        try s.reflectionBinding(Program.generic.typeInfoOperand(p.zir, field) orelse return null);
     if (!std.mem.eql(u8, name, @tagName(try typeId(binding)))) return error.TypeMismatch;
     const payload = try s.infoPayload(binding);
     return payload;

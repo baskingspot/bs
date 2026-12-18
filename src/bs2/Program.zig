@@ -4047,6 +4047,7 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
     const args = sig.instance;
     return switch (ty) {
         .ref => |ref| p.typeValue(ref).valueScalar(),
+        .vector_child => (sig.boundType(p, ty) orelse return error.TypeMismatch).valueScalar(),
         .reify_int => blk: {
             const int = try p.reifiedInt(ty, sig);
             if (int.bits() > 128) return error.UnsupportedSignature;
@@ -4076,24 +4077,6 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
     };
 }
 
-pub fn typeInfoMember(p: *const Program, i: Inst.Index, kind: []const u8, name: []const u8) ?Inst.Ref {
-    if (p.tag(i) != .field_ptr_load) return null;
-    const member = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
-    const owner = member.lhs.toIndex() orelse return null;
-    if (p.tag(owner) != .field_ptr or !std.mem.eql(u8, p.zir.nullTerminatedString(member.field_name_start), name)) return null;
-    const field = p.zir.extraData(Inst.Field, p.data(owner).pl_node.payload_index).data;
-    if (!std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), kind)) return null;
-    return p.typeInfoOperand(field);
-}
-
-pub fn typeInfoOperand(p: *const Program, field: Inst.Field) ?Inst.Ref {
-    const ptr = field.lhs.toIndex() orelse return null;
-    if (p.tag(ptr) != .ref) return null;
-    const info = p.data(ptr).un_tok.operand.toIndex() orelse return null;
-    if (p.tag(info) != .type_info) return null;
-    return p.data(info).un_node.operand;
-}
-
 pub fn backingQuery(p: *const Program, i: Inst.Index) ?struct { ty: Inst.Ref, overlay: bool } {
     if (p.tag(i) != .optional_payload_safe and p.tag(i) != .optional_payload_unsafe) return null;
     const load = p.data(i).un_node.operand.toIndex() orelse return null;
@@ -4106,7 +4089,7 @@ pub fn backingQuery(p: *const Program, i: Inst.Index) ?struct { ty: Inst.Ref, ov
     const name = p.zir.nullTerminatedString(info.field_name_start);
     const overlay = std.mem.eql(u8, name, "union");
     if (!overlay and !std.mem.eql(u8, name, "struct")) return null;
-    return .{ .ty = p.typeInfoOperand(info) orelse return null, .overlay = overlay };
+    return .{ .ty = generic.typeInfoOperand(p.zir, info) orelse return null, .overlay = overlay };
 }
 
 /// @field(object, name) wraps the name in a comptime block
@@ -4258,7 +4241,7 @@ pub const Signature = struct {
                 while (it.next()) |i| if (!sig.instance[i].isLiteral()) break :blk false;
                 break :blk true;
             },
-            .any_type, .slice, .array, .pointer, .prototype, .callback, .options, .enum_decl, .type_call, .reify_int => false,
+            .any_type, .slice, .array, .pointer, .prototype, .callback, .options, .enum_decl, .type_call, .reify_int, .vector_child => false,
         };
     }
 
@@ -4352,7 +4335,7 @@ pub const Signature = struct {
     }
 
     fn infoInt(instance: []const Argument, p: *const Program, params: []const Inst.Index, i: Inst.Index, name: []const u8) !Int {
-        const ty = try arrayTypeValue(instance, p, params, p.typeInfoMember(i, "int", name) orelse return error.UnsupportedSignature);
+        const ty = try arrayTypeValue(instance, p, params, generic.typeInfoMember(p.zir, i, "int", name) orelse return error.UnsupportedSignature);
         return if (ty == .layout_int) ty.layout_int else ty.integer();
     }
 
@@ -4510,6 +4493,7 @@ pub const Signature = struct {
         return switch (ty) {
             .ref => |ref| p.typeValue(ref),
             .parameter => |i| if (sig.instance[i] == .type_arg) sig.instance[i].type_arg else return null,
+            .vector_child => |i| if (sig.instance[i] == .type_arg and sig.instance[i].type_arg == .vector) sig.instance[i].type_arg.vector.lane.child() else null,
             .type_of => |i| sig.indirectType(i),
             else => return null,
         };

@@ -2037,6 +2037,26 @@ test "a scoped mask exit reads the updated padded accumulator before the back ed
     , "main", 42);
 }
 
+test "a generic reduction returns the reflected lane at comptime and runtime" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn combine(comptime V: type, x: V) @typeInfo(V).vector.child {
+        \\    return @reduce(.Xor, x);
+        \\}
+        \\fn check(comptime V: type, comptime input: V, expected: @typeInfo(V).vector.child) bool {
+        \\    const folded = comptime combine(V, input);
+        \\    return folded == expected and combine(V, input) == expected;
+        \\}
+        \\export fn main() u8 {
+        \\    if (!check(@Vector(3, bool), .{ false, true, false }, true)) return 1;
+        \\    if (!check(@Vector(3, bool), .{ true, false, true }, false)) return 2;
+        \\    if (!check(@Vector(3, i8), .{ -8, 5, 2 }, -1)) return 3;
+        \\    return 42;
+        \\}
+    , "main", 42);
+}
+
 test "signed reductions agree with Zig for every leading byte, including wraparound" {
     inline for (comptime std.meta.tags(std.lang.ReduceOp)) |op| {
         var s = Session.init(testing.allocator);
