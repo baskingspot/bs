@@ -50,7 +50,9 @@ test "narrowing cannot assume forwarded or imported errors are local literals" {
 }
 
 test "captured loop and comptime exits save the result before both frames unwind" {
-    var s = Session.init(gpa);
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
     defer s.deinit();
     const source =
         \\var events: u8 = 0;
