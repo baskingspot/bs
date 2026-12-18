@@ -1916,9 +1916,9 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
     const decl = bound.decl;
     const str = try p.constantString(decl);
     const block = if (scope == .lexical) p.arrayBlock(decl) else null;
-    if (target.fields.len != 0 and str == null and block == null) return null;
-    const computed = if (block) |root| try s.blockArray(bound, root) else null;
     const global = decl.kind == .@"var" and scope != .local;
+    if (target.fields.len != 0 and !global and str == null and block == null) return null;
+    const computed = if (block) |root| try s.blockArray(bound, root) else null;
     const initializer = if (!global and computed == null and str == null) try p.constantArray(decl) orelse return null else null;
     return .{
         .decl = bound,
@@ -2165,7 +2165,9 @@ fn replayBindings(s: *Sema, previous: []const Dependency, dest: *std.ArrayList(B
                 var current = if (old.scope == .local) local: {
                     const decl = s.localMember(old.scope.local, old.target.?.start.decl) catch break;
                     break :local s.bindLocalArray(old.scope.local, decl, old.order) catch break;
-                } else if (old.target) |target|
+                } else if (old.kind == .global)
+                    (s.bindGlobal(old.target.?, old.order) catch break) orelse break
+                else if (old.target) |target|
                     (s.bindData(target, old.order) catch break) orelse break
                 else inline_data: {
                     var dep = old;
@@ -4127,7 +4129,6 @@ fn memberType(s: *Sema, p: *const Program, e: Program.Enclosing, index: Inst.Ind
 }
 
 fn rootLocal(s: *Sema, i: Inst.Index) !Local {
-    if (try s.globalAddress(i.toRef())) |addr| return s.loadScalar(addr.ptr, addr.ty);
     if (try s.platformCondition(i)) |yes| return .{ .boolean = try s.coerce(.{ .literal = @intFromBool(yes) }, byte) };
     var fields: [names.max_fields][]const u8 = undefined;
     var target = try names.readLexical(&s.file.program.zir, i.toRef(), null, &fields);
@@ -4136,6 +4137,10 @@ fn rootLocal(s: *Sema, i: Inst.Index) !Local {
     const expr = if (p.tag(i) == .field_ptr_load) p.data(i).pl_node.src_node.toAbsolute(s.baseline) else null;
     var walk: ScalarWalk = .lexical(s);
     const bound = try s.bindConstant(s.file, target, &walk, expr);
+    if (bound.decl.kind == .@"var") {
+        const binding = try s.globalData(target, s.next_order, bound, walk.reached);
+        return s.loadScalar(try s.dataAddress(binding), .{ .integer = binding.dependency.kind.global.ty });
+    }
     if (try s.fileLiteral(bound, walk.reached.items)) |local| return local;
     if (bound.receiver) |r| {
         var origin: Files.Origin = .empty;
@@ -6831,17 +6836,38 @@ fn dataAddress(s: *Sema, binding: Binding) !ir.Ref {
     return ptr;
 }
 
+fn globalData(s: *Sema, target: names.Path, order: u32, bound: Files.ScalarDecl, reached: std.ArrayList(Files.Namespace)) !Binding {
+    if (s.evaluation.depth != 0) return error.RuntimeArgument;
+    const decl = if (bound.index) |index| bound.file.declaration(index) else member: {
+        const owner = bound.owner orelse return error.UnsupportedDeclaration;
+        if (s.caller.enclosing) |e| if (bound.file == s.file and owner == e.owner and (e.factory != null or e.source != null)) return error.UnsupportedDeclaration;
+        // Every relocation is rebound on replay. Within this revision, all
+        // spellings of a member must point at one cell in its defining file.
+        const file = bound.file;
+        const symbol = try s.symbols.print(":global:{d}:{s}:{d}:{s}", .{ file.path.len, file.path, @backingInt(owner), file.program.zir.nullTerminatedString(bound.decl.name) });
+        break :member Files.Decl.init(file, bound.decl, symbol);
+    };
+    return try s.dataBinding(target, .lexical, order, decl, reached) orelse unreachable;
+}
+
+fn bindGlobal(s: *Sema, target: names.Path, order: u32) !?Binding {
+    var walk: ScalarWalk = .lexical(s);
+    const bound = try s.bindConstant(s.file, target, &walk, null);
+    if (bound.decl.kind != .@"var") return null;
+    const binding = try s.globalData(target, order, bound, walk.reached);
+    return binding;
+}
+
 fn globalBinding(s: *Sema, ref: Inst.Ref) !?Binding {
-    const p = &s.file.program;
-    const name = p.declName(ref) catch return null;
-    const decl = p.decls.get(name) orelse return null;
-    if (decl.kind != .@"var") return null;
-    return s.bindData(.decl(name), s.next_order);
+    var fields: [names.max_fields][]const u8 = undefined;
+    var target = names.readLexical(&s.file.program.zir, ref, null, &fields) catch return null;
+    if (target.start == .import and target.fields.len == 0) return null;
+    target.fields = try s.arena.dupe([]const u8, target.fields);
+    return s.bindGlobal(target, s.next_order);
 }
 
 fn globalAddress(s: *Sema, ref: Inst.Ref) !?struct { ptr: ir.Ref, ty: Program.Scalar } {
     const binding = try s.globalBinding(ref) orelse return null;
-    if (s.evaluation.depth != 0) return error.RuntimeArgument;
     return .{ .ptr = try s.dataAddress(binding), .ty = .{ .integer = binding.dependency.kind.global.ty } };
 }
 
@@ -10077,7 +10103,7 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref) !?struct { base: Inst.Ref, ptr: ir.Ref, 
     };
     const base = if (p.tag(parent) == .ref) p.data(parent).un_tok.operand else outer.lhs;
     const obj = s.locals.get(base) orelse {
-        var target = try s.fieldTarget(base) orelse return error.UnsupportedBody;
+        var target = try s.fieldTarget(base) orelse return null;
         if (target.pointer_only) return error.TypeMismatch;
         if (target.ty == .slice_string or (target.ty == .slice and !target.ty.slice.optional)) {
             // The record owns the length word even when the elements are const.
@@ -10240,10 +10266,10 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         }
         if (field.ty != .array) return s.storeField(field.ptr, field.offset, field.record, field.ty, store.rhs, 0);
     }
-    if (try s.assignIndirect(store)) return;
     if (try s.globalAddress(store.lhs)) |addr| {
         return s.storeScalar(addr.ptr, 0, addr.ty, store.rhs, 0);
     }
+    if (try s.assignIndirect(store)) return;
     if (s.elementTarget(store.lhs)) |target| {
         if (s.locals.get(target.lhs)) |base| if (base == .vector_storage) {
             const seq = base.vector_storage;

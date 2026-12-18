@@ -312,6 +312,31 @@ test "global edits relink initial bytes and recompile only users of a changed ty
     try testing.expectEqual(3, s.committed.?.reused);
 }
 
+test "qualified and lexical stores share the declaring namespace across alias edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const A = struct {
+        \\    var n: u16 = 5;
+        \\    fn inc() void { n += 3; }
+        \\};
+        \\const B = struct { var n: u16 = 9; };
+        \\const Selected =
+    ;
+    const body =
+        \\export fn start() u16 {
+        \\    Selected.n *= 2;
+        \\    A.inc();
+        \\    return A.n * 10 + B.n;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ " A;" ++ body, "start", 139);
+    try tests.checkSource(&s, prefix ++ " B;" ++ body, "start", 98);
+    try testing.expectEqual(2, s.committed.?.data.count());
+    try testing.expectEqual(2, s.committed.?.reused);
+    try tests.checkSource(&s, prefix ++ " A;" ++ body, "start", 139);
+}
+
 test "signed global stores in a loop and a callee share storage" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
