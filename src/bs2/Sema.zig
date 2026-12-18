@@ -6412,7 +6412,14 @@ const LayoutQuery = struct {
                 return .{ .layout = try child.layout.array(len), .bits = if (child.bits) |bits| bits * len else null };
             },
             .field_ptr_load => if (q.scalar == null) {
-                if (try q.sema.tryImportRecord(ref)) |record| return q.recordLayout(record);
+                const imported = q.sema.tryImportRecord(ref) catch |err| {
+                    // Files cannot select a ?type fallback. Only supersede the
+                    // record error if Sema resolves the selected enum.
+                    if (err != error.UnsupportedExpression) return err;
+                    const e = try q.sema.enumTarget(operand) orelse return err;
+                    return q.integerShape(e.tag.bits());
+                };
+                if (imported) |r| return q.recordLayout(r);
                 if (try q.conditionalShape(ref, depth)) |info| return info;
             },
             .decl_val, .extended => {
@@ -21545,7 +21552,10 @@ fn observedEnum(s: *Sema, file: *const Files.File, inst: Inst.Index, name: []con
     } else if (std.mem.cutScalar(u8, name, ':')) |parts| {
         const p = &file.program;
         try s.reads.append(s.arena, .declSource(p, p.decls.getIndex(parts[0]) orelse return error.UnsupportedSignature));
-    } else return try s.rootEnum(name) orelse error.TypeMismatch;
+    } else {
+        if (try s.rootEnum(name)) |ty| return ty;
+        return try s.namedEnum(.decl(name), false) orelse error.TypeMismatch;
+    }
     return s.fileEnum(file, inst, name);
 }
 

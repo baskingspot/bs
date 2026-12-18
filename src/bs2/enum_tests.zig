@@ -72,7 +72,10 @@ test "callback and implementation share the enum selected by a null optional typ
     const caller =
         \\const File = @import("file.zig");
         \\const Ops = struct { check: *const fn (@import("dir.zig").Mode) u8 };
-        \\fn check(mode: File.Mode) u8 { return if (@backingInt(mode) == 511) 42 else 1; }
+        \\fn check(mode: File.Mode) u8 {
+        \\    if (@sizeOf(File.Mode) == 0) return 0;
+        \\    return if (mode.bits() == 511) @sizeOf(@import("dir.zig").Mode) else 1;
+        \\}
         \\export fn start() u8 { const ops: Ops = .{ .check = check }; return ops.check(.dir); }
     ;
     var files = [_]Session.Source{
@@ -80,15 +83,23 @@ test "callback and implementation share the enum selected by a null optional typ
         .{ .path = "dir.zig", .bytes = "pub const Mode = @import(\"file.zig\").Mode;" },
         .{ .path = "file.zig", .bytes =
         \\const Options = @import("options.zig");
-        \\pub const Mode = Options.Mode orelse if (Options.Bits != u0) enum(Options.Bits) { dir = 511, _ } else enum(u16) { dir = 7, _ };
+        \\pub const Mode = Options.Mode orelse if (Options.Bits != u0) enum(Options.Bits) {
+        \\    dir = 511, _,
+        \\    pub fn bits(self: @This()) Options.Bits { return @backingInt(self); }
+        \\} else enum(u16) {
+        \\    dir = 7, _,
+        \\    pub fn bits(self: @This()) u16 { return @backingInt(self); }
+        \\};
         },
         .{ .path = "options.zig", .bytes =
         \\const root = @import("root");
         \\pub const Mode: ?type = if (@hasDecl(root, "override")) root.override else null;
-        \\pub const Bits = u32;
+        \\pub const Bits = if (@import("builtin").abi == .gnu) u16 else u32;
         },
     };
-    try tests.checkFiles(&s, &files, "start", 42);
+    try tests.checkFiles(&s, &files, "start", 4);
+    s.abi = .gnu;
+    try tests.checkFiles(&s, &files, "start", 2);
     files[3].bytes = "pub const Mode: ?type = null; pub const Bits = u0;";
     try tests.checkFiles(&s, &files, "start", 1);
     files[3].bytes = "pub const Mode: ?type = u64; pub const Bits = u0;";
@@ -278,6 +289,9 @@ test "version-selected defaults distinguish false from null and follow imported 
     // Change only the target: 6.6 now lies above its maximum.
     s.linux_range.max = .{ .major = 6, .minor = 5, .patch = 99 };
     try tests.checkFiles(&s, &files, "start", 7);
+    // At the inclusive maximum the query becomes null, so use the fallback.
+    s.linux_range.max = .{ .major = 6, .minor = 6, .patch = 0 };
+    try tests.checkFiles(&s, &files, "start", 42);
 }
 
 test "file singleton keeps the signed tag of a target-selected enum" {
