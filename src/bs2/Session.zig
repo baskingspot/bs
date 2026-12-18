@@ -358,7 +358,7 @@ const Snapshot = struct {
             .wide, .extended, .record, .optional_record, .array, .slice, .optional_slice, .single, .optional_single, .descriptor_ptr, .bare_error, .optional_error, .optional_union, .error_wide, .error_single, .error_optional_single, .error_slice, .error_record, .error_tagged => return error.UnsupportedEntry,
             .bare_status => unreachable,
             .never, .plain_void => {}, // Only void reaches startup again, with zero.
-            .error_void => s.startup.result = .error_void,
+            .error_void, .error_never => s.startup.result = .error_void,
             .scalar, .error_scalar => {
                 const ty = if (result == .scalar) result.scalar else result.error_scalar.payload;
                 if (ty != .integer or ty.integer != ir.Width.byte.integer()) return error.UnsupportedEntry;

@@ -2162,6 +2162,7 @@ pub const Result = union(enum) {
     plain_void,
     never,
     error_void: ?ErrorSet,
+    error_never: ?ErrorSet,
     error_scalar: ErrorScalar,
     optional_union: ErrorScalar,
     bare_error: ?ErrorSet,
@@ -2262,7 +2263,7 @@ pub const Result = union(enum) {
     }
 
     pub fn fallible(r: Result) bool {
-        return r == .error_void or r.hasErrorPayload();
+        return r == .error_void or r == .error_never or r.hasErrorPayload();
     }
 
     pub fn hasErrorPayload(r: Result) bool {
@@ -2283,7 +2284,7 @@ pub const Result = union(enum) {
             .error_slice => |ty| ty.errors,
             .error_record => |ty| ty.errors,
             .error_tagged => |ty| ty.errors,
-            .error_void, .bare_error, .optional_error => |set| set,
+            .error_void, .error_never, .bare_error, .optional_error => |set| set,
             else => null,
         };
     }
@@ -2346,7 +2347,7 @@ pub const Result = union(enum) {
 
     pub fn storage(r: Result) ir.Width {
         return switch (r) {
-            .never, .plain_void, .bare_status, .error_void, .error_wide, .error_single, .error_optional_single, .error_slice, .error_record, .error_tagged => .byte,
+            .never, .plain_void, .bare_status, .error_void, .error_never, .error_wide, .error_single, .error_optional_single, .error_slice, .error_record, .error_tagged => .byte,
             .scalar => |ty| ty.storage(),
             // Records and arrays return the caller's address, slices the borrowed pointer.
             // An absent optional returns zero without initializing the payload.
@@ -5175,6 +5176,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             break :blk .{ .error_single = .{ .payload = Result.arrayPointer(try Signature.fixedArray(&.{}, p, array), array.mode), .errors = set } };
         }
         if (ty.payload == .void_type) break :blk .{ .error_void = set };
+        if (ty.payload == .noreturn_type) break :blk .{ .error_never = set };
         if (ty.payload == .u128_type) break :blk .{ .error_wide = .{ .payload = try Int.init(.unsigned, 128), .errors = set } };
         if (try p.taggedResult(ty.payload, set)) |tagged| break :blk tagged;
         if (ty.payload.toIndex()) |i| if (p.tag(i) == .optional_type) switch (try p.optionalResult(i, resolver, context)) {

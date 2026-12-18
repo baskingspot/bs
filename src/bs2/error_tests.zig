@@ -109,6 +109,34 @@ test "discarded arms evaluate only the taken exits in source order" {
     try testing.expectEqual(49, try graph.execute(&.{0}, &frames, &scratch, .{ .blocks = 64 }, &mem));
 }
 
+test "noreturn success removes only the success edge and preserves both failures" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\{ if (x) return error.Z; return error.A; }
+        \\fn forward(x: bool) anyerror {
+        \\    try fail(x);
+        \\    @compileError("continued after try");
+        \\}
+        \\fn recover() anyerror {
+        \\    fail(false) catch return error.Other;
+        \\    @compileError("continued after catch");
+        \\}
+        \\export fn start() u8 {
+        \\    if (fail(true)) { @compileError("success"); } else |err| {
+        \\        if (err != error.Z) return 1;
+        \\    }
+        \\    if (forward(true) != error.Z or forward(false) != error.A) return 2;
+        \\    if (recover() != error.Other) return 3;
+        \\    return 42;
+        \\}
+    ;
+    const explicit = "fn fail(x: bool) error{Z,A}!";
+    try tests.checkSource(&s, explicit ++ "noreturn" ++ body, "start", 42);
+    try testing.expectError(error.ComptimeError, s.begin(explicit ++ "void" ++ body, "start"));
+    try tests.checkSource(&s, "fn fail(x: bool) !noreturn" ++ body, "start", 42);
+}
+
 test "error name views follow relocated identities and keep the terminator outside the length" {
     var s = Session.init(gpa);
     defer s.deinit();

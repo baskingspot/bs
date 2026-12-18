@@ -19890,6 +19890,19 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, result: ?Program.R
         const decoded = try error_flow.tryOperand(p.tree, p.zir, node, inst);
         defers = decoded.defers;
         const depth = if (use == .nested) use.nested else 0;
+        // A bare anyerror carries a symbol address, not the union's status byte.
+        if (result.? == .bare_error and use == .statement) {
+            if (defers.len != s.deferred.items.len) return error.UnsupportedBody;
+            const failure, const codes = switch (decoded.source) {
+                .call => try s.callWithErrorNames(decoded.operand, depth),
+                .stored => try s.savedWithErrorNames(decoded.operand),
+                .unwrap_optional => return error.TypeMismatch,
+            };
+            if (failure.ty != .error_never) return error.TypeMismatch;
+            const word = try s.bareErrorWord(result.?.bare_error, .{ .captured_error = .{ .names = codes, .ref = failure.value } });
+            try s.endExit(word, defers);
+            return true;
+        }
         switch (decoded.source) {
             .stored => {
                 if (s.knownSuccess(decoded.operand)) |payload| {
@@ -19914,16 +19927,16 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, result: ?Program.R
         break :blk returned.emitted;
     };
     if (defers.len != s.deferred.items.len) return error.UnsupportedBody;
+    if (!call.ty.fallible()) return error.TypeMismatch;
     switch (use) {
-        .statement => if (call.ty != .error_void) return error.TypeMismatch,
+        .statement => if (call.ty.hasErrorPayload()) return error.TypeMismatch,
         .payload, .nested => if (!call.ty.hasErrorPayload()) return error.TypeMismatch,
-        .discard => if (!call.ty.fallible()) return error.TypeMismatch,
+        .discard => {},
     }
     const raw = try s.errorStatus(call);
-    const zero = try s.coerce(.{ .literal = 0 }, byte);
-    var edge = try s.compare(.neq, raw, zero, byte);
+    var edge = try s.failureEdge(call.ty, raw);
     // Keep a typed success path for the enclosing expression even when an inline call always fails.
-    if (use == .nested and edge == .known and edge.known) edge = try s.runtimeCompare(.neq, raw, zero, byte);
+    if (use == .nested and edge == .known and edge.known) edge = try s.runtimeCompare(.neq, raw, try s.coerce(.{ .literal = 0 }, byte), byte);
     if (edge == .runtime or edge.known) {
         if (inside and s.evaluation.depth == 0) {
             s.report(s.file, p.tree.nodeToSpan(node), .comptime_error);
@@ -19944,6 +19957,11 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, result: ?Program.R
     }
     if (use == .payload or use == .nested) try s.bindPayload(inst.toRef(), call);
     return false;
+}
+
+fn failureEdge(s: *Sema, ty: Program.Result, status: ir.Ref) !Edge {
+    if (ty == .error_never) return .{ .known = true };
+    return s.compare(.neq, status, try s.coerce(.{ .literal = 0 }, byte), byte);
 }
 
 fn errorStatus(s: *Sema, call: Emitted) !ir.Ref {
@@ -20345,13 +20363,17 @@ fn catchStatement(s: *Sema, block: Inst.Index, result: ?Program.Result, depth: u
     if (!unwrap.traps and (unwrap.capture or result == null)) return error.UnsupportedBody;
     if (unwrap.stored and s.knownSuccess(unwrap.operand) != null) return if (use == .discard) false else error.TypeMismatch;
     const call = if (unwrap.stored) try s.savedUnion(unwrap.operand) else try s.emitCall(unwrap.operand, depth + 1);
-    if (!call.ty.fallible() or (use == .statement and call.ty != .error_void)) return error.TypeMismatch;
-    if (s.emptyCatch(call)) return false;
+    if (!call.ty.fallible() or (use == .statement and call.ty.hasErrorPayload())) return error.TypeMismatch;
+    if (call.ty != .error_never and s.emptyCatch(call)) return false;
     if (unwrap.traps) {
+        if (call.ty == .error_never) {
+            try s.endTrap();
+            return true;
+        }
         try s.trapOnError(call);
         return false;
     }
-    const failed = try s.compare(.neq, try s.errorStatus(call), try s.coerce(.{ .literal = 0 }, byte), byte);
+    const failed = try s.failureEdge(call.ty, try s.errorStatus(call));
     if (s.returnGuard(block.toRef()) != null) return s.guardReturn(failed, cond.no, result.?, true);
     if (failed == .known and !failed.known) return false;
     return s.catchArm(block, failed, cond.no, result.?, depth, true);
@@ -21840,7 +21862,7 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
             if (capture) break :direct try s.callWithErrorNames(call_inst, depth);
             break :direct .{ try s.emitCall(call_inst, depth + 1), null };
         };
-        if (!call.ty.fallible() or (check_void and call.ty != .error_void)) return error.TypeMismatch;
+        if (!call.ty.fallible() or (check_void and call.ty.hasErrorPayload())) return error.TypeMismatch;
         const status = try s.errorStatus(call);
         if (capture) {
             if (p.tag(cond.no[0]) == .save_err_ret_index) cond.no = cond.no[1..];
@@ -21849,6 +21871,7 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
             try s.locals.put(s.arena, cond.no[0].toRef(), failure);
             cond.no = try p.afterCapture(cond.no);
         }
+        if (call.ty == .error_never) break :blk .{ .edge = .{ .known = false } };
         const empty = if (codes) |set| set.count() == 0 else s.emptyCatch(call);
         const success: Edge = if (empty) .{ .known = true } else try s.compare(.eq, status, try s.coerce(.{ .literal = 0 }, byte), byte);
         break :blk .{ .edge = success, .payload = if (check_void) null else .{ .ref = payload.toRef(), .call = call } };
@@ -22473,7 +22496,7 @@ fn returnFallibleCall(s: *Sema, call: Emitted, result: Program.Result) !void {
     const value = if (s.error_names != null) call.value else try s.translateErrors(call.ty, call.value, call.ty.storage(), .{ .dest = result.errors() });
     if (s.error_defers) |actions| {
         const status = try s.errorStatus(call);
-        const failed = try s.compare(.neq, status, try s.coerce(.{ .literal = 0 }, byte), byte);
+        const failed = try s.failureEdge(call.ty, status);
         if (failed == .runtime or failed.known) {
             try s.endExit(value, actions);
             if (failed == .known) return;
@@ -22798,6 +22821,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         }
     }
     errdefer s.conversionFailure(s.file, node);
+    if (result == .error_never) return error.TypeMismatch;
     if (result == .bare_status) {
         const value = try s.infer(ref, depth + 1, null);
         if (value == .error_literal) return s.returnNamedError(value.error_literal.name, result, p.tree.nodeToSpan(node));
@@ -25200,7 +25224,7 @@ fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) any
     if (call.ty == .plain_void) return .void_value;
     if (call.ty == .optional_union) return .{ .optional_union = call };
     if (call.ty == .bare_error or call.ty == .optional_error) return s.decodeErrorWord(call.ty, call.value);
-    if ((call.ty == .error_scalar or call.ty == .error_void) and (call.ty.errors() != null or context.names != null) and call.result_ptr == null) return .{ .fallible = call };
+    if ((call.ty == .error_scalar or call.ty == .error_void or call.ty == .error_never) and (call.ty.errors() != null or context.names != null) and call.result_ptr == null) return .{ .fallible = call };
     if (call.ty == .wide or call.ty == .extended) return s.wideResult(call);
     if (call.ty == .array) return .{ .sequence = .{
         .elem = .{ .scalar = call.ty.array.elem },
@@ -27628,6 +27652,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             .error_record => |*r| r.errors = call_context.dest,
             .error_tagged => |*r| r.errors = call_context.dest,
             .error_void => sig.result.error_void = call_context.dest,
+            .error_never => sig.result.error_never = call_context.dest,
             else => unreachable,
         };
         // Expansion removes the call frame. Keep its quota charge on the
