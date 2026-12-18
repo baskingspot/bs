@@ -35,6 +35,52 @@ test "qualified array parameter bounds follow edits in the declaring namespace" 
     try testing.expectError(error.TypeMismatch, clean.beginFiles(&files, "start"));
 }
 
+test "named comptime record arguments select contextual literals across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const policy = @import("policy.zig");
+        \\const first = policy.allow(if (choose) .{ .major = 30, .minor = 0 } else .{ .major = 2, .minor = 28 });
+        \\const second = policy.allow(if (choose) .{ .major = 28, .minor = 0 } else .{ .major = 2, .minor = 25 });
+        \\export fn start() u8 { return (if (first) @as(u8, 4) else 0) + (if (second) @as(u8, 2) else 0); }
+    ;
+    const policy =
+        \\const api = @import("api.zig");
+        \\pub inline fn allow(comptime v: api.Release) bool {
+        \\    return comptime blk: {
+        \\        if (v.major == 2) break :blk v.minor >= limit;
+        \\        if (v.major == 28) break :blk true else break :blk false;
+        \\    };
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "const choose = false;" ++ root },
+        .{ .path = "policy.zig", .bytes = "const limit = 27;" ++ policy },
+        .{ .path = "api.zig", .bytes = "pub const Release = @import(\"Release.zig\");" },
+        .{ .path = "Release.zig", .bytes = "major: usize, minor: usize, pre: ?[]const u8 = null," },
+    };
+    try tests.checkFiles(&s, &files, "start", 4);
+    files[0].bytes = "const choose = true;" ++ root;
+    try tests.checkFiles(&s, &files, "start", 2);
+    files[0].bytes = "const choose = false;" ++ root;
+    try tests.checkFiles(&s, &files, "start", 4);
+    files[1].bytes = "const limit = 25;" ++ policy;
+    try tests.checkFiles(&s, &files, "start", 6);
+    try tests.checkFiles(&s, &files, "start", 6);
+    try testing.expect(s.committed.?.reused != 0);
+}
+
+test "named comptime record arguments reject runtime fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.RuntimeArgument, s.compile(
+        \\const Options = struct { size: u8 };
+        \\fn read(comptime opts: Options) u8 { return opts.size; }
+        \\fn run(n: u8) u8 { return read(.{ .size = n }); }
+        \\export fn start() u8 { return run(42); }
+    , "start"));
+}
+
 test "anytype forwards an error union peer type and both values" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

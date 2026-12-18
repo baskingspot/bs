@@ -9484,6 +9484,14 @@ const NamedParams = struct {
     vector_result: ?Program.Vector = null,
     union_result: ?Inst.Ref = null,
 
+    fn comptimeRecord(params: *NamedParams, index: usize, obj: RecordValue) !Program.Argument {
+        if (obj.writer != null or obj.frozen == null) return error.RuntimeArgument;
+        const local = try params.sema.arena.create(Local);
+        local.* = .{ .record = obj };
+        params.inline_locals[index] = local;
+        return .inline_local;
+    }
+
     // Direct calls can keep the known tag in the expansion. Callbacks and
     // optionals use a pointer to a private snapshot including the runtime tag.
     const UnionArg = struct {
@@ -21359,7 +21367,13 @@ fn recordInit(s: *Sema, elem: Program.Element, fields: []const aggregate.InitFie
     const ptr = try s.stackSpace(elem.layout());
     const borrows_local = try s.initRecord(ptr, 0, elem.record, fields, stores, depth);
     var record: RecordValue = .{ .ptr = ptr, .ty = elem.record, .borrows_local = borrows_local };
+    var word_count = elem.record.fields.len;
     for (elem.record.fields) |field| {
+        // A null slice has two constant words and no address to relocate.
+        if (!field.fixed and field.ty == .slice and field.ty.slice.optional) {
+            word_count += 1;
+            continue;
+        }
         if (field.ty != .scalar or field.fixed or field.ty.scalar.zeroBit()) return .{ .record = record };
     }
     // Reuse the checked, coerced stores rather than evaluating any input twice.
@@ -21371,7 +21385,7 @@ fn recordInit(s: *Sema, elem: Program.Element, fields: []const aggregate.InitFie
         if (input.kind != .constant) return .{ .record = record };
         try words.append(s.arena, .{ .offset = v.kind.store.offset, .width = v.width, .bits = input.kind.constant, .bytes = null });
     }
-    if (words.items.len == elem.record.fields.len) {
+    if (words.items.len == word_count) {
         const output = try s.arena.create(Comptime.RecordOutput);
         output.* = .{ .ty = elem.record, .words = words };
         record.frozen = output;
@@ -33374,6 +33388,29 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, borrows_loca
     return needs_expansion;
 }
 
+// The call supplies the type of an anonymous literal even through an if.
+// Only the selected arm can demand fields or imports.
+fn comptimeRecordInput(s: *Sema, call: Inst.Index, arg: Inst.Ref, ty: *const Program.Record, depth: u32) !RecordValue {
+    const p = &s.file.program;
+    var operand = arg;
+    var level = depth;
+    while (operand.toIndex()) |block| : (level += 1) {
+        const exit: Inst.Tag = switch (p.tag(block)) {
+            .block => .@"break",
+            .block_inline => .break_inline,
+            else => break,
+        };
+        const cond = try p.conditional(block);
+        try p.checkSelector(p.blockBody(block), cond.condition.toIndex() orelse block);
+        const edge = try s.conditionBranch(block, cond.condition, level);
+        if (edge != .known) return error.RuntimeArgument;
+        const body = if (edge.known) cond.yes else cond.no;
+        if (try p.exitTarget(body[body.len - 1], exit) != block) return error.UnsupportedExpression;
+        operand = try p.scalarBody(body);
+    }
+    return s.recordInput(call, operand, .{ .record = ty }, level);
+}
+
 // Forward by member name, like a literal, never by revision-local tag bits.
 fn comptimeEnum(s: *Sema, call: Inst.Index, ty: *const Enum, value: Local) !Program.Argument {
     const n = s.knownEnumTag(try s.enumValue(call, ty, value)) orelse return error.RuntimeArgument;
@@ -35581,11 +35618,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         const obj = receiver.?;
         const param = spec.?.params[0];
         if (param.ty != .ref or param.optional or try named.selfType(param.ty.ref, true) != obj.ty) return error.TypeMismatch;
-        if (obj.writer != null or obj.frozen == null) return error.RuntimeArgument;
-        const local = try s.arena.create(Local);
-        local.* = .{ .record = obj };
-        named.inline_locals[0] = local;
-        instance[0] = .inline_local;
+        instance[0] = try named.comptimeRecord(0, obj);
         inline_only = true;
     } else if (receiver) |obj| {
         if (spec) |g| {
@@ -35702,6 +35735,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 break :blk .inline_local;
             } else if (Program.Signature.namedComptime(callee, param)) blk: {
                 const expected = try s.namedType(decl.file, param.ty.ref, null);
+                if (!param.optional and (expected == .record or expected == .file_record)) {
+                    const ty = if (expected == .record) expected.record else try named.fileRecord(param.ty.ref, .value) orelse return error.UnsupportedSignature;
+                    break :blk try named.comptimeRecord(index, try s.comptimeRecordInput(i, arg, ty, depth + 1));
+                }
                 if (expected != .enum_type and callee.tag(param.ty.ref.toIndex().?) == .field_ptr_load) return error.UnsupportedSignature;
                 if (expected != .enum_type) return error.TypeMismatch;
                 if (param.optional and arg == .null_value) break :blk .null_enum;

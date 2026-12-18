@@ -218,7 +218,12 @@ pub fn valueBlock(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, 
     const explicit = tree.nodeTag(nodes[nodes.len - 1]) == .@"break";
     const body = try checkedBody(tree, zir, node, block, tree.nodeMainToken(node) - 2);
     const fallback = breakOperand(zir, body);
-    if (!explicit and fallback != .void_value) return error.UnsupportedBody;
+    if (!explicit and fallback != .void_value) {
+        // AstGen coerces implicit void to the enclosing result type. Leave
+        // the coercion for the wrapper only if execution reaches fallthrough.
+        const cast = zir.instructions.get(@backingInt(fallback.toIndex() orelse return error.UnsupportedBody));
+        if (cast.tag != .as_node or zir.extraData(Inst.As, cast.data.pl_node.payload_index).data.operand != .void_value) return error.UnsupportedBody;
+    }
     return .{ .statements = nodes[0 .. nodes.len - @intFromBool(explicit)], .body = body[0 .. body.len - 1], .fallback = fallback };
 }
 
