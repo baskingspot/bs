@@ -110,7 +110,7 @@ const Frame = struct {
                     .loop_param => |loop| {
                         // A later call in the loop precedes even the guard on re-entry.
                         if (i == start and f.args_intact) for (f.values[i..input.blocks[loop.back].end]) |body| {
-                            if (body.kind == .call or body.kind == .syscall or body.kind == .poison or body.kind == .binary_dwords or
+                            if (body.kind == .call or body.kind == .syscall or body.kind == .poison or body.kind == .copy_bytes or body.kind == .binary_dwords or
                                 (body.kind == .float_unary and body.kind.float_unary.op.libcall(body.width) != null))
                             {
                                 f.args_intact = false;
@@ -138,6 +138,11 @@ const Frame = struct {
                         try f.reserve(r.dst);
                         try f.reserve(r.bytes);
                         f.args_intact = false; // REP STOSB advances RDI.
+                    },
+                    .copy_bytes => |r| {
+                        try f.reserve(r.dst);
+                        try f.reserve(r.src);
+                        f.args_intact = false; // REP MOVSB advances both RDI and RSI.
                     },
                     .comptime_call, .comptime_quota, .comptime_move, .comptime_snapshot => return error.UnsupportedExecution,
                     .abs_vector => |r| try f.use(r.ptr, false),
@@ -361,6 +366,24 @@ const Emitter = struct {
 
     fn loadVector(e: *Emitter, width: ir.Width, reg: x86.Xmm) !void {
         try e.put(if (width == .byte) .{ .movq_xmm_m64_rax = reg } else .{ .movdqu_xmm_m128_rax = reg });
+    }
+
+    fn loadScalar(e: *Emitter, width: ir.Width, offset: i32) !void {
+        try e.memory(switch (width) {
+            .byte => .{ .movzx_eax_byte_rax = offset },
+            .word => .{ .movzx_eax_word_rax = offset },
+            .dword => .{ .load_eax_rax = offset },
+            .qword => .{ .load_rax_rax = offset },
+        });
+    }
+
+    fn storeScalar(e: *Emitter, width: ir.Width, offset: i32) !void {
+        try e.memory(switch (width) {
+            .byte => .{ .store_al_rcx = offset },
+            .word => .{ .store_ax_rcx = offset },
+            .dword => .{ .store_eax_rcx = offset },
+            .qword => .{ .store_rax_rcx = offset },
+        });
     }
 
     fn packedOp(e: *Emitter, op: x86.Packed, dst: x86.Xmm, src: x86.Xmm) !void {
@@ -1153,12 +1176,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 inline .load, .atomic_load => |l, tag| {
                     try e.load(if (tag == .load) l.ptr else l);
                     const offset: i32 = if (tag == .load) @intCast(l.offset) else 0;
-                    try e.memory(switch (v.width) {
-                        .byte => .{ .movzx_eax_byte_rax = offset },
-                        .word => .{ .movzx_eax_word_rax = offset },
-                        .dword => .{ .load_eax_rax = offset },
-                        .qword => .{ .load_rax_rax = offset },
-                    });
+                    try e.loadScalar(v.width, offset);
                 },
                 .poison => |r| {
                     try e.load(r.dst);
@@ -1168,6 +1186,35 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.put(.rep_stosb);
                     try e.load(r.dst);
                 },
+                inline .copy_bytes, .snapshot_bytes => |r, tag| {
+                    const bytes: u32 = if (tag == .copy_bytes) r.bytes else @backingInt(r.mask_width);
+                    switch (bytes) {
+                        1, 2, 4 => {
+                            const width: ir.Width = @fromBackingInt(@as(u8, @intCast(bytes * 8)));
+                            try e.load(r.src);
+                            try e.loadScalar(width, 0);
+                            try e.loadRcx(r.dst);
+                            try e.storeScalar(width, 0);
+                            try e.load(r.dst);
+                        },
+                        8, 16 => {
+                            try e.load(r.src);
+                            try e.loadVector(if (bytes == 8) .byte else .word, .xmm0);
+                            try e.load(r.dst);
+                            try e.put(if (bytes == 8) .movq_m64_rax_xmm0 else .{ .movdqu_m128_rax_xmm = .xmm0 });
+                        },
+                        else => {
+                            try e.load(r.dst);
+                            try e.put(.{ .mov_arg_rax = 0 });
+                            try e.load(r.src);
+                            try e.put(.{ .mov_arg_rax = 1 });
+                            try e.put(.{ .mov_eax = bytes });
+                            try e.put(.mov_ecx_eax);
+                            try e.put(.rep_movsb);
+                            try e.load(r.dst);
+                        },
+                    }
+                },
                 .comptime_call, .comptime_quota, .comptime_move, .comptime_snapshot => unreachable, // Rejected by Frame.plan.
                 .store_widened_bytes => |r| {
                     try e.load(r.src);
@@ -1176,12 +1223,6 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.put(.punpcklbw_xmm0_xmm1);
                     try e.load(r.dst);
                     try e.put(.{ .movdqu_m128_rax_xmm = .xmm0 });
-                },
-                .snapshot_bytes => |r| {
-                    try e.load(r.src);
-                    try e.loadVector(r.mask_width, .xmm0);
-                    try e.load(r.dst);
-                    try e.put(if (r.mask_width == .byte) .movq_m64_rax_xmm0 else .{ .movdqu_m128_rax_xmm = .xmm0 });
                 },
                 .binary_dwords => |r| {
                     const lanes = input.arguments[r.start..][0..8];
@@ -1258,12 +1299,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.load(s.value);
                     try e.loadRcx(s.ptr);
                     const offset: i32 = if (tag == .store) @intCast(s.offset) else 0;
-                    try e.memory(switch (v.width) {
-                        .byte => .{ .store_al_rcx = offset },
-                        .word => .{ .store_ax_rcx = offset },
-                        .dword => .{ .store_eax_rcx = offset },
-                        .qword => .{ .store_rax_rcx = offset },
-                    });
+                    try e.storeScalar(v.width, offset);
                     // Aligned MOV suffices on TSO except for StoreLoad ordering.
                     if (tag == .atomic_store and s.seq_cst) try e.put(.mfence);
                 },

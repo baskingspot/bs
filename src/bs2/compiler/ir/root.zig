@@ -489,6 +489,8 @@ pub const Value = struct {
         poison: struct { dst: Ref, bytes: Ref },
         /// Interpreter-only storage transfer. Returns dst without observing the bytes.
         comptime_move: struct { src: Ref, dst: Ref, bytes: u32 },
+        /// Copy into disjoint storage, preserving undefined bytes. Returns dst.
+        copy_bytes: struct { src: Ref, dst: Ref, bytes: u32 },
         /// Fresh byte array on each execution, owned by this evaluation.
         comptime_snapshot: struct { src: Ref, len: Ref },
         /// Copy one unaligned vector into a private allocation and return its address.
@@ -835,7 +837,7 @@ pub const Function = struct {
                     if (v.width != .qword or try f.widthOf(chain, index, i, r.dst) != .qword or
                         try f.widthOf(chain, index, i, r.bytes) != .qword) return error.WidthMismatch;
                 },
-                .comptime_move => |r| {
+                inline .comptime_move, .copy_bytes => |r| {
                     if (v.width != .qword or try f.widthOf(chain, index, i, r.src) != .qword or
                         try f.widthOf(chain, index, i, r.dst) != .qword) return error.WidthMismatch;
                 },
@@ -1123,7 +1125,7 @@ pub const Function = struct {
                         try mem.poison(scratch[r.dst], scratch[r.bytes]);
                         break :blk scratch[r.dst];
                     },
-                    .comptime_move => |r| blk: {
+                    inline .comptime_move, .copy_bytes => |r| blk: {
                         try mem.move(scratch[r.dst], scratch[r.src], r.bytes);
                         break :blk scratch[r.dst];
                     },

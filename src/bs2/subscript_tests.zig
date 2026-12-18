@@ -993,6 +993,59 @@ test "many pointer views preserve const, alignment and stack lifetime" {
     , "main"));
 }
 
+test "mixed concatenation snapshots both sides before repeating the row" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\var calls: u8 = 0;
+        \\fn next() u8 { calls += 1; return calls; }
+        \\export fn main() u16 {
+        \\    var middle = [2]u16{ next(), next() };
+        \\    const row = .{next()} ++ middle ++ .{next()};
+        \\    middle[0] = 9;
+        \\    var rows: [2][4]u16 = @splat(row);
+        \\    rows[0][2] = 8;
+        \\    if (calls != 4 or row.len != 4 or rows[1][2] != 2) return 0;
+        \\    return row[0] * 1000 + row[1] * 100 + rows[0][2] * 10 + row[3];
+        \\}
+    ;
+    try tests.checkSource(&s, source, "main", 3184);
+    try run(&s, source, .{ .exited = 3184 % 256 });
+}
+
+test "typed concatenation checks length and owns its initializer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    var a: [3]u8 = [1]u8{1} ++ [2]u8{ 2, 3 };
+        \\    a[1] = 7;
+        \\    return a[0] + a[1] * 10 + a[2];
+        \\}
+    , "main", 74);
+    try testing.expectError(error.ArrayLengthMismatch, s.begin(
+        \\export fn main() u8 {
+        \\    const a: [2]u8 = [1]u8{1} ++ [2]u8{ 2, 3 };
+        \\    return a[0];
+        \\}
+    , "main"));
+}
+
+test "concatenated undefined storage can be initialized on either side" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read() u8 {
+        \\    var a = @as([1]u8, undefined) ++ [1]u8{2} ++ @as([2]u8, undefined);
+        \\    a[0] = 1;
+        \\    a[2] = 3;
+        \\    a[3] = 4;
+        \\    return a[0] + a[1] * 10 + a[2] + a[3];
+        \\}
+        \\export fn main() u8 { return read() + comptime read(); }
+    , "main", 56);
+}
+
 test "array splats own their elements before copying and concatenation" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -8240,6 +8240,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 try n.writeField(bytes, 0, int);
                 return s.packedWords(.{ .integer = int }, bytes);
             }
+            if (target == .array and cast.operand == .undef) return try s.undefinedAggregate(cast.dest_type) orelse error.UnsupportedExpression;
             if (target == .array) return s.checkArrayValue(try p.typeOperand(cast.dest_type), try s.infer(cast.operand, depth + 1, null));
             if (target.is(.comptime_int_type)) return numberLocal(try s.comptimeInteger(try s.infer(cast.operand, depth + 1, null)));
             if (target.wordPair()) |int| {
@@ -10524,7 +10525,7 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
                 const array = try s.checkArrayValue(ty, bound);
                 return array;
             }
-        } else if (arithmetic_result or p.tag(i) == .load or p.tag(i) == .abs or p.tag(i) == .as_node) {
+        } else if (arithmetic_result or p.tag(i) == .load or p.tag(i) == .abs or p.tag(i) == .as_node or p.tag(i) == .array_cat) {
             const array = try s.checkArrayValue(ty, try s.infer(rhs, 0, null));
             return array;
         }
@@ -12457,7 +12458,7 @@ fn memoryLoop(s: *Sema, seq: Sequence, input: MemoryInput, reverse: bool) anyerr
     } else if (seq.elem == .slice) {
         try s.snapshotArray(ptr, try s.elementPtr(input.copy, at), .{ .integer = usize_type }, 2);
     } else if (seq.elem == .row) {
-        try s.snapshotArray(ptr, input.fill, seq.elem.row.elem, seq.elem.row.len);
+        try s.copyToFreshArray(ptr, input.fill, seq.elem.layout().size);
     } else {
         const width = seq.elem.scalar.storage();
         const value = switch (input) {
@@ -12656,62 +12657,62 @@ fn arrayCat(s: *Sema, bin: Inst.Bin, depth: u32) !Local {
             .fields = if (a.fields != null and b.fields != null) try std.mem.concat(s.evaluation.scratch, TupleField, &.{ a.fields.?, b.fields.? }) else null,
         } };
     }
-    if (left != .sequence or right != .sequence) return error.UnsupportedExpression;
-    const a = left.sequence;
-    const b = right.sequence;
-    if (a.elem != .scalar or !a.elem.same(b.elem)) return error.UnsupportedExpression;
-    if ((a.sentinel orelse 0) != 0 or (b.sentinel orelse 0) != 0) return error.UnsupportedExpression;
-    const terminated = a.sentinel == 0 or b.sentinel == 0;
-    if ((!a.array and !a.array_ptr) or (!b.array and !b.array_ptr)) {
-        const first = try s.knownBytes(a);
-        const second = try s.knownBytes(b);
+    const peer = if (left == .tuple) right else left;
+    if (peer != .sequence or peer.sequence.elem != .scalar) return error.UnsupportedExpression;
+    const elem = peer.sequence.elem;
+    const parts = [_]Local{ left, right };
+    var len: u32 = 0;
+    var by_ptr = false;
+    var slice = false;
+    var sentinel: ?u64 = null;
+    for (parts) |part| switch (part) {
+        .tuple => |t| len = try std.math.add(u32, len, @intCast(t.values.len)),
+        .sequence => |seq| {
+            if (!elem.same(seq.elem)) return error.UnsupportedExpression;
+            len = try std.math.add(u32, len, try seq.fixedLen(s));
+            by_ptr = by_ptr or seq.array_ptr;
+            slice = slice or (!seq.array and !seq.array_ptr);
+            if (seq.exactSentinel(s)) |bits| sentinel = if (sentinel == null or sentinel == bits) bits else null;
+        },
+        else => return error.UnsupportedExpression,
+    };
+    if (slice) {
+        if (left != .sequence or right != .sequence or (sentinel orelse 0) != 0) return error.UnsupportedExpression;
+        const first = try s.knownBytes(left.sequence);
+        const second = try s.knownBytes(right.sequence);
         if (first.len + second.len > Comptime.max_values) return error.NoSpaceLeft;
         var result = try s.inlineString(.{ .literal = try std.mem.concat(s.arena, u8, &.{ first, second }) });
-        if (!terminated) result.sequence.sentinel = null;
+        result.sequence.sentinel = sentinel;
         return result;
     }
-    const by_ptr = a.array_ptr or b.array_ptr;
-    const n = try a.fixedLen(s);
-    const len = try std.math.add(u32, n, try b.fixedLen(s));
-    const count = try std.math.add(u32, len, @intFromBool(terminated));
-    const ptr = try s.stackSpace(try a.elem.layout().array(count));
-    try s.copyToFreshArray(ptr, a);
-    try s.copyToFreshArray(try s.indexPtr(ptr, a.len, a.elem.layout().size), b);
-    if (terminated) try s.storeScalar(ptr, @intCast(len * a.elem.layout().size), a.elem.scalar, .zero, depth);
-    return .{ .sequence = .{
-        .elem = a.elem,
-        .ptr = ptr,
-        .len = try s.coerce(.{ .literal = len }, usize_type),
-        .array = !by_ptr,
-        .array_ptr = by_ptr,
-        .sentinel = if (terminated) 0 else null,
-        .local_storage = true,
-    } };
+    const result = try s.arrayStorage(elem, len, sentinel);
+    var offset: u32 = 0;
+    for (parts) |part| {
+        if (part == .sequence) {
+            const bytes = (try elem.layout().array(try part.sequence.fixedLen(s))).size;
+            try s.copyToFreshArray(try s.fieldPtr(result.ptr, offset), part.sequence.ptr, bytes);
+            offset += bytes;
+        } else for (part.tuple.values) |value| {
+            const ref = try s.payloadBits(try .fromScalar(elem.scalar), value);
+            _ = try s.add(.{ .width = elem.scalar.storage(), .kind = .{ .store = .{ .ptr = result.ptr, .offset = offset, .value = ref } } });
+            offset += elem.layout().size;
+        }
+    }
+    if (sentinel) |bits| try s.storeSentinel(result.ptr, elem.scalar, len, bits);
+    return if (by_ptr) arrayAddress(result) else .{ .sequence = result };
 }
 
-// Fresh storage cannot overlap the source. A loop avoids keeping every
-// element of a large array live at once.
-fn copyToFreshArray(s: *Sema, ptr: ir.Ref, src: Sequence) !void {
-    const len = try src.fixedLen(s);
-    if (len <= 16 or s.evaluation.depth != 0) return s.snapshotArray(ptr, src.ptr, src.elem.scalar, len);
-    var dst = src;
-    dst.ptr = ptr;
-    try s.memoryLoop(dst, .{ .copy = src }, false);
+// An array may still have undefined elements. Transfer storage without
+// loading those elements as scalar values.
+fn copyToFreshArray(s: *Sema, ptr: ir.Ref, src: ir.Ref, bytes: u32) !void {
+    if (bytes != 0) _ = try s.add(.{ .width = .qword, .kind = .{ .copy_bytes = .{ .dst = ptr, .src = src, .bytes = bytes } } });
 }
 
 fn arrayCopy(s: *Sema, seq: Sequence) !Local {
-    const len = s.knownInt(.typed(usize_type, seq.len)) orelse return error.TypeMismatch;
-    const count = len + @intFromBool(seq.sentinel != null);
-    const ptr = try s.stackSpace(try seq.elem.layout().array(@intCast(count)));
-    switch (seq.elem) {
-        .scalar => |scalar| if (seq.sentinel == null)
-            try s.copyToFreshArray(ptr, seq)
-        else
-            try s.snapshotArray(ptr, seq.ptr, scalar, @intCast(count)),
-        .slice => try s.snapshotArray(ptr, seq.ptr, .{ .integer = usize_type }, @intCast(2 * count)),
-        .row => |row| try s.snapshotArray(ptr, seq.ptr, row.elem, @intCast(row.len * count)),
-        else => return error.UnsupportedBody,
-    }
+    if (seq.elem != .scalar and seq.elem != .slice and seq.elem != .row) return error.UnsupportedBody;
+    const layout = try seq.elem.layout().array(try Program.Array.storageCount(try seq.fixedLen(s), seq.sentinel));
+    const ptr = try s.stackSpace(layout);
+    try s.copyToFreshArray(ptr, seq.ptr, layout.size);
     return .{ .sequence = .{ .elem = seq.elem, .ptr = ptr, .len = seq.len, .array = true, .sentinel = seq.sentinel, .sentinel_binding = seq.sentinel_binding, .local_storage = true } };
 }
 
