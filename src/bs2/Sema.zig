@@ -31497,6 +31497,14 @@ fn resultField(s: *Sema, ptr: Inst.Ref) !?struct { record: *const Program.Record
     return .{ .record = record, .ty = record.fields[index].ty };
 }
 
+fn fieldResultType(field: Program.Record.FieldType) !Program.Scalar {
+    return switch (field) {
+        .scalar => |ty| ty,
+        .optional => |payload| .{ .optional = payload },
+        else => error.UnsupportedBody,
+    };
+}
+
 fn resultLocationType(s: *Sema, dest: Inst.Index, array_elem: ?Program.Scalar) !Program.Scalar {
     const p = &s.file.program;
     const ptr = try s.resultLocationPtr(dest);
@@ -31509,7 +31517,7 @@ fn resultLocationType(s: *Sema, dest: Inst.Index, array_elem: ?Program.Scalar) !
     if (p.tag(dest) == .extended) if (s.cursorAt(ptr)) |cursor| {
         if (cursor.passing.isMany()) return .{ .integer = usize_type };
     };
-    if (try s.resultField(ptr)) |field| return if (field.ty == .scalar) field.ty.scalar else error.UnsupportedBody;
+    if (try s.resultField(ptr)) |field| return fieldResultType(field.ty);
     if (s.pointerLocal(ptr)) |v| switch (v) {
         .comptime_element => |elem| if (elem.array.slots == .integers) return .{ .integer = elem.array.slots.integers.lane },
         .scalar_ptr => |addr| return addr.ty,
@@ -31521,7 +31529,7 @@ fn resultLocationType(s: *Sema, dest: Inst.Index, array_elem: ?Program.Scalar) !
         .float => |w| .{ .float = w },
         else => error.UnsupportedBody,
     };
-    if (try s.fieldTarget(ptr, false)) |field| return if (field.ty == .scalar) field.ty.scalar else error.UnsupportedBody;
+    if (try s.fieldTarget(ptr, false)) |field| return fieldResultType(field.ty);
     if (s.pointerAt(ptr)) |value| return .{ .integer = value.ty };
     if (s.variables.get(ptr)) |value| return value.ty;
     if (try s.globalBinding(ptr)) |binding| return binding.dependency.kind.global.scalar();

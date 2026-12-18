@@ -619,6 +619,30 @@ test "optional record joins keep nested nulls and snapshot mutable payloads" {
     , "start", 38);
 }
 
+test "optional field supplies the type for a conditional integer literal" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { index: ?usize, next: usize };
+        \\fn make(n: usize) Item {
+        \\    return .{ .index = if (n > 0) 0 else null, .next = n };
+        \\}
+        \\fn advance(item: *Item, limit: usize) void {
+        \\    item.index = if (item.next < limit) item.next else null;
+        \\}
+        \\export fn start() u8 {
+        \\    var a = make(5);
+        \\    const b = make(0);
+        \\    if (a.index != 0 or b.index != null) return 1;
+        \\    advance(&a, 6);
+        \\    const n = a.index orelse return 2;
+        \\    advance(&a, 5);
+        \\    if (a.index != null) return 3;
+        \\    return @intCast(n);
+        \\}
+    , "start", 5);
+}
+
 test "wide optional assignments join null and payload without losing high bits" {
     var s = Session.init(gpa);
     defer s.deinit();
