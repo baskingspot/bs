@@ -7,6 +7,67 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a file type switch follows edits to the selector and ignores unselected errors" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const result = switch (T) {
+        \\    f32 => 32,
+        \\    u32 => 17,
+        \\    else => @compileError("unexpected type"),
+        \\};
+        \\export fn start() u8 { return result; }
+    ;
+    try tests.checkSource(&s, "const T = f32;\n" ++ source, "start", 32);
+    try tests.checkSource(&s, "const T = u32;\n" ++ source, "start", 17);
+}
+
+test "type switch labels distinguish signedness and preserve wide integer identity" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(comptime T: type) u8 {
+        \\    return switch (T) {
+        \\        u1, u29 => 1,
+        \\        i128 => 2,
+        \\        u80, u128 => 3,
+        \\        else => 4,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (pick(i1) != 4 or pick(i29) != 4) return 1;
+        \\    if (pick(u1) != 1 or pick(u29) != 1) return 2;
+        \\    if (pick(i128) != 2 or pick(u128) != 3 or pick(u80) != 3) return 3;
+        \\    return switch (i29) {
+        \\        u29 => @compileError("unsigned"),
+        \\        else => switch (void) { void => 42, else => @compileError("not void") },
+        \\    };
+        \\}
+    , "start", 42);
+}
+
+test "a folded type switch evaluates only the selected return value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const small = 0.002;
+        \\const other = 0.000001;
+        \\inline fn eps(comptime T: type) T {
+        \\    return switch (T) {
+        \\        f16 => @as(f16, small),
+        \\        f80, f128 => @as(T, other),
+        \\        else => @compileError("unsupported type"),
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (eps(f80) != @as(f80, other)) return 1;
+        \\    if (eps(f128) != @as(f128, other)) return 2;
+        \\    if (eps(f16) != @as(f16, small)) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "switch loop evaluates only taken operands and charges only redispatches" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

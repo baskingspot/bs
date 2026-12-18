@@ -4762,7 +4762,12 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
         .has_decl, .has_field, .field_type_ref => return (try types.memberQuery(i, depth)).scalar(),
         .block => return s.scalarExpr(file, try s.selectedScalar(file, i, walk, depth, baseline), walk, depth + 1, baseline),
         .switch_block => {
-            const body = try p.targetArm(s.files.abi, i);
+            const operand = try p.unalias(p.zir.getSwitchBlock(i).main_operand, null);
+            const body = if (literalType(p, operand)) |ty| blk: {
+                const selected = try typeArm(p, i, ty);
+                if (selected.capture != .none) return error.UnsupportedExpression;
+                break :blk selected.body;
+            } else try p.targetArm(s.files.abi, i);
             return s.scalarExpr(file, try p.scalarBody(body), walk, depth + 1, baseline);
         },
         .size_of, .align_of, .bit_size_of, .offset_of, .bit_offset_of => {
@@ -8514,8 +8519,12 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 // not the switch. Only a tail switch can use its value here.
                 if (s.folded_return) |dest| if (dest.*) |ret| {
                     if (p.data(ret.toIndex().?).un_node.operand == ref and sel.body.len != 0 and p.tag(sel.body[0]) == .block_comptime) {
-                        const exit = try s.comptimeReturn(sel.body[0]);
-                        return s.infer(p.data(exit).un_node.operand, depth + 1, expected);
+                        // AstGen also wraps type operands such as T in @as(T, x).
+                        const block = p.zir.extraData(Inst.BlockComptime, p.data(sel.body[0]).pl_node.payload_index);
+                        if (block.data.reason == .comptime_keyword) {
+                            const exit = try s.comptimeReturn(sel.body[0]);
+                            return s.infer(p.data(exit).un_node.operand, depth + 1, expected);
+                        }
                     }
                 };
                 // Lower statements only in the selected arm. A lone break
@@ -22630,12 +22639,11 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
     const p = &s.file.program;
     const block = p.zir.getSwitchBlock(i);
     if (try s.platformSwitch(block)) |selected| return selected;
-    const operand = block.main_operand.toIndex() orelse {
-        const ty = p.typeValue(block.main_operand);
-        _ = typeId(.{ .type_value = ty }) catch return null;
+    if (literalType(p, block.main_operand)) |ty| {
         const selected = try s.selectType(i, ty);
         return selected;
-    };
+    }
+    const operand = block.main_operand.toIndex() orelse return null;
     if (isTypeQuery(p, operand)) try s.bindLocal(block.main_operand);
     if (p.tag(operand) == .field_ptr_load) {
         const field = p.zir.extraData(Inst.Field, p.data(operand).pl_node.payload_index).data;
@@ -22766,16 +22774,20 @@ fn typeId(local: Local) !std.lang.TypeId {
     return .int;
 }
 
+fn typeArm(p: *const Program, i: Inst.Index, ty: Program.TypeValue) !switch_cases.Selection {
+    // These primitive labels have structural type values instead of refs.
+    const key: Inst.Ref = if (ty == .ref) ty.ref else key: {
+        for ([_]Inst.Ref{ .u0_type, .u1_type, .u29_type, .u80_type, .u128_type, .i128_type, .u256_type }) |label| {
+            if (std.meta.eql(ty, p.typeValue(label))) break :key label;
+        }
+        break :key .none;
+    };
+    return switch_cases.selectType(p.zir, i, key);
+}
+
 fn selectType(s: *Sema, i: Inst.Index, ty: Program.TypeValue) !switch_cases.Selection {
     const zir = s.file.program.zir;
-    // Only primitive labels are supported. Other integers can still be captured by else.
-    const key: Inst.Ref = if (ty == .ref) ty.ref else if (ty != .small) .none else switch (ty.small.bits()) {
-        0 => .u0_type,
-        1 => .u1_type,
-        29 => .u29_type,
-        else => .none,
-    };
-    const selected = try switch_cases.selectType(zir, i, key);
+    const selected = try typeArm(&s.file.program, i, ty);
     if (selected.capture != .none) {
         const capture = zir.getSwitchBlock(i).payload_capture_placeholder.unwrap() orelse i;
         try s.locals.put(s.arena, capture.toRef(), .{ .type_value = ty });
