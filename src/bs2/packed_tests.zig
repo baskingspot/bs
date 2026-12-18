@@ -740,6 +740,37 @@ test "void fields retain their type and require an initializer or default" {
     try testing.expectError(error.MissingMember, s.begin(types ++ "return @bitCast(Bits{ .n = item.n }); }", "start"));
 }
 
+test "local union snapshots preserve native bytes and packed bit offsets" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\    const bytes = [_]u8{ 0x21, 0x43, 0x65, 0x87 };
+        \\    const snapshot = comptime blk: {
+        \\        var u: U = undefined;
+        \\        u = @as(*align(1) const U, @ptrCast(&bytes)).*;
+        \\        break :blk u;
+        \\    };
+        \\    var copy: U = snapshot;
+        \\    if (copy.raw != 0x87654321) return 0;
+    ;
+    const prefix = "export fn start() u32 { const U = ";
+    const bits = "packed union { raw: u32, parts: packed struct { lo: u5, mid: u12, hi: u15 } };";
+    const bytes = "union { raw: u32, first: u8 };" ++ body ++ "copy.first = 0xfe; return copy.raw; }";
+    try tests.checkSource(&s, prefix ++ bits ++ body ++ "copy.parts.mid = 0xabc; return copy.raw; }", "start", 0x87655781);
+    try tests.checkSource(&s, prefix ++ "extern " ++ bytes, "start", 0x876543fe);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ bytes, "start"));
+    try tests.checkSource(&s,
+        \\const U = packed union { raw: u7, parts: packed struct { lo: u3, hi: u4 } };
+        \\const Pair = packed struct { a: U, b: U };
+        \\export fn start() u16 {
+        \\    var pair: Pair = undefined;
+        \\    @memset(@as([]u8, @ptrCast(&pair)), 0xd3);
+        \\    pair.b.parts.lo = 2;
+        \\    return @as(u16, pair.a.raw) * 256 + pair.b.raw;
+        \\}
+    , "start", 0x5322);
+}
+
 test "packed union writes preserve adjacent bits and snapshots across layout edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

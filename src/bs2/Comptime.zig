@@ -30,7 +30,25 @@ pub const Aggregate = struct {
     fields: []const Program.TupleField,
     declared: ?[]const Program.TupleField,
 };
-pub const Result = union(enum) { word: Program.Result, words: struct { ty: Int, bytes: []const u8 }, packed_decl: struct { file: *const Files.File, ref: Inst.Ref }, enumeration: struct { ty: *const Enum, optional: bool }, literal: Number, float_literal: f128, extended_float: Program.ExtendedFloat, null_value, optional_literal: ?Number, optional_int: OptionalInt, type_value: Program.TypeValue, field_names: Program.StructFields, aggregate: Aggregate, array: struct { lane: Int, bytes: []const u8 }, vector: Vector, record: *RecordOutput };
+pub const Result = union(enum) {
+    word: Program.Result,
+    words: struct { ty: Int, bytes: []const u8 },
+    packed_decl: struct { file: *const Files.File, ref: Inst.Ref },
+    enumeration: struct { ty: *const Enum, optional: bool },
+    literal: Number,
+    float_literal: f128,
+    extended_float: Program.ExtendedFloat,
+    null_value,
+    optional_literal: ?Number,
+    optional_int: OptionalInt,
+    type_value: Program.TypeValue,
+    field_names: Program.StructFields,
+    aggregate: Aggregate,
+    array: struct { lane: Int, bytes: []const u8 },
+    extern_union: struct { owner: Inst.Index, bytes: []const u8 },
+    vector: Vector,
+    record: *RecordOutput,
+};
 pub const Vector = union(enum) {
     words: struct { lane: Int, values: []const Literal },
     numbers: Program.Argument.VectorArg,
@@ -174,6 +192,7 @@ pub const Outputs = struct {
         record: *const Program.Record,
         aggregate: struct { shape: Aggregate, refs: []const ?ir.Ref },
         array: struct { lane: Int, size: usize },
+        extern_union: struct { owner: Inst.Index, size: usize },
     } = undefined,
     receiver: ?struct { ptr: ir.Ref, state: *RecordOutput } = null,
 };
@@ -269,6 +288,7 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
             break :blk .{ .result = .{ .optional_int = .{ .ty = w.ty, .bits = if (absent) null else bits } }, .bits = 0 };
         },
         .array => |arr| .{ .result = .{ .array = .{ .lane = arr.lane, .bytes = try readBytes(parent.symbols, &graph.mem, bits, arr.size) } }, .bits = 0 },
+        .extern_union => |u| .{ .result = .{ .extern_union = .{ .owner = u.owner, .bytes = try readBytes(parent.symbols, &graph.mem, bits, u.size) } }, .bits = 0 },
         .aggregate => |out| blk: {
             // Only the wrapper owns the IR references. Freeze its computed
             // fields alongside the literals in the caller's type storage.
