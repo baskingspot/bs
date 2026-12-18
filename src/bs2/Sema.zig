@@ -14761,7 +14761,7 @@ fn inferVariable(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref) !?Variable {
         } });
         return null;
     }
-    if (value == .int_vector or value == .byte_vector or value == .float_vector or value == .optional_record or value == .optional_array) {
+    if (value.numericVector() or value == .optional_record or value == .optional_array) {
         try s.bindMutableAggregate(dest, value);
         return null;
     }

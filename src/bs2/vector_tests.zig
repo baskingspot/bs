@@ -549,6 +549,21 @@ test "array vector conversions coerce each constant and append only the destinat
     , "main", 42);
 }
 
+test "an inferred mutable float vector copies even a single half lane" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn probe(v: @Vector(1, f16)) u8 {
+        \\    var copy = v;
+        \\    if (copy[0] != -1.5) return 1;
+        \\    copy[0] = 0.25;
+        \\    if (copy[0] != 0.25 or v[0] != -1.5) return 2;
+        \\    return 0;
+        \\}
+        \\export fn main() u8 { return probe(.{-1.5}); }
+    , "main", 0);
+}
+
 test "array vector conversions widen floats without sharing mutable storage" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
