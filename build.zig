@@ -255,11 +255,13 @@ pub fn build(b: *std.Build) void {
             \\const lib = @import("lib.zig");
             \\const linux = @import("std").os.linux;
             \\export fn main() u8 {
-            \\    var data: [16]u8 = undefined;
-            \\    const n = linux.read(linux.STDIN_FILENO, &data, data.len);
-            \\    if (n > data.len) return 1;
-            \\    if (linux.write(linux.STDOUT_FILENO, &data, n) != n) return 2;
-            \\    return lib.leaf() + 2;
+            \\    var data: [3]u8 = undefined;
+            \\    while (true) {
+            \\        const n = linux.read(linux.STDIN_FILENO, &data, data.len);
+            \\        if (n == 0) return lib.leaf() + 2;
+            \\        if (n > data.len) return 1;
+            \\        if (linux.write(linux.STDOUT_FILENO, &data, n) != n) return 2;
+            \\    }
             \\}
         );
         const smoke = b.addRunArtifact(driver_exe);

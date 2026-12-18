@@ -522,7 +522,7 @@ fn wrapStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const In
             .ensure_result_used => {
                 if (tree.fullFor(stmt) != null) {
                     const loop = p.data(i).un_node.operand.toIndex() orelse return error.UnsupportedBody;
-                    try s.lowerLoop(stmt, loop, .plain_void, null);
+                    _ = try s.lowerLoop(stmt, loop, .plain_void, null);
                     continue;
                 }
                 if (tree.nodeTag(stmt) == .@"try") {
@@ -1133,7 +1133,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     try s.checkCounter(store orelse return unsupported);
                     store = null;
                 }
-                try s.statementLoop(stmt, block, result);
+                if (try s.statementLoop(stmt, block, result)) return true;
                 continue;
             }
             if (result == .record or !iteration.simpleIf(p.tree, stmt, false)) {
@@ -3093,10 +3093,11 @@ fn checkType(s: *Sema, ref: Inst.Ref, node: Ast.Node.Index) !void {
     return error.TypeMismatch;
 }
 
-fn statementLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.Result) !void {
+fn statementLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.Result) !bool {
     const pending = s.early_returns.items.len;
-    try s.lowerLoop(stmt, block, result, null);
+    const terminated = try s.lowerLoop(stmt, block, result, null);
     if (pending != s.early_returns.items.len) return error.UnsupportedBody;
+    return terminated;
 }
 
 fn checkCounter(s: *Sema, counter: Inst.Bin) !void {
@@ -3149,7 +3150,7 @@ const LoopValue = struct {
 fn loopValue(s: *Sema, block: Inst.Index, depth: u32, arg_type: ?Program.Scalar) !Local {
     const node = s.file.program.data(block).pl_node.src_node.toAbsolute(s.baseline);
     var value: LoopValue = .{ .depth = depth, .arg_type = arg_type };
-    try s.lowerLoop(node, block, .plain_void, &value);
+    _ = try s.lowerLoop(node, block, .plain_void, &value);
     return Local.typed(value.ty.?, value.ref);
 }
 
@@ -3165,7 +3166,7 @@ fn forUpdates(block: Inst.Index, each: iteration.Loop) Program.LoopUpdates {
     };
 }
 
-fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.Result, value: ?*LoopValue) anyerror!void {
+fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.Result, value: ?*LoopValue) anyerror!bool {
     const p = &s.file.program;
     var buf: [2]Ast.Node.Index = undefined;
     const each = if (p.tree.fullFor(stmt) != null) try iteration.decode(p.tree, p.zir, stmt, block, &buf) else null;
@@ -3213,7 +3214,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                 start = Operand.typed(usize_type, try s.coerce(try s.expression(offset, 0, usize_type), usize_type));
             }
         }
-        if (s.knownInt(.typed(usize_type, limit.?)) == 0) return;
+        if (s.knownInt(.typed(usize_type, limit.?)) == 0) return false;
         try iteration.validateStatements(p.tree, p.zir, e.body, e.statements, .for_body);
         index = try s.coerce(.{ .literal = 0 }, usize_type);
         carried[0] = &index;
@@ -3221,10 +3222,14 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         updates = forUpdates(block, e);
     } else {
         updates = try p.loopUpdates(block, stmt, s.baseline, value != null);
-        if (p.tag(block) == .block_inline) return s.unrollLoop(updates);
+        if (p.tag(block) == .block_inline) {
+            try s.unrollLoop(updates);
+            return false;
+        }
     }
     const parts = updates.parts;
     const condition_ref = updates.condition_ref;
+    const always = condition_ref == .bool_true;
     var ends_break = updates.ends_break;
     var writes: LoopWrites = .{};
     const has_break = try s.loopWrites(updates, snapshot, &writes, 0);
@@ -3255,11 +3260,12 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         carried[len] = &v.ref;
         len += 1;
     }
-    if (len == 0) return error.UnsupportedBody;
     // Route breaks through the same parallel copies as every other back
     // edge. A cleared flag skips the entire condition, including calls.
+    // The flag also supplies the required header parameter for loops whose
+    // only state lives in memory or in the functions they call.
     var active: ir.Ref = undefined;
-    if (has_break and each == null) {
+    if (each == null and (has_break or always or len == 0)) {
         if (len == carried.len) {
             s.reason = .{ .loop_limit = carried.len - 1 };
             return error.TooManyLoopValues;
@@ -3277,9 +3283,10 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         current.* = try s.add(.{ .width = width, .kind = .{ .loop_param = undefined } });
     }
     try s.blocks.append(s.arena, .{ .line = s.debugLine(), .end = end, .exit = .{ .enter = .carry(header, initial, len) } });
-    const edge = if (limit) |n| try s.compare(.lt, index, n, usize_type) else if (has_break) guard: {
+    const edge = if (limit) |n| try s.compare(.lt, index, n, usize_type) else if (has_break or always) guard: {
         const zero = try s.coerce(.{ .literal = 0 }, byte);
         const live = try s.compare(.neq, active, zero, byte);
+        if (always) break :guard live;
         const yes = try s.endArm(try s.conditionValue(block, condition_ref, 0));
         try s.beginElse(live.runtime);
         const no = try s.endArm(zero);
@@ -3323,7 +3330,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             },
             .ensure_result_used => {
                 if (p.nestedLoop(inst)) |inner| {
-                    try s.lowerLoop(p.data(inner).pl_node.src_node.toAbsolute(s.baseline), inner, result, null);
+                    if (try s.lowerLoop(p.data(inner).pl_node.src_node.toAbsolute(s.baseline), inner, result, null)) return error.UnsupportedBody;
                     continue;
                 }
                 const cond = try p.ifStatement(inst);
@@ -3373,7 +3380,14 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         s.values.items[param].kind.loop_param = .{ .entry = header - 1, .guard = edge.runtime, .back = back };
     }
     try s.beginElse(edge.runtime);
+    if (always and !has_break) {
+        // No back edge can clear the flag. This successor is unreachable,
+        // even when the enclosing function needs a non-void result.
+        try s.endTrap();
+        return true;
+    }
     if (value) |v| try v.finish(s, seed, active, updates.fallback);
+    return false;
 }
 
 fn unrollLoop(s: *Sema, updates: Program.LoopUpdates) !void {
@@ -3671,8 +3685,7 @@ fn selectedStatements(s: *Sema, block: Inst.Index, target: Ast.Node.Index, body:
                 if (body.len < 3 or p.tag(body[1]) != .store_node) return error.UnsupportedBody;
                 try s.checkCounter(p.storeOperands(body[1]));
             }
-            try s.statementLoop(target, expr, result orelse return error.UnsupportedBody);
-            return false;
+            return s.statementLoop(target, expr, result orelse return error.UnsupportedBody);
         }
         if (!error_flow.isCall(p.tag(expr))) return error.UnsupportedBody;
         if ((try s.emitCall(expr, 0)).ty != .plain_void) return error.TypeMismatch;

@@ -2042,6 +2042,41 @@ test "test selection changes the roots even with unchanged files" {
     try testing.expectEqual(0, s.committed.?.units.count());
 }
 
+test "a stream can stop on EOF or a failed write without a loop-carried local" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(
+        \\extern fn read() u8;
+        \\extern fn write(n: u8) u8;
+        \\export fn pump() u8 {
+        \\    while (true) {
+        \\        const n = read();
+        \\        if (n == 0) return 0;
+        \\        if (n > 32) return 1;
+        \\        if (write(n) != n) return 2;
+        \\    }
+        \\}
+        \\export fn drain() u8 {
+        \\    while (read() != 0) { if (write(7) == 0) break; }
+        \\    return 3;
+        \\}
+    , "pump");
+    const pump = try s.state.building.units.get("pump").?.state.ready.prepareReplay();
+    const drain = try s.state.building.units.get("drain").?.state.ready.prepareReplay();
+    var scratch: [32]u64 = undefined;
+    const eof: ir.Call = .{ .arguments = &.{}, .result = 0 };
+    const block = [_]ir.Call{ .{ .arguments = &.{}, .result = 7 }, .{ .arguments = &.{7}, .result = 7 } };
+    const short = [_]ir.Call{ block[0], .{ .arguments = &.{7}, .result = 0 } };
+    const stream = block ++ block ++ [_]ir.Call{ .{ .arguments = &.{}, .result = 32 }, .{ .arguments = &.{32}, .result = 32 }, eof };
+    try testing.expectEqual(0, try pump.execute(&.{}, &.{eof}, &scratch, 32));
+    try testing.expectEqual(0, try pump.execute(&.{}, &stream, &scratch, 64));
+    try testing.expectEqual(1, try pump.execute(&.{}, &.{.{ .arguments = &.{}, .result = 33 }}, &scratch, 32));
+    try testing.expectEqual(2, try pump.execute(&.{}, &(block ++ short), &scratch, 32));
+    try testing.expectEqual(3, try drain.execute(&.{}, &(block ++ short), &scratch, 32));
+    try testing.expectEqual(3, try drain.execute(&.{}, &.{eof}, &scratch, 32));
+    try testing.expectError(error.BudgetExceeded, pump.execute(&.{}, &stream, &scratch, 8));
+}
+
 test "while without mutable locals selects a scalar exit and types earlier literals" {
     var s = Session.init(gpa);
     defer s.deinit();
