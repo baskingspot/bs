@@ -4317,7 +4317,9 @@ fn resolveScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u3
     const value: ScalarValue = blk: {
         if (init_value.operand.toIndex()) |root| {
             var buf: [2]Ast.Node.Index = undefined;
-            if ((error_flow.isCall(p.tag(root)) and (p.tag(root) != .field_call or s.files.platformComparison(p, root, null) == null)) or
+            const target_query = p.tag(root) == .field_call and
+                (s.files.platformComparison(p, root, null) != null or try p.fileCpuQuery(root, walk.container) != null);
+            if ((error_flow.isCall(p.tag(root)) and !target_query) or
                 (p.tag(root) == .block and p.tree.blockStatements(&buf, p.data(root).pl_node.src_node.toAbsolute(bound.decl.src_node)) != null) or
                 (p.tag(root) == .switch_block and p.zir.getSwitchBlock(root).prong_infos.len == 0))
             {
@@ -4419,6 +4421,9 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
     // Scalar replay resolves the binding again in its declaring file.
     if (ref.toIndex()) |i| if (s.files.platformComparison(p, i, null)) |comparison| {
         return .{ .boolean = (try comparison.resolve(.builtin)).? };
+    };
+    if (ref.toIndex()) |i| if (try p.fileCpuQuery(i, walk.container)) |query| {
+        return .{ .boolean = try query.resolve(p, s.files.cpu) };
     };
     if (ref.toIndex()) |i| if (Extrema.read(p, i)) |op| {
         var fold: ConstantExtrema = .{};
@@ -5015,6 +5020,9 @@ fn importPath(s: *Sema, ref: Inst.Ref) !?names.Path {
 
 fn tryImport(s: *Sema, ref: Inst.Ref, other: ?Inst.Ref) !?bool {
     const target = try s.importPath(ref) orelse return null;
+    // AstGen keeps the import ref at each use. The builtin namespace has
+    // no source file to visit; its fields are resolved at the use site.
+    if (other == null and target.fields.len == 0 and target.start == .import and s.file.program.builtinNamespace(target.start)) return false;
     const query: ImportRead.Query = if (other) |rhs| .{ .equal = try s.importPath(rhs) orelse return null } else .bind;
     var origin: Files.Origin = .empty;
     const result = s.observeImport(target, s.next_order, query, &origin) catch |err| switch (err) {
@@ -6252,8 +6260,9 @@ fn typeDefinition(s: *Sema, owner: *const Files.File, target: names.Path, reache
         const body = try s.files.selectedBody(&file.program, decl.value_body orelse return error.UnsupportedSignature);
         const ref = try file.program.result(body);
         if (ref.toIndex() == null and body.len == 1) return .{ .file = file, .ref = ref };
-        if (body.len == 3 and file.program.tag(body[0]) == .int and file.program.tag(body[1]) == .vector_type and body[1].toRef() == ref)
-            return .{ .file = file, .ref = ref };
+        if (ref.toIndex()) |i| if (file.program.tag(i) == .vector_type) {
+            return .{ .file = file, .ref = try file.program.scalarBody(body) };
+        };
         if (body.len == 2 and body[0].toRef() == ref and (file.program.tag(body[0]) == .extended or file.program.tag(body[0]) == .ptr_type)) {
             var def: TypeDefinition = .{ .file = file, .ref = ref };
             if (def.extended() != null and file.program.data(body[0]).extended.opcode == .enum_decl) {
@@ -15601,17 +15610,10 @@ fn targetCpu(s: *Sema, operand: Inst.Ref, use: enum { value, receiver }) !bool {
     if (try s.findLocal(ref)) |local| return local == .target_cpu;
     var buffer: [Program.alias_limit]usize = undefined;
     var aliases: std.ArrayList(usize) = .initBuffer(&buffer);
-    const start = p.cpuNamespace(ref, &aliases) orelse return false;
+    const start = try p.cpuNamespace(ref, if (s.caller.enclosing) |e| e.container() else null, &aliases) orelse return false;
     if (start == .decl) try s.reads.append(s.arena, .{ .owner = "", .name = start.decl, .fact = .builtin });
     for (aliases.items) |index| try s.reads.append(s.arena, .declSource(p, index));
     return true;
-}
-
-fn cpuLiteral(p: *const Program, ref: Inst.Ref) ![]const u8 {
-    const i = ref.toIndex() orelse return error.UnsupportedExpression;
-    if (p.tag(i) != .decl_literal) return error.UnsupportedExpression;
-    const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
-    return p.zir.nullTerminatedString(field.field_name_start);
 }
 
 fn targetArch(s: *Sema, ref: Inst.Ref) !bool {
@@ -15628,33 +15630,10 @@ fn cpuCondition(s: *Sema, i: Inst.Index) !?bool {
         if (q.kind == .flag or !try s.targetArch(q.subject)) return null;
         return q.cpuArch();
     }
-    if (p.tag(i) != .field_call) return null;
-    const call = p.zir.extraData(Inst.FieldCall, p.data(i).pl_node.payload_index);
-    if (call.data.flags.args_len != 2) return null;
-    const method = p.zir.nullTerminatedString(call.data.field_name_start);
-    const all = std.mem.eql(u8, method, "hasAll");
-    const single = std.mem.eql(u8, method, "has");
-    if (!single and !all and !std.mem.eql(u8, method, "hasAny")) return null;
-    if (!try s.targetCpu(call.data.obj_ptr, .receiver)) return null;
-    var buf: [Program.max_parameters]Inst.Ref = undefined;
-    const args = try p.arguments(call.end, 2, &buf);
-    if (!std.mem.eql(u8, try cpuLiteral(p, args[0]), "x86")) return error.UnsupportedExpression;
-    const cpu = s.files.cpu.toCpu(.x86_64);
-    if (single) {
-        const present = try backend.x86Feature(&cpu, try cpuLiteral(p, args[1]));
-        return present;
-    }
-    const list = args[1].toIndex() orelse return error.UnsupportedExpression;
-    if (p.tag(list) != .array_init_ref) return error.UnsupportedExpression;
-    const array = try aggregate.arrayInit(&p.zir, list);
-    if (p.tag(array.ty.toIndex() orelse return error.UnsupportedExpression) != .validate_array_init_ref_ty) return error.UnsupportedExpression;
-    // Check every member even after the reduction is decided.
-    var result = all;
-    for (array.operands) |item| {
-        const enabled = try backend.x86Feature(&cpu, try cpuLiteral(p, item));
-        if (enabled != all) result = !all;
-    }
-    return result;
+    const query = p.cpuQuery(i) orelse return null;
+    if (!try s.targetCpu(query.receiver, .receiver)) return null;
+    const resolved = try query.resolve(p, s.files.cpu);
+    return resolved;
 }
 
 fn platformCondition(s: *Sema, i: Inst.Index) !?bool {

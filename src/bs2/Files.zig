@@ -372,6 +372,7 @@ fn condition(files: *const Files, p: *const Program, operand: Inst.Ref, budget: 
         },
         else => {},
     }
+    if (try p.fileCpuQuery(i, null)) |query| return query.resolve(p, files.cpu);
     const cmp = files.platformComparison(p, i, null) orelse return error.UnsupportedExpression;
     return (try cmp.resolve(.builtin)).?;
 }

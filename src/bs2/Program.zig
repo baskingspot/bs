@@ -4516,9 +4516,15 @@ pub fn unalias(p: *const Program, operand: Inst.Ref, aliases: ?*std.ArrayList(us
     return error.NameTooDeep;
 }
 
-pub fn cpuNamespace(p: *const Program, operand: Inst.Ref, aliases: *std.ArrayList(usize)) ?@FieldType(names.Path, "start") {
-    const value = p.unalias(operand, aliases) catch return null;
+pub fn cpuNamespace(p: *const Program, operand: Inst.Ref, scope: ?names.Container, aliases: ?*std.ArrayList(usize)) !?@FieldType(names.Path, "start") {
     var scratch: [2][]const u8 = undefined;
+    // Only the initial name belongs to the use site. File aliases resolve
+    // their own initializers without inheriting the caller's container.
+    if (scope != null) {
+        const receiver = names.read(&p.zir, operand, null, &scratch) catch return null;
+        if (receiver.start == .decl and try names.lookup(&p.zir, &p.decls, scope, receiver.start.decl) != .file) return null;
+    }
+    const value = p.unalias(operand, aliases) catch return null;
     const path = names.read(&p.zir, value, null, &scratch) catch return null;
     if (path.fields.len == 0 or !std.mem.eql(u8, path.fields[path.fields.len - 1], "cpu")) return null;
     if (path.fields.len == 2 and !std.mem.eql(u8, path.fields[0], "target")) return null;
@@ -4530,6 +4536,57 @@ pub fn cpuNamespace(p: *const Program, operand: Inst.Ref, aliases: *std.ArrayLis
     const target = names.read(&p.zir, owner, null, &scratch) catch return null;
     if (target.fields.len != 1 or !std.mem.eql(u8, target.fields[0], "target")) return null;
     return if (p.builtinNamespace(target.start)) target.start else null;
+}
+
+pub const CpuQuery = struct {
+    receiver: Inst.Ref,
+    method: enum { has, hasAll, hasAny },
+    start: usize,
+
+    fn literal(p: *const Program, ref: Inst.Ref) ![]const u8 {
+        const i = ref.toIndex() orelse return error.UnsupportedExpression;
+        if (p.tag(i) != .decl_literal) return error.UnsupportedExpression;
+        const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+        return p.zir.nullTerminatedString(field.field_name_start);
+    }
+
+    pub fn resolve(q: CpuQuery, p: *const Program, model: *const std.Target.Cpu.Model) !bool {
+        var buf: [max_parameters]Inst.Ref = undefined;
+        const args = try p.arguments(q.start, 2, &buf);
+        if (!std.mem.eql(u8, try literal(p, args[0]), "x86")) return error.UnsupportedExpression;
+        const cpu = model.toCpu(.x86_64);
+        if (q.method == .has) return backend.x86Feature(&cpu, try literal(p, args[1]));
+        const list = args[1].toIndex() orelse return error.UnsupportedExpression;
+        if (p.tag(list) != .array_init_ref) return error.UnsupportedExpression;
+        const array = try aggregate.arrayInit(&p.zir, list);
+        if (p.tag(array.ty.toIndex() orelse return error.UnsupportedExpression) != .validate_array_init_ref_ty) return error.UnsupportedExpression;
+        // Check every member even after the reduction is decided.
+        const all = q.method == .hasAll;
+        var present = all;
+        for (array.operands) |item| {
+            const enabled = try backend.x86Feature(&cpu, try literal(p, item));
+            if (enabled != all) present = !all;
+        }
+        return present;
+    }
+};
+
+pub fn cpuQuery(p: *const Program, i: Inst.Index) ?CpuQuery {
+    if (p.tag(i) != .field_call) return null;
+    const call = p.zir.extraData(Inst.FieldCall, p.data(i).pl_node.payload_index);
+    if (call.data.flags.args_len != 2) return null;
+    const method = p.zir.nullTerminatedString(call.data.field_name_start);
+    return .{
+        .receiver = call.data.obj_ptr,
+        .method = std.meta.stringToEnum(@FieldType(CpuQuery, "method"), method) orelse return null,
+        .start = call.end,
+    };
+}
+
+pub fn fileCpuQuery(p: *const Program, i: Inst.Index, scope: ?names.Container) !?CpuQuery {
+    const query = p.cpuQuery(i) orelse return null;
+    if (try p.cpuNamespace(query.receiver, scope, null) == null) return null;
+    return query;
 }
 
 pub fn platformOperand(p: *const Program, abi: ?std.Target.Abi, subject: Inst.Ref, aliases: ?*std.ArrayList(usize)) !?backend.Operand {

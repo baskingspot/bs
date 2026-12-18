@@ -4573,6 +4573,33 @@ test "a root comptime_int call follows edits to the selected architecture arm" {
     try tests.checkSource(&s, head ++ "56" ++ tail, "answer", 57);
 }
 
+test "conditional type aliases read CPU features in their declaring file" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\export fn answer() u8 {
+        \\    const builtin = @import("builtin");
+        \\    if (builtin.object_format == .coff and builtin.abi != .gnu) return 1;
+        \\    return @sizeOf(@import("lib.zig").V);
+        \\}
+    ;
+    const head = "const platform = @import(\"builtin\"); pub const V = if (platform.cpu.has(.x86, .";
+    const tail = ")) @Vector(32, u8) else @Vector(16, u8);";
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ head ++ "avx" ++ tail, 16, 0 },
+        .{ head ++ "sse2" ++ tail, 32, 0 },
+        .{ head ++ "sse" ++ tail, 32, 1 },
+        .{ "const enabled = @import(\"builtin\").cpu.has(.x86, .avx); pub const V = if (enabled) u32 else u64;", 8, 0 },
+    }) |edit| {
+        try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "lib.zig", .bytes = edit[0] } }, "answer", edit[1]);
+        try testing.expectEqual(edit[2], s.committed.?.reused);
+    }
+    const entry = " export fn answer() u8 { return @sizeOf(V); }";
+    try checkCpuChanges(&s, head ++ "sse4_2" ++ tail ++ entry, 16, 32);
+    try testing.expectError(error.InvalidBackendMember, s.begin(head ++ "bogus" ++ tail ++ entry, "answer"));
+    try testing.expectError(error.UnsupportedExpression, s.begin("const platform = struct { const cpu = 1; }; pub const V = if (platform.cpu.has(.x86, .sse4_2" ++ tail ++ entry, "answer"));
+}
+
 test "a CPU change refolds vector lengths even without a source edit" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
