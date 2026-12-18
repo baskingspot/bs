@@ -365,6 +365,8 @@ pub const ReturnType = struct {
     payload: Inst.Ref,
     array_body: []const Inst.Index,
     optional: bool,
+    // In E!?anyerror!T the inner union has its own status after the optional tag.
+    nested_payload: ?Inst.Ref = null,
 };
 
 /// Pass getFnInfo for a .func or .func_inferred declaration. A plain
@@ -407,6 +409,7 @@ fn checkedResult(zir: Zir, body: []const Inst.Index, ref: Inst.Ref, set: Inst.Re
     switch (ty.tag) {
         .int_type, .decl_val, .import => if (body.len != 1) return error.UnsupportedSignature,
         .extended => if (body.len != 1 or ty.data.extended.opcode != .this) return error.UnsupportedSignature,
+        .array_type => return .{ .error_set = set, .payload = ref, .array_body = body, .optional = false },
         .ptr_type => if (body.len != 1) {
             // Program validates the entire dimension expression with generic.fixedArray.
             if (zir.instructions.items(.tag)[@backingInt(body[body.len - 2])] == .array_type)
@@ -418,7 +421,18 @@ fn checkedResult(zir: Zir, body: []const Inst.Index, ref: Inst.Ref, set: Inst.Re
             if (zir.extraData(Inst.PtrType, ty.data.ptr_type.payload_index).data.elem_type != elem.toRef()) return error.UnsupportedSignature;
         },
         .field_ptr_load => _ = try names.setPrefix(&zir, body, ref),
-        .optional_type => try optionalChild(zir, body[0 .. body.len - 1], ty.data.un_node.operand),
+        .optional_type => {
+            const child = ty.data.un_node.operand;
+            const prefix = body[0 .. body.len - 1];
+            if (child.toIndex()) |i| if (zir.instructions.items(.tag)[@backingInt(i)] == .error_union_type) {
+                if (prefix.len != 2 or prefix[1] != i) return error.UnsupportedSignature;
+                const bin = zir.extraData(Inst.Bin, zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index).data;
+                if (bin.lhs != .anyerror_type or bin.rhs != prefix[0].toRef()) return error.UnsupportedSignature;
+                if (!names.isThis(&zir, bin.rhs) and zir.instructions.items(.tag)[@backingInt(prefix[0])] != .decl_val) return error.UnsupportedSignature;
+                return .{ .error_set = set, .payload = ref, .array_body = &.{}, .optional = false, .nested_payload = bin.rhs };
+            };
+            try optionalChild(zir, prefix, child);
+        },
         else => return error.UnsupportedSignature,
     }
     return result;
@@ -442,6 +456,7 @@ pub fn optionalChild(zir: Zir, body: []const Inst.Index, child: Inst.Ref) error{
     };
     const leaf = ref.toIndex() orelse return if (prefix.len == 0) {} else error.UnsupportedSignature;
     switch (zir.instructions.items(.tag)[@backingInt(leaf)]) {
+        .extended => if (prefix.len != 1 or prefix[0] != leaf or !names.isThis(&zir, ref)) return error.UnsupportedSignature,
         .int_type, .decl_val => if (prefix.len != 1 or prefix[0] != leaf) return error.UnsupportedSignature,
         .field_ptr_load => if ((try names.setPrefix(&zir, prefix, ref)).len != 0) return error.UnsupportedSignature,
         else => return error.UnsupportedSignature,
@@ -464,7 +479,7 @@ pub fn isCall(tag: Inst.Tag) bool {
 
 pub const TryCall = struct {
     operand: Inst.Index,
-    source: enum { call, stored, unwrap_optional },
+    source: enum { call, stored, expression },
     defers: []const Inst.Index,
 };
 
@@ -474,6 +489,7 @@ fn unionOperand(zir: Zir, ref: Inst.Ref, by_ref: bool) ?Inst.Index {
     const i = ref.toIndex() orelse return null;
     if (!by_ref) return i;
     const inst = zir.instructions.get(@backingInt(i));
+    if (inst.tag == .alloc_mut or inst.tag == .field_ptr) return i;
     if (inst.tag != .ref) return null;
     return inst.data.un_tok.operand.toIndex();
 }
@@ -490,7 +506,11 @@ pub fn tryOperand(tree: Ast, zir: Zir, node: Ast.Node.Index, i: Inst.Index) erro
     const lhs = tree.nodeData(node).node;
     const source: @FieldType(TryCall, "source") = switch (tree.nodeTag(lhs)) {
         .identifier => .stored,
-        .unwrap_optional => if (tags[@backingInt(call)] == .optional_payload_safe) .unwrap_optional else return error.UnsupportedBody,
+        .unwrap_optional => if (tags[@backingInt(call)] == .optional_payload_safe) .expression else return error.UnsupportedBody,
+        .builtin_call_two, .builtin_call_two_comma => switch (tags[@backingInt(call)]) {
+            .decl_literal, .as_node => .expression,
+            else => return error.UnsupportedBody,
+        },
         else => if (callSyntax(tree, lhs) and isCall(tags[@backingInt(call)])) .call else return error.UnsupportedBody,
     };
 
@@ -519,7 +539,7 @@ pub fn catchOperand(tree: Ast, zir: Zir, baseline: Ast.Node.Index, condition: In
     const operand = unionOperand(zir, test_data.operand, by_ref) orelse return error.UnsupportedExpression;
     const tag = zir.instructions.items(.tag)[@backingInt(operand)];
     const lhs = tree.nodeData(node).node_and_node[0];
-    const stored = tree.nodeTag(lhs) == .identifier;
+    const stored = tree.nodeTag(lhs) == .identifier or (tree.nodeTag(lhs) == .field_access and tag == .field_ptr);
     if (!stored and (!isCall(tag) or !callSyntax(tree, lhs))) return error.UnsupportedExpression;
     const payload = zir.instructions.get(@backingInt(yes[0]));
     const payload_tag: Inst.Tag = if (by_ref) .err_union_payload_unsafe_ptr else .err_union_payload_unsafe;

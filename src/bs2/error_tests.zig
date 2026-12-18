@@ -137,6 +137,249 @@ test "noreturn success removes only the success edge and preserves both failures
     try tests.checkSource(&s, "fn fail(x: bool) !noreturn" ++ body, "start", 42);
 }
 
+test "stored optional payloads distinguish failure, null and present zero across assignments" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u8) { A = 0, B = 42 };
+        \\fn pick(n: u8) error{B}!?E {
+        \\    var x: error{B}!?E = error.B;
+        \\    if (n == 0) return x;
+        \\    x = null;
+        \\    if (n == 1) return x;
+        \\    x = .A;
+        \\    return x;
+        \\}
+        \\fn read(n: u8) u8 {
+        \\    var x: error{B}!?E = undefined;
+        \\    x = pick(n);
+        \\    const old = x catch return 3;
+        \\    x = .B;
+        \\    if (old == null) return 7;
+        \\    if (old.? != E.A) return 99;
+        \\    const latest = x catch return 98;
+        \\    return @backingInt(latest.?);
+        \\}
+        \\export fn start() u8 { return read(0) + read(1) + read(2); }
+    , "start", 52);
+}
+
+test "stored records forward only present fields and preserve nominal identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const R = struct { a: u8, b: u32 };
+        \\const Other = struct { a: u8, b: u32 };
+        \\fn make(n: u8) error{No}!?R {
+        \\    var r: error{No}!?R = error.No;
+        \\    if (n == 0) return r;
+        \\    r = null;
+        \\    if (n == 1) return r;
+        \\    r = .{ .a = n, .b = 19 };
+        \\    return r;
+        \\}
+        \\export fn start() u8 { return read(0) + read(1) + read(31); }
+        \\fn read(n: u8) u8 {
+    ;
+    try tests.checkSource(&s, source ++
+        \\    var r: error{No}!?R = undefined;
+        \\    r = make(n);
+        \\    const old = r catch return 4;
+        \\    r = .{ .a = 99, .b = 8 };
+        \\    if (old == null) return 7;
+        \\    return old.?.a;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "var r: error{No}!?Other = undefined; r = make(n); return (r catch return 0).?.a; }", "start"));
+    try testing.expectError(error.Uninitialized, s.begin(source ++ "var r: error{No}!?R = make(n); r = undefined; const old = r catch return 4; return old.?.a; }", "start"));
+}
+
+test "error record locals initialize once and preserve earlier payloads across stores" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct {
+        \\    a: u8,
+        \\    fn read(n: *u8) !u8 {
+        \\        var r: anyerror!@This() = error.No;
+        \\        r = .{ .a = next(n) };
+        \\        const first = try r;
+        \\        r = @This(){ .a = next(n) };
+        \\        return first.a * 10 + (try r).a;
+        \\    }
+        \\};
+        \\fn next(n: *u8) u8 { n.* += 1; return n.*; }
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    const v = R.read(&n) catch return 99;
+        \\    return v + n;
+        \\}
+    , "start", 14);
+}
+
+test "error record locals distinguish outer failure, null and nested success" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct {
+        \\    a: u8,
+        \\    fn make(x: u8) anyerror!?anyerror!@This() {
+        \\        if (x == 0) return error.No;
+        \\        if (x == 1) return null;
+        \\        if (x == 2) return @This(){ .a = 7 };
+        \\        return .{ .a = x };
+        \\    }
+        \\};
+        \\fn bytes() ?anyerror![2]u8 { return .{ 3, 5 }; }
+        \\fn read(x: u8) !u8 {
+        \\    const r = try (try R.make(x)).?;
+        \\    const b = try bytes().?;
+        \\    return r.a + b[1];
+        \\}
+        \\export fn start() u8 {
+        \\    const absent = R.make(1) catch return 99;
+        \\    if (absent != null) return 98;
+        \\    const a = read(0) catch 10;
+        \\    const b = read(2) catch return 97;
+        \\    const c = read(15) catch return 96;
+        \\    return a + b + c;
+        \\}
+    , "start", 42);
+}
+
+test "error record locals unwrap the optional only after success" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { a: u8 };
+        \\fn make(x: u8) error{No}!?R {
+        \\    if (x == 0) return error.No;
+        \\    if (x == 1) return null;
+        \\    return .{ .a = x };
+        \\}
+        \\fn read(x: u8) u8 {
+        \\    const r = make(x) catch return 10;
+        \\    if (r == null) return 12;
+        \\    return r.?.a;
+        \\}
+        \\export fn start() u8 { return read(0) + read(1) + read(20); }
+    , "start", 42);
+}
+
+test "error record locals project wrapped aggregates from literals in source order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn next(n: *u8) u8 { n.* += 1; return n.*; }
+        \\export fn start() u8 {
+        \\    const U = union(enum) { a: u8 };
+        \\    const R = struct { a: u8 };
+        \\    const Opt = struct { value: ?U, other: ?R };
+        \\    const Err = struct { value: anyerror!R };
+        \\    var n: u8 = 0;
+        \\    const a = (Opt{ .other = .{ .a = next(&n) }, .value = .{ .a = next(&n) } }).value.?.a;
+        \\    const b = ((Err{ .value = .{ .a = next(&n) } }).value catch unreachable).a;
+        \\    return a * 10 + b + n;
+        \\}
+    , "start", 26);
+}
+
+test "error record locals propagate reassigned errors without reading the payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { a: u8 };
+        \\fn read(fail: bool) !u8 {
+        \\    var r: anyerror!R = .{ .a = 37 };
+        \\    if (fail) r = error.No;
+        \\    return (try r).a;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = read(true) catch 5;
+        \\    const b = read(false) catch return 99;
+        \\    return a + b;
+        \\}
+    , "start", 42);
+    const prefix = "const R = struct { a: u8 }; const S = struct { a: u8 }; export fn start() u8 { var r: anyerror!R = error.No; r = ";
+    const suffix = "; return (r catch return 0).a; }";
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "S{ .a = 1 }" ++ suffix, "start"));
+    try testing.expectError(error.OutOfRange, s.begin(prefix ++ ".{ .a = 256 }" ++ suffix, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "null" ++ suffix, "start"));
+}
+
+test "an enum literal selects the error union payload even when the error has the same name" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const E = enum(u8) { A = 9, B = 42 };
+        \\fn pick(fail: bool) error{B}!E {
+        \\    if (fail) return error.B;
+        \\    return .B;
+        \\}
+        \\fn check() !u8 {
+        \\    var x: error{B}!E = undefined;
+        \\    x = .B;
+        \\    if ((try x) != E.B) return 1;
+        \\    const y: error{B}!E = .A;
+        \\    if ((try y) != E.A) return 2;
+        \\    if ((try @as(error{B}!E, .B)) != E.B) return 3;
+        \\    x = y;
+        \\    var z: error{A,B}!E = undefined;
+        \\    z = x;
+        \\    x = error.B;
+        \\    if ((try z) != E.A) return 6;
+        \\    z = x;
+        \\    if (z != error.B) return 7;
+        \\    var open: anyerror!E = error.A;
+        \\    open = .B;
+        \\    if ((try open) != E.B) return 8;
+        \\    return @backingInt(try pick(false));
+        \\}
+        \\export fn start() u8 {
+        \\    _ = pick(true) catch return check() catch 4;
+        \\    return 5;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+}
+
+test "error names cannot supply missing enum tags or erase payload identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const E = enum(u8) { A = 9, B = 42 };
+        \\const Other = enum(u8) { A = 9, B = 42 };
+        \\export fn start() u8 { const x = pick() catch return 0; return @backingInt(x); }
+        \\fn pick() error{Missing}!E {
+    ;
+    try testing.expectError(error.MissingMember, s.begin(source ++ "return .Missing; }", "start"));
+    try testing.expectError(error.MissingMember, s.begin(source ++ "var x: error{Missing}!E = undefined; x = .Missing; return x; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "return @as(error{Missing}!Other, .B); }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "var x: error{Missing}!E = undefined; x = @as(Other, .B); return x; }", "start"));
+    try tests.checkSource(&s, source ++ "var x: error{Missing}!E = undefined; x = .B; return x; }", "start", 42);
+}
+
+test "returning a stored error union copies an indirect enum only on success" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const E = enum(u64) { A, B = 0xf00000000000002a };
+        \\fn pick(fail: bool) error{B}!E {
+        \\    var x: error{B}!E = undefined;
+        \\    if (fail) { x = error.B; return x; }
+        \\    x = .B;
+        \\    return x;
+        \\}
+        \\export fn start() u8 {
+        \\    const x = pick(false) catch return 1;
+        \\    if (x != E.B) return 2;
+        \\    _ = pick(true) catch return 42;
+        \\    return 3;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "error name views follow relocated identities and keep the terminator outside the length" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -1242,6 +1242,44 @@ test "wide optional arguments cross the register boundary and survive edits" {
     }
 }
 
+test "wide optional comparisons distinguish absence from every payload limb" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const body =
+        \\inline fn read(comptime T: type, comptime x: T) T {{
+        \\    if (@inComptime()) return x;
+        \\    return struct {{ var cell: T = x; }}.cell;
+        \\}}
+        \\export fn start() u8 {{
+        \\    const a = read(?u128, {?d});
+        \\    const b = read(?u128, {?d});
+        \\    var bits: u8 = 0;
+        \\    if (a == null) bits += 1;
+        \\    if (null != b) bits += 2;
+        \\    if (a == b) bits += 4;
+        \\    if (b != a) bits += 8;
+        \\    if (a == @as(u128, 0)) bits += 16;
+        \\    if (b) |n| {{ if (n == @as(u128, 1 << 127)) bits += 32; }}
+        \\    return bits;
+        \\}}
+    ;
+    const states = [_]?u128{ null, 0, 1, 1 << 127, (1 << 127) + 1 };
+    for (states) |a| {
+        for (states) |b| {
+            var buf: [1024]u8 = undefined;
+            const source = try std.mem.printSentinel(&buf, body, .{ a, b }, 0);
+            var expected: u8 = if (a == b) 4 else 8;
+            if (a == null) expected += 1;
+            if (b != null) expected += 2;
+            if (a == 0) expected += 16;
+            if (b == 1 << 127) expected += 32;
+            try tests.checkSource(&s, source, "start", expected);
+        }
+    }
+}
+
 test "wide optional parameters coerce bare values and null at comptime and runtime" {
     var s = Session.init(gpa);
     defer s.deinit();

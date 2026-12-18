@@ -2300,7 +2300,7 @@ fn errorSet(p: *const Program, ref: Inst.Ref, resolver: anytype) !?ErrorSet {
     return set;
 }
 
-const FixedArray = struct {
+pub const FixedArray = struct {
     elem: Scalar,
     len: u32,
 
@@ -2349,7 +2349,8 @@ pub const Result = union(enum) {
     bare_status,
     error_wide: struct { payload: Int, errors: ?ErrorSet },
     error_slice: struct { payload: Slice, errors: ?ErrorSet, optional: bool = false },
-    error_record: struct { payload: *const Record, errors: ?ErrorSet },
+    error_record: struct { payload: *const Record, errors: ?ErrorSet, wrapper: enum { plain, optional, optional_union } = .plain },
+    error_array: struct { payload: FixedArray, errors: ?ErrorSet, optional: bool },
     error_tagged: struct { payload: *const Record.Tagged, errors: ?ErrorSet },
 
     const ErrorScalar = struct { payload: Scalar, errors: ?ErrorSet };
@@ -2446,12 +2447,21 @@ pub const Result = union(enum) {
     }
 
     pub fn hasErrorPayload(r: Result) bool {
+        if (r == .error_array) return !r.error_array.optional;
         return r == .error_scalar or r == .error_wide or r == .error_single or r == .error_optional_single or r == .error_slice or r == .error_record or r == .error_tagged;
     }
 
     pub fn emptyErrors(r: Result) bool {
         const set = r.errors() orelse return false;
         return set.members.len == 0;
+    }
+
+    pub fn arrayPayload(r: Result) ?FixedArray {
+        return switch (r) {
+            .array => |a| a,
+            .error_array => |a| a.payload,
+            else => null,
+        };
     }
 
     pub fn errors(r: Result) ?ErrorSet {
@@ -2462,6 +2472,7 @@ pub const Result = union(enum) {
             .error_optional_single => |ty| ty.errors,
             .error_slice => |ty| ty.errors,
             .error_record => |ty| ty.errors,
+            .error_array => |ty| ty.errors,
             .error_tagged => |ty| ty.errors,
             .error_void, .error_never, .bare_error, .optional_error => |set| set,
             else => null,
@@ -2475,6 +2486,8 @@ pub const Result = union(enum) {
         if (a == .extended) return a.extended == b.extended;
         if (a == .error_wide and a.error_wide.payload != b.error_wide.payload) return false;
         if (a == .array) return std.meta.eql(a.array, b.array);
+        if (a == .error_array and (a.error_array.optional != b.error_array.optional or !std.meta.eql(a.error_array.payload, b.error_array.payload))) return false;
+        if (a == .error_record and a.error_record.wrapper != b.error_record.wrapper) return false;
         if (a.singlePayload()) |ty| if (!std.meta.eql(ty, b.singlePayload().?)) return false;
         if (a == .descriptor_ptr) return std.meta.eql(a.descriptor_ptr, b.descriptor_ptr);
         if (a == .const_record_ptr) return a.const_record_ptr.same(b.const_record_ptr);
@@ -2512,6 +2525,7 @@ pub const Result = union(enum) {
             .error_single => .{ .size = 8, .alignment = 8 },
             .error_optional_single => |ty| ty.payload.layout(),
             .array => |a| a.layout(),
+            .error_array => |a| a.payload.layout(),
             .slice, .optional_slice => |ty| if (ty.passing.isMany()) null else .{ .size = 8, .alignment = 8 }, // length
             .error_slice => |ty| .{ .size = if (ty.payload.passing.isMany()) 8 else 16, .alignment = 8 },
             .error_tagged => |ty| ty.payload.layout,
@@ -2527,7 +2541,9 @@ pub const Result = union(enum) {
 
     pub fn storage(r: Result) ir.Width {
         return switch (r) {
-            .never, .plain_void, .bare_status, .error_void, .error_never, .error_wide, .error_single, .error_optional_single, .error_slice, .error_record, .error_tagged => .byte,
+            .never, .plain_void, .bare_status, .error_void, .error_never, .error_wide, .error_single, .error_optional_single, .error_slice, .error_tagged => .byte,
+            .error_record => |rty| if (rty.wrapper == .plain) .byte else .qword,
+            .error_array => |a| if (a.optional) .qword else .byte,
             .scalar => |ty| ty.storage(),
             // Records and arrays return the caller's address, slices the borrowed pointer.
             // An absent optional returns zero without initializing the payload.
@@ -2605,6 +2621,7 @@ pub const TypeValue = union(enum) {
     ref: Inst.Ref,
     optional_comptime_int,
     optional: Payload,
+    optional_wide: WideChild,
     small: Int,
     layout_int: Int,
     vector: Vector,
@@ -2625,9 +2642,21 @@ pub const TypeValue = union(enum) {
 
     pub const AddressArray = struct { len: u32, elem: Element.Address };
 
+    pub const WideChild = union(enum) {
+        layout_int: Int,
+        ref: Inst.Ref,
+        vector: Vector,
+
+        pub fn child(ty: WideChild) TypeValue {
+            return switch (ty) {
+                inline else => |value, kind| @unionInit(TypeValue, @tagName(kind), value),
+            };
+        }
+    };
+
     pub fn vectorLane(ty: TypeValue) !Lane {
         const lane: Lane = switch (ty) {
-            .pointer, .single_pointer, .array, .address_array, .array_pointer, .vector, .optional_comptime_int, .optional => return error.UnsupportedSignature,
+            .pointer, .single_pointer, .array, .address_array, .array_pointer, .vector, .optional_comptime_int, .optional, .optional_wide => return error.UnsupportedSignature,
             inline else => |value, kind| @unionInit(Lane, @tagName(kind), value),
         };
         _ = try lane.bits();
@@ -2646,7 +2675,7 @@ pub const TypeValue = union(enum) {
         return if (ty == .layout_int and ty.layout_int.isWordPair()) ty.layout_int else null;
     }
 
-    fn indirectInt(ty: TypeValue) ?Int {
+    pub fn indirectInt(ty: TypeValue) ?Int {
         return if (ty == .layout_int and ty.layout_int.bits() > 128) ty.layout_int else null;
     }
 
@@ -2670,7 +2699,7 @@ pub const TypeValue = union(enum) {
         return switch (ty) {
             .ref => |ref| @backingInt(ref),
             .small => |int| @as(u64, 1 << 32) | @as(u18, @bitCast(@backingInt(int))),
-            .optional => error.UnsupportedSignature,
+            .optional, .optional_wide => error.UnsupportedSignature,
             .optional_comptime_int, .layout_int, .pointer, .single_pointer, .array, .address_array, .array_pointer, .vector => unreachable,
         };
     }
@@ -2690,7 +2719,7 @@ pub const TypeValue = union(enum) {
             .ref => |ref| Scalar.fromElementRef(ref),
             .small => |int| .{ .integer = int },
             .optional => |payload| .{ .optional = payload },
-            .pointer, .single_pointer, .array, .address_array, .array_pointer, .vector, .layout_int, .optional_comptime_int => error.UnsupportedSignature,
+            .pointer, .single_pointer, .array, .address_array, .array_pointer, .vector, .layout_int, .optional_comptime_int, .optional_wide => error.UnsupportedSignature,
         };
     }
 };
@@ -3030,6 +3059,7 @@ pub const Argument = union(enum) {
     inline_union: UnionInfo,
     inline_callback_type: *const Signature,
     inline_mask: ir.Ref,
+    inline_optional: struct { child: TypeValue, value: ?union(enum) { integer: wide_literal.Number, float: ExtendedFloat } },
     inline_vector: union(enum) { small: IntVector, wide: WideVector, array: PairLanes },
     enum_arg: []const u8,
     null_enum,
@@ -3877,7 +3907,7 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
             else => error.UnsupportedSignature,
         },
         .type_of => |i| switch (args[i]) {
-            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .undef_arg, .string, .options, .inline_tuple, .inline_info, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .singleton, .function, .inferred_record => error.UnsupportedSignature,
+            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .undef_arg, .string, .options, .inline_tuple, .inline_info, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .singleton, .function, .inferred_record => error.UnsupportedSignature,
             else => sig.scalarParameter(i),
         },
         .peers => |query| blk: {
@@ -4721,8 +4751,8 @@ pub const Signature = struct {
                     sig.result = tagged;
                     return;
                 }
-                if (try p.resultRecord(spec.result.ref, resolver, context)) |record| {
-                    sig.result = .{ .error_record = .{ .payload = record, .errors = set } };
+                if (try p.namedErrorResult(spec.result.ref, set, resolver, context)) |ty| {
+                    sig.result = ty;
                     return;
                 }
             } else if (try p.namedResult(spec.result.ref, spec.wrapper == .optional, resolver, context)) |ty| {
@@ -4812,7 +4842,7 @@ pub const Signature = struct {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
             .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record => true,
-            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_info, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_mask, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
+            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_info, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
         };
     }
 
@@ -5259,6 +5289,15 @@ fn namedSignatureType(p: *const Program, i: Inst.Index) bool {
     };
 }
 
+fn namedErrorResult(p: *const Program, ref: Inst.Ref, set: ?ErrorSet, resolver: anytype, context: ?Context) !?Result {
+    const payload = try p.namedResult(ref, false, resolver, context) orelse return null;
+    return switch (payload) {
+        .record => |record| .{ .error_record = .{ .payload = record, .errors = set } },
+        .scalar => |scalar| try Result.errorScalar(scalar, set),
+        else => error.UnsupportedSignature,
+    };
+}
+
 fn namedResult(p: *const Program, ref: Inst.Ref, optional: bool, resolver: anytype, context: ?Context) !?Result {
     const i = ref.toIndex() orelse return null;
     if (!p.namedSignatureType(i)) return null;
@@ -5466,21 +5505,29 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
     } else if (try error_flow.returnType(p.zir, info)) |ty| blk: {
         if (decl.linkage != .normal) return error.UnsupportedSignature;
         const set = try p.errorSet(ty.error_set, resolver);
+        if (ty.array_body.len != 0) {
+            const array = try generic.fixedArray(p.zir, ty.array_body, ty.payload, &.{}) orelse return error.UnsupportedSignature;
+            const fixed = try Signature.fixedArray(&.{}, p, array);
+            if (array.mode == .value) return .{ .error_array = .{ .payload = fixed, .errors = set, .optional = ty.optional } };
+            if (ty.optional) return error.UnsupportedSignature;
+            break :blk .{ .error_single = .{ .payload = Result.arrayPointer(fixed, array.mode), .errors = set } };
+        }
         if (ty.optional) {
             // The optional tag, error code and payload share the return register.
             const payload = try p.typeValue(ty.payload).scalar();
             if (payload != .integer or payload.storage() == .qword) return error.UnsupportedSignature;
             break :blk .{ .optional_union = .{ .payload = payload, .errors = set } };
         }
-        if (ty.array_body.len != 0) {
-            const array = try generic.fixedArray(p.zir, ty.array_body, ty.payload, &.{}) orelse return error.UnsupportedSignature;
-            break :blk .{ .error_single = .{ .payload = Result.arrayPointer(try Signature.fixedArray(&.{}, p, array), array.mode), .errors = set } };
-        }
         if (ty.payload == .void_type) break :blk .{ .error_void = set };
         if (ty.payload == .noreturn_type) break :blk .{ .error_never = set };
         if (ty.payload == .u128_type) break :blk .{ .error_wide = .{ .payload = try Int.init(.unsigned, 128), .errors = set } };
         if (try p.taggedResult(ty.payload, set)) |tagged| break :blk tagged;
+        if (ty.nested_payload) |inner| {
+            const record = try p.resultRecord(inner, resolver, context) orelse return error.UnsupportedSignature;
+            break :blk .{ .error_record = .{ .payload = record, .errors = set, .wrapper = .optional_union } };
+        }
         if (ty.payload.toIndex()) |i| if (p.tag(i) == .optional_type) switch (try p.optionalResult(i, resolver, context)) {
+            .optional_record => |record| break :blk .{ .error_record = .{ .payload = record, .errors = set, .wrapper = .optional } },
             .scalar => |scalar| break :blk .{ .error_scalar = .{ .payload = scalar, .errors = set } },
             .optional_slice => |slice| break :blk .{ .error_slice = .{ .payload = slice, .errors = set, .optional = true } },
             .optional_single => |ptr| break :blk .{ .error_optional_single = .{ .payload = ptr, .errors = set } },
@@ -5489,7 +5536,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if (context) |c| if (try c.factory.sliceAlias(p, ty.payload)) |slice| {
             break :blk .{ .error_slice = .{ .payload = slice, .errors = set } };
         };
-        if (try p.resultRecord(ty.payload, resolver, context)) |record| break :blk .{ .error_record = .{ .payload = record, .errors = set } };
+        if (try p.namedErrorResult(ty.payload, set, resolver, context)) |named| break :blk named;
         if (try pointer.decode(&p.zir, ty.payload)) |ptr| {
             if (ptr.passing.isSingle()) {
                 const child = if (ptr.elem.toIndex()) |elem|
