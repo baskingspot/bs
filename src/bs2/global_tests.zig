@@ -355,6 +355,80 @@ test "global edits relink initial bytes and recompile only users of a changed ty
     try testing.expectEqual(3, s.committed.?.reused);
 }
 
+test "record globals keep one address per declaration and relink defaults across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const methods =
+        \\    fn bump(self: *Counter) void { self.n += self.step; }
+        \\    fn address(self: *const Counter) usize { return @intFromPtr(self); }
+        \\};
+    ;
+    const body =
+        \\var b = Counter{};
+        \\fn add(p: *Counter) void { p.bump(); }
+        \\export fn start() u8 {
+        \\    const p = &a;
+        \\    const old = a;
+        \\    a.bump();
+        \\    add(&a);
+        \\    p.n += 4;
+        \\    b.n += 2;
+        \\    if (p != &a) return 0;
+        \\    if (a.address() != @intFromPtr(&a)) return 1;
+        \\    if (a.address() == b.address()) return 2;
+        \\    return @intCast(a.n + old.n + b.n);
+        \\}
+    ;
+    // a advances twice by step and once by four. The snapshot keeps its
+    // initial value and b advances from seven to nine independently.
+    inline for (.{
+        .{ "3", "u16", "var a: Counter = .{ .n = 11 };", 41, 0 },
+        .{ "3", "u16", "var a: Counter = .{ .n = 13 };", 45, 4 },
+        .{ "5", "u16", "var a: Counter = .{ .n = 13 };", 49, 4 },
+        .{ "5", "u32", "var a: Counter = .{ .n = 13 };", 49, 0 },
+        .{ "5", "u32", "var a = Counter{ .n = 11, .step = 6 };", 47, 4 },
+        .{ "5", "u32", "var a: Counter = .{};", 37, 4 },
+    }) |case| {
+        const source = "const Counter = struct { step: u8 = " ++ case[0] ++ ", n: " ++ case[1] ++ " = 7," ++ methods ++ case[2] ++ body;
+        try tests.checkSource(&s, source, "start", case[3]);
+        try testing.expectEqual(2, s.committed.?.data.count());
+        try testing.expectEqual(case[4], s.committed.?.reused);
+    }
+}
+
+test "record assignment updates existing field pointers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\var a: R = .{ .x = -2 };
+        \\var b: R = undefined;
+        \\export fn start() u8 {
+        \\    const x = &a.x;
+        \\    b = a;
+        \\    a = .{ .x = 11 };
+        \\    const first = x.*;
+        \\    a = .{};
+        \\    if (!a.flag) return 0;
+        \\    return @intCast(first + x.* + b.x);
+        \\}
+    ;
+    try tests.checkSource(&s, "const R = struct { flag: bool = true, x: i8 = -3 };" ++ body, "start", 6);
+}
+
+test "relinking checks even overridden record defaults and preserves the last good revision" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const read = "export fn start() u8 { return a.x; }";
+    const body = "var a: R = .{ .x = 9 };" ++ read;
+    const good = "const R = struct { x: u8 = 3 };" ++ body;
+    try tests.checkSource(&s, good, "start", 9);
+    try testing.expectError(error.OutOfRange, s.compile("const R = struct { x: u8 = 256 };" ++ body, "start"));
+    try testing.expectError(error.MissingMember, s.compile("const R = struct { x: u8 }; var a: R = .{};" ++ read, "start"));
+    try testing.expectError(error.TypeMismatch, s.compile("const R = struct { x: u8 }; const T = struct { x: u8 }; var a: R = T{ .x = 1 };" ++ read, "start"));
+    try tests.checkSource(&s, good, "start", 9);
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
 test "qualified and lexical stores share the declaring namespace across alias edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

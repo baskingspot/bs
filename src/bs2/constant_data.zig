@@ -38,12 +38,15 @@ pub const Table = struct {
     }
 };
 
-pub fn mutable(arena: Allocator, p: *const Program, symbol: []const u8, global: Program.Global) !Data {
-    const size = @divExact(global.ty.bits(), 8);
-    if (global.operand == .zero) return .bss(symbol, size, size);
-    const bytes = try arena.alloc(u8, size);
-    if (global.operand == .undef) @memset(bytes, 0xaa) else try write(p, bytes, .{ .integer = global.ty }, global.operand);
-    return .initialized(symbol, .data, bytes, size, &.{});
+pub fn mutable(arena: Allocator, scratch: Allocator, p: *const Program, symbol: []const u8, global: Program.Global) !Data {
+    const layout = global.ty.layout();
+    if (global.operand == .zero and global.ty == .scalar) return .bss(symbol, layout.size, layout.alignment);
+    if (global.operand == .undef) {
+        const bytes = try arena.alloc(u8, layout.size);
+        @memset(bytes, 0xaa);
+        return .initialized(symbol, .data, bytes, layout.alignment, &.{});
+    }
+    return encode(arena, scratch, p, symbol, .data, .literal(global.ty, &.{global.operand}, null));
 }
 
 pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: []const u8, kind: Data.Kind, array: Program.Array) !Data {
@@ -75,15 +78,29 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
 }
 
 fn writeRecord(p: *const Program, row: []u8, record: *const Program.Record, init: []const aggregate.InitField) !void {
-    if (init.len != record.fields.len) return error.MissingMember;
+    // Zig checks defaults even when the initializer overrides them.
+    var missing: usize = 0;
+    for (record.fields) |field| {
+        if (field.ty != .scalar) return error.UnsupportedSignature;
+        const body = field.default_body orelse {
+            missing += 1;
+            continue;
+        };
+        try write(p, row[field.offset..], field.ty.scalar, try p.scalarBody(body));
+    }
     for (init, 0..) |item, j| {
         const field = try record.initField(init, j);
-        if (field.ty != .scalar) return error.UnsupportedSignature;
+        if (field.default_body == null) missing -= 1;
         try write(p, row[field.offset..], field.ty.scalar, item.operand);
     }
+    if (missing != 0) return error.MissingMember;
 }
 
 pub fn write(p: *const Program, dest: []u8, ty: Program.Scalar, operand: Ref) !void {
+    if (operand == .undef) {
+        @memset(dest[0..ty.layout().size], 0xaa);
+        return;
+    }
     if (ty == .boolean) {
         dest[0] = switch (operand) {
             .bool_true => 1,
@@ -92,6 +109,7 @@ pub fn write(p: *const Program, dest: []u8, ty: Program.Scalar, operand: Ref) !v
         };
         return;
     }
+    if (ty != .integer) return error.UnsupportedSignature;
     const n = try p.integer(operand);
     if (!ty.integer.fits(n)) return error.OutOfRange;
     writeBits(dest[0..ty.layout().size], @intCast(n & std.math.maxInt(u64)));

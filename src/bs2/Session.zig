@@ -484,7 +484,7 @@ const Snapshot = struct {
                             const program = &binding.decl.file.program;
                             const kind = binding.dependency.kind;
                             slot.value_ptr.* = if (kind == .global)
-                                try constant_data.mutable(a, program, symbol, kind.global)
+                                try constant_data.mutable(a, scratch, program, symbol, kind.global)
                             else
                                 try constant_data.encode(a, scratch, program, symbol, if (binding.decl.decl.kind == .@"var") .data else .rodata, kind.data);
                         }

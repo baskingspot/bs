@@ -1203,7 +1203,14 @@ pub const Array = struct {
     }
 };
 
-pub const Global = struct { ty: Int, operand: Inst.Ref };
+pub const Global = struct {
+    ty: Element,
+    operand: Inst.Ref,
+
+    pub fn scalar(g: Global) !Scalar {
+        return if (g.ty == .scalar) g.ty.scalar else error.TypeMismatch;
+    }
+};
 
 pub const StaticPointer = struct {
     pub const Access = struct { writable: bool, optional: bool };
@@ -1243,14 +1250,35 @@ pub fn staticPointer(p: *const Program, decl: Decl) !?StaticPointer {
 pub fn global(p: *const Program, decl: Decl) !Global {
     if (decl.is_pub or decl.is_threadlocal or decl.linkage != .normal or decl.align_body != null or
         decl.addrspace_body != null or decl.linksection_body != null) return error.UnsupportedDeclaration;
-    const ty = decl.type_body orelse return error.UnsupportedDeclaration;
-    if (ty.len != 1) return error.UnsupportedDeclaration;
     const body = decl.value_body orelse return error.UnsupportedDeclaration;
+    const operand = try p.result(body);
+    const ty = if (decl.type_body) |annotation| blk: {
+        const declared = try p.result(annotation);
+        if (annotation.len == 1) {
+            for (body[0 .. body.len - 1]) |i| switch (p.tag(i)) {
+                .int, .negate => {},
+                else => return error.UnsupportedExpression,
+            };
+            return .{ .ty = .{ .scalar = .{ .integer = try intType(declared) } }, .operand = operand };
+        }
+        if (annotation.len != 2 or annotation[0].toRef() != declared) return error.UnsupportedDeclaration;
+        break :blk declared;
+    } else blk: {
+        // T{ ... } starts with the type name. recordFields checks the
+        // initializer's actual container against this type when encoding.
+        if (p.tag(body[0]) != .decl_val) return error.UnsupportedDeclaration;
+        break :blk body[0].toRef();
+    };
     for (body[0 .. body.len - 1]) |i| switch (p.tag(i)) {
-        .int, .negate => {},
+        .decl_val, .int, .negate, .validate_struct_init_result_ty, .validate_struct_init_ty, .struct_init_field_type, .struct_init, .struct_init_empty_result, .struct_init_empty => {},
         else => return error.UnsupportedExpression,
     };
-    return .{ .ty = try intType(try p.result(ty)), .operand = try p.result(body) };
+    const record = try p.argumentRecord(try p.declName(ty)) orelse return error.UnsupportedSignature;
+    if (record.layout.size == 0) return error.UnsupportedSignature;
+    for (record.fields) |field| {
+        if (field.ty != .scalar or (field.ty.scalar != .integer and field.ty.scalar != .boolean)) return error.UnsupportedSignature;
+    }
+    return .{ .ty = .{ .record = record }, .operand = operand };
 }
 
 pub const StringInit = union(enum) { literal: []const u8, array: []const u8, embed: []const u8 };
@@ -1335,7 +1363,7 @@ pub fn recordFields(p: *const Program, elem: Element, operand: Inst.Ref, fields:
         else => try aggregate.structInit(&p.zir, value, fields),
     };
     if (record.ty.toIndex()) |ty| {
-        if (p.tag(ty) == .array_init_elem_type) return record.fields;
+        if (p.tag(ty) == .array_init_elem_type or p.tag(ty) == .declaration) return record.fields;
     }
     if (record.ty != .none and !std.meta.eql(try p.element(record.ty), elem)) return error.TypeMismatch;
     return record.fields;
