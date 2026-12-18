@@ -31,6 +31,12 @@ pub fn ownerIndex(zir: *const Zir, ref: Inst.Ref) ?Inst.Index {
     };
 }
 
+/// Enum members go through tag lookup before namespace lookup.
+pub fn localOwner(zir: *const Zir, ref: Inst.Ref) ?Inst.Index {
+    const i = containerIndex(zir, ref) orelse return null;
+    return if (zir.instructions.items(.data)[@backingInt(i)].extended.opcode == .enum_decl) null else i;
+}
+
 /// Reflection accepts every namespace, including types with no layout.
 pub fn containerIndex(zir: *const Zir, ref: Inst.Ref) ?Inst.Index {
     const i = ref.toIndex() orelse return null;
@@ -45,6 +51,7 @@ pub fn containerIndex(zir: *const Zir, ref: Inst.Ref) ?Inst.Index {
 pub fn captures(zir: *const Zir, owner: Inst.Index) []const Inst.Capture {
     return switch (zir.instructions.items(.data)[@backingInt(owner)].extended.opcode) {
         .enum_decl => zir.getEnumDecl(owner).captures,
+        .opaque_decl => zir.getOpaqueDecl(owner).captures,
         .union_decl => zir.getUnionDecl(owner).captures,
         .struct_decl => zir.getStructDecl(owner).captures,
         else => unreachable,
@@ -58,7 +65,7 @@ pub fn binding(zir: *const Zir, i: Inst.Index) ?Namespace {
     const inst = zir.instructions.get(@backingInt(i));
     if (inst.tag != .dbg_var_val) return null;
     const local = inst.data.str_op;
-    const owner = ownerIndex(zir, local.operand) orelse return null;
+    const owner = localOwner(zir, local.operand) orelse return null;
     return .{ .name = local.getStr(zir.*), .owner = owner, .decls = zir.typeDecls(owner), .captures = captures(zir, owner) };
 }
 

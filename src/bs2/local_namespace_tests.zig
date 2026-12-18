@@ -38,6 +38,29 @@ test "overaligned extern field addresses do not load untouched storage" {
     , "start", 58);
 }
 
+test "local opaque aliases preserve identity and expose only public declaration names" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const T = opaque {
+        \\        const Self = @This();
+        \\        pub const n = 7;
+        \\        pub fn value() u8 {
+        \\            if (@typeInfo(@This()).@"opaque".decl_names.len != 2) return 0;
+        \\            return 31;
+        \\        }
+        \\    };
+        \\    const Alias = T;
+        \\    if (Alias.Self != T) return 1;
+        \\    if (T == opaque {}) return 2;
+        \\    if (@hasDecl(T, "Self")) return 3;
+        \\    if (@typeInfo(T).@"opaque".decl_names.len != 2) return 4;
+        \\    return Alias.value() + T.n;
+        \\}
+    , "start", 38);
+}
+
 test "returned namespace closes over a factory local across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -488,6 +488,7 @@ const Local = union(enum) {
     struct_type: Program.StructFields,
     struct_info: Program.StructFields,
     enum_info: *const Enum,
+    opaque_info: NominalType,
     enum_values: *const Enum,
     enum_mode: std.lang.Type.Enum.Mode,
     field_names: Program.StructFields,
@@ -1789,7 +1790,7 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
         try s.locals.put(s.arena, ref, captured);
         return captured;
     }
-    if (local == .enum_info or local == .enum_values or local == .enum_mode) return local;
+    if (local == .enum_info or local == .enum_values or local == .enum_mode or local == .opaque_info) return local;
     if (local == .record_fields or local == .record_attrs or local == .optional_literal_string) return local;
     if (local == .record_type or local == .nominal_type or local == .struct_type or local == .struct_info or local == .field_names or local == .tuple_fields or local == .tuple_attrs or local == .error_set or local == .error_literal) return local;
     if (local == .wide_int or local == .spill or local == .extended_float) return local;
@@ -2278,6 +2279,9 @@ fn localConstant(s: *Sema, ordinal: usize, decl: Program.Decl, depth: u32) anyer
     };
     const value = if (ref.toIndex()) |idx| blk: {
         if (instructions.len != 1 or instructions[0] != idx) return error.UnsupportedDeclaration;
+        if (names.isThis(&p.zir, ref)) {
+            if (s.opaqueType(s.namespaces.items[ordinal].owner)) |ty| break :blk ty;
+        }
         switch (p.tag(idx)) {
             // A bare name here belongs to this namespace, not the file.
             .decl_val => break :blk try s.localConstant(ordinal, try s.localMember(ordinal, try p.declName(ref)), depth + 1),
@@ -2309,7 +2313,7 @@ fn namespaceOwner(s: *const Sema, ptr: Inst.Ref) ?Inst.Index {
     const i = ptr.toIndex() orelse return null;
     if (p.tag(i) != .ref) return null;
     const ref = p.data(i).un_tok.operand;
-    if (p.tag(ref.toIndex() orelse return null) != .block) return namespace.ownerIndex(&p.zir, ref);
+    if (p.tag(ref.toIndex() orelse return null) != .block) return namespace.localOwner(&p.zir, ref);
     const local = s.locals.get(ref) orelse return null;
     if (local != .type_value or local.type_value != .ref) return null;
     return namespace.structIndex(&p.zir, local.type_value.ref);
@@ -2461,6 +2465,7 @@ fn registerNamespaces(s: *Sema, i: Inst.Index) !bool {
     const p = &s.file.program;
     if (namespace.binding(&p.zir, i)) |ns| {
         try s.registerLocal(ns);
+        if (p.data(ns.owner).extended.opcode == .opaque_decl) return false;
         // Non-packed unions also need their fields bound for construction.
         if (p.data(ns.owner).extended.opcode == .struct_decl) return true;
         return switch (p.zir.getUnionDecl(ns.owner).kind) {
@@ -3754,7 +3759,25 @@ const ScalarWalk = struct {
 
 // ZIR indices identify declarations only within one file and revision. Keep
 // these in local inference, never in a replayable scalar or specialization.
-const NominalType = struct { file: *const Files.File, index: Inst.Index, pointer_mutable: ?bool = null };
+const NominalType = struct {
+    file: *const Files.File,
+    index: Inst.Index,
+    pointer_mutable: ?bool = null,
+
+    fn isOpaque(t: NominalType) bool {
+        return t.pointer_mutable == null and t.file.program.data(t.index).extended.opcode == .opaque_decl;
+    }
+};
+
+fn opaqueType(s: *Sema, i: Inst.Index) ?Local {
+    const owner = switch (s.file.program.data(i).extended.opcode) {
+        .opaque_decl => i,
+        .this => s.localOwner() orelse return null,
+        else => return null,
+    };
+    const ty: NominalType = .{ .file = s.file, .index = owner };
+    return if (ty.isOpaque()) .{ .nominal_type = ty } else null;
+}
 
 fn nominalIdentity(s: *const Sema, local: Local) ?NominalType {
     return switch (local) {
@@ -9465,6 +9488,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 return .{ .type_value = .{ .pointer = info } };
             }
             if (opcode == .enum_decl) return .{ .enum_type = try s.fileEnum(s.file, i, null) };
+            if (s.opaqueType(i)) |ty| return ty;
             if (opcode == .union_decl) return s.unionType(i);
             if (try s.overflowPair(i, depth)) |pair| return pair;
             break :blk opcode == .in_comptime;
@@ -10567,6 +10591,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             if (std.mem.eql(u8, name, "field_names") or std.mem.eql(u8, name, "field_values") or std.mem.eql(u8, name, "decl_names") or std.mem.eql(u8, name, "field_types") or std.mem.eql(u8, name, "field_attrs")) {
                 if (try s.infoOwner(field.lhs)) |info| {
                     if (info == .enum_info) break :blk try s.enumInfoField(info.enum_info, name);
+                    if (info == .opaque_info) break :blk try s.declNames(info.opaque_info, name);
                     if (info != .struct_info) return error.TypeMismatch;
                     break :blk try s.structInfoList(info.struct_info, name);
                 }
@@ -20210,6 +20235,7 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
                 };
             } else |_| {}
         }
+        if (p.tag(i) == .extended) if (s.opaqueType(i)) |ty| return ty;
         const inline_union = p.tag(i) == .extended and p.data(i).extended.opcode == .union_decl;
         switch (p.tag(i)) {
             .error_union_type, .error_set_decl, .merge_error_sets, .decl_val, .field_ptr_load, .field_type_ref, .elem_ptr_load, .array_type, .array_type_sentinel, .vector_type, .reify_int, .switch_block => try s.bindLocal(ref),
@@ -23593,6 +23619,7 @@ fn infoPayload(binding: Local) !Local {
     if (binding == .error_set) return .{ .error_set_info = binding.error_set };
     if (binding == .error_union_type) return .{ .error_union_info = binding.error_union_type };
     if (binding == .enum_type) return .{ .enum_info = binding.enum_type };
+    if (binding == .nominal_type and binding.nominal_type.isOpaque()) return .{ .opaque_info = binding.nominal_type };
     if (binding == .pointer_info) return binding;
     if (binding == .struct_type) return .{ .struct_info = binding.struct_type };
     if (binding != .type_value) return error.UnsupportedExpression;
@@ -23638,10 +23665,14 @@ fn enumInfoField(s: *Sema, ty: *const Enum, name: []const u8) !Local {
     if (std.mem.eql(u8, name, "mode")) return .{ .enum_mode = if (ty.nonexhaustive) .nonexhaustive else .exhaustive };
     if (std.mem.eql(u8, name, "field_names")) return .{ .field_names = .{ .anonymous = .{ .labels = ty.fields.keys() } } };
     if (std.mem.eql(u8, name, "field_values")) return .{ .enum_values = ty };
+    return s.declNames(.{ .file = ty.key.file, .index = ty.key.index }, name);
+}
+
+fn declNames(s: *Sema, ty: NominalType, name: []const u8) !Local {
     if (!std.mem.eql(u8, name, "decl_names")) return error.UnsupportedExpression;
-    if (ty.key.file.program.data(ty.key.index).extended.opcode == .union_decl) return .{ .field_names = .{ .anonymous = .{ .labels = &.{} } } };
-    const zir = &ty.key.file.program.zir;
-    return s.publicNames(zir, zir.getEnumDecl(ty.key.index).decls);
+    if (ty.file.program.data(ty.index).extended.opcode == .union_decl) return .{ .field_names = .{ .anonymous = .{ .labels = &.{} } } };
+    const zir = &ty.file.program.zir;
+    return s.publicNames(zir, zir.typeDecls(ty.index));
 }
 
 fn publicNames(s: *Sema, zir: *const frontend.Zir, decls: []const Inst.Index) !Local {
@@ -23725,7 +23756,7 @@ fn infoOwner(s: *Sema, ref: Inst.Ref) !?Local {
     if (p.tag(ptr) != .ref) return null;
     const value = try s.findLocal(p.data(ptr).un_tok.operand) orelse return null;
     return switch (value) {
-        .numeric_info, .vector_info, .array_info, .pointer_info, .optional_info, .struct_info, .enum_info, .error_set_info, .error_union_info => value,
+        .numeric_info, .vector_info, .array_info, .pointer_info, .optional_info, .struct_info, .enum_info, .opaque_info, .error_set_info, .error_union_info => value,
         else => null,
     };
 }
@@ -23812,6 +23843,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (try s.typeInfoField(field)) |info| return info;
     if (try s.infoOwner(field.lhs)) |info| {
         if (info == .enum_info) return s.enumInfoField(info.enum_info, name);
+        if (info == .opaque_info) return s.declNames(info.opaque_info, name);
         if (info == .error_set_info) {
             if (!std.mem.eql(u8, name, "error_names")) return error.UnsupportedExpression;
             return s.errorNames(info);
@@ -25082,6 +25114,7 @@ fn typeId(local: Local) !std.lang.TypeId {
         .error_union_type => return .error_union,
         .struct_type => return .@"struct",
         .enum_type => return .@"enum",
+        .nominal_type => |t| return if (t.isOpaque()) .@"opaque" else error.TypeMismatch,
         .union_type => return .@"union",
         .type_value => |value| value,
         else => return error.TypeMismatch,
