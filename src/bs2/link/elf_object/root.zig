@@ -49,7 +49,7 @@ pub const Calls = struct {
         if (dataTarget(sym, before)) {
             const kind: elf.R_X86_64 = @fromBackingInt(rel.info.type);
             const trailing = if (absolute(kind)) 0 else immediateSize(before);
-            const section = if (sym.info.type == .FUNC or weakData(sym)) elf.SHN_UNDEF else sym.shndx;
+            const section = if (sym.info.type == .FUNC or replaceableData(sym)) elf.SHN_UNDEF else sym.shndx;
             return .{
                 .target = if (section == elf.SHN_UNDEF) mem.sliceTo(c.strings[sym.name..], 0) else "",
                 .offset = rel.offset - c.base,
@@ -86,8 +86,9 @@ fn external(sym: Elf.Sym) bool {
 }
 
 // Even a reference from the defining object must follow the selected label.
-pub fn weakData(sym: Elf.Sym) bool {
-    return sym.info.type == .OBJECT and sym.info.bind == .WEAK and sym.shndx != elf.SHN_UNDEF;
+pub fn replaceableData(sym: Elf.Sym) bool {
+    return sym.info.type == .OBJECT and sym.shndx != elf.SHN_UNDEF and
+        (sym.info.bind == .WEAK or sym.shndx == elf.SHN_COMMON);
 }
 
 fn definedDataTarget(sym: Elf.Sym) bool {
@@ -118,7 +119,7 @@ fn takesAddress(kind: elf.R_X86_64, before: []const u8) bool {
 }
 
 fn dataOffset(sym: Elf.Sym, rel: Elf.Rela, trailing: u3) i128 {
-    const at = @as(i128, if (sym.info.type == .FUNC or weakData(sym)) 0 else sym.value) + rel.addend;
+    const at = @as(i128, if (sym.info.type == .FUNC or replaceableData(sym)) 0 else sym.value) + rel.addend;
     return if (absolute(@fromBackingInt(rel.info.type))) at else at + 4 + trailing;
 }
 
@@ -325,7 +326,7 @@ pub const Reader = struct {
                     continue;
                 }
                 if (try reader.textPointer(rel, !sections[s.info].flags.shf.WRITE) != null) continue;
-                if (target.shndx == elf.SHN_UNDEF or target.info.type == .FUNC or weakData(target)) {
+                if (target.shndx == elf.SHN_UNDEF or target.info.type == .FUNC or replaceableData(target)) {
                     if (!external(target)) return error.UnsupportedRelocation;
                     switch (target.info.type) {
                         .FUNC => if (rel.addend != 0) return error.UnsupportedRelocation,
@@ -394,7 +395,7 @@ pub const Reader = struct {
         while (r.remaining.len != 0) {
             const sym = r.remaining[0];
             r.remaining = r.remaining[1..];
-            if (sym.shndx == elf.SHN_COMMON) return error.UnsupportedObject;
+            if (sym.shndx == elf.SHN_COMMON and (sym.info.type != .OBJECT or sym.info.bind != .GLOBAL)) return error.UnsupportedObject;
             if (sym.info.type != .FUNC or sym.shndx == elf.SHN_UNDEF) continue;
             const private = sym.info.bind == .LOCAL;
             if (private and !r.split) {
@@ -504,17 +505,21 @@ pub const Reader = struct {
         return .{ .owner = span, .offset = @intCast(at - span.value) };
     }
 
-    pub const DataSymbol = struct { name: []const u8, section: u16, offset: u64 };
-
-    pub fn dataSymbol(r: *const Reader, sym: Elf.Sym) Error!?DataSymbol {
+    pub fn dataName(r: *const Reader, sym: Elf.Sym) Error!?[]const u8 {
         if (sym.info.type != .OBJECT or sym.shndx == elf.SHN_UNDEF) return null;
         // Never turn an unsupported definition into a null optional reference.
         if (!external(sym)) return null;
-        if (weakData(sym) and @as(u8, @bitCast(sym.other)) != 0) return error.UnsupportedObject;
-        if (sym.shndx >= elf.SHN_LORESERVE) return error.UnsupportedObject;
+        if (replaceableData(sym) and @as(u8, @bitCast(sym.other)) != 0) return error.UnsupportedObject;
         if (sym.name >= r.strings.len or r.strings[sym.name] == 0) return error.InvalidObject;
-        _ = try r.dataSection(sym);
-        return .{ .name = mem.sliceTo(r.strings[sym.name..], 0), .section = sym.shndx, .offset = sym.value };
+        if (sym.shndx == elf.SHN_COMMON) {
+            // st_value is the requested alignment, not a section offset.
+            if (sym.size == 0) return error.UnsupportedObject;
+            if (sym.value == 0 or !std.math.isPowerOfTwo(sym.value)) return error.InvalidObject;
+        } else {
+            if (sym.shndx >= elf.SHN_LORESERVE) return error.UnsupportedObject;
+            _ = try r.dataSection(sym);
+        }
+        return mem.sliceTo(r.strings[sym.name..], 0);
     }
 
     fn dataSection(r: *const Reader, sym: Elf.Sym) Error!Elf.Shdr {
@@ -582,7 +587,7 @@ pub const Reader = struct {
                 const at = dataOffset(target, rel, trailing);
                 if (at > std.math.maxInt(u32)) return error.UnsupportedRelocation;
                 if (target.info.type == .FUNC and (at != 0 or !takesAddress(kind, before))) return error.UnsupportedRelocation;
-                if (target.shndx == elf.SHN_UNDEF or weakData(target)) {
+                if (target.shndx == elf.SHN_UNDEF or replaceableData(target)) {
                     if (target.name >= r.strings.len or r.strings[target.name] == 0 or
                         (target.shndx == elf.SHN_UNDEF and target.value != 0)) return error.InvalidObject;
                 } else if (target.info.type != .FUNC and (at < 0 or at >= (try r.dataSection(target)).size)) return error.UnsupportedRelocation;
@@ -619,7 +624,8 @@ fn isData(bytes: []const u8, sections: []align(1) const Elf.Shdr, index: u16, s:
         const name = try sectionName(bytes, sections, index, s.name);
         return switch (s.type) {
             .PROGBITS => mem.eql(u8, name, ".data") or mem.startsWith(u8, name, ".data."),
-            .NOBITS => mem.eql(u8, name, ".bss") or mem.startsWith(u8, name, ".bss."),
+            // zig cc also emits a COMMON section alongside SHN_COMMON symbols.
+            .NOBITS => mem.eql(u8, name, ".bss") or mem.startsWith(u8, name, ".bss.") or mem.eql(u8, name, "COMMON"),
             else => false,
         };
     }
@@ -848,11 +854,26 @@ test "reject malformed call tables, unsupported targets and unowned patches" {
     }
 }
 
-test "nonempty allocated data, including NOBITS, cannot be discarded" {
+test "common storage needs a nonempty global object and power-of-two alignment" {
     var common = fixture();
     mem.writeInt(u16, common[134..136], elf.SHN_COMMON, .little);
-    var r = try Reader.init(&common);
-    try testing.expectError(error.UnsupportedObject, r.next());
+    for ([_]u8{ 0, 3, 64 }) |alignment| {
+        common[136] = alignment;
+        const r = try Reader.init(&common);
+        const name = r.dataName(r.symbols[2]);
+        if (alignment == 64) try testing.expectEqualStrings("one", (try name).?) else try testing.expectError(error.InvalidObject, name);
+    }
+    common[144] = 0;
+    const empty = try Reader.init(&common);
+    try testing.expectError(error.UnsupportedObject, empty.dataName(empty.symbols[2]));
+    for ([_]u8{ 1, 0x21, 0x12 }) |info| {
+        common[132] = info;
+        var r = try Reader.init(&common);
+        try testing.expectError(error.UnsupportedObject, r.next());
+    }
+}
+
+test "nonempty allocated data, including NOBITS, cannot be discarded" {
     for ([_]u8{ 1, 8 }) |kind| {
         var b = fixture();
         b[500] = kind;

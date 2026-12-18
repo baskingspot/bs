@@ -74,6 +74,7 @@ pub fn resolve(gpa: Allocator, initial: []const atom.Atom, objects: []const Inpu
     errdefer arena.deinit();
     var r: Resolver = .{ .gpa = gpa, .out = arena.allocator(), .archives = archives };
     defer r.symbols.deinit(gpa);
+    defer r.commons.deinit(gpa);
     defer r.fallbacks.deinit(gpa);
     defer r.groups.deinit(gpa);
     defer r.local_labels.deinit(gpa);
@@ -90,6 +91,15 @@ pub fn resolve(gpa: Allocator, initial: []const atom.Atom, objects: []const Inpu
     };
     for (r.pending.items) |p| if (!p.weak) try r.demand(p.target.*);
     try r.extract(entry);
+    // Only surviving commons need storage. Later members can enlarge them
+    // or replace them with a section definition.
+    for (r.commons.items) |name| {
+        const sym = r.symbols.getPtr(name).?;
+        if (sym.* != .common) continue;
+        const index = r.data.items.len;
+        try r.data.append(r.out, .bss(try r.out.print(":bss:{d}", .{index}), sym.common.size, sym.common.alignment));
+        sym.* = .{ .data = .{ .index = index, .offset = 0, .weak_order = null } };
+    }
     // Zig's second resolution pass ranks only live members. A dormant
     // strong provider must not hide an incidentally included weak function.
     for (r.fallbacks.keys(), r.fallbacks.values()) |name, fallback| {
@@ -151,6 +161,7 @@ const Resolver = struct {
         needed,
         code,
         weak,
+        common: struct { size: usize, alignment: usize },
         data: struct { index: usize, offset: u64, weak_order: ?Order },
     };
     const Sections = std.AutoHashMapUnmanaged(u16, usize);
@@ -162,6 +173,7 @@ const Resolver = struct {
     order: Order = .{ .objects = 0, .member = 0 },
     fallbacks: std.array_hash_map.String(Fallback) = .empty,
     symbols: std.StringHashMapUnmanaged(Symbol) = .empty,
+    commons: std.ArrayList([]const u8) = .empty,
     groups: std.StringHashMapUnmanaged(struct { order: Order, index: usize, begin: usize, end: usize }) = .empty,
     // SECTION relocations stay with their original span, even when a later
     // strong definition takes its name. Atom indices survive list growth.
@@ -188,14 +200,25 @@ const Resolver = struct {
             .provider => {},
             .weak => if (symbol != .code) return error.DuplicateSymbol,
             .code => return error.DuplicateSymbol,
-            .data => |old| {
-                if (symbol != .data) return error.DuplicateSymbol;
-                if (symbol.data.weak_order) |order| {
+            .common => |*old| switch (symbol) {
+                .common => |new| {
+                    old.size = @max(old.size, new.size);
+                    old.alignment = @max(old.alignment, new.alignment);
+                    return;
+                },
+                .data => |d| if (d.weak_order != null) return,
+                else => return error.DuplicateSymbol,
+            },
+            .data => |old| switch (symbol) {
+                .common => if (old.weak_order == null) return,
+                .data => |d| if (d.weak_order) |order| {
                     const previous = old.weak_order orelse return;
                     if (!order.before(previous)) return;
-                } else if (old.weak_order == null) return error.DuplicateSymbol;
+                } else if (old.weak_order == null) return error.DuplicateSymbol,
+                else => return error.DuplicateSymbol,
             },
         };
+        if (symbol == .common) try r.commons.append(r.gpa, name);
         slot.value_ptr.* = symbol;
     }
 
@@ -228,11 +251,15 @@ const Resolver = struct {
         var sections: Sections = .empty;
         defer sections.deinit(r.gpa);
         for (reader.symbols) |sym| {
-            const d = try reader.dataSymbol(sym) orelse continue;
-            const index = try r.sectionIndex(&reader, &sections, d.section);
-            try r.define(d.name, .{ .data = .{
+            const name = try reader.dataName(sym) orelse continue;
+            if (sym.shndx == std.elf.SHN_COMMON) {
+                try r.define(name, .{ .common = .{ .size = sym.size, .alignment = sym.value } });
+                continue;
+            }
+            const index = try r.sectionIndex(&reader, &sections, sym.shndx);
+            try r.define(name, .{ .data = .{
                 .index = index,
-                .offset = d.offset,
+                .offset = sym.value,
                 .weak_order = if (sym.info.bind == .WEAK) member.order else null,
             } });
         }
@@ -317,7 +344,7 @@ const Resolver = struct {
                     const index = try r.sectionIndex(&reader, &sections, section);
                     ref.target = r.data.items[index].name;
                     ref.target_offset = @intCast(call.target_offset);
-                } else if (sym.shndx == std.elf.SHN_UNDEF or elf_object.weakData(sym)) {
+                } else if (sym.shndx == std.elf.SHN_UNDEF or elf_object.replaceableData(sym)) {
                     try r.pending.append(r.gpa, .{
                         .symbol = rel.info.sym,
                         .target = &ref.target,
@@ -375,7 +402,7 @@ const Resolver = struct {
                         const span = weak_spans.get(ref.target) orelse return error.UnsupportedRelocation;
                         try r.local_labels.append(r.gpa, .{ .index = span, .target = &ref.target });
                     }
-                } else if (sym.shndx != std.elf.SHN_UNDEF and sym.info.type != .FUNC and !elf_object.weakData(sym)) {
+                } else if (sym.shndx != std.elf.SHN_UNDEF and sym.info.type != .FUNC and !elf_object.replaceableData(sym)) {
                     const dest = try r.sectionIndex(&reader, &sections, sym.shndx);
                     ref.* = .{
                         .encoding = .abs64,
@@ -512,8 +539,8 @@ const Resolver = struct {
                 } else if (!f.private and try r.remember(f.name, input)) return input;
             }
             for (reader.symbols) |sym| {
-                const d = try reader.dataSymbol(sym) orelse continue;
-                if (try r.remember(d.name, input)) return input;
+                const name = try reader.dataName(sym) orelse continue;
+                if (try r.remember(name, input)) return input;
             }
         }
     }
@@ -1369,25 +1396,34 @@ test "section and local object pointers can refer back to their own storage" {
 }
 
 test "data demand extracts the first provider; strength ranks only live definitions" {
-    for (0..72) |mask| {
+    const Binding = enum(u8) { weak, common, strong };
+    for (0..162) |mask| {
         const optional = mask & 1 != 0;
-        const weak_a = mask & 2 != 0;
-        const weak_b = mask & 4 != 0;
-        const placement_a = mask / 8 % 3;
-        const placement_b = mask / 24;
+        const rank_a: Binding = @fromBackingInt(@intCast(mask / 2 % 3));
+        const rank_b: Binding = @fromBackingInt(@intCast(mask / 6 % 3));
+        const placement_a = mask / 18 % 3;
+        const placement_b = mask / 54;
         const lazy_a = placement_a != 0;
         const lazy_b = placement_b != 0;
         var load = externalLoad();
         if (optional) load[156] = 0x20;
         var a = constantFixture('c', 'd', 41);
         var b = constantFixture('e', 'f', 0);
-        for ([_]*[608]u8{ &a, &b }, [_]bool{ weak_a, weak_b }) |obj, weak| {
-            obj[156] = if (weak) 0x21 else 0x11;
-            obj[160] = 4;
+        for ([_]*[608]u8{ &a, &b }, [_]Binding{ rank_a, rank_b }, 0..) |obj, rank, i| {
+            obj[156] = if (rank == .weak) 0x21 else 0x11;
+            obj[160] = if (i == 0) 4 else 1;
             obj[168] = 4;
+            if (rank == .common) {
+                // zig cc emits both a NOBITS section and a reserved symbol index.
+                @memcpy(obj[592..600], "COMMON\x00\x00");
+                obj[524] = 8;
+                obj[528] = 3;
+                std.mem.writeInt(u16, obj[158..160], std.elf.SHN_COMMON, .little);
+                obj[160] = if (i == 0) 128 else 8;
+                obj[168] = if (i == 0) 8 else 40;
+            }
             std.mem.writeInt(i64, obj[192..200], -3, .little); // load x + 1
         }
-        b[160] = 1;
         b[601] = 73;
         var direct: [3]Input = undefined;
         direct[0] = .{ .name = "load.o", .bytes = &load };
@@ -1418,29 +1454,63 @@ test "data demand extracts the first provider; strength ranks only live definiti
         // Either member can also enter independently through its function.
         const live_a = placement_a != 1 or (!optional and lazy_b);
         const live_b = placement_b != 1;
-        if (live_a and live_b and !weak_a and !weak_b) {
+        if (live_a and live_b and rank_a == .strong and rank_b == .strong) {
             try testing.expectError(error.DuplicateSymbol, result);
             continue;
         }
         var linked = try result;
         defer linked.deinit();
         const ref = linked.atoms[2].calls[0];
-        const count = @as(usize, @intFromBool(live_a)) + @intFromBool(live_b);
+        const common_a = live_a and rank_a == .common;
+        const common_b = live_b and rank_b == .common;
+        const common = (common_a or common_b) and !(live_a and rank_a == .strong or live_b and rank_b == .strong);
+        const count = @as(usize, @intFromBool(live_a and !common_a)) + @intFromBool(live_b and !common_b) + @intFromBool(common);
         try testing.expectEqual(count, linked.data.len);
         try testing.expectEqual(optional, ref.weak_addend != null);
         if (count == 0) {
             try testing.expectEqualStrings("x", ref.target);
             continue;
         }
-        const b_wins = live_b and (!live_a or (weak_a and !weak_b) or (weak_a == weak_b and lazy_a and !lazy_b));
         const winner = for (linked.data) |d| {
             if (std.mem.eql(u8, d.name, ref.target)) break d;
         } else return error.MissingSymbol;
-        try testing.expectEqual(if (b_wins) @as(u8, 73) else 41, winner.bytes[ref.target_offset]);
+        if (common) {
+            try testing.expectEqual(.bss, winner.kind);
+            try testing.expectEqual(0, ref.target_offset);
+            try testing.expectEqual(if (common_a) @as(usize, 128) else 8, winner.alignment);
+            try testing.expectEqual(if (common_b) @as(usize, 40) else 8, winner.size());
+        } else {
+            const b_wins = live_b and (!live_a or @backingInt(rank_b) > @backingInt(rank_a) or (rank_a == rank_b and lazy_a and !lazy_b));
+            try testing.expectEqual(if (b_wins) @as(u8, 73) else 41, winner.bytes[ref.target_offset]);
+        }
         for (linked.atoms[3..]) |item| for (item.calls) |self| {
             try testing.expectEqualStrings(ref.target, self.target);
             try testing.expectEqual(ref.target_offset + 1, self.target_offset);
         };
+    }
+}
+
+test "common pointer addends count from the selected storage, independent of alignment" {
+    var p = pointers();
+    p[108] = 0x11; // global common c
+    std.mem.writeInt(u16, p[110..112], std.elf.SHN_COMMON, .little);
+    p[112] = 64;
+    p[120] = 4;
+    p[632] = 4; // one past c
+    p[652] = 1;
+    std.mem.writeInt(i64, p[656..664], 0, .little);
+    const f = fixture('a', 'b', 'a');
+    var strong = dataOnly();
+    strong[589] = 'c';
+    const inputs = [_]Input{ .{ .name = "f.o", .bytes = &f }, .{ .name = "p.o", .bytes = &p }, .{ .name = "c.o", .bytes = &strong } };
+    for (0..2) |override| {
+        var linked = try resolve(testing.allocator, &.{}, inputs[0 .. 2 + override], &.{}, "a");
+        defer linked.deinit();
+        try testing.expectEqual(2, linked.data.len);
+        for (linked.data[0].pointers, [_]u32{ 4, 0 }) |slot, addend| {
+            try testing.expectEqualStrings(linked.data[1].name, slot.target);
+            try testing.expectEqual(override * 4 + addend, slot.target_offset);
+        }
     }
 }
 
