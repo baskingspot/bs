@@ -1850,11 +1850,23 @@ fn scalarDeclType(p: *const Program, decl: Decl) !?Scalar {
     return ty;
 }
 
+pub fn floatOperandType(p: *const Program, ref: Inst.Ref) Inst.Ref {
+    var ty = ref;
+    while (ty.toIndex()) |i| {
+        if (p.tag(i) != .extended) break;
+        const ext = p.data(i).extended;
+        if (ext.opcode != .float_op_result_ty and ext.opcode != .round_op_ty) break;
+        ty = p.zir.extraData(Inst.UnNode, ext.operand).data.operand;
+    }
+    return ty;
+}
+
 pub fn scalarCastType(p: *const Program, ref: Inst.Ref) !Scalar {
     // A cast can take its result type from the enclosing declaration.
-    if (ref.toIndex()) |i| if (p.tag(i) == .declaration)
+    const ty = p.floatOperandType(ref);
+    if (ty.toIndex()) |i| if (p.tag(i) == .declaration)
         return try p.scalarDeclType(p.zir.getDeclaration(i)) orelse error.UnsupportedExpression;
-    return p.typeValue(ref).scalar();
+    return p.typeValue(ty).scalar();
 }
 
 pub fn scalarInit(p: *const Program, decl: Decl) !struct { ty: ?Scalar, operand: Inst.Ref } {
@@ -1885,7 +1897,12 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
         .switch_block, .has_decl, .enum_literal, .dbg_stmt => {},
         .validate_struct_init_ty, .struct_init, .struct_init_empty, .struct_init_field_type, .decl_literal => {},
         .field_call => if (p.callStatement(i)) return error.UnsupportedExpression,
-        .float, .float128, .bitcast, .float_cast, .float_from_int => {},
+        .sqrt, .floor, .ceil, .trunc, .round => {},
+        .extended => switch (p.data(i).extended.opcode) {
+            .float_op_result_ty, .round_op_ty, .round_op => {},
+            else => return error.UnsupportedExpression,
+        },
+        .float, .float128, .bitcast, .float_cast, .float_from_int, .abs => {},
         .int, .negate, .bool_not, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
         .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
         .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .div_ceil, .mod_rem => {},

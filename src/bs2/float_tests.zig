@@ -13,6 +13,33 @@ const from_bits =
     \\}
 ;
 
+test "float abs clears only the sign across scalar replay, comptime and runtime" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const magnitude = @abs(@as(f32, @bitCast(raw)));
+        \\fn infinity() f64 { return @bitCast(@as(u64, 0xfff0000000000000)); }
+        \\fn check(bits: u64) u8 {
+        \\    const x: f64 = @bitCast(bits);
+        \\    if (@as(u64, @bitCast(@abs(x))) != 0x7ff8000000001234) return 1;
+        \\    const inf = comptime @abs(infinity());
+        \\    if (@as(u64, @bitCast(inf)) != 0x7ff0000000000000) return 2;
+        \\    const zero: f32 = comptime @abs(-0.0);
+        \\    if (@as(u32, @bitCast(zero)) != 0) return 3;
+        \\    const nan = comptime @abs(@as(f32, @bitCast(@as(u32, 0xffc01234))));
+        \\    if (@as(u32, @bitCast(nan)) != 0x7fc01234) return 4;
+        \\    return topByte();
+        \\}
+        \\fn topByte() u8 { return @truncate(@as(u32, @bitCast(magnitude)) >> 24); }
+        \\export fn start() u8 { return check(0xfff8000000001234); }
+    ;
+    try tests.checkSource(&s, "const raw: u32 = 0xffc01234;\n" ++ source, "start", 127);
+    try tests.checkSource(&s, "const raw: u32 = 0x7fc01234;\n" ++ source, "start", 127);
+    try testing.expectEqual(2, s.committed.?.reused);
+    try tests.checkSource(&s, "const raw: u32 = 0x80000000;\n" ++ source, "start", 0);
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
 test "factory methods specialize a captured float result independently of the sign" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -42,6 +69,34 @@ test "factory methods specialize a captured float result independently of the si
     try tests.checkSource(&s, source, "start", 42);
     try tests.checkSource(&s, "const moved = 0;\n" ++ source, "start", 42);
     try testing.expectEqual(5, s.committed.?.reused);
+}
+
+test "an anytype call infers the width of a float operation through a type switch" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const source =
+        \\fn input(comptime T: type) T {
+        \\    return switch (T) {
+        \\        f16 => unreachable,
+        \\        else => @as(T, raw),
+        \\    };
+        \\}
+        \\fn matches(x: anytype, bits: u64) bool {
+        \\    const T = @TypeOf(x);
+        \\    const U = @Int(.unsigned, @typeInfo(T).float.bits);
+        \\    return @as(U, @bitCast(x)) == bits;
+        \\}
+        \\export fn start() u8 {
+        \\    if (!matches(@sqrt(input(f32)), 0x80000000)) return 1;
+        \\    if (!matches(@sqrt(input(f64)), 0x8000000000000000)) return 2;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, "const raw = -0.0;\n" ++ source, "start", 42);
+    try tests.checkSource(&s, "const raw = 0.0;\n" ++ source, "start", 1);
+    try testing.expectEqual(3, s.committed.?.reused);
 }
 
 test "reified bit widths and typed comptime arguments retain float identity and payload" {
@@ -92,6 +147,41 @@ test "nonfinite comparisons preserve unordered results and both operand orders" 
         \\}
         \\export fn start() u8 { return probe(0xffffffffffffffff); }
     , "start", 42);
+}
+
+test "scalar math coerces before rounding and preserves folded and runtime bits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const tie: f32 = @round(0x1.ffffffp-2);
+        \\const root: f64 = @sqrt(2.0);
+        \\const snan: f32 = @bitCast(@as(u32, 0x7f800123));
+        \\const folded = @floor(snan);
+        \\const zero: f64 = @ceil(-0.25);
+        \\fn check(x: f32, y: f64) u8 {
+        \\    const down: f32 = @floor(x);
+        \\    const up: f64 = @ceil(y);
+        \\    const whole: f64 = @trunc(y);
+        \\    const nearest: f64 = @round(y);
+        \\    const r: f64 = @sqrt(-y);
+        \\    if (@as(u32, @bitCast(down)) != 0x7fc00123) return 1;
+        \\    if (up != -2 or whole != -2 or nearest != -3) return 2;
+        \\    if (@as(u64, @bitCast(r)) != 0x3ff94c583ada5b53) return 3;
+        \\    return 0;
+        \\}
+        \\export fn answer() u8 {
+        \\    if (tie != 1 or @as(u64, @bitCast(root)) != 0x3ff6a09e667f3bcd) return 4;
+        \\    if (@as(u32, @bitCast(folded)) != 0x7f800123) return 5;
+        \\    if (@as(u64, @bitCast(zero)) != 0x8000000000000000) return 6;
+        \\    const below = 0x1.ffffffp-2;
+        \\    const rounded = comptime @round(below);
+        \\    const typed: f32 = comptime @round(below);
+        \\    if (rounded != 0 or typed != 1) return 7;
+        \\    const nested = comptime @sqrt(@abs(@floor(@as(f64, -3.25))));
+        \\    if (nested != 2) return 8;
+        \\    return check(snan, -2.5);
+        \\}
+    , "answer", 0);
 }
 
 test "inline comptime integer helpers check the float tag before selecting a width" {

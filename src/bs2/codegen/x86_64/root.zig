@@ -12,6 +12,7 @@ test {
 
 pub const Condition = enum { eq, ne, below, above, below_equal, above_equal, less, greater, less_equal, greater_equal };
 pub const Scalar = enum(u8) { single = 0xf3, double = 0xf2 };
+pub const RoundMode = enum(u8) { floor = 1, ceil = 2, trunc = 3 };
 pub const Xmm = enum(u8) { xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7 };
 
 /// Argument indices 0 through 5 select RDI, RSI, RDX, RCX, R8 and R9 in SysV order,
@@ -76,6 +77,8 @@ pub const Instruction = union(enum) {
     bts_rax: u6,
     cvtsi2scalar_xmm0_rax: Scalar,
     add_scalar_xmm0_xmm0: Scalar,
+    sqrt_scalar_xmm0: Scalar,
+    round_scalar_xmm0: struct { size: Scalar, mode: RoundMode },
     scalar_xmm0_xmm1: struct { size: Scalar, op: enum(u8) { add = 0x58, sub = 0x5c, mul = 0x59, div = 0x5e } },
     cmp_scalar_xmm0_xmm1: struct { size: Scalar, predicate: enum(u8) { eq = 0, lt = 1, lte = 2, neq = 4 } },
     cmp_rcx: u8,
@@ -338,6 +341,8 @@ pub fn encode(out: []u8, inst: Instruction) error{ NoSpace, ImmediateOutOfRange 
         .bts_rax => |bit| put(out, &.{ 0x48, 0x0f, 0xba, 0xe8, bit }),
         .cvtsi2scalar_xmm0_rax => |size| put(out, &.{ @backingInt(size), 0x48, 0x0f, 0x2a, 0xc0 }),
         .add_scalar_xmm0_xmm0 => |size| put(out, &.{ @backingInt(size), 0x0f, 0x58, 0xc0 }),
+        .sqrt_scalar_xmm0 => |size| put(out, &.{ @backingInt(size), 0x0f, 0x51, 0xc0 }),
+        .round_scalar_xmm0 => |s| put(out, &.{ 0x66, 0x0f, 0x3a, if (s.size == .single) 0x0a else 0x0b, 0xc0, @backingInt(s.mode) }),
         .scalar_xmm0_xmm1 => |s| put(out, &.{ @backingInt(s.size), 0x0f, @backingInt(s.op), 0xc1 }),
         .cmp_scalar_xmm0_xmm1 => |s| put(out, &.{ @backingInt(s.size), 0x0f, 0xc2, 0xc1, @backingInt(s.predicate) }),
         .shr_eax => |n| if (n == 1) put(out, "\xd1\xe8") else immediate(out, "\xc1\xe8", n),

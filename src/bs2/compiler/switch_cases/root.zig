@@ -314,9 +314,13 @@ const Reader = struct {
             .block_comptime => {
                 // The consuming builtin must evaluate this type operand.
                 var consumer = next;
-                if (r.zir.instructions.items(.tag)[@backingInt(body[next])] == .dbg_stmt) consumer += 1;
+                while (consumer < body.len - 1) : (consumer += 1) {
+                    const tag = r.zir.instructions.items(.tag)[@backingInt(body[consumer])];
+                    if (tag != .dbg_stmt and tag != .decl_val) break;
+                }
                 const query = r.zir.instructions.get(@backingInt(body[consumer]));
                 switch (query.tag) {
+                    .as_node => if (r.zir.extraData(Inst.As, query.data.pl_node.payload_index).data.dest_type != i.toRef()) return error.UnsupportedExpression,
                     .size_of, .bit_size_of, .align_of => if (query.data.un_node.operand != i.toRef()) return error.UnsupportedExpression,
                     .bitcast => if (r.zir.extraData(Inst.Bin, query.data.pl_node.payload_index).data.lhs != i.toRef()) return error.UnsupportedExpression,
                     .extended => if (query.data.extended.opcode != .@"asm" or

@@ -124,6 +124,42 @@ pub const Shift = enum {
 
 pub const FloatOp = enum { add, sub, mul, div };
 
+pub const FloatUnary = enum {
+    sqrt,
+    floor,
+    ceil,
+    trunc,
+    round,
+
+    pub fn apply(op: FloatUnary, x: anytype) @TypeOf(x) {
+        return switch (op) {
+            .sqrt => @sqrt(x),
+            .floor => @floor(x),
+            .ceil => @ceil(x),
+            .trunc => @trunc(x),
+            .round => @round(x),
+        };
+    }
+
+    pub fn bits(op: FloatUnary, width: Width, input: u64, comptime folded: bool) u64 {
+        switch (width) {
+            inline .dword, .qword => |w| {
+                const U = if (w == .dword) u32 else u64;
+                const F = if (w == .dword) f32 else f64;
+                const x: F = @bitCast(@as(U, @truncate(input)));
+                // Zig folds rounding operations without quieting signaling NaNs.
+                // SSE rounds quiet them; Debug @round passes them through.
+                if (op != .sqrt and std.math.isNan(x)) {
+                    if (folded or op == .round) return input;
+                    return input | (@as(U, 1) << (std.math.floatMantissaBits(F) - 1));
+                }
+                return @as(U, @bitCast(op.apply(x)));
+            },
+            else => unreachable,
+        }
+    }
+};
+
 pub fn floatValue(width: Width, bits: u64) f64 {
     if (width == .dword) return @as(f32, @bitCast(@as(u32, @truncate(bits))));
     return @bitCast(bits);
@@ -348,6 +384,7 @@ pub const Value = struct {
         /// Bit i records equality at lane i at this point, independent of later writes.
         eq_u8x16: struct { lhs: U8x16, rhs: U8x16 },
         reduce_boolx16: struct { mask: Ref, op: Reduce },
+        float_unary: struct { op: FloatUnary, operand: Ref },
         float_binary: struct { op: FloatOp, lhs: Ref, rhs: Ref },
         float_compare: struct { op: std.math.CompareOperator, lhs: Ref, rhs: Ref },
         float_cast: Ref,
@@ -731,6 +768,10 @@ pub const Function = struct {
                     if (tag == .binary and b.bits != 0 and (Width.forBits(b.bits) != lhs or b.bits >= @backingInt(lhs) or !b.op.supportsPadding())) return error.WidthMismatch;
                     if (lhs != rhs or v.width != (if (tag == .float_compare) .byte else lhs)) return error.WidthMismatch;
                 },
+                .float_unary => |u| {
+                    const from = try f.widthOf(chain, index, i, u.operand);
+                    if (from != v.width or (from != .dword and from != .qword)) return error.WidthMismatch;
+                },
                 .float_cast => |ref| {
                     const from = try f.widthOf(chain, index, i, ref);
                     if (!(from == .dword and v.width == .qword) and !(from == .qword and v.width == .dword)) return error.WidthMismatch;
@@ -888,6 +929,7 @@ pub const Function = struct {
                         frame.next = @intCast(i + 1);
                         return null;
                     },
+                    .float_unary => |u| u.op.bits(v.width, scratch[u.operand], false),
                     inline .float_binary, .float_compare => |b| evalFloat(f.values[b.lhs].width, b.op, scratch[b.lhs], scratch[b.rhs]),
                     .float_from_int => |c| blk: {
                         const bits = scratch[c.operand];
@@ -1225,6 +1267,8 @@ test "float operands and results require exact carriers and earlier definitions"
         values[2].width = result;
         f.result = result;
         const pair = (a == .dword or a == .qword) and a == b;
+        values[2].kind = .{ .float_unary = .{ .op = .sqrt, .operand = 0 } };
+        if ((a == .dword or a == .qword) and result == a) try f.validate() else try testing.expectError(error.WidthMismatch, f.validate());
         values[2].kind = .{ .float_binary = .{ .op = .div, .lhs = 0, .rhs = 1 } };
         if (pair and result == a) try f.validate() else try testing.expectError(error.WidthMismatch, f.validate());
         values[2].kind = .{ .float_compare = .{ .op = .lt, .lhs = 0, .rhs = 1 } };

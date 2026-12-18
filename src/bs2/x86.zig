@@ -141,7 +141,7 @@ const Frame = struct {
                         f.args_intact = false;
                     },
                     .unary => |u| try f.use(u.operand, false),
-                    inline .float_from_int, .int_from_float => |c| try f.use(c.operand, false),
+                    inline .float_unary, .float_from_int, .int_from_float => |c| try f.use(c.operand, false),
                     .bit_count => |c| try f.use(c.operand, false),
                     .shift => |s| {
                         try f.use(s.operand, false);
@@ -545,6 +545,42 @@ const Emitter = struct {
         try e.put(if (width == .qword) .{ .movq_xmm_rax = reg } else .{ .movd_xmm_eax = reg });
     }
 
+    fn floatUnary(e: *Emitter, width: ir.Width, op: ir.FloatUnary, operand: ir.Ref) !void {
+        const size: x86.Scalar = if (width == .dword) .single else .double;
+        try e.load(operand);
+        try e.toXmm(width, .xmm0);
+        switch (op) {
+            .sqrt => try e.put(.{ .sqrt_scalar_xmm0 = size }),
+            inline .floor, .ceil, .trunc => |mode| try e.put(.{ .round_scalar_xmm0 = .{ .size = size, .mode = @field(x86.RoundMode, @tagName(mode)) } }),
+            .round => {
+                // Skip integral magnitudes and preserve even signaling NaNs.
+                if (size == .double) try e.put(.{ .shr_rax = 32 });
+                try e.put(.mov_rcx_rax);
+                try e.put(.{ .and_eax = 0x7fffffff });
+                try e.put(.{ .cmp_eax = if (size == .single) 0x4b000000 else 0x43300000 });
+                try e.put(.{ .jcc_rel32 = .{ .condition = .above_equal, .displacement = 0 } });
+                const done = e.bytes.items.len;
+                // Add the signed predecessor of 0.5, then truncate. Exactly
+                // 0.5 rounds up to 1 in the add, its predecessor stays below 1.
+                try e.put(.mov_rax_rcx);
+                try e.put(.{ .and_eax = 0x80000000 });
+                if (size == .single) {
+                    try e.put(.{ .or_eax = 0x3effffff });
+                } else {
+                    try e.put(.{ .shl_rax = 32 });
+                    try e.put(.mov_rcx_rax);
+                    try e.put(.{ .mov_rax = 0x3fdfffffffffffff });
+                    try e.put(.or_rax_rcx);
+                }
+                try e.toXmm(width, .xmm1);
+                try e.put(.{ .scalar_xmm0_xmm1 = .{ .size = size, .op = .add } });
+                try e.put(.{ .round_scalar_xmm0 = .{ .size = size, .mode = .trunc } });
+                try e.bind(done, e.bytes.items.len);
+            },
+        }
+        try e.fromXmm(width, .xmm0);
+    }
+
     fn floatOperands(e: *Emitter, lhs: ir.Ref, rhs: ir.Ref, swap: bool) !x86.Scalar {
         const wide = e.frame.values[lhs].width == .qword;
         const first: x86.Xmm = if (swap) .xmm1 else .xmm0;
@@ -922,6 +958,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     relocation += 1;
                     if (args.floats.result) try e.fromXmm(v.width, .xmm0);
                 },
+                .float_unary => |u| try e.floatUnary(v.width, u.op, u.operand),
                 .float_binary => |b| {
                     const size = try e.floatOperands(b.lhs, b.rhs, false);
                     try e.put(.{ .scalar_xmm0_xmm1 = .{ .size = size, .op = switch (b.op) {
@@ -1172,9 +1209,10 @@ test "scalar floats replay and run natively like Debug Zig, including unordered 
         const U = if (F == f32) u32 else u64;
         const edges = [_]F{ 0, -0.0, 1, -1, 3, -5, std.math.floatMax(F), -std.math.floatMax(F), std.math.inf(F), -std.math.inf(F), std.math.nan(F), std.math.snan(F), std.math.floatTrueMin(F), std.math.floatMin(F) } ++
             (if (F == f64) [_]F{ 0x1.000001p0, 0x1.000003p0, -0x1p-150, 0x1.0000000000001p-150, 0x1.ffffffp127 } else [_]F{});
-        const Op = enum { add, sub, mul, div, eq, neq, lt, lte, gt, gte, cast, from_signed, from_unsigned };
+        const Op = enum { add, sub, mul, div, eq, neq, lt, lte, gt, gte, cast, from_signed, from_unsigned, sqrt, floor, ceil, trunc, round };
         for (std.enums.values(Op)) |op| {
             const result: ir.Value = switch (op) {
+                inline .sqrt, .floor, .ceil, .trunc, .round => |tag| .{ .width = width, .kind = .{ .float_unary = .{ .op = @field(ir.FloatUnary, @tagName(tag)), .operand = 0 } } },
                 inline .add, .sub, .mul, .div => |tag| .{ .width = width, .kind = .{ .float_binary = .{ .op = @field(ir.FloatOp, @tagName(tag)), .lhs = 0, .rhs = 2 } } },
                 .cast => .{ .width = if (F == f32) .qword else .dword, .kind = .{ .float_cast = 0 } },
                 .from_signed, .from_unsigned => .{ .width = width, .kind = .{ .float_from_int = .{ .operand = 0, .sign = if (op == .from_signed) .signed else .unsigned } } },
@@ -1210,8 +1248,13 @@ test "scalar floats replay and run natively like Debug Zig, including unordered 
             try std.process.protectMemory(page, .{ .read = true, .execute = true });
             const run: *const fn (u64, u64) callconv(.c) u64 = @ptrCast(page.ptr);
             var scratch: [5]u64 = undefined;
-            for (0..edges.len * edges.len + 1024) |i| {
-                const a: F = if (i < edges.len * edges.len) edges[i / edges.len] else @bitCast(rng.random().int(U));
+            const unary = result.kind == .float_unary;
+            const below: F = @bitCast(@as(U, @bitCast(@as(F, 0.5))) - 1);
+            const unit: F = if (F == f32) 0x1p23 else 0x1p52;
+            const inputs = edges ++ [_]F{ below, -below, 0.5, -0.5, 2.5, -2.5, unit - 0.5, unit + 1, -unit - 1, -std.math.floatTrueMin(F) };
+            const count = if (unary) inputs.len else edges.len * edges.len;
+            for (0..count + 1024) |i| {
+                const a: F = if (i >= count) @bitCast(rng.random().int(U)) else if (unary) inputs[i] else edges[i / edges.len];
                 const b: F = if (i < edges.len * edges.len) edges[i % edges.len] else @bitCast(rng.random().int(U));
                 var args = [_]u64{ @as(U, @bitCast(a)), @as(U, @bitCast(b)) };
                 if (result.kind == .float_from_int) {
@@ -1221,6 +1264,11 @@ test "scalar floats replay and run natively like Debug Zig, including unordered 
                 }
                 errdefer print("{s} {s} {x} {x}\n", .{ @typeName(F), @tagName(op), args[0], args[1] });
                 const expected: u64 = switch (op) {
+                    .sqrt => @as(U, @bitCast(@sqrt(a))),
+                    .floor => @as(U, @bitCast(@floor(a))),
+                    .ceil => @as(U, @bitCast(@ceil(a))),
+                    .trunc => @as(U, @bitCast(@trunc(a))),
+                    .round => @as(U, @bitCast(@round(a))),
                     .add => @as(U, @bitCast(a + b)),
                     .sub => @as(U, @bitCast(a - b)),
                     .mul => @as(U, @bitCast(a * b)),
@@ -1235,8 +1283,14 @@ test "scalar floats replay and run natively like Debug Zig, including unordered 
                     .from_signed => @as(U, @bitCast(@as(F, @floatFromInt(@as(i64, @bitCast(args[0])))))),
                     .from_unsigned => @as(U, @bitCast(@as(F, @floatFromInt(args[0])))),
                 };
+                if (unary) {
+                    const folded = if (op != .sqrt and std.math.isNan(a)) args[0] else expected;
+                    try testing.expectEqual(folded, result.kind.float_unary.op.bits(width, args[0], true));
+                }
                 for ([_]u64{ try replay.execute(&args, &.{}, &scratch, 2), run(args[0], args[1]) }) |actual| {
-                    if (result.width == .qword and std.math.isNan(@as(f64, @bitCast(expected)))) {
+                    if (unary) {
+                        try testing.expectEqual(expected, actual);
+                    } else if (result.width == .qword and std.math.isNan(@as(f64, @bitCast(expected)))) {
                         try testing.expect(std.math.isNan(@as(f64, @bitCast(actual))));
                     } else if (result.width == .dword and std.math.isNan(@as(f32, @bitCast(@as(u32, @truncate(expected)))))) {
                         try testing.expect(std.math.isNan(@as(f32, @bitCast(@as(u32, @intCast(actual))))));

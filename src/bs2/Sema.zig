@@ -577,17 +577,22 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, result: *Comptime
         else => {},
     }
     const call: CallResult = switch (p.tag(root)) {
-        .negate, .add, .sub, .mul, .div => blk: {
+        .abs, .negate, .add, .sub, .mul, .div, .sqrt, .floor, .ceil, .trunc, .round, .extended => blk: {
             const value = try s.infer(root.toRef(), 0, null);
+            if (value == .float_literal) break :blk .{ .float_literal = value.float_literal };
             if (value == .integer and value.integer == .literal) break :blk .{ .literal = value.integer.literal };
             const ty, const ref = try s.localWord(value);
             break :blk .{ .emitted = .{ .ty = .{ .scalar = ty }, .value = ref } };
         },
         else => try s.callResult(root, 0, null, parent.error_names),
     };
-    if (call == .type_value or call == .factory or call == .function) return error.UnsupportedSignature;
     if (call != .emitted) {
-        result.* = if (call == .literal) .{ .literal = call.literal } else .{ .optional_literal = call.optional_literal };
+        result.* = switch (call) {
+            .literal => |x| .{ .literal = x },
+            .float_literal => |x| .{ .float_literal = x },
+            .optional_literal => |x| .{ .optional_literal = x },
+            else => return error.UnsupportedSignature,
+        };
         try s.endReturn(try s.coerce(.{ .literal = 0 }, byte));
         return s.finish(.byte);
     }
@@ -875,7 +880,7 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
     };
     const outer = s.outer orelse return null;
     const local = try outer.findLocal(ref) orelse return null;
-    if (local == .void_value or local == .function or local == .options or local == .optional_bytes or local == .optional_literal or local == .target_cpu) return local;
+    if (local == .void_value or local == .function or local == .options or local == .optional_bytes or local == .optional_literal or local == .float_literal or local == .target_cpu) return local;
     if (local == .type_value or local == .enum_type or local == .union_type or local == .enum_literal or local == .type_info or local == .numeric_info or local == .vector_info or local == .signedness or (local == .integer and local.integer == .literal)) return local;
     // An empty sequence without a sentinel has no bytes to capture.
     // Give it storage in this interpreter rather than borrowing outer IR.
@@ -2069,6 +2074,29 @@ fn coerceScalar(s: *Sema, value: ScalarValue, expected: ?Program.Scalar) !Scalar
     return .{ .integer = .{ .number = value.integer.number, .ty = ty.integer } };
 }
 
+const FloatBuiltin = struct {
+    op: ir.FloatUnary,
+    operand: Inst.Ref,
+    dest: ?Inst.Ref = null,
+
+    fn read(p: *const Program, i: Inst.Index) ?FloatBuiltin {
+        switch (p.tag(i)) {
+            inline .sqrt, .floor, .ceil, .trunc, .round => |tag| return .{ .op = @field(ir.FloatUnary, @tagName(tag)), .operand = p.data(i).un_node.operand },
+            .extended => {
+                const ext = p.data(i).extended;
+                if (ext.opcode != .round_op) return null;
+                const bin = p.zir.extraData(Inst.BinNode, ext.operand).data;
+                const mode: Inst.RoundOp = @fromBackingInt(@intCast(ext.small));
+                const op: ir.FloatUnary = switch (mode) {
+                    inline else => |tag| @field(ir.FloatUnary, @tagName(tag)),
+                };
+                return .{ .op = op, .operand = bin.rhs, .dest = bin.lhs };
+            },
+            else => return null,
+        }
+    }
+};
+
 fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWalk, depth: u32, baseline: Ast.Node.Index) anyerror!ScalarValue {
     errdefer s.expressionFailure(file, baseline, ref);
     if (depth >= 64 or walk.remaining == 0) return error.ExpressionTooDeep;
@@ -2081,6 +2109,14 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
     // Scalar replay resolves the binding again in its declaring file.
     if (ref.toIndex()) |i| if (s.files.platformComparison(p, i, null)) |comparison| {
         return .{ .boolean = (try comparison.resolve(.builtin)).? };
+    };
+    if (ref.toIndex()) |i| if (FloatBuiltin.read(p, i)) |b| {
+        var value = try s.scalarExpr(file, b.operand, walk, depth + 1, baseline);
+        if (!value.isFloat()) return error.TypeMismatch;
+        if (b.dest) |dest| value = try s.coerceScalar(value, try p.scalarCastType(dest));
+        if (value == .float_literal) return .literal(b.op.apply(@as(f128, @bitCast(value.float_literal))));
+        const x = value.float;
+        return .{ .float = .{ .width = x.width, .bits = b.op.bits(x.width, x.bits, true) } };
     };
     if (ref.toIndex()) |i| switch (p.tag(i)) {
         .float => return .literal(p.data(i).float),
@@ -2116,6 +2152,10 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
         },
         .as_node => {
             const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+            if (p.floatOperandType(cast.dest_type) != cast.dest_type) {
+                const value = try s.scalarExpr(file, cast.operand, walk, depth + 1, baseline);
+                return s.coerceScalar(value, try p.scalarCastType(cast.dest_type));
+            }
             const dest = try s.scalarExpr(file, cast.dest_type, walk, depth + 1, baseline);
             if (dest != .type_value) return error.TypeMismatch;
             const value = try s.scalarExpr(file, cast.operand, walk, depth + 1, baseline);
@@ -2174,19 +2214,24 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
             if (depth + 1 >= 64) return error.ExpressionTooDeep;
             return s.resolveScalar(try s.bindConstant(file, next, walk, node), walk, depth + 1);
         },
-        .negate, .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .div_ceil, .mod_rem => |tag| {
+        .abs, .negate, .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .div_ceil, .mod_rem => |tag| {
             // The ordinary folder needs typed IR operands. Only the resulting
             // number and type escape into the observation, never scratch IR.
             const mark = s.values.items.len;
             defer s.values.shrinkRetainingCapacity(mark);
-            const result = if (tag == .negate) unary: {
+            const result = if (tag == .negate or tag == .abs) unary: {
                 const value = try s.scalarExpr(file, p.data(i).un_node.operand, walk, depth + 1, baseline);
-                if (value == .float_literal) return .literal(-@as(f128, @bitCast(value.float_literal)));
+                if (value == .float_literal) {
+                    const x: f128 = @bitCast(value.float_literal);
+                    return .literal(if (tag == .abs) @abs(x) else -x);
+                }
                 if (value == .float) {
                     var x = value.float;
-                    x.bits ^= if (x.width == .dword) @as(u64, 1 << 31) else @as(u64, 1 << 63);
+                    const magnitude = x.width.mask() >> 1;
+                    x.bits = if (tag == .abs) x.bits & magnitude else x.bits ^ (magnitude + 1);
                     return .{ .float = x };
                 }
+                if (tag == .abs) break :unary try s.integerAbs(try s.scalarOperand(value));
                 break :unary try s.negate(try s.scalarOperand(value), false);
             } else binop: {
                 const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
@@ -2433,6 +2478,7 @@ fn comptimeResult(s: *Sema, i: Inst.Index) !CallResult {
     }
     if (value.result == .optional_literal) return .{ .optional_literal = value.result.optional_literal };
     if (value.result == .literal) return .{ .literal = value.result.literal };
+    if (value.result == .float_literal) return .{ .float_literal = value.result.float_literal };
     const ty = value.result.word;
     return .{ .emitted = .{ .ty = ty, .value = try s.add(.{ .width = ty.storage(), .kind = .{ .constant = value.bits } }) } };
 }
@@ -2440,9 +2486,27 @@ fn comptimeResult(s: *Sema, i: Inst.Index) !CallResult {
 fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
     const value = try s.comptimeResult(i);
     if (value == .literal) return .{ .integer = .{ .literal = value.literal } };
+    if (value == .float_literal) return .{ .float_literal = value.float_literal };
     if (value == .optional_literal) return .{ .optional_literal = value.optional_literal };
     if (value.emitted.ty != .scalar) return error.TypeMismatch;
     return Local.typed(value.emitted.ty.scalar, value.emitted.value);
+}
+
+fn integerAbs(s: *Sema, operand: Operand) !Operand {
+    if (operand == .literal) return .{ .literal = std.math.cast(i128, @abs(operand.literal)) orelse return error.Overflow };
+    const from = operand.value.ty;
+    if (from.signedness() == .unsigned) return operand;
+    const width = Program.storageWidth(from);
+    const to = from.magnitude();
+    if (s.knownInt(operand)) |n| return Operand.typed(to, try s.add(try s.constant(@intCast(@abs(n)), to)));
+
+    // The sign mask is zero or all ones. Complement and add one for
+    // negatives in unsigned bits, including the signed minimum.
+    const bits = operand.value.ref;
+    const count = try s.coerce(.{ .literal = from.bits() - 1 }, from.shiftCount());
+    const mask: Operand = .typed(to, try s.add(.{ .width = width, .kind = .{ .shift = .{ .op = .right_signed, .operand = bits, .count = count } } }));
+    const flipped = try s.binary(.xor, to, Operand.typed(to, bits), mask);
+    return s.binary(.sub_wrap, to, flipped, mask);
 }
 
 fn negate(s: *Sema, operand: Operand, wrap: bool) !Operand {
@@ -2927,6 +2991,19 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
     if (ref == .comptime_int_type or ref == .type_type or type_value == .optional_comptime_int) return .{ .type_value = type_value };
     if (type_value.vectorLane()) |_| return .{ .type_value = type_value } else |_| {}
     if (ref.toIndex()) |i| if (isTypeQuery(p, i)) return s.typeQuery(i);
+    if (ref.toIndex()) |i| if (FloatBuiltin.read(p, i)) |b| {
+        const dest_width = if (b.dest) |dest| try s.floatType(dest, expected) orelse return error.TypeMismatch else null;
+        const value = try s.infer(b.operand, depth + 1, if (dest_width) |w| .{ .float = w } else expected);
+        if (value != .float and value != .float_literal) return error.TypeMismatch;
+        if (dest_width == null and value == .float_literal) return .{ .float_literal = b.op.apply(value.float_literal) };
+        const operand = if (dest_width) |w| try s.coerceFloat(value, w) else value.float;
+        const input = s.values.items[operand];
+        const kind: @TypeOf(input.kind) = if (input.kind == .constant)
+            .{ .constant = b.op.bits(input.width, input.kind.constant, true) }
+        else
+            .{ .float_unary = .{ .op = b.op, .operand = operand } };
+        return .{ .float = try s.add(.{ .width = input.width, .kind = kind }) };
+    };
     const boolean = if (ref.toIndex()) |i| switch (p.tag(i)) {
         .@"try" => return s.nestedTry(i, depth),
         .reify_int => {
@@ -2962,14 +3039,16 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             }
             return .{ .float = if (tag == .bitcast) try s.bitCast(value, @backingInt(width)) else try s.castFloat(value, width) };
         },
-        .negate => {
+        .negate, .abs => |tag| {
             const value = try s.infer(p.data(i).un_node.operand, depth + 1, null);
-            if (value == .integer) return .{ .integer = try s.negate(value.integer, false) };
-            if (value == .float_literal) return .{ .float_literal = -value.float_literal };
+            if (value == .integer) return .{ .integer = if (tag == .abs) try s.integerAbs(value.integer) else try s.negate(value.integer, false) };
+            if (value == .float_literal) return .{ .float_literal = if (tag == .abs) @abs(value.float_literal) else -value.float_literal };
             if (value != .float) return error.TypeMismatch;
             const width = s.values.items[value.float].width;
-            const sign = try s.add(.{ .width = width, .kind = .{ .constant = if (width == .dword) 1 << 31 else 1 << 63 } });
-            return .{ .float = try s.add(.{ .width = width, .kind = .{ .binary = .{ .op = .xor, .lhs = value.float, .rhs = sign } } }) };
+            const magnitude = width.mask() >> 1;
+            const mask: Operand = .{ .literal = if (tag == .abs) magnitude else magnitude + 1 };
+            const bits = try s.binary(if (tag == .abs) .bit_and else .xor, width.integer(), .typed(width.integer(), value.float), mask);
+            return .{ .float = bits.value.ref };
         },
         inline .add, .sub, .mul, .div => |tag| {
             const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
@@ -3113,6 +3192,12 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         },
         .as_node => blk: {
             const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+            // An anytype parameter supplies no result type to a float operation.
+            const outer = p.floatOperandType(cast.dest_type);
+            if (expected == null and outer != cast.dest_type) {
+                if (outer.toIndex()) |dest| if (p.tag(dest) == .call or p.tag(dest) == .field_call)
+                    return s.infer(cast.operand, depth + 1, null);
+            }
             // AstGen applies the return coercion inside each if or switch arm.
             if (s.optional_literal_result) {
                 if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .ret_type)
@@ -6519,7 +6604,8 @@ fn boolType(s: *Sema, ref: Inst.Ref) bool {
     return ty == .boolean;
 }
 
-fn floatType(s: *Sema, ref: Inst.Ref, expected: ?Program.Scalar) !?ir.Width {
+fn floatType(s: *Sema, target: Inst.Ref, expected: ?Program.Scalar) !?ir.Width {
+    const ref = s.file.program.floatOperandType(target);
     const dest = ref.toIndex() orelse return Program.floatWidth(ref);
     switch (s.file.program.tag(dest)) {
         .call, .field_call, .ret_type => return if (expected != null and expected.? == .float) expected.?.float else null,
@@ -6616,6 +6702,7 @@ fn lowerCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (result == .type_value) return .{ .type_value = result.type_value };
     if (result == .factory) return .{ .factory = result.factory };
     if (result == .literal) return .{ .integer = .{ .literal = result.literal } };
+    if (result == .float_literal) return .{ .float_literal = result.float_literal };
     if (result == .optional_literal) return .{ .optional_literal = result.optional_literal };
     const call = result.emitted;
     if (call.ty == .array) return .{ .sequence = .{
@@ -6739,7 +6826,7 @@ fn inferArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, depth: u32) !Local {
 }
 
 const Emitted = struct { ty: Program.Result, value: ir.Ref, result_ptr: ?ir.Ref = null, borrows_local: bool = false, binding: ?usize = null };
-const CallResult = union(enum) { emitted: Emitted, literal: i128, optional_literal: ?i128, type_value: Program.TypeValue, factory: *const Files.Decl.Enclosing, function: *const Program.Argument.Callback };
+const CallResult = union(enum) { emitted: Emitted, literal: i128, float_literal: f128, optional_literal: ?i128, type_value: Program.TypeValue, factory: *const Files.Decl.Enclosing, function: *const Program.Argument.Callback };
 
 fn callbackKey(s: *Sema, value: Callback) !*const Program.Argument.Callback {
     return switch (value) {
@@ -7940,23 +8027,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             const shifted = try s.add(.{ .width = width, .kind = .{ .shift = .{ .op = op, .operand = lhs.value.ref, .count = count } } });
             return Operand.typed(ty, if (padded and tag == .shl) try s.restorePadding(ty, shifted, .low) else shifted);
         },
-        .abs => {
-            const operand = try s.expression(d.un_node.operand, depth + 1, null);
-            if (operand == .literal) return .{ .literal = std.math.cast(i128, @abs(operand.literal)) orelse return error.Overflow };
-            const from = operand.value.ty;
-            if (from.signedness() == .unsigned) return operand;
-            const width = Program.storageWidth(from);
-            const to = from.magnitude();
-            if (s.knownInt(operand)) |n| return Operand.typed(to, try s.add(try s.constant(@intCast(@abs(n)), to)));
-
-            // The sign mask is zero or all ones. Complement and add one for
-            // negatives in unsigned bits, including the signed minimum.
-            const bits = operand.value.ref;
-            const count = try s.coerce(.{ .literal = from.bits() - 1 }, from.shiftCount());
-            const mask = Operand.typed(to, try s.add(.{ .width = width, .kind = .{ .shift = .{ .op = .right_signed, .operand = bits, .count = count } } }));
-            const flipped = try s.binary(.xor, to, Operand.typed(to, bits), mask);
-            return s.binary(.sub_wrap, to, flipped, mask);
-        },
+        .abs => return s.integerAbs(try s.expression(d.un_node.operand, depth + 1, null)),
         .negate, .negate_wrap => |tag| {
             const operand = try s.expression(d.un_node.operand, depth + 1, null);
             return s.negate(operand, tag == .negate_wrap);
