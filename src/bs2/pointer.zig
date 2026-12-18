@@ -49,6 +49,10 @@ pub const Reflection = struct {
                     .empty_tuple
                 else if (ptr.child.is(.type_type))
                     .type_value
+                else if (ptr.child.is(.void_type))
+                    .{ .scalar = .void_value }
+                else if (ptr.child.is(.anyopaque_type))
+                    .{ .incomplete = null }
                 else if (ptr.child == .pointer)
                     .{ .pointer = ptr.child.pointer }
                 else

@@ -5,6 +5,32 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "empty accesses need no address, but a sentinel occupies storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn clear(comptime T: type) void {
+        \\    comptime var buf: T = undefined;
+        \\    const ptr: *void = @ptrCast(&buf);
+        \\    ptr.* = {};
+        \\}
+        \\export fn start() usize {
+        \\    clear(void);
+        \\    clear([0]u32);
+        \\    clear([4]u0);
+        \\    clear(packed struct(u0) {});
+        \\    const a: *void = undefined;
+        \\    const b: *[0]u32 = undefined;
+        \\    const c: *[4]void = undefined;
+        \\    if (a.* != {}) return 9;
+        \\    return b.*.len + c.*.len;
+        \\}
+    , "start", 4);
+    try testing.expectError(error.Uninitialized, s.begin(
+        \\export fn start() usize { const p: *[0:0]u8 = undefined; return p.*.len; }
+    , "start"));
+}
+
 test "an undefined record keeps the length of a zero-stride field" {
     var s = Session.init(gpa);
     defer s.deinit();

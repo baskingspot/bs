@@ -9,6 +9,72 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a pointer word retains every address bit and uses zero for absence" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() usize {
+        \\    const p: *u8 = @ptrFromInt(0x1234_5678_9abc_def1);
+        \\    const many: *const [*]u8 = @ptrCast(&p);
+        \\    const absent: ?*u8 = null;
+        \\    const other: *const ?*i8 = @ptrCast(&absent);
+        \\    if (other.* != null) return 0;
+        \\    const opaque_ptr: *const *anyopaque = &@ptrFromInt(0x3000);
+        \\    const opt: *const ?*anyopaque = opaque_ptr;
+        \\    const loaded = opt.*;
+        \\    comptime if (@TypeOf(loaded) != ?*anyopaque or @intFromPtr(loaded) != 0x3000) @compileError("bad view");
+        \\    return @intFromPtr(many.*);
+        \\}
+    , "start", 0x1234_5678_9abc_def1);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn start() usize {
+        \\    const p: ?*u8 = null;
+        \\    const tagged: *const ?*allowzero u8 = @ptrCast(&p);
+        \\    return @intFromPtr(tagged.*);
+        \\}
+    , "start"));
+}
+
+test "reloading a pointer through a parameter keeps the original allocation" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn write(p: *const *const u32, n: u32) void {
+        \\    const dest: *u32 = @constCast(p.*);
+        \\    dest.* = n;
+        \\}
+        \\fn run() u32 {
+        \\    var a: u32 = 1;
+        \\    var b: u32 = 2;
+        \\    const pa = &a;
+        \\    const pb = &b;
+        \\    write(&pa, 3);
+        \\    write(&pb, 5);
+        \\    write(&pa, 7);
+        \\    return a * 10 + b;
+        \\}
+        \\export fn start() u32 { return run() + comptime run(); }
+    , "start", 150);
+}
+
+test "comptime C and many pointers share the enclosing allocation boundary" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "[*c]", "[*]" }) |size| {
+        const prefix =
+            \\export fn start() u8 {
+            \\    const S = extern struct { a: [2]u8, b: u16 };
+            \\    comptime {
+            \\        const x = S{ .a = .{ 9, 8 }, .b = 0x7654 };
+            \\        const ptr = &x.a[1];
+            \\        const val = @as(
+        ++ size ++ "const u8, @ptrCast(ptr))[";
+        const suffix = "]; if (val != 0x76) @compileError(\"wrong byte\"); } return 1; }";
+        try tests.checkSource(&s, prefix ++ "2" ++ suffix, "start", 1);
+        try testing.expectError(error.OutOfBounds, s.begin(prefix ++ "3" ++ suffix, "start"));
+    }
+}
+
 test "prefetch evaluates each address once and checks comptime options" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

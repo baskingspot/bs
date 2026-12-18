@@ -704,9 +704,13 @@ pub fn fieldAlignment(p: *const Program, owner: Inst.Index, body: []const Inst.I
 pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst.Index, context: ?*Factory, resolver: anytype) !?*const Record {
     const container = p.zir.getStructDecl(value);
     const count = container.field_names.len;
-    // A single integer occupies the entire packed carrier at offset zero.
-    // Other packed layouts need bit offsets, not Record's byte offsets.
-    if (container.layout == .@"packed" and (@TypeOf(resolver) == @TypeOf(null) or context == null or count != 1)) return null;
+    // Empty records and a single integer occupying the packed carrier at
+    // offset zero need no bit offsets. Other packed layouts do.
+    if (container.layout == .@"packed") {
+        if (count == 0) {
+            if (container.backing_int_type_body) |body| if (try p.scalarBody(body) != .u0_type) return null;
+        } else if (@TypeOf(resolver) == @TypeOf(null) or context == null or count != 1) return null;
+    }
     // Local defaults, self pointers and alignments can capture a declaration
     // by name. No runtime capture is available to this layout.
     const local_decl = name.len == 0 and (container.name_strategy == .parent or container.field_align_body_lens != null) and container.captures.len == 1 and container.captures[0].tag == .decl_val;
@@ -2320,6 +2324,10 @@ pub const ArrayInfo = struct {
 pub const ArrayType = struct {
     ty: FixedArray,
     sentinel: ?u64,
+
+    pub fn zeroBit(a: ArrayType) bool {
+        return a.ty.elem.zeroBit() or (a.ty.len == 0 and a.sentinel == null);
+    }
 };
 
 pub const Result = union(enum) {
@@ -2630,7 +2638,7 @@ pub const TypeValue = union(enum) {
     single_pointer: struct {
         // The caller's container instruction is an identity only. The
         // factory cannot interpret it in its own ZIR or persist it in a symbol.
-        child: union(enum) { scalar: Scalar, empty_tuple, type_value, pointer: pointer.Info, incomplete: *const anyopaque },
+        child: union(enum) { scalar: Scalar, empty_tuple, type_value, pointer: pointer.Info, incomplete: ?*const anyopaque },
         writable: bool,
         is_volatile: bool,
         allow_zero: bool = false,
@@ -4004,6 +4012,7 @@ pub const Signature = struct {
     aggregate_info: [max_parameters]extern union { record: ?*const Record, incomplete: ?*const Inst.Data, array_len: u32, sentinel: u64, callback: *const Signature, named: *const Named, error_type: ?*const Result },
     sentinel_slices: std.bit_set.Static(max_parameters),
     incomplete: std.bit_set.Static(max_parameters),
+    address_params: std.bit_set.Static(max_parameters),
     named_params: std.bit_set.Static(max_parameters),
     callbacks: std.bit_set.Static(max_parameters),
     scalars: [max_parameters]Scalar,
@@ -4069,6 +4078,7 @@ pub const Signature = struct {
             .aggregate_info = undefined,
             .sentinel_slices = .empty,
             .incomplete = .empty,
+            .address_params = .empty,
             .named_params = .empty,
             .callbacks = .empty,
             .scalars = undefined,
@@ -4863,6 +4873,11 @@ pub const Signature = struct {
             return;
         }
         sig.aggregate_info[index] = .{ .record = if (elem == .record) elem.record else null };
+        if (elem == .address) {
+            sig.address_params.set(index);
+            sig.scalars[index] = .{ .integer = elem.address.child };
+            sig.writable_children.setValue(index, elem.address.passing == .writable);
+        }
         if (elem == .scalar) sig.scalars[index] = elem.scalar;
         if (elem == .slice) sig.nestedSlice(index, elem.slice);
     }
@@ -4929,6 +4944,12 @@ pub const Signature = struct {
             .tagged_optional = false,
         };
         const info = sig.aggregate_info[index];
+        if (sig.address_params.isSet(index)) return .{
+            .elem = .{ .address = .{ .child = sig.scalars[index].integer, .passing = .forSingle(sig.writable_children.isSet(index), false) } },
+            .passing = sig.passing[index],
+            .tagged_optional = false,
+            .array_len = 0,
+        };
         if (sig.sentinel_slices.isSet(index)) return .{
             .elem = .{ .scalar = sig.scalars[index] },
             .passing = sig.passing[index],
@@ -5871,6 +5892,9 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
         if (try pointer.decode(&p.zir, ref)) |ptr| {
             passing = ptr.passing;
             ref = ptr.elem;
+            if (passing == .read_only and decl.linkage == .normal) if (try pointer.decode(&p.zir, ref)) |inner| {
+                if (inner.passing == .read_only or inner.passing == .writable) nested = .{ .address = try .decode(inner) };
+            };
             if (passing == .slice_z and decl.linkage == .normal) nested = try p.optionalElement(ref);
             if (context) |c| if (passing.isSlice() and param_body.len == 3 and ref == param_body[0].toRef()) {
                 nested = (try c.factory.capturedSlice(p, param_body[0], param_body[1].toRef())).elem;
