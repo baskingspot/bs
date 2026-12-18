@@ -513,6 +513,14 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
         .enum_decl => return p.enumField("", inst),
         .struct_decl => return .{ .record = try p.namedRecord("", inst) orelse return error.UnsupportedSignature },
         .closure_get => {
+            if (prefix.len != 0 and f.default_body == null) {
+                const slot = p.data(inst).extended.small;
+                const capture = p.zir.getStructDecl(container).captures[slot].unwrap();
+                if (capture == .instruction) if (try generic.fixedArray(p.zir, &.{capture.instruction}, capture.instruction.toRef(), &.{})) |array| {
+                    const fixed = try Signature.fixedArray(&.{}, p, array);
+                    return .{ .array = .{ .elem = .{ .scalar = fixed.elem }, .len = fixed.len } };
+                };
+            }
             if (try p.capturedRecord(container, f.ty, parent)) |record| return .{ .record = record };
             if (@TypeOf(resolver) != @TypeOf(null) and f.default_body == null)
                 return resolver.capturedUnion(container, f.ty);
@@ -708,6 +716,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
     const local_types = for (container.captures) |capture| {
         const item = capture.unwrap();
         if (item == .nested and parent != null) continue;
+        if (name.len != 0 and item == .instruction and p.tag(item.instruction) == .array_type) continue;
         if (item != .instruction or p.tag(item.instruction) != .extended or p.data(item.instruction).extended.opcode != .struct_decl) break false;
     } else true;
     const raw = aggregate.structFields(&p.zir, value, try arena.alloc(aggregate.Field, count), context != null or local_decl or local_types) catch return null;
@@ -1365,20 +1374,46 @@ pub fn lengthCall(p: *const Program, operand: Inst.Ref, root: Inst.Index, decl: 
     return null;
 }
 
+// A file-level block can bind fixed array types before yielding its struct.
+// Only accept literal dimensions: replay compares the named record's fields,
+// and no dependency on another declaration may be hidden in the prefix.
+fn blockRecord(p: *const Program, block: Inst.Index) ?Inst.Index {
+    const body = p.blockBody(block);
+    if (body.len < 2) return null;
+    const last = body[body.len - 1];
+    const owner = body[body.len - 2];
+    if ((p.breakTarget(last) catch return null) != block or p.data(last).@"break".operand != owner.toRef()) return null;
+    if (namespace.structIndex(&p.zir, owner.toRef()) == null) return null;
+    for (body[0 .. body.len - 2]) |step| switch (p.tag(step)) {
+        .int => {},
+        .array_type => {
+            const bin = p.storeOperands(step);
+            _ = p.integer(bin.lhs) catch return null;
+            if (bin.rhs.toIndex() != null) return null;
+        },
+        .validate_const => if (p.tag(p.data(step).un_node.operand.toIndex() orelse return null) != .array_type) return null,
+        else => return null,
+    };
+    return owner;
+}
+
 pub fn argumentRecord(p: *const Program, name: []const u8) !?*const Record {
     if (p.records.get(name)) |record| return record;
     const decl = p.decls.get(name) orelse return null;
     if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
     const body = decl.value_body orelse return null;
-    if (body.len != 2 or p.tag(body[0]) != .extended or try p.result(body) != body[0].toRef()) return null;
-    const value = switch (p.data(body[0]).extended.opcode) {
+    if (body.len != 2 or try p.result(body) != body[0].toRef()) return null;
+    const value = if (p.tag(body[0]) == .block)
+        p.blockRecord(body[0]) orelse return null
+    else if (p.tag(body[0]) == .extended) switch (p.data(body[0]).extended.opcode) {
         .this => Inst.Index.main_struct_inst,
         .struct_decl => body[0],
         else => return null,
-    };
-    if (p.zir.getStructDecl(value).field_names.len != 0) return null;
+    } else return null;
+    if (p.tag(body[0]) == .extended and p.zir.getStructDecl(value).field_names.len != 0) return null;
     try p.checkDecl(decl);
-    return p.namedRecord(if (value == .main_struct_inst) "" else name, value);
+    // Replay's lookup key belongs to the previous snapshot.
+    return p.namedRecord(if (value == .main_struct_inst) "" else p.zir.nullTerminatedString(decl.name), value);
 }
 
 pub fn recordType(p: *const Program, i: Inst.Index) !?*const Record {

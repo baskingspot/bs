@@ -71,6 +71,45 @@ test "a typed function alias checks the prototype and calls the original declara
     try testing.expect(s.committed.?.reused != 0);
 }
 
+test "global block record replays by name and observes the captured array" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "const List = blk: { const T = ";
+    const body =
+        \\; break :blk struct { array: T }; };
+        \\export fn probe() usize {
+        \\    var l: List = undefined;
+        \\    l.array[1] = 11;
+        \\    const ptr = @as([*]u8, @ptrCast(&l.array));
+        \\    return l.array.len + ptr[1];
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "[10]u8" ++ body, "probe", 21);
+    try tests.checkSource(&s, "const unused = 42;" ++ prefix ++ "[10]u8" ++ body, "probe", 21);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try tests.checkSource(&s, prefix ++ "[3]u8" ++ body, "probe", 14);
+    try testing.expectEqual(0, s.committed.?.reused);
+    try testing.expectError(error.UnsupportedExpression, s.begin(
+        "fn fail() void { @compileError(\"bad\"); } const List = blk: { fail(); const T = [3]u8" ++ body,
+        "probe",
+    ));
+}
+
+test "global block records with equal layouts have distinct identities" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const block = " = blk: { const T = [4]u8; break :blk struct { a: T }; };";
+    const probe =
+        \\export fn probe() u8 {
+        \\    if (A != A) return 2;
+        \\    if (A == B) return 1;
+        \\    return 0;
+        \\}
+    ;
+    try tests.checkSource(&s, "const A" ++ block ++ "const B" ++ block ++ probe, "probe", 0);
+    try tests.checkSource(&s, "const A" ++ block ++ "const B = A;" ++ probe, "probe", 1);
+}
+
 test "function reflection reads prototypes without analyzing bodies" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -6449,13 +6449,22 @@ fn rootLocal(s: *Sema, i: Inst.Index) !Local {
         if (spec.access.optional) return .{ .optional_single = try OptionalSingle.fromLocal(value) };
         return value;
     };
-    if (bound.index) |index| {
+    if (bound.index) |start| {
         const owner = &bound.file.program;
-        const name = owner.decls.keys()[index];
-        if (owner.records.get(name)) |record| {
-            try s.visit(walk.reached.items);
-            _ = try s.observeRecord(record);
-            return .{ .record_type = .{ .record = record, .symbol = bound.file.symbols[index] } };
+        var index = start;
+        for (0..Program.alias_limit) |_| {
+            if (try owner.argumentRecord(owner.decls.keys()[index])) |record| {
+                try s.visit(walk.reached.items);
+                _ = try s.observeRecord(record);
+                return .{ .record_type = .{ .record = record, .symbol = bound.file.symbols[index] } };
+            }
+            // A const alias denotes the defining declaration's type symbol.
+            const decl = owner.decls.values()[index];
+            if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) break;
+            const body = decl.value_body orelse break;
+            if (body.len != 2 or owner.tag(body[0]) != .decl_val or try owner.result(body) != body[0].toRef()) break;
+            try owner.checkDecl(decl);
+            index = owner.decls.getIndex(try owner.declName(body[0].toRef())) orelse break;
         }
     }
     if (try s.fileLiteral(bound, walk.reached.items)) |local| return local;
