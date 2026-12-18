@@ -148,9 +148,7 @@ fn execute(init: std.process.Init, command: cli.Command, errors: *Io.Writer) !u8
     defer init.gpa.free(image);
 
     const output: ?[]const u8 = switch (command) {
-        .build_exe => |b| if (b.emit == .path) b.emit.path else Dir.path.stem(root),
-        .build_obj => |b| if (b.emit == .path) b.emit.path else try init.arena.allocator().print("{s}.o", .{Dir.path.stem(root)}),
-        .build_lib => |b| if (b.emit == .path) b.emit.path else try init.arena.allocator().print("lib{s}.a", .{Dir.path.stem(root)}),
+        .build_exe, .build_obj, .build_lib => |b| b.emit.path,
         .@"test" => |t| if (t.emit == .path) t.emit.path else null,
         else => null,
     };
