@@ -548,6 +548,29 @@ test "reified union fields retain layout and source order during reflection" {
     , "start", 28);
 }
 
+test "@Union accepts reflected lists and keeps the source tag identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u8 {
+        \\    const Input = union(enum) { z: u16, a: u64 };
+        \\    const info = @typeInfo(Input).@"union";
+        \\    const names = info.field_names;
+        \\    const U = @Union(.auto, info.tag_type.?, names,
+    ;
+    const suffix =
+        \\    const out = @typeInfo(U).@"union";
+        \\    if (out.tag_type.? != info.tag_type.?) return 1;
+        \\    if (out.field_types[0] != u16 or out.field_types[1] != u64) return 2;
+        \\    if (out.field_names[1][0] != 'a') return 3;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "info.field_types, info.field_attrs);" ++ suffix, "start", 42);
+    try testing.expectError(error.ArrayLengthMismatch, s.compile(prefix ++ "&.{u8}, info.field_attrs);" ++ suffix, "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "info.field_attrs, info.field_types);" ++ suffix, "start"));
+}
+
 test "field queries use declared names and types, independent of layout" {
     var s = Session.init(gpa);
     defer s.deinit();

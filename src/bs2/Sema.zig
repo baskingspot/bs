@@ -10289,13 +10289,37 @@ fn unionList(s: *Sema, ref: Inst.Ref, count: usize) ![]const Inst.Ref {
     return refs;
 }
 
+fn reflectedOperand(s: *Sema, ref: Inst.Ref) !?ReflectedList {
+    const p = &s.file.program;
+    const value = Program.generic.castTarget(p.zir, ref) catch return null;
+    if (try s.findLocal(value)) |local| return ReflectedList.from(local);
+    if (p.tag(value.toIndex() orelse return null) != .field_ptr_load) return null;
+    return ReflectedList.from(try s.infer(value, 0, null));
+}
+
 fn reifyUnion(s: *Sema, i: Inst.Index) !Local {
     const p = &s.file.program;
     const args = p.zir.extraData(Inst.ReifyUnion, p.data(i).extended.operand).data;
     const layout = std.meta.stringToEnum(std.lang.Type.ContainerLayout, try literalName(p, args.layout)) orelse return error.TypeMismatch;
-    const labels = try s.reifiedNames(try s.enumOperands(args.field_names, null));
-    const types = try s.unionList(args.field_types, labels.len);
-    try aggregate.validateUnionAttributes(&p.zir, try s.unionList(args.field_attrs, labels.len));
+    const labels = if (try s.reflectedOperand(args.field_names)) |list| blk: {
+        if (list != .field_names) return error.TypeMismatch;
+        const names_list = try s.arena.alloc([]const u8, list.len());
+        for (names_list, 0..) |*name, index| name.* = try s.fieldName(list.field_names, index);
+        break :blk names_list;
+    } else try s.reifiedNames(try s.enumOperands(args.field_names, null));
+    const types = if (try s.reflectedOperand(args.field_types)) |list| blk: {
+        if (list != .union_fields or list.union_fields.attrs) return error.TypeMismatch;
+        if (list.len() != labels.len) return error.ArrayLengthMismatch;
+        const info = list.union_fields.info;
+        if (info.file != s.file) return error.UnsupportedUnionType;
+        break :blk info.types;
+    } else try s.unionList(args.field_types, labels.len);
+    if (try s.reflectedOperand(args.field_attrs)) |list| {
+        if (list != .union_fields or !list.union_fields.attrs) return error.TypeMismatch;
+        if (list.len() != labels.len) return error.ArrayLengthMismatch;
+        const info = list.union_fields.info;
+        if (info.origin == .declared and info.file.program.zir.getUnionDecl(info.origin.declared).field_align_body_lens != null) return error.UnsupportedUnionAlignment;
+    } else try aggregate.validateUnionAttributes(&p.zir, try s.unionList(args.field_attrs, labels.len));
     const tagged = args.arg_ty != .null_value;
     if (tagged and layout != .auto) return error.UnsupportedUnionTag;
     const ty = try s.arena.create(UnionType);
@@ -10317,7 +10341,11 @@ fn reifyUnion(s: *Sema, i: Inst.Index) !Local {
         } else try s.unionPayloadType(s.file, i, ref);
         try ty.addField(label, payload);
     }
-    if (tagged) try ty.explicitTag(try s.enumTarget(args.arg_ty) orelse return error.UnsupportedUnionTag);
+    if (tagged) {
+        const tag = try Program.generic.castTarget(p.zir, args.arg_ty);
+        if (tag.toIndex()) |idx| if (p.tag(idx) == .optional_payload_safe) try s.bindLocal(tag);
+        try ty.explicitTag(try s.enumTarget(tag) orelse return error.UnsupportedUnionTag);
+    }
     if (layout == .@"packed") {
         var walk: ScalarWalk = .{};
         var bits: PackedLayout = .{ .overlay = true };
