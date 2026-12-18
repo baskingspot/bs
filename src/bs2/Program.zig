@@ -2640,14 +2640,23 @@ fn returnedOwner(p: *const Program, info: Zir.FnInfo) ?Inst.Index {
 /// comptime_int. A later, wider signed peer can reconcile earlier peers.
 pub const ScalarPeers = struct {
     boolean: ?bool,
+    float_width: ?ir.Width,
     widest: ?Int,
     signed_bits: u16,
     unsigned_bits: u16,
     known: bool,
 
-    pub const empty: ScalarPeers = .{ .boolean = null, .widest = null, .signed_bits = 0, .unsigned_bits = 0, .known = false };
+    pub const empty: ScalarPeers = .{ .boolean = null, .float_width = null, .widest = null, .signed_bits = 0, .unsigned_bits = 0, .known = false };
 
     pub fn add(peers: *ScalarPeers, scalar: ?Scalar, known: bool) !void {
+        // Mixed integer/float peers can depend on the integer's value.
+        if (scalar != null and scalar.? == .float) {
+            if (peers.boolean != null) return error.UnsupportedSignature;
+            const width = scalar.?.float;
+            if (peers.float_width == null or @backingInt(width) > @backingInt(peers.float_width.?)) peers.float_width = width;
+            return;
+        }
+        if (peers.float_width != null) return error.UnsupportedSignature;
         const boolean = scalar != null and scalar.? == .boolean;
         if (peers.boolean) |prev| if (prev != boolean) return error.TypeMismatch;
         peers.boolean = boolean;
@@ -2661,6 +2670,7 @@ pub const ScalarPeers = struct {
     }
 
     pub fn result(peers: ScalarPeers) !?Scalar {
+        if (peers.float_width) |width| return .{ .float = width };
         if (peers.boolean.?) return .boolean;
         // Zig 0.17 keeps the first widest integer if any peer is known.
         if (!peers.known and peers.signed_bits != 0 and peers.signed_bits <= peers.unsigned_bits) return error.UnsupportedMixedSign;

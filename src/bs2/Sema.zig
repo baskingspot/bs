@@ -5283,6 +5283,14 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
         const last = body[body.len - 1];
         if (block.data.reason == .comptime_keyword and p.tag(last) == .break_inline and try p.exitTarget(last, .break_inline) == i) {
             const result = p.data(last).@"break".operand;
+            // A bare reference has no work to interpret. Its binding already
+            // accounts for the value in the instance key or the caller's reads.
+            if (body.len == 1) if (try s.findLocal(result)) |local| {
+                if (literalNumber(local) != null or local == .float_literal or local == .type_value) return local;
+                _, const ref = try s.localWord(local);
+                if (s.values.items[ref].kind != .constant) return error.RuntimeArgument;
+                return local;
+            };
             // Snapshot a comptime variable in its owning frame before the next store.
             if (body.len == 2 and body[0].toRef() == result and p.tag(body[0]) == .load) {
                 const ptr = p.data(body[0]).un_node.operand;
@@ -16234,7 +16242,6 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
     var enum_peer: ?*const Enum = null;
     var error_peer: ?error_flow.Set = null;
     var ptr: ?pointer.Info = null;
-    var float_peer: ?ir.Width = null;
     var optional_peer = false;
     var payload: ?Program.Payload = null;
     var has_null = false;
@@ -16268,14 +16275,8 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             const variable = s.variables.get(ptr_ref) orelse if (s.outer) |outer| outer.variables.get(ptr_ref) else null;
             if (variable) |v| if (v.enum_type == null and v.packed_type == null and v.ty != .optional) {
                 if (args.len == 1) return .{ .type_value = try scalarTypeValue(v.ty) };
-                if (type_peer or vector_len != null) return error.TypeMismatch;
-                if (v.ty == .float) {
-                    if (peers.boolean != null or enum_peer != null or optional_peer) return error.UnsupportedSignature;
-                    float_peer = widerFloat(float_peer orelse v.ty.float, v.ty.float);
-                } else {
-                    if (float_peer != null or optional_peer or enum_peer != null) return error.TypeMismatch;
-                    try peers.add(v.ty, false);
-                }
+                if (type_peer or vector_len != null or optional_peer or enum_peer != null or error_peer != null) return error.TypeMismatch;
+                try peers.add(v.ty, false);
                 continue;
             };
         };
@@ -16287,13 +16288,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             if (payload) |prev| if (!std.meta.eql(prev, child)) return error.TypeMismatch;
             payload = child;
             if (args.len == 1) break;
-            if (child == .float) {
-                if (peers.boolean != null) return error.TypeMismatch;
-                float_peer = widerFloat(float_peer orelse child.float, child.float);
-            } else {
-                if (float_peer != null) return error.TypeMismatch;
-                try peers.add(child.scalar(), false);
-            }
+            try peers.add(child.scalar(), false);
             continue;
         }
         const local = inferred.?;
@@ -16370,18 +16365,6 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             ptr = try local.slice_ptr.info();
             continue;
         }
-        const float_width = switch (local) {
-            .float => |ref| s.values.items[ref].width,
-            .undef => |ty| if (ty == .ref) Program.floatWidth(ty.ref) else null,
-            else => null,
-        };
-        if (float_width != null or float_peer != null) {
-            if (local == .float_literal) continue;
-            if (peers.boolean != null or enum_peer != null or optional_peer) return error.UnsupportedSignature;
-            const width = float_width orelse return error.UnsupportedSignature;
-            float_peer = widerFloat(float_peer orelse width, width);
-            continue;
-        }
         if (index == 0) optional_peer = local == .optional_literal;
         if (optional_peer) {
             if (local != .optional_literal) return error.TypeMismatch;
@@ -16396,6 +16379,8 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             .undef => |ty| try peers.add(try ty.scalar(), true),
             .boolean => try peers.add(.boolean, false),
             .wide => |x| try peers.add(.{ .integer = x.ty }, s.knownWide(x) != null),
+            .float => |ref| try peers.add(.{ .float = s.values.items[ref].width }, false),
+            .float_literal => if (peers.float_width == null) return error.UnsupportedSignature,
             .integer => |n| try peers.add(if (n == .literal) null else .{ .integer = n.value.ty }, s.knownInt(n) != null),
             .wide_int => |v| try peers.add(.{ .integer = v.ty }, true),
             .spill => |v| try peers.add(if (v.ty) |ty| .{ .integer = ty } else null, true),
@@ -16404,28 +16389,23 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
     }
     try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
     if (payload) |child| {
-        if (float_peer) |width| {
-            if (child != .float or width != child.float) return error.TypeMismatch;
-        } else if (args.len > 1 and !std.meta.eql(child.scalar(), (try peers.result()).?)) return error.TypeMismatch;
+        if (args.len > 1 and !std.meta.eql(child.scalar(), (try peers.result()).?)) return error.TypeMismatch;
         return .{ .type_value = .{ .optional = child } };
     }
     if (has_null) {
-        if (float_peer) |width| return .{ .type_value = .{ .optional = try Program.Payload.fromScalar(.{ .float = width }) } };
-        if (peers.boolean == null) return error.UnsupportedSignature;
+        if (peers.boolean == null and peers.float_width == null) return error.UnsupportedSignature;
         const child = try peers.result() orelse return .{ .type_value = .optional_comptime_int };
         return .{ .type_value = .{ .optional = try Program.Payload.fromScalar(child) } };
     }
     if (type_peer) return .{ .type_value = .{ .ref = .type_type } };
-    if (float_peer) |width| return .{ .type_value = try scalarTypeValue(.{ .float = width }) };
     if (optional_peer) return .{ .type_value = .optional_comptime_int };
     if (ptr) |info| return .{ .type_value = .{ .pointer = info } };
     if (enum_peer) |ty| return .{ .enum_type = ty };
     if (error_peer) |ty| return .{ .error_set = ty };
     const scalar = try peers.result() orelse return .{ .type_value = .{ .ref = .comptime_int_type } };
-    if (scalar == .boolean) return .{ .type_value = .{ .ref = .bool_type } };
     if (vector_len) |len| return integerVectorType(len, scalar.integer);
-    if (scalar.integer.bits() > 64) return .{ .type_value = .{ .layout_int = scalar.integer } };
-    return integerTypeValue(scalar.integer);
+    if (scalar == .integer and scalar.integer.bits() > 64) return .{ .type_value = .{ .layout_int = scalar.integer } };
+    return .{ .type_value = try scalarTypeValue(scalar) };
 }
 
 fn integerVectorType(len: u32, lane: Int) !Local {

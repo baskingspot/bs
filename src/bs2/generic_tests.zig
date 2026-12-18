@@ -4197,6 +4197,42 @@ test "switch on peer type selects a primitive label or captures the actual type"
     try testing.expectError(error.ComptimeError, s.compile(helper ++ "export fn start() u16 { return width(@as(i8, 1), 2); }", "start"));
 }
 
+test "explicit comptime reads follow scalar value instances across edits" {
+    const head =
+        \\fn add(comptime n: i32, x: i32) i32 { return (comptime n) + x; }
+        \\export fn start() i32 { return add(2, 5) + add(2, 7) + add(
+    ;
+    try checkRevisions(&.{
+        .{ head ++ "-3, 8); }", 21, 3, 0 },
+        .{ head ++ "2, 9); }", 27, 2, 1 },
+        .{ head ++ "3, 9); }", 28, 3, 1 },
+    });
+}
+
+test "specializing a scalar type does not freeze its runtime value" {
+    var session = Session.init(testing.allocator);
+    defer session.deinit();
+    try testing.expectError(error.RuntimeArgument, session.compile(
+        \\fn read(x: anytype) u8 { return comptime x; }
+        \\export fn start() u8 { return read(@as(u8, 7)); }
+    , "start"));
+}
+
+test "float peer instances follow ordered parameter types across edits" {
+    const head =
+        \\fn pick(a: anytype, b: anytype) @TypeOf(a, b) { return if (a > b) a else b; }
+        \\export fn start() u8 {
+        \\    if (pick(@as(f32, 3), @as(f64, 3.000000001)) != 3.000000001) return 1;
+        \\    if (pick(@as(f64, -2), @as(f32, -3)) != -2) return 2;
+        \\    return @intFromFloat(pick(@as(f32, 1), @as(
+    ;
+    try checkRevisions(&.{
+        .{ head ++ "f64, 4))); }", 4, 3, 0 },
+        .{ head ++ "f32, 5))); }", 5, 4, 2 },
+        .{ head ++ "f32, 6))); }", 6, 4, 3 },
+    });
+}
+
 test "peer result changes invalidate callers only for affected specializations" {
     const head = "fn pick(x: anytype, y: anytype, z: anytype) ";
     const body =
