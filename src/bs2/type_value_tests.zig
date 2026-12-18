@@ -1217,6 +1217,27 @@ test "undefined float peers keep precision without producing a value" {
     try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { var n: u32 = 1; _ = &n; const x: f32 = undefined; const y = @min(x, n); return @sizeOf(@TypeOf(y)); }", "start"));
 }
 
+test "void guards follow re-exported namespaces through edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const api = @import("api.zig");
+        \\export fn start() u8 {
+        \\    if (api.Mode == void) return 11;
+        \\    if (void != api.Mode) return 42;
+        \\    return 0;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = "pub const Mode = @import(\"leaf.zig\").Mode;" },
+        .{ .path = "leaf.zig", .bytes = "pub const Mode = struct { pub const active = 42; };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[2].bytes = "pub const Mode = void;";
+    try tests.checkFiles(&s, &files, "start", 11);
+}
+
 test "type comparisons follow imported aliases through edits" {
     var s = Session.init(gpa);
     defer s.deinit();

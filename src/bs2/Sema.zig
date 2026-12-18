@@ -31018,6 +31018,14 @@ fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, dept
         return .{ .scalar = try s.optionalCompare(op, value) };
     }
     if (op == .eq or op == .neq) {
+        // A namespace is a type distinct from void, even without runtime fields.
+        if (bin.lhs == .void_type or bin.rhs == .void_type) {
+            const other = if (bin.lhs == .void_type) bin.rhs else bin.lhs;
+            if (try s.selectedImport(other)) |value| {
+                if (value != .namespace_ref) return error.TypeMismatch;
+                return .{ .scalar = .{ .known = op == .neq } };
+            }
+        }
         if (try s.tryImport(bin.lhs, bin.rhs)) |equal| return .{ .scalar = .{ .known = equal == (op == .eq) } };
     }
     const left = try s.comparisonOperand(bin.lhs, bin.rhs, depth + 1);
