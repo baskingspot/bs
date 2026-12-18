@@ -9,6 +9,44 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "field result evaluates the fallible input once even when the payload is unused" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = extern struct { n: u8 };
+        \\fn read(count: *u8, ok: bool) anyerror!u8 {
+        \\    count.* += 1;
+        \\    if (!ok) return error.Bad;
+        \\    return 3;
+        \\}
+        \\fn run(ok: bool) u8 {
+        \\    var count: u8 = 0;
+        \\    const r = R{ .n = read(&count, ok) catch undefined };
+        \\    if (!ok) return count;
+        \\    return count * 10 + r.n;
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(true) != 13) return 99;
+        \\    return run(false);
+        \\}
+    , "start", 1);
+}
+
+test "field result ignores undefined on catch success" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = extern struct { n: isize };
+        \\fn run() u8 {
+        \\    var x: anyerror!isize = 1;
+        \\    _ = &x;
+        \\    const r = R{ .n = x catch undefined };
+        \\    return @intFromBool(r.n == 1);
+        \\}
+        \\export fn start() u8 { return run() + comptime run(); }
+    , "start", 2);
+}
+
 test "a returned error set call compares by name in both operand orders" {
     var s = Session.init(gpa);
     defer s.deinit();

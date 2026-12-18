@@ -40595,12 +40595,12 @@ fn switchRange(s: *Sema, key: Typed, range: switch_cases.Range) !ir.Ref {
 
 fn armOperand(s: *Sema, ref: Inst.Ref) Inst.Ref {
     const p = &s.file.program;
-    // AstGen pushes the enclosing call, assignment or folded return location
+    // AstGen pushes the enclosing call, initializer, assignment or folded return location
     // into each arm. The consumer checks the type of the joined value.
     if (ref.toIndex()) |i| if (p.tag(i) == .as_node and !s.locals.contains(ref)) {
         const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
         if (cast.dest_type.toIndex()) |dest| switch (p.tag(dest)) {
-            .call, .field_call, .elem_type, .array_init_elem_type => return cast.operand,
+            .call, .field_call, .elem_type, .array_init_elem_type, .struct_init_field_type => return cast.operand,
             .ret_type => if (s.folded_return != null) return cast.operand,
             else => {},
         };
@@ -40873,6 +40873,10 @@ fn joinValues(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: Inst.Ref, else
     var buf: [2]Ast.Node.Index = undefined;
     var then_ref = then_value;
     var else_ref = else_value;
+    // A result-location cast on undefined supplies no value to read. Keep
+    // the defined arm's cast so it still gets the destination width.
+    if (s.armOperand(then_ref) == .undef) then_ref = .undef;
+    if (s.armOperand(else_ref) == .undef) else_ref = .undef;
     // Lower the typed peer first so a literal can take its optional type.
     if (then_ref == .undef or then_ref == .null_value or ((then_ref == .bool_true or then_ref == .bool_false) and else_ref.toIndex() != null) or
         (s.optionalPeer(else_ref) and !s.optionalPeer(then_ref)))
