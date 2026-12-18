@@ -4150,7 +4150,37 @@ test "mutable slice calls write into the caller's array across edits" {
     });
 }
 
-test "generic slices require matching integer elements and runtime storage" {
+test "generic slices distinguish boolean and floating elements across edits" {
+    const source =
+        \\fn same(comptime T: type, a: []const T, b: []const T) bool {
+        \\    if (a.len != b.len) return false;
+        \\    for (a, b) |x, y| if (x != y) return false;
+        \\    return true;
+        \\}
+        \\fn change(comptime T: type, xs: []T, value: T) []const T {
+        \\    xs[1] = value;
+        \\    return xs[1..];
+        \\}
+        \\fn update(xs: []f32) bool {
+        \\    const tail = change(f32, xs, 4.0);
+        \\    xs[1] += 0.5;
+        \\    return same(f32, tail, &[_]f32{4.5});
+        \\}
+        \\export fn start() u8 {
+        \\    var xs = [_]f32{ 2.5, -1.25 };
+        \\    if (!update(&xs) or xs[0] != 2.5 or xs[1] != 4.5) return 0;
+        \\    var flags = [_]bool{ true, false };
+        \\    const view = change(bool, &flags, true);
+        \\    if (!flags[1] or !same(f64, &[_]f64{-0.0}, &[_]f64{0.0})) return 0;
+        \\    return @intFromBool(same(bool, view, &[_]bool{
+    ;
+    try checkRevisions(&.{
+        .{ source ++ "false})); }", 0, 7, 0 },
+        .{ source ++ "true})); }", 1, 7, 6 },
+    });
+}
+
+test "generic slices require matching elements and runtime storage" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
     const gpa = heap.allocator();
@@ -4162,6 +4192,13 @@ test "generic slices require matching integer elements and runtime storage" {
     defer gpa.free(image);
     try testing.expectError(error.UnsupportedSignature, session.compile(size ++ "export fn start() usize { return size(u5, \"abc\"); }", "start"));
     try testing.expectError(error.TypeMismatch, session.compile(size ++ "export fn start() usize { return size(i8, \"abc\"); }", "start"));
+    try testing.expectError(error.TypeMismatch, session.compile(size ++ "export fn start() usize { return size(bool, \"abc\"); }", "start"));
+    try testing.expectError(error.TypeMismatch, session.compile(size ++ "export fn start() usize { return size(f32, &[_]u32{1}); }", "start"));
+    try testing.expectError(error.UnsupportedBody, session.begin(
+        \\fn view(comptime T: type, xs: []T) []T { return xs; }
+        \\fn leak() []f32 { var xs = [_]f32{1.5}; return view(f32, &xs); }
+        \\export fn start() usize { return leak().len; }
+    , "start"));
     try testing.expectError(error.TypeMismatch, session.begin("fn size(comptime T: type, xs: []T) usize { return xs.len; }\n" ++ call, "start"));
     try testing.expectError(error.UnsupportedSignature, session.compile("fn size(comptime T: type, comptime xs: []const T) usize { return xs.len; }\n" ++ call, "start"));
     try testing.expectError(error.UnsupportedSignature, session.compile("fn size(comptime T: type, xs: []const T) @TypeOf(xs) { return xs[0]; }\n" ++ call, "start"));

@@ -509,7 +509,7 @@ const Local = union(enum) {
     descriptor: Descriptor,
     cursor: *Cursor,
     optional_slot: OptionalSlot,
-    payload_ptr: OptionalSlot,
+    scalar_ptr: struct { ptr: ir.Ref, ty: Program.Scalar },
     integer_slot: struct { ptr: ir.Ref, ty: Int },
     slice_ptr: Many,
     boolean: ir.Ref,
@@ -8062,12 +8062,12 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         .elem_ptr_node => return switch (try s.checkedElement(s.elementTarget(ref).?, depth, .borrow)) {
             .integer => |ptr| .{ .pointer = ptr },
             .slice => |slot| .{ .descriptor = slot },
-            .boolean, .record => error.TypeMismatch,
+            .scalar, .record => error.TypeMismatch,
         },
         .deref => blk: {
             const operand = p.data(i).un_node.operand;
             if (s.referencedInteger(operand)) |value| return .{ .integer = value };
-            if (s.pointerLocal(operand)) |v| if (v == .payload_ptr) return s.loadScalar(v.payload_ptr.ptr, v.payload_ptr.ty.scalar());
+            if (s.pointerLocal(operand)) |v| if (v == .scalar_ptr) return s.loadScalar(v.scalar_ptr.ptr, v.scalar_ptr.ty);
             if (s.pointerAt(operand) != null) break :blk false;
             const base = try s.derefBase(operand, depth + 1) orelse return error.TypeMismatch;
             if (base == .empty_tuple_ptr) return .{ .tuple = .{ .values = &.{}, .fields = &.{} } };
@@ -8112,6 +8112,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     .signature = local.function_slot.signature,
                     .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = local.function_slot.ptr, .offset = 0 } } }),
                 } };
+                if (local == .scalar_ptr) return s.loadScalar(local.scalar_ptr.ptr, local.scalar_ptr.ty);
                 if (local == .single_slot) {
                     var value = local.single_slot.*;
                     if (value.ty.is_c) value.present = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = value.ptr, .offset = 8 } } });
@@ -9556,7 +9557,7 @@ const OptionalSlot = struct {
     }
 
     fn address(slot: OptionalSlot) Local {
-        if (slot.ty != .integer) return .{ .payload_ptr = slot };
+        if (slot.ty != .integer) return .{ .scalar_ptr = .{ .ptr = slot.ptr, .ty = slot.ty.scalar() } };
         return .{ .pointer = .{ .ptr = slot.ptr, .ty = slot.ty.integer, .writable = true, .local_storage = true } };
     }
 };
@@ -9854,7 +9855,7 @@ fn pointerAt(s: *const Sema, ref: Inst.Ref) ?Pointer {
 
 const ElementAddress = union(enum) {
     integer: Pointer,
-    boolean: struct { ptr: ir.Ref, writable: bool },
+    scalar: struct { ptr: ir.Ref, ty: Program.Scalar, writable: bool },
     slice: Descriptor,
     record: struct { ptr: ir.Ref, ty: *const Program.Record },
 };
@@ -9872,7 +9873,7 @@ fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !Elem
         const ptr = try s.fieldPtr(t.ptr, t.offsets[index]);
         return switch (scalar) {
             .integer => |ty| .{ .integer = .{ .ptr = ptr, .ty = ty, .writable = true, .local_storage = true } },
-            .boolean => .{ .boolean = .{ .ptr = ptr, .writable = true } },
+            .boolean => .{ .scalar = .{ .ptr = ptr, .ty = scalar, .writable = true } },
             else => error.UnsupportedExpression,
         };
     }
@@ -9910,7 +9911,8 @@ fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !Elem
             .table = seq.descriptorTable(),
         } };
     }
-    if (seq.elem == .scalar and seq.elem.scalar == .boolean) return .{ .boolean = .{ .ptr = try s.elementPtr(seq, index), .writable = writableElement(seq, target.lhs) } };
+    if (seq.elem == .scalar and (seq.elem.scalar == .boolean or seq.elem.scalar == .float))
+        return .{ .scalar = .{ .ptr = try s.elementPtr(seq, index), .ty = seq.elem.scalar, .writable = writableElement(seq, target.lhs) } };
     return .{ .integer = try s.integerElement(seq, target.lhs, index, use) };
 }
 
@@ -12860,7 +12862,7 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
     }
     if (target == .pointer) {
         if (!target.pointer.writable) return error.TypeMismatch;
-        try s.storeElement(store, target.pointer);
+        try s.storeElement(store, target);
         return true;
     }
     if (target != .sequence or (p.tag(lhs) == .field_ptr and !target.sequence.array)) return false;
@@ -13518,8 +13520,8 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         const slot = dest.optional_slot;
         return s.storeOptional(slot.ptr, 0, try s.optionalValue(slot.ty, store.rhs, 0));
     };
-    if (s.pointerLocal(store.lhs)) |dest| if (dest == .payload_ptr) {
-        return s.storeScalar(dest.payload_ptr.ptr, 0, dest.payload_ptr.ty.scalar(), store.rhs, 0);
+    if (s.pointerLocal(store.lhs)) |dest| if (dest == .scalar_ptr) {
+        return s.storeScalar(dest.scalar_ptr.ptr, 0, dest.scalar_ptr.ty, store.rhs, 0);
     };
     if (store.lhs.toIndex()) |i| if (p.tag(i) == .optional_payload_safe_ptr and !s.locals.contains(store.lhs)) {
         const dest = s.locals.get(p.data(i).un_node.operand) orelse return error.UnsupportedBody;
@@ -13608,14 +13610,15 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             if (src.borrows_local) return error.UnsupportedBody;
             return s.copyRecordFields(addr.record.ptr, src);
         }
-        if (addr == .boolean) {
-            if (!addr.boolean.writable) return error.UnsupportedBody;
-            if (store.rhs == .undef) return s.poisonElement(addr.boolean.ptr, .{ .scalar = .boolean });
-            return s.storeScalar(addr.boolean.ptr, 0, .boolean, store.rhs, 0);
+        if (addr == .scalar) {
+            const dest = addr.scalar;
+            if (!dest.writable) return error.UnsupportedBody;
+            if (store.rhs == .undef) return s.poisonElement(dest.ptr, .{ .scalar = dest.ty });
+            return s.storeElement(store, .{ .scalar_ptr = .{ .ptr = dest.ptr, .ty = dest.ty } });
         }
         if (!addr.integer.writable) return error.UnsupportedBody;
         if (store.rhs == .undef) return s.poisonElement(addr.integer.ptr, .{ .scalar = .{ .integer = addr.integer.ty } });
-        return s.storeElement(store, addr.integer);
+        return s.storeElement(store, .{ .pointer = addr.integer });
     }
     if (s.pointerLocal(store.lhs)) |local| if (local == .descriptor) {
         _ = try s.storeDescriptor(local.descriptor, 0, store.rhs, 0);
@@ -13626,12 +13629,13 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
     try s.storeScalar(ptr.ptr, 0, .{ .integer = ptr.ty }, store.rhs, 0);
 }
 
-fn storeElement(s: *Sema, store: Inst.Bin, ptr: Pointer) !void {
+fn storeElement(s: *Sema, store: Inst.Bin, dest: Local) !void {
     // A compound assignment must not evaluate the call or subscript twice.
     const base = s.pointerBase(store.lhs);
-    try s.locals.put(s.arena, base, .{ .pointer = ptr });
+    try s.locals.put(s.arena, base, dest);
     defer _ = s.locals.remove(base);
-    try s.storeScalar(ptr.ptr, 0, .{ .integer = ptr.ty }, store.rhs, 0);
+    if (dest == .scalar_ptr) return s.storeScalar(dest.scalar_ptr.ptr, 0, dest.scalar_ptr.ty, store.rhs, 0);
+    try s.storeScalar(dest.pointer.ptr, 0, .{ .integer = dest.pointer.ty }, store.rhs, 0);
 }
 
 fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
@@ -17759,7 +17763,11 @@ fn resultLocationType(s: *Sema, dest: Inst.Index, array_elem: ?Int) !Program.Sca
         if (cursor.passing.isMany()) return .{ .integer = usize_type };
     };
     if (try s.returnField(ptr)) |field| return if (field.ty == .scalar) field.ty.scalar else error.UnsupportedBody;
-    if (s.pointerLocal(ptr)) |v| if (v == .comptime_element) return .{ .integer = v.comptime_element.lane };
+    if (s.pointerLocal(ptr)) |v| switch (v) {
+        .comptime_element => |elem| return .{ .integer = elem.lane },
+        .scalar_ptr => |addr| return addr.ty,
+        else => {},
+    };
     if (try s.fieldTarget(ptr)) |field| return if (field.ty == .scalar) field.ty.scalar else error.UnsupportedBody;
     if (s.pointerAt(ptr)) |value| return .{ .integer = value.ty };
     if (s.variables.get(ptr)) |value| return value.ty;

@@ -800,6 +800,10 @@ pub const Scalar = union(enum) {
         return ty == .integer and ty.integer == zero_bit;
     }
 
+    fn fromElementRef(ref: Inst.Ref) !Scalar {
+        return if (floatWidth(ref)) |width| .{ .float = width } else fromRef(ref);
+    }
+
     pub fn wideOptional(ty: Scalar) bool {
         return ty == .optional and ty.optional.scalar().storage() == .qword;
     }
@@ -1171,8 +1175,7 @@ pub fn recordType(p: *const Program, i: Inst.Index) !?*const Record {
 
 pub fn element(p: *const Program, ref: Inst.Ref) !Element {
     const ty = try p.typeOperand(ref);
-    if (floatWidth(ty)) |width| return .{ .scalar = .{ .float = width } };
-    const i = ty.toIndex() orelse return .{ .scalar = try Scalar.fromRef(ty) };
+    const i = ty.toIndex() orelse return .{ .scalar = try Scalar.fromElementRef(ty) };
     if (p.tag(i) == .int_type) return error.UnsupportedSignature;
     return .{ .record = try p.recordType(i) orelse return error.UnsupportedSignature };
 }
@@ -1904,7 +1907,7 @@ pub const TypeValue = union(enum) {
 
     pub fn scalar(ty: TypeValue) !Scalar {
         return switch (ty) {
-            .ref => |ref| if (floatWidth(ref)) |width| .{ .float = width } else Scalar.fromRef(ref),
+            .ref => |ref| Scalar.fromElementRef(ref),
             .small => |int| .{ .integer = int },
             .optional => |payload| .{ .optional = payload },
             .pointer, .single_pointer, .array, .array_pointer, .vector, .layout_int, .optional_comptime_int => error.UnsupportedSignature,
@@ -3352,9 +3355,9 @@ pub const Signature = struct {
     }
 
     fn sliceElement(sig: *const Signature, slice: generic.Slice) !Scalar {
-        const elem = if (slice.parameter) |i| sig.instance[i] else return .{ .integer = try intType(slice.elem) };
+        const elem = if (slice.parameter) |i| sig.instance[i] else return Scalar.fromElementRef(slice.elem);
         if (elem != .type_arg or elem.type_arg != .ref) return error.UnsupportedSignature;
-        return .{ .integer = try intType(elem.type_arg.ref) };
+        return elem.type_arg.scalar();
     }
 
     pub fn specializeResult(sig: *Signature, p: *const Program, decl: Decl, spec: generic.Signature, resolver: anytype, context: ?Context) !void {
@@ -3426,7 +3429,7 @@ pub const Signature = struct {
                 .passing = if (spec.result.slice.writable) .mutable_slice else .slice,
             };
             if (spec.result.slice.aligned) |index| {
-                if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
+                if (@TypeOf(resolver) == @TypeOf(null) or slice.elem.scalar != .integer) return error.UnsupportedSignature;
                 const alignment = try resolver.resultAlignment(decl, index, sig.instance);
                 const info = try pointer.Info.init(slice.elem.scalar.integer, p.data(index).ptr_type.size, .{ .is_const = !spec.result.slice.writable, .allow_zero = false, .alignment = alignment });
                 slice.passing = info.passing();
@@ -4318,7 +4321,9 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
             const i = ref.toIndex().?;
             if (p.tag(i) == .decl_val) if (try p.recordType(i)) |record| break :blk .{ .record = record };
             break :blk try resolver.fileRecord(ref, .pointer) orelse return error.UnsupportedSignature;
-        } else if (passing == .read_only or passing == .writable or passing.isMutableSlice() or (decl.linkage == .@"export" and passing.isMany()))
+        } else if (passing.isSlice() and ref.toIndex() == null)
+            try p.element(ref)
+        else if (passing == .read_only or passing == .writable or passing.isMutableSlice() or (decl.linkage == .@"export" and passing.isMany()))
             .{ .scalar = .{ .integer = try intType(ref) } }
         else if (try p.parameterScalar(ref)) |scalar| blk: {
             if (passing != .value or (decl.linkage != .normal and scalar != .float)) return error.UnsupportedSignature;
