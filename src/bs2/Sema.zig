@@ -3799,10 +3799,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             .tuple, .inline_info => continue,
             .inline_union => |info| .{ .reflected_union = info },
             .inline_callback_type => |sig_type| .{ .function_pointer_type = .{ .callback = sig_type } },
-            .inline_error => |arg_error| switch (arg_error.ty) {
-                .set => |nameset| .{ .captured_error = .{ .names = nameset, .ref = arg_error.status } },
-                .fallible => |set| .{ .fallible = .{ .ty = .{ .error_void = set }, .value = arg_error.status } },
-            },
+            .inline_error => |arg_error| .{ .captured_error = .{ .names = arg_error.names, .ref = arg_error.status } },
             .inline_struct => |fields| .{ .struct_type = fields },
             .inline_enum => |ty| .{ .enum_type = ty },
             .inline_mask => |mask| .{ .bool_vector = mask },
@@ -11219,7 +11216,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (value == .packed_words) return s.reverseWords(value.packed_words, op);
             return .{ .integer = try s.reverseBits(try s.integerOperand(arg, value), op) };
         },
-        .@"try" => return s.nestedTry(i, depth),
+        .@"try", .try_ptr => return s.nestedTry(i, depth),
         .reify_int => {
             const bin = p.storeOperands(i);
             const sign = try s.infer(try Program.generic.castTarget(p.zir, bin.lhs), depth + 1, null);
@@ -14095,7 +14092,20 @@ fn inferVariable(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref) !?Variable {
         return null;
     };
     if (try s.bindInferredAggregate(dest, rhs)) return null;
-    var value = try s.bindingValue(rhs, 0);
+    var captured: ErrorNames = .empty;
+    var value = try s.inferredCall(rhs, 0, &captured) orelse try s.bindingValue(rhs, 0);
+    if (value == .fallible) {
+        const call = value.fallible;
+        if (call.ty != .error_scalar or call.result_ptr != null or call.payload_enum != null) return error.UnsupportedExpression;
+        const slot = try s.arena.create(ErrorLocal);
+        slot.* = .{ .ty = call.ty, .codes = captured };
+        if (p.addresses.contains(dest)) {
+            const ty = call.ty.error_scalar.payload;
+            slot.payload_ptr = try s.stackScalar(ty, try s.unpackPayload(call.value, ty.storage()), ty.layout().alignment);
+        }
+        try s.variables.put(s.arena, dest, .{ .ty = .{ .integer = usize_type }, .error_type = slot, .ref = call.value });
+        return null;
+    }
     if (value == .slice_address) {
         try s.locals.put(s.arena, dest, value);
         return null;
@@ -15252,7 +15262,7 @@ fn pointerValue(s: *Sema, ref: Inst.Ref, depth: u32, allow_zero: bool) anyerror!
         return .{ .ptr = try s.dataAddress(binding), .ty = ty.integer, .writable = !global.read_only, .field_alignment = global.alignment, .local_storage = false };
     };
     if (ref.toIndex()) |i| if (switch (s.file.program.tag(i)) {
-        .decl_val, .field_ptr_load, .elem_ptr_load, .optional_payload_safe, .optional_payload_unsafe, .field_ptr, .load, .deref, .as_node, .call, .field_call, .builtin_call, .extended => true,
+        .decl_val, .field_ptr_load, .elem_ptr_load, .optional_payload_safe, .optional_payload_unsafe, .field_ptr, .load, .deref, .as_node, .call, .field_call, .builtin_call, .extended, .try_ptr => true,
         else => false,
     }) {
         const address = try s.infer(ref, depth + 1, null);
@@ -21923,6 +21933,62 @@ fn nestedTry(s: *Sema, inst: Inst.Index, depth: u32) !Local {
     return s.locals.get(inst.toRef()).?;
 }
 
+// Join packed unions before testing the status. A bare error has no
+// payload type, so either arm can supply it, even in a nested conditional.
+const TryJoin = struct {
+    result: Program.Result,
+    node: Ast.Node.Index,
+    payload: ?Program.Scalar = null,
+    infallible: bool = true,
+
+    fn word(j: *TryJoin, s: *Sema, ref: Inst.Ref, depth: u32) anyerror!ir.Ref {
+        if (depth >= 64) return error.ExpressionTooDeep;
+        const p = &s.file.program;
+        const i = ref.toIndex() orelse return error.TypeMismatch;
+        if (!s.locals.contains(ref) and p.tag(i) == .block) {
+            const cond = try p.conditional(i);
+            const split = try s.valueBranch(i, cond, depth);
+            try split.bindSuccess(s);
+            if (split.edge == .known) return j.word(s, try p.result(if (split.edge.known) cond.yes else cond.no), depth + 1);
+            s.runtime_depth += 1;
+            defer s.runtime_depth -= 1;
+            const yes = try s.endArm(try j.word(s, try p.result(cond.yes), depth + 1));
+            try s.beginElse(split.edge.runtime);
+            const no = try s.endArm(try j.word(s, try p.result(cond.no), depth + 1));
+            return s.merge(split.edge.runtime, yes, no, .qword);
+        }
+        if (p.tag(i) == .error_value) {
+            j.infallible = false;
+            const name = p.data(i).str_tok.get(p.zir);
+            const code = try s.checkedStatus(name, j.result, p.tree.nodeToSpan(j.node));
+            return s.coerce(.{ .literal = code }, usize_type);
+        }
+        const call = if (error_flow.isCall(p.tag(i)) and !s.locals.contains(ref))
+            try s.tryCallResult(i, depth, j.result)
+        else
+            try s.forwardLocal(try s.savedUnion(i), i, j.result);
+        const ty: Program.Scalar = switch (call.ty) {
+            .error_void => .void_value,
+            .error_scalar => |u| u.payload,
+            else => return error.TypeMismatch,
+        };
+        if (call.result_ptr != null or call.payload_enum != null) return error.UnsupportedExpression;
+        if (j.payload) |prev| if (!std.meta.eql(prev, ty)) return error.TypeMismatch;
+        j.payload = ty;
+        if (j.infallible) j.infallible = s.emptyCatch(call);
+        try s.checkPropagation(j.result, call, j.node);
+        const width = call.ty.storage();
+        const mapped = if (s.error_names != null) call.value else try s.translateErrors(call.ty, call.value, width, .{ .dest = j.result.errors() });
+        return s.coerce(.typed(width.integer(), mapped), usize_type);
+    }
+};
+
+fn tryCallResult(s: *Sema, operand: Inst.Index, depth: u32, result: Program.Result) !Emitted {
+    const returned = try s.callResult(operand, depth, .{ .names = s.error_names, .dest = result.errors() });
+    if (returned != .emitted) return error.TypeMismatch;
+    return returned.emitted;
+}
+
 // A null result denotes an isolated comptime block: report the failing
 // instruction instead of propagating its status out of the surrounding fn.
 // True means a known failure closed this path; no payload exists there.
@@ -21965,6 +22031,14 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, result: ?Program.R
                 break :blk try s.forwardLocal(try s.savedUnion(decoded.operand), decoded.operand, result.?);
             },
             .expression => {
+                if (p.tag(decoded.operand) == .block) {
+                    var join: TryJoin = .{ .result = result.?, .node = node };
+                    const word = try join.word(s, decoded.operand.toRef(), depth);
+                    const payload = join.payload orelse return error.TypeMismatch;
+                    const set: ?Program.ErrorSet = if (join.infallible) .{ .members = &.{}, .owners = &.{} } else result.?.errors();
+                    if (payload == .void_value) break :blk .{ .ty = .{ .error_void = set }, .value = try s.intCast(.typed(usize_type, word), byte, false) };
+                    break :blk .{ .ty = try .errorScalar(payload, set), .value = word };
+                }
                 const local = try s.infer(decoded.operand.toRef(), depth, null);
                 if (local != .fallible) return error.TypeMismatch;
                 // Open optional unions can only pack successes: convertUnion
@@ -21972,11 +22046,8 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, result: ?Program.R
                 if (local.fallible.ty.errors() == null) break :blk local.fallible;
                 break :blk try s.forwardLocal(local.fallible, decoded.operand, result.?);
             },
-            .call => {},
+            .call => break :blk try s.tryCallResult(decoded.operand, depth, result.?),
         }
-        const returned = try s.callResult(decoded.operand, depth, .{ .names = s.error_names, .dest = result.?.errors() });
-        if (returned != .emitted) return error.TypeMismatch;
-        break :blk returned.emitted;
     };
     if (defers.len != s.deferred.items.len) return error.UnsupportedBody;
     if (!call.ty.fallible()) return error.TypeMismatch;
@@ -21986,7 +22057,7 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, result: ?Program.R
         .discard => {},
     }
     const raw = try s.errorStatus(call);
-    var edge = try s.failureEdge(call.ty, raw);
+    var edge: Edge = if (result != null and !result.?.fallible() and s.emptyCatch(call)) .{ .known = false } else try s.failureEdge(call.ty, raw);
     // Keep a typed success path for the enclosing expression even when an inline call always fails.
     if (use == .nested and edge == .known and edge.known) edge = try s.runtimeCompare(.neq, raw, try s.coerce(.{ .literal = 0 }, byte), byte);
     if (edge == .runtime or edge.known) {
@@ -22021,9 +22092,9 @@ fn errorStatus(s: *Sema, call: Emitted) !ir.Ref {
     return s.intCast(Operand.typed(ir.Width.qword.integer(), call.value), byte, false);
 }
 
-fn payloadPointer(call: Emitted, writable: bool) !Local {
+fn payloadPointer(call: Emitted, storage: Inst.Tag) !Local {
     if (call.ty != .error_scalar or call.ty.error_scalar.payload != .integer or call.payload_enum != null) return error.UnsupportedExpression;
-    return .{ .pointer = .{ .ty = call.ty.error_scalar.payload.integer, .ptr = call.result_ptr orelse return error.UnsupportedExpression, .writable = writable, .local_storage = true } };
+    return .{ .pointer = .{ .ty = call.ty.error_scalar.payload.integer, .ptr = call.result_ptr orelse return error.UnsupportedExpression, .writable = error_flow.mutableStorage(storage), .local_storage = true } };
 }
 
 fn bindPayload(s: *Sema, ref: Inst.Ref, call: Emitted) !void {
@@ -22051,6 +22122,13 @@ fn bindPayload(s: *Sema, ref: Inst.Ref, call: Emitted) !void {
     if (call.ty == .error_wide) return s.bindConst(ref, try s.loadWide(call.result_ptr.?, call.ty.error_wide.payload));
     const ty = call.ty.error_scalar.payload;
     if (ty.wideOptional()) return s.bindConst(ref, try s.loadOptional(call.result_ptr.?, 0, ty.optional));
+    const p = &s.file.program;
+    if (ref.toIndex()) |inst| if (p.tag(inst) == .try_ptr and ty == .integer and call.payload_enum == null) {
+        const operand = p.zir.extraData(Inst.Try, p.data(inst).pl_node.payload_index).data.operand;
+        if (call.result_ptr != null) return s.bindConst(ref, try payloadPointer(call, p.tag(operand.toIndex().?)));
+        const bits = try s.unpackPayload(call.value, ty.storage());
+        return s.bindConst(ref, .{ .pointer = try s.stackInteger(.{ .ty = ty.integer, .ref = bits }, false) });
+    };
     const value: Local = if (call.result_ptr) |ptr|
         try s.loadScalar(ptr, ty)
     else
@@ -22104,7 +22182,8 @@ fn savedUnion(s: *Sema, i: Inst.Index) !Emitted {
         const slot = variable.error_type orelse return error.TypeMismatch;
         if (!slot.ty.fallible()) return error.TypeMismatch;
         const raw = variable.ref orelse return error.Uninitialized;
-        const value = if (s.file.program.tag(i) == .load or s.file.program.tag(i) == .alloc_mut) try s.runtimeValue(raw) else raw;
+        const tag = s.file.program.tag(i);
+        const value = if (tag == .load or error_flow.mutableStorage(tag)) try s.runtimeValue(raw) else raw;
         return .{ .ty = slot.ty, .value = value, .result_ptr = slot.payload_ptr, .payload_enum = variable.enum_type };
     }
     const local = s.locals.get(i.toRef()) orelse return error.UnsupportedExpression;
@@ -22314,10 +22393,14 @@ fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.
             payload = cast.operand;
             body = body[0 .. body.len - 1];
         }
-        if (success.operand_is_ref and body.len == 2 and (p.tag(body[0]) == .deref or p.tag(body[0]) == .ref_deref) and payload == body[0].toRef()) {
-            payload = p.data(body[0]).un_node.operand;
-        } else if (body.len != 1) return error.UnsupportedBody;
-        if (payload != ref) return error.UnsupportedBody;
+        // A value binding evaluates the whole success expression in its
+        // arm. The other paths below forward just the original payload.
+        if (use != .binding or success.operand_is_ref) {
+            if (success.operand_is_ref and body.len == 2 and (p.tag(body[0]) == .deref or p.tag(body[0]) == .ref_deref) and payload == body[0].toRef()) {
+                payload = p.data(body[0]).un_node.operand;
+            } else if (body.len != 1) return error.UnsupportedBody;
+            if (payload != ref) return error.UnsupportedBody;
+        }
         const i = sw.main_operand.toIndex() orelse return error.UnsupportedBody;
         const call, const codes = if (p.tree.nodeTag(lhs) == .identifier)
             try s.savedWithErrorNames(i)
@@ -22360,7 +22443,7 @@ fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.
         }
         if (use == .statement or use == .discard) return false;
         if (address) {
-            try s.bindConst(ref, try payloadPointer(call, p.tag(i) == .alloc_mut));
+            try s.bindConst(ref, try payloadPointer(call, p.tag(i)));
             return false;
         }
         try s.bindPayload(ref, call);
@@ -22431,7 +22514,7 @@ pub fn returnGuard(s: *const Sema, ref: Inst.Ref) ?Inst.Index {
 fn guardPayload(s: *Sema, block: Inst.Index, result: Program.Result, depth: u32) !bool {
     const p = &s.file.program;
     const cond = try p.conditional(block);
-    const split = try s.valueBranch(block, cond.condition, cond.yes, depth);
+    const split = try s.valueBranch(block, cond, depth);
     if (try s.guardReturn(split.edge, cond.no, result, false)) return true;
     try split.bindSuccess(s);
     var payload = try p.result(cond.yes);
@@ -22466,9 +22549,14 @@ fn guardReturn(s: *Sema, edge: Edge, failure: []const Inst.Index, result: Progra
     return false;
 }
 
-fn valueBranch(s: *Sema, block: Inst.Index, condition: Inst.Ref, yes: []const Inst.Index, depth: u32) !ValueBranch {
+fn valueBranch(s: *Sema, block: Inst.Index, branch_data: iteration.Branch, depth: u32) !ValueBranch {
     const p = &s.file.program;
-    const unwrap = try error_flow.catchOperand(p.tree, p.zir, s.baseline, condition, yes) orelse return .{ .edge = try s.conditionBranch(block, condition, depth) };
+    const condition = branch_data.condition;
+    if (p.tree.fullIf(p.data(block).pl_node.src_node.toAbsolute(s.baseline))) |b| if (b.error_token != null) {
+        var cond = branch_data;
+        return s.errorBranch(b, &cond, depth);
+    };
+    const unwrap = try error_flow.catchOperand(p.tree, p.zir, s.baseline, condition, branch_data.yes) orelse return .{ .edge = try s.conditionBranch(block, condition, depth) };
     if (unwrap.capture) return error.UnsupportedExpression;
     if (unwrap.stored and p.tag(unwrap.operand) == .field_ptr and !s.locals.contains(unwrap.operand.toRef())) {
         const value = try s.localAt(unwrap.operand.toRef(), depth + 1) orelse return error.UnsupportedExpression;
@@ -24017,44 +24105,57 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
     }
     if (p.tag(block) != .block) return unsupported;
     var cond = try p.conditional(block);
-    const split: ValueBranch = if (branch_ast.error_token) |token| blk: {
+    const split: ValueBranch = if (branch_ast.error_token != null) blk: {
         if (result == null) return unsupported;
-        const test_inst = cond.condition.toIndex() orelse return unsupported;
-        if (p.tag(test_inst) != .is_non_err) return unsupported;
-        const ref = p.data(test_inst).un_node.operand;
-        const call_inst = ref.toIndex() orelse return unsupported;
-        const payload = cond.yes[0];
-        const check_void = p.tag(payload) == .ensure_err_union_payload_void;
-        if ((!check_void and p.tag(payload) != .err_union_payload_unsafe) or p.data(payload).un_node.operand != ref) return unsupported;
-        cond.yes = try p.afterCapture(cond.yes);
-        const capture = !std.mem.eql(u8, p.tree.tokenSlice(token), "_");
-        var identity: ?ir.Ref = null;
-        const call, const codes = if (s.locals.contains(ref) or s.unionVariable(call_inst) != null) saved: {
-            if (s.locals.get(ref)) |value| if (value == .identity_union) {
-                identity = value.identity_union.identity;
-                break :saved .{ value.identity_union.call, null };
-            };
-            if (capture) break :saved try s.savedWithErrorNames(call_inst);
-            break :saved .{ try s.savedUnion(call_inst), null };
-        } else direct: {
-            if (!error_flow.callSyntax(p.tree, branch_ast.ast.cond_expr) or !error_flow.isCall(p.tag(call_inst))) return unsupported;
-            if (capture) break :direct try s.callWithErrorNames(call_inst, depth);
-            break :direct .{ try s.emitCall(call_inst, depth + 1), null };
-        };
-        if (!call.ty.fallible() or (check_void and call.ty.hasErrorPayload())) return error.TypeMismatch;
-        const status = try s.errorStatus(call);
-        if (capture) {
-            if (p.tag(cond.no[0]) == .save_err_ret_index) cond.no = cond.no[1..];
-            if (cond.no.len == 0 or p.tag(cond.no[0]) != .err_union_code or p.data(cond.no[0]).un_node.operand != ref) return unsupported;
-            const failure: Local = if (identity) |addr| .{ .error_identity = addr } else .{ .captured_error = .{ .names = codes.?, .ref = status } };
-            try s.locals.put(s.arena, cond.no[0].toRef(), failure);
-            cond.no = try p.afterCapture(cond.no);
-        }
-        if (call.ty == .error_never) break :blk .{ .edge = .{ .known = false } };
-        const empty = if (codes) |set| set.count() == 0 else s.emptyCatch(call);
-        const success: Edge = if (empty) .{ .known = true } else try s.compare(.eq, status, try s.coerce(.{ .literal = 0 }, byte), byte);
-        break :blk .{ .edge = success, .payload = if (check_void) null else .{ .ref = payload.toRef(), .call = call } };
+        break :blk try s.errorBranch(branch_ast, &cond, depth);
     } else .{ .edge = try s.conditionBranch(block, cond.condition, 0) };
+    return s.statementBranches(block, branch_ast, cond, split, result, depth);
+}
+
+fn errorBranch(s: *Sema, branch_ast: Ast.full.If, cond: *iteration.Branch, depth: u32) !ValueBranch {
+    const p = &s.file.program;
+    const token = branch_ast.error_token.?;
+    const unsupported = error.UnsupportedBody;
+    const test_inst = cond.condition.toIndex() orelse return unsupported;
+    if (p.tag(test_inst) != .is_non_err) return unsupported;
+    const ref = p.data(test_inst).un_node.operand;
+    const call_inst = ref.toIndex() orelse return unsupported;
+    const payload = cond.yes[0];
+    const check_void = p.tag(payload) == .ensure_err_union_payload_void;
+    if ((!check_void and p.tag(payload) != .err_union_payload_unsafe) or p.data(payload).un_node.operand != ref) return unsupported;
+    cond.yes = try p.afterCapture(cond.yes);
+    const capture = !std.mem.eql(u8, p.tree.tokenSlice(token), "_");
+    var identity: ?ir.Ref = null;
+    const call, const codes = if (s.locals.contains(ref) or s.unionVariable(call_inst) != null) saved: {
+        if (s.locals.get(ref)) |value| if (value == .identity_union) {
+            identity = value.identity_union.identity;
+            break :saved .{ value.identity_union.call, null };
+        };
+        if (capture) break :saved try s.savedWithErrorNames(call_inst);
+        break :saved .{ try s.savedUnion(call_inst), null };
+    } else direct: {
+        if (!error_flow.callSyntax(p.tree, branch_ast.ast.cond_expr) or !error_flow.isCall(p.tag(call_inst))) return unsupported;
+        if (capture) break :direct try s.callWithErrorNames(call_inst, depth);
+        break :direct .{ try s.emitCall(call_inst, depth + 1), null };
+    };
+    if (!call.ty.fallible() or (check_void and call.ty.hasErrorPayload())) return error.TypeMismatch;
+    const status = try s.errorStatus(call);
+    if (capture) {
+        if (p.tag(cond.no[0]) == .save_err_ret_index) cond.no = cond.no[1..];
+        if (cond.no.len == 0 or p.tag(cond.no[0]) != .err_union_code or p.data(cond.no[0]).un_node.operand != ref) return unsupported;
+        const failure: Local = if (identity) |addr| .{ .error_identity = addr } else .{ .captured_error = .{ .names = codes.?, .ref = status } };
+        try s.locals.put(s.arena, cond.no[0].toRef(), failure);
+        cond.no = try p.afterCapture(cond.no);
+    }
+    if (call.ty == .error_never) return .{ .edge = .{ .known = false } };
+    const empty = if (codes) |set| set.count() == 0 else s.emptyCatch(call);
+    const success: Edge = if (empty) .{ .known = true } else try s.compare(.eq, status, try s.coerce(.{ .literal = 0 }, byte), byte);
+    return .{ .edge = success, .payload = if (check_void) null else .{ .ref = payload.toRef(), .call = call } };
+}
+
+fn statementBranches(s: *Sema, block: Inst.Index, branch_ast: Ast.full.If, cond: iteration.Branch, split: ValueBranch, result: ?Program.Result, depth: u32) !bool {
+    const p = &s.file.program;
+    const unsupported = if (result != null and result.? == .error_void) error.UnsupportedTest else error.UnsupportedBody;
     const edge = split.edge;
     if (edge == .runtime and s.folded_return != null) return error.RuntimeArgument;
     if (edge == .known) {
@@ -24451,6 +24552,7 @@ fn captureIdentity(s: *Sema, capture: CapturedError) !ir.Ref {
 fn decodeErrorWord(s: *Sema, ty: Program.Result, word: ir.Ref) !Local {
     if (ty == .bare_error and ty.bare_error == null) return .{ .error_identity = word };
     if (ty == .error_scalar) return .{ .fallible = .{ .ty = ty, .value = word } };
+    if (ty == .error_void) return .{ .fallible = .{ .ty = ty, .value = try s.intCast(.typed(usize_type, word), byte, false) } };
     if (ty == .optional_error and ty.optional_error == null) return .{ .optional_identity = word };
     const codes = try ty.errors().?.fieldCodes(s.arena);
     const status = try s.intCast(.typed(usize_type, word), byte, false);
@@ -24675,12 +24777,16 @@ fn returnNamedError(s: *Sema, name: []const u8, result: Program.Result, span: As
         return s.endReturn(try s.packPayload(try s.coerce(.{ .literal = try set.status(name) }, byte)));
     }
     if (result == .optional_error) return s.endReturn(try s.optionalErrorWord(result.optional_error, .{ .error_literal = .{ .name = name } }));
+    const status = try s.checkedStatus(name, result, span);
+    try s.endExit(try s.coerce(.{ .literal = status }, result.storage().integer()), s.error_defers orelse s.exit_defers);
+}
+
+fn checkedStatus(s: *Sema, name: []const u8, result: Program.Result, span: Ast.Span) !u8 {
     if (!result.fallible()) return error.TypeMismatch;
     if (result.errors()) |set| {
-        if (!set.contains(name)) return s.missingError(span, name);
+        if (!set.contains(name)) try s.missingError(span, name);
     }
-    const status = try s.returnStatus(name, result);
-    try s.endExit(try s.coerce(.{ .literal = status }, result.storage().integer()), s.error_defers orelse s.exit_defers);
+    return s.returnStatus(name, result);
 }
 
 fn returnStatus(s: *Sema, name: []const u8, result: Program.Result) !u8 {
@@ -25069,7 +25175,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 p.tree.nodeData(node).node_and_node[1]
             else
                 node;
-            const split = try s.valueBranch(i, cond.condition, cond.yes, depth);
+            const split = try s.valueBranch(i, cond, depth);
             try split.bindSuccess(s);
             switch (split.edge) {
                 .known => |yes| return s.conditionalReturnArm(i, if (yes) cond.yes else cond.no, result, if (yes) yes_node else no_node, depth + 1),
@@ -26507,23 +26613,28 @@ fn aggregateLoadType(s: *Sema, local: Local) !?Program.TypeValue {
     return null;
 }
 
+// Inference needs the call's exits. Restore spelling ranks before the
+// packed word escapes the capture, except in a type-only query.
+fn inferredCall(s: *Sema, arg: Inst.Ref, depth: u32, codes: *ErrorNames) !?Local {
+    const i = arg.toIndex() orelse return null;
+    if (!error_flow.isCall(s.file.program.tag(i)) or s.locals.contains(arg)) return null;
+    var value = try s.contextualCall(i, depth, .{ .names = codes });
+    if (value != .fallible or codes.open) return value;
+    const call = &value.fallible;
+    const set = call.ty.errors() orelse Program.ErrorSet{ .members = codes.names.keys(), .owners = &.{} };
+    switch (call.ty) {
+        .error_void => call.ty.error_void = set,
+        .error_scalar => |*r| r.errors = set,
+        else => return error.UnsupportedSignature,
+    }
+    if (s.query_depth == 0) call.value = try s.convertCodes(.{ .names = codes, .ref = try s.errorStatus(call.*) }, call.value, set, null, .implicit);
+    return value;
+}
+
 fn queryOperand(s: *Sema, arg: Inst.Ref) !Local {
     const p = &s.file.program;
-    // Capture inferred exits while analyzing the call. Only the type escapes
-    // the query, so its temporary status codes need no ABI translation.
-    if (arg.toIndex()) |i| if (error_flow.isCall(p.tag(i)) and !s.locals.contains(arg)) {
-        var codes: ErrorNames = .empty;
-        var value = try s.contextualCall(i, 0, .{ .names = &codes });
-        if (value == .fallible and value.fallible.ty.errors() == null and !codes.open) {
-            const set: Program.ErrorSet = .{ .members = codes.names.keys(), .owners = &.{} };
-            switch (value.fallible.ty) {
-                .error_void => value.fallible.ty.error_void = set,
-                .error_scalar => |*r| r.errors = set,
-                else => return error.UnsupportedSignature,
-            }
-        }
-        return value;
-    };
+    var codes: ErrorNames = .empty;
+    if (try s.inferredCall(arg, 0, &codes)) |value| return value;
     if (arg.toIndex()) |i| if (p.tag(i) == .decl_val) {
         if (try s.nominalLocal(arg)) |ty| return ty;
     };
@@ -30037,7 +30148,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     if (try s.inferredCallback(arg)) |key| break :blk .{ .function = key };
                 }
                 const start = s.values.items.len;
-                const value = if (op.value) |v| v.* else try s.inferArgument(i, arg, depth + 1);
+                var captured: ErrorNames = .empty;
+                const direct = if (!param.is_comptime and op.value == null) try s.inferredCall(arg, depth + 1, &captured) else null;
+                const value = if (op.value) |v| v.* else direct orelse try s.inferArgument(i, arg, depth + 1);
                 if (value == .float_literal) break :blk .{ .float_literal = @bitCast(value.float_literal) };
                 if (!param.is_comptime) if (value.extendedType()) |ty| {
                     op.inferred = .{ .wide = try s.extendedOperand(ty, value) };
@@ -30071,25 +30184,22 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 }
                 if (value == .fallible) {
                     const call = value.fallible;
-                    if (call.ty == .error_void) break :blk .{ .inline_error = .{
-                        .status = if (ordinary) try s.runtimeValue(call.value) else call.value,
-                        .ty = .{ .fallible = call.ty.error_void orelse return error.UnsupportedSignature },
-                    } };
-                    if (call.ty != .error_scalar or call.ty.errors() == null or call.result_ptr != null) return error.UnsupportedSignature;
+                    if ((call.ty != .error_scalar and call.ty != .error_void) or call.result_ptr != null) return error.UnsupportedSignature;
                     // The packed word alone does not identify the error set on replay.
                     inline_only = true;
                     const ty = try s.arena.create(Program.Result);
                     ty.* = call.ty;
+                    if (ty.errors() == null) return error.UnsupportedSignature;
                     sig.error_params.set(index);
                     sig.aggregate_info[index] = .{ .error_type = ty };
-                    op.inferred = .{ .word = call.value };
+                    op.inferred = .{ .word = try s.coerce(.typed(ty.storage().integer(), call.value), usize_type) };
                     break :blk .fixed;
                 }
                 if (value == .captured_error) {
                     const capture = value.captured_error;
                     break :blk .{ .inline_error = .{
                         .status = if (ordinary) try s.runtimeValue(capture.ref) else capture.ref,
-                        .ty = .{ .set = capture.names },
+                        .names = capture.names,
                     } };
                 }
                 if (value == .enum_value) {
@@ -34681,7 +34791,7 @@ const ArmContext = union(enum) {
                 s.locals.getPtr(c.block).?.* = old;
             };
             if (sw.non_err_case.?.operand_is_ref) {
-                try s.locals.put(s.arena, c.block, try payloadPointer(c.call.*, p.tag(sw.main_operand.toIndex().?) == .alloc_mut));
+                try s.locals.put(s.arena, c.block, try payloadPointer(c.call.*, p.tag(sw.main_operand.toIndex().?)));
             } else try s.bindPayload(c.block, c.call.*);
             return s.infer(ref, depth, null);
         }
@@ -35166,14 +35276,14 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
         const stored = operand.toIndex() orelse return error.UnsupportedExpression;
         // A mutable slot supplies an actual payload address. The ref AstGen
         // inserts for a field receiver still needs the ordinary value branch.
-        if (p.tag(stored) == .alloc_mut) {
+        if (error_flow.mutableStorage(p.tag(stored))) {
             if (p.tag(cond.yes[0]) != .err_union_payload_unsafe_ptr or p.data(cond.yes[0]).un_node.operand != operand or try p.result(cond.yes) != cond.yes[0].toRef()) return error.UnsupportedExpression;
             const call = try s.savedUnion(stored);
             try s.trapOnError(call);
-            return payloadPointer(call, true);
+            return payloadPointer(call, p.tag(stored));
         }
     };
-    const value_branch = try s.valueBranch(i, cond.condition, cond.yes, depth);
+    const value_branch = try s.valueBranch(i, cond, depth);
     const edge = value_branch.edge;
     const flow = value_flow.plan(if (edge == .known) edge.known else null, @backingInt(i), valueTarget(p, cond.yes), valueTarget(p, cond.no));
     switch (flow.result()) {

@@ -9,6 +9,81 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "fallible branch values select a void success or an error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn f(b: bool) anyerror!void { if (b) return error.Bad; }
+        \\fn choose(b: bool) u8 { const x = if (f(b)) 1 else |_| @as(u8, 7); return x; }
+        \\export fn start() u8 { return choose(false) * 10 + choose(true); }
+    , "start", 17);
+}
+
+test "fallible switch joins transformed payload and recovery values" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn f(b: bool) anyerror!u8 { if (b) return error.Bad; return 8; }
+        \\fn choose(b: bool) u8 {
+        \\    const x = if (f(b)) |v| v + 1 else |e| switch (e) {
+        \\        error.Other, error.Bad => 3, error.Last => @as(u8, 2), else => unreachable,
+        \\    };
+        \\    return x;
+        \\}
+        \\export fn start() u8 { return choose(false) * 10 + choose(true); }
+    , "start", 93);
+}
+
+test "fallible try in a plain function needs an empty set" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const caller = "export fn start() u32 { return try f(); }";
+    try tests.checkSource(&s, caller ++ "fn f() error{}!u32 { return 123; }", "start", 123);
+    try tests.checkSource(&s, caller ++ "fn f() !u32 { return 456; }", "start", 456);
+    try testing.expectError(error.TypeMismatch, s.begin(caller ++ "fn f() !u32 { return error.Bad; }", "start"));
+}
+
+test "fallible try through a conditional propagates the selected error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn f() !u16 { return 123; }
+        \\fn choose(b: bool) !u32 { return try if (b) f() else error.Bad; }
+        \\export fn start() u32 { return (choose(true) catch 1) + (choose(false) catch 7); }
+    , "start", 130);
+}
+
+test "fallible try pointers borrow the slot only after success" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(ok: bool) !u32 { if (ok) return 11; return error.Bad; }
+        \\fn probe(ok: bool) !u32 {
+        \\    var result = get(ok);
+        \\    const ptr: *u32 = &(try result);
+        \\    const other: *const u32 = &(try get(true));
+        \\    ptr.* += other.*;
+        \\    return result catch unreachable;
+        \\}
+        \\export fn start() u32 { return (probe(true) catch 1) + (probe(false) catch 7); }
+    , "start", 29);
+}
+
+test "fallible try through nested void calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn fail() !void { return error.Bad; }
+        \\fn other() !void { return error.Other; }
+        \\fn ok() !void {}
+        \\fn choose(n: u8) !void { try if (n == 1) other() else if (n == 2) ok() else fail(); }
+        \\fn probe(result: anytype) u8 {
+        \\    if (result) return 7 else |e| return if (e == error.Bad) 3 else 1;
+        \\}
+        \\export fn start() u8 { return probe(choose(1)) * 100 + probe(choose(2)) * 10 + probe(choose(3)); }
+    , "start", 173);
+}
+
 test "catch skips only proven empty errors and follows inferred body edits" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -4248,7 +4323,7 @@ test "private payloads reject unsupported signatures and dropped results" {
         try testing.expectError(error.TypeMismatch, compile(&s, helper ++ "test { " ++ stmt ++ " }"));
     }
     try testing.expectError(error.TypeMismatch, compile(&s, helper ++ "fn bad() !i8 { return get(); } test { _ = try bad(); }"));
-    try testing.expectError(error.TypeMismatch, compile(&s, helper ++ "fn bad() u8 { return try get(); } test { _ = bad(); }"));
+    try testing.expectError(error.TypeMismatch, compile(&s, "fn get() error{Bad}!u8 { return 1; } fn bad() u8 { return try get(); } test { _ = bad(); }"));
     try testing.expectError(error.UnsupportedBody, compile(&s, helper ++ "test { const x: u16 = try get(); _ = x; }"));
 }
 

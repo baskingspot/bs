@@ -483,13 +483,17 @@ pub const TryCall = struct {
     defers: []const Inst.Index,
 };
 
+pub fn mutableStorage(tag: Inst.Tag) bool {
+    return tag == .alloc_mut or tag == .resolve_inferred_alloc;
+}
+
 // Field receivers request a reference. AstGen wraps the error union in
 // a ref, but the call or saved value still owns the result storage.
 fn unionOperand(zir: Zir, ref: Inst.Ref, by_ref: bool) ?Inst.Index {
     const i = ref.toIndex() orelse return null;
     if (!by_ref) return i;
     const inst = zir.instructions.get(@backingInt(i));
-    if (inst.tag == .alloc_mut or inst.tag == .field_ptr) return i;
+    if (mutableStorage(inst.tag) or inst.tag == .field_ptr) return i;
     if (inst.tag != .ref) return null;
     return inst.data.un_tok.operand.toIndex();
 }
@@ -506,6 +510,7 @@ pub fn tryOperand(tree: Ast, zir: Zir, node: Ast.Node.Index, i: Inst.Index) erro
     const lhs = tree.nodeData(node).node;
     const source: @FieldType(TryCall, "source") = switch (tree.nodeTag(lhs)) {
         .identifier => .stored,
+        .@"if", .if_simple => if (tags[@backingInt(call)] == .block) .expression else return error.UnsupportedBody,
         .unwrap_optional => if (tags[@backingInt(call)] == .optional_payload_safe) .expression else return error.UnsupportedBody,
         .builtin_call_two, .builtin_call_two_comma => switch (tags[@backingInt(call)]) {
             .decl_literal, .as_node => .expression,
