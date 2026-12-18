@@ -29,6 +29,33 @@ test "constant subscripts diagnose impossible bounds, including a known empty ar
     try run(&s, prefix ++ "a[3..].len + a[0..0].len + a[1]; }", .{ .exited = 11 });
 }
 
+test "a guarded store evaluates its index and value only on the taken edge" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\var trace: u16 = 0;
+        \\fn index(i: usize) usize { trace = trace * 10 + 1; return i; }
+        \\fn delta() u8 { trace = trace * 10 + 2; return 9; }
+        \\export fn update(n: usize) u32 {
+        \\    trace = 0;
+        \\    var a = [_]u8{ 3, 7, 251 };
+        \\    if (n < a.len) a[index(n)] +%= delta();
+        \\    if (n == a.len) trace += 3;
+        \\    return (@as(u32, trace) << 24) | (@as(u32, a[0]) << 16) | (@as(u32, a[1]) << 8) | a[2];
+        \\}
+    ));
+    var frames: [2]ir.Frame = undefined;
+    var scratch: [96]u64 = undefined;
+    var cells: [32]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "update", &mem);
+    const expected = [_]u32{ 0x0c0c07fb, 0x0c0310fb, 0x0c030704, 0x030307fb, 0x000307fb };
+    for (expected, 0..) |word, n| {
+        try testing.expectEqual(word, try graph.execute(&.{n}, &frames, &scratch, .{ .blocks = 16 }, &mem));
+    }
+}
+
 test "checked fixed views read bytes before and after an aliased write" {
     const source =
         \\fn read(xs: []u8, n: usize, i: usize, x: u8) u64 {

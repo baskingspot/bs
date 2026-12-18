@@ -255,13 +255,20 @@ pub fn build(b: *std.Build) void {
         _ = inputs.add("lib.zig", "pub fn leaf() u8 { return 40; }");
         const root = inputs.add("app.zig",
             \\const lib = @import("lib.zig");
-            \\const linux = @import("std").os.linux;
-            \\export fn main() u8 {
+            \\const std = @import("std");
+            \\const linux = std.os.linux;
+            \\pub fn main(init: std.process.Init.Minimal) u8 {
+            \\    const argv = init.args.vector;
+            \\    if (argv.len != 2) return 3;
+            \\    const needle = argv[1][0];
             \\    var data: [3]u8 = undefined;
             \\    while (true) {
             \\        const n = linux.read(linux.STDIN_FILENO, &data, data.len);
             \\        if (n == 0) return lib.leaf() + 2;
             \\        if (n > data.len) return 1;
+            \\        for (0..n) |i| {
+            \\            if (data[i] == needle) data[i] = std.ascii.toUpper(data[i]);
+            \\        }
             \\        if (linux.write(linux.STDOUT_FILENO, &data, n) != n) return 2;
             \\    }
             \\}
@@ -269,8 +276,9 @@ pub fn build(b: *std.Build) void {
         const smoke = b.addRunArtifact(driver_exe);
         smoke.addArgs(&.{ "run", "--zig-lib-dir", zig_lib_dir });
         smoke.addFileArg(root);
-        smoke.setStdIn(.{ .bytes = "a\x00b\n" });
-        smoke.expectStdOutEqual("a\x00b\n");
+        smoke.addArgs(&.{ "--", "b" });
+        smoke.setStdIn(.{ .bytes = "b\x00ab\n" });
+        smoke.expectStdOutEqual("B\x00aB\n");
         smoke.expectExitCode(42);
         bs2_step.dependOn(&smoke.step);
 

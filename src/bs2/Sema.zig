@@ -2950,13 +2950,11 @@ fn snapshotArray(s: *Sema, dst: ir.Ref, src: Sequence, len: usize) !void {
     }
 }
 
-fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
+fn assignMemory(s: *Sema, store: Inst.Bin) !void {
     if (try s.globalAddress(store.lhs)) |addr| {
-        if (conditional != null) return error.UnsupportedBody;
         return s.storeScalar(addr.ptr, 0, addr.ty, store.rhs, 0);
     }
     if (s.elementTarget(store.lhs) != null) {
-        if (conditional != null) return error.UnsupportedBody;
         // Compound assignments load from this same address. Evaluating the
         // subscript again could repeat a call or choose a different cell.
         const ptr = try s.pointerValue(store.lhs, 0);
@@ -2965,20 +2963,26 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
         defer _ = s.locals.remove(store.lhs);
         return s.storeScalar(ptr.ptr, 0, .{ .integer = ptr.ty }, store.rhs, 0);
     }
-    if (s.pointerAt(store.lhs)) |ptr| {
-        if (!ptr.writable) return error.TypeMismatch;
-        try s.storeScalar(ptr.ptr, 0, .{ .integer = ptr.ty }, store.rhs, 0);
+    const ptr = s.pointerAt(store.lhs) orelse return error.UnsupportedBody;
+    if (!ptr.writable) return error.TypeMismatch;
+    try s.storeScalar(ptr.ptr, 0, .{ .integer = ptr.ty }, store.rhs, 0);
+}
+
+fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
+    const current = s.variables.getPtr(store.lhs) orelse {
+        try s.assignMemory(store);
         if (conditional) |cond| {
-            // A join requires a value. Both paths keep the same address.
-            const yes = try s.endArm(ptr.ptr);
+            // Only the guard dominates both arms. Computing the address on
+            // the skipped edge could call a function or trip a bounds check.
+            const operand = s.blocks.items[cond.split].exit.branch.lhs;
+            const yes = try s.endArm(operand);
             try s.beginElse(cond.split);
-            if (cond.fallback) |rhs| try s.storeScalar(ptr.ptr, 0, .{ .integer = ptr.ty }, rhs, 0);
-            const no = try s.endArm(ptr.ptr);
-            _ = try s.merge(cond.split, yes, no, .qword);
+            if (cond.fallback) |rhs| try s.assignMemory(.{ .lhs = store.lhs, .rhs = rhs });
+            const no = try s.endArm(operand);
+            _ = try s.merge(cond.split, yes, no, s.values.items[operand].width);
         }
         return;
-    }
-    const current = s.variables.getPtr(store.lhs) orelse return error.UnsupportedBody;
+    };
     const updated = try s.scalarValue(current.ty, store.rhs, 0);
     if (conditional) |cond| {
         const yes = try s.endArm(updated);
