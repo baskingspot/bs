@@ -722,7 +722,7 @@ test "extern declarations enforce the supported C signature before linking" {
     var s = Session.init(gpa);
     defer s.deinit();
     const caller = "export fn main() u8 { return f(); }";
-    inline for (.{ "(u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8) u8", "(...) u8", "() i128", "(bool) u8", "([]const u8) u8", "() callconv(.naked) u8" }) |sig| {
+    inline for (.{ "(u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8) u8", "(...) u8", "() i128", "(*bool) u8", "([]const u8) u8", "() callconv(.naked) u8" }) |sig| {
         try testing.expectError(error.UnsupportedSignature, s.begin("extern fn f" ++ sig ++ ";" ++ caller, "main"));
     }
     try testing.expectError(error.ArgumentCount, s.begin("extern fn f(u32) u8;" ++ caller, "main"));
@@ -760,6 +760,36 @@ test "extern bool results decode as a boolean byte" {
     defer std.posix.munmap(page);
     const run: *const fn (u64) callconv(.c) u64 = @ptrCast(page.ptr);
     for (inputs, 0..) |x, bit| try testing.expectEqual(1 - bit, run(x));
+}
+
+test "extern bool arguments share integer registers and stack slots" {
+    if (!native) return error.SkipZigTest;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\const Flag = bool;
+        \\extern fn probe(bool, u64, bool, u64, u64, Flag, bool, u64) u32;
+        \\export fn wrap(x: u64) u32 {
+        \\    return probe(x == 0, 12, true, 34, 56, false, x != 0, 78);
+        \\}
+    ));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    // Check the entire boolean byte without assuming anything about padding.
+    const Probe = struct {
+        fn check(a: u8, b: u64, c: u8, d: u64, e: u64, f: u8, g: u8, h: u64) callconv(.c) u32 {
+            if (b != 12 or c != 1 or d != 34 or e != 56 or f != 0 or h != 78) return 0;
+            if (a == 1 and g == 0) return 1;
+            return if (a == 0 and g == 1) 2 else 0;
+        }
+    };
+    const page = try x86.testWrapper((try job.run()).code, @intFromPtr(&Probe.check));
+    defer std.posix.munmap(page);
+    const run: *const fn (u64) callconv(.c) u32 = @ptrCast(page.ptr);
+    try testing.expectEqual(1, run(0));
+    try testing.expectEqual(2, run(256));
 }
 
 test "C calls extend narrow values in registers, stack slots and exported results" {

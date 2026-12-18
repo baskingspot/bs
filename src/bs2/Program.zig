@@ -1829,7 +1829,6 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, resolv
             break :blk .{ .scalar = .{ .integer = try resolver.resolve(index, ref) } };
         };
         if (decl.linkage == .@"export" and elem == .record) return error.UnsupportedSignature;
-        if (external and elem == .scalar and elem.scalar == .boolean) return error.UnsupportedSignature;
         if (decl.linkage != .normal and elem == .scalar and elem.scalar == .float) sig.floats.args.set(index);
         sig.passing[index] = passing;
         sig.aggregate_info[index] = .{ .record = if (elem == .record) elem.record else null };
