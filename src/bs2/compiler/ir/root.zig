@@ -247,7 +247,8 @@ pub const Op = enum {
 pub const Ref = u32;
 /// Scalar slots after lowering (a private slice consumes two).
 pub const max_arguments = 16;
-pub const max_loop_values = 16;
+pub const max_join_values = 16;
+pub const max_loop_values = max_join_values;
 
 /// A definition's index in Function.values is its Ref. All uses point back.
 pub const Value = struct {
@@ -320,7 +321,13 @@ pub const LoopTransfer = struct {
 
 /// Definitions run from the previous end (or zero) up to but excluding end.
 pub const Block = struct {
-    const Transfer = struct { target: Ref, value: Ref, sign_extend: bool = false };
+    const Transfer = struct {
+        target: Ref,
+        /// A scalar Ref, or the start of len exact-width Refs in arguments.
+        value: Ref,
+        len: u8 = 1,
+        sign_extend: bool = false,
+    };
 
     /// Source line of the exit, relative to the function declaration.
     line: ?u32 = null,
@@ -477,7 +484,7 @@ pub const Function = struct {
     }
 
     fn validatePath(f: Function, first: Ref, last: usize) !void {
-        // Collapse nested diamonds and safety checks. A checked unwrap
+        // Collapse nested diamonds, loops and safety checks. A checked unwrap
         // branches to an immediate trap; only its other edge can continue.
         var arm = last;
         while (arm > first) {
@@ -485,7 +492,16 @@ pub const Function = struct {
                 arm = branch;
                 continue;
             }
-            if (arm < 2 or f.blocks[arm - 1].exit != .trap) return error.InvalidRef;
+            // A loop falls through on its guard's false edge. The final
+            // repeat has already proved the path from header to guard.
+            const prev = f.blocks[arm - 1].exit;
+            if (prev == .repeat) {
+                const loop = f.values[f.start(prev.repeat.target)].kind.loop_param;
+                if (loop.back != arm - 1 or f.blocks[loop.guard].exit.branch.no != arm) return error.InvalidRef;
+                arm = loop.entry;
+                continue;
+            }
+            if (arm < 2 or prev != .trap) return error.InvalidRef;
             const guard = f.blocks[arm - 2].exit;
             if (guard != .branch or guard.branch.yes != arm - 1 or guard.branch.no != arm) return error.InvalidRef;
             arm -= 2;
@@ -493,18 +509,29 @@ pub const Function = struct {
         if (arm != first) return error.InvalidRef;
     }
 
-    fn validateArm(f: Function, chain: Chain, first: Ref, last: Ref, join: usize, width: Width) !void {
+    fn validateArm(f: Function, chain: Chain, first: Ref, last: Ref, join: usize, params: []const Value) !void {
         if (last >= join) return error.InvalidRef;
         const block = f.blocks[last];
         if (block.exit != .jump or block.exit.jump.target != join) return error.InvalidRef;
         try f.validatePath(first, last);
-        const from = try f.widthOf(chain, last, block.end, block.exit.jump.value);
-        if (block.exit.jump.sign_extend and from == width) return error.InvalidWiden;
-        if (!from.integer().canCoerceTo(width.integer())) return error.WidthMismatch;
+        const edge = block.exit.jump;
+        if (edge.len != params.len) return error.InvalidRef;
+        if (edge.len == 1) {
+            const from = try f.widthOf(chain, last, block.end, edge.value);
+            if (edge.sign_extend and from == params[0].width) return error.InvalidWiden;
+            if (!from.integer().canCoerceTo(params[0].width.integer())) return error.WidthMismatch;
+            return;
+        }
+        if (edge.sign_extend) return error.InvalidWiden;
+        if (edge.value > f.arguments.len or edge.len > f.arguments.len - edge.value) return error.InvalidRef;
+        for (f.arguments[edge.value..][0..edge.len], params) |ref, param| {
+            if (try f.widthOf(chain, last, block.end, ref) != param.width) return error.WidthMismatch;
+        }
     }
 
     fn validateValues(f: Function, index: usize, chain: Chain) !void {
         var parameters: u8 = 0;
+        var merged: usize = 0;
         for (f.start(index)..f.blocks[index].end) |i| {
             const v = f.values[i];
             switch (v.kind) {
@@ -538,11 +565,16 @@ pub const Function = struct {
                     if (back != .repeat or back.repeat.target != index or back.repeat.len != entry.enter.len) return error.InvalidRef;
                 },
                 .merge => |m| {
+                    if (i < merged) continue;
                     if (i != f.start(index) or m.branch >= index or m.yes == m.no) return error.InvalidRef;
                     const exit = f.blocks[m.branch].exit;
                     if (exit != .branch) return error.InvalidRef;
-                    try f.validateArm(chain, exit.branch.yes, m.yes, index, v.width);
-                    try f.validateArm(chain, exit.branch.no, m.no, index, v.width);
+                    merged = i + 1;
+                    while (merged < f.blocks[index].end and f.values[merged].kind == .merge) : (merged += 1) {
+                        if (merged - i >= max_join_values or !std.meta.eql(m, f.values[merged].kind.merge)) return error.InvalidRef;
+                    }
+                    try f.validateArm(chain, exit.branch.yes, m.yes, index, f.values[i..merged]);
+                    try f.validateArm(chain, exit.branch.no, m.no, index, f.values[i..merged]);
                 },
                 .call => |call| {
                     if (call.len > max_arguments or call.start > f.arguments.len or call.len > f.arguments.len - call.start) return error.InvalidRef;
@@ -676,7 +708,7 @@ pub const Function = struct {
     fn runUntilCall(f: Function, frame: *Frame, parameters: []const u64, scratch: []u64, budget: *Budget, mem: *memory.Memory, data: []const u64) !?u64 {
         var index = frame.block;
         // Merges and loop parameters always precede the first possible call.
-        var incoming: [max_loop_values]u64 = undefined;
+        var incoming: [max_join_values]u64 = undefined;
         while (true) {
             const block = f.blocks[index];
             const first = frame.next orelse blk: {
@@ -765,9 +797,13 @@ pub const Function = struct {
                     index = if (take) b.yes else b.no;
                 },
                 .jump => |j| {
-                    const n = scratch[j.value];
-                    const to = f.values[f.start(j.target)].width;
-                    incoming[0] = if (j.sign_extend) @as(u64, @bitCast(f.values[j.value].width.signedValue(n))) & to.mask() else n;
+                    if (j.len == 1) {
+                        const n = scratch[j.value];
+                        const to = f.values[f.start(j.target)].width;
+                        incoming[0] = if (j.sign_extend) @as(u64, @bitCast(f.values[j.value].width.signedValue(n))) & to.mask() else n;
+                    } else for (f.arguments[j.value..][0..j.len], 0..) |ref, slot| {
+                        incoming[slot] = scratch[ref];
+                    }
                     index = j.target;
                 },
                 .enter, .repeat => |j| {
@@ -1793,7 +1829,33 @@ test "nested merges carry only the chosen value and skip calls and traps" {
     try testing.expectError(error.InvalidRef, f.validate());
 }
 
-test "a join requires one leading merge and two matching forward jumps in split order" {
+test "each arm supplies every merge with a visible value of the right width" {
+    const merge: Value = .{ .width = .byte, .kind = .{ .merge = .{ .branch = 0, .yes = 1, .no = 2 } } };
+    var values = [_]Value{
+        .{ .width = .byte, .kind = .{ .constant = 1 } },
+        .{ .width = .word, .kind = .{ .constant = 300 } },
+        .{ .width = .word, .kind = .{ .constant = 400 } },
+        merge,
+        .{ .width = .word, .kind = merge.kind },
+    };
+    var blocks = [_]Block{ branches(1, 0, .eq, 0, 1, 2), jumps(2, 3, 0), jumps(3, 3, 2), returns(5, 4) };
+    for (blocks[1..3]) |*block| block.exit.jump.len = 2;
+    var args = [_]Ref{ 0, 1, 0, 2 };
+    const f: Function = .{ .values = &values, .blocks = &blocks, .arguments = &args, .result = .word };
+    try f.validate();
+    args[3] = 1; // Only the other arm defines this value.
+    try testing.expectError(error.InvalidRef, f.validate());
+    args[3] = 0;
+    try testing.expectError(error.WidthMismatch, f.validate());
+    args[3] = 2;
+    blocks[2].exit.jump.value = 3;
+    try testing.expectError(error.InvalidRef, f.validate());
+    blocks[2].exit.jump.value = 2;
+    values[4].kind.merge.no = 1;
+    try testing.expectError(error.InvalidRef, f.validate());
+}
+
+test "a scalar join requires one leading merge and two matching forward jumps in split order" {
     const constant: Value = .{ .width = .byte, .kind = .{ .constant = 9 } };
     const merge: Value = .{ .width = .byte, .kind = .{ .merge = .{ .branch = 0, .yes = 2, .no = 1 } } };
     var values = [_]Value{ constant, .{ .width = .word, .kind = .{ .constant = 9 } }, merge, constant };

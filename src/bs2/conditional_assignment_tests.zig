@@ -3,6 +3,7 @@ const assert = std.debug.assert;
 const print = std.debug.print;
 const testing = std.testing;
 
+const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
@@ -128,6 +129,108 @@ test "each branch reads only its incoming value" {
             try testing.expectEqual(no.?, try job.input.execute(&.{0}, &.{}, scratch, 3));
         };
     }
+}
+
+test "fallthrough arms read earlier writes and join only outer variables" {
+    const source =
+        \\export fn pick(n: u8) u16 {
+        \\    var a: u8 = n;
+        \\    var b: u16 = 300;
+        \\    if (n != 0) {
+        \\        a +%= 3;
+        \\        b += a;
+        \\        a *%= 7;
+        \\    }
+        \\    if (n < 128) {
+        \\        const saved = a;
+        \\        a ^= 9;
+        \\        b += saved;
+        \\    } else {
+        \\        var saved = b;
+        \\        saved += a;
+        \\        b = saved;
+        \\    }
+        \\    return b * 10 + a;
+        \\}
+    ;
+    var expected: [256]usize = undefined;
+    for (&expected, 0..) |*value, i| {
+        const added = if (i == 0) 0 else (i + 3) % 256;
+        const scaled = (added * 7) % 256;
+        value.* = (300 + added + scaled) * 10 + (if (i < 128) scaled ^ 9 else scaled);
+    }
+    try checkPick(source, &expected, 5);
+}
+
+test "fallthrough loops start from the split and join their final outer values" {
+    const source =
+        \\export fn pick(n: u8) u16 {
+        \\    var a: u8 = n;
+        \\    var b: u16 = 300;
+        \\    if (n < 128) {
+        \\        var i: u8 = 0;
+        \\        while (i < n) : (i += 1) {
+        \\            a += 1;
+        \\            b += a;
+        \\        }
+        \\        b += i;
+        \\    } else for (128..n) |_| {
+        \\        b += a;
+        \\        a -= 1;
+        \\    }
+        \\    return b + a;
+        \\}
+    ;
+    var expected: [256]usize = undefined;
+    for (&expected, 0..) |*value, n| {
+        // Sum n+1 through 2n, plus i and a, or sum 128 through n.
+        value.* = 300 + if (n < 128) n * (3 * n + 1) / 2 + 3 * n else (n - 127) * (n + 128) / 2;
+    }
+    try checkPick(source, &expected, 260);
+}
+
+fn checkPick(source: [:0]const u8, expected: *const [256]usize, fuel: usize) !void {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(source));
+    defer s.cancel();
+    var worker = std.heap.ArenaAllocator.init(testing.allocator);
+    defer worker.deinit();
+    const job = (try s.next(worker.allocator())).?;
+    const scratch = try worker.allocator().alloc(u64, job.input.values.len);
+    const replay = try job.input.prepareReplay();
+    const page = if (tests.native) try mapLeaf(job) else null;
+    defer if (tests.native) std.posix.munmap(page);
+    for (expected, 0..) |value, n| {
+        try testing.expectEqual(value, try replay.execute(&.{n}, &.{}, scratch, fuel));
+        if (tests.native) {
+            const pick: *const fn (u8) callconv(.c) u16 = @ptrCast(page.ptr);
+            try testing.expectEqual(value, pick(@intCast(n)));
+        }
+    }
+}
+
+test "moving a multi-value join does not reorder the generated transfers" {
+    const source =
+        \\fn sum(n: u8) u32 {
+        \\    var a = n;
+        \\    var b: u16 = 11;
+        \\    var c: u32 = 1000;
+        \\    if (n != 0) {
+        \\        a += 1;
+        \\        b += a;
+        \\        c += b;
+        \\    }
+        \\    return c + b + a;
+        \\}
+        \\export fn answer() u32 { return sum(1); }
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "answer", 1028);
+    try tests.checkSource(&s, "const unused = 123;\n" ++ source, "answer", 1028);
+    try testing.expectEqual(2, s.committed.?.reused);
 }
 
 test "a skipped store or zero-trip loop cannot define a local" {

@@ -79,7 +79,10 @@ const Frame = struct {
                         if (index >= register_args) f.slots[i] = 16 + 8 * @as(i32, index - register_args);
                         continue;
                     },
-                    .merge => {}, // Both predecessors supply RAX.
+                    .merge => |m| if (input.blocks[m.yes].exit.jump.len > 1) {
+                        try f.reserve(@intCast(i));
+                        continue;
+                    },
                     .overflow => {}, // The preceding binary supplies flags.
                     .loop_param => |loop| {
                         // A later call in the loop precedes even the guard on re-entry.
@@ -150,7 +153,12 @@ const Frame = struct {
             switch (block.exit) {
                 .trap => {},
                 .ret => |ref| try f.use(ref, false),
-                .jump => |j| try f.use(j.value, false),
+                .jump => |j| if (j.len == 1) {
+                    try f.use(j.value, false);
+                } else {
+                    f.rax = null;
+                    for (input.arguments[j.value..][0..j.len]) |ref| try f.use(ref, false);
+                },
                 .enter, .repeat => |t| {
                     // Parallel copies can load their sources in any order.
                     const refs = input.arguments[t.start..][0..t.len];
@@ -684,7 +692,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
             const slot = e.frame.slots[i];
             switch (v.kind) {
                 .parameter, .constant => continue,
-                .merge => {},
+                .merge => |m| if (input.blocks[m.yes].exit.jump.len > 1) continue,
                 .loop_param => |loop| if (input.blocks[loop.entry].exit.enter.len > 1) continue,
                 .alloc => try e.memory(.{ .lea_rax_rbp = slot + 8 }),
                 .data => {
@@ -878,10 +886,17 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
             .trap => try e.put(.ud2),
             .branch => |b| try e.branch(b, index + 1, patches),
             .jump => |j| {
-                try e.load(j.value);
-                const from = input.values[j.value].width;
-                const to = input.values[input.blocks[j.target - 1].end].width;
-                if (j.sign_extend) try e.signExtend(from) else if (from != to) try e.widen(from);
+                const first = input.blocks[j.target - 1].end;
+                if (j.len == 1) {
+                    try e.load(j.value);
+                    const from = input.values[j.value].width;
+                    const to = input.values[first].width;
+                    if (j.sign_extend) try e.signExtend(from) else if (from != to) try e.widen(from);
+                } else for (input.arguments[j.value..][0..j.len], first..) |ref, dst| {
+                    // Forward joins always have fresh slots, so copies cannot cycle.
+                    try e.load(ref);
+                    try e.store(dst);
+                }
                 patches[index] = try e.jump(j.target, index + 1);
             },
             .enter, .repeat => |t| {

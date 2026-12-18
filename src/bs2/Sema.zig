@@ -61,6 +61,9 @@ const VariableType = union(enum) {
 };
 // Result locations have a type even before a store defines their SSA value.
 const Variable = struct { ty: VariableType, ref: ?ir.Ref };
+// Joins emit transfers in declaration order. Hash bucket order changes
+// when an edit before the function renumbers its ZIR instructions.
+const Variables = std.array_hash_map.Auto(Inst.Ref, Variable);
 const Operand = union(enum) {
     literal: i128,
     value: Typed,
@@ -184,7 +187,7 @@ error_file: ?*const Files.File,
 next_order: u32,
 reads: std.ArrayList(Program.Read),
 locals: std.AutoHashMapUnmanaged(Inst.Ref, Local),
-variables: std.AutoHashMapUnmanaged(Inst.Ref, Variable),
+variables: Variables,
 location: Location,
 reason: ?Reason,
 baseline: Ast.Node.Index,
@@ -1020,9 +1023,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     try s.checkCounter(store orelse return unsupported);
                     store = null;
                 }
-                const pending = s.early_returns.items.len;
-                try s.lowerLoop(stmt, block, result, null);
-                if (pending != s.early_returns.items.len) return error.UnsupportedBody;
+                try s.statementLoop(stmt, block, result);
                 continue;
             }
             if (!iteration.simpleIf(p.tree, stmt, false)) {
@@ -2393,13 +2394,13 @@ fn loadVariable(s: *Sema, ptr: Inst.Ref) !Local {
 
 // Check the source shape too: taking only the final ZIR store would drop
 // any effects of earlier statements in the arm.
-fn singleStore(p: *const Program, node: Ast.Node.Index, body: []const Inst.Index) !Inst.Bin {
+fn singleStore(p: *const Program, node: Ast.Node.Index, body: []const Inst.Index) ?Inst.Bin {
     var buf: [2]Ast.Node.Index = undefined;
     const stmts = p.tree.blockStatements(&buf, node) orelse &.{node};
-    if (stmts.len != 1 or !iteration.assignment(p.tree, stmts[0])) return error.UnsupportedBody;
-    if (body.len < 2 or try p.result(body) != .void_value) return error.UnsupportedBody;
+    if (stmts.len != 1 or !iteration.assignment(p.tree, stmts[0])) return null;
+    if (body.len < 2 or (p.result(body) catch return null) != .void_value) return null;
     const store = body[body.len - 2];
-    if (p.tag(store) != .store_node) return error.UnsupportedBody;
+    if (p.tag(store) != .store_node) return null;
     return p.storeOperands(store);
 }
 
@@ -2496,7 +2497,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
     // Only a definite first store can make an undefined local borrowable.
     if (s.file.program.addresses.contains(store.lhs)) {
         try s.borrowVariable(store.lhs, current.*);
-        _ = s.variables.remove(store.lhs);
+        _ = s.variables.orderedRemove(store.lhs);
     }
 }
 
@@ -2659,6 +2660,12 @@ fn checkType(s: *Sema, ref: Inst.Ref, node: Ast.Node.Index) !void {
     };
     s.report(s.file, p.tree.nodeToSpan(node), .{ .lowering = message });
     return error.TypeMismatch;
+}
+
+fn statementLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.Result) !void {
+    const pending = s.early_returns.items.len;
+    try s.lowerLoop(stmt, block, result, null);
+    if (pending != s.early_returns.items.len) return error.UnsupportedBody;
 }
 
 fn checkCounter(s: *Sema, counter: Inst.Bin) !void {
@@ -3000,6 +3007,61 @@ fn emitBody(s: *Sema, statements: []const Ast.Node.Index, all: []const Inst.Inde
     }
 }
 
+// Lower in source order: each store is visible to the rest of this arm,
+// but the other arm starts with the original bindings and definitions.
+fn assignmentArm(s: *Sema, block: Inst.Index, node: Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) !Variables {
+    const tree = s.file.program.tree;
+    var buf: [2]Ast.Node.Index = undefined;
+    const stmts = tree.blockStatements(&buf, node) orelse &.{node};
+    for (stmts) |stmt| {
+        if (iteration.assignment(tree, stmt) or tree.nodeTag(stmt) == .simple_var_decl) continue;
+        if (tree.fullIf(stmt) == null and tree.fullWhile(stmt) == null and tree.fullFor(stmt) == null) return error.UnsupportedBody;
+    }
+    const incoming = s.variables;
+    s.variables = try incoming.clone(s.arena);
+    defer s.variables = incoming;
+    const locals = s.locals;
+    s.locals = try locals.clone(s.arena);
+    defer s.locals = locals;
+    const pending = s.early_returns.items.len;
+    if (try s.selectedStatements(block, node, body, result, depth) or pending != s.early_returns.items.len) return error.UnsupportedBody;
+    return s.variables;
+}
+
+fn joinAssignments(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, left: Variables, right: Variables) !void {
+    var lhs: [ir.max_join_values]ir.Ref = undefined;
+    var rhs: [ir.max_join_values]ir.Ref = undefined;
+    var count: u8 = 0;
+    // Walk only outer variables. A declaration in either arm goes out of
+    // scope here, and an untouched variable still dominates the join.
+    for (s.variables.keys(), s.variables.values()) |key, *current| {
+        const a = left.get(key) orelse return error.UnsupportedBody;
+        const b = right.get(key) orelse return error.UnsupportedBody;
+        if (a.ref == current.ref and b.ref == current.ref) continue;
+        if (count == lhs.len) return error.UnsupportedBody;
+        lhs[count] = a.ref orelse return error.UnsupportedBody;
+        rhs[count] = b.ref orelse return error.UnsupportedBody;
+        current.ref = try s.merge(split, yes, no, current.ty.storage());
+        count += 1;
+    }
+    if (count == 0) {
+        // Memory stores need control flow but no new scalar definition.
+        const operand = s.blocks.items[split].exit.branch.lhs;
+        _ = try s.merge(split, yes, no, s.values.items[operand].width);
+        return;
+    }
+    for ([_]ir.Ref{ yes, no }, [_][]const ir.Ref{ lhs[0..count], rhs[0..count] }) |arm, refs| {
+        const jump = &s.blocks.items[arm].exit.jump;
+        jump.len = count;
+        if (count == 1) {
+            jump.value = refs[0];
+        } else {
+            jump.value = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
+            try s.arguments.appendSlice(s.arena, refs);
+        }
+    }
+}
+
 // A null result denotes an explicit comptime block, whose wrapper returns
 // the failing instruction rather than a function result.
 fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Program.Result, depth: u32) anyerror!bool {
@@ -3016,11 +3078,25 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
         return s.selectedStatements(block, target, if (edge.known) cond.yes else cond.no, result, depth);
     }
     const fallback_node = branch_ast.ast.else_expr.unwrap();
-    if (fallback_node != null and p.tag(cond.yes[cond.yes.len - 1]) == .@"break") {
-        const yes = try singleStore(p, branch_ast.ast.then_expr, cond.yes);
-        const no = try singleStore(p, fallback_node.?, cond.no);
-        if (yes.lhs != no.lhs) return unsupported;
-        try s.assign(yes, .{ .split = edge.runtime, .fallback = no.rhs });
+    if (p.tag(cond.yes[cond.yes.len - 1]) == .@"break") {
+        if (fallback_node) |fallback| {
+            const yes = singleStore(p, branch_ast.ast.then_expr, cond.yes);
+            const no = singleStore(p, fallback, cond.no);
+            if (yes != null and no != null and yes.?.lhs == no.?.lhs) {
+                try s.assign(yes.?, .{ .split = edge.runtime, .fallback = no.?.rhs });
+                return false;
+            }
+        } else if (cond.no.len != 1 or try p.voidTarget(cond.no[0]) != block) return unsupported;
+        // Explicit comptime blocks can also mutate records shared by the
+        // two scopes. Only runtime locals have independent SSA definitions.
+        const ty = result orelse return unsupported;
+        const operand = s.blocks.items[edge.runtime].exit.branch.lhs;
+        const left = try s.assignmentArm(block, branch_ast.ast.then_expr, cond.yes, ty, depth);
+        const yes = try s.endArm(operand);
+        try s.beginElse(edge.runtime);
+        const right = if (fallback_node) |fallback| try s.assignmentArm(block, fallback, cond.no, ty, depth) else s.variables;
+        const no = try s.endArm(operand);
+        try s.joinAssignments(edge.runtime, yes, no, left, right);
         return false;
     }
     if (result) |ty| {
@@ -3062,11 +3138,23 @@ fn selectedStatements(s: *Sema, block: Inst.Index, target: Ast.Node.Index, body:
     // carrying AstGen's statement flag or an ensure_result_used.
     var args: [1]Ast.Node.Index = undefined;
     const nested = p.tree.fullIf(target) != null;
-    if (nested or p.tree.fullCall(&args, target) != null) {
+    const each = p.tree.fullFor(target) != null;
+    const loop = each or p.tree.fullWhile(target) != null;
+    if (nested or loop or p.tree.fullCall(&args, target) != null) {
         if (try p.breakTarget(last) != block) return error.UnsupportedBody;
         const expr = p.data(last).@"break".operand.toIndex() orelse return error.UnsupportedBody;
         s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(target))).?;
         if (nested) return s.statementIf(expr, target, result, depth + 1);
+        if (loop) {
+            if (p.tag(expr) != .loop) return error.UnsupportedBody;
+            if (each) {
+                // AstGen allocates and initializes the counter before the bounds.
+                if (body.len < 3 or p.tag(body[1]) != .store_node) return error.UnsupportedBody;
+                try s.checkCounter(p.storeOperands(body[1]));
+            }
+            try s.statementLoop(target, expr, result orelse return error.UnsupportedBody);
+            return false;
+        }
         if (p.tag(expr) != .call and p.tag(expr) != .field_call) return error.UnsupportedBody;
         if ((try s.emitCall(expr, 0)).ty != .plain_void) return error.TypeMismatch;
         return false;

@@ -70,6 +70,10 @@ An integer or enum `switch` can yield a boolean. It keeps the type across a join
 
 An `if` used as a local initializer or call argument rejoins the two arms. Each arm jumps with one value, zero-extending it to the common width if needed. The merge names the split and the two actual predecessors, so nested expressions can finish in their own join blocks. Only definitions visible at the split and the merged value are available to the continuation. The validator checks this without allocating.
 
+When both arms of a runtime `if` fall through, assignments read earlier writes in the same arm. Only changed outer variables cross the join, up to 16. Each predecessor supplies the final definitions in merge order, using the incoming value for any variable it left untouched. Multiple values travel at their exact storage widths through the IR argument list and land in fresh stack slots on x86_64. A single value still travels in RAX.
+
+Either arm can run a plain `while` or `for`. The guard's false edge supplies the loop's final values, including the initial values on zero iterations. The other arm starts from the split. Four functions covering braced and unbraced loops, ranges and slices matched Zig 0.17.1 Debug and an independent model on all 256 byte inputs each.
+
 A `while` carries up to 16 values. Each assignment sees earlier writes. The body can end with an unlabelled `break` or `continue`, or guard either with a simple `if`. A `continue` runs the continue expression with the current locals. A `break` reserves one of the 16 slots for a flag that skips the condition on re-entry, so neither the continue expression nor another condition runs. A return guard exits directly.
 
 Nested `while` loops transfer inner writes through the enclosing loop's step even when the outer body makes no assignments of its own. An unlabelled `break` or `continue` affects only the innermost loop.
