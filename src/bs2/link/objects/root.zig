@@ -83,13 +83,14 @@ pub fn resolve(gpa: Allocator, initial: []const atom.Atom, objects: []const Inpu
         try r.define(a.name, .code);
     }
     try r.atoms.appendSlice(r.out, initial);
-    for (objects, 1..) |obj, i| try r.include(.{ .input = obj, .order = .{ .objects = i, .member = 0 } }, null);
+    var work: std.ArrayList([]const u8) = .empty;
+    defer work.deinit(gpa);
+    for (objects, 1..) |obj, i| try r.include(.{ .input = obj, .order = .{ .objects = i, .member = 0 } }, &work);
     for (initial) |a| for (a.calls) |call| {
         if (call.absolute()) return error.UnsupportedRelocation;
         if (call.kind == .call and call.weak_addend == null) try r.demand(call.target);
     };
-    for (r.pending.items) |p| if (!p.weak) try r.demand(p.target.*);
-    try r.extract(entry);
+    try r.extract(entry, &work);
     // Zig's second resolution pass ranks only live members. A dormant
     // strong provider must not hide an incidentally included weak definition.
     for (r.fallbacks.keys(), r.fallbacks.values()) |name, fallback| {
@@ -240,10 +241,12 @@ const Resolver = struct {
         return r.out.print(":text:{d}:{d}", .{ first, section });
     }
 
-    fn include(r: *Resolver, member: Member, work: ?*std.ArrayList([]const u8)) Error!void {
+    fn include(r: *Resolver, member: Member, work: *std.ArrayList([]const u8)) Error!void {
         const input = member.input;
         const start = r.pending.items.len;
         var reader = try elf_object.Reader.init(input.bytes);
+        var discarded: ?std.bit_set.Dynamic = null;
+        defer if (discarded) |*set| set.deinit(r.gpa);
         var sections: Sections = .empty;
         defer sections.deinit(r.gpa);
         for (reader.symbols) |sym| {
@@ -260,8 +263,8 @@ const Resolver = struct {
                     r.needed += 1;
                 }
                 if (slot.value_ptr.* == .code or slot.value_ptr.* == .weak) return error.DuplicateSymbol;
-                if (work) |stack| {
-                    if (slot.value_ptr.* == .provider or !candidate.common) try stack.append(r.gpa, name);
+                if (member.order.member != 0) {
+                    if (slot.value_ptr.* == .provider or !candidate.common) try work.append(r.gpa, name);
                 }
                 continue;
             }
@@ -271,7 +274,7 @@ const Resolver = struct {
                 .offset = sym.value,
                 .weak_order = if (sym.info.bind == .WEAK) member.order else null,
             };
-            if (sym.info.bind == .WEAK and work != null) {
+            if (sym.info.bind == .WEAK and member.order.member != 0) {
                 const candidate = try r.rememberFallback(name, member, false);
                 candidate.included(member);
                 if (candidate.data == null or member.order.before(candidate.data.?.weak_order.?)) candidate.data = d;
@@ -296,7 +299,11 @@ const Resolver = struct {
                     const slot = try r.groups.getOrPut(r.gpa, f.name);
                     if (slot.found_existing) {
                         const old = slot.value_ptr.*;
-                        if (!member.order.before(old.order)) continue;
+                        if (!member.order.before(old.order)) {
+                            if (discarded == null) discarded = try std.bit_set.Dynamic.initEmpty(r.gpa, reader.symbols.len);
+                            for (f.calls.entries) |rel| discarded.?.set(rel.info.sym);
+                            continue;
+                        }
                         for (r.pending.items[old.begin..old.end]) |*p| p.discarded = true;
                         atom_index = old.index;
                     }
@@ -445,19 +452,18 @@ const Resolver = struct {
                 }
             }
         }
-        const stack = work orelse return;
-        const refs = r.pending.items[start..];
-        if (refs.len < 2) {
-            if (refs.len == 1 and !refs[0].weak and reader.symbols[refs[0].symbol].shndx == std.elf.SHN_UNDEF) try stack.append(r.gpa, refs[0].target.*);
-            return;
+        // A global undefined symbol can pull a member without a relocation
+        // (e.g. `.globl f`). Exclude references confined to discarded groups.
+        if (discarded) |*set| for (r.pending.items[start..]) |ref| set.unset(ref.symbol);
+        var i = reader.symbols.len;
+        while (i != 0) {
+            i -= 1;
+            const sym = reader.symbols[i];
+            if (sym.info.bind != .GLOBAL or sym.shndx != std.elf.SHN_UNDEF) continue;
+            if (discarded != null and discarded.?.isSet(i)) continue;
+            if (sym.name >= reader.strings.len or reader.strings[sym.name] == 0) return error.InvalidObject;
+            try work.append(r.gpa, std.mem.sliceTo(reader.strings[sym.name..], 0));
         }
-        // LLD follows references depth first in symbol order, not relocation
-        // order. Push each referenced symbol once, in reverse, without recursion.
-        var used = try std.bit_set.Dynamic.initEmpty(r.gpa, reader.symbols.len);
-        defer used.deinit(r.gpa);
-        for (refs) |ref| if (!ref.weak and reader.symbols[ref.symbol].shndx == std.elf.SHN_UNDEF) used.set(ref.symbol);
-        var it = used.iterator(.{ .direction = .reverse });
-        while (it.next()) |i| try stack.append(r.gpa, std.mem.sliceTo(reader.strings[reader.symbols[i].name..], 0));
     }
 
     fn demand(r: *Resolver, name: []const u8) Error!void {
@@ -473,9 +479,7 @@ const Resolver = struct {
         return sym;
     }
 
-    fn extract(r: *Resolver, entry: []const u8) Error!void {
-        var work: std.ArrayList([]const u8) = .empty;
-        defer work.deinit(r.gpa);
+    fn extract(r: *Resolver, entry: []const u8, work: *std.ArrayList([]const u8)) Error!void {
         var entry_phase = false;
         var exhausted = false;
         while (true) {
@@ -519,7 +523,7 @@ const Resolver = struct {
                 }
                 continue;
             };
-            try r.include(input, &work);
+            try r.include(input, work);
         }
     }
 
@@ -748,7 +752,7 @@ const Ring = struct {
     }
 
     fn check(r: Ring, gpa: Allocator) !void {
-        var caller = fixture('m', 'n', 't');
+        var caller = comptime fixture('m', 'n', 't');
         if (!r.require_t) caller[156] = 0x20;
         var direct: [4]Input = undefined;
         direct[0] = .{ .name = "main.o", .bytes = &caller };
@@ -757,12 +761,14 @@ const Ring = struct {
         var l: usize = 0;
         var storage: [3][std.elf.ARMAG.len + 60 + 520]u8 = undefined;
         inline for (tags, 0..) |tag, i| {
-            var obj = fixture('t', tag, if (i == 2 and r.broken) 'z' else tags[(i + 1) % 3]);
+            const member = comptime fixture('t', tag, tags[(i + 1) % 3]);
+            storage[i] = (std.elf.ARMAG ++ header(names[i] ++ "/") ++ member).*;
+            const obj = storage[i][std.elf.ARMAG.len + 60 ..];
+            if (i == 2 and r.broken) obj[77] = 'z';
             if (r.weak[i]) obj[108] = 0x22;
             if (r.optional[i]) obj[156] = 0x20;
-            storage[i] = (std.elf.ARMAG ++ header(names[i] ++ "/") ++ obj).*;
             if (r.direct[i]) {
-                direct[n] = .{ .name = names[i], .bytes = storage[i][std.elf.ARMAG.len + 60 ..] };
+                direct[n] = .{ .name = names[i], .bytes = obj };
                 n += 1;
             } else {
                 libs[l] = .{ .name = "lib.a", .bytes = &storage[i], .objects_before = n };
@@ -1083,6 +1089,43 @@ fn checkResolution(gpa: Allocator) !void {
 
 test "whole members, backward dependencies, first provider, cycles and allocation failures" {
     try testing.checkAllAllocationFailures(testing.allocator, checkResolution, .{});
+}
+
+test "a symbol-only edge out of an archive cycle pulls the whole provider" {
+    const root = fixture('m', 'n', 'b');
+    const pair = fixture('a', 'b', 'c');
+    var cycle = fixture('f', 'c', 'b');
+    // Replace the first definition with `.globl f` or `.weak f`. Only b
+    // has a relocation. The single remaining function spans all of .text.
+    cycle[110] = 0;
+    cycle[120] = 0;
+    cycle[136] = 0;
+    cycle[144] = 8;
+    for ([_]bool{ false, true }) |weak| for ([_]u8{ 'a', 'x' }) |extra| {
+        cycle[108] = if (weak) 0x20 else 0x10;
+        const provider = fixture(extra, 'f', 'b');
+        const inputs = [_]Input{
+            .{ .name = "pair.o", .bytes = &pair },
+            .{ .name = "cycle.o", .bytes = &cycle },
+            .{ .name = "provider.o", .bytes = &provider },
+        };
+        // The root reaches the b <-> c component. Its only outgoing edge
+        // reaches f exactly when strong, independently of member order.
+        for (0..3) |i| for (1..3) |step| {
+            const lib = try writeArchive(testing.allocator, null, &.{ inputs[i], inputs[(i + step) % 3], inputs[(i + 2 * step) % 3] });
+            defer testing.allocator.free(lib);
+            for (0..2) |position| {
+                const result = resolve(testing.allocator, &.{}, &.{.{ .name = "root.o", .bytes = &root }}, &.{.{ .name = "lib.a", .bytes = lib, .objects_before = position }}, "m");
+                if (!weak and extra == 'a') {
+                    try testing.expectError(error.DuplicateSymbol, result);
+                    continue;
+                }
+                var linked = try result;
+                defer linked.deinit();
+                try testing.expectEqual(if (weak) @as(usize, 5) else 7, linked.atoms.len);
+            }
+        };
+    };
 }
 
 test "a direct reference selects the earlier provider before entry extraction" {
