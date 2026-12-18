@@ -3847,7 +3847,7 @@ pub fn replay(s: *Sema, bindings: []const Dependency, queries: []const Dependenc
         }
         if (old.query == .layout) {
             const layout = old.query.layout;
-            _ = s.importRecord(old.target, old.order, layout.index, layout.scope) catch |err| switch (err) {
+            _ = s.importRecord(old.target, old.order, layout.index, layout.scope, .value) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return false,
             };
@@ -18649,38 +18649,47 @@ fn bindMutableAggregate(s: *Sema, ref: Inst.Ref, initial: Local) !void {
     try s.locals.put(s.arena, ref, value);
 }
 
-fn pointee(s: *Sema, record: *const Program.Record, field: @FieldType(Program.Record.FieldType, "record_pointer")) !*const Program.Record {
-    if (field.local_child) |child| return try s.bodyRecord(child) orelse error.UnsupportedSignature;
-    return s.fieldRecord(record, field.target orelse return record);
-}
-
-fn fieldRecord(s: *Sema, record: *const Program.Record, path: names.Path) !*const Program.Record {
-    const child = try s.importRecord(path, s.next_order, null, .{ .field = try s.observeRecord(record) });
-    s.next_order += 1;
-    return child;
-}
-
 fn fieldValueType(s: *Sema, record: *const Program.Record, ty: Program.Record.FieldType) !Program.Record.FieldType {
     if (ty != .record_slice) return ty;
     const slice = ty.record_slice;
     if (slice.name.len == 0) return error.UnsupportedExpression;
-    const child = try s.fieldRecord(record, .decl(slice.name));
-    return .{ .slice = .{ .elem = .{ .record = child }, .writable = slice.writable } };
+    const child = try s.fieldRecord(record, .decl(slice.name), .value);
+    return .{ .slice = .{ .elem = child, .writable = slice.writable } };
 }
 
-fn importRecord(s: *Sema, target: names.Path, order: u32, previous: ?u32, scope: ImportRead.LayoutScope) !*const Program.Record {
+const RecordUse = enum { value, pointer };
+
+fn pointee(s: *Sema, record: *const Program.Record, field: @FieldType(Program.Record.FieldType, "record_pointer"), use: RecordUse) !Program.Element {
+    if (field.local_child) |child| return .{ .record = try s.bodyRecord(child) orelse return error.UnsupportedSignature };
+    const path = field.target orelse return .{ .record = record };
+    return s.fieldRecord(record, path, use);
+}
+
+fn fieldRecord(s: *Sema, record: *const Program.Record, path: names.Path, use: RecordUse) !Program.Element {
+    return s.importRecord(path, s.next_order, null, .{ .field = try s.observeRecord(record) }, use);
+}
+
+fn importRecord(s: *Sema, target: names.Path, order: u32, previous: ?u32, scope: ImportRead.LayoutScope, use: RecordUse) !Program.Element {
     var reached: std.ArrayList(Files.Namespace) = .empty;
     var origin: Files.Origin = .empty;
     // A projected field's alias belongs to its declaring file, including on replay.
     const owner = if (scope == .field) s.files.by_path.get(s.reads.items[scope.field].fact.record.file).? else s.file;
     const ns = try s.files.bind(.alias, s.arena, owner, target, &reached, &origin) orelse return error.UnsupportedSignature;
     const file = s.files.by_path.values()[ns.file];
-    const record = try file.program.recordType(ns.container) orelse try PointerLayout.valueRecord(s, ns, &reached) orelse return error.UnsupportedSignature;
+    const record = try file.program.recordType(ns.container) orelse try PointerLayout.valueRecord(s, ns, &reached) orelse {
+        // Defaults can prevent a value copy without preventing a borrow.
+        // Use the same declaration identity as a pointer parameter.
+        if (use != .pointer) return error.UnsupportedSignature;
+        try s.visit(reached.items);
+        var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
+        return params.incompleteType(ns);
+    };
     // Resolving nested layouts may have recorded visits of its own. They
     // precede this import and can't be inserted into a replay's old order.
     if (previous != null and s.evaluations.items.len != 0) return error.UnsupportedExpression;
     try s.trackLayout(target, if (previous == null) s.next_order else order, previous, scope, record, reached.items);
-    return record;
+    if (previous == null) s.next_order += 1;
+    return .{ .record = record };
 }
 
 fn trackLayout(s: *Sema, target: names.Path, order: u32, previous: ?u32, scope: ImportRead.LayoutScope, record: *const Program.Record, reached: []const Files.Namespace) !void {
@@ -18702,13 +18711,12 @@ fn tryImportRecord(s: *Sema, ref: Inst.Ref) !?*const Program.Record {
 }
 
 fn recordFromPath(s: *Sema, target: names.Path) !?*const Program.Record {
-    const record = s.importRecord(target, s.next_order, null, .value) catch |err| switch (err) {
+    const record = s.importRecord(target, s.next_order, null, .value, .value) catch |err| switch (err) {
         // A field may instead name a scalar type, such as @typeInfo(V).vector.child.
         error.ExpectedNamespace, error.UnsupportedSignature => return null,
         else => return err,
     };
-    s.next_order += 1;
-    return record;
+    return record.record;
 }
 
 fn localOwner(s: *const Sema) ?Inst.Index {
@@ -21495,12 +21503,12 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
             const elem: Program.Element = if (s.file.program.data(child).extended.opcode == .union_decl)
                 .{ .incomplete = (try s.localUnionDecl(child)).identity() }
             else
-                .{ .record = try s.pointee(record, field) };
+                try s.pointee(record, field, .value);
             const addr = try s.recordAddress(operand, elem, field.writable, false, field.alignment, depth);
             local = addr.local;
             break :blk addr.ptr;
         }
-        const child = try s.pointee(record, field);
+        const child = (try s.pointee(record, field, .value)).record;
         if (!field.optional and field.target == null) if (s.locals.get(operand)) |obj| if (obj == .record and obj.record.borrow == .none) {
             const r = obj.record;
             if (!r.ty.sameType(child) or r.writer != operand) return error.TypeMismatch;
@@ -24989,7 +24997,7 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Ins
             const pointer_field = target.ty.record_pointer;
             if (pointer_field.is_volatile) return error.UnsupportedBody;
             if (!pointer_field.writable or pointer_field.optional or pointer_field.optional_child != null) return error.TypeMismatch;
-            const ty = try s.pointee(target.record orelse return error.UnsupportedBody, pointer_field);
+            const ty = (try s.pointee(target.record orelse return error.UnsupportedBody, pointer_field, .value)).record;
             const f = ty.fields[try ty.fieldIndex(name)];
             if (f.fixed) return error.UnsupportedBody;
             if (f.ty != .scalar and f.ty != .record_pointer) return error.UnsupportedBody;
@@ -38504,8 +38512,10 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
                     .local = record.borrows_local,
                 } };
             }
+            const elem = try s.pointee(record.ty, field, if (field.alignment == null) .pointer else .value);
+            if (elem == .incomplete) break :blk recordBorrow(elem, ptr, field.writable, record.borrows_local);
             break :blk .{ .record = .{
-                .ty = try s.pointee(record.ty, field),
+                .ty = elem.record,
                 .ptr = ptr,
                 .borrow = if (field.writable) .writable else if (record.borrows_local) .read_only else .immutable_data,
                 .field_alignment = field.alignment,

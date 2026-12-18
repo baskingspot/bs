@@ -1631,6 +1631,37 @@ test "a nested address follows the stored pointer and edits the embedded record 
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "a value receiver borrows an imported pointer before projecting its embedded record" {
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Handle = struct { target: *@import("state.zig") };
+        \\const Ops = struct { edit: *const fn (Handle) u64 = edit };
+        \\fn edit(h: Handle) u64 {
+        \\    const target = h.target;
+        \\    const p = &target.inner;
+        \\    p.count = p.count + 3;
+        \\    return p.count;
+        \\}
+        \\export fn start() u8 { const o = Ops{}; _ = o; return 37; }
+        },
+        .{ .path = "state.zig", .bytes = "stamp: u64 = 0, inner: @import(\"inner.zig\")," },
+        .{ .path = "inner.zig", .bytes = "count: u64," },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.beginFiles(&files, "start");
+    const unit = s.state.building.units.get("root.zig:edit").?;
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const handle = try mem.alloc(8, 8);
+    const target = try mem.alloc(16, 8);
+    try mem.store(handle, 8, target);
+    try mem.store(target + 8, 8, 19);
+    var scratch: [64]u64 = undefined;
+    try testing.expectEqual(22, try unit.state.ready.executeMemory(&.{handle}, &.{}, &scratch, 12, &mem, &.{}));
+    try testing.expectEqual(22, try mem.load(target + 8, 8));
+}
+
 test "generic qualified pointers follow the declaring alias and borrow the argument" {
     const caller =
         \\pub const R = struct { n: u8 };
