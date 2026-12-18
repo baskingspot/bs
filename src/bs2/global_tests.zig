@@ -520,6 +520,70 @@ test "local static slice field updates keep both descriptor words" {
     , "start", 100);
 }
 
+test "a static record owns the slice length even when the elements are const" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const List = struct { items: []const u32 };
+        \\var data: [3]u32 = undefined;
+        \\export fn start() u8 {
+        \\    const S = struct { var list: List = .{ .items = &.{} }; };
+        \\    if (S.list.items.len != 0) return 1;
+        \\    S.list.items = data[0..];
+        \\    const saved = S.list.items;
+        \\    S.list.items.len = 1;
+        \\    if (saved.len != 3 or S.list.items.len != 1) return 2;
+        \\    data[0] = 43;
+        \\    return @intCast(S.list.items[0]);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 43);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const List = struct { items: []u32 };
+        \\export fn start() u8 {
+        \\    const S = struct { const list: List = .{ .items = &.{} }; };
+        \\    S.list.items.len = 0;
+        \\    return 0;
+        \\}
+    , "start"));
+}
+
+test "record slice stores share a global array and invalidate on stride and access edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const small = "const Item = struct { n: u8 };";
+    const wide = "const Item = struct { pad: u64, n: u8 };";
+    const mutable = "const View = struct { items: []Item };";
+    const storage = "var data: [3]Item = undefined; var view: View = undefined;";
+    const body =
+        \\fn update() void { view.items[1].n = 37; }
+        \\export fn start() u8 {
+        \\    var alias = View{ .items = data[0..] };
+        \\    alias.items[0].n = 5;
+        \\    view.items = data[0..];
+        \\    view.items.len = 2;
+        \\    update();
+        \\    if (view.items.len != 2 or alias.items.len != 3) return 1;
+        \\    return data[0].n + alias.items[1].n;
+        \\}
+    ;
+    try tests.checkSource(&s, small ++ mutable ++ storage ++ body, "start", 42);
+    try tests.checkSource(&s, "const unrelated = 0;" ++ small ++ mutable ++ storage ++ body, "start", 42);
+    try testing.expectEqual(2, s.committed.?.reused);
+    try tests.checkSource(&s, wide ++ mutable ++ storage ++ body, "start", 42);
+    try testing.expectEqual(0, s.committed.?.reused);
+    const other = "const Other = struct { pad: u64, n: u8 }; const View = struct { items: []Other };";
+    try testing.expectError(error.TypeMismatch, s.begin(wide ++ other ++ storage ++ body, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(wide ++ "const View = struct { items: []const Item };" ++ storage ++ body, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(small ++ mutable ++ storage ++
+        \\export fn start() u8 {
+        \\    var local: [3]Item = undefined;
+        \\    view.items = local[0..];
+        \\    return 0;
+        \\}
+    , "start"));
+}
+
 test "a local static pointer cannot turn a stack borrow into a static result" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

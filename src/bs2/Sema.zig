@@ -16224,7 +16224,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
                 if (member.ty == .vector and p.tag(inst) == .field_ptr) {
                     return .{ .vector_storage = try s.vectorField(obj.record, member, field.lhs, base) };
                 }
-                if (member.ty != .record and member.ty != .packed_record and member.ty != .record_pointer and member.ty != .context and member.ty != .slice and member.ty != .slice_string and member.ty != .many_z and member.ty != .array and member.ty != .vector) return null;
+                if (member.ty != .record and member.ty != .packed_record and member.ty != .record_pointer and member.ty != .context and member.ty != .slice and member.ty != .record_slice and member.ty != .slice_string and member.ty != .many_z and member.ty != .array and member.ty != .vector) return null;
                 return try s.recordField(obj.record, member, field.lhs, base);
             }
             if (obj != .process) return null;
@@ -18487,10 +18487,21 @@ fn bindMutableAggregate(s: *Sema, ref: Inst.Ref, initial: Local) !void {
 
 fn pointee(s: *Sema, record: *const Program.Record, field: @FieldType(Program.Record.FieldType, "record_pointer")) !*const Program.Record {
     if (field.local_child) |child| return try s.bodyRecord(child) orelse error.UnsupportedSignature;
-    const path = field.target orelse return record;
+    return s.fieldRecord(record, field.target orelse return record);
+}
+
+fn fieldRecord(s: *Sema, record: *const Program.Record, path: names.Path) !*const Program.Record {
     const child = try s.importRecord(path, s.next_order, null, .{ .field = try s.observeRecord(record) });
     s.next_order += 1;
     return child;
+}
+
+fn fieldValueType(s: *Sema, record: *const Program.Record, ty: Program.Record.FieldType) !Program.Record.FieldType {
+    if (ty != .record_slice) return ty;
+    const slice = ty.record_slice;
+    if (slice.name.len == 0) return error.UnsupportedExpression;
+    const child = try s.fieldRecord(record, .decl(slice.name));
+    return .{ .slice = .{ .elem = .{ .record = child }, .writable = slice.writable } };
 }
 
 fn importRecord(s: *Sema, target: names.Path, order: u32, previous: ?u32, scope: ImportRead.LayoutScope) !*const Program.Record {
@@ -21400,7 +21411,8 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
     const layout = try s.observeRecord(record);
     var borrows_local = false;
     for (fields, 0..) |init_field, index| {
-        const field = try record.initField(fields, index);
+        var field = try record.initField(fields, index);
+        field.ty = try s.fieldValueType(record, field.ty);
         if (field.fixed) {
             try s.checkFixed(record, field, init_field.operand, stores, depth);
             continue;
@@ -23796,7 +23808,7 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
             continue;
         }
         if (field.ty == .void_value or (field.ty == .scalar and field.ty.scalar.zeroBit())) continue;
-        if (field.ty == .wide or field.ty == .slice or field.ty == .slice_string or field.ty == .sentinel_slice) {
+        if (field.ty == .wide or field.ty == .slice or field.ty == .record_slice or field.ty == .slice_string or field.ty == .sentinel_slice) {
             try s.snapshotArray(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), .{ .integer = usize_type }, 2);
             continue;
         }
@@ -24676,7 +24688,7 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Ins
         const f = ty.fields[try ty.fieldIndex(name)];
         if (f.fixed) return error.UnsupportedBody;
         if (s.locals.get(target.base).? != .record and f.ty != .scalar and f.ty != .many_z) return error.UnsupportedUnionType;
-        return .{ .base = target.base, .ptr = target.ptr, .offset = target.offset + f.offset, .record = ty, .ty = f.ty };
+        return .{ .base = target.base, .ptr = target.ptr, .offset = target.offset + f.offset, .record = ty, .ty = try s.fieldValueType(ty, f.ty) };
     };
     if (obj == .union_slot or obj == .union_value) {
         const slot = if (obj == .union_slot) obj.union_slot else try obj.union_value.fieldAddress(name) orelse return error.TypeMismatch;
@@ -24706,7 +24718,7 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Ins
     if (f.fixed) return error.UnsupportedBody;
     // Loading a pointer to reach its pointee does not write the containing record.
     if (!r.writable(base) and !(intermediate and f.ty == .record_pointer)) return error.TypeMismatch;
-    return .{ .base = base, .ptr = r.ptr, .offset = f.offset, .record = r.ty, .ty = f.ty };
+    return .{ .base = base, .ptr = r.ptr, .offset = f.offset, .record = r.ty, .ty = try s.fieldValueType(r.ty, f.ty) };
 }
 
 fn assignRecordElement(s: *Sema, inst: Inst.Index, components: *aggregate.Stores) !void {
@@ -24904,7 +24916,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         }
     };
     if (try s.fieldTarget(store.lhs, false)) |field| {
-        if (element != null and field.ty != .scalar and field.ty != .optional and field.ty != .optional_record and field.ty != .optional_error) return error.UnsupportedBody;
+        if (element != null and field.ty != .scalar and field.ty != .optional and field.ty != .optional_record and field.ty != .optional_error and field.ty != .slice) return error.UnsupportedBody;
         if (field.enumeration) |e| return s.storeTag(field.ptr, field.offset, e, store.rhs, 0);
         if (field.ty == .record_pointer and store.rhs != .null_value) {
             // A store through another pointer cannot attach the borrow to its owner.
@@ -37941,7 +37953,9 @@ fn variantPayload(s: *Sema, obj: Local, index: usize) !Local {
     };
 }
 
-fn recordField(s: *Sema, record: RecordValue, f: Program.Record.Field, base: Inst.Ref, owner: Inst.Ref) !Local {
+fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, base: Inst.Ref, owner: Inst.Ref) !Local {
+    var f = declared;
+    f.ty = try s.fieldValueType(record.ty, declared.ty);
     if (f.fixed) return switch (f.ty) {
         .scalar => s.scalarLocal(try s.fixedScalar(record.ty, f)),
         .array, .record => blk: {

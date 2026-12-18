@@ -300,8 +300,9 @@ pub fn sliceField(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?
             if (child.passing == .many_z and child.elem == .u8_type) return .slice_string;
         }
     }
-    if (view.elem != .u8_type or (view.passing != .slice and view.passing != .mutable_slice)) return null;
-    return .{ .slice = .{ .elem = .byte, .writable = view.passing == .mutable_slice } };
+    if (view.passing != .slice and view.passing != .mutable_slice) return null;
+    const int = intType(view.elem) catch return null;
+    return .{ .slice = .{ .elem = .{ .scalar = .{ .integer = int } }, .writable = view.passing == .mutable_slice } };
 }
 
 fn fieldBody(p: *const Program, decl: Decl) ![]const Inst.Index {
@@ -485,19 +486,22 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
                 if (f.type_body.len != 3 or ptr.elem != elem.toRef()) return error.UnsupportedSignature;
                 if (try p.capturedRecord(container, ptr.elem, parent)) |child|
                     return .{ .slice = .{ .elem = .{ .record = child }, .writable = ptr.passing == .mutable_slice } };
-                // Named and self references can form cycles behind a slice.
-                // Prove the child names a struct without requesting its layout.
+                // A recursive edge needs only the descriptor layout. Resolve
+                // the element in its declaring file when the slice is used.
+                var target: []const u8 = "";
                 if (p.tag(elem) != .extended or p.data(elem).extended.opcode != .this) {
                     if (p.tag(elem) != .decl_val) return error.UnsupportedSignature;
                     const name = try p.declName(ptr.elem);
-                    const decl = switch (try names.lookup(&p.zir, &p.decls, .{ .owner = container, .scope = .local }, name)) {
-                        .sibling => |member| p.zir.getDeclaration(member),
-                        .file => |index| p.decls.values()[index],
+                    switch (try names.lookup(&p.zir, &p.decls, .{ .owner = container, .scope = .local }, name)) {
+                        .sibling => |member| _ = try p.recordDecl(p.zir.getDeclaration(member)),
+                        .file => |index| {
+                            _ = try p.recordDecl(p.decls.values()[index]);
+                            target = name;
+                        },
                         .missing => return error.UnsupportedSignature,
-                    };
-                    _ = try p.recordDecl(decl);
+                    }
                 }
-                return .{ .record_slice = ptr.passing == .mutable_slice };
+                return .{ .record_slice = .{ .name = target, .writable = ptr.passing == .mutable_slice } };
             }
             if (ptr.passing != .read_only and ptr.passing != .writable) return error.UnsupportedSignature;
             if (ptr.elem == .anyopaque_type) return .{ .context = ptr.passing == .writable };
@@ -1369,7 +1373,7 @@ pub const Record = struct {
         slice: struct { elem: Element, writable: bool, optional: bool = false },
         slice_string,
         sentinel_slice: struct { optional: bool, end: enum { zero_byte, null_pointer } },
-        record_slice: bool, // Writable. Storage only, no element layout.
+        record_slice: struct { name: []const u8, writable: bool },
         void_value,
         layout_only,
 
@@ -1393,6 +1397,7 @@ pub const Record = struct {
             if (a == .record) return b == .record and a.record.same(b.record);
             if (a == .optional_record) return b == .optional_record and a.optional_record.same(b.optional_record);
             if (a == .array) return b == .array and a.array.len == b.array.len and a.array.sentinel == b.array.sentinel and a.array.elem.same(b.array.elem);
+            if (a == .record_slice) return b == .record_slice and a.record_slice.writable == b.record_slice.writable and std.mem.eql(u8, a.record_slice.name, b.record_slice.name);
             if (a == .slice) return b == .slice and a.slice.writable == b.slice.writable and a.slice.optional == b.slice.optional and a.slice.elem.same(b.slice.elem);
             if (a == .error_union) {
                 if (b != .error_union) return false;
@@ -1469,7 +1474,7 @@ pub const Record = struct {
                 .context, .writable_context => false,
             }) return true,
             .slice_string, .sentinel_slice => if (access == .any or access == .slice) return true,
-            .record_slice => |writable| if (access == .any or access == .slice or access == .descriptor or (access == .writable and writable)) return true,
+            .record_slice => |slice| if (access == .any or access == .slice or access == .descriptor or (access == .writable and slice.writable)) return true,
             else => {},
         };
         return false;
