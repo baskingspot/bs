@@ -188,7 +188,7 @@ pub fn checkImage(files: []const Session.Source, entry: []const u8, expected: Ou
     var cells: [256]memory.Cell = undefined;
     var mem = memory.Memory.init(&cells);
     const graph = try prepareGraph(&fresh, entry, &mem);
-    const actual = graph.execute(&.{}, &frames, &scratch, .{ .blocks = 64 }, &mem);
+    const actual = graph.execute(&.{}, &frames, &scratch, .{ .blocks = 128 }, &mem);
     if (expected) |value| try testing.expectEqual(value, try actual) else |err| try testing.expectError(err, actual);
     try fresh.generate();
     const clean = try fresh.finish();

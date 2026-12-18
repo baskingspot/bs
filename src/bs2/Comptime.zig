@@ -85,6 +85,14 @@ pub const RecordOutput = struct {
                 base += tagged.payloadOffset();
             }
             if (ty == .record_pointer or ty == .context or ty == .callback) return error.UnsupportedBody;
+            if (ty == .optional) {
+                const payload: Program.Scalar = .{ .integer = ty.optional };
+                const size = payload.layout().size;
+                const present = try mem.load(address + base + size, 1);
+                try out.words.append(arena, .{ .offset = base + size, .width = .byte, .bits = present, .bytes = null });
+                if (present == 0) continue;
+                ty = .{ .scalar = payload };
+            }
             if (ty == .slice) {
                 if (ty.slice.writable or ty.slice.optional or ty.slice.elem != ir.Width.byte.integer()) return error.UnsupportedBody;
                 const len = try mem.load(address + base + 8, 8);
@@ -104,8 +112,6 @@ pub const RecordOutput = struct {
                 const offset = base + @as(u32, @intCast(j)) * size;
                 try out.words.append(arena, .{ .offset = offset, .width = width, .bits = try mem.load(address + offset, size), .bytes = null });
             }
-            if (field.ty == .optional and field.ty.optional.bits() == 64)
-                try out.words.append(arena, .{ .offset = field.offset + 8, .width = .byte, .bits = try mem.load(address + field.offset + 8, 1), .bytes = null });
         }
     }
 };

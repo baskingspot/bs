@@ -688,10 +688,9 @@ pub const Record = struct {
                 .callback => .qword,
                 .scalar => |scalar| scalar.storage(),
                 .record_pointer, .context => .qword,
-                .optional => |int| ir.Width.forBits(int.bits() * 2) orelse .qword,
                 .optional_error => .word,
                 .tag => |backing| storageWidth(backing.ty),
-                .tagged, .record, .array, .slice, .slice_string, .void_value => error.UnsupportedBody,
+                .optional, .tagged, .record, .array, .slice, .slice_string, .void_value => error.UnsupportedBody,
             };
         }
     };

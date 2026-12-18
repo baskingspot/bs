@@ -9,6 +9,33 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "embedded optional integers copy Zig payloads without reading nulls or padding" {
+    inline for (.{ u1, u8, u16, u29, u32, u64 }) |T| {
+        const source = "const R = struct { cached: ?" ++ @typeName(T) ++ " };" ++
+            \\const Box = struct { inner: R };
+            \\fn read(r: R) u64 {
+            \\    const box = Box{ .inner = r };
+            \\    return box.inner.cached orelse 1;
+            \\}
+            \\export fn start() u64 { return read(.{ .cached = 0 }); }
+        ;
+        var s = Session.init(gpa);
+        defer s.deinit();
+        try s.begin(source, "start");
+        const unit = s.state.building.units.get("root.zig:read").?;
+        var scratch: [128]u64 = undefined;
+        for ([_]?T{ null, 0, std.math.maxInt(T) }) |value| {
+            var cells: [64]memory.Cell = undefined;
+            var mem = memory.Memory.init(&cells);
+            const ptr = try mem.alloc(@sizeOf(?T), @alignOf(?T));
+            try mem.store(ptr + @sizeOf(T), 1, @intFromBool(value != null));
+            // Set spare bits in the payload but leave trailing padding undefined.
+            if (value) |n| try mem.store(ptr, @sizeOf(T), n | ~@as(u64, std.math.maxInt(T)));
+            try testing.expectEqual(value orelse 1, try unit.state.ready.executeMemory(&.{ptr}, &.{}, &scratch, 32, &mem, &.{}));
+        }
+    }
+}
+
 test "optional byte pointers return the address or null through typed callbacks" {
     var s = Session.init(gpa);
     defer s.deinit();

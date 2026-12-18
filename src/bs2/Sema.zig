@@ -6475,29 +6475,6 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
     return .{ .sequence = .{ .ptr = ptr, .len = len, .elem = elem, .array = true, .sentinel = array.sentinel, .local_storage = true } };
 }
 
-fn loadOptional(s: *Sema, ptr: ir.Ref, offset: u32, int: Int) !Local {
-    const field: Program.Record.FieldType = .{ .optional = int };
-    const width = try field.storage();
-    const bits = try s.add(.{ .width = width, .kind = .{ .load = .{ .ptr = ptr, .offset = offset } } });
-    return .{ .optional = .{
-        .ty = .{ .integer = int },
-        .ref = try s.coerce(.typed(width.integer(), bits), ir.Width.qword.integer()),
-        .status = if (int.bits() == 64) try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = ptr, .offset = offset + 8 } } }) else null,
-    } };
-}
-
-// Narrow optionals fit the private packed representation in twice the
-// payload size. Full-width integers need a separate status byte.
-fn storeOptional(s: *Sema, ptr: ir.Ref, offset: u32, opt: Local.Optional) !void {
-    const field: Program.Record.FieldType = .{ .optional = opt.ty.integer };
-    const width = try field.storage();
-    const value = if (width == .qword) opt.ref else try s.intCast(.typed(ir.Width.qword.integer(), opt.ref), width.integer(), false);
-    _ = try s.add(.{ .width = width, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = value } } });
-    if (opt.status) |status| {
-        _ = try s.add(.{ .width = .byte, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + 8, .value = status } } });
-    }
-}
-
 fn fieldEnum(s: *Sema, record: *const Program.Record, ty: Program.Record.FieldType) !*const Enum {
     const file = s.files.by_path.get(record.file).?;
     // Tag edits can preserve layout. A constructor's result can cross files
@@ -6547,7 +6524,7 @@ fn storeField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record
         },
         .optional => |int| {
             const payload: Program.Payload = .{ .integer = int };
-            const opt: Local.Optional = if (int.bits() == 64)
+            const opt: Local.Optional = if (payload.scalar().storage() == .qword)
                 try s.wideOptionalValue(payload, operand, depth + 1)
             else
                 .{ .ty = payload, .ref = try s.scalarValue(.{ .optional = payload }, operand, depth + 1) };
@@ -6817,16 +6794,10 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
         initialized += 1;
         if (field.ty == .optional) {
             const int = field.ty.optional;
-            const absent = observed.read.value == .null_value;
-            const n = if (absent) 0 else observed.read.value.integer.number;
-            try s.storeOptional(ptr, offset + field.offset, .{
-                .ty = .{ .integer = int },
-                .ref = if (int.bits() == 64) try s.coerce(.{ .literal = n }, int) else if (absent)
-                    try s.coerce(.{ .literal = 1 }, ir.Width.qword.integer())
-                else
-                    try s.packPayload(try s.coerce(.{ .literal = n }, int)),
-                .status = if (int.bits() == 64) try s.coerce(.{ .literal = @intFromBool(absent) }, byte) else null,
-            });
+            const value = observed.read.value;
+            const bits = if (value == .null_value) null else (try s.constant(value.integer.number, int)).kind.constant;
+            const opt = try s.optionalConstant(.{ .ty = int, .bits = bits });
+            try s.storeOptional(ptr, offset + field.offset, opt.optional);
             continue;
         }
         const value = switch (observed.read.value) {
@@ -7420,13 +7391,14 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
             try s.snapshotArray(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), array.elem, array.len);
             continue;
         }
+        if (field.ty == .optional) {
+            const value = try s.loadOptional(src, field.offset, field.ty.optional);
+            try s.storeOptional(dest, field.offset, value.optional);
+            continue;
+        }
         const width = try field.ty.storage();
         const value = try s.add(.{ .width = width, .kind = .{ .load = .{ .ptr = src, .offset = field.offset } } });
         _ = try s.add(.{ .width = width, .kind = .{ .store = .{ .ptr = dest, .offset = field.offset, .value = value } } });
-        if (field.ty == .optional and field.ty.optional.bits() == 64) {
-            const status = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = src, .offset = field.offset + 8 } } });
-            _ = try s.add(.{ .width = .byte, .kind = .{ .store = .{ .ptr = dest, .offset = field.offset + 8, .value = status } } });
-        }
     }
 }
 
@@ -7569,14 +7541,15 @@ fn pointerField(s: *Sema, identity: ?*const Inst.Data, name: []const u8) !Pointe
     return error.MissingMember;
 }
 
-// Borrowed storage uses Zig's trailing presence byte. A null payload can
+// Storage uses Zig's trailing presence byte. A null payload can
 // be undefined, so only load it on the present edge.
-fn loadPointerOptional(s: *Sema, ptr: ir.Ref, offset: u32, int: Int) !Local {
+fn loadOptional(s: *Sema, ptr: ir.Ref, offset: u32, int: Int) !Local {
     const payload: Program.Payload = .{ .integer = int };
     const width = payload.scalar().storage();
     const present = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = ptr, .offset = offset + payload.scalar().layout().size } } });
     const split = (try s.runtimeCompare(.neq, present, try s.coerce(.{ .literal = 0 }, byte), byte)).runtime;
-    const bits = try s.add(.{ .width = width, .kind = .{ .load = .{ .ptr = ptr, .offset = offset } } });
+    const raw = try s.add(.{ .width = width, .kind = .{ .load = .{ .ptr = ptr, .offset = offset } } });
+    const bits = try s.restorePadding(int, raw, .low);
     const yes = try s.endArm(if (width == .qword) bits else try s.packPayload(bits));
     try s.beginElse(split);
     const no = try s.endArm(try s.coerce(.{ .literal = @intFromBool(width != .qword) }, usize_type));
@@ -7588,13 +7561,9 @@ fn loadPointerOptional(s: *Sema, ptr: ir.Ref, offset: u32, int: Int) !Local {
     } };
 }
 
-fn storePointerOptional(s: *Sema, ptr: ir.Ref, offset: u32, int: Int, operand: Inst.Ref) !void {
-    const payload: Program.Payload = .{ .integer = int };
+fn storeOptional(s: *Sema, ptr: ir.Ref, offset: u32, opt: Local.Optional) !void {
+    const payload = opt.ty;
     const width = payload.scalar().storage();
-    const opt: Local.Optional = if (width == .qword)
-        try s.wideOptionalValue(payload, operand, 1)
-    else
-        .{ .ty = payload, .ref = try s.scalarValue(.{ .optional = payload }, operand, 1) };
     const bits = if (opt.status != null) opt.ref else try s.unpackPayload(opt.ref, width);
     const status = opt.status orelse try s.intCast(.typed(usize_type, opt.ref), byte, false);
     const present = try s.binary(.xor, byte, .typed(byte, status), .{ .literal = 1 });
@@ -7656,8 +7625,8 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         const dest = s.locals.get(p.data(i).un_node.operand) orelse return error.UnsupportedBody;
         if (dest != .wide_slot) return error.UnsupportedBody;
         const slot = dest.wide_slot;
-        const status = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = slot.ptr, .offset = 8 } } });
-        const edge = try s.runtimeCompare(.neq, status, try s.coerce(.{ .literal = 0 }, byte), byte);
+        const present = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = slot.ptr, .offset = 8 } } });
+        const edge = try s.runtimeCompare(.eq, present, try s.coerce(.{ .literal = 0 }, byte), byte);
         try s.endTrap();
         try s.beginElse(edge.runtime);
         try s.locals.put(s.arena, store.lhs, .{ .pointer = .{ .ptr = slot.ptr, .ty = slot.ty, .writable = true } });
@@ -7697,7 +7666,6 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             }
             return;
         }
-        if (field.record == null and field.ty == .optional) return s.storePointerOptional(field.ptr, field.offset, field.ty.optional, store.rhs);
         if (field.ty != .array) return s.storeField(field.ptr, field.offset, field.record, field.ty, store.rhs, 0);
     }
     if (try s.assignArray(store)) return;
@@ -12916,7 +12884,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         const f = try s.pointerField(ptr.identity, name);
         const field_type = try f.valueType();
         if (field_type == .optional_error) return s.loadOptionalError(ptr.ptr, f.offset, field_type.optional_error);
-        if (field_type == .optional) return s.loadPointerOptional(ptr.ptr, f.offset, field_type.optional);
+        if (field_type == .optional) return s.loadOptional(ptr.ptr, f.offset, field_type.optional);
         const scalar = field_type.scalar;
         return .typed(scalar, try s.add(.{ .width = scalar.storage(), .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset } } }));
     }
