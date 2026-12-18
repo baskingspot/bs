@@ -325,6 +325,12 @@ const Many = struct {
         };
     }
 
+    fn indexed(ptr: Many, s: *Sema, base: Inst.Ref, index: ir.Ref) !Sequence {
+        if (ptr.is_c) try s.rejectAddress(.eq, ptr.ptr);
+        if (ptr.extent) |limit| try s.checkBound(index, .lt, limit);
+        return ptr.view(base, undefined);
+    }
+
     fn info(ptr: Many) !pointer.Info {
         if (ptr.elem != .scalar or ptr.elem.scalar != .integer) return error.UnsupportedSignature;
         return pointer.Info.init(ptr.elem.scalar.integer, if (ptr.is_c) .c else .many, .{ .is_const = !ptr.writable, .is_volatile = false, .allow_zero = ptr.allow_zero, .alignment = ptr.alignment }, ptr.sentinel);
@@ -16930,9 +16936,11 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
         slot.union_type = address.union_type;
         break :blk slot;
     } else if (decoded) |ptr| blk: {
-        if (ptr.passing.isSlice()) {
+        if (ptr.passing.isSlice() or ptr.passing == .many or ptr.passing == .mutable_many) {
             const query: LayoutQuery = .{ .sema = s, .file = s.file };
-            break :blk try s.newCursor(try query.element(ptr.elem), ptr.passing, false);
+            const elem = try query.element(ptr.elem);
+            if (!ptr.passing.isSlice() and elem != .record and (elem != .scalar or elem.scalar != .integer)) return error.UnsupportedSignature;
+            break :blk try s.newCursor(elem, ptr.passing, false);
         }
         const child = try s.boundType(ptr.elem);
         if (child != .ref and !(child == .small and child.small == Program.zero_bit)) return error.UnsupportedSignature;
@@ -17580,19 +17588,16 @@ fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !Elem
         };
     }
     const index = try s.coerce(try s.expression(target.rhs, depth + 1, usize_type), usize_type);
-    if (base == .slice_ptr) {
-        const ptr = base.slice_ptr;
-        if (ptr.elem != .scalar or ptr.elem.scalar != .integer) return error.TypeMismatch;
-        if (ptr.is_c) try s.rejectAddress(.eq, ptr.ptr);
-        if (ptr.extent) |limit| try s.checkBound(index, .lt, limit);
-        return .{ .integer = try s.integerElement(ptr.view(target.lhs, index), target.lhs, index) };
-    }
     const seq = switch (base) {
+        .slice_ptr => |ptr| blk: {
+            if (ptr.elem != .record and (ptr.elem != .scalar or ptr.elem.scalar != .integer)) return error.TypeMismatch;
+            break :blk try ptr.indexed(s, target.lhs, index);
+        },
         .sequence => base.sequence,
         .vector_storage => if (use == .store) base.vector_storage else return error.TypeMismatch,
         else => return error.TypeMismatch,
     };
-    try s.checkBound(index, if (seq.sentinel != null) .lte else .lt, seq.len);
+    if (base != .slice_ptr) try s.checkBound(index, if (seq.sentinel != null) .lte else .lt, seq.len);
     if (seq.elem == .vector) {
         if (use != .store or !writableElement(seq, target.lhs)) return error.TypeMismatch;
         return .{ .vector = try s.vectorSlots(try s.elementPtr(seq, index), seq.elem.vector) };
@@ -17602,17 +17607,10 @@ fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !Elem
         return .{ .address = .element(try s.elementPtr(seq, index), seq.elem.address, seq.local_storage) };
     }
     if (seq.elem == .record) {
-        if (underaligned(seq.elem, seq.alignment)) return error.TypeMismatch;
-        if (!seq.local_storage and seq.elem.record.hasBorrow(.any)) return error.UnsupportedBody;
-        if (use == .borrow) return .{ .field = .{
-            .elem = seq.elem,
-            .ptr = try s.elementPtr(seq, index),
-            .writable = writableElement(seq, target.lhs),
-            .local = seq.local_storage,
-            .borrows_local = seq.local_storage,
-        } };
-        if (!writableElement(seq, target.lhs)) return error.TypeMismatch;
-        return .{ .record = .{ .ptr = try s.elementPtr(seq, index), .ty = seq.elem.record } };
+        const address = try s.recordElementAddress(seq, target.lhs, index);
+        if (use == .borrow) return .{ .field = address };
+        if (!address.writable) return error.TypeMismatch;
+        return .{ .record = .{ .ptr = address.ptr, .ty = seq.elem.record } };
     }
     if (seq.elem == .slice) {
         if (use == .borrow and underaligned(seq.elem, seq.alignment)) return error.TypeMismatch;
@@ -18168,6 +18166,8 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, source: 
     };
     const writable = mode.isMutableSlice() or mode.isMutableMany();
     if (writable and !view.writable and !flags.const_cast) return error.TypeMismatch;
+    if (s.evaluation.depth != 0 and mode.isMany() and elem == .record and
+        (view.elem != .record or !view.elem.record.sameType(elem.record))) return error.TypeMismatch;
     const between_slices = mode.isSlice() and source == .sequence and !source.sequence.array_ptr;
     const alignment = alignmentBytes(elem, target.alignment);
     if (alignment > alignmentBytes(view.elem, view.alignment)) {
@@ -21838,6 +21838,18 @@ fn writableElement(seq: Sequence, base: Inst.Ref) bool {
     return if (seq.array) seq.writer == base else seq.writer != .none;
 }
 
+fn recordElementAddress(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) !FieldAddress {
+    if (underaligned(seq.elem, seq.alignment)) return error.TypeMismatch;
+    if (!seq.local_storage and seq.elem.record.hasBorrow(.any)) return error.UnsupportedBody;
+    return .{
+        .elem = seq.elem,
+        .ptr = try s.elementPtr(seq, index),
+        .writable = writableElement(seq, base),
+        .local = seq.local_storage,
+        .borrows_local = seq.local_storage,
+    };
+}
+
 fn integerElement(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) !Pointer {
     if (seq.elem != .scalar or seq.elem.scalar != .integer) return error.TypeMismatch;
     const proof = s.offsetProof(seq.alignment, seq.allow_zero, seq.elem, index);
@@ -22574,10 +22586,8 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (op == .elem_ptr_load or op == .elem_ptr_node) {
         if (base == .slice_ptr) {
             const many = base.slice_ptr;
-            if (many.elem != .address and (many.elem != .scalar or op != .elem_ptr_load)) return error.TypeMismatch;
-            if (many.is_c) try s.rejectAddress(.eq, many.ptr);
-            if (many.extent) |limit| try s.checkBound(start, .lt, limit);
-            return s.elementValue(many.view(lhs, undefined), start, i.toRef());
+            if (many.elem != .address and many.elem != .record and (many.elem != .scalar or op != .elem_ptr_load)) return error.TypeMismatch;
+            return s.elementValue(try many.indexed(s, lhs, start), start, i.toRef());
         }
         const seq = base.sequence;
         try s.checkBound(start, if (seq.sentinel != null) .lte else .lt, seq.len);
@@ -26668,7 +26678,10 @@ const ForInputs = struct {
                         if (ptr.extent) |extent| try s.checkBound(index, .lt, extent);
                         break :view ptr.view(item.borrow, item.len.?);
                     };
-                    if (item.borrow != .none) break :blk .{ .pointer = try s.integerElement(seq, item.borrow, index) };
+                    if (item.borrow != .none) {
+                        if (seq.elem == .record) break :blk (try s.recordElementAddress(seq, item.borrow, index)).value();
+                        break :blk .{ .pointer = try s.integerElement(seq, item.borrow, index) };
+                    }
                     break :blk try s.elementValue(seq, index, item.capture);
                 },
                 .strings => |table| try s.stringAt(table.ptr, try s.coerce(position, usize_type), table.nullable),

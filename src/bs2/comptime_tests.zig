@@ -1881,6 +1881,55 @@ test "integer pointer casts respect both the array type and the allocation" {
     }
 }
 
+test "comptime record captures and a moving cursor share the array" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const start =
+        \\export fn start() u8 {
+        \\    const S = struct { x: usize, y: u8 };
+        \\    comptime {
+    ;
+    const head = start ++
+        \\        var a: [5]S = undefined;
+        \\        for (&a, 0..) |*elem, i| { elem.* = .{ .x = i, .y = 19 }; }
+        \\        var p: [*]S = @ptrCast(&a);
+    ;
+    const end = " } return 42; }";
+    var model: [5]struct { x: usize, y: u8 } = undefined;
+    for (&model, 0..) |*elem, i| elem.* = .{ .x = i, .y = 19 };
+    var buf: [4096]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    try w.writeAll(head);
+    var cursor: usize = 0;
+    for ([_]usize{ 2, 1, 3, 0 }, 0..) |next, step| {
+        if (next > cursor) try w.print("p += {d};\n", .{next - cursor}) else try w.print("p -= {d};\n", .{cursor - next});
+        cursor = next;
+        model[cursor + 1] = .{ .x = 41 + step, .y = @intCast(53 + step) };
+        model[cursor].x = 97 + step;
+        try w.print("p[1] = .{{ .x = {d}, .y = {d} }}; a[{d}].x = {d};\n", .{ 41 + step, 53 + step, cursor, 97 + step });
+        for (model, 0..) |elem, i| {
+            try w.print("if (a[{d}].x != {d} or a[{d}].y != {d}) unreachable;\n", .{ i, elem.x, i, elem.y });
+            if (i >= cursor) try w.print("if (p[{d}].x != {d}) unreachable;\n", .{ i - cursor, elem.x });
+        }
+    }
+    try w.writeAll(end);
+    buf[w.end] = 0;
+    try tests.checkSource(&s, buf[0..w.end :0], "start", 42);
+    try testing.expectError(error.OutOfBounds, s.begin(head ++ "p += 4; _ = p[1].x;" ++ end, "start"));
+    try testing.expectError(error.OutOfBounds, s.begin(head ++ "p += 4; p[1] = .{ .x = 1, .y = 2 };" ++ end, "start"));
+    try testing.expectError(error.Uninitialized, s.begin(start ++
+        \\var a: [3]S = undefined;
+        \\for (&a, 0..) |*elem, i| elem.x = i;
+        \\var p: [*]S = @ptrCast(&a);
+        \\p += 1;
+        \\if (p[1].y == 0) unreachable;
+    ++ end, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(start ++
+        \\const a = [_]S{.{ .x = 1, .y = 2 }};
+        \\for (&a) |*elem| { elem.* = .{ .x = 2, .y = 3 }; }
+    ++ end, "start"));
+}
+
 test "comptime pointer offsets use the cast stride and keep the original allocation" {
     var s = Session.init(gpa);
     defer s.deinit();

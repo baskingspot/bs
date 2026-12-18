@@ -146,6 +146,7 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
         },
         .validate_ptr_struct_init => {
             const dest = aggregate.Stores.destination(&p.zir, inst);
+            if (input.snapshot == .none and p.tag(dest.toIndex() orelse return error.UnsupportedBody) == .ref_deref) continue;
             const target = bindings.elementTarget(dest) orelse return error.UnsupportedBody;
             if (target.lhs == input.snapshot) return error.UnsupportedBody;
         },
