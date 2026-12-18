@@ -18,7 +18,8 @@ pub const usage =
     \\       bs2 build-lib <root.zig> [-static] [-O Debug] [-target <triple>] [-fno-emit-bin | -femit-bin[=<path>]]
     \\       bs2 (build-exe | build-obj | build-lib) <root.zig> [options] --listen=- [--name <name>] [--cache-dir <dir>]
     \\       bs2 run <root.zig> [options]
-    \\       bs2 translate-c <header.h> [-I dir] [-isystem dir] [-D name[=value]] [-target <triple>] [-O Debug]
+    \\       bs2 translate-c <header.h> [-lc] [-I dir] [-isystem dir] [-D name[=value]] [-target <triple>] [-O Debug]
+    \\                [--cache-dir <dir>] [--global-cache-dir <dir>] [--listen=-]
     \\       bs2 test <root.zig> [-O Debug] [-target <triple>] [--test-filter <text>]...
     \\                [-fno-emit-bin | -femit-bin[=<path>]] [--test-no-exec]
     \\                [--listen=- [--name <name>] [--cache-dir <dir>]]
@@ -220,13 +221,26 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
                 if (i == args.len or !std.mem.eql(u8, args[i], "Debug")) return error.ExpectedDebug;
             }
             debug = true;
+        } else if (std.mem.eql(u8, arg, "--listen=-")) {
+            if (run) return error.UnsupportedOption;
+            if (listen) return error.DuplicateOption;
+            listen = true;
+            // The upstream translator serves Maker directly on inherited stdio.
+            if (translate) try options.append(arena, arg);
+        } else if (std.meta.stringToEnum(MakerOption, arg)) |key| {
+            if (translate and key != .@"--cache-dir" and key != .@"--global-cache-dir") return error.UnsupportedOption;
+            if (maker.contains(key)) return error.DuplicateOption;
+            i += 1;
+            if (i == args.len or args[i].len == 0 or args[i][0] == '-' or (translate and args[i][0] == '@')) return error.MissingArgument;
+            maker.put(key, args[i]);
+            if (translate) try options.appendSlice(arena, &.{ arg, args[i] });
         } else if (translate) {
             // Zig expands response files before parsing even option operands.
             if (std.mem.eql(u8, arg, "-I") or std.mem.eql(u8, arg, "-D") or std.mem.eql(u8, arg, "-isystem")) {
                 i += 1;
                 if (i == args.len or args[i].len == 0 or args[i][0] == '-' or args[i][0] == '@') return error.MissingArgument;
                 try options.appendSlice(arena, &.{ arg, args[i] });
-            } else if (std.mem.startsWith(u8, arg, "-I") or std.mem.startsWith(u8, arg, "-D")) {
+            } else if (std.mem.startsWith(u8, arg, "-I") or std.mem.startsWith(u8, arg, "-D") or std.mem.eql(u8, arg, "-lc")) {
                 try options.append(arena, arg);
             } else {
                 if (std.mem.startsWith(u8, arg, "-")) return error.UnsupportedOption;
@@ -236,10 +250,6 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             }
         } else if (library and std.mem.eql(u8, arg, "-static")) {
             continue;
-        } else if (std.mem.eql(u8, arg, "--listen=-")) {
-            if (run) return error.UnsupportedOption;
-            if (listen) return error.DuplicateOption;
-            listen = true;
         } else if (std.mem.startsWith(u8, arg, "-I") or std.mem.startsWith(u8, arg, "-D")) {
             if (!executable) return error.UnsupportedOption;
             if (arg.len == 2) i += 1;
@@ -247,11 +257,6 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
             const value = if (arg.len == 2) args[i] else arg[2..];
             if (value.len == 0 or value[0] == '-' or value[0] == '@') return error.MissingArgument;
             try c_options.append(arena, if (arg[1] == 'I') .{ .include = value } else .{ .define = value });
-        } else if (std.meta.stringToEnum(MakerOption, arg)) |key| {
-            if (maker.contains(key)) return error.DuplicateOption;
-            i += 1;
-            if (i == args.len or args[i].len == 0 or args[i][0] == '-') return error.MissingArgument;
-            maker.put(key, args[i]);
         } else if (std.mem.eql(u8, arg, "--dep")) {
             i += 1;
             if (i == args.len or args[i].len == 0 or args[i][0] == '-') return error.MissingArgument;
@@ -357,7 +362,7 @@ pub fn parseReporting(arena: Allocator, args: []const []const u8, invalid_arg: *
     return if (run) .{ .run = build } else .{ .build_exe = build };
 }
 
-test "translate-c plans one header and only ordered preprocessor options" {
+test "translate-c plans one header and forwards ordered preprocessor and Maker options" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -369,7 +374,10 @@ test "translate-c plans one header and only ordered preprocessor options" {
     try testing.expectError(error.InvalidRoot, parse(a, &.{ "translate-c", "a.c" }));
     try testing.expectError(error.MissingArgument, parse(a, &.{ "translate-c", "a.h", "-I", "@args" }));
     try testing.expectError(error.MissingArgument, parse(a, &.{ "translate-c", "a.h", "-D" }));
-    try testing.expectError(error.UnsupportedOption, parse(a, &.{ "translate-c", "a.h", "--listen=-" }));
+    const server = (try parse(a, &.{ "translate-c", "-lc", "--cache-dir", "local dir", "--global-cache-dir", "global", "a.h", "--listen=-" })).translate_c;
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "-lc", "--cache-dir", "local dir", "--global-cache-dir", "global", "--listen=-" }), server.options);
+    try testing.expectError(error.MissingArgument, parse(a, &.{ "translate-c", "a.h", "--cache-dir", "@args" }));
+    try testing.expectError(error.UnsupportedOption, parse(a, &.{ "translate-c", "a.h", "--name", "foo" }));
     try testing.expectError(error.ExpectedDebug, parse(a, &.{ "translate-c", "a.h", "-O", "ReleaseFast" }));
 }
 

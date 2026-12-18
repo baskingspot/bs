@@ -667,7 +667,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         error.UnsupportedTest => error.UnsupportedBody,
         else => err,
     };
-    if (decl.linkage == .@"export" and result.scalar == .integer and result.scalar.integer.bits() < 32)
+    if (decl.linkage == .@"export" and result == .scalar and result.scalar == .integer and result.scalar.integer.bits() < 32)
         input.result_extension = result.scalar.integer.signedness();
     return input;
 }

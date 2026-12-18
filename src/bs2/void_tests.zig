@@ -80,5 +80,29 @@ test "ordinary void cannot supply a scalar or error status or return one" {
     try testing.expectError(error.TypeMismatch, s.compile("fn f() void {} export fn start() u8 { return f(); }", "start"));
     _ = try s.requestTests("root.zig", &.{});
     try testing.expectError(error.TypeMismatch, s.supply("fn f() void {} test { try f(); }"));
-    try testing.expectError(error.UnsupportedSignature, s.compile(caller ++ "extern fn f() void;", "start"));
+}
+
+test "exported void functions can call extern void functions on borrowed integers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const caller = "export fn update(p: *u16) void { scale(p, 3); p.* += 6; }";
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply("extern fn scale(*u16, u16) void;" ++ caller));
+    try s.generate();
+    gpa.free(try s.finish());
+
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply("extern fn scale(*u16, u16) u8;" ++ caller));
+}
+
+test "external void does not admit error unions, aggregates or void executable entries" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.UnsupportedEntry, s.begin("export fn start() void {}", "start"));
+    const start = "export fn start() u8 { f(); return 0; }";
+    try testing.expectError(error.UnsupportedSignature, s.begin("export fn f() !void {}" ++ start, "start"));
+    inline for (.{ "anyerror!void", "[2]u8" }) |ty| {
+        try testing.expectError(error.UnsupportedSignature, s.begin("extern fn f() " ++ ty ++ ";" ++ start, "start"));
+        try testing.expectError(error.UnsupportedSignature, s.begin("export fn f() " ++ ty ++ " { unreachable; }" ++ start, "start"));
+    }
 }

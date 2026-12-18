@@ -7,7 +7,7 @@ const Allocator = std.mem.Allocator;
 pub const Request = struct {
     header: []const u8,
     target: []const u8,
-    /// Validated -I, -isystem and -D arguments, in command-line order.
+    /// Validated preprocessor, cache and server arguments in command-line order.
     options: []const []const u8,
 
     /// The caller owns the vector. Strings borrow zig and the parsed command.

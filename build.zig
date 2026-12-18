@@ -270,7 +270,8 @@ pub fn build(b: *std.Build) void {
             bad.expectStdErrMatch("type 'u8' cannot represent integer value '256'");
             build_test.dependOn(&bad.step);
         }
-        _ = project.add("caller.zig", "extern fn offset() u8; extern fn base() u8; export fn main() u8 { return base() + offset(); }");
+        _ = project.add("caller.zig", "extern fn offset() u8; export fn main() u8 { return @import(\"api\").base() + offset(); }");
+        _ = project.add("api.h", "unsigned char base(void);\n");
         _ = project.add("delta.h", "#define BASE 31\n");
         _ = project.add("include/base.h", "#error expected the object's header first\n");
         _ = project.add("base.c", "#include <base.h>\nunsigned char base(void) { return BASE + EXTRA; }\n");
@@ -293,6 +294,8 @@ pub fn build(b: *std.Build) void {
             \\    run.expectExitCode(42);
             \\    const obj = b.addObject(.{ .name = "delta", .root_module = b.createModule(.{ .root_source_file = b.path("offset.zig"), .target = b.graph.host, .optimize = .debug }) });
             \\    const caller = b.createModule(.{ .root_source_file = b.path("caller.zig"), .target = b.graph.host, .optimize = .debug });
+            \\    const api = b.addTranslateC(.{ .root_source_file = b.path("api.h"), .target = b.graph.host, .optimize = .debug, .link_libc = false });
+            \\    caller.addImport("api", api.createModule());
             \\    obj.installHeader(b.path("delta.h"), "base.h");
             \\    caller.addObject(obj);
             \\    caller.addIncludePath(b.path("include"));
@@ -372,6 +375,26 @@ pub fn build(b: *std.Build) void {
         ));
         borrow.expectExitCode(42);
         cc_step.dependOn(&borrow.step);
+        const mutate = b.addRunArtifact(driver_exe);
+        mutate.addArg("run");
+        mutate.addFileArg(inputs.add("mutate.zig",
+            \\extern fn check() u16;
+            \\extern fn scale(*u16, u16) void;
+            \\export fn update(p: *u16) void { scale(p, 3); p.* += 6; }
+            \\export fn main() u16 { return check(); }
+        ));
+        mutate.addFileArg(inputs.add("mutate.c",
+            \\#include <stdint.h>
+            \\extern void update(uint16_t *);
+            \\void scale(uint16_t *p, uint16_t factor) { *p *= factor; }
+            \\uint16_t check(void) {
+            \\    static uint16_t x = 12;
+            \\    update(&x);
+            \\    return x;
+            \\}
+        ));
+        mutate.expectExitCode(42);
+        cc_step.dependOn(&mutate.step);
         _ = inputs.add("leaf.h", "extern int NAME(long);\n");
         const translate = b.addRunArtifact(driver_exe);
         translate.addArgs(&.{ "translate-c", "-target", "x86_64-linux", "-DNAME=leaf", "-I" });

@@ -622,12 +622,12 @@ pub fn functionInfo(p: *const Program, decl: Decl, instance: []const Argument, i
         if (ty.payload == .void_type) break :blk .error_void;
         break :blk try Result.errorScalar(try Scalar.fromRef(ty.payload));
     } else switch (info.ret_ty_ref) {
-        .void_type => if (decl.linkage == .normal) .plain_void else return error.UnsupportedSignature,
+        .void_type => .plain_void,
         .u0_type => if (decl.linkage == .normal) .{ .scalar = .{ .integer = zero_bit } } else return error.UnsupportedSignature,
         else => .{ .scalar = try Scalar.fromRef(info.ret_ty_ref) },
     };
     var sig: Signature = .init(info.total_params_len, result_type, &.{});
-    if (external and sig.result.scalar != .integer) return error.UnsupportedSignature;
+    if (external and sig.result == .scalar and sig.result.scalar != .integer) return error.UnsupportedSignature;
     var slots = info.total_params_len;
     for (params, 0..) |param, index| {
         if (p.tag(param) != .param) return error.UnsupportedSignature;
