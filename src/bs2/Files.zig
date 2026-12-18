@@ -332,6 +332,7 @@ pub const Decl = struct {
                 try writer.print("S{d}{d}{d}{d}:{d}:", .{ @intFromBool(ptr.optional), @intFromBool(ptr.writable), @intFromBool(ptr.is_volatile), @intFromBool(ptr.allow_zero), if (ptr.alignment) |a| a.toByteUnits() else 0 });
                 switch (ptr.child) {
                     .scalar => |child| try writeScalar(writer, child),
+                    .pointer => |child| try writeType(writer, .{ .pointer = child }),
                     .empty_tuple => try writer.writeAll("()"),
                 }
             },

@@ -732,6 +732,76 @@ test "local slice length writes preserve copies and bound subsequent accesses" {
     , "main"));
 }
 
+test "slice field addresses follow the descriptor while copied views keep their pointees" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\export fn main() usize {
+        \\    var a = [_]u16{ 1, 2, 3 };
+        \\    var b = [_]u16{ 9, 10 };
+        \\    var view: []u16 = &a;
+        \\    const old = view;
+        \\    const len = &view.len;
+        \\    const ptr = &view.ptr;
+        \\    len.* -= 1;
+        \\    ptr.* = &b;
+        \\    old[1] = 72;
+        \\    view[1] = 43;
+        \\    if (old.len != 3 or len.* != 2 or a[1] != 72 or b[1] != 43) return 0;
+    ;
+    try tests.checkSource(&s, prefix ++ "return ptr.*[0]; }", "main", 9);
+    try tests.checkSource(&s, prefix ++ "return view[2]; }", "main", error.OutOfBounds);
+    try tests.checkSource(&s, prefix ++ "view = &a; return ptr.*[1] + len.*; }", "main", 75);
+    try tests.checkSource(&s,
+        \\fn shrink(len: *usize) void { len.* -= 1; }
+        \\export fn main() u8 {
+        \\    var view: []const u8 = "abc";
+        \\    const descriptor = &view;
+        \\    const saved = descriptor.*;
+        \\    if (@TypeOf(&descriptor.ptr) != *[*]const u8 or @TypeOf(&saved.ptr) != *const [*]const u8) return 0;
+        \\    shrink(&descriptor.len);
+        \\    descriptor.ptr += 1;
+        \\    if (saved.len != 3 or saved[0] != 'a' or descriptor.len != 2) return 0;
+        \\    return view[1];
+        \\}
+    , "main", 'c');
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn main() usize {
+        \\    var a = [_]u8{1};
+        \\    const view: []u8 = &a;
+        \\    const ptr = &view.ptr;
+        \\    ptr.* = &a;
+        \\    return view.len;
+        \\}
+    , "main"));
+}
+
+test "comptime slice snapshots retain the original backing across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "export fn main() usize { const a: [2]u8 = .{ 10, ";
+    const body =
+        \\};
+        \\    comptime var view: []const u8 = a[0..0];
+        \\    view.len += 1;
+        \\    const first = view;
+        \\    view.len += 1;
+        \\    const second = view;
+        \\    if (first.len != 1 or first[0] != 10 or second.len != 2) return 0;
+    ;
+    try tests.checkSource(&s, prefix ++ "20" ++ body ++ "return second[1]; }", "main", 20);
+    try testing.expectError(error.IndexOutOfBounds, s.begin(prefix ++ "30" ++ body ++ "view.len += 1; return view[2]; }", "main"));
+    try tests.checkSource(&s, prefix ++ "41" ++ body ++ "return second[1]; }", "main", 41);
+    const offset =
+        \\export fn main() u16 {
+        \\    const a: [3]u16 = .{ 40, 510, 720 };
+        \\    comptime var view: []const u16 = a[1..1];
+        \\    const len = &view.len;
+    ;
+    try tests.checkSource(&s, offset ++ "len.* += 2; return view[1]; }", "main", 720);
+    try testing.expectError(error.IndexOutOfBounds, s.begin(offset ++ "len.* += 3; return view[2]; }", "main"));
+}
+
 test "empty array pointers initialize and reset writable slice descriptors" {
     var s = Session.init(gpa);
     defer s.deinit();

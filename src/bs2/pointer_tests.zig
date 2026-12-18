@@ -579,6 +579,9 @@ test "allowzero and explicit alignment survive calls and indexed borrows" {
         \\    if (@TypeOf(&a[i]) != *align(4) allowzero u32) return 3;
         \\    if (@TypeOf(a[2..]) != []align(8) u32) return 4;
         \\    if (@intFromPtr(pass(&a[2])) != @intFromPtr(a.ptr) + 8) return 6;
+        \\    if (@TypeOf(a.ptr + 2) != [*]align(8) u32) return 7;
+        \\    if (@TypeOf(a.ptr - i) != [*]align(4) allowzero u32) return 8;
+        \\    if (@intFromPtr(a.ptr + i) != @intFromPtr(&a[i])) return 9;
         \\    return @intFromPtr(&a[i]);
         \\}
         \\fn run(n: usize) usize {

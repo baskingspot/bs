@@ -30,6 +30,35 @@ pub const Reflection = struct {
         if (size == .c) resolved.allow_zero = true;
         return .{ .child = child, .size = size, .attrs = resolved, .sentinel = sentinel };
     }
+
+    /// Use the runtime representation only when it preserves the entire type.
+    pub fn runtimeType(ptr: Reflection) ?Program.TypeValue {
+        if (ptr.size == .one) {
+            if (ptr.child == .array) {
+                if (ptr.attrs.is_volatile) return null;
+                return .{ .array_pointer = .{
+                    .ty = ptr.child.array.ty,
+                    .mode = if (ptr.attrs.is_const) .read_only else .writable,
+                    .sentinel = ptr.child.array.sentinel,
+                    .alignment = ptr.attrs.alignment,
+                    .allow_zero = ptr.attrs.allow_zero,
+                } };
+            }
+            return .{ .single_pointer = .{
+                .child = if (ptr.child.is(.empty_tuple_type)) .empty_tuple else if (ptr.child == .pointer) .{ .pointer = ptr.child.pointer } else .{ .scalar = ptr.child.scalar() catch return null },
+                .writable = !ptr.attrs.is_const,
+                .is_volatile = ptr.attrs.is_volatile,
+                .allow_zero = ptr.attrs.allow_zero,
+                .optional = false,
+                .alignment = ptr.attrs.alignment,
+            } };
+        }
+        if (ptr.sentinel) |end| if (end != 0 or ptr.attrs.allow_zero) return null;
+        const int = ptr.child.integer() catch return null;
+        var info = Info.init(int, ptr.size, ptr.attrs) catch return null;
+        info.terminated = ptr.sentinel != null;
+        return .{ .pointer = info };
+    }
 };
 
 pub const Type = struct { passing: Passing, elem: Inst.Ref };

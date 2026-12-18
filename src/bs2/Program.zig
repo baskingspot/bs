@@ -2209,7 +2209,7 @@ pub const TypeValue = union(enum) {
     vector: Vector,
     pointer: pointer.Info,
     single_pointer: struct {
-        child: union(enum) { scalar: Scalar, empty_tuple },
+        child: union(enum) { scalar: Scalar, empty_tuple, pointer: pointer.Info },
         writable: bool,
         is_volatile: bool,
         allow_zero: bool = false,
@@ -4908,6 +4908,7 @@ fn callbackScalar(p: *const Program, ref: Inst.Ref, comptime position: enum { pa
 }
 
 fn pointerElement(p: *const Program, ref: Inst.Ref) !Element {
+    if (ref == .void_type) return .{ .scalar = .void_value };
     if (ref == .anyopaque_type) return .{ .incomplete = null };
     if (ref.toIndex()) |i| {
         if (p.tag(i) != .decl_val) return error.UnsupportedSignature;
