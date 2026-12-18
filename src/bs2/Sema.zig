@@ -7736,11 +7736,16 @@ fn alignedLocal(s: *Sema, alloc: Inst.Index) !AlignedLocal {
 
 fn alignArray(s: *Sema, value: *Local, alignment: std.mem.Alignment) !void {
     if (value.* != .sequence or !value.sequence.array or !value.sequence.local_storage) return error.UnsupportedBody;
-    // The initializer owns a fresh slot. Change its placement, not the
-    // element stride or the number of bytes reserved for the sentinel.
+    // A zero-byte initializer has an address but no slot to realign. An
+    // empty array with a sentinel still owns storage for that element.
     const storage = &s.values.items[value.sequence.ptr].kind;
-    if (storage.* != .alloc or alignment.toByteUnits() > 16) return error.UnsupportedBody;
-    storage.alloc.alignment = @intCast(alignment.toByteUnits());
+    const boundary = alignment.toByteUnits();
+    if (storage.* == .constant) {
+        value.sequence.ptr = try s.stackSpace(.{ .size = 0, .alignment = @intCast(boundary) });
+    } else {
+        if (storage.* != .alloc or boundary > 16) return error.UnsupportedBody;
+        storage.alloc.alignment = @intCast(boundary);
+    }
     value.sequence.alignment = alignment;
 }
 
@@ -16177,13 +16182,12 @@ fn sequenceAs(s: *Sema, arg: Inst.Ref, elem: Program.Element, passing: pointer.P
     if (passing.isSlice() and !passing.terminated() and value.sequence.array_ptr and value.sequence.sentinel == null and isAddress(p, arg.toIndex().?) and
         s.knownInt(.typed(usize_type, value.sequence.len)) == 0 and value.sequence.elem.same(elem))
     {
-        // Match Zig Debug's aligned undefined pointer for zero-bit objects.
         // Linux checks the address even for a zero-byte write.
-        const address = std.mem.alignForward(u64, 0xaaaa_aaaa_aaaa_aaaa, if (alignment) |a| a.toByteUnits() else elem.layout().alignment);
+        const boundary = if (alignment) |a| a.toByteUnits() else elem.layout().alignment;
         return .{
             .elem = elem,
             .array = false,
-            .ptr = try s.coerce(.{ .literal = address }, usize_type),
+            .ptr = try s.stackSpace(.{ .size = 0, .alignment = @intCast(boundary) }),
             .len = value.sequence.len,
             .alignment = alignment,
             .writer = if (writable) arg else .none,

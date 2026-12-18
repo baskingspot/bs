@@ -2427,6 +2427,18 @@ test "a borrowed empty array has Zig Debug's aligned undefined address" {
         \\fn address(xs: []const u32) usize { return @intFromPtr(xs.ptr); }
         \\export fn probe() usize { return address(&[_]u32{}); }
     , "probe", 0xaaaa_aaaa_aaaa_aaac);
+    try tests.checkSource(&s,
+        \\export fn probe() usize { const a align(4) = [_]u8{}; return @intFromPtr(&a); }
+    , "probe", 0xaaaa_aaaa_aaaa_aaac);
+    try tests.checkSource(&s,
+        \\export fn probe() usize { const a: [0]u8 align(32) = .{}; return @intFromPtr(&a); }
+    , "probe", 0xaaaa_aaaa_aaaa_aac0);
+    try tests.checkSource(&s,
+        \\export fn probe() usize { var a align(8) = [_]u8{}; return @intFromPtr(&a) % 8; }
+    , "probe", 0);
+    try tests.checkSource(&s,
+        \\export fn probe() usize { const a align(4) = [_:37]u8{}; return a[a.len]; }
+    , "probe", 37);
 }
 
 test "empty arrays and contextual slice borrows have no elements" {
