@@ -459,8 +459,12 @@ const Function = struct {
 pub const Namespace = struct {
     file: usize,
     container: Inst.Index,
-    parent: Inst.Index = .main_struct_inst,
+    parent: Inst.Index,
     name: ?[]const u8,
+
+    pub fn init(file: usize, container: Inst.Index, name: ?[]const u8) Namespace {
+        return .{ .file = file, .container = container, .parent = .main_struct_inst, .name = name };
+    }
 
     // Only a non-generic declaration identifies a type without its captures.
     pub fn identifies(ns: Namespace, files: *const Files, record: *const Program.Record) bool {
@@ -631,7 +635,20 @@ fn checkAlias(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !void 
     }
 }
 
-pub const MemberType = struct { file: *const File, ref: Inst.Ref, prefix: ?[]const u8 = null };
+pub const MemberType = struct {
+    file: *const File,
+    ref: Inst.Ref,
+    prefix: ?[]const u8,
+    parent: Inst.Index,
+
+    pub fn direct(file: *const File, ref: Inst.Ref) MemberType {
+        return .{ .file = file, .ref = ref, .prefix = null, .parent = .main_struct_inst };
+    }
+
+    pub fn container(ty: MemberType, files: *const Files, index: Inst.Index) Namespace {
+        return .{ .file = files.by_path.getIndex(ty.file.path).?, .container = index, .name = ty.prefix, .parent = ty.parent };
+    }
+};
 
 /// Follow a reflected type without demanding its layout. An alias starts
 /// in its declaring scope. A qualified name cannot fall back to the file.
@@ -639,6 +656,7 @@ pub fn memberType(files: *Files, scratch: Allocator, caller: *const File, enclos
     var file = caller;
     var scope = enclosing;
     var prefix: ?[]const u8 = null;
+    var parent: Inst.Index = .main_struct_inst;
     var qualified = target.explicit_container;
     var start = target.start;
     var fields: [names.max_fields][]const u8 = undefined;
@@ -655,6 +673,7 @@ pub fn memberType(files: *Files, scratch: Allocator, caller: *const File, enclos
                 file = files.by_path.values()[ns.file];
                 scope = null;
                 prefix = null;
+                parent = .main_struct_inst;
                 break :blk ns.container.toRef();
             },
             .decl => |name| blk: {
@@ -665,6 +684,7 @@ pub fn memberType(files: *Files, scratch: Allocator, caller: *const File, enclos
                     .file => |idx| root: {
                         scope = null;
                         prefix = null;
+                        parent = .main_struct_inst;
                         break :root p.decls.values()[idx];
                     },
                     .missing => return if (rest == fields.len) error.UnknownFunction else error.UnknownNamespace,
@@ -686,14 +706,15 @@ pub fn memberType(files: *Files, scratch: Allocator, caller: *const File, enclos
                 }
                 if (names.isThis(&p.zir, ty)) break :blk if (scope) |ns| ns.owner.toRef() else Inst.Index.main_struct_inst.toRef();
                 if (namespace.containerIndex(&p.zir, ty)) |idx| {
-                    prefix = if (prefix) |parent| try scratch.print("{s}.{s}", .{ parent, name }) else name;
+                    prefix = if (prefix) |outer| try scratch.print("{s}.{s}", .{ outer, name }) else name;
+                    parent = if (scope) |ns| ns.owner else .main_struct_inst;
+                    try reached.append(scratch, .{ .file = files.by_path.getIndex(file.path).?, .container = idx, .name = prefix, .parent = parent });
                     scope = .{ .owner = idx, .scope = .file };
-                    try reached.append(scratch, .{ .file = files.by_path.getIndex(file.path).?, .container = idx, .name = prefix });
                 } else if (rest != fields.len) return error.ExpectedNamespace;
                 break :blk ty;
             },
         };
-        if (rest == fields.len) return .{ .file = file, .ref = ref, .prefix = prefix };
+        if (rest == fields.len) return .{ .file = file, .ref = ref, .prefix = prefix, .parent = parent };
         start = .{ .decl = fields[rest] };
         origin.* = origins[rest];
         rest += 1;
@@ -702,7 +723,7 @@ pub fn memberType(files: *Files, scratch: Allocator, caller: *const File, enclos
     return error.NameTooDeep;
 }
 
-const BindKind = enum { call, factory, scalar, projection, alias };
+pub const BindKind = enum { call, factory, scalar, projection, alias };
 
 fn Bound(comptime kind: BindKind) type {
     return switch (kind) {
@@ -745,7 +766,7 @@ pub fn bindScoped(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
             };
             const imported = files.by_path.values()[index];
             public = imported != file;
-            const ns: Namespace = .{ .file = index, .container = .main_struct_inst, .name = null };
+            const ns: Namespace = .init(index, .main_struct_inst, null);
             if (public) try reached.append(scratch, ns);
             file = imported;
             if (kind == .alias and rest == fields.len) return ns;
@@ -838,7 +859,7 @@ pub fn bindScoped(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
             {
                 // A file-level @This() denotes the declaring file, even through a re-export.
                 if (rest == fields.len) {
-                    if (kind == .alias) return .{ .file = files.by_path.getIndex(file.path).?, .container = .main_struct_inst, .name = null };
+                    if (kind == .alias) return Namespace.init(files.by_path.getIndex(file.path).?, .main_struct_inst, null);
                     return error.ExpectedFunction;
                 }
                 start = .{ .decl = fields[rest] };

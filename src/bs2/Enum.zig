@@ -59,11 +59,7 @@ pub fn number(e: *const Enum, index: usize) Number {
 }
 
 pub fn namespace(e: *const Enum, files: *const Files) !Files.Namespace {
-    return .{
-        .file = files.by_path.getIndex(e.key.file.path).?,
-        .container = e.key.index,
-        .name = e.name orelse return error.UnsupportedEnum,
-    };
+    return .init(files.by_path.getIndex(e.key.file.path).?, e.key.index, e.name orelse return error.UnsupportedEnum);
 }
 
 // Layout queries need only the bit count. Values need an IR carrier.

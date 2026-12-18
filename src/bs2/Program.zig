@@ -6589,7 +6589,7 @@ fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?I
             const array = p.storeOperands(a);
             const elem = generic.Callback.Binding.substitute(outer, array.rhs);
             const child = try p.callbackRecord(elem, resolver, owner);
-            return p.errorArray(.{ .mode = .value, .params = &.{}, .len = array.lhs, .elem = elem }, child, try p.errorSet(bin.lhs, resolver), false);
+            return p.errorArray(.{ .mode = .value, .params = &.{}, .len = array.lhs, .qualified_len = false, .elem = elem }, child, try p.errorSet(bin.lhs, resolver), false);
         };
         const record = try p.callbackRecord(payload, resolver, owner);
         // Cache the spelling of both sides, never an imported set or enum.

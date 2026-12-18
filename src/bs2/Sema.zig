@@ -577,7 +577,7 @@ const UnionType = struct {
         const path = try names.read(&ty.file.program.zir, ref, null, &fields);
         const def = try s.typeDefinition(ty.file, path, &reached);
         const inst = namespace.structIndex(&def.file.program.zir, def.ref) orelse return error.UnsupportedUnionType;
-        const ns: Files.Namespace = .{ .file = s.files.by_path.getIndex(def.file.path).?, .container = inst, .name = null };
+        const ns: Files.Namespace = .init(s.files.by_path.getIndex(def.file.path).?, inst, null);
         const record = try def.file.program.recordType(inst) orelse try PointerLayout.valueRecord(s, ns, &reached) orelse return error.UnsupportedUnionType;
         try s.visit(reached.items);
         return record;
@@ -590,7 +590,7 @@ const UnionType = struct {
         const p = &ty.file.program;
         const inst = namespace.structIndex(&p.zir, ref) orelse return null;
         if (try p.recordType(inst)) |record| return record;
-        const ns: Files.Namespace = .{ .file = s.files.by_path.getIndex(ty.file.path).?, .container = inst, .name = null };
+        const ns: Files.Namespace = .init(s.files.by_path.getIndex(ty.file.path).?, inst, null);
         const layout = try PointerLayout.resolve(s, ns, 0);
         try s.visit(layout.reached);
         const record = try layout.materialize(s, ns, .global);
@@ -3074,7 +3074,7 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
         const ns: Files.Namespace = if (scope == .file_namespace) scope.file_namespace else blk: {
             const record = s.reads.items[if (is_default) scope.record_default else scope.file_record].fact.record;
             const index = s.files.by_path.getIndex(record.file) orelse return error.UnknownNamespace;
-            break :blk .{ .file = index, .container = record.inst, .name = record.name };
+            break :blk .init(index, record.inst, record.name);
         };
         const file = s.files.by_path.values()[ns.file];
         if (ns.container != .main_struct_inst) member: {
@@ -3734,7 +3734,7 @@ fn checkLocal(s: *Sema, owner: Inst.Index) !void {
             const ns = s.namespaces.items[try s.localOrdinal(owner)];
             if (ns.captures.len != 0 or s.caller.instance.len != 0) return error.UnsupportedDeclaration;
             const reached = try s.arena.alloc(Files.Namespace, 1);
-            reached[0] = .{ .file = s.files.by_path.getIndex(s.file.path).?, .container = owner, .name = ns.name };
+            reached[0] = .init(s.files.by_path.getIndex(s.file.path).?, owner, ns.name);
             return s.visit(reached);
         }
         if (decl.kind != .@"comptime") continue;
@@ -3834,7 +3834,7 @@ pub fn replay(s: *Sema, bindings: []const Dependency, queries: []const Dependenc
         // it before rebinding method calls, even for an anonymous argument.
         if (read.fact != .record or read.fact.record.inst != .main_struct_inst) return false;
         if (try file.program.recordType(.main_struct_inst) != null) return false;
-        const ns: Files.Namespace = .{ .file = s.files.by_path.getIndex(file.path).?, .container = .main_struct_inst, .name = null };
+        const ns: Files.Namespace = .init(s.files.by_path.getIndex(file.path).?, .main_struct_inst, null);
         const record = PointerLayout.valueRecord(s, ns, null) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return false,
@@ -5490,7 +5490,7 @@ fn nominalType(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWa
             ty.pointer_mutable = mutable;
             return ty;
         },
-        .extended => .{ .file = file, .ref = child },
+        .extended => .direct(file, child),
         .decl_val, .field_ptr_load, .import => blk: {
             var fields: [names.max_fields][]const u8 = undefined;
             const path = names.readLexical(&p.zir, child, null, &fields) catch return null;
@@ -5521,7 +5521,7 @@ fn lookupMember(s: *Sema, file: *const Files.File, path: ?names.Path, query: agg
     const def: Files.MemberType = if (path) |target| s.files.memberType(s.arena, file, walk.container, target, &walk.reached, &origin) catch |err| switch (err) {
         error.PrivateFunction, error.UnknownFunction, error.UnknownNamespace, error.ExpectedNamespace, error.MissingMember, error.NameTooDeep => |failure| return s.pathFailure(failure, file, expr, origin),
         else => return err,
-    } else .{ .file = file, .ref = (walk.owner() orelse Inst.Index.main_struct_inst).toRef() };
+    } else .direct(file, (walk.owner() orelse Inst.Index.main_struct_inst).toRef());
     return s.declaredMember(def, query, walk, depth) catch |err| switch (err) {
         error.ExpectedNamespace => return s.pathFailure(error.ExpectedNamespace, file, expr, origin),
         else => return err,
@@ -5639,7 +5639,7 @@ const LayoutQuery = struct {
         if (p.zir.getStructDecl(container).field_align_body_lens != null) return error.UnsupportedSignature;
         if (name != null or try needsFieldLookup(p, container, .global)) {
             const s = q.sema;
-            const ns: Files.Namespace = .{ .file = s.files.by_path.getIndex(q.file.path).?, .container = container, .name = name };
+            const ns: Files.Namespace = .init(s.files.by_path.getIndex(q.file.path).?, container, name);
             const layout = try PointerLayout.resolve(s, ns, 0);
             try q.scalar.?.walk.reached.appendSlice(s.arena, layout.reached);
             return layout.materialize(s, ns, .global);
@@ -5684,7 +5684,7 @@ const LayoutQuery = struct {
             return result;
         }
         if (namespace.containerIndex(&p.zir, ref) != null or ref == .empty_tuple_type) {
-            const result = try s.declaredMember(.{ .file = q.file, .ref = ref }, query, walk, depth);
+            const result = try s.declaredMember(.direct(q.file, ref), query, walk, depth);
             if (q.scalar == null and walk.named_type) try s.visit(walk.reached.items);
             return result;
         }
@@ -5692,7 +5692,7 @@ const LayoutQuery = struct {
             const local = try s.typeBinding(ref);
             if (s.nominalIdentity(local)) |owner| {
                 if (owner.pointer_mutable != null) return error.TypeMismatch;
-                const result = try s.declaredMember(.{ .file = owner.file, .ref = owner.index.toRef() }, query, walk, depth);
+                const result = try s.declaredMember(.direct(owner.file, owner.index.toRef()), query, walk, depth);
                 try s.visit(walk.reached.items);
                 return result;
             }
@@ -6076,7 +6076,7 @@ const LayoutQuery = struct {
                 const p = &ty.file.program;
                 if (namespace.structIndex(&p.zir, ref)) |inst| {
                     if (p.zir.getStructDecl(inst).layout == .auto and try p.recordType(inst) == null) {
-                        const ns: Files.Namespace = .{ .file = q.sema.files.by_path.getIndex(ty.file.path).?, .container = inst, .name = null };
+                        const ns: Files.Namespace = .init(q.sema.files.by_path.getIndex(ty.file.path).?, inst, null);
                         const layout = try PointerLayout.resolve(q.sema, ns, depth + 1);
                         if (q.scalar) |ctx| try ctx.walk.reached.appendSlice(q.sema.arena, layout.reached) else try q.sema.visit(layout.reached);
                         break :blk layout.layout;
@@ -6094,7 +6094,7 @@ const LayoutQuery = struct {
         const s = q.sema;
         const index = s.files.by_path.getIndex(file).?;
         if (s.files.by_path.values()[index].program.zir.typeDecls(inst).len == 0) return;
-        const ns: Files.Namespace = .{ .file = index, .container = inst, .name = name };
+        const ns: Files.Namespace = .init(index, inst, name);
         if (q.scalar) |ctx| return ctx.walk.reached.append(s.arena, ns);
         try s.visit(try s.arena.dupe(Files.Namespace, &.{ns}));
     }
@@ -7842,7 +7842,7 @@ fn memberType(s: *Sema, p: *const Program, e: Program.Enclosing, index: Inst.Ind
                 try s.checkNamespace(file, .{ .source = e.source, .prefix = ty.symbol, .owner = r.inst, .factory = r.factory, .factory_file = file });
             } else {
                 const reached = try s.arena.alloc(Files.Namespace, 1);
-                reached[0] = .{ .file = s.files.by_path.getIndex(r.file).?, .container = r.inst, .name = r.name };
+                reached[0] = .init(s.files.by_path.getIndex(r.file).?, r.inst, r.name);
                 try s.visit(reached);
             }
             break;
@@ -9639,7 +9639,9 @@ const NamedParams = struct {
         const path = e.prefix[params.file.path.len + 1 ..];
         const parts = std.mem.cutScalarLast(u8, path, ':') orelse return null;
         if (!std.mem.eql(u8, parts[1], try p.declName(ref)) or namespace.structIndex(&p.zir, e.owner.toRef()) == null) return null;
-        return try params.incompleteType(.{ .file = params.sema.files.by_path.getIndex(params.file.path).?, .container = e.owner, .name = path });
+        const ns: Files.Namespace = .{ .file = params.sema.files.by_path.getIndex(params.file.path).?, .container = e.owner, .parent = e.parent orelse .main_struct_inst, .name = path };
+        const elem = try params.incompleteType(ns);
+        return elem;
     }
 
     pub fn pointerIdentity(params: *NamedParams, ref: Inst.Ref) !Program.Element {
@@ -9665,7 +9667,7 @@ const NamedParams = struct {
             else => return error.UnsupportedSignature,
         }
         try s.visit(reached.items);
-        return params.incompleteType(.{ .file = s.files.by_path.getIndex(def.file.path).?, .container = owner, .name = def.prefix });
+        return params.incompleteType(def.container(s.files, owner));
     }
 
     pub fn factoryPointee(params: *NamedParams, i: Inst.Index) !Program.Element {
@@ -9678,7 +9680,7 @@ const NamedParams = struct {
 
         const body = target.argument;
         const arg = try Program.generic.operand(p.zir, i, body[body.len - 1]);
-        var ty: Files.MemberType = .{ .file = params.file, .ref = arg };
+        var ty: Files.MemberType = .direct(params.file, arg);
         if (body.len != 1) {
             var fields: [names.max_fields][]const u8 = undefined;
             const path = try SetWalk.path(p, body[0 .. body.len - 1], arg, &fields);
@@ -9708,7 +9710,7 @@ const NamedParams = struct {
             const owner = &params.file.program;
             if (params.file == s.file and owner.tag(i) == .decl_val) {
                 if (try s.localUnion(ref)) |u| {
-                    const elem = try params.incompleteType(.{ .file = s.files.by_path.getIndex(params.file.path).?, .container = u.owner, .name = try owner.declName(ref) });
+                    const elem = try params.incompleteType(.init(s.files.by_path.getIndex(params.file.path).?, u.owner, try owner.declName(ref)));
                     return elem;
                 }
             }
@@ -9717,9 +9719,9 @@ const NamedParams = struct {
                 const ns = try s.arena.create(Files.Namespace);
                 if (params.enclosing) |e| {
                     if (e.source != null or e.factory != null or namespace.structIndex(&owner.zir, e.owner.toRef()) == null) return error.UnsupportedSignature;
-                    ns.* = .{ .file = file, .container = e.owner, .name = e.prefix[params.file.path.len + 1 ..] };
+                    ns.* = .{ .file = file, .container = e.owner, .parent = e.parent orelse .main_struct_inst, .name = e.prefix[params.file.path.len + 1 ..] };
                 } else {
-                    ns.* = .{ .file = file, .container = .main_struct_inst, .name = null };
+                    ns.* = .init(file, .main_struct_inst, null);
                 }
                 try s.visit(ns[0..1]);
                 const elem = try params.incompleteType(ns.*);
@@ -10832,7 +10834,7 @@ fn typeDefinition(s: *Sema, owner: *const Files.File, target: names.Path, reache
                     if (op == .enum_decl) def.enum_name = qualified else {
                         def.union_name = qualified;
                         if (file.program.zir.typeDecls(i).len != 0)
-                            try reached.append(s.arena, .{ .file = s.files.by_path.getIndex(file.path).?, .container = i, .name = qualified });
+                            try reached.append(s.arena, .init(s.files.by_path.getIndex(file.path).?, i, qualified));
                     }
                 },
                 else => {},
@@ -16677,7 +16679,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
                 } };
                 if (member.ty == .layout_only) {
                     const file = s.files.by_path.getIndex(ty.file).?;
-                    const layout = try PointerLayout.resolve(s, .{ .file = file, .container = ty.inst, .name = ty.name }, 0);
+                    const layout = try PointerLayout.resolve(s, .init(file, ty.inst, ty.name), 0);
                     const owner = s.files.by_path.values()[file];
                     const ptr = try pointer.decode(&owner.program.zir, layout.fields[index].raw.ty) orelse return null;
                     return s.loadRecordPointer(owner, ptr, obj.record.ptr, member.offset, obj.record.borrows_local);
@@ -24932,11 +24934,7 @@ const PointerLayout = struct {
             if (member.ref.toIndex() == null) return storage(s, member.file, null, member.ref, field, depth, reached);
             const index = namespace.containerIndex(&member.file.program.zir, member.ref) orelse return error.UnsupportedSignature;
             switch (member.file.program.data(index).extended.opcode) {
-                .struct_decl => break :blk .{
-                    .file = s.files.by_path.getIndex(member.file.path).?,
-                    .container = index,
-                    .name = member.prefix,
-                },
+                .struct_decl => break :blk member.container(s.files, index),
                 .enum_decl => {
                     const e = try s.fileEnum(member.file, index, null);
                     if (field) |f| f.enumeration = e;
@@ -25006,7 +25004,7 @@ const PointerLayout = struct {
             // A nested record such as net.Stream.ReadResult resolves through
             // its parent namespace, not as a file-level record alias.
             if (field == null and def.file.program.data(i).extended.opcode == .struct_decl) {
-                return recordStorage(s, .{ .file = s.files.by_path.getIndex(def.file.path).?, .container = i, .name = null }, null, depth, reached);
+                return recordStorage(s, .init(s.files.by_path.getIndex(def.file.path).?, i, null), null, depth, reached);
             }
             if (def.file.program.data(i).extended.opcode != .enum_decl) return error.UnsupportedSignature;
             const e = try s.fileEnum(def.file, i, def.enum_name);
@@ -25096,7 +25094,7 @@ const PointerLayout = struct {
             if (ref == .void_type or ref == .noreturn_type) continue;
             const layout = if (namespace.structIndex(&p.zir, ref)) |inst| blk: {
                 variants = null;
-                const ns: Files.Namespace = .{ .file = s.files.by_path.getIndex(file.path).?, .container = inst, .name = null };
+                const ns: Files.Namespace = .init(s.files.by_path.getIndex(file.path).?, inst, null);
                 break :blk try recordStorage(s, ns, null, depth, reached);
             } else if (try pointer.decode(&p.zir, ref)) |ptr| blk: {
                 variants = null;
@@ -25297,7 +25295,7 @@ const PointerLayout = struct {
                 return integerLayout(s, ty.carrier);
             }
             if (decl.layout != .@"extern") return error.UnsupportedUnionType;
-            return recordStorage(s, .{ .file = s.files.by_path.getIndex(member.file.path).?, .container = i, .name = member.prefix }, field, depth, &walk.reached);
+            return recordStorage(s, member.container(s.files, i), field, depth, &walk.reached);
         }
         try checkExternField(p, member.ref);
         const scalar = try Program.Scalar.fromRef(member.ref);
@@ -26916,7 +26914,7 @@ fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.
         };
         if (use == .statement) {
             if (known_success) return false;
-            const key = Operand.typed(byte, status);
+            const key: Operand = .typed(byte, status);
             const failed = try s.failureEdge(call.ty, status);
             if (failed == .known) return failed.known and try s.statementSwitch(block, handler, key, cases, result, depth);
             // Join live error arms first, then merge their definitions with
@@ -38659,7 +38657,7 @@ const RecordAttributes = struct {
     fn fieldType(a: RecordAttributes, s: *Sema) !Local {
         const name = a.owner.fieldName(a.index);
         var walk: ScalarWalk = .{};
-        const result = try s.declaredMember(.{ .file = a.owner.file, .ref = a.owner.inst.toRef() }, .{ .kind = .field_type, .name = name }, &walk, 0);
+        const result = try s.declaredMember(.direct(a.owner.file, a.owner.inst.toRef()), .{ .kind = .field_type, .name = name }, &walk, 0);
         if (walk.named_type) try s.visit(walk.reached.items);
         return switch (result) {
             .ty => |ty| .{ .type_value = ty },
@@ -38832,7 +38830,7 @@ fn nominalMemberType(s: *Sema, t: NominalType, name: []const u8) !Local {
         if (p.tag(i) != .error_union_type and !isTupleDecl(p, i) and namespace.containerIndex(&p.zir, ref) == null) return error.UnsupportedUnionType;
     } else if (body.len != 1 or literalType(p, ref) == null) return error.TypeMismatch;
     const reached = try s.arena.alloc(Files.Namespace, 1);
-    reached[0] = .{ .file = s.files.by_path.getIndex(t.file.path).?, .container = t.index, .name = null };
+    reached[0] = .init(s.files.by_path.getIndex(t.file.path).?, t.index, null);
     try s.visit(reached);
     if (t.file != s.file or !s.type_result) {
         if (ref.toIndex()) |i| {
@@ -39359,11 +39357,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
         .optional_single => |ty| s.loadOptionalSingle(.{ .ty = ty, .ptr = try s.fieldPtr(record.ptr, f.offset), .local_storage = record.borrows_local }),
         .many => |many| s.loadCursor(owner, &.element(try s.fieldPtr(record.ptr, f.offset), many, record.borrows_local)),
         .record_pointer => |field| blk: {
-            if (field.optional) return s.loadOptionalRecordPointer(.{
-                .file = s.files.by_path.getIndex(record.ty.file).?,
-                .container = record.ty.inst,
-                .name = record.ty.name,
-            }, field, record.ptr, f.offset, record.borrows_local);
+            if (field.optional) return s.loadOptionalRecordPointer(.init(s.files.by_path.getIndex(record.ty.file).?, record.ty.inst, record.ty.name), field, record.ptr, f.offset, record.borrows_local);
             const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } });
             if (field.optional_child) |child| return .{ .optional_record_address = .{
                 .ty = try s.bodyRecord(child) orelse return error.UnsupportedSignature,

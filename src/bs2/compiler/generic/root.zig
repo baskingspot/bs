@@ -51,7 +51,7 @@ pub const Array = struct {
     mode: Mode,
     params: []const Inst.Index,
     len: Inst.Ref,
-    qualified_len: bool = false,
+    qualified_len: bool,
     elem: Inst.Ref,
 };
 
