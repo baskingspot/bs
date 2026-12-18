@@ -566,6 +566,85 @@ test "optional pointer coercion rejects incompatible children, lost const and es
     , "start"));
 }
 
+test "optional slice parameters distinguish zero addresses and preserve array qualifiers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn size(x: ?[]allowzero const u8, bias: usize) usize {
+        \\    if (x == null) return 9;
+        \\    return x.?.len + bias;
+        \\}
+        \\fn forward(x: ?[]allowzero const u8) usize {
+        \\    var bias: usize = 3;
+        \\    while (x) |part| {
+        \\        bias += 1 + part.len;
+        \\        break;
+        \\    }
+        \\    return size(x, bias);
+        \\}
+        \\fn check() u8 {
+        \\    var a = "abc";
+        \\    _ = &a;
+        \\    const b: ?[:0]const u8 = a;
+        \\    return b.?[2];
+        \\}
+        \\export fn start() u8 {
+        \\    const p: [*]allowzero const u8 = @ptrFromInt(0);
+        \\    if (forward(p[0..0]) != 4 or forward(null) != 9 or size("ab", 3) != 5) unreachable;
+        \\    if (comptime check() != 99) unreachable;
+        \\    return check();
+        \\}
+    , "start", 99);
+    const call = "export fn start() u8 { return read(\"abc\"); }";
+    try testing.expectError(error.TypeMismatch, s.begin("fn read(x: ?[]allowzero u8) u8 { return x.?[0]; }" ++ call, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("fn read(x: ?[:0]const u8) u8 { return x.?[0]; } export fn start() u8 { const x: []const u8 = \"abc\"; return read(x); }", "start"));
+}
+
+test "comptime optional slice casts retain the descriptor in a nested evaluation" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn second(s: []const u8) u8 { return s[1]; }
+        \\export fn start() u8 {
+        \\    const result: ?[]const u8 = comptime blk: {
+        \\        const slice: []const u8 = "abc";
+        \\        break :blk @ptrCast(slice);
+        \\    };
+        \\    const b = comptime second(result.?);
+        \\    if (b != 98 or result.?.len != 3) unreachable;
+        \\    return result.?[0];
+        \\}
+    , "start", 97);
+}
+
+test "generic arguments retain the status and payload of fallible optional slices" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn inner(x: ?[]u8, fail: bool) !?[]u8 {
+        \\    if (fail) return error.Bad;
+        \\    return x;
+        \\}
+        \\fn outer(x: ?[]u8, fail: bool) !?[]const u8 { return inner(x, fail); }
+        \\fn payload(args: anytype) u8 {
+        \\    if (args[0] == null) return 3;
+        \\    return args[0].?[0];
+        \\}
+        \\fn read(v: anytype) u8 {
+        \\    if (v) |x| {
+        \\        return payload(.{x});
+        \\    } else |err| {
+        \\        if (err != error.Bad) unreachable;
+        \\        return 7;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var buf = [_]u8{41};
+        \\    return read(outer(&buf, false)) + read(outer(null, false)) + read(outer(null, true));
+        \\}
+    , "start", 51);
+}
+
 test "optional slice slots pass empty and null as distinct values" {
     var s = Session.init(gpa);
     defer s.deinit();

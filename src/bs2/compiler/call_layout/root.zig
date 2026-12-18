@@ -19,6 +19,7 @@ pub const CallLayout = struct {
         callback,
         vector,
         wide,
+        tagged_slice,
         passing: Passing,
     };
 
@@ -29,6 +30,7 @@ pub const CallLayout = struct {
             .erased => 0,
             .callback, .vector => 1,
             .wide => 2,
+            .tagged_slice => 3,
             .passing => |mode| mode.words(),
         });
         if (shape == .vector) layout.vectors.set(span.start);
@@ -63,6 +65,7 @@ test "every placement from every reachable prefix matches a flat word list" {
         .{ .shape = .callback, .words = "f" },
         .{ .shape = .vector, .words = "x" },
         .{ .shape = .wide, .words = "lh" },
+        .{ .shape = .tagged_slice, .words = "pnt" },
         .{ .shape = .{ .passing = .value }, .words = "v" },
         .{ .shape = .{ .passing = .read_only }, .words = "p" },
         .{ .shape = .{ .passing = .const_array }, .words = "p" },

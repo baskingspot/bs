@@ -124,6 +124,8 @@ const Descriptor = struct {
 };
 const Sequence = struct {
     allow_zero: bool = false,
+    // Only ?[]allowzero parameters lack a null address niche.
+    present: ?ir.Ref = null,
     elem: Program.Element,
     ptr: ir.Ref,
     len: ir.Ref,
@@ -1052,8 +1054,12 @@ const Local = union(enum) {
         return value;
     }
 
-    fn optionalParameter(ty: Program.Parameter, param: Inst.Index, ptr: ir.Ref, extra: ?ir.Ref) Local {
-        if (ty.passing.isSlice()) return .{ .optional_slice = Sequence.sliceValue(.{ .elem = ty.elem, .passing = ty.passing, .alignment = ty.alignment }, param.toRef(), ptr, extra.?) };
+    fn optionalParameter(ty: Program.Parameter, param: Inst.Index, ptr: ir.Ref, extra: ?ir.Ref, present: ?ir.Ref) Local {
+        if (ty.passing.isSlice()) {
+            var seq: Sequence = .sliceValue(.{ .elem = ty.elem, .passing = ty.passing, .alignment = ty.alignment }, param.toRef(), ptr, extra.?);
+            seq.present = present;
+            return .{ .optional_slice = seq };
+        }
         return .{ .optional_single = .{ .ty = ty.singleType(), .ptr = ptr, .present = extra } };
     }
 
@@ -2432,9 +2438,13 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
         }
     }
     // Rebase every view of one immutable literal onto the same interpreter address.
-    if ((local == .sequence and local.sequence.writer == .none) or (local == .slice_ptr and !local.slice_ptr.writable) or (local == .pointer and !local.pointer.writable and local.pointer.record_writer == null)) {
-        var captured = local;
-        const ptr = if (local == .sequence) &captured.sequence.ptr else if (local == .pointer) &captured.pointer.ptr else &captured.slice_ptr.ptr;
+    var captured_view = local;
+    const view = switch (captured_view) {
+        .sequence, .optional_slice => |*seq| if (seq.writer == .none and seq.present == null) seq else null,
+        else => null,
+    };
+    if (view != null or (local == .slice_ptr and !local.slice_ptr.writable) or (local == .pointer and !local.pointer.writable and local.pointer.record_writer == null)) {
+        const ptr = if (view) |seq| &seq.ptr else if (local == .pointer) &captured_view.pointer.ptr else &captured_view.slice_ptr.ptr;
         if (try outer.staticAddress(ptr.*)) |addr| {
             const base = outer.values.items[addr.base].kind;
             if (base == .data) literal: {
@@ -2444,14 +2454,14 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
                 if (kind == .literal_aggregate and kind.literal_aggregate.slots.len != 0) return error.RuntimeArgument;
                 const address = try s.captureLiteral(addr.base, kind);
                 ptr.* = try s.fieldPtr(address, @intCast(addr.offset));
-                if (local == .sequence) {
-                    captured.sequence.len = try s.coerce(.{ .literal = try local.sequence.fixedLen(outer) }, usize_type);
-                    captured.sequence.sentinel = local.sequence.exactSentinel(outer);
-                    captured.sequence.sentinel_binding = null;
+                if (view) |seq| {
+                    seq.len = try s.coerce(.{ .literal = try seq.fixedLen(outer) }, usize_type);
+                    seq.sentinel = seq.exactSentinel(outer);
+                    seq.sentinel_binding = null;
                 } else if (local == .slice_ptr) if (local.slice_ptr.extent) |limit| {
-                    captured.slice_ptr.extent = try s.captureWord(outer.values.items[limit]);
+                    captured_view.slice_ptr.extent = try s.captureWord(outer.values.items[limit]);
                 };
-                return captured;
+                return captured_view;
             }
         }
     }
@@ -3722,7 +3732,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         else if (info.signature.optional_records.isSet(index))
             .{ .optional_record = .{ .ty = ty.elem.record, .ptr = try s.parameter(slot, .qword) } }
         else if (info.signature.optional_pointers.isSet(index))
-            .optionalParameter(ty, param, try s.parameter(slot, .qword), if (span.len == 2) try s.parameter(slot + 1, .qword) else null)
+            .optionalParameter(ty, param, try s.parameter(slot, .qword), if (span.len >= 2) try s.parameter(slot + 1, .qword) else null, if (span.len == 3) try s.parameter(slot + 2, .qword) else null)
         else if (ty.passing == .minimal)
             try s.minimalParameter(slot)
         else if (ty.wideInteger()) |int|
@@ -3882,7 +3892,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             .target_cpu => .target_cpu,
             .options => |o| .{ .options = o.fields },
             .inline_tuple => |addr| if (addr) |ptr| .{ .empty_tuple_ptr = ptr } else continue,
-            .tuple, .inline_info => continue,
+            .tuple, .inline_local => continue,
             .inline_union => |info| .{ .reflected_union = info },
             .inline_callback_type => |sig_type| .{ .function_pointer_type = .{ .callback = sig_type } },
             .inline_error => |arg_error| .{ .captured_error = .{ .names = arg_error.names, .ref = arg_error.status } },
@@ -8549,7 +8559,7 @@ const NamedParams = struct {
     enums: [Program.max_parameters]?*const Enum = @splat(null),
     records: [Program.max_parameters]?PackedParam = @splat(null),
     unions: [Program.max_parameters]?*UnionArg = @splat(null),
-    infos: [Program.max_parameters]*const Local = undefined,
+    inline_locals: [Program.max_parameters]*const Local = undefined,
     result: ?*const Enum = null,
     vector_result: ?Program.Vector = null,
     union_result: ?Inst.Ref = null,
@@ -12219,7 +12229,11 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             }
             if (value == .optional_error) return .{ .captured_error = value.optional_error };
             if (value == .optional_identity) return .{ .error_identity = value.optional_identity };
-            if (value == .optional_slice) return .{ .sequence = value.optional_slice };
+            if (value == .optional_slice) {
+                var seq = value.optional_slice;
+                seq.present = null;
+                return .{ .sequence = seq };
+            }
             if (value == .incomplete_pointer and value.incomplete_pointer.optional) {
                 var ptr = value.incomplete_pointer;
                 ptr.optional = false;
@@ -14470,6 +14484,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             const ptr = p.data(inst).un_node.operand;
             if (s.locals.get(ptr)) |local| switch (local) {
                 .slice_address => return local,
+                .sequence => |seq| if (seq.array_ptr) return local,
                 .single_slot => return try s.infer(base, depth + 1, null),
                 .comptime_slice => |cell| return .{ .sequence = cell.value.* },
                 else => {},
@@ -15494,6 +15509,7 @@ fn newCursor(s: *Sema, elem: Program.Element, passing: pointer.Passing, optional
 }
 
 fn bindCursor(s: *Sema, ref: Inst.Ref, seq: Sequence, optional: bool) !void {
+    if (optional and seq.allow_zero) return error.UnsupportedSignature;
     const ty = try seq.sliceType(s);
     const cursor = try s.newCursor(seq.elem, ty.passing, optional);
     cursor.sentinel_bits = ty.sentinel_bits;
@@ -23792,7 +23808,14 @@ fn guardedOptional(s: *Sema, split: ir.Ref, source: Inst.Ref) !Edge {
     try s.beginElse(split);
     const scalar = value == .optional;
     const absent = try s.coerce(.{ .literal = @intFromBool(scalar and second == null) }, usize_type);
-    if (second) |extra| {
+    if (value == .optional_slice and value.optional_slice.present != null) {
+        const seq = &value.optional_slice;
+        const no = try s.endArm(absent);
+        try s.joinOperands(yes, no, &.{ seq.ptr, seq.len, seq.present.? }, &.{ absent, absent, absent });
+        seq.ptr = try s.merge(split, yes, no, .qword);
+        seq.len = try s.merge(split, yes, no, .qword);
+        seq.present = try s.merge(split, yes, no, .qword);
+    } else if (second) |extra| {
         const other = if (scalar) try s.coerce(.{ .literal = 1 }, byte) else absent;
         const no = try s.endArm(absent);
         const joined = try s.mergePair(split, yes, no, .{ first.*, extra.* }, .{ absent, other });
@@ -27446,7 +27469,7 @@ fn optionalCompare(s: *Sema, op: std.math.CompareOperator, local: Local) !Edge {
     if (local == .optional_wide) return s.compare(op, try s.widePresence(local), try s.widePresence(.null_value), byte);
     const tag: struct { ref: ir.Ref, ty: Int = usize_type, absent: u1 = 0 } = switch (local) {
         .optional_string, .optional_identity => |ptr| .{ .ref = ptr },
-        .optional_slice => |slice| .{ .ref = slice.ptr },
+        .optional_slice => |slice| .{ .ref = slice.present orelse slice.ptr },
         .slice_ptr => |ptr| if (ptr.is_c) .{ .ref = ptr.ptr } else return error.TypeMismatch,
         .incomplete_pointer => |ptr| if (ptr.optional) .{ .ref = ptr.ptr } else return error.TypeMismatch,
         .optional_single => |ptr| .{ .ref = ptr.present orelse ptr.ptr },
@@ -27817,6 +27840,7 @@ fn inferredCall(s: *Sema, arg: Inst.Ref, depth: u32, codes: *ErrorNames) !?Local
     switch (call.ty) {
         .error_void => call.ty.error_void = set,
         .error_scalar => |*r| r.errors = set,
+        .error_slice => |*r| r.errors = set,
         else => return error.UnsupportedSignature,
     }
     if (s.query_depth == 0) call.value = try s.convertCodes(.{ .names = codes, .ref = try s.errorStatus(call.*) }, call.value, set, null, .implicit);
@@ -28994,6 +29018,7 @@ fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) any
     if (result == .optional_enum) return .{ .optional_enum = result.optional_enum };
     const call = result.emitted;
     if (call.ty == .plain_void) return .void_value;
+    if (call.ty == .error_slice and context.names != null) return .{ .fallible = call };
     if (call.ty == .optional_union or (call.ty == .error_array and call.ty.error_array.optional)) return .{ .optional_union = call };
     if (call.ty == .bare_error or call.ty == .optional_error) return s.decodeErrorWord(call.ty, call.value);
     if ((call.ty == .error_scalar or call.ty == .error_void or call.ty == .error_never) and (call.ty.errors() != null or context.names != null) and call.result_ptr == null) return .{ .fallible = call };
@@ -29320,7 +29345,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
             if ((try seq.sliceInfo(s)).child == byte) continue;
         }
         switch (element.*) {
-            .integer, .wide_int, .spill, .boolean, .float, .float_literal, .type_value, .enum_value, .tuple, .void_value, .anonymous, .null_value, .enum_literal => {},
+            .integer, .wide_int, .spill, .boolean, .float, .float_literal, .type_value, .enum_value, .tuple, .void_value, .anonymous, .null_value, .enum_literal, .optional_slice => {},
             .record => |r| if (r.borrow != .none or r.ty.hasBorrow(.any)) return error.UnsupportedExpression,
             else => return error.UnsupportedExpression,
         }
@@ -29342,6 +29367,11 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, borrows_loca
         .tuple => |tuple| {
             needs_expansion = true;
             _ = try s.checkTuple(tuple.values, is_comptime, borrows_local, remaining, depth + 1);
+        },
+        .optional_slice => |seq| {
+            if (is_comptime) return error.RuntimeArgument;
+            if (seq.local_storage) borrows_local.* = true;
+            needs_expansion = true;
         },
         .sequence => |seq| {
             if (seq.local_storage) borrows_local.* = true;
@@ -30642,6 +30672,7 @@ const CallArguments = struct {
                 const seq = try s.optionalSliceValue(.{ .elem = ty.elem, .passing = ty.passing, .alignment = ty.alignment }, arg, depth + 1);
                 s.includeSequence(&a.local, arg, seq);
                 a.inputs[slot..][0..2].* = .{ seq.ptr, seq.len };
+                if (ty.tagged_optional) a.inputs[slot + 2] = seq.present orelse try s.coerce(.{ .literal = 1 }, usize_type);
             } else {
                 const ptr = try s.optionalSingleValue(ty.singleType(), arg, depth + 1);
                 a.local.data = a.local.data or ptr.local_storage;
@@ -31322,10 +31353,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 try sig.checkCallback(callee, proto, &try s.callbackSignature(key));
                 break :blk .{ .function = key };
             } else if (try s.reflectionArgument(decl.file, param, arg, depth + 1)) |info| blk: {
-                const local = try s.arena.create(Local);
-                local.* = .{ .type_info = info };
-                named.infos[index] = local;
-                break :blk .inline_info;
+                named.inline_locals[index] = info;
+                break :blk .inline_local;
             } else if (Program.Signature.namedComptime(callee, param)) blk: {
                 const expected = try s.namedType(decl.file, param.ty.ref, null);
                 if (expected != .enum_type and callee.tag(param.ty.ref.toIndex().?) == .field_ptr_load) return error.UnsupportedSignature;
@@ -31438,8 +31467,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                             if (try s.argumentFields(i, arg)) |entries| {
                                 const local = try s.arena.create(Local);
                                 local.* = try s.typeFields(entries, depth + 1);
-                                named.infos[index] = local;
-                                break :blk .inline_info;
+                                named.inline_locals[index] = local;
+                                break :blk .inline_local;
                             }
                         }
                     }
@@ -31483,6 +31512,14 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 }
                 if (value == .fallible) {
                     const call = value.fallible;
+                    // The status and indirect slice belong to this expansion.
+                    if (call.ty == .error_slice and call.ty.errors() != null) {
+                        if (call.borrows_local) frame.local.data = true;
+                        const saved = try s.arena.create(Local);
+                        saved.* = value;
+                        named.inline_locals[index] = saved;
+                        break :blk .inline_local;
+                    }
                     if ((call.ty != .error_scalar and call.ty != .error_void) or call.result_ptr != null) return error.UnsupportedSignature;
                     // The packed word alone does not identify the error set on replay.
                     inline_only = true;
@@ -31611,7 +31648,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 op.inferred = .{ .word = ref };
                 break :blk .{ .inferred = ty };
             } else if (param.is_comptime) .{ .value_arg = undefined } else .fixed;
-            if (instance[index] == .inline_enum or instance[index] == .inline_union or instance[index] == .inline_struct or instance[index] == .inline_error or instance[index] == .inline_callback_type or instance[index] == .inline_info or (instance[index] == .extended_float and !param.is_comptime)) {
+            if (instance[index] == .inline_enum or instance[index] == .inline_union or instance[index] == .inline_struct or instance[index] == .inline_error or instance[index] == .inline_callback_type or instance[index] == .inline_local or (instance[index] == .extended_float and !param.is_comptime)) {
                 inline_only = true;
                 continue;
             }
@@ -32084,8 +32121,8 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
     const body_start = child.values.items.len;
     var layout: Program.CallLayout = .empty;
     for (params, 0..) |param, index| {
-        if (decl.instance.len != 0 and decl.instance[index] == .inline_info) {
-            try child.locals.put(s.arena, param.toRef(), named.infos[index].*);
+        if (decl.instance.len != 0 and decl.instance[index] == .inline_local) {
+            try child.locals.put(s.arena, param.toRef(), named.inline_locals[index].*);
             continue;
         }
         if (decl.instance.len != 0 and decl.instance[index] == .inline_tuple and decl.instance[index].inline_tuple == null) {
@@ -32150,7 +32187,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             continue;
         }
         if (sig.optional_pointers.isSet(index)) {
-            try child.locals.put(s.arena, param.toRef(), .optionalParameter(ty, param, inputs[slot], if (span.len == 2) inputs[slot + 1] else null));
+            try child.locals.put(s.arena, param.toRef(), .optionalParameter(ty, param, inputs[slot], if (span.len >= 2) inputs[slot + 1] else null, if (span.len == 3) inputs[slot + 2] else null));
             continue;
         }
         if (ty.passing == .minimal) {
@@ -32775,20 +32812,45 @@ fn arraySource(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, elem: Program.Element
 }
 
 fn optionalSliceValue(s: *Sema, slice: Program.Result.Slice, arg: Inst.Ref, depth: u32) !Sequence {
-    // A byte slice has a nonzero pointer even when empty. Initialize the
-    // length on null too: callers load both words before testing presence.
+    if (depth >= 64) return error.ExpressionTooDeep;
+    const p = &s.file.program;
+    // Keep a pure descriptor in this frame and prove its backing bytes are static.
+    if (arg.toIndex()) |i| if (p.tag(i) == .block_comptime) {
+        const block = p.zir.extraData(Inst.BlockComptime, p.data(i).pl_node.payload_index);
+        const body = p.zir.bodySlice(block.end, block.data.body_len);
+        for (body[0 .. body.len - 1]) |step| switch (p.tag(step)) {
+            .ptr_type, .str, .as_node, .validate_const, .ptr_cast => {},
+            else => return error.UnsupportedExpression,
+        };
+        const seq = try s.optionalSliceValue(slice, try p.result(body), depth + 1);
+        _ = try s.knownStorage(seq);
+        return seq;
+    };
+    // Initialize the length on null too: callers load both words before testing presence.
     if (arg == .null_value) {
         const zero = try s.coerce(.{ .literal = 0 }, usize_type);
-        return Sequence.sliceValue(slice, arg, zero, zero);
+        var seq: Sequence = .sliceValue(slice, arg, zero, zero);
+        if (slice.passing.allowZero()) seq.present = zero;
+        return seq;
     }
     // Array addresses and pointer casts need the payload's destination type.
-    if (arg.toIndex()) |i| if (isAddress(&s.file.program, i) or PointerCast.read(&s.file.program, arg) != null)
+    if (arg.toIndex()) |i| if (p.tag(i) == .as_node and !s.locals.contains(arg)) {
+        const as = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+        if (PointerCast.read(p, as.operand)) |cast| if (try p.optionalSlice(as.dest_type)) |dest| {
+            if (cast.dest != as.dest_type) return error.TypeMismatch;
+            const value = try s.pointerCast(arg, dest, try cast.operand(s, depth), cast.flags);
+            return s.coerceSequence(arg, value.sequence, slice);
+        };
+    };
+    if (arg.toIndex()) |i| if (isAddress(p, i) or PointerCast.read(p, arg) != null)
         return s.sequenceAs(arg, slice, depth);
     const value = try s.borrowSource(arg, slice, depth);
-    return s.coerceSequence(arg, switch (value) {
+    var seq = try s.coerceSequence(arg, switch (value) {
         .sequence, .optional_slice => |seq| seq,
         else => return error.TypeMismatch,
     }, slice);
+    if (slice.passing.allowZero()) seq.present = if (value == .optional_slice) seq.present orelse seq.ptr else null;
+    return seq;
 }
 
 fn sequenceArgument(s: *Sema, arg: Inst.Ref, elem: Program.Element, passing: pointer.Passing, depth: u32) !Sequence {
@@ -33395,7 +33457,9 @@ fn reflectionArgument(s: *Sema, file: *const Files.File, param: Program.generic.
     const def = try s.typeDefinition(file, target, &reached);
     if (!def.is_info) return error.TypeMismatch;
     try s.visit(reached.items);
-    return value.type_info;
+    const saved = try s.arena.create(Local);
+    saved.* = value;
+    return saved;
 }
 
 fn infoUnion(s: *Sema) !*const UnionType {

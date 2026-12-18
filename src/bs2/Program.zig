@@ -2158,6 +2158,7 @@ pub const Parameter = struct {
         if (param.passing == .value and param.elem == .scalar and param.elem.scalar.zeroBit()) return .erased;
         if (param.passing == .array_value and (param.elem.layout().size == 0 or
             (param.array_len == 0 and param.sentinel_bits == null))) return .erased;
+        if (param.tagged_optional and param.passing.isSlice()) return .tagged_slice;
         if (param.wideInteger() != null or param.tagged_optional) return .wide;
         if (param.passing == .value and param.elem == .scalar and param.elem.scalar.wideOptional()) return .wide;
         return .{ .passing = param.passing };
@@ -3189,7 +3190,7 @@ pub const Argument = union(enum) {
     // Expanded tuple arguments borrow the caller's fields. A reference
     // additionally retains the address, even for a zero-bit tuple.
     inline_tuple: ?ir.Ref,
-    inline_info,
+    inline_local,
     inline_struct: StructFields,
     inline_enum: *const Enum,
     inline_union: UnionInfo,
@@ -4077,7 +4078,7 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
             else => error.UnsupportedSignature,
         },
         .type_of => |i| switch (args[i]) {
-            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .undef_arg, .string, .options, .inline_tuple, .inline_info, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .singleton, .function, .inferred_record => error.UnsupportedSignature,
+            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .undef_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .singleton, .function, .inferred_record => error.UnsupportedSignature,
             else => sig.scalarParameter(i),
         },
         .peers => |query| blk: {
@@ -5036,7 +5037,7 @@ pub const Signature = struct {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
             .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record => true,
-            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_info, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
+            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
         };
     }
 
@@ -5539,6 +5540,10 @@ fn optionalChild(p: *const Program, ref: Inst.Ref) !Element {
 }
 
 pub fn optionalPointer(p: *const Program, ref: Inst.Ref) !?Result {
+    return p.decodeOptionalPointer(ref, false);
+}
+
+fn decodeOptionalPointer(p: *const Program, ref: Inst.Ref, parameter: bool) !?Result {
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) != .optional_type) return null;
     var child = p.data(i).un_node.operand;
@@ -5556,8 +5561,8 @@ pub fn optionalPointer(p: *const Program, ref: Inst.Ref) !?Result {
     // Only a niche-encoded inner optional fits in the address word.
     if (nested and (ptr.passing.isSlice() or ptr.passing.acceptsZero())) return error.UnsupportedSignature;
     if (ptr.passing.isSlice()) {
-        // Optional slices use a null address as the niche, not the length.
-        if (ptr.passing.allowZero()) return error.UnsupportedSignature;
+        // Only the private parameter ABI carries a separate presence word.
+        if (ptr.passing.allowZero() and !parameter) return error.UnsupportedSignature;
         return .{ .optional_slice = .{ .elem = .{ .scalar = .{ .integer = try intType(ptr.elem) } }, .passing = ptr.passing, .alignment = alignment } };
     }
     if (ptr.passing.isVolatile() or ptr.passing.terminated()) return error.UnsupportedSignature;
@@ -6061,7 +6066,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
                 nested = .{ .record = record };
             }
         };
-        if (decl.linkage == .normal) if (try p.optionalPointer(ref)) |opt| {
+        if (decl.linkage == .normal) if (try p.decodeOptionalPointer(ref, true)) |opt| {
             sig.optional_pointers.set(index);
             switch (opt) {
                 .optional_single => |single| {
