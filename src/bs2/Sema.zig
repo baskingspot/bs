@@ -10916,6 +10916,7 @@ fn fileEnum(s: *Sema, file: *const Files.File, i: Inst.Index, name: ?[]const u8)
     var tags = enum_tags.Assignment.init(backing, count);
     const ty = try s.arena.create(Enum);
     ty.* = .{ .key = key, .name = name, .tag = tags.tag, .nonexhaustive = decl.nonexhaustive, .fields = .empty };
+    if (decl.has_checks) try s.visit(try s.arena.dupe(Files.Namespace, &.{try ty.namespace(s.files)}));
     try ty.fields.ensureTotalCapacity(s.arena, count);
     if (ty.tag.bits() > 128) ty.large_values = try s.arena.alloc(Number, count);
     var large_keys: std.StringHashMapUnmanaged(void) = .empty;

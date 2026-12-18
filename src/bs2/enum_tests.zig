@@ -6,6 +6,23 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "computed enum tags reach namespace checks again after edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const E = enum(@Int(.unsigned, @bitSizeOf(usize) - 3)) {
+        \\    comptime { if (!valid) @compileError("invalid"); }
+        \\    a = 42, _,
+        \\};
+        \\export fn start() u8 { const n: Alias = E.a; return @intCast(@backingInt(n)); }
+    ;
+    const valid = "const valid = true; const Alias = E; " ++ body;
+    try tests.checkSource(&s, valid, "start", 42);
+    try testing.expectError(error.ComptimeError, s.compile("const valid = false; const Alias = E; " ++ body, "start"));
+    try testing.expectError(error.TypeMismatch, s.compile("const valid = true; const Alias = enum(u61) { a = 42, _ }; " ++ body, "start"));
+    try tests.checkSource(&s, valid, "start", 42);
+}
+
 test "enum namespace constants preserve the signed bits of unnamed tags" {
     var s = Session.init(gpa);
     defer s.deinit();

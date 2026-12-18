@@ -770,6 +770,7 @@ pub fn unionVariants(p: *const Program, arena: Allocator, name: []const u8, inst
 
 fn enumField(p: *const Program, name: []const u8, inst: Inst.Index) !Record.FieldType {
     const e = try enum_decl.read(&p.zir, inst);
+    if (e.has_checks) return error.UnsupportedEnum;
     const backing = if (e.tag_body) |body| try intType(try enum_decl.result(&p.zir, body)) else try Int.init(.unsigned, std.math.log2_int_ceil(u32, @intCast(e.fields.names.len)));
     if (backing.bits() == 0) return error.UnsupportedSignature;
     return .{ .tag = .{ .file = p.file_path, .name = name, .ty = backing, .inst = inst } };
