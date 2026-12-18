@@ -372,7 +372,8 @@ const Revision = struct {
             var text: Io.Writer.Allocating = .init(r.arena);
             try d.writeMessage(&text.writer);
             try wip.addRootErrorMessage(.{
-                .msg = try wip.addString(std.mem.trimEnd(u8, text.written(), "\n")),
+                // Only the final newline belongs to writeMessage, not @compileError.
+                .msg = try wip.addString(std.mem.cutSuffix(u8, text.written(), "\n").?),
                 .src_loc = try wip.addSourceLocation(.{
                     .src_path = try wip.addString(try r.path(d.file)),
                     .line = d.location.line - 1,
@@ -527,6 +528,8 @@ test "listener retries publication after an edit, independent of earlier diagnos
         .{ .leaf = original },
         .{ .leaf = "pub fn leaf() u8 { return (; }", .message = "expected expression, found ';'", .column = 27 },
         .{ .leaf = null, .message = "cannot read src/lib.zig: FileNotFound" },
+        .{ .leaf = "pub fn leaf() u8 { @compileError(\"stop\"); }", .message = "stop", .column = 19 },
+        .{ .leaf = "pub fn leaf() u8 { @compileError(\"stop\\n\\n\"); }", .message = "stop\n\n", .column = 19 },
         .{ .leaf = "pub fn leaf() u8 { return 256; }", .message = "type 'u8' cannot represent integer value '256'", .column = 26 },
         .{ .leaf = edit, .full = true, .message = "NoSpaceLeft" },
         .{ .leaf = edit },
