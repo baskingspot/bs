@@ -1510,6 +1510,39 @@ test "aligned slice pointee alignment does not change the following field offset
     try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
 }
 
+test "an aligned slice loaded through a const record pointer retains its element access" {
+    const root =
+        \\const R = @import("state.zig");
+        \\fn read(ctx: *const anyopaque) usize {
+        \\    const r: *const R = @ptrCast(@alignCast(ctx));
+        \\    return edit(r);
+        \\}
+        \\fn edit(r: *const R) usize {
+        \\    const memory = r.memory;
+        \\    const p: [*]align(8) u8 = memory.ptr;
+        \\    p[1] += 2;
+        \\    return memory.len;
+        \\}
+        \\export fn start() usize {
+        \\    var data align(8) = [_]u8{ 3, 37, 9 };
+        \\    const Storage = struct { pos: usize, memory: []u8 };
+        \\    const r = Storage{ .pos = 0, .memory = &data };
+        \\    return read(&r) + data[1];
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "state.zig", .bytes = "pos: ?*u8, memory: []align(8) u8," },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 42);
+    inline for (.{ "memory: []align(4) u8,", "memory: []align(8) const u8," }) |field| {
+        files[1].bytes = "pos: ?*u8, " ++ field;
+        try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    }
+}
+
 test "imported pointer loads and stores follow edits to embedded storage" {
     const root =
         \\const R = @import("state.zig");

@@ -24714,9 +24714,12 @@ const PointerLayout = struct {
     record: ?*const Program.Record = null,
     global: ?*const Program.Record = null,
 
+    const AlignedBytes = struct { alignment: std.mem.Alignment, passing: pointer.Passing };
+
     const Field = struct {
         raw: *const aggregate.Field,
         value: Program.Record.FieldType = .layout_only,
+        aligned_bytes: ?AlignedBytes = null,
         nested: ?Files.Namespace = null,
         factory: ?*const Program.Record = null,
         underaligned: bool = false,
@@ -24948,7 +24951,10 @@ const PointerLayout = struct {
                 };
                 var walk: ScalarWalk = .{ .container = scope };
                 const q: LayoutQuery = .{ .sema = s, .file = file, .scalar = .{ .walk = &walk, .baseline = baseline } };
-                _ = try pointer.byteAlignment(try q.length(ptr.alignment, depth + 1));
+                const alignment = try pointer.byteAlignment(try q.length(ptr.alignment, depth + 1));
+                if (field != null and child == ref and ptr.child == .u8_type) {
+                    field.?.aligned_bytes = .{ .alignment = alignment, .passing = ptr.passing() };
+                }
                 try reached.appendSlice(s.arena, walk.reached.items);
                 break :blk ptr.passing();
             };
@@ -25500,6 +25506,7 @@ const PointerField = struct {
     offset: u32,
     ty: Inst.Ref,
     value: Program.Record.FieldType,
+    aligned_bytes: ?PointerLayout.AlignedBytes,
     file: *const Files.File,
     enumeration: ?*const Enum,
     nested: ?Files.Namespace,
@@ -25543,6 +25550,7 @@ fn pointerField(s: *Sema, identity: ?*const Inst.Data, name: []const u8) !Pointe
                 const record = try PointerLayout.valueRecord(s, nested, null) orelse break :blk field.value;
                 break :blk .{ .record = record };
             } else try file.program.optionalRecordPointer(field.raw.*, ns.container) orelse field.value,
+            .aligned_bytes = field.aligned_bytes,
             .file = file,
             .enumeration = field.enumeration,
             .nested = field.nested,
@@ -39184,6 +39192,13 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         const f = try s.pointerField(ptr.identity, name);
         if (f.value == .record_pointer) return s.loadOptionalRecordPointer(f.owner, f.value.record_pointer, ptr.ptr, f.offset, ptr.local);
         if (f.value == .record) return s.recordCopy(.{ .ty = f.value.record, .ptr = try s.fieldPtr(ptr.ptr, f.offset) });
+        if (f.aligned_bytes) |bytes| {
+            const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset } } });
+            const len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset + 8 } } });
+            var seq: Sequence = .sliceValue(.{ .elem = .byte, .passing = bytes.passing, .alignment = bytes.alignment }, i.toRef(), addr, len);
+            seq.local_storage = ptr.local;
+            return .{ .sequence = seq };
+        }
         if (f.value == .sentinel_slice and f.value.sentinel_slice.optional and f.value.sentinel_slice.end == .zero_byte) {
             // Null slices have no initialized length word.
             const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset } } });
