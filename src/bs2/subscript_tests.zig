@@ -265,6 +265,24 @@ test "anonymous array references take the element and sentinel from the result l
     }
 }
 
+test "array pointer aliases supply the anonymous reference result type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(x: u32, y: u64) u16 {
+        \\    const T = *const [2:999]u16;
+        \\    const a: T = &.{ @intCast(x), @truncate(y) };
+        \\    return a[0] + a[1] + a[2];
+        \\}
+        \\export fn main() u16 { return check(513, 65992); }
+    , "main", 1968);
+    const prefix = "export fn main() u16 { const T = ";
+    const suffix = "; const a: T = &.{1, 2}; return a[0]; }";
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "*[2:999]u16" ++ suffix, "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "*const [3]u16" ++ suffix, "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "*const [2:999]u16; const a: T = &[2:7]u16{1, 2}; return a[0]; }", "main"));
+}
+
 test "empty references without an array result location point to an empty tuple" {
     var s = Session.init(gpa);
     defer s.deinit();

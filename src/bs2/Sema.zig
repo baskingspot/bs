@@ -12390,6 +12390,16 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 if (one.optional or one.child != .scalar) return error.UnsupportedSignature;
                 return s.coerceSingle(cast.operand, depth, .{ .child = one.child.scalar, .writable = one.writable, .is_volatile = one.is_volatile, .allow_zero = one.allow_zero, .alignment = one.alignment, .array_len = null });
             }
+            if (target == .array_pointer) {
+                const ptr = target.array_pointer;
+                if (ptr.allow_zero) return error.UnsupportedSignature;
+                return s.arrayPointerValue(cast.operand, .{
+                    .elem = .{ .scalar = ptr.ty.elem },
+                    .passing = if (ptr.mode == .writable) .mutable_array else .const_array,
+                    .alignment = ptr.alignment,
+                    .sentinel_bits = ptr.sentinel,
+                }, ptr.ty.len, depth + 1);
+            }
             if (target == .pointer) {
                 const info = target.pointer;
                 const elem: Program.Element = .{ .scalar = .{ .integer = info.child } };
@@ -12484,11 +12494,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     const elem = try query.element(array.elem_type);
                     const sentinel = try query.sentinel(array, depth + 1);
                     const dst: Program.Result.Slice = .{ .elem = elem, .passing = if (ty.passing == .writable) .mutable_array else .const_array, .sentinel_bits = sentinel };
-                    const source = try s.arrayPointerSource(cast.operand, dst, depth + 1);
-                    if (s.knownInt(.typed(usize_type, source.len)) != len) return error.TypeMismatch;
-                    // A folded IR length alone doesn't make a runtime slice comptime-known.
-                    if (!try source.knownExtent(s)) return error.TypeMismatch;
-                    return .{ .sequence = try s.coerceSequence(cast.operand, arrayAddress(source).sequence, dst) };
+                    return s.arrayPointerValue(cast.operand, dst, len, depth + 1);
                 };
                 if (ty.elem == .anyopaque_type) {
                     const writable = ty.passing == .writable;
@@ -31734,6 +31740,14 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
     if ((value == .pointer or value == .slice_ptr or value == .optional_slice or value == .optional_single) and !address) return value;
     if (value != .sequence or value.sequence.array != address) return error.TypeMismatch;
     return if (address) arrayAddress(value.sequence) else value;
+}
+
+fn arrayPointerValue(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, len: u64, depth: u32) !Local {
+    const source = try s.arrayPointerSource(arg, target, depth);
+    if (s.knownInt(.typed(usize_type, source.len)) != len) return error.TypeMismatch;
+    // A folded IR length alone doesn't make a runtime slice comptime-known.
+    if (!try source.knownExtent(s)) return error.TypeMismatch;
+    return .{ .sequence = try s.coerceSequence(arg, arrayAddress(source).sequence, target) };
 }
 
 fn arrayPointerSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u32) !Sequence {
