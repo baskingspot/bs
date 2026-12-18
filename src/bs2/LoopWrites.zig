@@ -8,6 +8,7 @@ const Ast = @import("frontend").Ast;
 const Inst = @import("frontend").Zir.Inst;
 const max = @import("ir").max_loop_values;
 const iteration = @import("iteration");
+const switch_cases = @import("switch_cases");
 
 const Program = @import("Program.zig");
 
@@ -125,6 +126,12 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Program.LoopUpdates, bindi
                 if (try w.walk(input, arms, bindings, depth + 1)) return error.UnsupportedBody;
             }
             if (sw.else_case) |other| {
+                if (switch_cases.directExit(p.zir, other.body, .@"break")) |exit| {
+                    if (try p.breakTarget(exit) == updates.block) {
+                        if (updates.produces_value or p.data(exit).@"break".operand != .void_value) return error.UnsupportedBody;
+                        has_break = true;
+                    }
+                }
                 arms.parts = .{ other.body, &.{} };
                 if (try w.walk(input, arms, bindings, depth + 1)) return error.UnsupportedBody;
             }

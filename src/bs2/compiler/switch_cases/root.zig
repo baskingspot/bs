@@ -97,9 +97,13 @@ pub fn selectUnion(arena: Allocator, zir: Zir, block: Zir.UnwrappedSwitchBlock, 
     var seen = try std.bit_set.Dynamic.initEmpty(arena, fields.count());
     defer seen.deinit(arena);
     var sel = try selectNamed(zir, block, fields, &seen, true, active);
-    // Sema binds the payload itself. Its debug binding isn't a statement.
-    if (sel.captures_payload and sel.body.len != 0 and zir.instructions.items(.tag)[@backingInt(sel.body[0])] == .dbg_var_val)
-        sel.body = sel.body[1..];
+    // Field access can put a ref before the payload's debug binding.
+    if (sel.captures_payload) {
+        const tags = zir.instructions.items(.tag);
+        const n: usize = @intFromBool(sel.body.len != 0 and tags[@backingInt(sel.body[0])] == .ref);
+        if (sel.body.len > n and tags[@backingInt(sel.body[n])] == .dbg_var_val)
+            sel.body = sel.body[n + 1 ..];
+    }
     return sel;
 }
 
@@ -188,11 +192,14 @@ pub fn directExit(zir: Zir, body: []const Inst.Index, tag: Inst.Tag) ?Inst.Index
     const last = body[body.len - 1];
     const tags = zir.instructions.items(.tag);
     if (tags[@backingInt(last)] != tag) return null;
-    for (body[0 .. body.len - 1]) |inst| if (tags[@backingInt(inst)] != .dbg_stmt) return null;
+    for (body[0 .. body.len - 1]) |inst| {
+        const prefix = tags[@backingInt(inst)];
+        if (prefix != .dbg_stmt and !(tag == .@"break" and prefix == .restore_err_ret_index_unconditional)) return null;
+    }
     return last;
 }
 
-pub const Mode = enum { expression, literal_expression, returns, statement, catch_return };
+pub const Mode = union(enum) { expression, literal_expression, returns, statement, loop_statement, catch_return, break_value: Inst.Index };
 
 pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, labels: anytype, mode: Mode) !Switch {
     const named = @TypeOf(labels) != @TypeOf(null) and @TypeOf(labels).named;
@@ -211,6 +218,11 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
         if (fallback.is_inline or fallback.has_tag_capture) return error.UnsupportedExpression;
         if (residual) break :blk try reader.forward(fallback.body, .@"else", block);
         if (!named and mode == .expression) if (errorFallback(zir, block)) |ret| break :blk .init(fallback.body, ret.toRef(), .@"else");
+        if (mode == .loop_statement) if (directExit(zir, fallback.body, .@"break")) |exit| {
+            const br = zir.instructions.items(.data)[@backingInt(exit)].@"break";
+            if (zir.extraData(Inst.Break, br.payload_index).data.block_inst != i)
+                break :blk .init(fallback.body, exit.toRef(), .@"else");
+        };
         break :blk try reader.arm(fallback.body, .@"else");
     } else if (named) null else return error.UnsupportedExpression;
     // Only forwarded groups need one exit per name. A residual capture
@@ -328,9 +340,12 @@ const Reader = struct {
     fn arm(r: Reader, raw: []const Inst.Index, index: Zir.UnwrappedSwitchBlock.Case.Index) !Arm {
         // AstGen saves the error trace at entry to each catch switch prong.
         var body = if (raw.len != 0 and r.zir.instructions.items(.tag)[@backingInt(raw[0])] == .save_err_ret_index) raw[1..] else raw;
+        var reader = r;
+        // Only prong exits target the enclosing label. Label expressions
+        // still break_inline to the switch itself.
+        if (r.mode == .break_value) reader.target = r.mode.break_value;
         // A labeled expression breaks to its own block, then to the switch.
         // Peel only that wrapper. Validate the entire inner body below.
-        var reader = r;
         while (r.mode == .expression and body.len >= 2) {
             const i = body[body.len - 2];
             const inst = r.zir.instructions.get(@backingInt(i));
@@ -344,7 +359,7 @@ const Reader = struct {
         }
         if (directExit(r.zir, body, .@"unreachable")) |trap| return .init(body, trap.toRef(), index);
         // Statement lowering visits the whole body, including its stores.
-        if (r.mode == .statement) {
+        if (r.mode == .statement or r.mode == .loop_statement) {
             if (try r.result(body, .@"break") != .void_value) return error.UnsupportedBody;
             return .init(body, .void_value, index);
         }
@@ -394,7 +409,7 @@ const Reader = struct {
                     r.zir.extraData(Inst.As, cast.data.pl_node.payload_index).data.operand != i.toRef()) return error.UnsupportedExpression;
             },
             .dbg_stmt, .int, .int_type, .decl_val, .decl_ref, .load, .as_node, .as_shift_operand, .int_cast, .truncate, .bitcast, .error_value => {},
-            .typeof_log2_int_type, .field_ptr, .field_ptr_load, .ref, .int_from_bool, .enum_literal, .backing_int, .int_from_enum => {},
+            .typeof_log2_int_type, .field_ptr, .field_ptr_load, .ref, .int_from_bool, .enum_literal, .decl_literal, .backing_int, .int_from_enum => {},
             .dbg_var_val, .size_of, .bit_size_of, .align_of, .elem_ptr_load => {},
             .block => {
                 // A conditional may supply an operand, but a standalone block
@@ -418,6 +433,12 @@ const Reader = struct {
                     }
                 }
                 if (ref != value) return error.UnsupportedExpression;
+            },
+            .optional_payload_safe => if (value != i.toRef()) {
+                // The unwrap may trap. Only admit it on the result walk.
+                const user = value.toIndex() orelse return error.UnsupportedExpression;
+                if (r.zir.instructions.items(.tag)[@backingInt(user)] != .switch_block or
+                    r.zir.getSwitchBlock(user).main_operand != i.toRef()) return error.UnsupportedExpression;
             },
             .@"try", .switch_block => if (value != i.toRef()) return error.UnsupportedExpression,
             .extended => {

@@ -57,7 +57,7 @@ fn result(zir: *const Zir, owner: Inst.Index, body: []const Inst.Index, comptime
     const unsupported = if (kind == .type) error.UnsupportedUnionType else error.UnsupportedUnionValue;
     for (body[0 .. body.len - 1]) |i| switch (zir.instructions.items(.tag)[@backingInt(i)]) {
         .dbg_stmt => {},
-        .decl_val, .int_type => if (kind != .type) return unsupported,
+        .decl_val, .int_type, .ptr_type => if (kind != .type) return unsupported,
         .int, .negate => if (kind != .value) return unsupported,
         else => return unsupported,
     };

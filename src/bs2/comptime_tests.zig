@@ -6,6 +6,260 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime diagnostics read the caught error or byte only on the failing path" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Reader = struct {
+        \\    bytes: []const u8,
+        \\    fn read(self: *@This()) !u8 {
+        \\        if (self.bytes.len == 0) return error.Empty;
+        \\        if (self.bytes[0] == '-') return error.Invalid;
+        \\        return self.bytes[0];
+        \\    }
+        \\};
+        \\fn parse(comptime text: []const u8) u8 {
+        \\    var r: Reader = .{ .bytes = text };
+        \\    const b = r.read() catch |err| @compileError(@errorName(err));
+        \\    if (b != '.') @compileError("bad '" ++ &[1]u8{b} ++ "'");
+        \\    return b;
+        \\}
+        \\export fn start() u8 { const b = comptime parse(
+    ;
+    const tail = "); return b; }";
+    inline for (.{ "", "-", "!" }, .{ "Empty", "Invalid", "bad '!'" }) |input, message| {
+        try testing.expectError(error.ComptimeError, s.begin(head ++ "\"" ++ input ++ "\"" ++ tail, "start"));
+        try testing.expectEqualStrings(message, s.diagnostic.?.reason.lowering);
+    }
+    try tests.checkSource(&s, head ++ "\".\"" ++ tail, "start", '.');
+}
+
+test "comptime calls update the receiver without changing earlier record views" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Choice = union(enum) { none, name: []const u8 };
+        \\const Item = struct { choice: Choice, n: usize };
+        \\const State = struct {
+        \\    pos: usize = 0,
+        \\    fn next(s: *@This(), comptime text: []const u8) Item {
+        \\        s.pos += 1;
+        \\        return .{ .choice = .{ .name = text[1..3] }, .n = s.pos };
+        \\    }
+        \\};
+        \\export fn start() usize {
+        \\    comptime var x: State = .{ .pos = 5 };
+        \\    const a = comptime x.next("abcd");
+        \\    const b = comptime x.next("wxyz");
+        \\    if (a.n != 6 or b.n != 7 or x.pos != 7) return 1;
+        \\    return a.choice.name[0] + b.choice.name[1];
+        \\}
+    , "start", 'b' + 'y');
+}
+
+test "comptime array dereference snapshots a computed slice before its source changes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Item = struct { text: []const u8, n: usize };
+        \\fn tail(bytes: []const u8) []const u8 { return bytes[1..]; }
+        \\fn parse(comptime last: u8) Item {
+        \\    var bytes = [_]u8{ 8, 0, 255, last };
+        \\    const part = tail(&bytes);
+        \\    const copy = part[0..part.len].*;
+        \\    bytes[3] = 9;
+        \\    return .{ .text = &copy, .n = bytes[3] };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = comptime parse(
+    ;
+    const tail =
+        \\    );
+        \\    if (a.n != 9 or a.text.len != 3) return 1;
+        \\    if (a.text[0] != 0 or a.text[1] != 255) return 2;
+        \\    return a.text[2];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "71" ++ tail, "start", 71);
+    try tests.checkSource(&s, head ++ "38" ++ tail, "start", 38);
+    try tests.checkSource(&s,
+        \\const Item = struct { text: []const u8 };
+        \\fn parse(comptime bytes: []const u8) Item {
+        \\    const copy = bytes[0..bytes.len].*;
+        \\    return .{ .text = &copy };
+        \\}
+        \\export fn start() usize { const a = comptime parse(""); return a.text.len; }
+    , "start", 0);
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\const Item = struct { text: []const u8 };
+        \\fn parse(bytes: []const u8) Item {
+        \\    const copy = bytes[0..2].*;
+        \\    return .{ .text = &copy };
+        \\}
+        \\export fn start() u8 { const a = parse("abc"); return a.text[0]; }
+    , "start"));
+}
+
+test "comptime record results freeze byte views and only the active union payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Choice = union(enum) { none, count: usize, name: []const u8 };
+        \\const Item = struct { first: Choice, second: Choice, last: Choice, text: []const u8 };
+        \\export fn start() usize {
+        \\    const item = comptime make("abcd");
+        \\    if (item.second.name[2] != 'c') return 0;
+        \\    if (item.text.len != 2) return 1;
+        \\    if (item.last != .none or .none == item.second) return 7;
+        \\    const view = item.second;
+        \\    const c = comptime switch (view) { .name => |v| v[2], else => @compileError("dead") };
+        \\    if (c != 'c') return 8;
+        \\    switch (item.last) { .none => {}, else => return 2 }
+        \\    switch (item.second) {
+        \\        .name => |v| {
+        \\            if (v.len != 4) return 3;
+        \\            if (v[3] != 'd') return 4;
+        \\        },
+        \\        else => return 5,
+        \\    }
+        \\    const n = comptime switch (item.first) { .count => |v| v, else => 0 };
+        \\    const ordinary = switch (item.first) { .count => |v| v, else => 0 };
+        \\    if (n != ordinary) return 9;
+        \\    if (n != item.first.count) return 6;
+        \\    return n + item.text[0];
+        \\}
+        \\fn make(comptime bytes: []const u8) Item {
+        \\    return Item{ .second = .{ .name = bytes }, .text = bytes[1..3], .last = .{ .none = {} }, .first = .{
+    ;
+    const tail = " } }; }";
+    try tests.checkSource(&s, head ++ ".count = 513" ++ tail, "start", 611);
+    try tests.checkSource(&s, head ++ ".count = 7" ++ tail, "start", 105);
+    try testing.expectError(error.InactiveUnionField, s.compile(head ++ ".none = {}" ++ tail, "start"));
+    try testing.expectError(error.MissingMember, s.compile(head ++ ".missing = 0" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ ".count = 513" ++ tail, "start", 611);
+}
+
+test "comptime switch captures a local union only with a known payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn read(n: u16) u16 {
+        \\    const Choice = union(enum) { off, on: u16 };
+        \\    const x = Choice{ .on =
+    ;
+    const tail =
+        \\    };
+        \\    if (x != .on) return 0;
+        \\    const v = comptime switch (x) { .on => |value| value, else => 0 };
+        \\    return n + v;
+        \\}
+        \\export fn start() u16 { return read(7); }
+    ;
+    try tests.checkSource(&s, head ++ "999" ++ tail, "start", 1006);
+    try testing.expectError(error.RuntimeArgument, s.compile(head ++ "n" ++ tail, "start"));
+}
+
+test "only a matching tag literal compares with a frozen union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const U = union(enum) { none, count: u16 };
+        \\const V = union(enum) { none, count: u16 };
+        \\const Tag = enum { none, count };
+        \\const Pair = struct { a: U, b: V };
+        \\fn make() Pair { return .{ .a = .{ .count = 257 }, .b = .{ .count = 257 } }; }
+        \\export fn start() u8 { const p = comptime make(); if (
+    ;
+    const tail = ") return 1; return 2; }";
+    try tests.checkSource(&s, head ++ ".count == p.a" ++ tail, "start", 1);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "p.a == p.b" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "p.a != Tag.count" ++ tail, "start"));
+    try testing.expectError(error.MissingMember, s.compile(head ++ "p.b == .missing" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "p.b != .count" ++ tail, "start", 2);
+}
+
+test "contextual returns resolve imported union fields through the defining file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const def = "pub const Item = struct { value: Choice }; const Choice = union(enum) { none, n: u16 };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\fn make() lib.Item { return .{ .value = .{ .n = 300 } }; }
+        \\export fn start() u16 {
+        \\    const item = comptime make();
+        \\    return item.value.n;
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes = def },
+    };
+    try tests.checkFiles(&s, &files, "start", 300);
+    files[1].bytes = "pub const Item = struct { value: Choice }; const Choice = union(enum) { none, n: u8 };";
+    try testing.expectError(error.OutOfRange, s.compileFiles(&files, "start"));
+    files[1].bytes = def;
+    try tests.checkFiles(&s, &files, "start", 300);
+}
+
+test "runtime union checks track changes in tag order even at identical record layout" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Item = struct { choice: Choice };
+        \\fn read(item: Item) u8 { if (item.choice != .small) return 0; return item.choice.small; }
+        \\export fn start() u8 { return read(Item{ .choice = .{ .small = 41 } }); }
+        \\const Choice = union(enum) {
+    ;
+    try tests.checkSource(&s, head ++ " small: u8, other: u8 };", "start", 41);
+    try tests.checkSource(&s, head ++ " other: u8, small: u8 };", "start", 41);
+    try testing.expectError(error.MissingMember, s.compile(head ++ " other: u8, new: u8 };", "start"));
+    try tests.checkSource(&s, head ++ " small: u8, other: u8 };", "start", 41);
+    try tests.checkSource(&s,
+        \\const Item = struct { choice: Choice };
+        \\const Choice = union(enum) { small: u8, other: u8 };
+        \\fn read(item: Item) u8 { return item.choice.small; }
+        \\export fn start() u8 { return read(Item{ .choice = .{ .other = 41 } }); }
+    , "start", error.ReachedUnreachable);
+}
+
+test "comptime methods commit scalar fields once, including on null returns" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 {
+        \\    comptime var x: lib.Cursor = .{ .limit = 2 };
+        \\    comptime var y: lib.Cursor = .{ .limit = 1 };
+        \\    const indexed = comptime x.take(1).?;
+        \\    const first = comptime x.take(null).?;
+        \\    const skipped = comptime x.take(32);
+        \\    const other = comptime y.take(null).?;
+        \\    const second = comptime x.take(null).?;
+        \\    const exhausted = comptime x.take(null);
+        \\    if (indexed != 1 or first != 0 or other != 0 or second != 1) return 1;
+        \\    if (skipped != null or exhausted != null) return 2;
+        \\    if (x.pos != 3 or y.pos != 1) return 3;
+        \\    return x.total;
+        \\}
+    };
+    const lib =
+        \\const Count = u8;
+        \\pub const Cursor = struct {
+        \\    pos: usize = 0, limit: usize, total: Count = 7,
+        \\    pub fn take(c: *@This(), index: ?usize) ?usize {
+        \\        const n = index orelse b: {
+        \\            const old = c.pos;
+        \\            c.pos += 1;
+        \\            break :b old;
+        \\        };
+        \\        if (n >= c.limit) return null;
+        \\        c.total += @as(u5, @intCast(n));
+        \\        return n;
+        \\    }
+        \\};
+    ;
+    try tests.checkFiles(&s, &.{ root, .{ .path = "lib.zig", .bytes = lib } }, "start", 9);
+}
+
 test "factory tables follow record captures and initializer edits" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -706,6 +960,26 @@ test "comptime ranges check discarded prototypes and charge each repeat" {
     try testing.expectEqual(prefix.len, s.diagnostic.?.span.start);
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "u8) false; }", "start"));
     try testing.expectEqual(prefix.len + 4, s.diagnostic.?.span.start);
+}
+
+test "generic format calls compute the branch quota from the specialized slice" {
+    const prefix =
+        \\fn render(comptime fmt: []const u8, args: anytype) u8 {
+        \\    const names = @typeInfo(@TypeOf(args)).@"struct".field_names;
+        \\    @setEvalBranchQuota(@as(comptime_int, fmt.len) * 1000);
+        \\    inline for (0..1001) |_| {}
+        \\    return @field(args, names[0])[1];
+        \\}
+        \\export fn start() u8 { return render(
+    ;
+    const suffix = ", .{\"az\"}); }";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, prefix ++ "\"{}\"" ++ suffix, "start", 'z');
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(prefix ++ "\"x\"" ++ suffix, "start"));
+    const call = "export fn start() u8 { return run(5); }";
+    try testing.expectError(error.RuntimeArgument, s.begin(call ++ "fn run(n: u32) u8 { @setEvalBranchQuota(n); return 0; }", "start"));
+    try testing.expectError(error.OutOfRange, s.begin("export fn start() u8 { @setEvalBranchQuota(1 << 32); return 0; }", "start"));
 }
 
 test "a declaration shares the backwards branch quota and can only raise it" {

@@ -104,7 +104,7 @@ pub fn scalarExpression(zir: Zir, block: Inst.Index) error{UnsupportedBody}!?Ins
     const root = body[body.len - 2];
     const tags = zir.instructions.items(.tag);
     switch (tags[@backingInt(root)]) {
-        .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
+        .switch_block, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
         .abs, .negate, .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .min, .max, .sqrt, .floor, .ceil, .trunc, .round => {},
         .extended => if (zir.instructions.items(.data)[@backingInt(root)].extended.opcode != .round_op) return null,
         else => return null,
@@ -114,7 +114,7 @@ pub fn scalarExpression(zir: Zir, block: Inst.Index) error{UnsupportedBody}!?Ins
         zir.extraData(Inst.Break, end.data.@"break".payload_index).data.block_inst != block) return error.UnsupportedBody;
     for (body[0 .. body.len - 2]) |i| switch (tags[@backingInt(i)]) {
         .dbg_stmt, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
-        .error_value, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
+        .enum_literal, .error_value, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
         .int, .int_big, .float, .float128, .abs, .negate, .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .min, .max => {},
         .int_type, .as_node, .bitcast, .float_cast, .float_from_int => {},
         .sqrt, .floor, .ceil, .trunc, .round => {},

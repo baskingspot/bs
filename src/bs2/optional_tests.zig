@@ -469,6 +469,44 @@ test "wide optional parameters coerce bare values and null at comptime and runti
     , "start", 42);
 }
 
+test "wide optional accumulator survives loop exits and checks payload writes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(xs: []const u8) ?usize {
+        \\    var acc: ?usize = null;
+        \\    for (xs) |c| {
+        \\        switch (c) {
+        \\            '0'...'9' => {
+        \\                if (acc == null) acc = 0;
+        \\                acc.? *= 10;
+        \\                acc.? += c - '0';
+        \\            },
+        \\            '_' => {},
+        \\            else => break,
+        \\        }
+        \\    }
+        \\    return acc;
+        \\}
+        \\export fn start() u8 {
+        \\    const absent = comptime read(":1");
+        \\    if (absent != null) return 1;
+        \\    if (read("0_7/4") != 7) return 2;
+        \\    const high = comptime read("18446744073709551615");
+        \\    if (high != 0xffffffffffffffff) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    try tests.checkSource(&s,
+        \\export fn start() i64 {
+        \\    var n = @as(?i64, -2);
+        \\    n = null;
+        \\    n.? += 3;
+        \\    return 1;
+        \\}
+    , "start", error.ReachedUnreachable);
+}
+
 test "wide optional equality distinguishes absence, zero and high payload bits" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

@@ -24,6 +24,7 @@ const LineIndex = @import("source").LineIndex;
 const switch_cases = @import("switch_cases");
 const Int = @import("types").Int;
 const Layout = @import("types").Layout;
+const union_decl = @import("union_decl");
 const wide_literal = @import("wide_literal");
 
 const pointer = @import("pointer.zig");
@@ -53,6 +54,7 @@ const LocalRecords = struct {
     // A failed revision can retry a lookup against the same file arena.
     // Cache unsupported layouts too, so each literal allocates only once.
     types: std.AutoHashMapUnmanaged(Inst.Index, ?*const Record) = .empty,
+    tagged: std.AutoHashMapUnmanaged(Inst.Index, *const Record.Tagged) = .empty,
     nested: std.StringHashMapUnmanaged(*const Record) = .empty,
     sets: std.AutoHashMapUnmanaged(u32, ErrorSet) = .empty,
     callbacks: std.AutoHashMapUnmanaged(Inst.Index, *const Signature) = .empty,
@@ -331,8 +333,51 @@ fn autoField(p: *const Program, f: aggregate.Field, container: Inst.Index, prefi
     if (prefix.len != 0 and f.default_body == null and try p.isThisBody(body))
         return .{ .record = try p.namedRecord("", .main_struct_inst) orelse return error.UnsupportedSignature };
     if (f.default_body == null) if (try p.sliceField(body, try p.result(body))) |slice| return slice;
+    if (body.len == 1) return .{ .scalar = try Scalar.fromRef(try p.result(body)) };
+    if (f.default_body == null and body.len == 2 and try p.result(body) == body[0].toRef() and p.tag(body[0]) == .extended and p.data(body[0]).extended.opcode == .union_decl)
+        return .{ .tagged = try p.taggedField(name, body[0]) };
     const owner = try p.enumDecl(f.ty);
     return p.enumField(owner.name, owner.inst);
+}
+
+fn taggedField(p: *const Program, name: []const u8, inst: Inst.Index) !*const Record.Tagged {
+    if (p.local_records.tagged.get(inst)) |cached| return cached;
+    var decl = try union_decl.read(&p.zir, inst);
+    const count = p.zir.getUnionDecl(inst).field_names.len;
+    if (decl.tag != .inferred or count < 2 or count > 256) return error.UnsupportedSignature;
+    const arena = p.local_records.arena;
+    const variants = try arena.alloc(Record.Tagged.Variant, count);
+    var payload: Layout = .{ .size = 0, .alignment = 1 };
+    var has_slice = false;
+    for (variants, 0..) |*variant, i| {
+        const field = (try decl.next()).?;
+        if (field.value != null) return error.UnsupportedSignature;
+        for (variants[0..i]) |prev| if (std.mem.eql(u8, prev.name, field.name)) return error.DuplicateName;
+        variant.* = .{ .name = field.name, .ty = field.payload };
+        if (field.payload == .void_type) continue;
+        if (try pointer.decode(&p.zir, field.payload)) |ptr| {
+            if (ptr.elem != .u8_type or ptr.passing != .slice) return error.UnsupportedSignature;
+            variant.ty = .slice_const_u8_type;
+            has_slice = true;
+            payload = .{ .size = 16, .alignment = 8 };
+        } else {
+            const layout = (try Scalar.fromRef(field.payload)).layout();
+            payload.size = @max(payload.size, layout.size);
+            payload.alignment = @max(payload.alignment, layout.alignment);
+        }
+    }
+    // The byte tag comes first on an alignment tie.
+    const tagged = try arena.create(Record.Tagged);
+    tagged.* = .{
+        .file = p.file_path,
+        .name = name,
+        .variants = variants,
+        .has_slice = has_slice,
+        .tag_offset = if (payload.alignment == 1) 0 else payload.size,
+        .layout = .{ .size = std.mem.alignForward(u32, payload.size + 1, payload.alignment), .alignment = payload.alignment },
+    };
+    try p.local_records.tagged.put(arena, inst, tagged);
+    return tagged;
 }
 
 fn enumField(p: *const Program, name: []const u8, inst: Inst.Index) !Record.FieldType {
@@ -389,6 +434,7 @@ fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: Inst
         layout.* = switch (ty) {
             .record => |r| r.layout,
             .record_pointer, .callback => .{ .size = 8, .alignment = 8 },
+            .tagged => |t| t.layout,
             .scalar => |scalar| scalar.layout(),
             .array => |a| try a.elem.layout().array(a.len),
             .optional => |int| try (Scalar{ .integer = int }).layout().array(2),
@@ -556,7 +602,35 @@ pub const Record = struct {
         return r.factory == null and (r.inst == .main_struct_inst or r.name.len != 0);
     }
 
+    pub const Tagged = struct {
+        pub const Variant = struct { name: []const u8, ty: Inst.Ref };
+        file: []const u8,
+        name: []const u8,
+        variants: []const Variant,
+        has_slice: bool,
+        tag_offset: u32,
+        layout: Layout,
+
+        pub fn index(t: *const Tagged, name: []const u8) !usize {
+            for (t.variants, 0..) |v, i| if (std.mem.eql(u8, v.name, name)) return i;
+            return error.MissingMember;
+        }
+
+        pub fn payloadOffset(t: *const Tagged) u32 {
+            return @intFromBool(t.tag_offset == 0);
+        }
+
+        pub fn payload(t: *const Tagged, i: usize) !FieldType {
+            return switch (t.variants[i].ty) {
+                .void_type => .void_value,
+                .slice_const_u8_type => .{ .slice = .{ .elem = ir.Width.byte.integer(), .writable = false } },
+                else => |ref| .{ .scalar = try Scalar.fromRef(ref) },
+            };
+        }
+    };
+
     pub const FieldType = union(enum) {
+        tagged: *const Tagged,
         record: *const Record,
         // Resolve in the declaring file only on use. Null denotes @This().
         record_pointer: struct { target: ?names.Path, writable: bool },
@@ -570,6 +644,11 @@ pub const Record = struct {
         void_value,
 
         fn same(a: FieldType, b: FieldType) bool {
+            if (a == .tagged) {
+                if (b != .tagged or !std.mem.eql(u8, a.tagged.file, b.tagged.file) or !std.mem.eql(u8, a.tagged.name, b.tagged.name) or a.tagged.variants.len != b.tagged.variants.len) return false;
+                for (a.tagged.variants, b.tagged.variants) |x, y| if (x.ty != y.ty or !std.mem.eql(u8, x.name, y.name)) return false;
+                return true;
+            }
             if (a == .record) return b == .record and a.record.same(b.record);
             if (a == .record_pointer) {
                 if (b != .record_pointer or a.record_pointer.writable != b.record_pointer.writable) return false;
@@ -595,7 +674,7 @@ pub const Record = struct {
                 .record_pointer => .qword,
                 .optional => |int| ir.Width.forBits(int.bits() * 2) orelse .qword,
                 .tag => |backing| storageWidth(backing.ty),
-                .record, .array, .slice, .slice_string, .void_value => error.UnsupportedBody,
+                .tagged, .record, .array, .slice, .slice_string, .void_value => error.UnsupportedBody,
             };
         }
     };
@@ -603,6 +682,7 @@ pub const Record = struct {
 
     pub fn hasSlice(r: *const Record, access: enum { any, writable, optional }) bool {
         for (r.fields) |field| switch (field.ty) {
+            .tagged => |t| if (access == .any and t.has_slice) return true,
             .record => |child| if (child.hasSlice(access)) return true,
             .slice => |slice| if (switch (access) {
                 .any => true,
@@ -1029,6 +1109,7 @@ pub const Result = union(enum) {
     error_scalar: struct { payload: Scalar, errors: ?ErrorSet },
     error_slice: struct { payload: Slice, errors: ?ErrorSet, optional: bool = false },
     error_record: struct { payload: *const Record, errors: ?ErrorSet },
+    error_tagged: struct { payload: *const Record.Tagged, errors: ?ErrorSet },
 
     pub const Slice = struct { elem: Element, passing: pointer.Passing, alignment: ?std.mem.Alignment = null };
 
@@ -1062,7 +1143,7 @@ pub const Result = union(enum) {
     }
 
     pub fn hasErrorPayload(r: Result) bool {
-        return r == .error_scalar or r == .error_slice or r == .error_record;
+        return r == .error_scalar or r == .error_slice or r == .error_record or r == .error_tagged;
     }
 
     pub fn errors(r: Result) ?ErrorSet {
@@ -1070,6 +1151,7 @@ pub const Result = union(enum) {
             .error_scalar => |ty| ty.errors,
             .error_slice => |ty| ty.errors,
             .error_record => |ty| ty.errors,
+            .error_tagged => |ty| ty.errors,
             .error_void => |set| set,
             else => null,
         };
@@ -1086,6 +1168,7 @@ pub const Result = union(enum) {
             if (x.passing != y.passing or x.alignment != y.alignment or !x.elem.same(y.elem)) return false;
         }
         if (a == .error_scalar and !std.meta.eql(a.error_scalar.payload, b.error_scalar.payload)) return false;
+        if (a == .error_tagged and !Record.FieldType.same(.{ .tagged = a.error_tagged.payload }, .{ .tagged = b.error_tagged.payload })) return false;
         const x = a.errors() orelse return b.errors() == null;
         const y = b.errors() orelse return false;
         return x.members.len == y.members.len and x.missing(y) == null;
@@ -1105,6 +1188,7 @@ pub const Result = union(enum) {
             .array => |a| a.elem.layout().array(a.len) catch unreachable,
             .slice, .optional_slice => .{ .size = 8, .alignment = 8 }, // length
             .error_slice => .{ .size = 16, .alignment = 8 }, // pointer and length on success
+            .error_tagged => |ty| ty.payload.layout,
             .error_scalar => |ty| if (ty.payload.storage() == .qword) ty.payload.layout() else null,
             else => null,
         };
@@ -1117,7 +1201,7 @@ pub const Result = union(enum) {
 
     pub fn storage(r: Result) ir.Width {
         return switch (r) {
-            .plain_void, .error_void, .error_slice, .error_record => .byte,
+            .plain_void, .error_void, .error_slice, .error_record, .error_tagged => .byte,
             .scalar => |ty| ty.storage(),
             // Records and arrays return the caller's address, slices the borrowed pointer.
             // An absent optional returns zero without initializing the payload.
@@ -2209,6 +2293,10 @@ pub const Signature = struct {
         };
         if (spec.result == .ref) {
             if (spec.wrapper == .fallible) {
+                if (try p.taggedResult(spec.result.ref, set)) |tagged| {
+                    sig.result = tagged;
+                    return;
+                }
                 if (try p.resultRecord(spec.result.ref, resolver, context)) |record| {
                     sig.result = .{ .error_record = .{ .payload = record, .errors = set } };
                     return;
@@ -2557,6 +2645,16 @@ pub fn mainParameter(p: *const Program, decl: Decl) !?Main {
     return .{ .param = param, .ty = try p.result(body), .result = try p.functionResult(decl, info, null, null), .body = info.body };
 }
 
+fn taggedResult(p: *const Program, ref: Inst.Ref, set: ?ErrorSet) !?Result {
+    if (p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
+    const name = try p.declName(ref);
+    const decl = p.decls.get(name) orelse return null;
+    const body = decl.value_body orelse return null;
+    if (body.len != 2 or p.tag(body[0]) != .extended or p.data(body[0]).extended.opcode != .union_decl) return null;
+    if (try p.result(try p.fieldBody(decl)) != body[0].toRef()) return error.UnsupportedSignature;
+    return .{ .error_tagged = .{ .payload = try p.taggedField(name, body[0]), .errors = set } };
+}
+
 fn resultRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, context: ?Context) !?*const Record {
     const i = ref.toIndex() orelse return null;
     switch (p.tag(i)) {
@@ -2657,6 +2755,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if (decl.linkage != .normal) return error.UnsupportedSignature;
         const set = try p.errorSet(ty.error_set);
         if (ty.payload == .void_type) break :blk .{ .error_void = set };
+        if (try p.taggedResult(ty.payload, set)) |tagged| break :blk tagged;
         if (try p.optionalSlice(ty.payload)) |slice| break :blk .{ .error_slice = .{ .payload = slice, .errors = set, .optional = true } };
         if (try p.resultRecord(ty.payload, resolver, context)) |record| break :blk .{ .error_record = .{ .payload = record, .errors = set } };
         if (try pointer.decode(&p.zir, ty.payload)) |ptr| {

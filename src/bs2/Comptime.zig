@@ -6,7 +6,6 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
-const Diagnostic = @import("diagnostic").Diagnostic;
 const Inst = @import("frontend").Zir.Inst;
 const ir = @import("ir");
 const memory = @import("memory");
@@ -24,7 +23,7 @@ pub const max_values = 65536;
 // Folded literals can exceed a machine word. Only the wrapper's status
 // travels through the interpreter in that case.
 pub const OptionalInt = struct { ty: Int, bits: ?u64 };
-pub const Result = union(enum) { word: Program.Result, literal: Literal, float_literal: f128, optional_literal: ?Literal, optional_int: OptionalInt, type_value: Program.TypeValue, array: struct { lane: Int, bytes: []u8 } };
+pub const Result = union(enum) { word: Program.Result, literal: Literal, float_literal: f128, optional_literal: ?Literal, optional_int: OptionalInt, type_value: Program.TypeValue, array: struct { lane: Int, bytes: []const u8 }, record: *RecordOutput };
 pub const Value = struct { result: Result, bits: u64 };
 
 gpa: Allocator,
@@ -58,18 +57,42 @@ pub fn raiseQuota(ctx: *Comptime, requested: u32) void {
 
 pub const RecordOutput = struct {
     ty: *const Program.Record,
-    words: std.ArrayList(struct { offset: u32, width: ir.Width, bits: u64 }),
+    words: std.ArrayList(struct { offset: u32, width: ir.Width, bits: u64, bytes: ?[]const u8 = null }),
 
     // Extract initialized words only, never padding or virtual addresses.
     fn read(out: *RecordOutput, arena: Allocator, mem: *const memory.Memory, address: u64) !void {
+        var remaining: usize = max_values;
         for (out.ty.fields) |field| {
             if (field.ty == .void_value) continue;
-            const width = if (field.ty == .array) field.ty.array.elem.storage() else try field.ty.storage();
-            const count = if (field.ty == .array) field.ty.array.len else 1;
+            var ty = field.ty;
+            var base = field.offset;
+            if (ty == .tagged) {
+                const tagged = ty.tagged;
+                const tag = try mem.load(address + base + tagged.tag_offset, 1);
+                if (tag >= tagged.variants.len) return error.OutOfRange;
+                try out.words.append(arena, .{ .offset = base + tagged.tag_offset, .width = .byte, .bits = tag });
+                ty = try tagged.payload(tag);
+                if (ty == .void_value) continue;
+                base += tagged.payloadOffset();
+            }
+            if (ty == .record_pointer or ty == .callback) return error.UnsupportedBody;
+            if (ty == .slice) {
+                if (ty.slice.writable or ty.slice.optional or ty.slice.elem != ir.Width.byte.integer()) return error.UnsupportedBody;
+                const len = try mem.load(address + base + 8, 8);
+                if (len > remaining) return error.NoSpaceLeft;
+                remaining -= len;
+                const ptr = try mem.load(address + base, 8);
+                const bytes = try readBytes(arena, mem, ptr, len);
+                try out.words.append(arena, .{ .offset = base, .width = .qword, .bits = 0, .bytes = bytes });
+                try out.words.append(arena, .{ .offset = base + 8, .width = .qword, .bits = len });
+                continue;
+            }
+            const width = if (ty == .array) ty.array.elem.storage() else try ty.storage();
+            const count = if (ty == .array) ty.array.len else 1;
             if (count > max_values / 2 -| out.words.items.len) return error.NoSpaceLeft;
             const size = @backingInt(width) / 8;
             for (0..count) |j| {
-                const offset = field.offset + @as(u32, @intCast(j)) * size;
+                const offset = base + @as(u32, @intCast(j)) * size;
                 try out.words.append(arena, .{ .offset = offset, .width = width, .bits = try mem.load(address + offset, size) });
             }
             if (field.ty == .optional and field.ty.optional.bits() == 64)
@@ -78,7 +101,27 @@ pub const RecordOutput = struct {
     }
 };
 
-pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Index, output: ?*RecordOutput) anyerror!Value {
+fn readBytes(arena: Allocator, mem: *const memory.Memory, ptr: u64, len: usize) ![]const u8 {
+    // Even an empty view needs an addressable data symbol.
+    if (len == 0) return &.{0};
+    const bytes = try arena.alloc(u8, len);
+    for (bytes, 0..) |*b, i| b.* = @intCast(try mem.load(ptr + i, 1));
+    return bytes;
+}
+
+pub const Outputs = struct {
+    result: union(enum) {
+        direct: Result,
+        wide: struct { ty: Int, status: ir.Ref },
+        record: *const Program.Record,
+        array: struct { lane: Int, size: usize },
+    } = undefined,
+    receiver: ?struct { ptr: ir.Ref, state: *RecordOutput } = null,
+};
+
+pub const Initializer = struct { ty: *const Program.Record, local: bool };
+
+pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Index, initializer: ?Initializer) anyerror!Value {
     // Nested explicit expressions recurse through Sema. Ordinary recursion
     // uses the interpreter's bounded frame stack instead of the host stack.
     if (ctx.depth == 8) return error.DepthExceeded;
@@ -88,19 +131,22 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
     defer arena.deinit();
     const a = arena.allocator();
     var graph: Graph = .{ .arena = a };
-    var ty: Result = undefined;
-    const wrapper = if (output) |out|
-        try graph.lower(parent, owner, .{ .record = .{ .root = root, .ty = out.ty } })
-    else
-        try graph.lower(parent, owner, .{ .wrapper = .{ .root = root, .ty = &ty } });
+    const wrapper = try graph.lower(parent, owner, .{ .wrapper = .{ .root = root, .initializer = initializer } });
     const frames = try a.alloc(ir.Frame, 4);
     const scratch = try a.alloc(u64, @min(max_values, @max(64, wrapper.body.values.len + ir.max_arguments)));
     var machine = try ir.Machine.init(0, wrapper.body, wrapper.data, &.{}, frames, scratch, .{ .blocks = 8192, .branches_left = &ctx.branches_left }, &graph.mem);
     const bits = while (true) switch (machine.step() catch |err| {
         if (err == error.ReachedUnreachable) {
             const frame = machine.frames[machine.depth - 1];
-            if (graph.failures.get(&frame.body.blocks[frame.block])) |d| {
-                parent.diagnostic = d;
+            if (graph.failures.get(&frame.body.blocks[frame.block])) |failure| {
+                var diagnostic = failure.diagnostic;
+                const slots = machine.scratch[machine.used - frame.body.values.len .. machine.used];
+                diagnostic.reason = .{ .lowering = switch (failure.message) {
+                    .literal => diagnostic.reason.lowering,
+                    .capture => |capture| capture.names.names.keys()[slots[capture.ref] - 1],
+                    .bytes => |bytes| (try readBytes(ctx.scratch, &graph.mem, slots[bytes.ptr], bytes.len))[0..bytes.len],
+                } };
+                parent.diagnostic = diagnostic;
                 return error.ComptimeError;
             }
         }
@@ -130,15 +176,35 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
     };
     // Even an empty evaluation prevents replay without re-evaluating it.
     try parent.visit(try parent.arena.dupe(Files.Namespace, graph.reached.items));
-    if (output) |out| {
-        try out.read(parent.arena, &graph.mem, bits);
-        return .{ .result = .{ .word = .plain_void }, .bits = 0 };
+    // Freeze the wrapper's result before committing any scalar writes. Only
+    // array data survives analysis as a symbol; record views are copied into
+    // the caller's arena and become literal bindings when materialized.
+    const result: Value = switch (graph.outputs.result) {
+        .direct => |ty| .{ .result = ty, .bits = bits },
+        .wide => |w| blk: {
+            const absent = try graph.mem.load(machine.scratch[w.status], 1) != 0;
+            break :blk .{ .result = .{ .optional_int = .{ .ty = w.ty, .bits = if (absent) null else bits } }, .bits = 0 };
+        },
+        .array => |arr| .{ .result = .{ .array = .{ .lane = arr.lane, .bytes = try readBytes(parent.symbols, &graph.mem, bits, arr.size) } }, .bits = 0 },
+        .record => |ty| blk: {
+            const out = try parent.arena.create(RecordOutput);
+            out.* = .{ .ty = ty, .words = .empty };
+            try out.read(parent.arena, &graph.mem, bits);
+            break :blk .{ .result = .{ .record = out }, .bits = 0 };
+        },
+    };
+    if (graph.outputs.receiver) |r| {
+        // Only scalar locals admit writeback. Stage every load before changing
+        // the caller, and never copy a graph-owned descriptor into it.
+        const words = r.state.words.items;
+        const updates = try a.alloc(u64, words.len);
+        for (words, updates) |word, *update| {
+            assert(word.bytes == null);
+            update.* = try graph.mem.load(machine.scratch[r.ptr] + word.offset, @backingInt(word.width) / 8);
+        }
+        for (words, updates) |*word, update| word.bits = update;
     }
-    if (ty == .array) {
-        for (ty.array.bytes, 0..) |*byte, i| byte.* = @intCast(try graph.mem.load(bits + i, 1));
-        return .{ .result = ty, .bits = 0 };
-    }
-    return .{ .result = ty, .bits = bits };
+    return result;
 }
 
 const Graph = struct {
@@ -146,15 +212,15 @@ const Graph = struct {
     // Cache only IR. The machine executes every call with fresh locals.
     const Key = struct { target: ir.Ref, words: [ir.max_arguments]u64 };
     const Input = union(enum) {
-        wrapper: struct { root: Inst.Index, ty: *Result },
-        record: struct { root: Inst.Index, ty: *const Program.Record },
+        wrapper: struct { root: Inst.Index, initializer: ?Initializer },
         arguments: []const u64,
     };
 
     arena: Allocator,
+    outputs: Outputs = .{},
     decls: std.array_hash_map.String(Files.Decl) = .empty,
     instances: std.array_hash_map.Auto(Key, ir.Program.Definition) = .empty,
-    failures: std.AutoHashMapUnmanaged(*const ir.Block, Diagnostic) = .empty,
+    failures: std.AutoHashMapUnmanaged(*const ir.Block, Sema.DeferredError) = .empty,
     mem: memory.Memory = .init(&.{}),
     errors: std.array_hash_map.String(u64) = .empty,
     targets: std.ArrayList(Sema.Target) = .empty,
@@ -167,8 +233,10 @@ const Graph = struct {
         ctx.remaining -= 1;
         var sema = Sema.init(a, a, parent.files, owner, ctx);
         const body = (switch (request) {
-            .wrapper => |w| sema.wrapComptime(parent, w.root, w.ty),
-            .record => |r| sema.wrapRecord(r.root, r.ty),
+            .wrapper => |w| if (w.initializer) |init_record| blk: {
+                g.outputs.result = .{ .record = init_record.ty };
+                break :blk sema.wrapRecord(if (init_record.local) parent else null, w.root, init_record.ty);
+            } else sema.wrapComptime(parent, w.root, &g.outputs),
             .arguments => |words| sema.analyze(words),
         }) catch |err| {
             // Locations and diagnostic names borrow the revision's source.
@@ -184,7 +252,7 @@ const Graph = struct {
             return err;
         };
         // Block addresses are stable once lowering finishes, through evaluation.
-        for (sema.failures.items) |failure| try g.failures.put(a, &body.blocks[failure.block], failure.diagnostic);
+        for (sema.failures.items) |failure| try g.failures.put(a, &body.blocks[failure.block], failure);
         try sema.orderedTargets(&g.targets);
         for (g.targets.items) |target| try g.reached.appendSlice(a, target);
         // @TypeOf demands the callee's body without executing a call. Its
@@ -200,7 +268,7 @@ const Graph = struct {
         var data: []u64 = &.{};
         var cursor: usize = 0;
         for (body.values, 0..) |v, i| {
-            if ((v.kind == .alloc or v.kind == .data) and g.mem.cells.len == 0)
+            if ((v.kind == .alloc or v.kind == .comptime_snapshot or v.kind == .data) and g.mem.cells.len == 0)
                 g.mem = .init(try a.alloc(memory.Cell, 65536));
             if (v.kind != .data and v.kind != .call) continue;
             if (v.kind == .call and v.kind.call.target != null) continue;

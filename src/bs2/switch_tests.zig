@@ -47,6 +47,88 @@ test "a terminating switch prong runs its loop before returning an error" {
     }, "start", 158);
 }
 
+test "switch breaks carry optional enum identity through a labeled block and record return" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Kind = enum(u16) { low = 0, mid = 513, high = 65535 };
+        \\const Other = enum(u16) { low = 0, mid = 513, high = 65535 };
+        \\const Pair = struct { flag: u8, kind: Kind };
+        \\fn read(x: u8) ?u8 { return if (x == 0) null else x; }
+        \\fn pick(x: u8, y: u8) Pair {
+        \\    const k: ?Kind = if (read(x)) |v| out: {
+        \\        switch (v) {
+        \\            1, 3, 7 => { break :out switch (read(y).?) {
+        \\                2 =>
+    ;
+    const suffix =
+        \\, 4 => .mid, else => .high,
+        \\            }; },
+        \\            else => break :out null,
+        \\        }
+        \\    } else null;
+        \\    const flag: ?u8 = if (k == null) null else 1;
+        \\    return .{ .flag = flag orelse 9, .kind = k orelse fallback };
+        \\}
+        \\export fn main() u8 { const p = pick(
+    ;
+    const result =
+        \\);
+        \\    if (p.kind == .low) return 1;
+        \\    if (p.kind == .mid) return 2;
+        \\    return 3;
+        \\}
+        \\const fallback =
+    ;
+    const call = prefix ++ ".low" ++ suffix;
+    try tests.checkSource(&s, call ++ "0, 0); return p.flag; } const fallback = .mid;", "main", 9);
+    try tests.checkSource(&s, call ++ "1, 2" ++ result ++ ".mid;", "main", 1);
+    try tests.checkSource(&s, call ++ "3, 4" ++ result ++ ".mid;", "main", 2);
+    try tests.checkSource(&s, call ++ "7, 5" ++ result ++ ".mid;", "main", 3);
+    try tests.checkSource(&s, call ++ "2, 0" ++ result ++ ".mid;", "main", 2);
+    try tests.checkSource(&s, call ++ "2, 0" ++ result ++ ".high;", "main", 3);
+    const end = suffix ++ "1, 2" ++ result ++ ".mid;";
+    try testing.expectError(error.MissingMember, s.compile(prefix ++ ".missing" ++ end, "main"));
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "Other.low" ++ end, "main"));
+}
+
+test "optional switch results preserve zero, null and the chosen call across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn read(x: u8) ?u8 { return x - 1; }
+        \\fn pick(n: u8) u8 {
+        \\    const value: ?u8 = switch (n) {
+        \\        0 => null,
+        \\        1, 2 => read(n),
+        \\        else => 42,
+        \\    };
+        \\    return value orelse 9;
+        \\}
+        \\export fn main() u8 { return pick(
+    ;
+    try tests.checkSource(&s, source ++ "1); }", "main", 0);
+    try tests.checkSource(&s, source ++ "0); }", "main", 9);
+    try tests.checkSource(&s, source ++ "2); }", "main", 1);
+    try tests.checkSource(&s, source ++ "3); }", "main", 42);
+}
+
+test "bare null takes the optional peer from either side of a switch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn present() ?u16 { return 513; }
+        \\fn pick(n: u8) u16 {
+        \\    const a = switch (n) { 0 => null, else => present() };
+        \\    const b = switch (n) { 0 => present(), else => null };
+        \\    return (a orelse 1) + (b orelse 2);
+        \\}
+        \\export fn main() u16 { return pick(
+    ;
+    try tests.checkSource(&s, source ++ "0); }", "main", 514);
+    try tests.checkSource(&s, source ++ "1); }", "main", 515);
+}
+
 test "selected try propagates only the chosen failure and array literals write in order" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

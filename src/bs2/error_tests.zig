@@ -960,6 +960,65 @@ test "a void catch remaps or forwards before unwinding in reverse order" {
     , "start", 192);
 }
 
+test "fallible tagged returns separate status from the active field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const U = union(enum) { none, number: usize, named: []const u8 };
+        \\fn choose(n: u8, text: []const u8) !U {
+        \\    if (n == 0) return error.Bad;
+        \\    if (n == 1) return .{ .number = 513 };
+        \\    if (n == 2) return .{ .named = text[1..] };
+        \\    return .{ .none = {} };
+        \\}
+        \\fn decode(n: u8, text: []const u8) error{Bad}!U { return try choose(n, text); }
+        \\fn forward(n: u8, text: []const u8) !U { return decode(n, text); }
+        \\fn probe(n: u8) usize {
+        \\    const v = forward(n, "abc") catch return 11;
+        \\    if (n == 2) return v.named[0] + v.named.len;
+        \\    if (n == 3) { _ = v.none; return 7; }
+        \\    return v.number;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "export fn main() usize { return probe(0) + probe(1) + probe(2) + probe(3); }", "main", 631);
+    try tests.checkSource(&s, source ++ "export fn main() usize { return probe(4); }", "main", error.ReachedUnreachable);
+    const bad = source ++ "export fn main() usize { const v = bad() catch return 0; return v.number; }";
+    try testing.expectError(error.TypeMismatch, s.begin(bad ++ "fn bad() error{Other}!U { return decode(1, \"a\"); }", "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(bad ++ "const V = union(enum) { none, number: usize, named: []const u8 }; fn bad() !V { return decode(1, \"a\"); }", "main"));
+    const local = bad ++ "fn bad() !U { var a = [_]u8{1, 2}; a[0] = 3; ";
+    try testing.expectError(error.UnsupportedBody, s.begin(local ++ "return .{ .named = &a }; }", "main"));
+    try testing.expectError(error.UnsupportedBody, s.begin(local ++ "return choose(2, &a); }", "main"));
+    try testing.expectError(error.UnsupportedBody, s.begin(local ++ "const v = try choose(2, &a); return v; }", "main"));
+}
+
+test "comptime fallible receiver calls copy independent tagged results into fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const U = union(enum) { none, number: usize, named: []const u8 };
+        \\const Pair = struct { a: U, b: U };
+        \\const Reader = struct {
+        \\    bytes: []const u8,
+        \\    i: usize,
+        \\    fn read(self: *@This()) !U {
+        \\        if (self.i == self.bytes.len) return error.End;
+        \\        self.i += 1;
+        \\        if (self.i == 1) return .{ .number = 513 };
+        \\        return .{ .named = self.bytes[1..] };
+        \\    }
+        \\};
+        \\fn parse(comptime bytes: []const u8) Pair {
+        \\    var reader: Reader = .{ .bytes = bytes, .i = 0 };
+        \\    const a = reader.read() catch |err| { if (err == error.End) unreachable; unreachable; };
+        \\    const b = reader.read() catch unreachable;
+        \\    return .{ .a = a, .b = b };
+        \\}
+        \\export fn main() usize {
+    ;
+    try tests.checkSource(&s, source ++ "const p = comptime parse(\"abc\"); return p.a.number + p.b.named[0]; }", "main", 611);
+    try testing.expectError(error.ReachedUnreachable, s.begin(source ++ "const p = comptime parse(\"\"); return p.a.number; }", "main"));
+}
+
 test "fallible records borrow caller bytes across try, forwarding and edits" {
     var s = Session.init(gpa);
     defer s.deinit();
