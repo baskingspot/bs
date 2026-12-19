@@ -227,6 +227,21 @@ test "an inferred global address reads the live slice descriptor across edits" {
     try tests.checkSource(&s, "var item = Item{ .name = \"zc\" };" ++ body, "start", 'c' + 'B');
 }
 
+test "a constant pointer follows a writable global slice field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Foo = struct { name: []const u8 };
+        \\var contents = Foo{ .name = "a" };
+        \\const ref = &contents;
+        \\export fn start() u8 {
+        \\    const before = ref.name[0];
+        \\    ref.name = "dog";
+        \\    return ref.name[2] - before;
+        \\}
+    , "start", 6);
+}
+
 test "global vector loads snapshot both lanes across stores and initializer edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

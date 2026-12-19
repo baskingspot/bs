@@ -10096,7 +10096,7 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         if (ty == .record) return .{ .record = .{
             .ptr = try s.dataAddress(binding),
             .ty = ty.record,
-            .borrow = if (spec.access.writable) .writable else .immutable_data,
+            .borrow = if (spec.access.writable and !binding.dependency.kind.global.read_only) .writable else .immutable_data,
         } };
         const value: Local = .{ .pointer = .{
             .ptr = try s.dataAddress(binding),
