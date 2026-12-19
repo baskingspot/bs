@@ -2027,6 +2027,41 @@ test "layout factories resolve nested list elements in the returned namespace" {
     try tests.checkFiles(&s, &files, "start", 12);
 }
 
+test "array assignment copies a specialized field without reading its undefined pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const State = struct { table: lib.Table(struct { id: u64 }), tag: u8 };
+        \\fn make(n: u8) State {
+        \\    var src: State = undefined;
+        \\    src.table.set(n);
+        \\    src.tag = 5;
+        \\    return src;
+        \\}
+        \\fn read(src: *State) u8 { return src.table.read() + src.tag; }
+        \\export fn start() u8 {
+        \\    var states: [2]State = undefined;
+        \\    states[1] = make(37);
+        \\    return read(&states[1]);
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        bytes: [*]u8 = undefined,
+        \\        len: u8,
+        \\        pub fn set(self: *Self, n: u8) void { self.len = n; }
+        \\        pub fn read(self: *const Self) u8 { _ = T; return self.len; }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "factory field methods keep their inline struct argument and receiver access" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -2347,6 +2382,49 @@ test "a qualified factory alias initializes its nested factory defaults" {
         .{ .path = "lib.zig", .bytes = lib },
         .{ .path = "list.zig", .bytes = "pub fn List(comptime T: type) type { return struct { pub const Item = T; bytes: [*]u8 = undefined, len: usize = 37 }; }" },
     }, "start", 37);
+}
+
+test "a result with a factory field stores mutable and const slices of named records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const File = struct { path: []const u8, md5: [16]u8 = @splat(0) };
+        \\const Outer = struct {
+        \\    const Cache = struct {
+        \\        const Entry = struct { id: u32 };
+        \\        const Map = lib.Auto(u64, Entry);
+        \\        table: Map,
+        \\        dirs: []const File,
+        \\        files: []File,
+        \\    };
+        \\};
+        \\fn build(files: []File) !Outer.Cache {
+        \\    const table: Outer.Cache.Map = .{};
+        \\    return .{ .table = table, .dirs = files, .files = files };
+        \\}
+        \\fn populate(files: []File) !u8 {
+        \\    var cache: Outer.Cache = undefined;
+        \\    cache = try build(files);
+        \\    cache.files[0].md5[3] = 52;
+        \\    return cache.dirs[0].md5[3];
+        \\}
+        \\export fn start() u8 {
+        \\    var files = [_]File{.{ .path = "a" }};
+        \\    return populate(&files) catch 1;
+        \\}
+    ;
+    const lib =
+        \\pub fn Auto(comptime K: type, comptime V: type) type { return Custom(K, V); }
+        \\fn Custom(comptime K: type, comptime V: type) type { return struct {
+        \\    pub const Pair = struct { key: K, value: V };
+        \\    len: usize = 0,
+        \\}; }
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = lib },
+    }, "start", 52);
 }
 
 test "nested fields bind both factory arguments in the declaring scope across edits" {

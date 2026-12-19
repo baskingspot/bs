@@ -3547,6 +3547,92 @@ test "static factory aliases validate captures again after edits" {
     }
 }
 
+test "a void tag of a union with a comptime integer does not need runtime storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(comptime T: type, a: T, b: T) bool {
+        \\    const Tag = @typeInfo(T).@"union".tag_type.?;
+        \\    if (@as(Tag, a) != @as(Tag, b)) return false;
+        \\    switch (a) {
+        \\        inline else => |payload, tag| return payload == @field(b, @tagName(tag)),
+        \\    }
+        \\}
+        \\inline fn pair(a: anytype, b: anytype) bool { return check(@TypeOf(a, b), a, b); }
+        \\export fn start() u8 {
+        \\    const U = union(enum) { a: void, b: void, c: comptime_int };
+        \\    return @intFromBool(pair(U{ .a = {} }, .a) and !pair(U{ .a = {} }, .b));
+        \\}
+    , "start", 1);
+}
+
+test "an optional pointer vector keeps null lanes in a reflected array and slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(comptime T: type, xs: []const T) u8 {
+        \\    return if (xs[0] == null and xs[1] != null) 42 else 0;
+        \\}
+        \\fn convert(v: anytype) u8 {
+        \\    const info = @typeInfo(@TypeOf(v)).vector;
+        \\    const a: [info.len]info.child = v;
+        \\    return check(info.child, &a);
+        \\}
+        \\export fn start() u8 { return convert(@Vector(2, ?*u8){ null, @ptrFromInt(8) }); }
+    , "start", 42);
+}
+
+test "null tuple peers with an optional pointer vector in either order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(comptime T: type, a: T, b: T) bool { return a[0] == null and b[0] == null; }
+        \\inline fn pair(a: anytype, b: anytype) bool { return check(@TypeOf(a, b), a, b); }
+        \\export fn start() u8 {
+        \\    const a = .{null};
+        \\    const b = @Vector(1, ?*u8){null};
+        \\    return @intFromBool(pair(a, b) and pair(b, a));
+        \\}
+    , "start", 1);
+}
+
+test "a loop over a generic row slice snapshots the row before mutation" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(comptime T: type, rows: []T) u8 {
+        \\    var total: u8 = 0;
+        \\    for (rows, 0..) |row, i| {
+        \\        rows[i][1] = 0;
+        \\        total += row[1];
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [2][3]u8{ .{ 1, 7, 3 }, .{ 4, 35, 6 } };
+        \\    return read([3]u8, &a) + a[0][1];
+        \\}
+    , "start", 42);
+}
+
+test "a factory captures the array element of a slice field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn View(comptime T: type) type {
+        \\    return struct {
+        \\        rows: []const T,
+        \\        fn read(self: @This()) u8 { return self.rows[1][0]; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = [2][3]u8{ .{ 1, 2, 3 }, .{ 42, 5, 6 } };
+        \\    const v = View([3]u8){ .rows = &a };
+        \\    return v.read();
+        \\}
+    , "start", 42);
+}
+
 test "a generic slice of rows uses the row stride and runtime length" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

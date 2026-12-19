@@ -874,9 +874,11 @@ const Snapshot = struct {
     fn runtimeSymbols(s: *const Snapshot, scratch: Allocator, queue: *const Queue) !Symbols {
         var live: Symbols = .empty;
         if (s.entry) |entry| try live.put(scratch, entry, {});
+        for (queue.symbols.items) |test_symbol| try live.put(scratch, test_symbol, {});
+        // An in-body @export queues a global name for a normal declaration.
+        // Use the object writer's symbol boundary for both code and data.
         for (s.units.keys(), s.units.values()) |name, *unit| {
-            const work = queue.work.getPtr(name).?;
-            if (work.* == .test_root or work.function.decl.decl.linkage == .@"export" or unit.aliases.items.len != 0) try live.put(scratch, name, {});
+            if (unit.aliases.items.len != 0 or std.mem.findScalar(u8, name, ':') == null) try live.put(scratch, name, {});
         }
         for (s.data.keys(), s.data.values()) |name, *cell| {
             if (cell.public != null or cell.aliases.len != 0 or std.mem.findScalar(u8, name, ':') == null) try live.put(scratch, name, {});

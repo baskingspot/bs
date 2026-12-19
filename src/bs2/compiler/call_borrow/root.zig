@@ -668,7 +668,7 @@ pub const Expansion = struct {
                 if (c.variadic or c.abi.extended_result != null or !f.inputField(c.target orelse return false)) return false;
                 for (f.arguments[c.start..][0..c.len]) |arg| {
                     if (arg == handle) return false;
-                    if (std.mem.indexOfScalar(ir.Ref, f.inputs, arg) != null or f.inputField(arg)) continue;
+                    if (std.mem.findScalar(ir.Ref, f.inputs, arg) != null or f.inputField(arg)) continue;
                     if (arg < f.first) return false;
                     switch (f.values[arg - f.first].kind) {
                         .constant, .data => {},
@@ -691,7 +691,7 @@ pub const Expansion = struct {
 
     fn inputField(f: Expansion, ref: ir.Ref) bool {
         const base = f.loadBase(ref) orelse return false;
-        return std.mem.indexOfScalar(ir.Ref, f.inputs, base) != null;
+        return std.mem.findScalar(ir.Ref, f.inputs, base) != null;
     }
 
     pub fn readsAddress(f: Expansion, slot: usize) bool {

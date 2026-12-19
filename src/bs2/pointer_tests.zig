@@ -3,6 +3,7 @@ const assert = std.debug.assert;
 const Io = std.Io;
 const testing = std.testing;
 
+const elf_relocatable = @import("elf_relocatable");
 const ir = @import("ir");
 const memory = @import("memory");
 
@@ -8339,7 +8340,7 @@ test "retention follows the installed callback rather than an overridden default
     ;
     try tests.checkSource(&s, overridden, "start", 42);
     const gpa = testing.allocator;
-    const obj = try @import("elf_relocatable").link(gpa, &.{.{
+    const obj = try elf_relocatable.link(gpa, &.{.{
         .name = "external",
         .code = &.{ 0xe8, 0, 0, 0, 0, 0xc3 },
         .calls = &.{.call("root.zig_lend", 1)},
@@ -8367,6 +8368,10 @@ test "retention follows the installed callback rather than an overridden default
     inline for (.{ "strong", "weak" }) |linkage| {
         try testing.expectError(error.UnsupportedBody, s.begin(overridden ++ "comptime { @export(&expose, .{ .name = \"exposed\", .linkage = ." ++ linkage ++ " }); }", "start"));
     }
+    const published = overridden ++
+        \\export fn publish() void { @export(&expose, .{ .name = "exposed" }); }
+    ;
+    try testing.expectError(error.UnsupportedBody, s.begin(published, "start"));
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ tail, "start"));
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ ".cb = lend" ++ tail, "start"));
 }

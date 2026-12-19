@@ -3725,6 +3725,10 @@ pub const ArrayType = struct {
     ty: FixedArray,
     sentinel: ?u64,
 
+    fn asRow(a: ArrayType) Element {
+        return .{ .row = .{ .leaf = a.ty, .rows = null, .sentinel = a.sentinel } };
+    }
+
     pub fn zeroBit(a: ArrayType) bool {
         return a.ty.elem.zeroBit() or (a.ty.len == 0 and a.sentinel == null);
     }
@@ -4178,13 +4182,18 @@ pub const TypeValue = union(enum) {
         alignment: ?std.mem.Alignment,
 
         pub fn address(ptr: SinglePointer) !Element.Address {
-            if (ptr.optional or ptr.is_volatile or ptr.allow_zero or ptr.alignment != null) return error.UnsupportedSignature;
+            if (ptr.optional) return error.UnsupportedSignature;
+            return ptr.addressElement();
+        }
+
+        pub fn addressElement(ptr: SinglePointer) !Element.Address {
+            if (ptr.is_volatile or ptr.allow_zero or ptr.alignment != null) return error.UnsupportedSignature;
             const child: ?Int = switch (ptr.child) {
                 .scalar => |s| if (s == .integer) s.integer else return error.UnsupportedSignature,
                 .incomplete => |id| if (id == null) null else return error.UnsupportedSignature,
                 else => return error.UnsupportedSignature,
             };
-            return .init(child, .forSingle(ptr.writable, false));
+            return .{ .child = child, .passing = .forSingle(ptr.writable, false), .optional = ptr.optional };
         }
     };
 
@@ -4405,7 +4414,12 @@ pub const AggregatePeer = union(enum) {
                 const v = operand.exact_vector;
                 for (operands) |peer| switch (peer) {
                     .exact_vector => |other| if (!std.meta.eql(v, other)) return error.TypeMismatch,
-                    .tuple => |fields| if (!v.lane.child().extendedFloat() or fields.len != v.len or !TupleField.arrayLike(fields)) return error.TypeMismatch,
+                    .tuple => |fields| {
+                        if (fields.len != v.len or !TupleField.arrayLike(fields)) return error.TypeMismatch;
+                        if (v.lane == .single_pointer and v.lane.single_pointer.optional) {
+                            if (fields.len != 0 and !fields[0].ty.is(.null_type)) return error.TypeMismatch;
+                        } else if (!v.lane.child().extendedFloat()) return error.TypeMismatch;
+                    },
                     else => return error.TypeMismatch,
                 };
                 return operand;
@@ -5402,7 +5416,8 @@ pub const Factory = struct {
             return .{ .slice = .{ .elem = .{ .slice = try Element.Slice.fromInfo(ty.pointer) }, .passing = ptr.passing } };
         if (ptr.passing.isSingle()) return .{ .single = .scalar(.{ .integer = try ty.integer() }, ptr.passing) };
         if (!ptr.passing.isSlice()) return error.UnsupportedSignature;
-        if (ty == .single_pointer and !ptr.passing.terminated()) return .{ .slice = .{ .elem = .{ .address = try ty.single_pointer.address() }, .passing = ptr.passing } };
+        if (ty == .array and !ptr.passing.terminated()) return .{ .slice = .{ .elem = ty.array.asRow(), .passing = ptr.passing } };
+        if (ty == .single_pointer and !ptr.passing.terminated()) return .{ .slice = .{ .elem = .{ .address = try ty.single_pointer.addressElement() }, .passing = ptr.passing } };
         if (ty.extendedFloat() and !ptr.passing.terminated()) return .{ .slice = .{ .elem = .{ .extended = ty.ref }, .passing = ptr.passing } };
         return .{ .slice = .{ .elem = .{ .scalar = try ty.scalar() }, .passing = ptr.passing } };
     }
@@ -7005,8 +7020,7 @@ pub const Signature = struct {
                     return sig.nestedSlice(index, try Element.Slice.fromInfo(ty.type_arg.pointer));
                 }
                 if (ty == .type_arg and ty.type_arg == .array and param.ty.slice.sentinel == null) {
-                    const a = ty.type_arg.array;
-                    const shape: NestedArray = .{ .len = 0, .elem = .{ .row = .{ .leaf = a.ty, .rows = null, .sentinel = a.sentinel } } };
+                    const shape: NestedArray = .{ .len = 0, .elem = ty.type_arg.array.asRow() };
                     sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
                     sig.nested_arrays.set(index);
                     sig.aggregate_info[index] = .{ .nested_array = try shape.intern(p.local_records) };
@@ -7014,7 +7028,7 @@ pub const Signature = struct {
                 }
                 if (ty == .type_arg and ty.type_arg == .single_pointer and param.ty.slice.sentinel == null) {
                     sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
-                    return sig.setElement(index, .{ .address = try ty.type_arg.single_pointer.address() });
+                    return sig.setElement(index, .{ .address = try ty.type_arg.single_pointer.addressElement() });
                 }
             }
             const slice = try sig.resolveSlice(param.ty.slice);

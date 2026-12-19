@@ -4956,12 +4956,25 @@ test "switch checks every label before selecting a constant arm" {
     inline for (.{ "-129", "128", "2...128", "-129...-2" }) |labels| {
         try testing.expectError(error.OutOfRange, s.compile(prefix ++ labels ++ suffix, "answer"));
     }
+}
+
+test "switch label count does not consume expression depth" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
     var labels: std.ArrayList(u8) = .empty;
     defer labels.deinit(testing.allocator);
-    try labels.appendSlice(testing.allocator, prefix);
-    for (2..64) |n| try labels.print(testing.allocator, "{d}, ", .{n});
-    try labels.appendSlice(testing.allocator, "64" ++ suffix);
+    try labels.appendSlice(testing.allocator, "fn pick(x: u8) u8 { return switch (x) { ");
+    for (0..65) |n| try labels.print(testing.allocator, "{d}, ", .{n * 2});
+    try labels.appendSlice(testing.allocator, "=> 7, else => 9 }; } export fn start() u8 { return pick(0); }");
     const source = try labels.toOwnedSliceSentinel(testing.allocator, 0);
     defer testing.allocator.free(source);
-    try testing.expectError(error.ExpressionTooDeep, s.compile(source, "answer"));
+    try s.begin(source, "start");
+    var mem = memory.Memory.init(&.{});
+    const graph = try tests.prepareGraph(&s, s.state.building.units.keys()[1], &mem);
+    var frames: [1]ir.Frame = undefined;
+    var scratch: [1024]u64 = undefined;
+    for ([_]u64{ 0, 124, 126, 128, 127, 130 }) |x| {
+        const expected: u64 = if (x <= 128 and x % 2 == 0) 7 else 9;
+        try testing.expectEqual(expected, try graph.execute(&.{x}, &frames, &scratch, .{ .blocks = 256 }, &mem));
+    }
 }

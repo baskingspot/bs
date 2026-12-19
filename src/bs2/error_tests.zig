@@ -16,6 +16,7 @@ test "error optional tagged result preserves factory captures, presence and tag"
         \\fn Machine(T: type) type { return struct {
         \\    const Value = union(enum) { num: T, other, record: struct { addr: T, bytes: []const u8 } };
         \\    fn wrap(x: anytype) Value { return .{ .num = x }; }
+        \\    fn take(n: u8) error{Bad}!u8 { return if (n == 7) error.Bad else n; }
         \\    pub fn read(n: u8) error{Bad}!?Value {
         \\        if (n == 0) return error.Bad;
         \\        if (n == 1) return null;
@@ -25,7 +26,12 @@ test "error optional tagged result preserves factory captures, presence and tag"
         \\                3 => wrap(@as(u32, 12345)),
         \\                else => wrap(@as(u32, 42)),
         \\            },
-        \\            else => .{ .num = 17 },
+        \\            6, 7 => blk: {
+        \\                const x = try take(n);
+        \\                break :blk .{ .num = x + 10 };
+        \\            },
+        \\            5 => .{ .num = 17 },
+        \\            else => null,
         \\        };
         \\    }
         \\    pub fn forward(n: u8) error{Bad}!?Value {
@@ -45,11 +51,17 @@ test "error optional tagged result preserves factory captures, presence and tag"
         \\    if (check(0) != 3) return 1;
         \\    if (check(1) != 7) return 2;
         \\    if (check(2) != 9) return 3;
-        \\    if (check(4) != 42 or check(5) != 17) return 4;
+        \\    if (check(4) != 42) return 4;
         \\    return check(3);
+        \\}
+        \\export fn blocks() u32 {
+        \\    if (check(5) != 17 or check(7) != 3) return 1;
+        \\    if (check(8) != 7) return 2;
+        \\    return check(6);
         \\}
     ;
     try tests.checkSource(&s, head ++ "return read(n);" ++ tail, "start", 12345);
+    try tests.checkSource(&s, head ++ "return read(n);" ++ tail, "blocks", 16);
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "return Machine(i32).read(n);" ++ tail, "start"));
 }
 
@@ -957,6 +969,23 @@ test "switch arms inherit the destination tuple element type" {
         \\}
         \\export fn start() u8 { return read() catch return 2; }
     , "start", 42);
+}
+
+test "failed tries in either inline destructuring arm skip the remaining operands and tail" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn take(n: u8) error{Bad}!u8 {
+        \\    if (n == 0) return error.Bad;
+        \\    return n;
+        \\}
+        \\inline fn pair(x: u8) error{Bad}!u8 {
+        \\    const a: u8, const b: u8 = if (x < 4) .{ try take(x), try take(x - 1) } else .{ 5, try take(x - 4) };
+        \\    return a * 3 + b;
+        \\}
+        \\fn read(x: u8) u8 { return pair(x) catch 13; }
+        \\export fn start() u8 { return read(0) + read(1) + read(3) + read(4) + read(6); }
+    , "start", 67);
 }
 
 test "try destructures tuple results only on success" {

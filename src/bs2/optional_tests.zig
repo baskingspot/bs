@@ -1599,6 +1599,53 @@ test "a null break skips writes and joins both words of an aligned slice" {
     , "start", 19);
 }
 
+test "a final loop joins a fallible slice break with null and exhaustion" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = struct {
+        \\    bytes: []const u8,
+        \\    remaining: u8,
+        \\    fn find(row: *const Row, id: u8) ?*const u8 {
+        \\        if (row.remaining == id) return &row.remaining;
+        \\        return null;
+        \\    }
+        \\    fn read(row: *const Row) error{Bad}![]const u8 {
+        \\        if (row.bytes.len == 0) return error.Bad;
+        \\        return row.bytes[1..];
+        \\    }
+        \\};
+        \\fn pick(input: Row, limit: usize) error{Bad}!u8 {
+        \\    const name = found: {
+        \\        var row = input;
+        \\        for (0..limit) |_| {
+        \\            if (row.find(0)) |_| {
+        \\                break :found try row.read();
+        \\            } else if (row.find(1)) |_| {
+        \\                row.remaining -= 1;
+        \\            } else {
+        \\                break :found null;
+        \\            }
+        \\        }
+        \\        break :found null;
+        \\    };
+        \\    if (name) |bytes| {
+        \\        if (bytes.len == 0) return 7;
+        \\        return bytes[0];
+        \\    }
+        \\    return 3;
+        \\}
+        \\export fn start() u8 {
+        \\    if ((pick(.{ .bytes = "", .remaining = 0 }, 0) catch 8) != 3) return 1;
+        \\    if ((pick(.{ .bytes = "", .remaining = 1 }, 1) catch 8) != 3) return 2;
+        \\    if ((pick(.{ .bytes = "", .remaining = 2 }, 3) catch 8) != 3) return 4;
+        \\    if ((pick(.{ .bytes = "", .remaining = 0 }, 1) catch 8) != 8) return 5;
+        \\    if ((pick(.{ .bytes = "!", .remaining = 0 }, 1) catch 8) != 7) return 6;
+        \\    return pick(.{ .bytes = "!*", .remaining = 1 }, 2) catch 9;
+        \\}
+    , "start", 42);
+}
+
 test "an optional slice break crosses a void label from a loop or nested guard" {
     var s = Session.init(gpa);
     defer s.deinit();
