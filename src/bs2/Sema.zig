@@ -22,6 +22,8 @@ const enum_decl = @import("enum_decl");
 const enum_tags = @import("enum_tags");
 const error_flow = @import("error_flow");
 const expression_site = @import("expression_site");
+const float_coercion = @import("float_coercion");
+const widerFloat = float_coercion.wider;
 const frontend = @import("frontend");
 const Ast = frontend.Ast;
 const Inst = frontend.Zir.Inst;
@@ -1956,8 +1958,7 @@ const ScalarValue = union(enum) {
     fn floatBits(v: ScalarValue, width: ir.Width, explicit: bool) !u64 {
         if (v != .float) return literalBits(try v.number(), width, explicit);
         const x = v.float;
-        if (x.width == width) return x.bits;
-        return convertFloat(x.width, x.bits, width, explicit);
+        return float_coercion.convert(x.width, x.bits, width, explicit);
     }
 
     fn binary(lhs: ScalarValue, rhs: ScalarValue, op: anytype, s: *Sema) !ScalarValue {
@@ -14219,10 +14220,6 @@ fn integerBitCast(s: *Sema, ref: Inst.Ref, to: Int, depth: u32) !Operand {
     return Operand.typed(to, ref_value);
 }
 
-fn widerFloat(a: ir.Width, b: ir.Width) ir.Width {
-    return if (@backingInt(a) > @backingInt(b)) a else b;
-}
-
 fn floatPeer(s: *Sema, left: Local, right: Local) ?ir.Width {
     if (left != .float) return if (right == .float) s.values.items[right.float].width else null;
     const width = s.values.items[left.float].width;
@@ -14245,16 +14242,10 @@ fn knownFloat(s: *const Sema, value: Local) ?f128 {
 }
 
 fn constantFloat(s: *Sema, value: Local, comptime F: type, explicit: bool) !F {
-    if (s.knownFloat(value)) |x| return narrowConstant(F, x, explicit or value == .float_literal);
+    if (s.knownFloat(value)) |x| return float_coercion.narrow(F, x, explicit or value == .float_literal);
     if (value == .float) return error.RuntimeArgument;
     const n = if (explicit) literalNumber(value) orelse return error.TypeMismatch else try s.comptimeInteger(value);
     return n.toFloat(F, explicit);
-}
-
-fn narrowConstant(comptime F: type, x: f128, explicit: bool) !F {
-    const result: F = @floatCast(x);
-    if (!explicit and result != x and !std.math.isNan(x)) return error.TypeMismatch;
-    return result;
 }
 
 const extendedCarrier = Program.ExtendedFloat.carrier;
@@ -14389,12 +14380,6 @@ fn floatArithmetic(tag: Inst.Tag) !ir.FloatArithmetic {
         inline .add, .sub, .mul, .div, .div_floor, .div_ceil, .div_trunc, .div_exact, .rem, .mod, .mod_rem => |t| @field(ir.FloatArithmetic, @tagName(t)),
         else => error.UnsupportedExpression,
     };
-}
-
-fn convertFloat(from: ir.Width, bits: u64, to: ir.Width, explicit: bool) !u64 {
-    const result = ir.floatCastBits(from, to, bits, true);
-    if (!explicit and @backingInt(from) > @backingInt(to) and ir.floatCastBits(to, from, result, true) != bits) return error.TypeMismatch;
-    return result;
 }
 
 fn coerceFloat(s: *Sema, value: Local, width: ir.Width) !ir.Ref {
@@ -14551,7 +14536,7 @@ fn castFloat(s: *Sema, value: Local, width: ir.Width, explicit: bool) !ir.Ref {
         const input = s.values.items[value.float];
         if (input.width == width) return value.float;
         if (input.kind == .constant) {
-            return s.add(.{ .width = width, .kind = .{ .constant = try convertFloat(input.width, input.kind.constant, width, explicit) } });
+            return s.add(.{ .width = width, .kind = .{ .constant = try float_coercion.convert(input.width, input.kind.constant, width, explicit) } });
         }
         if (!explicit and @backingInt(input.width) > @backingInt(width)) return error.TypeMismatch;
         return s.add(.{ .width = width, .kind = .{ .float_cast = value.float } });
@@ -14586,7 +14571,7 @@ fn literalBits(value: Local, width: ir.Width, explicit: bool) !u64 {
             const F = ir.FloatType(w);
             const n: F = switch (value) {
                 .float_literal => |x| @floatCast(x),
-                .extended_float => |x| try narrowConstant(F, x.widen(), explicit),
+                .extended_float => |x| try float_coercion.narrow(F, x.widen(), explicit),
                 else => try (literalNumber(value) orelse return error.TypeMismatch).toFloat(F, explicit),
             };
             return @as(@Int(.unsigned, @backingInt(w)), @bitCast(n));

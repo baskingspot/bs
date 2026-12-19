@@ -209,12 +209,11 @@ pub fn build(b: *std.Build) void {
     scalar_peers.addImport("ir", ir);
     scalar_peers.addImport("wide_literal", bs2.import_table.get("wide_literal").?);
     bs2.addImport("scalar_peers", scalar_peers);
-    const assignment_join = domains.add("compiler/assignment_join");
-    assignment_join.addImport("ir", ir);
-    bs2.addImport("assignment_join", assignment_join);
-    const call_borrow = domains.add("compiler/call_borrow");
-    call_borrow.addImport("ir", ir);
-    bs2.addImport("call_borrow", call_borrow);
+    inline for (.{ "assignment_join", "call_borrow", "float_coercion" }) |name| {
+        const module = domains.add("compiler/" ++ name);
+        module.addImport("ir", ir);
+        bs2.addImport(name, module);
+    }
     const call_layout = domains.add("compiler/call_layout");
     call_layout.addImport("ir", ir);
     call_layout.addImport("pointer_type", bs2.import_table.get("pointer_type").?);
