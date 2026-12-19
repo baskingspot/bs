@@ -27,6 +27,27 @@ test "comptime vector results retain scalar calls until the interpreter runs" {
     , "start", 42);
 }
 
+test "byte views retain file constant bits across payload edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const zero: f16 = -0.0;
+        \\const quad: f128 = @bitCast(@as(u128, 0x7fff8000112233445566778899aabbcc));
+        \\const bits: u128 = 0x7fff8000112233445566778899aabbcc;
+        \\fn low(p: anytype) *const [2]u8 { return @ptrCast(p); }
+        \\fn bytes(p: anytype) *const [16]u8 { return @ptrCast(p); }
+        \\export fn start() u8 {
+        \\    if (low(&zero)[1] != 128) return 1;
+        \\    if (bytes(&quad)[0] != 0xcc or bytes(&quad)[14] != 0xff) return 2;
+        \\    if (bytes(&bits)[11] != 0x11 or bytes(&quad)[11] != 0x11) return 3;
+        \\    return low(&payload)[0];
+        \\}
+        \\
+    ;
+    try tests.checkSource(&s, source ++ "const payload: f32 = @bitCast(@as(u32, 0xffc12345));", "start", 0x45);
+    try tests.checkSource(&s, source ++ "const payload: f32 = @bitCast(@as(u32, 0xffc12346));", "start", 0x46);
+}
+
 test "float pointer views preserve backing bytes and alias compatible storage" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

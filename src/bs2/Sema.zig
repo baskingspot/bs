@@ -1189,6 +1189,7 @@ const Local = union(enum) {
     // A checked payload address aliases the slot. Only a load snapshots the pointer.
     single_payload: *OptionalSingle,
     field_address: FieldAddress,
+    wide_constant_ptr: struct { ptr: ir.Ref, child: Program.TypeValue },
     optional_array_type: Inst.Ref,
     optional_array: OptionalArray,
     optional_array_slot: OptionalArraySlot,
@@ -10695,6 +10696,43 @@ fn borrowConst(s: *Sema, ref: Inst.Ref) !void {
     value.address = (try s.stackInteger(value.*, false)).ptr;
 }
 
+fn numericAddress(s: *Sema, index: usize) !?Local {
+    const owner = s.file.declaration(index);
+    const p = &s.file.program;
+    const decl = owner.decl;
+    const annotation = decl.type_body orelse return null;
+    if (annotation.len != 1 or decl.kind != .@"const" or decl.linkage != .normal) return null;
+    const ref = try p.result(annotation);
+    const width = Program.floatWidth(ref);
+    if (width == null and ref != .f128_type and ref != .u128_type and ref != .i128_type) return null;
+    try p.checkDecl(decl);
+    try s.reads.append(s.arena, .declSource(p, index));
+    const operand = try p.scalarBody(decl.value_body orelse return error.UnsupportedExpression);
+    const child = p.typeValue(ref);
+    const bits: u128 = if (width != null or ref == .f128_type) blk: {
+        const scalar: ScalarValue = if (operand.toIndex()) |root| eval: {
+            const value = try s.evaluate(owner, root, decl.src_node);
+            if (value.result == .extended_float and value.result.extended_float.ref() == ref) break :blk value.result.extended_float.bits();
+            break :eval try evaluatedScalar(value);
+        } else .{ .integer = .{ .number = try p.integer(operand), .ty = null } };
+        if (width) |w| break :blk try scalar.floatBits(w, false);
+        break :blk (try s.extendedCast(ref, try s.scalarLocal(scalar), false)).bits();
+    } else blk: {
+        const n = try p.integerLiteral(s.arena, operand);
+        if (!n.fits(child.layout_int)) return error.TypeMismatch;
+        break :blk @truncate(@as(u130, @bitCast(n.small)));
+    };
+    // Key the immutable allocation by the representation, including NaN payloads and signed zero.
+    const layout = if (width) |w| (Program.Scalar{ .float = w }).layout() else Program.Record.wide_layout;
+    var buf: [16]u8 = undefined;
+    std.mem.writeInt(u128, &buf, bits, .little);
+    const bytes = try s.arena.dupe(u8, buf[0..layout.size]);
+    const symbol = try s.symbols.print(":number:{s}:{x}", .{ @tagName(ref), bits });
+    const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = layout.alignment, .slots = &.{}, .symbol = symbol } }));
+    if (width) |w| return .{ .scalar_ptr = .{ .ty = .{ .float = w }, .ptr = ptr, .writable = false, .local_storage = false } };
+    return .{ .wide_constant_ptr = .{ .ptr = ptr, .child = child } };
+}
+
 fn integerLiteralAddress(s: *Sema, ty: Int, bits: u64) !ir.Ref {
     const layout = (Program.Scalar{ .integer = ty }).layout();
     const bytes = try s.arena.alloc(u8, layout.size);
@@ -13000,6 +13038,13 @@ const NamedParams = struct {
         return switch (instance[index]) {
             .inline_local => blk: {
                 const value = params.inline_locals[index].*;
+                if (value == .wide_constant_ptr) break :blk .{ .reflected_pointer = .{ .child = value.wide_constant_ptr.child, .size = .one, .attrs = .{ .is_const = true, .is_volatile = false, .allow_zero = false } } };
+                if (value == .scalar_ptr) {
+                    const addr = value.scalar_ptr;
+                    var one = Program.Result.Single.scalar(addr.ty, .forSingle(addr.writable, false));
+                    one.alignment = addr.alignment;
+                    break :blk .{ .type_value = one.typeValue() };
+                }
                 if (value == .incomplete_pointer) {
                     const ptr = value.incomplete_pointer;
                     const slot = ptr.union_slot orelse return error.UnsupportedSignature;
@@ -16451,7 +16496,14 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
         .float, .float128 => return .{ .float_literal = try floatMagnitude(p, i) },
         .bitcast, .float_cast, .float_from_int => |tag| blk: {
             const cast = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
-            const target = try s.boundType(cast.lhs);
+            const target = target: {
+                if (cast.lhs.toIndex()) |dest| if (p.tag(dest) == .declaration) {
+                    const body = p.zir.getDeclaration(dest).type_body orelse return error.UnsupportedExpression;
+                    if (body.len != 1) return error.UnsupportedExpression;
+                    break :target p.typeValue(try p.result(body));
+                };
+                break :target try s.boundType(cast.lhs);
+            };
             if (tag == .bitcast) {
                 if (target.wordPair()) |to| return s.wideBitCast(cast.rhs, to, depth + 1);
                 if (target == .array or target == .vector_array) return try s.arrayBitCast(cast.lhs, i) orelse error.UnsupportedExpression;
@@ -16849,7 +16901,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 if (PackedPointer.constant(base)) |ptr| return .{ .packed_ptr = ptr };
                 if (base == .union_value) return (base.union_value.address orelse return error.TypeMismatch).parent(s);
                 if (base == .union_slot) return base.union_slot.parent(s);
-                if (p.tag(i) == .decl_ref and (base == .record or base == .scalar_ptr)) return base;
+                if (p.tag(i) == .decl_ref and (base == .record or base == .scalar_ptr or base == .wide_constant_ptr)) return base;
                 if (base == .sequence and base.sequence.array) return arrayAddress(base.sequence);
                 if (base == .literal_view and !base.literal_view.pointer) return base.literal_view.address();
                 if (literalNumber(base)) |n| {
@@ -20794,6 +20846,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             if (found == .file) {
                 if (try s.declaredFunctions(found.file)) |functions| break :blk functions;
                 if (try s.declaredSequence(found.file, depth)) |seq| break :blk seq;
+                if (p.tag(inst) == .decl_ref) if (try s.numericAddress(found.file)) |addr| break :blk addr;
                 const decl = p.decls.values()[found.file];
                 if (p.tag(inst) == .decl_ref and decl.kind == .@"const" and decl.type_body == null and decl.linkage == .normal) {
                     if (decl.value_body) |body| if (body.len == 1 and try p.result(body) == .void_value) {
@@ -23069,7 +23122,7 @@ const PointerCast = struct {
 
     fn single(cast: PointerCast, s: *Sema, owner: Inst.Ref, source: Local, target: Program.TypeValue) !Local {
         // A byte view includes the physical sentinel, unlike iteration.
-        if ((source == .extern_snapshot or source == .record or source == .packed_ptr or (source == .sequence and source.sequence.array_ptr)) and target == .array_pointer and target.array_pointer.ty.elem == .integer and target.array_pointer.ty.elem.integer == byte) {
+        if ((source == .extern_snapshot or source == .record or source == .packed_ptr or source == .scalar_ptr or source == .wide_constant_ptr or (source == .sequence and source.sequence.array_ptr)) and target == .array_pointer and target.array_pointer.ty.elem == .integer and target.array_pointer.ty.elem.integer == byte) {
             const dst = target.array_pointer;
             if (dst.sentinel != null) return error.UnsupportedExpression;
             if (source == .extern_snapshot) {
@@ -23078,7 +23131,15 @@ const PointerCast = struct {
                 if (dst.mode != .writable or dst.ty.len != cell.spec.len) return error.TypeMismatch;
                 return .{ .array_snapshot = .{ .cell = cell } };
             }
-            const ptr, const size, const mutable, const local = if (source == .packed_ptr) blk: {
+            const ptr, const size, const mutable, const local = if (source == .wide_constant_ptr) blk: {
+                const layout = Program.Record.wide_layout;
+                if (dst.alignment) |a| if (a.toByteUnits() > layout.alignment) return error.TypeMismatch;
+                break :blk .{ source.wide_constant_ptr.ptr, layout.size, false, false };
+            } else if (source == .scalar_ptr) blk: {
+                const addr = try FieldAddress.fromLocal(source);
+                try checkAlignment(addr.elem, addr.alignment, dst.alignment);
+                break :blk .{ addr.ptr, addr.elem.layout().size, addr.writable, addr.local };
+            } else if (source == .packed_ptr) blk: {
                 const v = source.packed_ptr;
                 if (v.slot.ty != .record or v.slot.in_host or v.slot.ty.record.carrier != v.carrier or v.carrier.bits() > 64) return error.UnsupportedExpression;
                 const elem: Program.Element = .{ .scalar = .{ .integer = v.carrier } };
@@ -45932,6 +45993,14 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 if (value == .lane_ptr) {
                     if (value.lane_ptr.slot.local_storage) frame.local.data = true;
                     break :blk try named.inlineLocal(index, value);
+                }
+                if (value == .scalar_ptr or value == .wide_constant_ptr) {
+                    var borrowed = value;
+                    if (value == .scalar_ptr and value.scalar_ptr.local_storage) {
+                        frame.local.data = true;
+                        borrowed.scalar_ptr.local_storage = false;
+                    }
+                    break :blk try named.inlineLocal(index, borrowed);
                 }
                 if (value == .pointer) {
                     const ptr = value.pointer;
