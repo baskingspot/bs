@@ -1706,7 +1706,8 @@ caller: Files.Decl,
 retention: Retention,
 queries: std.ArrayList(Binding),
 query_depth: u32,
-// Only the immediate operand of @intFromPtr can expose target bits at comptime.
+// An immediate @intFromPtr operand or discarded cast can check target
+// bits at comptime without making them available as interpreter pointers.
 address_bits: Inst.Ref,
 projection_depth: u8,
 inline_depth: u8,
@@ -10300,6 +10301,15 @@ fn bindDiscard(s: *Sema, ref: Inst.Ref) !void {
     // Discarding an undefined record needs its type, never its storage.
     const p = &s.file.program;
     if (s.locals.get(s.recordSource(ref))) |local| if (local == .undef) return;
+    // A discarded conversion checks the address without introducing a
+    // target address into the interpreter's pointer namespace.
+    if (s.evaluation.depth != 0 and !s.locals.contains(ref)) if (ref.toIndex()) |i| if (p.tag(i) == .as_node) {
+        const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+        if (cast.operand.toIndex()) |op| if (p.tag(op) == .ptr_from_int) {
+            _ = try s.inferAddressBits(ref, 0);
+            return;
+        };
+    };
     // A discarded read of a plain array needs no element when its index
     // is a runtime local. Calls and computed indices still run normally.
     if (s.outer) |outer| if (ref.toIndex()) |i| if (p.tag(i) == .elem_ptr_load) runtime: {
@@ -16233,10 +16243,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
             // Integer operations lose the borrow's origin. Count exposure here
             // so a later store through an alias or helper cannot hide it.
             if (s.query_depth == 0) s.retention.stores_descriptor = true;
-            const previous = s.address_bits;
-            s.address_bits = operand;
-            defer s.address_bits = previous;
-            const value = try s.infer(operand, depth + 1, null);
+            const value = try s.inferAddressBits(operand, depth + 1);
             if (value == .empty_vector and value.empty_vector.lane.isPointer()) return .{ .empty_vector = .{ .len = 0, .lane = .{ .ref = .usize_type } } };
             if (value == .indirect_vector) {
                 const v = value.indirect_vector;
@@ -46718,6 +46725,13 @@ fn pointerFromInt(s: *Sema, dest: Inst.Index, op: Inst.Index, depth: u32) !Local
         .sentinel = sentinel,
         .writer = if (ty.flags.is_mutable) op.toRef() else .none,
     } };
+}
+
+fn inferAddressBits(s: *Sema, operand: Inst.Ref, depth: u32) !Local {
+    const previous = s.address_bits;
+    s.address_bits = operand;
+    defer s.address_bits = previous;
+    return s.infer(operand, depth, null);
 }
 
 fn addressFromInt(s: *Sema, op: Inst.Index, required: usize, depth: u32, allow_zero: bool) !ir.Ref {

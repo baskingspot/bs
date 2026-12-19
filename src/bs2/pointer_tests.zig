@@ -2040,6 +2040,22 @@ test "fallible many pointers preserve high addresses and check the specialized a
     }) |case| try tests.checkSource(&s, source ++ "const pool = Pool{ .n = " ++ case[0] ++ " }; const ptr = pool.get(." ++ case[1] ++ ") catch return 3; return @intCast(@intFromPtr(ptr)); }", "start", case[2]);
 }
 
+test "discarded comptime function addresses still check zero and alignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "fn check() void { var addr: usize = ";
+    const tail =
+        \\;
+        \\    _ = &addr;
+        \\    _ = @as(*align(16) const fn (u32) u32, @ptrFromInt(addr));
+        \\}
+        \\export fn start() u8 { comptime check(); check(); return 17; }
+    ;
+    try tests.checkSource(&s, head ++ "0x1280" ++ tail, "start", 17);
+    try testing.expectError(error.ReachedUnreachable, s.begin(head ++ "0" ++ tail, "start"));
+    try testing.expectError(error.ReachedUnreachable, s.begin(head ++ "0x1288" ++ tail, "start"));
+}
+
 test "scalar integer addresses retain the pointer type and check alignment before use" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
