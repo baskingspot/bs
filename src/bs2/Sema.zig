@@ -12476,6 +12476,10 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
             },
             .error_set_decl, .merge_error_sets => return .{ .error_set = try s.namedErrorSet(target) },
             .decl_val, .field_ptr_load, .extended => {
+                if (owner.tag(result) == .extended and owner.data(result).extended.opcode == .opaque_decl) {
+                    try s.visit(walk.reached.items);
+                    return .{ .nominal_type = .{ .file = bound.file, .index = result } };
+                }
                 if (try s.namedEnum(target, true)) |ty| return .{ .enum_type = ty };
                 if (owner.tag(result) != .extended) if (try s.probeErrorSet(target)) |set| return .{ .error_set = set };
             },
@@ -12757,7 +12761,7 @@ fn bindDiscard(s: *Sema, ref: Inst.Ref) !void {
             if (ty.toIndex()) |idx| if (p.tag(idx) == .decl_val and try c.factory.memberRecord(s.symbols, p, try p.declName(ty), null) != null) return;
         };
     };
-    try s.bindLocal(ref);
+    try s.bindLocalUse(ref, .discard);
     if (s.locals.get(ref)) |value| {
         if (value == .error_literal or value == .captured_error or value == .error_identity or value == .fallible or value == .identity_union or value == .slice_success or value == .undef_union) return error.TypeMismatch;
     }
@@ -12849,6 +12853,10 @@ fn sealSnapshot(s: *Sema, src: ir.Ref, layout: Layout, ty: Comptime.Snapshot) !i
 }
 
 fn bindLocal(s: *Sema, ref: Inst.Ref) !void {
+    try s.bindLocalUse(ref, .binding);
+}
+
+fn bindLocalUse(s: *Sema, ref: Inst.Ref, use: enum { binding, discard }) !void {
     // AstGen reuses the initializer reference for an alias. Its calls
     // already ran when the original binding was lowered.
     if (s.locals.contains(ref) or names.isThis(&s.file.program.zir, ref)) return;
@@ -12856,7 +12864,18 @@ fn bindLocal(s: *Sema, ref: Inst.Ref) !void {
         if (addr != .variable) try s.locals.put(s.arena, ref, .{ .comptime_address = addr });
         return;
     }
-    if (try s.tryImport(ref, null) != null) return;
+    if (try s.importPath(ref)) |path| if (try s.tryImportPath(path, null)) |function| {
+        // Calls rebind aliases by name. A discard has no later consumer to
+        // check the prototype, and must not demand the function body.
+        if (function and use == .discard) {
+            var reached: std.ArrayList(Files.Namespace) = .empty;
+            var origin: Files.Origin = .empty;
+            const decl = try s.resolve(path, .lexical, &reached, &origin, null);
+            try s.visit(reached.items);
+            if (decl.file.program.isFunctionDecl(decl.decl)) _ = try s.sourcePrototype(decl);
+        }
+        return;
+    };
     // A by-value load into an addressed const creates a new object. A
     // read-only pointer or slice into the same variable does not.
     const p = &s.file.program;
@@ -20295,6 +20314,7 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
             };
             const payload = try s.arena.create(Local);
             payload.* = try s.typeBinding(bin.rhs);
+            try s.checkResultType(i, payload.*, true);
             return .{ .error_union_type = .{ .set = .{ .explicit = set.error_set }, .payload = payload } };
         },
         .merge_error_sets => {
@@ -55350,6 +55370,9 @@ fn declaredPrototype(s: *Sema, decl: Files.Decl, proto: Program.generic.Prototyp
     child.inline_depth = s.inline_depth + 1;
     child.resumeOutput(s);
     defer s.resumeOutput(&child);
+    errdefer if (child.diagnostic) |d| {
+        s.diagnostic = d;
+    };
     const mark = child.values.items.len;
     defer child.values.shrinkRetainingCapacity(mark);
     for (proto.outer, args) |param, arg| switch (arg) {
@@ -62894,9 +62917,7 @@ fn coerceFunction(s: *Sema, key: *const Program.Argument.Callback, expected: *co
     return coerced;
 }
 
-fn functionType(s: *Sema, value: Callback) anyerror!*const FunctionType {
-    const key = try s.callbackKey(value);
-    const decl = try s.callback(key);
+fn sourcePrototype(s: *Sema, decl: Files.Decl) anyerror!*const FunctionType {
     if (decl.decl.linkage == .@"extern") return s.callbackPrototype(&try s.declSignature(decl));
     const p = &decl.file.program;
     if (decl.enclosing == null and decl.file == s.file) {
@@ -62904,7 +62925,12 @@ fn functionType(s: *Sema, value: Callback) anyerror!*const FunctionType {
         try s.reads.append(s.arena, .declSource(p, index));
     }
     const func = (try p.result(decl.decl.value_body orelse return error.ExpectedFunction)).toIndex() orelse return error.ExpectedFunction;
-    const source = try s.declaredPrototype(decl, .{ .func = func, .outer = &.{} }, &.{});
+    return s.declaredPrototype(decl, .{ .func = func, .outer = &.{} }, &.{});
+}
+
+fn functionType(s: *Sema, value: Callback) anyerror!*const FunctionType {
+    const key = try s.callbackKey(value);
+    const source = try s.sourcePrototype(try s.callback(key));
     const view = key.view orelse return source;
     const params = try s.arena.dupe(FunctionType.Param, source.params);
     for (params, view.params) |*param, ty| param.ty = if (ty) |t| try s.typeSlot(t) else null;
@@ -63426,6 +63452,30 @@ fn reifyFn(s: *Sema, i: Inst.Index) !*const FunctionType {
     return f;
 }
 
+fn checkResultType(s: *Sema, inst: Inst.Index, ty: Local, payload: bool) !void {
+    switch (ty) {
+        .type_value => |v| if (!v.is(.anyopaque_type)) return,
+        .nominal_type => |t| if (!t.isOpaque()) return,
+        .error_set, .inferred_set => if (!payload) return,
+        else => return,
+    }
+    const p = &s.file.program;
+    const node = p.data(inst).pl_node.src_node.toAbsolute(s.baseline);
+    const site = if (p.tag(inst) == .error_union_type) p.tree.nodeData(node).node_and_node[1] else blk: {
+        var buf: [1]Ast.Node.Index = undefined;
+        const proto = p.tree.fullFnProto(&buf, node) orelse return error.TypeMismatch;
+        break :blk proto.ast.return_type.unwrap() orelse return error.TypeMismatch;
+    };
+    const message = switch (ty) {
+        .type_value => if (payload) "error union with payload of opaque type 'anyopaque' not allowed" else "opaque return type 'anyopaque' not allowed",
+        .nominal_type => if (payload) "error union with opaque payload not allowed" else "opaque return type not allowed",
+        .error_set, .inferred_set => if (ty == .error_set and ty.error_set.members == null) "error union with payload of error set type 'anyerror' not allowed" else "error union with error set payload not allowed",
+        else => unreachable,
+    };
+    s.report(s.file, p.tree.nodeToSpan(site), .{ .lowering = message });
+    return error.TypeMismatch;
+}
+
 fn prototype(s: *Sema, func: Inst.Index) anyerror!*const FunctionType {
     const p = &s.file.program;
     switch (p.tag(func)) {
@@ -63463,6 +63513,7 @@ fn prototype(s: *Sema, func: Inst.Index) anyerror!*const FunctionType {
         if (info.inferred_error_set) f.generic_error = func;
     } else {
         const result = try s.prototypeSlot(if (info.ret_ty_body.len == 0) info.ret_ty_ref else try p.result(info.ret_ty_body));
+        try s.checkResultType(func, result.*, info.inferred_error_set);
         if (info.inferred_error_set) {
             const wrapped = try s.arena.create(Local);
             const source = try s.arena.create(ErrorUnionType.Inferred);

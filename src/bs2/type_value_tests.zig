@@ -38,6 +38,62 @@ test "reflected field declarations retain their type in a generic call" {
     , "start", 54);
 }
 
+test "a discarded function value still requires a non-opaque return type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn probe() u8 { const a: fn () anyopaque = undefined; _ = a; return 42; }
+    , "probe"));
+}
+
+test "explicit error unions reject opaque and error set payloads" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "const O = opaque {}; const E = error{A}; comptime { _ = anyerror!";
+    inline for (.{ "anyopaque", "anyerror", "E", "O" }) |payload| {
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ payload ++ "; } export fn probe() u8 { return 42; }", "probe"));
+    }
+}
+
+test "referencing a function checks its inferred error union without calling it" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn fail() !anyerror { return error.A; }
+        \\comptime { _ = fail; }
+        \\export fn probe() u8 { return 42; }
+    , "probe"));
+}
+
+test "discarding an imported function rechecks its prototype across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const valid = "pub fn read() !u8 { @compileError(\"unused body\"); }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "export fn probe() u8 { _ = @import(\"lib.zig\").read; return 42; }" },
+        .{ .path = "lib.zig", .bytes = valid },
+    };
+    try tests.checkFiles(&s, &files, "probe", 42);
+    files[1].bytes = "pub fn read() !anyerror { return error.A; }";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "probe"));
+    try testing.expectEqualStrings("lib.zig", s.diagnostic.?.file);
+    files[1].bytes = valid;
+    try tests.checkFiles(&s, &files, "probe", 42);
+}
+
+test "opaque pointers and unused invalid types do not require a by-value return" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Bad = anyerror!anyopaque;
+        \\fn unused() !anyerror { return error.A; }
+        \\fn lazy() !*anyopaque { @compileError("unused body"); }
+        \\const O = opaque {};
+        \\comptime { _ = lazy; _ = anyerror!*anyopaque; _ = anyerror!*O; _ = fn () anyerror; _ = anyerror!*anyerror; }
+        \\export fn probe() u8 { const a: fn () *anyopaque = undefined; _ = a; return 42; }
+    , "probe", 42);
+}
+
 test "reflected enum fields expose their tag type" {
     var s = Session.init(gpa);
     defer s.deinit();
