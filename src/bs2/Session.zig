@@ -538,8 +538,8 @@ const Snapshot = struct {
                 std.mem.eql(u8, old.?.file, file.path) and old.?.valid(source, decl) and
                 (!old.?.reads_error_codes or session.committed.?.files.codes.sameMapping(try s.files.errorCodes(a)));
             if (valid and old.?.dependencies.len == 0 and old.?.scalars.len == 0 and old.?.imports.len == 0 and old.?.reads.len == 0) {
-                // A leaf has no demands to replay. Its code and line rows
-                // must outlive the previous snapshot, even after a move.
+                // A leaf has no demands to replay, but can still call a
+                // callback. Its proofs must outlive the previous snapshot.
                 var unit = old.?.*;
                 unit.aliases = .empty; // Rebind from this revision's file checks.
                 unit.may_io = true;
@@ -548,8 +548,7 @@ const Snapshot = struct {
                 unit.line = decl.src_line + 1;
                 unit.state = .{ .done = try a.dupe(u8, unit.state.done) };
                 unit.rows = try a.dupe(Atom.Row, unit.rows);
-                unit.retention.calls_indirect = try unit.retention.calls_indirect.clone(a);
-                unit.retention.callback_casts = try unit.retention.callback_casts.clone(a);
+                unit.retention = try old.?.retention.clone(a);
                 if (unit.frame) |frame| unit.frame = try frame.clone(a);
                 try s.units.put(queue.gpa, key, unit);
                 s.reused += 1;
@@ -746,7 +745,7 @@ const Snapshot = struct {
                 .imports = imports,
                 .dependencies = deps,
                 .relocations = relocations,
-                .retention = if (reuse) old.?.retention else sema.retention,
+                .retention = if (reuse) try old.?.retention.clone(a) else sema.retention,
                 .frame = if (reuse)
                     if (old.?.frame) |frame| try frame.clone(a) else null
                 else
@@ -757,14 +756,6 @@ const Snapshot = struct {
                 .state = undefined,
             };
             if (reuse) {
-                unit.retention.calls_indirect = try unit.retention.calls_indirect.clone(a);
-                unit.retention.callback_casts = try unit.retention.callback_casts.clone(a);
-                const handles = &unit.retention.handles;
-                handles.edges = try a.dupe(call_borrow.Handles.Edge, handles.edges);
-                if (handles.private_copy) |*copy| copy.edges = try a.dupe(call_borrow.PrivateCopy.Edge, copy.edges);
-                const loans = &unit.retention.loans;
-                loans.edges = try a.dupe(call_borrow.Loans.Edge, loans.edges);
-                if (unit.retention.receiver_edges) |edges| unit.retention.receiver_edges = try a.dupe(call_borrow.Receiver.Edge, edges);
                 unit.state = .{ .done = try a.dupe(u8, old.?.state.done) };
             } else switch (emission) {
                 .scheduled => {
@@ -2009,6 +2000,30 @@ pub fn compileFiles(s: *Session, sources: []const Source, entry: []const u8) ![]
     try s.beginFiles(sources, entry);
     try s.generate();
     return s.finish();
+}
+
+test "a reused leaf owns its indirect call and receiver edges" {
+    const testing = std.testing;
+    const source =
+        \\fn leaf(_: *u8, cb: *const fn (u8) u8, x: u8) u8 { return cb(x); }
+        \\fn id(x: u8) u8 { return x; }
+        \\export fn start() u8 { var b: u8 = 0; return leaf(&b, id,
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    testing.allocator.free(try s.compile(source ++ "7); }", "start"));
+    try s.begin(source ++ "9); }", "start");
+    const old = s.committed.?.units.get("root.zig:leaf").?;
+    const leaf = s.state.building.units.get("root.zig:leaf").?;
+    try testing.expect(leaf.state == .done);
+    // Check ownership while both arenas are live, before finish frees the old one.
+    const edges = leaf.retention.receiver_edges.?;
+    try testing.expectEqualDeep(&[_]call_borrow.Receiver.Edge{.{ .other = null }}, edges);
+    try testing.expect(edges.ptr != old.retention.receiver_edges.?.ptr);
+    inline for (.{ "steps", "args", "calls" }) |field| {
+        const slice = @field(leaf.frame.?, field);
+        try testing.expect(slice.len != 0 and slice.ptr != @field(old.frame.?, field).ptr);
+    }
 }
 
 test "synchronous supply preserves the runner channel and needs no worker jobs" {

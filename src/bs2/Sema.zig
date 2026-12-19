@@ -1778,6 +1778,17 @@ pub const Retention = struct {
         .check_expanded = null,
     };
 
+    pub fn clone(r: *const Retention, arena: Allocator) !Retention {
+        var out = r.*;
+        out.calls_indirect = try r.calls_indirect.clone(arena);
+        out.callback_casts = try r.callback_casts.clone(arena);
+        out.handles.edges = try arena.dupe(call_borrow.Handles.Edge, r.handles.edges);
+        if (out.handles.private_copy) |*copy| copy.edges = try arena.dupe(call_borrow.PrivateCopy.Edge, copy.edges);
+        out.loans.edges = try arena.dupe(call_borrow.Loans.Edge, r.loans.edges);
+        if (r.receiver_edges) |edges| out.receiver_edges = try arena.dupe(call_borrow.Receiver.Edge, edges);
+        return out;
+    }
+
     pub fn privateOutput(r: *const Retention) ?Location {
         if (r.scratch_output) |output| return output.site;
         return if (r.packed_link) |link| link.site else null;
