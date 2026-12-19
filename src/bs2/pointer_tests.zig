@@ -4029,6 +4029,36 @@ test "layout queries demand callback defaults even when a scalar keeps the same 
     try testing.expectError(error.ComptimeError, s.begin(record ++ invalid ++ "export fn start() u8 { return @sizeOf(T); }", "start"));
 }
 
+test "deferred methods resolve the callback parameter's factory specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const api =
+        \\pub const Host = struct { pub const Result = union(enum) { ok: u32, err: u8 }; };
+        \\pub fn Queue(T: type) type {
+        \\    return struct {
+        \\        id: u8,
+        \\        pub const Item = T;
+        \\        pub fn close(q: *@This(), x: u8) void { q.id = x; }
+        \\    };
+        \\}
+    ;
+    inline for (.{ "", "const " }) |qualifier| {
+        const root = "const api = @import(\"api.zig\"); fn lookup(q: *" ++ qualifier ++
+            \\api.Queue(api.Host.Result)) void { defer q.close(42); }
+            \\export fn start() u8 { const table = api.Table{ .cb = lookup }; _ = table; return 37; }
+        ;
+        const files = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "api.zig", .bytes = api ++ "pub const Table = struct { cb: *const fn (*" ++ qualifier ++ "Queue(Host.Result)) void };" },
+        };
+        if (qualifier.len == 0) {
+            try tests.checkFiles(&s, &files, "start", 37);
+        } else {
+            try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+        }
+    }
+}
+
 test "callback pointees distinguish generic records without laying out their fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

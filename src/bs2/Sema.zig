@@ -1580,6 +1580,7 @@ imports: std.ArrayList(ImportObservation),
 evaluation: *Comptime,
 receivers: std.AutoHashMapUnmanaged(struct { *const Files.File, Inst.Index }, *const Comptime.RecordOutput),
 incomplete_types: std.AutoHashMapUnmanaged(*const Inst.Data, Files.Namespace),
+factory_pointers: std.AutoHashMapUnmanaged(*const Inst.Data, FactoryPointer),
 pointer_layouts: std.AutoHashMapUnmanaged(*const Inst.Data, ?PointerLayout),
 arrays: std.AutoHashMapUnmanaged(struct { *const Files.File, Inst.Index }, Program.Array),
 comptime_argument: bool,
@@ -1734,6 +1735,7 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .evaluation = evaluation,
         .receivers = .empty,
         .incomplete_types = .empty,
+        .factory_pointers = .empty,
         .pointer_layouts = .empty,
         .arrays = .empty,
         .comptime_argument = false,
@@ -10055,7 +10057,14 @@ const NamedParams = struct {
             _ = try ty.file.program.typeValue(ty.ref).scalar();
         }
         try s.visit(reached.items);
-        return s.files.factoryPointee(s.evaluation.symbols, factory, ty);
+        const elem = try s.files.factoryPointee(s.evaluation.symbols, factory, ty);
+        try s.factory_pointers.put(s.arena, elem.incomplete.?, .{
+            .file = target.file,
+            .index = target.index,
+            .arg_file = ty.file,
+            .arg = ty.ref,
+        });
+        return elem;
     }
 
     pub fn fileRecord(params: *NamedParams, ref: Inst.Ref, comptime role: enum { value, pointer, callback, field }) !?(if (role == .value) *const Program.Record else Program.Element) {
@@ -35926,6 +35935,27 @@ const RecordPointer = struct {
     }
 };
 
+// A pointer signature needs only identity. Instantiate the captured type
+// when a method actually needs the factory's namespace.
+const FactoryPointer = struct {
+    file: *const Files.File,
+    index: usize,
+    arg_file: *const Files.File,
+    arg: Inst.Ref,
+
+    fn scope(f: FactoryPointer, s: *Sema) !*const Program.Enclosing {
+        const arg: Program.Argument = if (f.arg.toIndex()) |i| blk: {
+            const p = &f.arg_file.program;
+            if (p.data(i).extended.opcode != .union_decl or namespace.captures(&p.zir, i).len != 0) return error.UnsupportedSignature;
+            break :blk .{ .inline_union = .{ .file = f.arg_file, .index = i } };
+        } else .{ .type_arg = f.arg_file.program.typeValue(f.arg) };
+        const args = try s.symbols.dupe(Program.Argument, &.{arg});
+        const e = try s.symbols.create(Program.Enclosing);
+        e.* = try s.factoryScope(f.file, (try f.file.program.returnedStruct(f.index, args)).?);
+        return e;
+    }
+};
+
 fn incompleteArgument(obj: Local, ty: Program.Parameter) !ir.Ref {
     if (obj != .incomplete_pointer or ty.elem != .incomplete or obj.incomplete_pointer.identity != ty.elem.incomplete) return error.TypeMismatch;
     if (ty.passing == .writable and !obj.incomplete_pointer.writable) return error.TypeMismatch;
@@ -37238,9 +37268,11 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 break :field try p.arguments(call.end, call.data.flags.args_len, &buf);
             }
             if (obj == .incomplete_pointer) {
-                scope = .{
-                    .file_namespace = s.incomplete_types.get(obj.incomplete_pointer.identity orelse return error.TypeMismatch) orelse return error.UnsupportedExpression,
-                };
+                const id = obj.incomplete_pointer.identity orelse return error.TypeMismatch;
+                scope = if (s.factory_pointers.get(id)) |factory|
+                    .{ .factory = try factory.scope(s) }
+                else
+                    .{ .file_namespace = s.incomplete_types.get(id) orelse return error.UnsupportedExpression };
                 namespace_receiver = obj;
                 target = .decl(member);
                 break :field try p.arguments(call.end, call.data.flags.args_len, &buf);
@@ -37466,9 +37498,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             if (spec != null or !sig.runtime(0) or sig.callbacks.isSet(0)) return error.UnsupportedSignature;
             const first = sig.parameter(0);
             if (first.elem == .record and (first.passing == .value or first.passing == .read_only or first.passing == .writable)) {
-                const ns = scope.file_namespace;
                 const record = first.elem.record;
-                if (!ns.identifies(s.files, record)) return error.TypeMismatch;
+                if (scope == .factory) {
+                    if (record.factory != scope.factory.factory) return error.TypeMismatch;
+                } else if (!scope.file_namespace.identifies(s.files, record)) return error.TypeMismatch;
                 const ptr = obj.incomplete_pointer;
                 receiver_writable = ptr.writable;
                 receiver = .{ .ty = record, .ptr = ptr.ptr, .borrow = if (ptr.writable) .writable else .read_only, .writer = ptr.base, .borrows_local = ptr.local };
@@ -38533,6 +38566,7 @@ fn resumeOutput(s: *Sema, from: *const Sema) void {
     s.resolved_enums = from.resolved_enums;
     s.resolved_unions = from.resolved_unions;
     s.incomplete_types = from.incomplete_types;
+    s.factory_pointers = from.factory_pointers;
     s.pointer_layouts = from.pointer_layouts;
     s.values = from.values;
     s.arguments = from.arguments;
