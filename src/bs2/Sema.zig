@@ -655,6 +655,14 @@ const UnionType = struct {
         return &ty.file.program.zir.instructions.items(.data)[@backingInt(ty.owner)];
     }
 
+    fn payloadEnum(ty: *const UnionType, s: *Sema, ref: Inst.Ref) !?*const Enum {
+        const i = ref.toIndex() orelse return null;
+        const p = &ty.file.program;
+        if (p.tag(i) != .extended or p.data(i).extended.opcode != .enum_decl) return null;
+        const value = try s.fileEnum(ty.file, i, null);
+        return value;
+    }
+
     fn qualifiedRecord(ty: *const UnionType, s: *Sema, ref: Inst.Ref) !?*const Program.Record {
         if (ty.file.program.tag(ref.toIndex() orelse return null) != .field_ptr_load) return null;
         var reached: std.ArrayList(Files.Namespace) = .empty;
@@ -842,6 +850,7 @@ const UnionSlot = struct {
     }
 
     fn readActive(slot: UnionSlot, s: *Sema, ty: Inst.Ref, name: []const u8) !Local {
+        if (try slot.ty.payloadEnum(s, ty)) |e| return s.loadTag(slot.ptr, slot.storage.payload_offset, e);
         if (slot.ty.file == s.file and ty.toIndex() != null) if (try s.localUnion(ty)) |nested| {
             const ptr = try s.fieldPtr(slot.ptr, slot.storage.payload_offset);
             return s.unionCopy(try s.unionSlot(nested, ptr));
@@ -1075,6 +1084,7 @@ const Local = union(enum) {
     optional_union_slot: UnionSlot,
     union_pointer: UnionValue,
     union_array: struct { first: UnionSlot, len: ir.Ref },
+    optional_union_array: struct { first: UnionSlot, len: ir.Ref, stride: u32 },
     union_slice: []const UnionValue,
     tagged_field: struct { ptr: ir.Ref, ty: *const Program.Record.Tagged, offset: u32 = 0, frozen: ?*const Comptime.RecordOutput = null, borrows_local: bool },
     union_value: UnionValue,
@@ -14514,6 +14524,10 @@ fn unionInit(s: *Sema, owner: *const UnionType, items: []const aggregate.InitFie
     const p = &s.file.program;
     const operand = items[0].operand;
     const zir = &owner.file.program.zir;
+    if (try owner.payloadEnum(s, ty)) |e| {
+        payload.* = .{ .enum_value = .{ .ty = e, .ref = try s.enumFieldValue(e, operand, depth + 1) } };
+        return .{ .union_value = .{ .ty = owner, .active = active, .payload = payload } };
+    }
     if (owner.file.program.alignedSelf(ty)) |field| {
         const ptr = try s.infer(operand, depth + 1, null);
         const dest = field.record_pointer;
@@ -14722,6 +14736,9 @@ fn storeUnion(s: *Sema, slot: UnionSlot, value: Local) !void {
     try s.clearVariant(slot.ptr, 0, slot.storage.layout);
     switch (v.payload.*) {
         .void_value => {},
+        .enum_value => |e| if (e.ty.tag.bits() != 0) {
+            _ = try s.add(.{ .width = Program.storageWidth(try e.ty.runtimeTag()), .kind = .{ .store = .{ .ptr = slot.ptr, .offset = offset, .value = e.ref } } });
+        },
         .undef => if (!v.ty.arrayPayload(v.ty.fields.values()[v.active])) return error.UnsupportedUnionType,
         inline .incomplete_pointer, .function_pointer => |ptr| try s.storeWord(try s.fieldPtr(slot.ptr, offset), usize_type, 0, ptr.ptr),
         .wide => |pair| try s.storePair(slot.ptr, offset, pair.lo, pair.hi),
@@ -17199,7 +17216,6 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 break :blk slot;
             } else try s.infer(d.un_node.operand, depth + 1, null);
             if (value == .optional_present) return value.optional_present.*;
-            if (value == .null_value) return s.unwrapNull(d.un_node.src_node.toAbsolute(s.baseline));
             if (value == .reflected_type) return (value.reflected_type orelse return s.unwrapNull(d.un_node.src_node.toAbsolute(s.baseline))).*;
             if (value == .error_names) return .{ .field_names = .{ .anonymous = .{ .labels = value.error_names orelse return s.unwrapNull(d.un_node.src_node.toAbsolute(s.baseline)) } } };
             if (value == .optional_literal) return numberLocal(value.optional_literal orelse return s.unwrapNull(d.un_node.src_node.toAbsolute(s.baseline)));
@@ -19323,9 +19339,9 @@ fn declaredUnionElement(s: *Sema, element: Inst.Bin, depth: u32) anyerror!?Local
         }
         return .{ .union_value = selected };
     }
-    const slots = (try s.unionArray(try s.namedUnion(s.file, owner), literal.operands.len)).union_array;
-    for (literal.operands, 0..) |operand, i| try s.storeUnionElement(slots.first, i, .{ .union_value = try s.declaredUnionValue(operand, owner) });
-    return .{ .union_slot = try s.unionElementAt(slots, try s.coerce(position, usize_type)) };
+    const slots = try s.unionArray(.{ .ty = try s.namedUnion(s.file, owner) }, literal.operands.len);
+    for (literal.operands, 0..) |operand, i| try s.storeUnionElement(slots, i, .{ .union_value = try s.declaredUnionValue(operand, owner) });
+    return .{ .union_slot = try s.unionElementAt(slots.union_array, try s.coerce(position, usize_type)) };
 }
 
 fn caughtUnionField(s: *Sema, field: Inst.Field) !?Local {
@@ -23702,10 +23718,15 @@ fn undefinedVector(s: *Sema, v: Program.Vector) !Local {
     return .{ .vector_storage = try s.arrayStorage(.{ .scalar = try vectorScalar(v) }, v.len, null) };
 }
 
-fn unionArray(s: *Sema, u: *const UnionType, len: u64) !Local {
-    const storage = try s.unionStorage(u);
-    const ptr = try s.stackSpace(try storage.layout.array(len));
-    return .{ .union_array = .{ .first = .{ .ty = u, .storage = storage, .ptr = ptr }, .len = try s.coerce(.{ .literal = len }, usize_type) } };
+const UnionElementType = struct { ty: *const UnionType, optional: bool = false };
+
+fn unionArray(s: *Sema, elem: UnionElementType, len: u64) !Local {
+    const storage = try s.unionStorage(elem.ty);
+    const layout = try PointerLayout.payloadLayout(storage.layout, elem.optional);
+    const first: UnionSlot = .{ .ty = elem.ty, .storage = storage, .ptr = try s.stackSpace(try layout.array(len)) };
+    const count = try s.coerce(.{ .literal = len }, usize_type);
+    if (elem.optional) return .{ .optional_union_array = .{ .first = first, .len = count, .stride = layout.size } };
+    return .{ .union_array = .{ .first = first, .len = count } };
 }
 
 fn undefinedAggregate(s: *Sema, ty: Inst.Ref) !?Local {
@@ -23730,7 +23751,7 @@ fn undefinedAggregate(s: *Sema, ty: Inst.Ref) !?Local {
     if (p.tag(i) == .array_type) {
         const array = try p.arrayType(i.toRef());
         if (try s.localUnion(array.elem_type)) |u| if (u.kind == .tagged and u.fields.count() <= 256 and !u.reified()) {
-            const value = try s.unionArray(u, try query.length(array.len, 0));
+            const value = try s.unionArray(.{ .ty = u }, try query.length(array.len, 0));
             return value;
         };
     }
@@ -24248,24 +24269,34 @@ fn arrayInitializer(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref) !Local {
     else
         try s.infer(rhs, 0, null);
     const array = try s.checkArrayValue(ty, value);
-    if (array == .union_array) return array;
+    if (array == .union_array or array == .optional_union_array) return array;
     if (bound == null and p.tag(i) != .deref and p.tag(i) != .as_node and array.sequence.local_storage) return array;
     return s.arrayCopy(array.sequence);
 }
 
-fn unionArrayType(s: *Sema, ty: Inst.Ref, len: usize) !?*const UnionType {
+fn unionArrayType(s: *Sema, ty: Inst.Ref, len: usize) !?UnionElementType {
     const p = &s.file.program;
     if (p.tag(ty.toIndex() orelse return null) != .array_type) return null;
     const array = try p.arrayType(ty);
-    const u = try s.localUnion(array.elem_type) orelse return null;
+    const ref = try s.localTypeOperand(array.elem_type);
+    const idx = ref.toIndex() orelse return null;
+    const optional = p.tag(idx) == .optional_type;
+    const u = try s.localUnion(if (optional) p.data(idx).un_node.operand else ref) orelse return null;
     const query: LayoutQuery = .{ .sema = s, .file = s.file };
     if (try query.length(array.len, 0) != len) return error.ArrayLengthMismatch;
-    return u;
+    return .{ .ty = u, .optional = optional };
 }
 
-fn storeUnionElement(s: *Sema, first: UnionSlot, index: usize, item: Local) !void {
-    var slot = first;
-    slot.ptr = try s.fieldPtr(first.ptr, @intCast(index * first.storage.layout.size));
+fn storeUnionElement(s: *Sema, array: Local, index: usize, item: Local) !void {
+    const optional = array == .optional_union_array;
+    var slot = if (optional) array.optional_union_array.first else array.union_array.first;
+    const stride = if (optional) array.optional_union_array.stride else slot.storage.layout.size;
+    slot.ptr = try s.fieldPtr(slot.ptr, @intCast(index * stride));
+    if (optional) {
+        const present = try s.edgeValue(.{ .known = item != .null_value });
+        _ = try s.add(.{ .width = .byte, .kind = .{ .store = .{ .ptr = slot.ptr, .offset = slot.storage.layout.size, .value = present } } });
+        if (item == .null_value) return;
+    }
     try s.storeUnion(slot, item);
 }
 
@@ -24273,7 +24304,7 @@ fn checkArrayValue(s: *Sema, ty: Inst.Ref, input: Local) !Local {
     const query: LayoutQuery = .{ .sema = s, .file = s.file };
     if (input == .tuple) if (try s.unionArrayType(ty, input.tuple.values.len)) |u| {
         const result = try s.unionArray(u, input.tuple.values.len);
-        for (input.tuple.values, 0..) |item, index| try s.storeUnionElement(result.union_array.first, index, item);
+        for (input.tuple.values, 0..) |item, index| try s.storeUnionElement(result, index, item);
         return result;
     };
     const spec = try query.arraySpec(ty);
@@ -25394,9 +25425,10 @@ fn arrayLiteral(s: *Sema, i: Inst.Index, depth: u32, declared: ?Inst.Ref, refere
         return s.coerceLanes(value, v.len, elem);
     };
     if (declared == null) if (try s.functionArray(literal)) |functions| return functions;
-    if (!referenced) if (try s.unionArrayType(literal.ty, literal.operands.len)) |u| {
-        if (declared) |dest| if (dest != literal.ty and try s.unionArrayType(dest, literal.operands.len) != u) return error.TypeMismatch;
-        const result = try s.unionArray(u, literal.operands.len);
+    if (!referenced) if (try s.unionArrayType(literal.ty, literal.operands.len)) |elem| {
+        if (declared) |dest| if (dest != literal.ty and !std.meta.eql(try s.unionArrayType(dest, literal.operands.len) orelse return error.TypeMismatch, elem)) return error.TypeMismatch;
+        const u = elem.ty;
+        const result = try s.unionArray(elem, literal.operands.len);
         for (literal.operands, 0..) |operand, index| {
             const item = init: {
                 if (operand.toIndex()) |inst| if (!s.locals.contains(operand) and p.tag(inst) == .struct_init) {
@@ -25406,7 +25438,7 @@ fn arrayLiteral(s: *Sema, i: Inst.Index, depth: u32, declared: ?Inst.Ref, refere
                 };
                 break :init try s.infer(operand, depth + 1, null);
             };
-            try s.storeUnionElement(result.union_array.first, index, item);
+            try s.storeUnionElement(result, index, item);
         }
         return result;
     };
@@ -29294,6 +29326,20 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         // The borrow covers one binding, so only index zero names its word.
         _ = try s.tupleIndex(start_ref, depth, 1);
         return base.pointer_word.load();
+    }
+    if (base == .optional_union_array and (op == .elem_ptr_load or op == .elem_ptr_node)) {
+        const array = base.optional_union_array;
+        const index = try s.coerce(try s.expression(start_ref, depth + 1, usize_type), usize_type);
+        try s.checkBound(index, .lt, array.len);
+        var slot = array.first;
+        slot.ptr = try s.indexPtr(slot.ptr, index, array.stride);
+        const split = (try s.optionalPresent(slot.ptr, slot.storage.layout.size)).runtime;
+        if (op == .elem_ptr_load) slot = (try s.unionCopy(slot)).union_slot;
+        const yes = try s.endArm(slot.ptr);
+        try s.beginElse(split);
+        const no = try s.endArm(try s.coerce(.{ .literal = 0 }, usize_type));
+        slot.ptr = try s.merge(split, yes, no, .qword);
+        return .{ .optional_union_slot = slot };
     }
     if (base == .union_array and (op == .elem_ptr_load or op == .elem_ptr_node)) {
         const slot = try s.unionElement(base.union_array, start_ref, depth);

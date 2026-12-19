@@ -80,6 +80,25 @@ test "optional pointers to comptime types preserve null and type identity" {
     try testing.expectError(error.ComptimeError, s.begin(head ++ "_ = S.absent.?.*;" ++ tail, "start"));
 }
 
+test "optional union array elements retain tags and enum payloads" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const E = enum { a, b };
+        \\const U = union(enum) { e: E, n: u32 };
+        \\fn read(i: usize) u8 {
+        \\    const xs = [_]?U{ U{ .e = .b }, null, U{ .n = 29 } };
+    ;
+    try tests.checkSource(&s, head ++
+        \\    if (xs[i] == null) return 3;
+        \\    if (i == 2) return @intCast(xs[i].?.n);
+        \\    return if (xs[i].?.e == E.b) 10 else 1;
+        \\}
+        \\export fn start() u8 { return read(0) + read(1) + read(2); }
+    , "start", 42);
+    try tests.checkSource(&s, head ++ "return @intCast(xs[i].?.n); } export fn start() u8 { return read(1); }", "start", error.ReachedUnreachable);
+}
+
 test "switch null peers distinguish present false in either order" {
     var s = Session.init(gpa);
     defer s.deinit();
