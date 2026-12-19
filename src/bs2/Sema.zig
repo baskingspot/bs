@@ -41710,6 +41710,7 @@ const ClosedCall = struct {
     const Value = union(enum) {
         word: struct { bits: u64, width: ir.Width },
         extended: Program.ExtendedFloat,
+        integer: Literal,
     };
     const Result = struct { value: Value, branches: u32 };
 
@@ -41723,7 +41724,9 @@ const ClosedCall = struct {
         // Looking only at the result would skip effects in an argument block.
         if (call.data.flags.args_len != 1 or p.zir.extra[call.end] != 2) return null;
         const arg = p.result(p.zir.bodySlice(call.end + 1, 1)) catch return null;
-        if (Program.floatWidth(arg) == null and !(Program.TypeValue{ .ref = arg }).extendedFloat()) return null;
+        if (Program.floatWidth(arg) == null and !(Program.TypeValue{ .ref = arg }).extendedFloat()) {
+            _ = Program.intType(arg) catch return null;
+        }
         const name = p.data(callee).str_tok.get(p.zir);
         return .{ .declaration = p.decls.getIndex(name) orelse return null, .argument = arg, .comptime_argument = s.comptime_argument };
     }
@@ -41740,6 +41743,7 @@ fn lowerCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         return switch (hit.value) {
             .word => |v| .{ .float = try s.add(.{ .width = v.width, .kind = .{ .constant = v.bits } }) },
             .extended => |v| .{ .extended_float = v },
+            .integer => |v| .{ .integer = .{ .literal = v } },
         };
     }
     if (s.closed_calls.count() >= 32) return s.contextualCall(i, depth, .{});
@@ -41760,6 +41764,7 @@ fn lowerCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             break :blk .{ .word = .{ .bits = v.kind.constant, .width = v.width } };
         },
         .extended_float => |v| .{ .extended = v },
+        .integer => |v| if (v == .literal) .{ .integer = v.literal } else return result,
         else => return result,
     };
     try s.closed_calls.put(s.arena, key, .{ .value = value, .branches = before - ctx.branches_left });

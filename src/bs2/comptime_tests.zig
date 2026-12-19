@@ -2269,6 +2269,43 @@ test "generic format calls compute the branch quota from the specialized slice" 
     try testing.expectError(error.OutOfRange, s.begin("export fn start() u8 { @setEvalBranchQuota(1 << 32); return 0; }", "start"));
 }
 
+test "integer vector lanes share wrapper graphs but pay for every source call" {
+    const source =
+        \\fn high(comptime T: type) comptime_int { return @bitSizeOf(T) * 3; }
+        \\fn low(comptime T: type) comptime_int { return -@as(comptime_int, @bitSizeOf(T)); }
+        \\fn take(comptime T: type, comptime v: T) void { _ = v; }
+        \\export fn start() void {
+        \\    take(@Vector(6, i8), .{ high(i8), high(i16), low(i8), high(i16) - 1, low(i8), high(i8) });
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var files = Files.empty;
+    defer files.releaseExcept(gpa, &.empty);
+    try files.enqueue(a, Files.root);
+    var diagnostic: ?Diagnostic = null;
+    try files.observe(gpa, a, .{ .bytes = source }, &.empty, &diagnostic);
+    const file = files.by_path.get(Files.root).?;
+    const start = file.declaration(file.program.decls.getIndex("start").?);
+    for (2..4) |remaining| {
+        var evaluation = Comptime.init(gpa, a, a);
+        evaluation.remaining = remaining;
+        var sema = Sema.init(a, a, &files, start, &evaluation);
+        if (remaining == 2) {
+            try testing.expectError(error.BudgetExceeded, sema.analyze(null));
+        } else {
+            _ = try sema.analyze(null);
+            try testing.expectEqual(0, evaluation.remaining);
+            try testing.expectEqual(evaluation.quota - 6, evaluation.branches_left);
+            const lanes = sema.bindings.items[0].decl.instance[1].vector_arg.lanes;
+            for (lanes, [_]u8{ 24, 48, 0xf8, 47, 0xf8, 24 }) |lane, expected| {
+                try testing.expectEqual(expected, lane.small);
+            }
+        }
+    }
+}
+
 test "inferred integer repeats and calls spend the same quota in source order" {
     var s = Session.init(gpa);
     defer s.deinit();
