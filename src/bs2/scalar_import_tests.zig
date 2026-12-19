@@ -573,7 +573,7 @@ test "inline iteration projects default and overridden slices of comptime record
         .{ .path = "lib.zig", .bytes =
         \\const root = @import("root");
         \\const Level = enum(u8) { low = 2, high = 4 };
-        \\const Entry = struct { key: @EnumLiteral(), level: Level };
+        \\pub const Entry = struct { key: @EnumLiteral(), level: Level };
         \\pub const Settings = struct { levels: []const Entry = &.{} };
         \\const settings: Settings = if (@hasDecl(root, "custom")) root.custom else .{};
         \\pub fn lookup(comptime key: @EnumLiteral()) u8 {
@@ -591,6 +591,12 @@ test "inline iteration projects default and overridden slices of comptime record
     try tests.checkFiles(&s, &files, "start", 42);
     files[0].bytes = root ++ "pub const custom: lib.Settings = .{ .levels = &.{ .{ .key = .red, .level = .low } } };";
     try tests.checkFiles(&s, &files, "start", 21);
+    files[0].bytes = root ++ "pub const custom: lib.Settings = .{ .levels = &[_]lib.Entry{ .{ .key = .blue, .level = .high } } };";
+    try tests.checkFiles(&s, &files, "start", 14);
+    files[0].bytes = root ++ "pub const custom: lib.Settings = .{ .levels = &[1]lib.Settings{ .{ .key = .blue, .level = .high } } };";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[0].bytes = root ++ "pub const custom: lib.Settings = .{ .levels = &[2]lib.Entry{ .{ .key = .blue, .level = .high } } };";
+    try testing.expectError(error.ArrayLengthMismatch, s.compileFiles(&files, "start"));
     files[0].bytes = root ++ "pub const custom: lib.Settings = .{ .levels = &.{} };";
     try tests.checkFiles(&s, &files, "start", 11);
 }

@@ -10127,8 +10127,23 @@ fn projectedFunction(s: *Sema, owner: *const Files.File, proto: Inst.Index, base
     return decl;
 }
 
-fn recordList(s: *Sema, def: TypeDefinition, p: *const Program, ref: Inst.Ref, walk: *ScalarWalk) ![]const Local {
-    const refs = try aggregate.referenceOperands(&p.zir, ref.toIndex() orelse return error.TypeMismatch) orelse return error.UnsupportedExpression;
+fn recordList(s: *Sema, def: TypeDefinition, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWalk) ![]const Local {
+    const p = &file.program;
+    const i = ref.toIndex() orelse return error.TypeMismatch;
+    var elem_type: Inst.Ref = .none;
+    const refs = try aggregate.referenceOperands(&p.zir, i) orelse explicit: {
+        if (p.tag(i) != .ref) return error.UnsupportedExpression;
+        const addr = referenceBase(p, ref).toIndex() orelse return error.TypeMismatch;
+        if (p.tag(addr) != .array_init) return error.UnsupportedExpression;
+        const literal = try p.arrayInit(addr);
+        const array = try p.arrayType(literal.ty);
+        if (array.sentinel != .none) return error.UnsupportedExpression;
+        if (try p.integer(array.len) != literal.operands.len) return error.ArrayLengthMismatch;
+        const actual = try s.packedDefinition(file, array.elem_type, walk);
+        if (actual.file != def.file or actual.ref != def.ref) return error.TypeMismatch;
+        elem_type = array.elem_type;
+        break :explicit literal.operands;
+    };
     const source = &def.file.program;
     const owner = def.extended() orelse return error.TypeMismatch;
     if (source.data(owner).extended.opcode != .struct_decl) return error.TypeMismatch;
@@ -10153,7 +10168,7 @@ fn recordList(s: *Sema, def: TypeDefinition, p: *const Program, ref: Inst.Ref, w
     const items = try s.arena.alloc(Local, refs.len);
     for (refs, items) |operand, *item| {
         const literal = try s.readStruct(p, operand.toIndex() orelse return error.TypeMismatch);
-        if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .array_init_elem_type) return error.TypeMismatch;
+        if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .array_init_elem_type and literal.ty != elem_type) return error.TypeMismatch;
         if (literal.fields.len != count) return error.MissingMember;
         const values = try s.arena.alloc(Local, count);
         for (labels, types, values) |label, ty, *value| {
@@ -10246,8 +10261,8 @@ fn projectedField(s: *Sema, bound: Files.ScalarDecl, name: []const u8, walk: *Sc
             if (selected and !unwrap and !field.is_comptime) if (try pointer.decode(&source.zir, ref)) |ptr| {
                 if (ptr.passing != .slice) return error.UnsupportedSignature;
                 const elem = try s.packedDefinition(def.file, ptr.elem, walk);
-                if (field.default_body) |body| result = .{ .records = try s.recordList(elem, source, try source.scalarBody(body), walk) };
-                if (input) |entry| result = .{ .records = try s.recordList(elem, p, entry.value, walk) };
+                if (field.default_body) |body| result = .{ .records = try s.recordList(elem, def.file, try source.scalarBody(body), walk) };
+                if (input) |entry| result = .{ .records = try s.recordList(elem, current.file, entry.value, walk) };
                 continue;
             };
             if (selected and !unwrap) if (ref.toIndex()) |t| {
