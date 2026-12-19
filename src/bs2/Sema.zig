@@ -14210,8 +14210,8 @@ fn widePeer(lhs: Local, rhs: Local) Int {
 }
 
 fn wideValue(s: *Sema, ref: Inst.Ref, depth: u32, ty: Int) !Wide {
-    // Only casts consume a pair as a result location. Scalar expressions
-    // require a destination that fits in one register.
+    // Casts and conditional arms can consume a pair as a result location.
+    // Other scalar expressions require a destination that fits in one register.
     const p = &s.file.program;
     const expected: ?Program.Scalar = if (ref.toIndex()) |i| switch (p.tag(i)) {
         .as_node => blk: {
@@ -14231,7 +14231,7 @@ fn wideValue(s: *Sema, ref: Inst.Ref, depth: u32, ty: Int) !Wide {
                 return s.wideOperand(try s.wideBitCast(cast.rhs, ty, depth), ty);
             break :blk null;
         },
-        .truncate, .int_cast => .{ .integer = ty },
+        .truncate, .int_cast, .block => .{ .integer = ty },
         else => null,
     } else null;
     return s.wideOperand(try s.infer(ref, depth, expected), ty);
@@ -50296,6 +50296,10 @@ fn switchFloat(s: *Sema, sw: switch_cases.Switch) ?Inst.Ref {
 }
 
 fn conditionalOperand(s: *Sema, ref: Inst.Ref, depth: u32, scalar: ?Program.Scalar, slice: ?Program.Result.Slice) !Local {
+    if (scalar) |ty| if (ty == .integer and ty.integer.bits() > 64) {
+        errdefer s.expressionFailure(s.file, s.baseline, ref);
+        return .{ .wide = try s.wideValue(s.armOperand(ref), depth, ty.integer) };
+    };
     if (scalar == null and slice == null) if (s.locals.get(s.armOperand(ref))) |v| if (v == .undef) {
         const operand = try s.addressOperand(v);
         if (operand != .undef) return operand;
@@ -50641,6 +50645,14 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         arm_value.optional_single.local_storage = left.local_storage or right.local_storage;
         return arm_value;
     }
+    if (arg_type) |ty| if (ty == .integer and ty.integer.bits() > 64) {
+        const a = arm_value.wide;
+        const yes = try s.endArm(a.lo);
+        try second.beginElse(s, split);
+        const b = (try s.conditionalOperand(else_ref, depth + 1, ty, null)).wide;
+        const pair = try s.mergePair(split, yes, try s.endArm(b.lo), .{ a.lo, a.hi }, .{ b.lo, b.hi });
+        return pairLocal(.none, ty.integer, pair[0], pair[1]);
+    };
     if (arm_value == .union_value or arm_value == .union_slot) {
         const ty = if (arm_value == .union_value) arm_value.union_value.ty else arm_value.union_slot.ty;
         if (ty.kind != .tagged) return error.UnsupportedExpression;

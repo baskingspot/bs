@@ -2496,6 +2496,28 @@ test "opaque context cast preserves incomplete file identity and checks alignmen
     try tests.checkSource(&s, "n: usize align(16), " ++ source, "start", error.ReachedUnreachable);
 }
 
+test "conditional literals take the wide record field's integer type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const R = struct { n: i96 };
+        \\fn make(b: bool) R { return .{ .n = if (b) 0x10000000000000005 else
+        \\
+    ;
+    try tests.checkSource(&s, head ++
+        \\-0x800000000000000000000000 }; }
+        \\export fn start() u8 {
+        \\    if (make(true).n != 0x10000000000000005) return 1;
+        \\    if (make(false).n != -0x800000000000000000000000) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.OutOfRange, s.begin(head ++
+        \\0x800000000000000000000000 }; }
+        \\export fn start() u8 { _ = make(true); return 0; }
+    , "start"));
+}
+
 test "wide record fields preserve both words and ignore integer padding" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
