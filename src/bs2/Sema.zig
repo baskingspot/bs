@@ -4038,9 +4038,18 @@ fn localConstant(s: *Sema, ordinal: usize, decl: Program.Decl, depth: u32) anyer
     const body = decl.value_body orelse return error.UnsupportedDeclaration;
     try s.checkConstantError(s.file, decl);
     var ref = try p.result(body);
-    if (ref == .undef and body.len == 1) if (decl.type_body) |ty| {
-        if (ty.len == 1 and try p.result(ty) == .type_type) return .{ .undef = .{ .ref = .type_type } };
-    };
+    if (decl.type_body) |types| {
+        const ty = try p.result(types);
+        if (ref == .undef and body.len == 1 and types.len == 1 and ty == .type_type) return .{ .undef = .{ .ref = .type_type } };
+        if (ty.toIndex()) |idx| if (p.tag(idx) == .optional_type) {
+            const child = try p.typeOperand(p.data(idx).un_node.operand);
+            if (try pointer.decode(&p.zir, child)) |ptr| if (ptr.elem == .type_type and ptr.passing.isSingle()) {
+                try p.checkDecl(decl);
+                if (ref == .null_value) return .null_value;
+                return s.initialPayload(ty, ref, null, depth);
+            };
+        };
+    }
     if (decl.type_body == null) if (builtinExtern(p, ref)) |idx| return s.externAddress(idx, depth);
     var lane: ?Program.TypeValue = null;
     var instructions = body[0 .. body.len - 1];
@@ -17190,6 +17199,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 break :blk slot;
             } else try s.infer(d.un_node.operand, depth + 1, null);
             if (value == .optional_present) return value.optional_present.*;
+            if (value == .null_value) return s.unwrapNull(d.un_node.src_node.toAbsolute(s.baseline));
             if (value == .reflected_type) return (value.reflected_type orelse return s.unwrapNull(d.un_node.src_node.toAbsolute(s.baseline))).*;
             if (value == .error_names) return .{ .field_names = .{ .anonymous = .{ .labels = value.error_names orelse return s.unwrapNull(d.un_node.src_node.toAbsolute(s.baseline)) } } };
             if (value == .optional_literal) return numberLocal(value.optional_literal orelse return s.unwrapNull(d.un_node.src_node.toAbsolute(s.baseline)));
@@ -44104,6 +44114,7 @@ fn wrappedReference(s: *Sema, ty: Inst.Ref, operand: Inst.Ref, depth: u32) !?Loc
 fn initialPayload(s: *Sema, ty: Inst.Ref, operand: Inst.Ref, owner: ?Inst.Index, depth: u32) anyerror!Local {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
+    if (ty == .type_type) return .{ .type_value = literalType(p, operand) orelse return error.TypeMismatch };
     const i = ty.toIndex() orelse {
         const int = try Program.intType(ty);
         return .typed(.{ .integer = int }, try s.scalarValue(.{ .integer = int }, operand, depth + 1));

@@ -67,6 +67,19 @@ test "recursive callback parameter accepts null and present self" {
     , "start"));
 }
 
+test "optional pointers to comptime types preserve null and type identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\export fn start() u8 {
+        \\    const S = struct { const absent: ?*type = null; const present: ?*const type = &u16; };
+        \\    comptime {
+    ;
+    const tail = "} return 42; }";
+    try tests.checkSource(&s, head ++ "if (S.absent != null or S.present.?.* != u16 or S.present.?.* == u8) unreachable;" ++ tail, "start", 42);
+    try testing.expectError(error.ComptimeError, s.begin(head ++ "_ = S.absent.?.*;" ++ tail, "start"));
+}
+
 test "switch null peers distinguish present false in either order" {
     var s = Session.init(gpa);
     defer s.deinit();
