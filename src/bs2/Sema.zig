@@ -29964,8 +29964,15 @@ const PointerLayout = struct {
                 };
                 field.value = .{ .tagged = tagged };
             } else {
+                // The pointer has a fixed layout even when its prototype
+                // depends on other files. Resolve it only on field access.
+                if (f.type_body.len == 3 and p.tag(first) == .block_inline and f.type_body[1].toRef() == f.ty) {
+                    if (try pointer.decode(&p.zir, f.ty)) |ptr| {
+                        if (ptr.passing == .read_only and ptr.elem == first.toRef()) field.value = .{ .callback = .{ .deferred = f.type_body } };
+                    }
+                }
                 if (order == .@"extern") {
-                    if (f.type_body.len != 1) return error.UnsupportedDeclaration;
+                    if (f.type_body.len != 1 and field.value != .callback) return error.UnsupportedDeclaration;
                     try checkExternField(p, f.ty);
                 }
                 var scope = walk.container;
@@ -29995,13 +30002,6 @@ const PointerLayout = struct {
                 // Variant copies use the natural payload alignment as their stride.
                 if (field.underaligned and field.value == .tagged) field.value = .layout_only;
                 layout.alignment = @intCast(alignment);
-            }
-            // Pointers have a fixed layout even when the prototype depends
-            // on other files. Decode only the selected table entry.
-            if (f.type_body.len == 3 and p.tag(f.type_body[0]) == .block_inline and f.type_body[1].toRef() == f.ty) {
-                if (try pointer.decode(&p.zir, f.ty)) |ptr| {
-                    if (ptr.passing == .read_only and ptr.elem == f.type_body[0].toRef()) field.value = .{ .callback = .{ .deferred = f.type_body } };
-                }
             }
         }
         const offsets = try s.arena.alloc(u32, Layout.storageLen(order, @intCast(count)));

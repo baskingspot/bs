@@ -6,6 +6,30 @@ const elf_relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an extern global dispatches through an assigned callback across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Ops = extern struct { bias: i32, run: *const fn (i32) callconv(.c) i32 };
+        \\var ops: Ops = undefined;
+        \\var ready = false;
+        \\fn step(x: i32) callconv(.c) i32 { return x * 2; }
+        \\fn read() i32 { if (ready) return ops.run(ops.bias); return 3; }
+        \\export fn start() i32 {
+        \\    const first = read();
+        \\    ops = Ops{ .bias =
+    ;
+    const suffix =
+        \\, .run = step };
+        \\    ready = true;
+        \\    return first + read() + ops.run(7);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "5" ++ suffix, "start", 27);
+    try tests.checkSource(&s, prefix ++ "9" ++ suffix, "start", 35);
+    try testing.expect(s.committed.?.reused > 0);
+}
+
 test "a nullable global callback keeps its signature across stores and loads" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
