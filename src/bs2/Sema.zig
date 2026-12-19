@@ -25407,18 +25407,19 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
         .scalar => |scalar| try s.storeScalar(ptr, base, scalar, item.operand, depth + 1),
         .tagged => |nested| return s.initVariant(ptr, base, nested, item.operand, stores, depth + 1, null),
         .error_union => |eu| {
+            const dest: ErrorDestination = .{ .ptr = ptr, .base = base, .ty = eu };
+            if (item.operand.toIndex()) |block| if (p.tag(block) == .switch_block_err_union) {
+                const node = (p.zir.getSwitchBlock(block).catch_or_if_src_node_offset.unwrap() orelse return error.UnsupportedExpression).toAbsolute(s.baseline);
+                if (try s.capturedCatch(node, item.operand, s.body_result orelse return error.UnsupportedBody, depth + 1, .{ .stored = dest })) return error.UnsupportedBody;
+                return false;
+            };
             // clearVariant already wrote success. Use the callback's ranked
             // status codes so a reader in another file sees the same errors.
             const value = try s.infer(item.operand, depth + 1, null);
             if (value == .error_literal or value == .captured_error or value == .error_identity) {
-                const status = try s.failureCode(value, .{ .members = eu.codes.names.keys(), .owners = &.{} }, .implicit);
-                const code = try s.coerce(.typed(byte, status), ir.Width.word.integer());
-                _ = try s.add(.{ .width = .word, .kind = .{ .store = .{ .ptr = ptr, .offset = base + eu.error_offset, .value = code } } });
+                try dest.storeStatus(s, try s.failureCode(value, dest.errors(), .implicit));
             } else {
-                const int = eu.integer.?;
-                const word = try s.coerce(try s.integerOperand(item.operand, value), int);
-                const pos = if (eu.error_offset == 0) Program.ErrorSet.layout.size else 0;
-                _ = try s.add(.{ .width = Program.storageWidth(int), .kind = .{ .store = .{ .ptr = ptr, .offset = base + pos, .value = word } } });
+                try dest.storeValue(s, try s.integerOperand(item.operand, value));
             }
         },
         .slice => return s.storeSliceField(ptr, base, ty, item.operand, depth + 1),
@@ -31016,15 +31017,18 @@ fn bindPayload(s: *Sema, ref: Inst.Ref, call: Emitted) !void {
         const bits = try s.unpackPayload(call.value, ty.storage());
         return s.bindConst(ref, .{ .pointer = try s.stackInteger(.{ .ty = ty.integer, .ref = bits }, false) });
     };
-    const value: Local = if (call.result_ptr) |ptr|
-        try s.loadScalar(ptr, ty)
-    else
-        .typed(ty, try s.unpackPayload(call.value, ty.storage()));
+    const value = try s.scalarPayload(call);
     if (call.payload_enum) |e| {
         if (ty == .optional) return s.bindConst(ref, .{ .optional_enum = .{ .ty = e, .ref = value.optional.ref } });
         return s.bindConst(ref, .{ .enum_value = .{ .ty = e, .ref = value.integer.value.ref } });
     }
     try s.locals.put(s.arena, ref, value);
+}
+
+fn scalarPayload(s: *Sema, call: Emitted) !Local {
+    const ty = call.ty.error_scalar.payload;
+    if (call.result_ptr) |ptr| return s.loadScalar(ptr, ty);
+    return .typed(ty, try s.unpackPayload(call.value, ty.storage()));
 }
 
 // A catch can invert the branch. Only the success arm may read caller storage.
@@ -31369,9 +31373,9 @@ fn resumeTrace(s: *Sema, saved: ?ir.Ref, terminated: bool) !bool {
     return terminated;
 }
 
-const CatchUse = union(enum) { discard, statement, binding: ?LabelTail, value_tail: []const Inst.Index, returned, inplace };
+const CatchUse = union(enum) { discard, statement, binding: ?LabelTail, value_tail: []const Inst.Index, returned, inplace, stored: ErrorDestination };
 
-fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.Result, depth: u32, use: CatchUse) !bool {
+fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.Result, depth: u32, use: CatchUse) anyerror!bool {
     const p = &s.file.program;
     const block = ref.toIndex() orelse return error.UnsupportedBody;
     const outer = s.trace_targets;
@@ -31382,6 +31386,28 @@ fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.
     } else try s.saveTrace((try p.conditional(block)).no);
     return s.resumeTrace(saved, try s.capturedArms(node, ref, result, depth, use));
 }
+
+const ErrorDestination = struct {
+    ptr: ir.Ref,
+    base: u32,
+    ty: @FieldType(Program.Record.FieldType, "error_union"),
+
+    fn errors(d: ErrorDestination) Program.ErrorSet {
+        return .{ .members = d.ty.codes.names.keys(), .owners = &.{} };
+    }
+
+    fn storeStatus(d: ErrorDestination, s: *Sema, status: ir.Ref) !void {
+        const code = try s.coerce(.typed(byte, status), ir.Width.word.integer());
+        _ = try s.add(.{ .width = .word, .kind = .{ .store = .{ .ptr = d.ptr, .offset = d.base + d.ty.error_offset, .value = code } } });
+    }
+
+    fn storeValue(d: ErrorDestination, s: *Sema, value: Operand) !void {
+        const int = d.ty.integer.?;
+        const word = try s.coerce(value, int);
+        const pos = if (d.ty.error_offset == 0) Program.ErrorSet.layout.size else 0;
+        _ = try s.add(.{ .width = Program.storageWidth(int), .kind = .{ .store = .{ .ptr = d.ptr, .offset = d.base + pos, .value = word } } });
+    }
+};
 
 fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.Result, depth: u32, use: CatchUse) !bool {
     const p = &s.file.program;
@@ -31396,6 +31422,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         var body = success.body;
         if (p.tag(body[0]) == .dbg_var_val) body = body[1..];
         var payload = try p.result(body);
+        var location: Inst.Ref = .none;
         if (use == .discard) {
             if (body.len != 2 or p.tag(body[0]) != .ensure_result_non_error or payload != .void_value) return error.UnsupportedBody;
             payload = p.data(body[0]).un_node.operand;
@@ -31408,6 +31435,9 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
             if (use == .inplace) {
                 const dest = cast.dest_type.toIndex() orelse return error.UnsupportedBody;
                 if (p.tag(dest) != .extended or p.data(dest).extended.opcode != .inplace_arith_result_ty) return error.UnsupportedBody;
+            } else if (use == .stored) {
+                if (p.tag(cast.dest_type.toIndex() orelse return error.UnsupportedBody) != .elem_type) return error.UnsupportedBody;
+                location = cast.dest_type;
             } else if (!binds) {
                 if (use != .returned) return error.UnsupportedBody;
                 if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) != .ret_type) return error.UnsupportedBody;
@@ -31452,11 +31482,45 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         }
         const mode: switch_cases.Mode = switch (use) {
             .statement => .error_statement,
-            .returned => .catch_return,
+            .returned, .stored => .catch_return,
             .value_tail => .{ .catch_label = s.value_block.? },
             else => if (binding) .catch_return else .returns,
         };
         const cases = try decodeLabels(labels, depth, mode);
+        if (use == .stored) {
+            if (codes.open or call.ty != .error_scalar or call.ty.error_scalar.payload != .integer or call.payload_enum != null or success.operand_is_ref) return error.UnsupportedBody;
+            const dest = use.stored;
+            const capture = (sw.payload_capture_placeholder.unwrap() orelse block).toRef();
+            s.runtime_depth += 1;
+            defer s.runtime_depth -= 1;
+            // A return exits the enclosing function. Only errors breaking to
+            // this result location need a code in the inner error set.
+            var mapped = status;
+            for (codes.names.keys(), 1..) |name, src| {
+                const arm = cases.select(@intCast(src)).?;
+                if (arm.forwarded_error != null) {
+                    const edge = try s.runtimeCompare(.eq, status, try s.coerce(.{ .literal = src }, byte), byte);
+                    try s.switchExit(block, arm, result, handler, depth, null);
+                    try s.afterGuard(edge.runtime);
+                    continue;
+                }
+                if (!yieldsValue(p, arm)) return error.UnsupportedBody;
+                const cast = arm.result.toIndex() orelse return error.UnsupportedBody;
+                if (p.tag(cast) != .as_node) return error.UnsupportedBody;
+                const as = p.zir.extraData(Inst.As, p.data(cast).pl_node.payload_index).data;
+                if (as.dest_type != location or as.operand != capture) return error.UnsupportedBody;
+                if (!dest.errors().contains(name)) try s.missingError(p.tree.nodeToSpan(handler), name);
+                const dst = try dest.errors().status(name);
+                if (src != dst) mapped = try s.replaceStatus(status, mapped, src, dst);
+            }
+            // Indirect result storage is initialized only on success.
+            const split = try s.runtimeCompare(.eq, status, try s.coerce(.{ .literal = 0 }, byte), byte);
+            try dest.storeValue(s, (try s.scalarPayload(call)).integer);
+            const yes = try s.endArm(status);
+            try s.beginElse(split.runtime);
+            try dest.storeStatus(s, try s.merge(split.runtime, yes, try s.endArm(mapped), .byte));
+            return false;
+        }
         if (use == .discard and s.knownInt(.typed(byte, status)) != null)
             return s.statementSwitch(block, handler, .typed(byte, status), cases, result, depth);
         if (use == .statement) if (try cases.forwarding(s.arena, p.zir)) |returns| {

@@ -4342,9 +4342,11 @@ test "a reified callback result distinguishes inner errors from outer cancellati
             \\pub const Table = struct { call: *const fn (u8) Cancel!Op.Result };
             \\pub fn dispatch(table: *const Table, x: u8) Cancel!Op.Result { return table.call(x); }
         ;
-        const root =
+        const head =
             \\const api = @import("api.zig");
             \\const Output = api.Op.Result;
+        ;
+        const direct =
             \\fn call(x: u8) api.Cancel!Output {
             \\    if (x == 1) return .{ .write = error.Short };
             \\    if (x == 2) return .{ .write = error.Broken };
@@ -4352,6 +4354,24 @@ test "a reified callback result distinguishes inner errors from outer cancellati
             \\    return .{ .write =
         ++ " " ++ success ++ " };" ++
             \\}
+        ;
+        const caught =
+            \\fn write(x: u8) error{Short, Canceled, Broken}!
+        ++ int ++ " {" ++
+            \\    if (x == 1) return error.Short;
+            \\    if (x == 2) return error.Broken;
+            \\    if (x == 3) return error.Canceled;
+            \\    return
+        ++ " " ++ success ++ ";" ++
+            \\}
+            \\fn call(x: u8) api.Cancel!Output {
+            \\    return .{ .write = write(x) catch |err| switch (err) {
+            \\        error.Canceled => |e| return e,
+            \\        else => |e| e,
+            \\    } };
+            \\}
+        ;
+        const tail =
             \\fn run(x: u8) error{Broken, Canceled, Short}!
         ++ int ++ " {" ++
             \\    const table = api.Table{ .call = call };
@@ -4369,10 +4389,12 @@ test "a reified callback result distinguishes inner errors from outer cancellati
             \\    return 42;
             \\}
         ;
-        const files = [_]Session.Source{
-            .{ .path = "root.zig", .bytes = root },
+        var files = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = head ++ direct ++ tail },
             .{ .path = "api.zig", .bytes = api },
         };
+        try tests.checkFiles(&s, &files, "start", 42);
+        files[0].bytes = head ++ caught ++ tail;
         try tests.checkFiles(&s, &files, "start", 42);
     }
 }
