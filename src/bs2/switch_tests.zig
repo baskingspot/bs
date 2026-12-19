@@ -83,7 +83,15 @@ test "comptime slice literals give constructor calls the record element type" {
         \\};
         \\inline fn rows(T: type) []const Row {
         \\    return comptime switch (@typeInfo(T)) {
-        \\        .int => list: { break :list &.{.make(2), .make(513)}; },
+        \\        .int => |info| if (info.bits == 4) list: {
+        \\            @setEvalBranchQuota(2000);
+        \\            const n = value: {
+        \\                var x: comptime_int = 512;
+        \\                x += 1;
+        \\                break :value x;
+        \\            };
+        \\            break :list &.{.make(2), .make(n)};
+        \\        } else @compileError("wrong width"),
         \\        else => @compileError("not an integer"),
         \\    };
         \\}

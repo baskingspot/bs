@@ -62630,18 +62630,7 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
             s.comptime_argument = true;
             const sel = try s.typeSwitch(literal) orelse return error.RuntimeArgument;
             defer s.endSelection(literal, sel);
-            const source = arm: {
-                const inner = try selectedBlock(p, literal, sel) orelse break :arm try sel.expression(p.zir, literal);
-                const node = p.data(inner).pl_node.src_node.toAbsolute(s.baseline);
-                var buf: [2]Ast.Node.Index = undefined;
-                const stmts = p.tree.blockStatements(&buf, node) orelse break :arm inner.toRef();
-                const steps = p.blockBody(inner);
-                if (stmts.len == 0 or p.tree.nodeTag(stmts[stmts.len - 1]) != .@"break" or valueTarget(p, steps) != @backingInt(inner)) return error.UnsupportedBody;
-                const guards = stmts[0 .. stmts.len - 1];
-                for (guards) |stmt| if (p.tree.nodeTag(stmt) != .if_simple) return error.UnsupportedBody;
-                if (try s.statementsBeforeReturn(guards, steps, s.body_result orelse return error.UnsupportedBody, depth + 1, null)) return error.UnsupportedBody;
-                break :arm try p.result(steps);
-            };
+            const source = if (try selectedBlock(p, literal, sel)) |inner| inner.toRef() else try sel.expression(p.zir, literal);
             const seq = try s.sequenceAs(returnOperand(p, source), target, depth + 1);
             if (s.blocks.items.len != blocks or seq.local_storage or try s.staticAddress(seq.ptr) == null) return error.RuntimeArgument;
             _ = try seq.fixedLen(s);
@@ -70867,6 +70856,19 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
             }
             if (count != stmts.len) return error.UnsupportedExpression;
             return .void_value;
+        }
+        if (s.comptime_argument) {
+            // The selected block may be nested under another comptime arm.
+            // Keep its bindings alive through the context-typed break only.
+            const locals = s.locals;
+            s.locals = try locals.clone(s.arena);
+            defer s.restoreLocals(locals);
+            const vars = s.variables;
+            s.variables = try vars.clone(s.arena);
+            defer s.variables = vars;
+            const prefix = stmts[0 .. stmts.len - 1];
+            if (try s.wrapStatements(prefix, body, depth + 1)) return error.UnsupportedBody;
+            return s.conditionalOperand(returnOperand(p, fallback), depth + 1, arg_type, slice);
         }
         if (stmts.len == 1) {
             if (try s.breakSwitchOperand(fallback, &label)) |value| return value;
