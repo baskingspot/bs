@@ -30,6 +30,26 @@ test "comptime reports the undefined operand at its use, not its storage" {
     try tests.checkSource(&s, head ++ "x = 2; x += 1" ++ tail, "start", 7);
 }
 
+test "a sibling constant method uses its constructor's lexical scope" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Map = struct {
+        \\    key: u8,
+        \\    fn get(self: Map, key: u8) u8 { return if (key == self.key) 42 else 0; }
+        \\};
+        \\const Owner = struct {
+        \\    fn make() Map {
+        \\        if (!@inComptime()) unreachable;
+        \\        return .{ .key = 3 };
+        \\    }
+        \\    const map = make();
+        \\    fn lookup(k: u8) u8 { return map.get(k); }
+        \\};
+        \\export fn start() u8 { return Owner.lookup(3) + Owner.lookup(4) * 2; }
+    , "start", 42);
+}
+
 test "a comptime result loop reads each new typed local value" {
     var s = Session.init(gpa);
     defer s.deinit();

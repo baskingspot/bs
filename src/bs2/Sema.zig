@@ -4236,6 +4236,16 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
     const function = s.files.bindScoped(.call, s.arena, s.file, walk.container, target, reached, origin) catch |err| switch (err) {
         error.UnsupportedExpression, error.ExpectedNamespace => {
             if (target.fields.len == 0 or s.replaying) return err;
+            // A sibling constant may hold a constructed receiver, not a namespace.
+            if (receiver) |out| if (target.start == .decl and !target.explicit_container and target.fields.len == 1) {
+                const name = target.start.decl;
+                const binding = try s.caller.lookup(name);
+                if (binding == .sibling) if (try s.siblingReceiver(name, binding.sibling)) |record| {
+                    out.* = record;
+                    origin.* = .empty;
+                    return s.resolve(.decl(target.fields[0]), try s.recordMethodScope(record.ty), reached, origin, null);
+                };
+            };
             var field_origin: Files.Origin = .empty;
             const bound = s.files.bindScoped(.projection, s.arena, s.file, walk.container, target, &walk.reached, &field_origin) catch |failure| switch (failure) {
                 error.OutOfMemory, error.MissingFile => return failure,
@@ -41884,7 +41894,22 @@ fn constructorReceiver(s: *Sema, ref: Inst.Ref) !?Local {
     if (p.tag(ref.toIndex() orelse return null) != .decl_ref) return null;
     const found = try s.caller.lookup(try p.declName(ref));
     if (found != .file) return null;
-    const root = s.file.declaration(found.file);
+    return s.callInitializer(s.file.declaration(found.file));
+}
+
+fn siblingReceiver(s: *Sema, name: []const u8, index: Inst.Index) !?RecordValue {
+    const e = s.caller.enclosing.?;
+    if (e.source != null or e.factory != null) return null;
+    const decl = s.file.program.zir.getDeclaration(index);
+    if (decl.type_body != null) return null;
+    var root = Files.Decl.init(s.file, decl, try e.memberSymbol(s.symbols, name));
+    root.enclosing = e;
+    const value = try s.callInitializer(root) orelse return null;
+    return value.record;
+}
+
+fn callInitializer(s: *Sema, root: Files.Decl) !?Local {
+    const p = &root.file.program;
     if (root.decl.kind != .@"const" or root.decl.linkage != .normal) return null;
     const body = root.decl.value_body orelse return null;
     const value = (try p.result(body)).toIndex() orelse return null;
