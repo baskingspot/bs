@@ -3488,6 +3488,38 @@ pub fn wrapRecord(s: *Sema, parent: ?*Sema, value: Inst.Index, expected: ?*const
     return s.finish(.qword);
 }
 
+fn recordMethod(s: *Sema, file: *const Files.File, scope: Program.Enclosing, member: Inst.Index, reached: *std.ArrayList(Files.Namespace)) anyerror!Files.Decl {
+    const p = &file.program;
+    const alias = p.zir.getDeclaration(member);
+    if (alias.linkage != .normal or alias.kind != .@"const" or alias.type_body != null or p.isFunctionDecl(alias)) return s.bindMethod(file, scope, member);
+    try p.checkDecl(alias);
+    const body = alias.value_body orelse return error.ExpectedFunction;
+    const ref = try p.result(body);
+    const call = if (body.len == 2 and ref == body[0].toRef() and p.tag(body[0]) == .decl_val)
+        null
+    else
+        Program.generic.directCall(p.zir, body[0 .. body.len - 1], ref, &.{}) catch return error.ExpectedFunction;
+    const name = if (call) |c| c.name else try p.declName(ref);
+    const target = try names.lookup(&p.zir, &p.decls, scope.container(), name);
+    if (target == .missing) return error.UnknownFunction;
+    if (target == .sibling) return if (call == null) s.bindMethod(file, scope, target.sibling) else error.ExpectedFunction;
+    const decl = file.declaration(target.file);
+    if (!p.isFunctionDecl(decl.decl)) return error.ExpectedFunction;
+    try p.checkDecl(decl.decl);
+    const factory = call orelse return decl;
+    var site: Program.generic.Site = .declaration;
+    const spec = try p.genericSignature(decl.decl, s.arena, null, null, &site) orelse return error.ExpectedFunction;
+    if (spec.wrapper != .plain or spec.result != .prototype) return error.ExpectedFunction;
+    const args = try s.symbols.alloc(Program.Argument, spec.params.len);
+    try p.factoryArguments(spec, args, file, s.arena, factory, s.files, reached) orelse return error.UnsupportedSignature;
+    for (args) |arg| if (arg != .record_type and arg != .type_arg and arg != .value_arg) return error.UnsupportedSignature;
+    try checkFactoryArgs(args);
+    const method = try s.returnedMethod(file, target.file, spec, args);
+    const sig = try Program.Signature.init(s.arena, args.len, undefined, args);
+    try sig.checkCallback(p, spec.result.prototype, &try s.declSignature(method));
+    return method;
+}
+
 fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayList(Files.Namespace), origin: *Files.Origin, receiver: ?*?RecordValue) anyerror!Files.Decl {
     const is_default = scope == .record_default;
     if (scope == .file_record or scope == .file_namespace or is_default) {
@@ -3507,7 +3539,7 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
             try reached.append(s.arena, ns);
             const prefix = try s.symbols.print("{s}:{s}", .{ file.path, ns.name.? });
             const parent = if (ns.parent == .main_struct_inst) null else ns.parent;
-            return s.bindMethod(file, .{ .source = null, .prefix = prefix, .owner = ns.container, .parent = parent, .factory = null }, method);
+            return s.recordMethod(file, .{ .source = null, .prefix = prefix, .owner = ns.container, .parent = parent, .factory = null }, method, reached);
         }
         const index = file.program.decls.getIndex(target.start.decl) orelse return error.UnknownFunction;
         const method = file.declaration(index);
@@ -41031,9 +41063,15 @@ fn callback(s: *Sema, key: *const Program.Argument.Callback) !Files.Decl {
     // capture against this revision's parameters, not its capture order.
     var site: Program.generic.Site = .declaration;
     const spec = (p.genericSignature(decl.decl, s.arena, null, null, &site) catch |err| return s.signatureFailure(decl, site, err)) orelse return error.UnsupportedSignature;
+    return s.returnedMethod(file, index, spec, args);
+}
+
+fn returnedMethod(s: *Sema, file: *const Files.File, index: usize, spec: Program.generic.Signature, args: []const Program.Argument) !Files.Decl {
+    const p = &file.program;
+    const decl = file.declaration(index);
     if (spec.params.len != args.len or spec.wrapper != .plain or spec.result != .prototype) return error.UnsupportedSignature;
     for (spec.params, args) |param, arg| {
-        if (!param.is_comptime or param.isTypeArgument() != (arg == .type_arg)) return error.UnsupportedSignature;
+        if (!param.is_comptime or param.isTypeArgument() != (arg == .type_arg or arg == .record_type)) return error.UnsupportedSignature;
     }
     const info = p.zir.getFnInfo((try p.result(decl.decl.value_body.?)).toIndex().?);
     const body = info.body;

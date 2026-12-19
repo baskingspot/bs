@@ -5049,12 +5049,17 @@ fn alignedPointer(p: *const Program, body: []const Inst.Index, ref: Inst.Ref, re
 /// A direct call with constant arguments and an unconditional struct return.
 /// Check whole bodies for effects before binding a value or function name.
 pub fn factory(callee: *const Program, index: usize, file: *const Files.File, arena: Allocator, call: generic.Call, files: *Files, reached: *std.ArrayList(Files.Namespace)) !?Factory {
-    const p = &file.program;
     const decl = callee.decls.values()[index];
     var site: generic.Site = .declaration;
     const spec = try callee.genericSignature(decl, arena, null, null, &site) orelse return null;
     const args = try arena.alloc(Argument, spec.params.len);
     const result_factory = try callee.returnedStruct(index, args) orelse return null;
+    try callee.factoryArguments(spec, args, file, arena, call, files, reached) orelse return null;
+    return result_factory;
+}
+
+pub fn factoryArguments(callee: *const Program, spec: generic.Signature, args: []Argument, file: *const Files.File, arena: Allocator, call: generic.Call, files: *Files, reached: *std.ArrayList(Files.Namespace)) !?void {
+    const p = &file.program;
     if (call.count != spec.params.len) return error.ArgumentCount;
     for (spec.params, args, 0..) |param, *arg, pos| {
         const expr = call.argument(p.zir, pos);
@@ -5121,7 +5126,7 @@ pub fn factory(callee: *const Program, index: usize, file: *const Files.File, ar
             arg.* = .{ .value_arg = .{ .ty = ty, .value = .{ .bits = bits } } };
         }
     }
-    return result_factory;
+    return {};
 }
 
 pub fn returnedStruct(p: *const Program, index: usize, args: []const Argument) !?Factory {
@@ -5527,6 +5532,12 @@ pub const Signature = struct {
             if (sig.isVoid(ty) != actual.void_params.isSet(i)) return error.TypeMismatch;
             if (actual.void_params.isSet(i)) continue;
             if (actual.callbacks.isSet(i)) return error.TypeMismatch;
+            if (ty == .parameter and sig.instance[ty.parameter] == .record_type) {
+                const expected = sig.instance[ty.parameter].record_type.record;
+                if (actual.passing[i] != .value or actual.optional_records.isSet(i) or
+                    !actual.parameter(i).elem.same(.{ .record = expected })) return error.TypeMismatch;
+                continue;
+            }
             if (ty == .pointer) {
                 const ptr = ty.pointer;
                 if (ptr.many_sentinel != null) return error.UnsupportedSignature;

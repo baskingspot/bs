@@ -4337,6 +4337,42 @@ test "returned comparators specialize forwarded calls by scalar capture across e
     }
 }
 
+test "delegated methods bind siblings and file functions and isolate edited captures" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Foo = struct {
+        \\    a: u64 = 10,
+        \\    const two = sibling;
+        \\    fn sibling(self: Foo) u64 { return self.a + 2; }
+        \\    const three = outside;
+        \\    const first = make(Foo,
+    ;
+    const tail =
+        \\);
+        \\    const second = make(Foo, 9);
+        \\};
+        \\const Bar = struct {
+        \\    pad: u64 = 3,
+        \\    a: u64 = 20,
+        \\    const other = make(Bar, 9);
+        \\};
+        \\fn outside(self: Foo) u64 { return self.a + 3; }
+        \\fn make(comptime T: type, comptime n: u64) fn (T) u64 {
+        \\    return struct { fn get(self: T) u64 { return self.a + n; } }.get;
+        \\}
+        \\export fn start() u8 {
+        \\    const foo = Foo{};
+        \\    const bar = Bar{};
+        \\    if (foo.two() != 12 or foo.three() != 13 or foo.second() != 19) return 1;
+        \\    if (bar.other() != 29) return 2;
+        \\    return @intCast(foo.first());
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "4" ++ tail, "start", 14);
+    try tests.checkSource(&s, head ++ "7" ++ tail, "start", 17);
+}
+
 test "returned method must match both prototypes without discarding factory work" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
