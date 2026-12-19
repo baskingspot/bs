@@ -684,7 +684,7 @@ const UnionValue = struct {
     address: ?UnionSlot = null,
 
     fn borrow(v: *UnionValue, s: *Sema, writable: bool) anyerror!void {
-        if (v.payload.* == .type_value) return;
+        if (v.payload.* == .type_value or v.payload.* == .union_slice) return;
         var slot = try s.unionSlot(v.ty, null);
         slot.writable = writable;
         try s.storeUnion(slot, .{ .union_value = v.* });
@@ -961,6 +961,7 @@ const Local = union(enum) {
     optional_union_slot: UnionSlot,
     union_pointer: UnionValue,
     union_array: struct { first: UnionSlot, len: ir.Ref },
+    union_slice: []const UnionValue,
     tagged_field: struct { ptr: ir.Ref, ty: *const Program.Record.Tagged, offset: u32 = 0, frozen: ?*const Comptime.RecordOutput = null, borrows_local: bool },
     union_value: UnionValue,
     enum_literal: []const u8,
@@ -4773,10 +4774,6 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             errdefer s.statementFailure(stmt);
             if (s.folded_return != null) return unsupported;
             if (depth != 0 and !scopedAction(p.tree, stmt, s.loop_continue == null and s.switch_loop == null)) return unsupported;
-            const action = p.tree.nodeData(stmt).node;
-            var buf: [2]Ast.Node.Index = undefined;
-            if (!iteration.assignment(p.tree, action) and !error_flow.callSyntax(p.tree, action) and !isVaEnd(p.tree, action) and
-                p.tree.blockStatements(&buf, action) == null) return unsupported;
             try s.deferred.append(s.arena, stmt);
         }
         if (count < statements.len and p.tree.nodeTag(statements[count]) == .assign_destructure) {
@@ -12093,7 +12090,7 @@ fn unionArgument(s: *Sema, call: Inst.Index, ref: Inst.Ref, fields: *const Union
             leaf.wide.hi = try s.runtimeValue(leaf.wide.hi);
         } else if (leaf.* == .record) {
             leaf.* = try s.recordCopy(leaf.record);
-        } else if (leaf.* != .void_value) {
+        } else if (leaf.* != .void_value and leaf.* != .union_slice) {
             const ty, const input = try s.localWord(leaf.*);
             leaf.* = .typed(ty, try s.runtimeValue(input));
         }
@@ -12110,6 +12107,30 @@ fn unionInit(s: *Sema, owner: *const UnionType, items: []const aggregate.InitFie
     const payload = try s.arena.create(Local);
     const p = &s.file.program;
     const operand = items[0].operand;
+    // A constant slice breaks the layout cycle: keep the finite array of
+    // values in the analysis arena, without allocating a slot for the tree.
+    const zir = &owner.file.program.zir;
+    if (try pointer.decode(zir, ty)) |ptr| {
+        if (ptr.passing == .slice and names.isThis(zir, ptr.elem)) {
+            const addr = operand.toIndex() orelse return error.TypeMismatch;
+            if (p.tag(addr) != .ref) return error.TypeMismatch;
+            const i = referenceBase(p, operand).toIndex() orelse return error.TypeMismatch;
+            if (p.tag(i) != .array_init) return error.UnsupportedExpression;
+            const array = try aggregate.arrayInit(&p.zir, i);
+            const spec = try p.arrayType(array.ty);
+            if (spec.sentinel != .none) return error.UnsupportedExpression;
+            if (try s.localUnion(spec.elem_type) != owner) return error.TypeMismatch;
+            if (try p.integer(spec.len) != array.operands.len) return error.ArrayLengthMismatch;
+            const values = try s.arena.alloc(UnionValue, array.operands.len);
+            for (values, array.operands) |*value, ref| {
+                const literal = try s.readStruct(p, ref.toIndex() orelse return error.TypeMismatch);
+                if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .array_init_elem_type) return error.TypeMismatch;
+                value.* = (try s.unionInit(owner, literal.fields, stores, depth + 1)).union_value;
+            }
+            payload.* = .{ .union_slice = values };
+            return .{ .union_value = .{ .ty = owner, .active = active, .payload = payload } };
+        }
+    }
     if (try owner.payloadRecord(s, ty)) |record| {
         const i = operand.toIndex() orelse return error.TypeMismatch;
         payload.* = init: {
@@ -17668,10 +17689,6 @@ fn bindFunctionSlot(s: *Sema, dest: Inst.Ref, value: FunctionPointer) !void {
     const ptr = try s.stackSpace(.{ .size = 8, .alignment = 8 });
     _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = 0, .value = value.ptr } } });
     try s.locals.put(s.arena, dest, .{ .function_slot = .{ .ptr = ptr, .signature = value.signature } });
-}
-
-fn isVaEnd(tree: Ast, node: Ast.Node.Index) bool {
-    return std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@cVaEnd");
 }
 
 fn vaList(s: *Sema, ref: Inst.Ref) !ir.Ref {
@@ -24432,6 +24449,10 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (op == .elem_ptr_node) return .{ .union_slot = slot };
         return s.unionCopy(slot);
     }
+    if (base == .union_slice and op == .elem_ptr_load) {
+        const index = try s.tupleIndex(start_ref, depth, base.union_slice.len);
+        return .{ .union_value = base.union_slice[index] };
+    }
     if (base == .function_array and op == .elem_ptr_load) {
         const index = try s.tupleIndex(start_ref, depth, base.function_array.len);
         return .{ .function = base.function_array[index] };
@@ -28098,7 +28119,7 @@ const TryJoin = struct {
 };
 
 fn tryCallResult(s: *Sema, operand: Inst.Index, depth: u32, result: Program.Result) !Emitted {
-    const returned = try s.callResult(operand, depth, .{ .names = s.error_names, .dest = result.errors() });
+    const returned = try s.callResult(operand, depth, .{ .names = s.error_names, .dest = result.errors(), .propagate = true });
     if (returned != .emitted) return error.TypeMismatch;
     return returned.emitted;
 }
@@ -28171,7 +28192,9 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, result: ?Program.R
         .discard => {},
     }
     const raw = try s.errorStatus(call);
-    var edge: Edge = if (result != null and !result.?.fallible() and s.emptyCatch(call)) .{ .known = false } else try s.failureEdge(call.ty, raw);
+    // Only depend on the callee body when the error edge affects analysis.
+    const needs_proof = result != null and (!result.?.fallible() or defers.len != 0);
+    var edge: Edge = if (needs_proof and s.emptyCatch(call)) .{ .known = false } else try s.failureEdge(call.ty, raw);
     // Keep a typed success path for the enclosing expression even when an inline call always fails.
     if (use == .nested and edge == .known and edge.known) edge = try s.runtimeCompare(.neq, raw, try s.coerce(.{ .literal = 0 }, byte), byte);
     if (edge == .runtime or edge.known) {
@@ -36424,6 +36447,7 @@ fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Emitted {
 }
 
 const CallContext = struct {
+    propagate: bool = false,
     name_only: bool = false,
     forward_error: bool = false,
     field_owner: ?Inst.Index = null,
@@ -39017,6 +39041,16 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             },
             else => return error.UnsupportedSignature,
         }
+    }
+    // A direct `try` of our own inferred set contributes no new names.
+    // Keep the runtime call and status test. Only the outer capture needs
+    // the completed frame's names to translate that status.
+    if (ordinary and !inline_only and spec == null and call_context.propagate and codes != null and
+        sig.result == .error_void and (infer_frame or (expansion != null and expansion.?.inferred_error_set)) and
+        std.mem.eql(u8, decl.symbol, s.caller.symbol))
+    {
+        expansion = null;
+        infer_frame = s.inline_depth != 0;
     }
     if (inline_only and expansion == null) {
         const func = (try callee.result(decl.decl.value_body.?)).toIndex().?;
@@ -43439,6 +43473,12 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
         const ref = if (p.tag(lhs) == .ref) p.data(lhs).un_tok.operand else field.lhs;
         if (try s.findLocal(ref)) |base| {
             if (base == .record and base.record.frozen != null) try s.bindLocal(block.main_operand);
+        }
+    }
+    if (p.tag(operand) == .elem_ptr_load) {
+        const element = subscript.read(&p.zir, operand).?.elem_ptr_load;
+        if (s.localProjection(element.lhs)) |field| {
+            if (field.obj == .union_value and field.obj.union_value.payload.* == .union_slice) try s.bindLocal(block.main_operand);
         }
     }
     const by_ref = p.tag(i) == .switch_block_ref;

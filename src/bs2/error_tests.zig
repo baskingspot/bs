@@ -608,6 +608,46 @@ test "discarded catch ends only the failed path in a generic noreturn handler" {
     try testing.expectError(error.ReachedUnreachable, s.begin(prefix ++ " comptime read(false)" ++ suffix, "start"));
 }
 
+test "try skips error cleanup only for a proven empty callee" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const caller =
+        \\fn relay() !void { errdefer @compileError("reachable"); return try leaf(); }
+        \\export fn start() u8 { relay() catch return 1; return 42; }
+    ;
+    try tests.checkSource(&s, caller ++ "fn leaf() !void {}", "start", 42);
+    try testing.expectError(error.ComptimeError, s.begin(caller ++ "fn leaf() !void { return error.Bad; }", "start"));
+    try testing.expectError(error.ComptimeError, s.begin(caller ++ "fn leaf() error{Bad}!void {}", "start"));
+    try tests.checkSource(&s, caller ++ "fn leaf() error{}!void {}", "start", 42);
+    // Even with no named errors, the self edge is unresolved inside walk.
+    try testing.expectError(error.ComptimeError, s.begin(
+        \\fn walk(n: u8) !void {
+        \\    errdefer @compileError("reachable");
+        \\    if (n > 0) return try walk(n - 1);
+        \\}
+        \\export fn start() u8 { walk(3) catch return 1; return 42; }
+    , "start"));
+}
+
+test "recursive try propagates the base case status and error identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for (0..6) |n| {
+        var buf: [512]u8 = undefined;
+        const source = try std.mem.printSentinel(&buf,
+            \\fn walk(n: u8) !void {{
+            \\    if (n >= 2) return try walk(n - 2);
+            \\    if (n == 1) return error.Odd;
+            \\}}
+            \\export fn start() u8 {{
+            \\    walk({d}) catch |e| return if (e == error.Odd) 1 else 2;
+            \\    return 0;
+            \\}}
+        , .{n}, 0);
+        try tests.checkSource(&s, source, "start", n % 2);
+    }
+}
+
 test "catch skips only proven empty errors and follows inferred body edits" {
     var s = Session.init(gpa);
     defer s.deinit();
