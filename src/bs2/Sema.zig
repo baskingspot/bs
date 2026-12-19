@@ -26726,6 +26726,16 @@ const PointerLayout = struct {
         return .{ .set = set, .child = bin.rhs, .storage = try Layout.errorUnion(layout, Program.ErrorSet.layout) };
     }
 
+    fn optionalPointer(ptr: pointer.Type, field: ?*Field) ?Layout {
+        if (!ptr.passing.isSingle() or ptr.passing.acceptsZero()) return null;
+        const word = (Program.Scalar{ .integer = usize_type }).layout();
+        if (field) |f| f.value = if (ptr.elem == .anyopaque_type)
+            .{ .optional_context = ptr.passing == .writable }
+        else
+            .{ .optional_storage = .{ .layout = word, .presence = null } };
+        return word;
+    }
+
     fn storage(s: *Sema, file: *const Files.File, enclosing: ?names.Container, ref: Inst.Ref, field: ?*Field, depth: u32, reached: *std.ArrayList(Files.Namespace)) anyerror!Layout {
         var scope = enclosing;
         const p = &file.program;
@@ -26769,12 +26779,7 @@ const PointerLayout = struct {
             const ptr = try pointer.decode(&p.zir, child) orelse break :blk null;
             if (field != null and child != ref and ptr.passing == .slice_z and ptr.elem == .u8_type)
                 field.?.value = try globalSlice(p, field.?.raw.*);
-            if (field != null and child != ref and ptr.passing.isSingle() and !ptr.passing.acceptsZero()) {
-                field.?.value = if (ptr.elem == .anyopaque_type)
-                    .{ .optional_context = ptr.passing == .writable }
-                else
-                    .{ .optional_storage = .{ .layout = (Program.Scalar{ .integer = usize_type }).layout(), .presence = null } };
-            }
+            if (child != ref) if (optionalPointer(ptr, field)) |layout| return layout;
             break :blk ptr.passing;
         };
         if (passing) |mode| {
@@ -26870,6 +26875,8 @@ const PointerLayout = struct {
                     };
                     return optionalStorage(integerLayout(s, e.tag), field);
                 }
+                if (try pointer.decode(&member.file.program.zir, member.ref)) |ptr|
+                    return optionalPointer(ptr, field) orelse error.UnsupportedSignature;
                 const payload: Program.Payload = switch (member.ref) {
                     .void_type => .void_value,
                     .noreturn_type => .never,

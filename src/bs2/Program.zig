@@ -7988,6 +7988,7 @@ pub fn checkSelector(p: *const Program, body: []const Inst.Index, selected: Inst
     for (body[0 .. body.len - 1]) |inst| {
         if (inst == selected) continue;
         switch (p.tag(inst)) {
+            .str, .has_decl => {},
             .decl_val, .decl_ref, .ref, .import, .field_ptr, .field_ptr_load, .enum_literal, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .bit_size_of, .dbg_stmt => {},
             .field_call => if (p.callStatement(inst)) return error.UnsupportedExpression,
             else => return error.UnsupportedExpression,

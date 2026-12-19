@@ -29,7 +29,7 @@ pub const root = "root.zig";
 by_path: std.array_hash_map.String(*File),
 abi: std.Target.Abi,
 linux_range: std.SemanticVersion.Range,
-binding_predicate: bool,
+active_selector: ?*Selector,
 cpu: *const std.Target.Cpu,
 is_test: bool,
 observed: usize,
@@ -111,7 +111,7 @@ pub const empty: Files = .{
     .by_path = .empty,
     .abi = .default(.x86_64, .linux),
     .linux_range = std.Target.Os.Tag.linux.defaultVersionRange(.x86_64, .default(.x86_64, .linux)).version_range.linux.range,
-    .binding_predicate = false,
+    .active_selector = null,
     .cpu = &backend.baseline,
     .is_test = false,
     .observed = 0,
@@ -511,10 +511,6 @@ fn predicateDecl(files: *Files, comptime kind: enum { scalar, member_type }, p: 
     var fields: [names.max_fields][]const u8 = undefined;
     const path = try names.read(&p.zir, value, null, &fields);
     var origin: Origin = .empty;
-    // Binding a namespace may start another selector with a fresh budget.
-    if (files.binding_predicate) return error.NameTooDeep;
-    files.binding_predicate = true;
-    defer files.binding_predicate = false;
     const file = files.by_path.get(p.file_path).?;
     return switch (kind) {
         .scalar => files.bind(.scalar, budget.scratch, file, path, budget.reached, &origin),
@@ -522,8 +518,25 @@ fn predicateDecl(files: *Files, comptime kind: enum { scalar, member_type }, p: 
     };
 }
 
-fn condition(files: *Files, p: *const Program, operand: Inst.Ref, budget: *Selector) anyerror!bool {
-    // Bound total work even when both operands refer back to earlier aliases.
+fn predicateType(files: *Files, p: *const Program, ref: Inst.Ref, budget: *Selector) !MemberType {
+    const ty = if (ref.toIndex()) |i| switch (p.tag(i)) {
+        .decl_val, .field_ptr_load, .import => try files.predicateDecl(.member_type, p, ref, budget),
+        else => return error.UnsupportedExpression,
+    } else MemberType.direct(files.by_path.get(p.file_path).?, ref);
+    // Only primitive refs and nominal containers identify types without
+    // structural comparison. Instruction indices are local to their file.
+    if (@backingInt(ty.ref) > @backingInt(Inst.Ref.enum_literal_type) and namespace.containerIndex(&ty.file.program.zir, ty.ref) == null)
+        return error.UnsupportedExpression;
+    return ty;
+}
+
+fn condition(files: *Files, p: *const Program, operand: Inst.Ref, selector: *Selector) anyerror!bool {
+    // Binding either operand can select another alias. Charge every nested
+    // predicate to the outer selection, including both sides of a cycle.
+    const previous = files.active_selector;
+    const budget = previous orelse selector;
+    files.active_selector = budget;
+    defer files.active_selector = previous;
     if (budget.remaining == 0) return error.NameTooDeep;
     budget.remaining -= 1;
     const ref = try p.unalias(operand, null);
@@ -573,11 +586,17 @@ fn condition(files: *Files, p: *const Program, operand: Inst.Ref, budget: *Selec
     }
     if (Program.comparisonOp(p.tag(i))) |op| {
         const bin = p.storeOperands(i);
+        if (bin.lhs.toIndex()) |left| if (p.tag(left) == .bit_size_of) {
+            const right = bin.rhs.toIndex() orelse return error.UnsupportedExpression;
+            if (p.tag(right) != .bit_size_of) return error.UnsupportedExpression;
+            const lhs = try Program.intType(p.data(left).un_node.operand);
+            const rhs = try Program.intType(p.data(right).un_node.operand);
+            return std.math.compare(lhs.bits(), op, rhs.bits());
+        };
+        if (op != .eq and op != .neq) return error.UnsupportedExpression;
         const ty = if (bin.lhs == .void_type or bin.lhs == .type_type) bin.lhs else bin.rhs;
-        if ((op == .eq or op == .neq) and (ty == .void_type or ty == .type_type)) {
-            const other = if (bin.lhs == ty) bin.rhs else bin.lhs;
-            const query = other.toIndex() orelse return error.UnsupportedExpression;
-            if (p.tag(query) != .typeof_builtin) return error.UnsupportedExpression;
+        const other = if (bin.lhs == ty) bin.rhs else bin.lhs;
+        if (other.toIndex()) |query| if ((ty == .void_type or ty == .type_type) and p.tag(query) == .typeof_builtin) {
             // A platform can export a function, a namespace or a void placeholder.
             // Inspect the declaration without analyzing the function body.
             const value = try p.scalarBody(p.blockBody(query));
@@ -596,13 +615,11 @@ fn condition(files: *Files, p: *const Program, operand: Inst.Ref, budget: *Selec
             if (bound.decl.kind != .@"const" or bound.decl.type_body != null) return error.UnsupportedExpression;
             if (try owner.scalarBody(bound.decl.value_body orelse return error.UnsupportedExpression) != .void_value) return error.UnsupportedExpression;
             return op == .eq;
-        }
-        const left = bin.lhs.toIndex() orelse return error.UnsupportedExpression;
-        const right = bin.rhs.toIndex() orelse return error.UnsupportedExpression;
-        if (p.tag(left) != .bit_size_of or p.tag(right) != .bit_size_of) return error.UnsupportedExpression;
-        const lhs = try Program.intType(p.data(left).un_node.operand);
-        const rhs = try Program.intType(p.data(right).un_node.operand);
-        return std.math.compare(lhs.bits(), op, rhs.bits());
+        };
+        const lhs = try files.predicateType(p, bin.lhs, budget);
+        const rhs = try files.predicateType(p, bin.rhs, budget);
+        const equal = lhs.ref == rhs.ref and (lhs.ref.toIndex() == null or lhs.file == rhs.file);
+        return equal == (op == .eq);
     }
     if (p.tag(i) == .field_call or p.tag(i) == .call) return files.versionPredicate(p, i, budget);
     return error.UnsupportedExpression;
@@ -617,10 +634,6 @@ fn versionPredicate(files: *Files, p: *const Program, i: Inst.Index, budget: *Se
     const path = try names.read(&p.zir, call.callee, call.field, &fields);
     const file = files.by_path.get(p.file_path).?;
     var origin: Origin = .empty;
-    // Resolving the callee's namespace can itself select a declaration.
-    if (files.binding_predicate) return error.NameTooDeep;
-    files.binding_predicate = true;
-    defer files.binding_predicate = false;
     const bound = try files.bind(.call, budget.scratch, file, path, budget.reached, &origin);
     if (bound.member != null or bound.receiver != null or bound.factory_method != null) return error.UnsupportedExpression;
     const callee = &bound.file.program;
@@ -657,10 +670,9 @@ pub fn selectedBody(files: *Files, scratch: Allocator, p: *const Program, init_b
         }
         try p.checkSelector(body, i);
         var budget: Selector = .{ .scratch = scratch, .reached = reached };
-        // Only the outer selector starts with a fresh budget. Nested bindings
-        // must still check the predicate recursion guard. Within discovery,
-        // observed files and the target never change, even on a missing input.
-        if (files.binding_predicate or files.selections == null) {
+        // Nested selectors must still charge the outer predicate budget.
+        // Within discovery, observed files and the target never change.
+        if (files.active_selector != null or files.selections == null) {
             body = try files.selectedArm(p, i, &budget);
             continue;
         }

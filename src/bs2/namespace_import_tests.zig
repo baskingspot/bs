@@ -5,6 +5,55 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "type predicates follow switched aliases and distinguish nominal alternatives across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const lib = @import("lib.zig");
+        \\const Choice = if (lib.Native == noreturn) Missing else if (lib.Original != lib.Native) Other else Same;
+        \\const Missing = struct { pub fn call() u8 { return 7; } };
+        \\const Other = struct { pub fn call() u8 { return 19; } };
+        \\const Same = struct { pub fn call() u8 { return 42; } };
+        \\export fn start() u8 { return Choice.call(); }
+    ;
+    const lib =
+        \\const root = @import("root");
+        \\pub const Original = struct {};
+        \\pub const Native = if (@hasDecl(root, "custom") and @hasDecl(root.custom, "Context"))
+        \\    root.custom.Context
+        \\else switch (@import("builtin").target.cpu.arch) {
+        \\    .x86_64 => Alias, else => noreturn,
+        \\};
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "lib.zig", .bytes = lib ++ "\nconst Alias = Original;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = lib ++ "\nconst Alias: type = noreturn;";
+    try tests.checkFiles(&s, &files, "start", 7);
+    files[0].bytes = source ++ "\npub const custom = struct { pub const Context = struct {}; };";
+    try tests.checkFiles(&s, &files, "start", 19);
+    files[1].bytes = "pub const Native = if (Native == u8) u8 else noreturn;";
+    try testing.expectError(error.NameTooDeep, s.beginFiles(&files, "start"));
+}
+
+test "optional fields use the selected pointer alias's null representation" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Handle = if (lib.Native == noreturn) noreturn else *const lib.Native;
+        \\const Options = struct { context: ?Handle = null, n: u8 };
+        \\fn read(options: Options) u8 { return options.n; }
+        \\export fn start() u8 { return read(.{ .n = 31 }) + @offsetOf(Options, "n"); }
+        },
+        .{ .path = "lib.zig", .bytes = "pub const Native = struct { data: [32]u8 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 39);
+}
+
 test "an imported config snapshots a null optional record beside a scalar" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
