@@ -1459,9 +1459,55 @@ test "optional pointers snapshot the address and preserve the pointee across cal
     try tests.checkSource(&s, "export fn start() u8 { var p: ?*u8 = null; _ = &p; return p.?.*; }", "start", error.ReachedUnreachable);
 }
 
+test "optional casts preserve the address and distinguish typed null from literal null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(p: ?*const u32) bool {
+        \\    const q: ?*allowzero const u32 = p;
+        \\    const r = @constCast(p);
+        \\    const f: ?*f32 = @ptrCast(r);
+        \\    if (p == null) return q != null and @intFromPtr(q.?) == 0 and r == null and f == null;
+        \\    return @intFromPtr(q.?) == @intFromPtr(p.?) and @intFromPtr(f.?) == @intFromPtr(p.?);
+        \\}
+        \\export fn start() u8 {
+        \\    var p: ?*u32 = undefined;
+        \\    var q: ?*allowzero u32 = undefined;
+        \\    p = @as(*u32, @ptrFromInt(4));
+        \\    q = p;
+        \\    if (@intFromPtr(q.?) != 4 or !check(p) or !check(null)) return 1;
+        \\    q = null;
+        \\    if (q != null) return 2;
+        \\    const a: ?*i32 = undefined;
+        \\    const b: ?*f32 = @as(?*f32, @ptrCast(a));
+        \\    _ = b;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        const Pixel = struct { a: u8, b: u8 };
+        \\        fn empty(p: ?[]const Pixel) bool {
+        \\            const bytes: [*]allowzero const u8 = @ptrCast(p);
+        \\            return @intFromPtr(bytes) == 0;
+        \\        }
+        \\    };
+        \\    return @intFromBool(S.empty(null));
+        \\}
+    , "start", 1);
+}
+
 test "optional pointer coercion rejects incompatible children, lost const and escaping storage" {
     var s = Session.init(gpa);
     defer s.deinit();
+    const cast = "const q: ?*f32 = @ptrCast(p); return @intFromBool(q == null); }";
+    try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { const p: ?*const u32 = null; " ++ cast, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { const p: ?*u8 = undefined; " ++ cast, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn leak() ?*f32 { var n: u32 = 0; const p: ?*u32 = &n; return @ptrCast(p); }
+        \\export fn start() u8 { return @intFromBool(leak() == null); }
+    , "start"));
     const head = "fn read(p: ?*u32) u8 { return @intFromBool(p == null); } export fn start() u8 { ";
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "var p: ?*i32 = null; _ = &p; return read(p); }", "start"));
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "var p: ?*const u32 = null; _ = &p; return read(p); }", "start"));

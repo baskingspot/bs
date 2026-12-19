@@ -6778,7 +6778,12 @@ pub fn decodeOptionalPointer(p: *const Program, ref: Inst.Ref, resolver: anytype
     if (ptr.passing.isSlice()) {
         // Only the private parameter ABI carries a separate presence word.
         if (ptr.passing.allowZero() and parameter == null) return error.UnsupportedSignature;
-        return .{ .optional_slice = .{ .elem = .{ .scalar = .{ .integer = try intType(ptr.elem) } }, .passing = ptr.passing, .alignment = alignment } };
+        const elem: Element = if (parameter != null and ptr.elem.toIndex() != null) blk: {
+            const item = try p.optionalChild(try p.typeOperand(ptr.elem), resolver);
+            if (item != .record) return error.UnsupportedSignature;
+            break :blk item;
+        } else .{ .scalar = .{ .integer = try intType(ptr.elem) } };
+        return .{ .optional_slice = .{ .elem = elem, .passing = ptr.passing, .alignment = alignment } };
     }
     if (ptr.passing.isVolatile()) return error.UnsupportedSignature;
     const elem: Element = if (ptr.passing.isMany() or ptr.passing.allowZero() or alignment != null)

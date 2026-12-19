@@ -9146,6 +9146,15 @@ fn undefinedValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
     }
     if (p.tag(i) != .as_node) return null;
     const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+    if (PointerCast.read(p, cast.operand)) |ptr| {
+        if (ptr.dest != cast.dest_type) return null;
+        const from = try s.undefinedType(ptr.source, depth + 1) orelse return null;
+        if (from != .single_pointer or !from.single_pointer.optional) return null;
+        const target = try s.boundType(ptr.dest);
+        if (target != .single_pointer or !target.single_pointer.optional) return error.TypeMismatch;
+        try ptr.checkOptional(try pointerLane(.{ .single_pointer = from.single_pointer }), try pointerLane(.{ .single_pointer = target.single_pointer }));
+        return .{ .undef = target };
+    }
     if (cast.operand == .undef) {
         if (try s.unionTarget(cast.dest_type)) |target| return .{ .undef_union = target.ty };
         const query: LayoutQuery = .{ .sema = s, .file = s.file };
@@ -15253,6 +15262,12 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                     return value;
                 }
                 if (flags.volatile_cast) return error.UnsupportedExpression;
+                if (value == .optional_single) {
+                    const ty = &value.optional_single.ty;
+                    if (ty.nested or !ty.passing.isSingle()) return error.TypeMismatch;
+                    ty.passing = try pointer.Passing.writable.qualified(ty.passing.allowZero());
+                    return value;
+                }
                 if (value != .sequence) return error.TypeMismatch;
                 _ = try value.sequence.sliceInfo(s);
                 value.sequence.writer = ref;
@@ -15351,6 +15366,11 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 if (ptr.dest != cast.dest_type) return error.UnsupportedExpression;
                 const source = try ptr.unwrapContext(s, try ptr.operand(s, depth));
                 if (ptr.flags.volatile_cast and source != .pointer) return error.UnsupportedExpression;
+                if (source == .optional_single) {
+                    const dest = try s.localOptionalPointer(ptr.dest) orelse return error.TypeMismatch;
+                    if (dest != .optional_single) return error.TypeMismatch;
+                    return .{ .optional_single = try ptr.castOptional(s, source.optional_single, dest.optional_single) };
+                }
                 if (try ptr.bytePointer(p, source)) |value| return value;
                 if (source == .incomplete_pointer) {
                     if (try types.singlePointer(ptr.dest, depth)) |one| if (one.child.toIndex() == null and source.incomplete_pointer.base == null)
@@ -18576,6 +18596,10 @@ fn checkOptionalPointer(src: Program.Result.OptionalSingle, dest: Program.Result
 }
 
 fn optionalSingleValue(s: *Sema, ty: Program.Result.OptionalSingle, ref: Inst.Ref, depth: u32) !OptionalSingle {
+    if (ref == .undef) {
+        const poison_word = try s.add(undefinedWord(.{ .integer = usize_type }));
+        return .{ .ty = ty, .ptr = poison_word, .present = if (ty.tagged()) poison_word else null };
+    }
     if (ref == .null_value) {
         const zero = try s.coerce(.{ .literal = 0 }, usize_type);
         return .{ .ty = ty, .ptr = zero, .present = if (ty.tagged()) zero else null };
@@ -18591,11 +18615,16 @@ fn optionalSingleValue(s: *Sema, ty: Program.Result.OptionalSingle, ref: Inst.Re
         const addr = try s.recordAddress(operand, ty.child, ty.writable(), true, ty.alignment, depth);
         return .{ .ty = ty, .ptr = addr.ptr, .local_storage = addr.local };
     }
-    const value = if (ty.child == .scalar and ty.passing.isSingle() and !ty.tagged() and operand == ref) blk: {
-        var dest = Program.Result.Single.scalar(ty.child.scalar, ty.passing);
-        dest.alignment = ty.alignment;
-        break :blk try s.singleOperand(ref, dest, depth);
-    } else try s.infer(operand, depth + 1, null);
+    if (ty.child == .scalar and ty.passing.isSingle() and !ty.tagged()) {
+        if (PointerCast.read(&s.file.program, ref)) |cast| {
+            const source = try cast.operand(s, depth);
+            if (source == .optional_single) return cast.castOptional(s, source.optional_single, ty);
+            var dest = Program.Result.Single.scalar(ty.child.scalar, ty.passing);
+            dest.alignment = ty.alignment;
+            return s.coerceOptionalPointer(ty, try cast.single(s, ref, source, dest.typeValue()), false);
+        }
+    }
+    const value = try s.infer(operand, depth + 1, null);
     if (ty.nested and !(value == .optional_single and value.optional_single.ty.nested)) {
         // Coerce the payload once. Even a null inner address is present.
         var inner = ty;
@@ -18640,7 +18669,13 @@ fn coerceOptionalPointer(s: *Sema, ty: Program.Result.OptionalSingle, value: Loc
         const ptr = try value.pointer.coerceTo(dest);
         return .{ .ty = ty, .ptr = ptr.ptr, .present = if (ty.tagged()) try s.coerce(.{ .literal = 1 }, usize_type) else null, .local_storage = ptr.local_storage };
     }
-    const source = try OptionalSingle.fromLocal(value);
+    var source = try OptionalSingle.fromLocal(value);
+    if (value == .optional_single and !source.ty.tagged() and ty.passing.allowZero()) {
+        // Zig coerces the address to the allowzero payload first. Even a
+        // typed null becomes a present zero, unlike a literal null.
+        source.ty.passing = try source.ty.passing.qualified(true);
+        source.present = try s.coerce(.{ .literal = 1 }, usize_type);
+    }
     try checkOptionalPointer(source.ty, ty);
     return .{ .ty = ty, .ptr = source.ptr, .present = source.present, .local_storage = source.local_storage };
 }
@@ -19859,6 +19894,20 @@ const PointerCast = struct {
     dest: Inst.Ref,
     source: Inst.Ref,
     flags: Inst.FullPtrCastFlags,
+
+    fn checkOptional(cast: PointerCast, src: Program.Result.OptionalSingle, dest: Program.Result.OptionalSingle) !void {
+        if (src.nested or dest.nested or src.tagged() or dest.tagged()) return error.TypeMismatch;
+        if (!src.passing.isSingle() or !dest.passing.isSingle() or src.child != .scalar or dest.child != .scalar) return error.TypeMismatch;
+        if (dest.writable() and !src.writable() and !cast.flags.const_cast) return error.TypeMismatch;
+        if (src.passing.isVolatile() and !dest.passing.isVolatile() and !cast.flags.volatile_cast) return error.TypeMismatch;
+        if (!cast.flags.align_cast and alignmentBytes(src.child, src.alignment) < alignmentBytes(dest.child, dest.alignment)) return error.TypeMismatch;
+    }
+
+    fn castOptional(cast: PointerCast, s: *Sema, src: OptionalSingle, dest: Program.Result.OptionalSingle) !OptionalSingle {
+        try cast.checkOptional(src.ty, dest);
+        if (cast.flags.align_cast) try s.requireAlignment(src.ptr, alignmentBytes(dest.child, dest.alignment));
+        return .{ .ty = dest, .ptr = src.ptr, .local_storage = src.local_storage };
+    }
 
     fn alignOperand(p: *const Program, ref: Inst.Ref) ?Inst.Ref {
         const i = ref.toIndex() orelse return null;
