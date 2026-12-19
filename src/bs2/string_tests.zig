@@ -30,6 +30,32 @@ test "imported namespace string members rebind bytes and sentinel lengths across
     try testing.expectError(error.TypeMismatch, s.beginFiles(&.{ root, slice }, "start"));
 }
 
+test "returned @src preserves sentinel slices across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\fn spot() @import("std").builtin.SourceLocation { return @src(); }
+        \\export fn main() u32 {
+        \\    const site = spot();
+        \\    if (@TypeOf(site.file) != [:0]const u8 or @TypeOf(site.fn_name) != [:0]const u8) return 1;
+        \\    const f: [*:0]const u8 = site.file;
+        \\    const n: [*:0]const u8 = site.fn_name;
+        \\    if (site.file.len != 8 or f[7] != 'g' or f[8] != 0) return 2;
+        \\    if (site.fn_name.len != 4 or n[3] != 't' or n[4] != 0) return 3;
+        \\    if (site.module.len != 4 or site.module[0] != 'r' or site.module[4] != 0) return 4;
+        \\    return site.line * 10 + site.column;
+        \\}
+    ;
+    for ([_][:0]const u8{ body, "\n" ++ body }, 0..) |source, i| {
+        try tests.checkFiles(&s, &.{
+            .{ .path = "root.zig", .bytes = source },
+            .{ .path = "std:std.zig", .bytes = "pub const builtin = @import(\"lang.zig\");" },
+            .{ .path = "std:lang.zig", .bytes = "pub const SourceLocation = struct { module: [:0]const u8, file: [:0]const u8, fn_name: [:0]const u8, line: u32, column: u32 };" },
+        }, "main", @intCast(68 + 10 * i));
+        try testing.expectEqual(i, s.committed.?.reused);
+    }
+}
+
 test "static names and embedded bytes decay to sentinel pointers across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

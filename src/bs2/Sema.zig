@@ -12704,8 +12704,7 @@ fn typeDefinition(s: *Sema, owner: *const Files.File, target: names.Path, reache
         if (body.len == 2 and body[0].toRef() == ref and (file.program.tag(body[0]) == .extended or file.program.tag(body[0]) == .ptr_type or file.program.tag(body[0]) == .int_type)) {
             var def: TypeDefinition = .{ .file = file, .ref = ref };
             if (def.extended()) |i| switch (file.program.data(i).extended.opcode) {
-                .struct_decl => def.is_source_location = parent == null and std.mem.eql(u8, file.program.zir.nullTerminatedString(decl.name), "SourceLocation") and
-                    std.mem.eql(u8, import_path.stdRelative(file.path) orelse "", "lang.zig"),
+                .struct_decl => def.is_source_location = parent == null and isSourceLocation(file.path, file.program.zir.nullTerminatedString(decl.name)),
                 .enum_decl, .union_decl => |op| {
                     if (op == .union_decl) def.is_info = bound.isTypeInfo();
                     const name = file.program.zir.nullTerminatedString(decl.name);
@@ -19327,7 +19326,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
                 if (member.ty == .vector and p.tag(inst) == .field_ptr) {
                     return .{ .vector_storage = try s.vectorField(obj.record, member, field.lhs, base) };
                 }
-                if (member.ty != .tag and member.ty != .record and member.ty != .packed_record and member.ty != .record_pointer and member.ty != .optional_single and member.ty != .context and member.ty != .slice and member.ty != .record_slice and member.ty != .slice_string and member.ty != .many and member.ty != .array and member.ty != .vector) return null;
+                if (member.ty != .tag and member.ty != .record and member.ty != .packed_record and member.ty != .record_pointer and member.ty != .optional_single and member.ty != .context and member.ty != .slice and member.ty != .record_slice and member.ty != .slice_string and member.ty != .sentinel_slice and member.ty != .many and member.ty != .array and member.ty != .vector) return null;
                 return try s.recordField(obj.record, member, field.lhs, base);
             }
             if (obj != .process) return null;
@@ -36196,9 +36195,10 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
             if (call.emitted.recordValue().borrows_local) return error.UnsupportedBody;
             return s.endReturn(s.return_ptr.?);
         };
+        const dest = s.return_ptr.?;
+        if (isSourceLocation(ty.file, ty.name) and try s.storeSourceLocation(dest, ty, ref, depth)) return s.endAggregateReturn(result);
         const record = try s.recordOperand(ref, ty, depth + 1);
         if (record.borrows_local) return error.UnsupportedBody;
-        const dest = s.return_ptr.?;
         // The caller supplies a fresh result slot. Preserve extern padding
         // and fields with known storage but no scalar representation.
         if (ty.kind == .@"extern") {
@@ -46088,6 +46088,33 @@ fn importedData(s: *Sema, ref: Inst.Ref, use: enum { value, store }) !?Local {
     return value;
 }
 
+fn isSourceLocation(file: []const u8, name: []const u8) bool {
+    return std.mem.eql(u8, name, "SourceLocation") and std.mem.eql(u8, import_path.stdRelative(file) orelse "", "lang.zig");
+}
+
+// Keep @src as a comptime value until a runtime caller needs the record.
+fn storeSourceLocation(s: *Sema, dest: ir.Ref, ty: *const Program.Record, ref: Inst.Ref, depth: u32) !bool {
+    const p = &s.file.program;
+    const value = s.locals.get(ref) orelse blk: {
+        const i = ref.toIndex() orelse return false;
+        if (p.tag(i) != .extended or p.data(i).extended.opcode != .builtin_src) return false;
+        break :blk try s.infer(ref, depth + 1, null);
+    };
+    if (value != .source_location) return false;
+    for (ty.fields) |field| {
+        const part = try s.sourceField(value.source_location, field.name);
+        if (part == .sequence) {
+            if (field.ty != .sentinel_slice or field.ty.sentinel_slice.optional or field.ty.sentinel_slice.end != .zero_byte) return error.TypeMismatch;
+            try s.storePair(dest, field.offset, part.sequence.ptr, part.sequence.len);
+        } else {
+            const word = part.integer.value;
+            if (field.ty != .scalar or field.ty.scalar != .integer or !std.meta.eql(field.ty.scalar.integer, word.ty)) return error.TypeMismatch;
+            _ = try s.add(.{ .width = .dword, .kind = .{ .store = .{ .ptr = dest, .offset = field.offset, .value = word.ref } } });
+        }
+    }
+    return true;
+}
+
 fn sourceLocation(s: *Sema, loc: Inst.Src) !*const Program.SourceLocation {
     const path = s.file.path;
     const owner: import_path.Named = import_path.named(path) orelse if (import_path.library(path)) |lib|
@@ -46815,7 +46842,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
         else => {},
     };
     return switch (f.ty) {
-        .layout_only, .optional_storage, .record_slice, .sentinel_slice, .error_union => error.UnsupportedBody,
+        .layout_only, .optional_storage, .record_slice, .error_union => error.UnsupportedBody,
         .vector => |v| s.loadLanes(try s.fieldPtr(record.ptr, f.offset), try v.storageLane(), v.len, false),
         .packed_record => |r| s.loadPackedField(record.ptr, f.offset, r),
         .tagged => |ty| blk: {
@@ -46935,10 +46962,16 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
         .optional_record => |child| s.loadOptionalRecord(try s.fieldPtr(record.ptr, f.offset), child),
         .optional_error => |codes| try s.loadOptionalError(record.ptr, f.offset, codes),
         .scalar => |ty| s.loadScalarAt(record.ptr, f.offset, ty, false),
-        .slice_string, .slice => blk: {
+        .slice_string, .slice, .sentinel_slice => blk: {
             const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } });
             const len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset + 8 } } });
             if (f.ty == .slice_string) break :blk .strings(ptr, len, false);
+            if (f.ty == .sentinel_slice) {
+                if (f.ty.sentinel_slice.optional or f.ty.sentinel_slice.end != .zero_byte) return error.UnsupportedBody;
+                var seq: Sequence = .sliceValue(.{ .elem = .byte, .passing = .slice_z }, owner, ptr, len);
+                seq.local_storage = record.borrows_local;
+                break :blk .{ .sequence = seq };
+            }
             const slice = f.ty.slice;
             const seq: Sequence = .{
                 .elem = slice.elem,
