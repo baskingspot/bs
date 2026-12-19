@@ -28,6 +28,31 @@ test "optional indirect record arguments preserve depth, identity and null" {
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ " Other" ++ tail ++ "read(&q); }", "start"));
 }
 
+test "nullable extern pointers share a symbol but not the declared record identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const header = "const A = extern struct { field: c_int };";
+    const caller = header ++
+        \\extern fn read(?*A, u32) u32;
+        \\export fn probe() u32 {
+        \\    _ = @import("other.zig");
+        \\    return read(null, 73);
+        \\}
+    ;
+    const other = header ++
+        \\export fn read(p: ?*A, tail: u32) u32 { return if (p == null) tail else 0; }
+    ;
+    const image = try s.compileFiles(&.{ .{ .path = "root.zig", .bytes = caller }, .{ .path = "other.zig", .bytes = other } }, "probe");
+    defer gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 73 });
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(header ++
+        \\const B = extern struct { field: c_int };
+        \\extern fn take(?*A) void;
+        \\export fn probe(p: ?*B) void { take(p); }
+    ));
+}
+
 test "switch null peers distinguish present false in either order" {
     var s = Session.init(gpa);
     defer s.deinit();

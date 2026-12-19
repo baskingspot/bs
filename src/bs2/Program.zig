@@ -8025,7 +8025,10 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
                 nested = try resolver.optionalParameter(index, child);
             }
         };
-        if (decl.linkage == .normal) if (try p.decodeOptionalPointer(ref, resolver, index, &.{})) |opt| {
+        if (try p.decodeOptionalPointer(ref, resolver, index, &.{})) |opt| {
+            // Only a nullable address fits the external ABI's single pointer slot.
+            if (decl.linkage != .normal and (opt != .optional_single or opt.optional_single.tagged() or
+                !opt.optional_single.passing.isSingle())) return error.UnsupportedSignature;
             sig.optional_pointers.set(index);
             switch (opt) {
                 .optional_single => |single| {
@@ -8041,10 +8044,10 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
                 },
                 else => return error.UnsupportedSignature,
             }
-            if (ty.data.name == .empty) sig.discarded.set(index);
+            if (decl.linkage == .normal and ty.data.name == .empty) sig.discarded.set(index);
             _ = try sig.place(&layout, index);
             continue;
-        };
+        }
         if (!external) if (context) |c| if (try c.factory.memberSlice(p, param_body)) |slice| {
             passing = slice.passing;
             sig.alignments[index] = slice.alignment;
