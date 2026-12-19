@@ -2901,6 +2901,38 @@ test "generic union peers snapshot writes through either grouped pointer capture
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const V = union(enum) { a: c_int, b: i32 }; return diff(U{ .a = 2 }, V{ .a = 3 }); }", "answer"));
 }
 
+test "grouped captures widen only the active bytes after a generic union fill" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn Bytes(comptime P: type) type {
+        \\    const ptr = @typeInfo(P).pointer;
+        \\    const size = @sizeOf(ptr.child);
+        \\    return @Pointer(.one, ptr.attrs, [size]u8, null);
+        \\}
+        \\fn bytes(p: anytype) Bytes(@TypeOf(p)) { return @ptrCast(@alignCast(p)); }
+        \\export fn answer() u64 {
+        \\    const U = union(enum) { small: u16, large: u64 };
+    ;
+    try tests.checkSource(&s, prefix ++
+        \\    var v: U = undefined;
+        \\    const p = &v;
+        \\    @memset(bytes(p), 0xa5);
+        \\    if (bytes(&v).len != 16 or bytes(&v)[15] != 0xa5) return 0;
+        \\    var n: u16 = 0x8001;
+        \\    _ = &n;
+        \\    v = .{ .small = n };
+        \\    const a = switch (v) { .large, .small => |x| x };
+        \\    v = .{ .large = 0x100000008 };
+        \\    const b = switch (v) { .small, .large => |x| x };
+        \\    return a + b;
+        \\}
+    , "answer", 0x100008009);
+    const read_only = prefix ++ "const v: U = .{ .small = 1 }; ";
+    try tests.checkSource(&s, read_only ++ "return bytes(&v).len; }", "answer", 16);
+    try testing.expectError(error.UnsupportedBody, s.begin(read_only ++ "@memset(bytes(&v), 0); return v.small; }", "answer"));
+}
+
 test "inline union captures preserve the selected payload, tag and address" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

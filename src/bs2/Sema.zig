@@ -782,17 +782,18 @@ const UnionSlot = struct {
     alignment: ?std.mem.Alignment = null,
     writable: bool = false,
 
-    fn parent(slot: UnionSlot) Local {
-        return .{ .incomplete_pointer = .{ .ptr = slot.ptr, .identity = slot.ty.identity(), .writable = slot.writable, .local = true } };
-    }
-
-    fn pointerValue(slot: UnionSlot, s: *Sema) !Local {
-        const element = try s.arena.create(UnionSlot);
-        element.* = slot;
-        var ptr = slot.parent();
-        ptr.incomplete_pointer.alignment = slot.alignment;
-        ptr.incomplete_pointer.union_element = element;
-        return ptr;
+    fn parent(slot: UnionSlot, s: *Sema) !Local {
+        // Local declarations have no namespace lookup in a generic callee.
+        const storage = try s.arena.create(UnionSlot);
+        storage.* = slot;
+        return .{ .incomplete_pointer = .{
+            .ptr = slot.ptr,
+            .identity = slot.ty.identity(),
+            .writable = slot.writable,
+            .alignment = slot.alignment,
+            .local = true,
+            .union_slot = storage,
+        } };
     }
 
     fn checkBorrowAlignment(slot: UnionSlot, alignment: ?std.mem.Alignment) !void {
@@ -1034,7 +1035,7 @@ const Local = union(enum) {
         local: bool = false,
         base: ?Inst.Ref = null,
         captured: ?*const CapturedRecord = null,
-        union_element: ?*const UnionSlot = null,
+        union_slot: ?*const UnionSlot = null,
     },
     wide: Wide,
     type_value: Program.TypeValue,
@@ -7617,6 +7618,10 @@ const LayoutQuery = struct {
                         try q.sema.visit(walk.reached.items);
                         return q.integerShape(ty.carrier.bits());
                     }
+                    if (t.file.program.data(t.index).extended.opcode == .union_decl) {
+                        const u = try q.sema.namedUnion(t.file, t.index);
+                        return .{ .layout = (try q.sema.unionStorage(u)).layout, .bits = null };
+                    }
                     if (try t.file.program.recordType(t.index)) |record| return q.recordLayout(record);
                 }
                 if (local == .optional_error_type) return .{ .layout = Program.ErrorSet.layout, .bits = null };
@@ -12591,6 +12596,11 @@ const NamedParams = struct {
         return switch (instance[index]) {
             .inline_local => blk: {
                 const value = params.inline_locals[index].*;
+                if (value == .incomplete_pointer) {
+                    const ptr = value.incomplete_pointer;
+                    const slot = ptr.union_slot orelse return error.UnsupportedSignature;
+                    break :blk .{ .nominal_type = .{ .file = slot.ty.file, .index = slot.ty.owner, .pointer_mutable = ptr.writable, .alignment = ptr.alignment } };
+                }
                 if (value != .packed_ptr) return error.UnsupportedSignature;
                 const ptr = value.packed_ptr;
                 const def = ptr.slot.ty.record.def;
@@ -13829,7 +13839,7 @@ fn unionPointerArgument(s: *Sema, arg: Inst.Ref, fields: *const UnionType, align
         try slot.checkBorrowAlignment(alignment);
         slot.writable = writable;
         slot.alignment = alignment;
-        return slot.pointerValue(s);
+        return slot.parent(s);
     };
     if (writable) return error.TypeMismatch;
     var v = if (p.tag(inst) == .struct_init_ref) blk: {
@@ -14058,7 +14068,7 @@ fn unionScalar(p: *const Program, ty: Inst.Ref) !Program.Scalar {
 }
 
 fn pointedUnion(s: *Sema, ptr: @FieldType(Local, "incomplete_pointer")) !?UnionSlot {
-    if (ptr.union_element) |element| {
+    if (ptr.union_slot) |element| {
         if (ptr.optional) return error.TypeMismatch;
         var slot = element.*;
         slot.ptr = ptr.ptr;
@@ -15745,8 +15755,8 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         };
         if (PackedPointer.constant(local)) |ptr| if (isAddress(&s.file.program, ref.toIndex().?)) return .{ .packed_ptr = ptr };
         if ((local == .union_value or local == .union_slot) and isAddress(&s.file.program, ref.toIndex().?)) {
-            if (local == .union_value) return (local.union_value.address orelse return error.TypeMismatch).parent();
-            if (local == .union_slot) return local.union_slot.parent();
+            if (local == .union_value) return (local.union_value.address orelse return error.TypeMismatch).parent(s);
+            if (local == .union_slot) return local.union_slot.parent(s);
         }
         if (local == .sequence and local.sequence.array and isAddress(&s.file.program, ref.toIndex().?)) return arrayAddress(local.sequence);
         if (local == .literal_view and isAddress(&s.file.program, ref.toIndex().?)) return local.literal_view.address();
@@ -16347,8 +16357,8 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 if (p.tag(i) == .ref and (base == .pointer or base == .optional_single or base == .incomplete_pointer))
                     return PointerWord.borrow(base, referenceBase(p, ref));
                 if (PackedPointer.constant(base)) |ptr| return .{ .packed_ptr = ptr };
-                if (base == .union_value) return (base.union_value.address orelse return error.TypeMismatch).parent();
-                if (base == .union_slot) return base.union_slot.parent();
+                if (base == .union_value) return (base.union_value.address orelse return error.TypeMismatch).parent(s);
+                if (base == .union_slot) return base.union_slot.parent(s);
                 if (p.tag(i) == .decl_ref and (base == .record or base == .scalar_ptr)) return base;
                 if (base == .sequence and base.sequence.array) return arrayAddress(base.sequence);
                 if (base == .literal_view and !base.literal_view.pointer) return base.literal_view.address();
@@ -16378,7 +16388,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
             .field => |address| address.value(),
             .scalar => |ptr| .{ .scalar_ptr = ptr },
             .lane => |ptr| .{ .lane_ptr = ptr },
-            .union_slot => |slot| slot.pointerValue(s),
+            .union_slot => |slot| slot.parent(s),
             .record, .tuple_slice, .vector, .address, .type_id => error.TypeMismatch,
         },
         .deref => blk: {
@@ -43581,7 +43591,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 const slot = if (obj == .union_slot) obj.union_slot else obj.union_value.address orelse return error.TypeMismatch;
                 try slot.checkBorrowAlignment(first.alignment);
                 const span = try sig.place(&frame.layout, 0);
-                frame.inputs[span.start] = try incompleteArgument(slot.parent(), first);
+                frame.inputs[span.start] = try incompleteArgument(try slot.parent(s), first);
                 frame.local.data = true;
             }
         } else if (obj == .packed_value or obj == .packed_words) {
@@ -44180,6 +44190,14 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                         .alignment = ptr.field_alignment,
                         .array_len = null,
                     } };
+                }
+                if (value == .incomplete_pointer) {
+                    const ptr = &value.incomplete_pointer;
+                    const slot = ptr.union_slot orelse return error.UnsupportedSignature;
+                    if (ptr.optional or ptr.base != null or slot.ty.reified()) return error.UnsupportedSignature;
+                    if (ptr.local) frame.local.data = true;
+                    ptr.local = false;
+                    break :blk try named.inlineLocal(index, value);
                 }
                 if (value == .packed_ptr) {
                     const ptr = value.packed_ptr;
@@ -44843,7 +44861,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 for (instance, 0..) |param, n| {
                     if (param != .inline_local or n < skip) continue;
                     const local = named.inline_locals[n].*;
-                    if (local == .packed_ptr and local.packed_ptr.ptr == expanded.emitted.value) {
+                    if ((local == .packed_ptr and local.packed_ptr.ptr == expanded.emitted.value) or (local == .incomplete_pointer and local.incomplete_pointer.ptr == expanded.emitted.value)) {
                         expanded.emitted.array_writer = args.operand(i, n, skip).ref;
                         break;
                     }
@@ -46899,7 +46917,7 @@ fn reflectionBinding(s: *Sema, target: Inst.Ref) !Local {
     }
     if (binding == .nominal_type and binding.nominal_type.file == s.file) {
         const ty = binding.nominal_type;
-        if (ty.pointer_mutable != null and isPacked(p, ty.index.toRef())) return binding;
+        if (ty.pointer_mutable != null and (isPacked(p, ty.index.toRef()) or p.data(ty.index).extended.opcode == .union_decl)) return binding;
         if (ty.pointer_mutable) |mutable| return .{ .pointer_info = .{
             .child = .{ .ref = ty.index.toRef() },
             .size = .one,
