@@ -104,6 +104,34 @@ test "optional imported record pointer keeps the selected local address" {
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "both arms break to the same label and evaluate their locals once" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var calls: u8 = 0;
+        \\fn mark(n: u8) u8 {
+        \\    calls += 1;
+        \\    return n + 2;
+        \\}
+        \\fn pick(first: bool, input: u8) u8 {
+        \\    const x = blk: {
+        \\        if (first) {
+        \\            break :blk switch (input) { 0, 1 => @as(u8, 3), else => 4 };
+        \\        } else {
+        \\            const n = mark(input);
+        \\            break :blk n + n;
+        \\        }
+        \\    };
+        \\    return x;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = pick(true, 1);
+        \\    const b = pick(false, 17);
+        \\    return a + b + calls;
+        \\}
+    , "start", 42);
+}
+
 test "a labeled arm assigns the array before yielding its address" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
