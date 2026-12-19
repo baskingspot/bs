@@ -5636,6 +5636,27 @@ test "generic digit conversion uses reflected widths and a conditional switch op
     , "start", 'a');
 }
 
+test "reified integer parameters preserve sign and low bits across call storage boundaries" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\noinline fn raw(comptime n: usize, x: @Int(.signed, n)) @Int(.unsigned, n) {
+        \\    return @as(@Int(.unsigned, n), @bitCast(x));
+        \\}
+        \\noinline fn signed(comptime n: usize, x: @Int(.unsigned, n)) @Int(.signed, n) {
+        \\    return @as(@Int(.signed, n), @bitCast(x));
+        \\}
+        \\export fn start() u8 {
+        \\    inline for (.{ 64, 65, 128, 129, 193 }) |n| {
+        \\        const half = 1 << (n - 1);
+        \\        if (raw(n, -half + 37) != half + 37) return 1;
+        \\        if (signed(n, half + 37) != -half + 37) return 2;
+        \\    }
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
 test "inline bitcast stores both words into an unaligned byte array" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

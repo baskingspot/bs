@@ -5740,9 +5740,10 @@ pub const Signature = struct {
         } else if (param.is_comptime) blk: {
             if (param.ty == .any_type) break :blk arg.value_arg.ty;
             break :blk try p.resolveType(param.ty, sig);
-        } else if (param.ty == .any_type) blk: {
-            if (arg.inferred == .integer and arg.inferred.integer.bits() > 128) break :blk sig.indirectInteger(index, arg.inferred.integer);
-            break :blk arg.inferred;
+        } else if (param.ty == .any_type or param.ty == .reify_int) blk: {
+            const ty: Scalar = if (param.ty == .any_type) arg.inferred else .{ .integer = try p.reifiedInt(param.ty, sig) };
+            if (ty == .integer and ty.integer.bits() > 128) break :blk sig.indirectInteger(index, ty.integer);
+            break :blk ty;
         } else blk: {
             if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .enum_decl)
                 break :blk try resolver.anonymousEnum(index, param.ty.enum_decl);
