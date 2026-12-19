@@ -3339,7 +3339,8 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
         const ordinal = scope.local;
         if (ordinal >= s.namespaces.items.len) return error.UnknownNamespace;
         const ns = s.namespaces.items[ordinal];
-        const index = try names.findMember(&p.zir, .checked, ns.decls, target.start.decl) orelse return error.UnknownFunction;
+        // checkLocal has already queued exports for this namespace.
+        const index = try names.findMember(&p.zir, .file, ns.decls, target.start.decl) orelse return error.UnknownFunction;
         if (namespace.method(&p.zir, index) == null) {
             const member = p.zir.getDeclaration(index);
             if (member.linkage == .@"extern") return bindExtern(s.file, member);
@@ -7476,9 +7477,15 @@ fn unprojectedScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth
             const target_query = p.tag(root) == .field_call and
                 (s.files.platformComparison(p, root, null) != null or try p.fileCpuQuery(root, walk.container) != null);
             const local = walk.local != null and walk.local == bound.owner and bound.file == s.file;
+            const calls = switch (p.tag(root)) {
+                .bit_and, .bit_or, .xor => for (bound.decl.value_body.?) |inst| {
+                    if (error_flow.isCall(p.tag(inst))) break true;
+                } else false,
+                else => error_flow.isCall(p.tag(root)) and !target_query,
+            };
             if ((local and p.lengthCall(init_value.operand, root, &bound.decl) != null) or
                 (p.tag(root) == .reify_int and walk.factory(bound.file) != null) or
-                (error_flow.isCall(p.tag(root)) and !target_query) or
+                calls or
                 (p.tag(root) == .block and p.tree.blockStatements(&buf, p.data(root).pl_node.src_node.toAbsolute(bound.decl.src_node)) != null) or
                 (p.tag(root) == .switch_block and p.zir.getSwitchBlock(root).prong_infos.len == 0))
             {
@@ -17453,11 +17460,38 @@ fn localCallee(s: *Sema, ref: Inst.Ref, depth: u32) !?Local {
     return s.localMemberValue(i, p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data);
 }
 
+fn callbackConstant(s: *Sema, arg: Inst.Ref, depth: u32) !?FunctionPointer {
+    const p = &s.file.program;
+    const found = try s.caller.lookup(try p.declName(arg));
+    if (found != .file) return null;
+    const decl = p.decls.values()[found.file];
+    if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
+    const root = (try p.result(decl.value_body.?)).toIndex() orelse return null;
+    if (p.tag(root) != .as_node) return null;
+    const cast = p.zir.extraData(Inst.As, p.data(root).pl_node.payload_index).data;
+    const op = cast.operand.toIndex() orelse return null;
+    if (p.tag(op) != .ptr_from_int) return null;
+    const sig = try p.callbackAlias(cast.dest_type) orelse return null;
+    try p.checkDecl(decl);
+    try s.reads.append(s.arena, .declSource(p, found.file));
+    try s.reads.append(s.arena, .declSource(p, p.decls.getIndex(try p.declName(cast.dest_type)).?));
+    return .{ .signature = sig, .ptr = try s.addressFromInt(op, sig.codeAlignmentBytes(), depth, false) };
+}
+
 fn callbackArgument(s: *Sema, arg: Inst.Ref, expected: *const Program.Signature, depth: u32) !ir.Ref {
     const p = &s.file.program;
     if (arg.toIndex()) |i| if (p.tag(i) == .ptr_from_int) return s.addressFromInt(i, expected.codeAlignmentBytes(), depth, false);
     if (PointerCast.read(p, arg)) |cast| {
         const source = try cast.operand(s, depth);
+        if (source == .function_pointer or source == .function) {
+            if (source == .function and !isAddress(p, cast.source.toIndex().?)) return error.TypeMismatch;
+            const fp = if (source == .function) try s.runtimeCallback(source.function) else source.function_pointer;
+            if (expected.codeAlignmentBytes() > fp.signature.codeAlignmentBytes()) {
+                if (!cast.flags.align_cast) return error.TypeMismatch;
+                try s.requireCastAlignment(fp.ptr, null, expected.codeAlignmentBytes());
+            }
+            return fp.ptr;
+        }
         const ptr: FieldAddress = switch (source) {
             .pointer => |ptr| if (ptr.ty == byte) try .fromLocal(source) else return error.UnsupportedExpression,
             .sequence => |seq| if (seq.array_ptr) .{
@@ -17482,6 +17516,7 @@ fn callbackArgument(s: *Sema, arg: Inst.Ref, expected: *const Program.Signature,
     const local = if (cast) |source| try s.infer(source, depth + 1, null) else try s.localCallee(arg, depth) orelse blk: {
         const i = arg.toIndex() orelse return error.TypeMismatch;
         const tag = s.file.program.tag(i);
+        if (tag == .decl_val) if (try s.callbackConstant(arg, depth)) |fp| break :blk Local{ .function_pointer = fp };
         if (tag == .as_node) break :blk try s.infer(arg, depth + 1, null);
         if (tag == .ref) if (try s.functionAddress(arg)) |value| break :blk Local{ .function = value };
         if (try s.functionBinding(arg, expected)) |binding| return s.dataAddress(binding);
@@ -17548,7 +17583,7 @@ fn bindFunctionAddress(s: *Sema, target: names.Path, scope: CallScope, use: Func
     if (use == .check) {
         const params = try s.callbackParams(use.check);
         if (use.check.codeAlignmentBytes() > info.signature.codeAlignmentBytes()) return error.TypeMismatch;
-        if (bound.decl.linkage != .normal or named.unsupportedCallback()) return error.TypeMismatch;
+        if (named.unsupportedCallback()) return error.TypeMismatch;
         if (!try params.matches(s, .{ .signature = &info.signature, .enums = named.enums, .result_enum = named.result, .unions = named.unions, .records = named.records }, false)) return error.TypeMismatch;
     }
     return .{
@@ -18131,7 +18166,13 @@ fn functionAddress(s: *Sema, rhs: Inst.Ref) !?Callback {
         },
         else => return null,
     };
-    const decl = p.decls.get(try p.declName(ref)) orelse return null;
+    const name = try p.declName(ref);
+    const found = try s.caller.lookup(name);
+    if (found == .sibling) {
+        if (namespace.method(&p.zir, found.sibling) == null) return null;
+        return .{ .returned = try s.fileCallback(try s.bindMethod(s.file, s.caller.enclosing.?, found.sibling)) };
+    }
+    const decl = p.decls.get(name) orelse return null;
     if (p.tree.nodeTag(decl.src_node) != .fn_decl) return null;
     return .{ .returned = try s.functionArgument(ref, 0) };
 }
@@ -20654,6 +20695,7 @@ const RecordUse = enum { value, pointer, identity };
 fn pointee(s: *Sema, record: *const Program.Record, field: @FieldType(Program.Record.FieldType, "record_pointer"), use: RecordUse) !Program.Element {
     if (field.local_child) |child| {
         if (!std.mem.eql(u8, record.file, s.file.program.file_path)) return error.UnsupportedSignature;
+        if (s.file.program.data(child).extended.opcode == .opaque_decl) return .{ .incomplete = &s.file.program.zir.instructions.items(.data)[@backingInt(child)] };
         return .{ .record = try s.bodyRecord(child) orelse return error.UnsupportedSignature };
     }
     const path = field.target orelse return .{ .record = record };
@@ -23895,6 +23937,11 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
                 .{ .incomplete = (try s.localUnionDecl(child)).identity() }
             else
                 try s.pointee(record, field, .value);
+            if (elem.isOpaque()) {
+                const v = try s.opaqueValue(.{ .child = elem, .passing = .forSingle(field.writable, false), .nested = false }, operand, depth);
+                local = v.incomplete_pointer.local;
+                break :blk v.incomplete_pointer.ptr;
+            }
             const addr = try s.recordAddress(operand, elem, field.writable, false, field.alignment, depth);
             local = addr.local;
             break :blk addr.ptr;

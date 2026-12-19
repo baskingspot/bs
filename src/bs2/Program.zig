@@ -476,8 +476,19 @@ fn vectorField(p: *const Program, ref: Inst.Ref) !?Record.FieldType {
     return .{ .vector = v };
 }
 
+fn siblingOpaque(p: *const Program, container: Inst.Index, ref: Inst.Ref) !?Inst.Index {
+    if (p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
+    const index = try names.findMember(&p.zir, .local, p.zir.typeDecls(container), try p.declName(ref)) orelse return null;
+    const decl = p.zir.getDeclaration(index);
+    const child = namespace.container(&p.zir, decl) orelse return null;
+    if (p.data(child).extended.opcode != .opaque_decl) return null;
+    try p.checkDecl(decl);
+    return child;
+}
+
 pub fn namedPointerField(p: *const Program, arena: Allocator, container: Inst.Index, ptr: pointer.Type) !Record.FieldType {
     if (ptr.passing != .read_only and ptr.passing != .writable) return error.UnsupportedSignature;
+    if (try p.siblingOpaque(container, ptr.elem)) |child| return .{ .record_pointer = .{ .target = null, .local_child = child, .writable = ptr.passing == .writable } };
     var fields: [names.max_fields][]const u8 = undefined;
     var path = try names.read(&p.zir, ptr.elem, null, &fields);
     if (path.start == .decl) {
@@ -7137,6 +7148,7 @@ fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?I
     }
     if (ref == .void_type) return .plain_void;
     if (try pointer.decode(&p.zir, ref)) |ptr| {
+        if (ptr.passing.isSingle()) return .{ .single = .scalar(try singleChild(ptr.elem, ptr.passing), ptr.passing) };
         if (!ptr.passing.isSlice()) return error.UnsupportedSignature;
         return .fromSlice(try pointer.Info.fromPassing(try intType(ptr.elem), ptr.passing, null));
     }
@@ -7176,6 +7188,16 @@ fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?I
 // that can change while this file's ZIR survives.
 pub fn callbackType(p: *const Program, key: Inst.Index, body: ?[]const Inst.Index) !?*const Signature {
     return p.resolveCallback(key, body, null, p.local_records.arena, null);
+}
+
+pub fn callbackAlias(p: *const Program, ref: Inst.Ref) !?*const Signature {
+    const i = ref.toIndex() orelse return null;
+    if (p.tag(i) != .decl_val) return null;
+    const decl = p.decls.get(try p.declName(ref)) orelse return null;
+    if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
+    const sig = try p.callbackType(i, decl.value_body) orelse return null;
+    try p.checkDecl(decl);
+    return sig;
 }
 
 pub fn resolveCallback(p: *const Program, key: Inst.Index, body: ?[]const Inst.Index, resolver: anytype, arena: Allocator, owner: ?Inst.Index) !?*const Signature {
@@ -7247,6 +7269,11 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
         const ptr = try pointer.decode(&p.zir, ref);
         sig.passing[i] = if (ptr) |ty| ty.passing else .value;
         const operand = if (ptr) |ty| ty.elem else ref;
+        if (owner) |container| if (sig.passing[i].isSingle()) if (try p.siblingOpaque(container, operand)) |child| {
+            sig.setElement(i, .{ .incomplete = &p.zir.instructions.items(.data)[@backingInt(child)] });
+            _ = try sig.place(&layout, i);
+            continue;
+        };
         const is_named = if (operand.toIndex()) |index| switch (p.tag(index)) {
             .decl_val, .field_ptr_load, .import, .call, .field_call => true,
             else => false,
@@ -7412,7 +7439,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             _ = try sig.place(&layout, index);
             continue;
         };
-        if (decl.linkage == .normal) if (try p.callbackType(param, param_body)) |callback| {
+        if (decl.linkage == .normal) if (try p.callbackType(param, param_body) orelse if (context == null and param_body.len == 2) try p.callbackAlias(ref) else null) |callback| {
             sig.callbacks.set(index);
             sig.aggregate_info[index] = .{ .callback = callback };
             sig.passing[index] = .value;

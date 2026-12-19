@@ -148,6 +148,69 @@ test "a local extern prototype and a named function pointer call the same export
     try testing.expectError(error.MissingSymbol, s.compile(body, "start"));
 }
 
+test "implicit pointers to local exports and externs require the C convention" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\export fn start() u8 {
+        \\    const A = struct { export fn bump(x: u8) u8 { return x + 5; } };
+        \\    const B = struct { extern fn bump(u8) u8; };
+        \\    var f: *const fn (u8)
+    ;
+    const tail =
+        \\ u8 = A.bump;
+        \\    _ = &f;
+        \\    var g: *const fn (u8) callconv(.c) u8 = B.bump;
+        \\    _ = &g;
+        \\    return f(2) + g(9);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " callconv(.c)" ++ tail, "start", 21);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ tail, "start"));
+}
+
+test "callback address constants observe edits to the masked address" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const P = *const fn (*anyopaque) callconv(.c) void;
+        \\const address = bits() & ~@as(usize, 15);
+        \\const callback = @as(P, @ptrFromInt(address));
+        \\fn read(p: P) usize { return @intFromPtr(p); }
+        \\export fn start() usize { return read(callback); }
+    ;
+    try tests.checkSource(&s, body ++ "fn bits() usize { return 87; }", "start", 80);
+    try tests.checkSource(&s, body ++ "fn bits() usize { return 179; }", "start", 176);
+}
+
+test "an explicitly cast callback still checks the nominal opaque argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\export fn start() u8 {
+        \\    const C = struct {
+        \\        const Arg = opaque {};
+        \\        const Other = opaque {};
+        \\        ptr: *Arg,
+        \\        apply: *const fn (*
+    ;
+    const tail =
+        \\) void,
+        \\    };
+        \\    const S = struct {
+        \\        x: u8,
+        \\        fn bump(self: *@This()) void { self.x += 7; }
+        \\    };
+        \\    var value = S{ .x = 9 };
+        \\    var c = C{ .ptr = @ptrCast(&value), .apply = @ptrCast(&S.bump) };
+        \\    c.apply(c.ptr);
+        \\    return value.x;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "Arg" ++ tail, "start", 16);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
+}
+
 test "bare C function parameters accept local extern declarations and dereferenced symbols" {
     var s = Session.init(gpa);
     defer s.deinit();
