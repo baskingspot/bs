@@ -1649,11 +1649,14 @@ const Local = union(enum) {
         } };
     }
 
-    fn borrowedParameter(ty: Program.Parameter, param: Inst.Index, ptr: ir.Ref, result: Program.Result) Local {
+    fn borrowedParameter(ty: Program.Parameter, param: Inst.Index, ptr: ir.Ref, sig: *const Program.Signature, index: usize) Local {
         var value = borrowed(ty, param, ptr);
+        const result = sig.result;
         // A pointer result takes the lifetime of its inputs at the call site.
         if (value == .incomplete_pointer) value.incomplete_pointer.alignment = ty.alignment;
         if (value == .pointer and result.borrowsScalar()) value.pointer.local_storage = false;
+        if (value == .pointer and sig.instance.len != 0 and sig.instance[index] == .inferred_single and sig.instance[index].inferred_single.external)
+            value.pointer.local_storage = false;
         if (value == .scalar_ptr and result.borrowsScalar()) value.scalar_ptr.local_storage = false;
         return value;
     }
@@ -5829,7 +5832,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         else if (named.records[index]) |ty_info|
             ty_info.parameter(ty.passing, try s.parameter(slot, if (ty.passing.isSingle()) .qword else Program.storageWidth(ty_info.carrier())))
         else if (ty.passing.isSingle() or ty.passing.isMany() or ty.passing == .many_string)
-            .borrowedParameter(ty, param, try s.parameter(slot, .qword), info.signature.result)
+            .borrowedParameter(ty, param, try s.parameter(slot, .qword), &info.signature, index)
         else if (ty.passing.isSlice() or ty.passing.isArray())
             .sequenceParameter(ty, param, try s.parameter(slot, .qword), if (span.len == 2) try s.parameter(slot + 1, .qword) else undefined, info.signature.sharedTable(index))
         else switch (ty.elem) {
@@ -16072,7 +16075,7 @@ const NamedParams = struct {
             },
             .inferred_pointer => |ptr| .{ .type_value = .{ .pointer = ptr } },
             .inferred_array => |a| .{ .type_value = if (a.mode == .value) .{ .array = .{ .ty = a.ty, .sentinel = a.sentinel } } else .{ .array_pointer = a } },
-            .inferred_single => |ptr| .{ .type_value = ptr.typeValue() },
+            .inferred_single => |ptr| .{ .type_value = ptr.ty.typeValue() },
             .inferred => |scalar| .{ .type_value = try scalarTypeValue(scalar) },
             .inferred_extended => |ref| .{ .type_value = .{ .ref = ref } },
             .inferred_vector => |v| .{ .type_value = .{ .vector = v } },
@@ -58754,7 +58757,7 @@ const ArgumentBinding = struct {
             break :blk try named.inlineLocal(index, .{ .sequence = seq });
         } else if (param.is_comptime and param.ty == .pointer and param.ty.pointer.child == .ref and param.ty.pointer.child.ref == .type_type) blk: {
             const ptr = param.ty.pointer;
-            if (param.optional or ptr.writable or ptr.alignment != null or ptr.many_sentinel != null) return error.UnsupportedSignature;
+            if (param.optional or ptr.writable or ptr.aligned != null or ptr.many_sentinel != null) return error.UnsupportedSignature;
             var cell = (try s.infer(arg, depth + 1, null)).typeCell() orelse return error.TypeMismatch;
             cell.writable = false;
             break :blk try named.inlineLocal(index, .{ .comptime_address = .{ .type_cell = cell } });
@@ -59261,7 +59264,12 @@ const ArgumentBinding = struct {
             const ptr = value.pointer;
             if (ptr.record_writer != null) return error.UnsupportedSignature;
             op.inferred = .{ .single = ptr };
-            return .{ .inferred_single = .{
+            // A void consumer can lend external storage to a callback. Keep
+            // a distinct instance for stack inputs. A pointer-returning
+            // caller delegates its own input lifetimes to its caller.
+            const external = !ptr.local_storage and g.result == .ref and g.result.ref == .void_type and
+                s.body_result != null and !s.body_result.?.borrowsScalar();
+            return .{ .inferred_single = .{ .external = external, .ty = .{
                 .child = ptr.element(),
                 .writable = ptr.writable,
                 .inner_const = false,
@@ -59269,7 +59277,7 @@ const ArgumentBinding = struct {
                 .allow_zero = ptr.allow_zero,
                 .alignment = ptr.field_alignment,
                 .array_len = null,
-            } };
+            } } };
         }
         if (value == .incomplete_pointer) {
             const ptr = &value.incomplete_pointer;
@@ -59277,7 +59285,7 @@ const ArgumentBinding = struct {
                 op.inferred = .{ .erased = .{ .ptr = ptr.ptr, .base = ptr.base, .local = ptr.local } };
                 var one = Program.Result.Single.init(.{ .incomplete = null }, .forSingle(ptr.writable, false));
                 one.alignment = ptr.alignment;
-                return .{ .inferred_single = one };
+                return .{ .inferred_single = .{ .ty = one } };
             }
             const slot = ptr.union_slot orelse return error.UnsupportedSignature;
             if (ptr.optional or ptr.base != null or slot.ty.reified()) return error.UnsupportedSignature;
@@ -59711,7 +59719,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             }
             if (param.ty == .pointer and param.ty.pointer.child == .parameter and sig.comptimeInt(.{ .parameter = param.ty.pointer.child.parameter })) {
                 const ptr = param.ty.pointer;
-                if (param.optional or ptr.alignment != null or ptr.many_sentinel != null or op.value != null) return error.UnsupportedSignature;
+                if (param.optional or ptr.aligned != null or ptr.many_sentinel != null or op.value != null) return error.UnsupportedSignature;
                 const elem = s.elementTarget(arg) orelse return error.TypeMismatch;
                 const array = try InlineArray.numberSlice(s, elem.lhs, depth, ptr.writable);
                 const idx = try s.tupleIndex(elem.rhs, depth, array.comptime_array.len());
@@ -61012,7 +61020,7 @@ fn bindExpanded(child: *Sema, decl: Files.Decl, params: []const Inst.Index, sig:
             .enumParameter(e, ty, inputs[slot])
         else if (named.records[index]) |record|
             record.parameter(ty.passing, inputs[slot])
-        else if (ty.passing == .value) .typed(ty.elem.scalar, inputs[slot]) else .borrowedParameter(ty, param, inputs[slot], sig.result);
+        else if (ty.passing == .value) .typed(ty.elem.scalar, inputs[slot]) else .borrowedParameter(ty, param, inputs[slot], sig, index);
         try child.locals.put(child.arena, param.toRef(), local);
     }
     try child.borrowParameters(params);

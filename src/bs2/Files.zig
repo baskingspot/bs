@@ -388,7 +388,10 @@ pub const Decl = struct {
             .inferred_array => |array| try writeArray(&name.writer, array),
             .inferred_record, .record_pointer_type => |r| try name.writer.print("{s}R{s}{s}:{d}:{s}", .{ if (arg == .record_pointer_type) "T" else "", if (r.optional) "?" else "", @tagName(r.passing), r.ty.symbol.len, r.ty.symbol }),
             .inferred_pointer => |ptr| try writeType(&name.writer, .{ .pointer = ptr }),
-            .inferred_single => |ptr| try writeType(&name.writer, ptr.typeValue()),
+            .inferred_single => |ptr| {
+                if (ptr.external) try name.writer.writeByte('X');
+                try writeType(&name.writer, ptr.ty.typeValue());
+            },
             .inferred_packed_pointer => |ptr| try name.writer.print("B{d}:{d}:{d}:{d}:{d};", .{ @backingInt(ptr.carrier), @intFromBool(ptr.in_host), ptr.offset, @backingInt(ptr.child), if (ptr.alignment) |a| a.toByteUnits() else 0 }),
         };
         d.symbol = try name.toOwnedSlice();

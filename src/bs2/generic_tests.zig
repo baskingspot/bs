@@ -8,6 +8,68 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "fallible generic single pointers preserve errors and borrows" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const E = error{Full};
+        \\fn get(comptime T: type, p: *T, fail: bool) E!*T {
+        \\    if (fail) return error.Full;
+        \\    return p;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++
+        \\fn run(p: *u8) !u8 {
+        \\    const q = try get(u8, p, false);
+        \\    q.* = 42;
+        \\    _ = get(u8, p, true) catch |err| {
+        \\        if (err == error.Full) return p.*;
+        \\        return 1;
+        \\    };
+        \\    return 2;
+        \\}
+        \\export fn start() u8 { var x: u8 = 0; return run(&x) catch 3; }
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++
+        \\fn leak() E!*u8 { var x: u8 = 0; return get(u8, &x, false); }
+        \\export fn start() u8 { return (leak() catch return 1).*; }
+    , "start"));
+    try tests.checkSource(&s, head ++
+        \\fn borrow(comptime T: type, p: *T) !*const T { return try get(T, p, false); }
+        \\export fn start() u16 { var x: u16 = 513; return (borrow(u16, &x) catch return 1).*; }
+    , "start", 513);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn overstate(comptime T: type, p: *T) error{Bad}!*align(8) T { return p; }
+        \\export fn start() u8 { var x: u8 = 0; return (overstate(u8, &x) catch return 1).*; }
+    , "start"));
+}
+
+test "fallible generic single pointers keep their lifetime through anytype and byte views" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\var x: u8 = 40;
+        \\fn get(comptime T: type) error{Full}!*align(@alignOf(T)) T { return &x; }
+        \\const Pool = struct {
+        \\    ctx: *anyopaque,
+        \\    release: *const fn (*anyopaque, []u8) void,
+        \\    inline fn free(self: Pool, buf: []u8) void { self.release(self.ctx, buf); }
+        \\    fn destroy(self: Pool, ptr: anytype) void {
+        \\        const T = @typeInfo(@TypeOf(ptr)).pointer.child;
+        \\        const bytes = @as([*]u8, @ptrCast(@constCast(ptr)));
+        \\        self.free(bytes[0..@sizeOf(T)]);
+        \\    }
+        \\};
+        \\fn release(_: *anyopaque, buf: []u8) void { buf[0] += 2; }
+        \\export fn start() u8 {
+        \\    const pool = Pool{ .ctx = &x, .release = release };
+        \\    const p = get(u8) catch return 1;
+        \\    pool.destroy(p);
+    ;
+    try tests.checkSource(&s, head ++ "return x; }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var y: u8 = 1; pool.destroy(&y); return y; }", "start"));
+}
+
 test "a local method retains its inline caller's type and value after lowering" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

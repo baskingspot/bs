@@ -4867,7 +4867,7 @@ pub const Argument = union(enum) {
     record_pointer_type: InferredRecord,
     inferred_array: ArrayInfo,
     inferred_pointer: pointer.Info,
-    inferred_single: Result.Single,
+    inferred_single: struct { ty: Result.Single, external: bool = false },
     inferred_packed_pointer: PackedPointer,
 
     pub const TuplePointer = struct { offset: u32, record: *const Record, writable: bool };
@@ -7105,7 +7105,7 @@ pub const Signature = struct {
         }
         if (arg == .inferred_single) {
             if (param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
-            return sig.singleParameter(index, arg.inferred_single);
+            return sig.singleParameter(index, arg.inferred_single.ty);
         }
         if (arg == .inferred_packed_pointer) {
             if (param.ty != .any_type or param.is_comptime) return error.UnsupportedSignature;
@@ -7237,11 +7237,10 @@ pub const Signature = struct {
             const ptr = param.ty.pointer;
             if (param.is_comptime or arg != .fixed) return error.UnsupportedSignature;
             sig.passing[index] = if (ptr.many) .forMany(!ptr.writable, ptr.many_sentinel != null) else .forSingle(ptr.writable, false);
-            if (ptr.alignment) |a| sig.alignments[index] = blk: {
+            if (ptr.aligned) |inst| sig.alignments[index] = blk: {
+                const a = (try pointer.aligned(&p.zir, p.data(inst).ptr_type)).alignment;
                 if (@TypeOf(resolver) != @TypeOf(null) and index != 0 and a.toIndex() != null and p.tag(a.toIndex().?) == .field_call) {
-                    const info = p.zir.extraData(Inst.Param, p.data(param.inst).pl_tok.payload_index);
-                    const body = p.zir.bodySlice(info.end, info.data.type.body_len);
-                    break :blk try resolver.resultAlignment(decl, body[body.len - 2], sig.instance[0..index]);
+                    break :blk try resolver.resultAlignment(decl, inst, sig.instance[0..index]);
                 }
                 break :blk try p.signatureAlignment(a, resolver);
             };
@@ -7334,7 +7333,7 @@ pub const Signature = struct {
                 const i = param.ty.type_of;
                 const source = sig.instance[i];
                 if (source == .inferred_pointer and !param.optional) return sig.pointerParameter(index, source.inferred_pointer);
-                if (source == .inferred_single and !param.optional) return sig.singleParameter(index, source.inferred_single);
+                if (source == .inferred_single and !param.optional) return sig.singleParameter(index, source.inferred_single.ty);
                 if (source == .inferred_vector) break :blk try sig.vectorParameter(index, i, source.inferred_vector);
                 if ((source == .fixed or source == .inferred_record) and sig.passing[i] == .value and !sig.callbacks.isSet(i) and !sig.named_params.isSet(i)) {
                     const elem = sig.parameter(i).elem;
@@ -7513,22 +7512,10 @@ pub const Signature = struct {
     pub fn specializeResult(sig: *Signature, p: *const Program, decl: Decl, spec: generic.Signature, resolver: anytype, context: ?Context) !void {
         if (spec.wrapper == .optional and spec.result == .pointer and spec.result.pointer.child == .capture) {
             const ptr = spec.result.pointer;
-            if (!ptr.writable or ptr.many or ptr.alignment != null) return error.UnsupportedSignature;
+            if (!ptr.writable or ptr.many or ptr.aligned != null) return error.UnsupportedSignature;
             const arg = try (context orelse return error.UnsupportedSignature).factory.capture(p, ptr.child.capture);
             if (arg != .type_arg or arg.type_arg != .pointer) return error.UnsupportedSignature;
             sig.result = .optionalDescriptor(try .fromInfo(arg.type_arg.pointer));
-            return;
-        }
-        if (spec.result == .pointer and spec.result.pointer.child == .parameter) {
-            const ptr = spec.result.pointer;
-            if (spec.wrapper != .plain or ptr.many or ptr.alignment != null) return error.UnsupportedSignature;
-            const arg = sig.instance[ptr.child.parameter];
-            const elem: Element = switch (arg) {
-                .record_type => |ty| .{ .record = ty.record },
-                .type_arg => |ty| .{ .scalar = .{ .integer = try ty.integer() } },
-                else => return error.UnsupportedSignature,
-            };
-            sig.result = .{ .single = .init(elem, .forSingle(ptr.writable, false)) };
             return;
         }
         if (spec.wrapper != .fallible and spec.result == .callback) {
@@ -7551,6 +7538,22 @@ pub const Signature = struct {
             if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
             break :blk try resolver.parameterSet(slot, sig.instance[slot]);
         } else try p.errorSet(spec.error_set, resolver);
+        if (spec.result == .pointer and spec.result.pointer.child == .parameter) {
+            const ptr = spec.result.pointer;
+            if (ptr.many or spec.wrapper == .optional) return error.UnsupportedSignature;
+            const elem: Element = switch (sig.instance[ptr.child.parameter]) {
+                .record_type => |ty| .{ .record = ty.record },
+                .type_arg => |ty| .{ .scalar = .{ .integer = try ty.integer() } },
+                else => return error.UnsupportedSignature,
+            };
+            var single = Result.Single.init(elem, .forSingle(ptr.writable, false));
+            if (ptr.aligned) |inst| {
+                if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
+                single.alignment = try resolver.resultAlignment(decl, inst, sig.instance);
+            }
+            sig.result = if (spec.wrapper == .fallible) .{ .error_single = .{ .payload = single, .errors = set } } else .{ .single = single };
+            return;
+        }
         if (spec.result == .parameter and sig.instance[spec.result.parameter] == .record_type) {
             const record = sig.instance[spec.result.parameter].record_type.record;
             sig.result = switch (spec.wrapper) {

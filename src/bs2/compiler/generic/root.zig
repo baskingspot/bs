@@ -28,7 +28,7 @@ pub const Type = union(enum) {
     pointer: struct {
         child: union(enum) { parameter: usize, type_of: usize, named: Inst.Index, capture: u16, ref: Inst.Ref },
         writable: bool,
-        alignment: ?Inst.Ref = null,
+        aligned: ?Inst.Index = null,
         many_sentinel: ?Sentinel = null,
         many: bool = false,
     },
@@ -446,7 +446,8 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
     };
     if (result == .pointer) {
         const child = result.pointer.child;
-        if (result.pointer.many or result.pointer.alignment != null or (child != .parameter and result.pointer.writable) or info.inferred_error_set) return error.UnsupportedSignature;
+        if (result.pointer.many or (result.pointer.aligned != null and !info.inferred_error_set)) return error.UnsupportedSignature;
+        if (child != .parameter and (result.pointer.writable or info.inferred_error_set)) return error.UnsupportedSignature;
         if (child != .parameter and child != .type_of and !(child == .ref and child.ref == .slice_const_u8_type)) return error.UnsupportedSignature;
     }
     return .{
@@ -469,7 +470,7 @@ fn fallibleResult(zir: Zir, payload: []const Inst.Index, result_ref: Inst.Ref, s
     if (body.len >= 2 and body[body.len - 1].toRef() == ref) {
         const last = body[body.len - 1];
         const inst = zir.instructions.get(@backingInt(last));
-        if (inst.tag == .ptr_type and inst.data.ptr_type.flags.has_align) {
+        if (inst.tag == .ptr_type and inst.data.ptr_type.flags.has_align and inst.data.ptr_type.size != .one) {
             const ptr = inst.data.ptr_type;
             var flags = ptr.flags;
             flags.has_align = false;
@@ -899,9 +900,10 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
             if (ptr.size == .one or ptr.size == .many) {
                 if (ptr.size == .one and elem == .slice_const_u8_type) return .{ .pointer = .{ .child = .{ .ref = elem }, .writable = ptr.flags.is_mutable } };
                 const child = try direct(elem, params);
-                if (child == .ref) return .{ .pointer = .{ .child = .{ .ref = elem }, .writable = ptr.flags.is_mutable, .alignment = alignment, .many = ptr.size == .many } };
+                const aligned = if (alignment != null) last else null;
+                if (child == .ref) return .{ .pointer = .{ .child = .{ .ref = elem }, .writable = ptr.flags.is_mutable, .aligned = aligned, .many = ptr.size == .many } };
                 if (child != .parameter) return error.UnsupportedSignature;
-                return .{ .pointer = .{ .child = .{ .parameter = child.parameter }, .writable = ptr.flags.is_mutable, .alignment = alignment, .many = ptr.size == .many } };
+                return .{ .pointer = .{ .child = .{ .parameter = child.parameter }, .writable = ptr.flags.is_mutable, .aligned = aligned, .many = ptr.size == .many } };
             }
             if (ptr.size != .slice) return error.UnsupportedSignature;
             const parameter = try Slice.childParameter(try direct(elem, params));
