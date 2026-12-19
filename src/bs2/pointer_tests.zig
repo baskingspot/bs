@@ -6101,6 +6101,39 @@ test "generic field borrows distinguish a packed union from a zero-offset host" 
     , "probe", 42);
 }
 
+test "packed pointer casts retain the host address and the declared alignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\export fn start() u8 {
+        \\    const P = packed struct { a: u7, b: u9, c: u24 };
+        \\    var buf: [9]u8 align(16) = .{ 0xb5, 0x96, 0xde, 0xbc, 0x9a, 0, 0, 0, 0 };
+    ;
+    const body =
+        \\    const b: *align(16:7:8) u9 = &p.b;
+        \\    if (b.* != 301 or @intFromPtr(p) != @intFromPtr(b)) return 1;
+        \\    var weak: *align(1) P = p;
+        \\    weak.b = 413;
+        \\    if (@typeInfo(@TypeOf(p)).pointer.attrs.@"align" != 16) return 2;
+        \\    if (@typeInfo(@TypeOf(&weak.b)).pointer.attrs.@"align" != 1) return 3;
+        \\    if (p.a != 53 or p.c != 0x9abcde or b.* != 413) return 4;
+        \\    return buf[1];
+        \\}
+    ;
+    const init = "var p: *align(16) P = @alignCast(@as(*align(1) P, @ptrCast(&buf[";
+    try tests.checkSource(&s, head ++ init ++ "0])));" ++ body, "start", 206);
+    try tests.checkSource(&s, head ++ init ++ "1])));" ++ body, "start", error.ReachedUnreachable);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ init ++ "2])));" ++ body, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "var p: *align(16) P = @as(*align(1) P, @ptrCast(&buf[0]));" ++ body, "start"));
+    try tests.checkSource(&s, head ++
+        \\    var p: *align(1) P = @ptrCast(&buf[1]);
+        \\    const b: *align(1:7:8) u9 = &p.b;
+        \\    b.* = 399;
+        \\    return buf[2];
+        \\}
+    , "start", 199);
+}
+
 test "packed field borrows check the host alignment, offset and size" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

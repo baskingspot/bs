@@ -246,6 +246,7 @@ const Pointer = struct {
     local_storage: bool,
     record_writer: ?Inst.Ref = null,
     field_alignment: ?std.mem.Alignment = null,
+    remaining_bytes: u32 = 0,
 
     fn element(self: Pointer) Program.Element {
         return .{ .scalar = .{ .integer = self.ty } };
@@ -262,6 +263,7 @@ const Pointer = struct {
         self.writable = ty.passing.writableSingle();
         self.is_volatile = ty.passing.isVolatile();
         self.local_storage = self.local_storage or other.local_storage;
+        self.remaining_bytes = @min(self.remaining_bytes, other.remaining_bytes);
     }
 
     fn coerceTo(self: Pointer, dest: Program.Result.Single) !Pointer {
@@ -18546,6 +18548,15 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
         }
         return null;
     }
+    if (try s.packedAddressType(operand)) |view| {
+        const slot = try s.newCursor(.{ .incomplete = null }, if (view.writable) .writable else .read_only, false);
+        const saved = try s.arena.create(PackedPointer.View);
+        saved.* = view;
+        slot.packed_view = saved;
+        try s.storePointer(slot, store.rhs, 0);
+        try s.locals.put(s.arena, store.lhs, .{ .cursor = slot });
+        return null;
+    }
     if (operand.toIndex()) |i| if (p.tag(i) == .ptr_type and p.data(i).ptr_type.flags.has_align) {
         if (try p.callbackType(i, null)) |sig| {
             try s.bindFunctionSlot(store.lhs, .{ .signature = sig, .ptr = try s.callbackArgument(store.rhs, sig, 0) });
@@ -18581,13 +18592,7 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
             };
         }
     }
-    const cursor = if (try s.packedAddressType(operand)) |view| blk: {
-        const slot = try s.newCursor(.{ .incomplete = null }, if (view.writable) .writable else .read_only, false);
-        const saved = try s.arena.create(PackedPointer.View);
-        saved.* = view;
-        slot.packed_view = saved;
-        break :blk slot;
-    } else if (try s.addressType(operand)) |address| blk: {
+    const cursor = if (try s.addressType(operand)) |address| blk: {
         const slot = try s.newCursor(address.elem, if (address.writable) .writable else .read_only, false);
         slot.field_alignment = address.alignment;
         slot.union_type = address.union_type;
@@ -18690,10 +18695,16 @@ fn storePointer(s: *Sema, cursor: *Cursor, rhs: Inst.Ref, depth: u32) !void {
         return s.storeCursorAddress(cursor, value.ptr, value.local_storage);
     }
     if (cursor.packed_view) |view| {
-        const value = try s.infer(rhs, depth + 1, null);
+        if (PointerCast.read(&s.file.program, rhs)) |cast| {
+            const q: LayoutQuery = .{ .sema = s, .file = s.file };
+            const ptr = try cast.packedAddress(q, view.*, try cast.operand(s, depth));
+            return s.storeCursorAddress(cursor, ptr, true);
+        }
+        const aligned = PointerCast.alignOperand(&s.file.program, rhs);
+        const value = try s.infer(aligned orelse rhs, depth + 1, null);
         if (value != .packed_ptr) return error.TypeMismatch;
         const ptr = value.packed_ptr;
-        try view.check(s, ptr, false);
+        try view.check(s, ptr, aligned != null);
         // A cursor can change hosts across branches. Once the initialization
         // mask is lost, a recovered parent can expose any bit of the host.
         if (ptr.initialization) |state| if (!state.contains(0, ptr.carrier.bits())) return error.Uninitialized;
@@ -19508,19 +19519,12 @@ fn underaligned(elem: Program.Element, alignment: ?std.mem.Alignment) bool {
 // between the cast and the field access must be visible to the load.
 const CastRecord = struct {
     ptr: ir.Ref,
-    child: union(enum) { record: *const Program.Record, bits: PackedType, overlay: *const UnionType },
+    child: union(enum) { record: *const Program.Record, overlay: *const UnionType },
 
     fn load(view: CastRecord, s: *Sema) !Local {
         switch (view.child) {
             .record => return error.UnsupportedExpression,
             .overlay => |ty| return s.unionCopy(try s.unionSlot(ty, view.ptr)),
-            .bits => |ty| {
-                // Packed field offsets count from the low bit of the native
-                // integer, not from the first byte of the allocation.
-                const raw = try s.add(.{ .width = Program.storageWidth(ty.carrier), .kind = .{ .load = .{ .ptr = view.ptr, .offset = 0 } } });
-                const bits = try s.restorePadding(ty.carrier, raw, .low);
-                return .{ .packed_value = .{ .ty = ty, .ref = bits } };
-            },
         }
     }
 
@@ -19531,7 +19535,6 @@ const CastRecord = struct {
                 if (field.ty != .scalar) return error.UnsupportedExpression;
                 return s.recordField(.{ .ty = ty, .ptr = view.ptr }, field, .none, .none);
             },
-            .bits => return s.packedMember(try view.load(s), name),
             .overlay => |ty| return s.loadVariant(.{ .union_slot = try s.unionSlot(ty, view.ptr) }, name),
         }
     }
@@ -19565,9 +19568,10 @@ const PointerCast = struct {
         const inst = try q.containerInst(i) orelse return null;
         const is_union = p.data(inst).extended.opcode == .union_decl;
         if (!is_union and p.data(inst).extended.opcode != .struct_decl) return null;
-        if (one.is_volatile or cast.flags.const_cast or cast.flags.align_cast) return error.UnsupportedExpression;
+        if (one.is_volatile or cast.flags.const_cast) return error.UnsupportedExpression;
         var view: CastRecord = undefined;
         const kind = if (is_union) p.zir.getUnionDecl(inst).kind.layout() else p.zir.getStructDecl(inst).layout;
+        if (kind != .@"packed" and cast.flags.align_cast) return error.UnsupportedExpression;
         if (kind == .auto and (is_union or (source != .slice_ptr and source != .record))) return null;
         const layout = switch (kind) {
             .auto, .@"extern" => blk: {
@@ -19580,11 +19584,11 @@ const PointerCast = struct {
                 view.child = .{ .record = ty };
                 break :blk (try q.recordLayout(ty)).layout;
             },
-            .@"packed" => blk: {
+            .@"packed" => {
                 const ty = try s.localPackedType(inst.toRef()) orelse return error.UnsupportedSignature;
-                if (ty.carrier.bits() == 0 or ty.carrier.bits() > 64) return error.UnsupportedSignature;
-                view.child = .{ .bits = ty };
-                break :blk q.integerShape(ty.carrier.bits()).layout;
+                if (one.allow_zero) return error.UnsupportedSignature;
+                const dest: PackedPointer.View = .{ .carrier = ty.carrier, .slot = .{ .ty = .{ .record = ty }, .offset = 0 }, .alignment = one.alignment, .writable = one.writable };
+                return .{ .packed_ptr = dest.at(try cast.packedAddress(q, dest, source)) };
             },
         };
         const required = if (one.alignment) |a| a.toByteUnits() else layout.alignment;
@@ -19612,23 +19616,38 @@ const PointerCast = struct {
                 if (required > alignmentBytes(ptr.elem, ptr.alignment)) return error.TypeMismatch;
                 view.ptr = ptr.ptr;
             },
-            .sequence => |seq| {
-                if (!seq.array_ptr or !seq.elem.same(.byte)) return error.UnsupportedExpression;
-                if (one.writable and seq.writer == .none) return error.TypeMismatch;
-                if (required > alignmentBytes(seq.elem, seq.alignment) or layout.size > try seq.fixedLen(s)) return error.TypeMismatch;
-                view.ptr = seq.ptr;
-            },
-            .pointer => |ptr| {
-                if (one.writable and !ptr.writable) return error.TypeMismatch;
-                if (ptr.is_volatile and !cast.flags.volatile_cast) return error.TypeMismatch;
-                const cell = q.integerShape(ptr.ty.bits()).layout;
-                const alignment = if (ptr.field_alignment) |a| a.toByteUnits() else cell.alignment;
-                if (required > alignment or layout.size > cell.size) return error.TypeMismatch;
-                view.ptr = ptr.ptr;
-            },
-            else => return error.UnsupportedExpression,
+            else => view.ptr = try cast.recordStorage(q, source, layout.size, required, one.writable, false),
         }
         return .{ .cast_record = view };
+    }
+
+    fn packedAddress(cast: PointerCast, q: LayoutQuery, dest: PackedPointer.View, source: Local) !ir.Ref {
+        if (dest.slot.in_host or dest.slot.ty != .record or cast.flags.const_cast) return error.UnsupportedExpression;
+        if (dest.carrier.bits() == 0 or dest.carrier.bits() > 64) return error.UnsupportedSignature;
+        const layout = q.integerShape(dest.carrier.bits()).layout;
+        const required = if (dest.alignment) |a| a.toByteUnits() else layout.alignment;
+        return cast.recordStorage(q, source, layout.size, required, dest.writable, true);
+    }
+
+    fn recordStorage(cast: PointerCast, q: LayoutQuery, source: Local, size: usize, required: usize, writable: bool, packed_host: bool) !ir.Ref {
+        const address, const alignment = switch (source) {
+            .sequence => |seq| blk: {
+                if (!seq.array_ptr or !seq.elem.same(.byte)) return error.UnsupportedExpression;
+                if (writable and seq.writer == .none) return error.TypeMismatch;
+                if (size > try seq.fixedLen(q.sema)) return error.TypeMismatch;
+                break :blk .{ seq.ptr, alignmentBytes(seq.elem, seq.alignment) };
+            },
+            .pointer => |ptr| blk: {
+                if (writable and !ptr.writable) return error.TypeMismatch;
+                if (ptr.is_volatile and !cast.flags.volatile_cast) return error.TypeMismatch;
+                const cell = q.integerShape(ptr.ty.bits()).layout;
+                if (size > cell.size and (!packed_host or size > ptr.remaining_bytes)) return error.TypeMismatch;
+                break :blk .{ ptr.ptr, if (ptr.field_alignment) |a| a.toByteUnits() else cell.alignment };
+            },
+            else => return error.UnsupportedExpression,
+        };
+        try q.sema.checkParentAlignment(address, alignment, required, cast.flags.align_cast);
+        return address;
     }
 
     fn voidView(cast: PointerCast, s: *Sema, one: @FieldType(Program.TypeValue, "single_pointer"), source: Local) !Local {
@@ -22222,6 +22241,7 @@ const PackedPointer = struct {
 
         fn fieldType(v: View, s: *Sema) !?Local {
             const child: Program.TypeValue = switch (v.slot.ty) {
+                .record => |ty| if (ty.def.file == s.file) .{ .ref = ty.def.ref } else return null,
                 .integer => |int| (try integerTypeValue(int)).type_value,
                 .boolean => .{ .ref = .bool_type },
                 .float => |width| .{ .ref = floatRef(width) },
@@ -24139,7 +24159,13 @@ fn recordElementAddress(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) 
 fn integerElement(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) !Pointer {
     if (seq.elem != .scalar or seq.elem.scalar != .integer) return error.TypeMismatch;
     const proof = s.offsetProof(seq.alignment, seq.allow_zero, seq.elem, index);
-    return .{ .ptr = try s.elementPtr(seq, index), .ty = seq.elem.scalar.integer, .writable = writableElement(seq, base), .local_storage = seq.local_storage, .field_alignment = proof.alignment, .allow_zero = proof.allow_zero };
+    var ptr: Pointer = .{ .ptr = try s.elementPtr(seq, index), .ty = seq.elem.scalar.integer, .writable = writableElement(seq, base), .local_storage = seq.local_storage, .field_alignment = proof.alignment, .allow_zero = proof.allow_zero };
+    if ((seq.array or seq.array_ptr) and ptr.ty == byte) {
+        if (s.knownInt(.typed(usize_type, index))) |offset| {
+            if (s.knownInt(.typed(usize_type, seq.len))) |len| ptr.remaining_bytes = @intCast(@min(len -| offset, std.math.maxInt(u32)));
+        }
+    }
+    return ptr;
 }
 
 fn loadScalar(s: *Sema, ptr: ir.Ref, scalar: Program.Scalar) !Local {
@@ -37247,10 +37273,11 @@ fn packedAddressType(s: *Sema, ty: Inst.Ref) !?PackedPointer.View {
     }
     if (p.tag(i) == .typeof_builtin) return s.packedAddressView(try p.result(p.blockBody(i)), 0);
     if (p.tag(i) != .ptr_type) return null;
-    const dest = try pointer.decode(&p.zir, ref) orelse return null;
-    if (dest.passing != .writable and dest.passing != .read_only) return null;
-    const record = try s.localPackedType(dest.elem) orelse return null;
-    return .{ .carrier = record.carrier, .slot = .{ .ty = .{ .record = record }, .offset = 0 }, .writable = dest.passing == .writable };
+    const q: LayoutQuery = .{ .sema = s, .file = s.file };
+    const one = try q.singlePointer(ref, 0) orelse return null;
+    if (one.allow_zero or one.is_volatile) return null;
+    const record = try s.localPackedType(one.child) orelse return null;
+    return .{ .carrier = record.carrier, .slot = .{ .ty = .{ .record = record }, .offset = 0 }, .writable = one.writable, .alignment = one.alignment };
 }
 
 // Recovering a pointer needs the parent's offsets, not the ability to
