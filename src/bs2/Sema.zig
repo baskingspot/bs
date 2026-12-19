@@ -17058,7 +17058,8 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                         return try s.valueBlock(block, stmts, result, depth) orelse error.UnsupportedExpression;
                     };
                 }
-                return s.infer(try sel.expression(p.zir, i), depth + 1, expected);
+                const arm = try sel.expression(p.zir, i);
+                return s.infer(if (s.folded_return != null) returnOperand(p, arm) else arm, depth + 1, expected);
             }
             if (p.tag(i) == .switch_block_ref) return error.UnsupportedExpression;
             const block = p.zir.getSwitchBlock(i);
@@ -46272,7 +46273,8 @@ fn checkFactoryArgs(instance: []const Program.Argument) !void {
     };
 }
 
-fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.Signature, named: *const NamedParams, inputs: []const ir.Ref, kind: std.meta.Tag(CallResult), tuples: []const TupleValue, codes: ?*ErrorNames, payload: ?*const Program.generic.Signature, inline_result: bool, discard_slice: bool) !CallResult {
+fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.Signature, named: *const NamedParams, inputs: []const ir.Ref, result_kind: std.meta.Tag(CallResult), tuples: []const TupleValue, codes: ?*ErrorNames, payload: ?*const Program.generic.Signature, inline_result: bool, discard_slice: bool) !CallResult {
+    var kind = result_kind;
     var child = init(s.arena, s.symbols, s.files, decl, s.evaluation);
     child.discard_slice = discard_slice;
     child.error_names = codes;
@@ -46505,13 +46507,17 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
                 const sel = try child.typeSwitch(sw) orelse return error.UnsupportedSignature;
                 defer child.endSelection(sw, sel);
                 const selected = try sel.expression(p.zir, sw);
-                const cast = selected.toIndex() orelse return error.UnsupportedSignature;
-                if (p.tag(cast) != .as_node) return error.UnsupportedSignature;
-                const coercion = p.zir.extraData(Inst.As, p.data(cast).pl_node.payload_index).data;
-                if (coercion.dest_type != .type_type) return error.UnsupportedSignature;
-                const owner = namespace.structIndex(&p.zir, coercion.operand) orelse return error.UnsupportedSignature;
-                if (!p.hasComptimeField(owner)) return error.UnsupportedSignature;
-                child.return_aggregate = coercion.operand;
+                if (selected == .comptime_int_type) {
+                    kind = .literal;
+                } else {
+                    const cast = selected.toIndex() orelse return error.UnsupportedSignature;
+                    if (p.tag(cast) != .as_node) return error.UnsupportedSignature;
+                    const coercion = p.zir.extraData(Inst.As, p.data(cast).pl_node.payload_index).data;
+                    if (coercion.dest_type != .type_type) return error.UnsupportedSignature;
+                    const owner = namespace.structIndex(&p.zir, coercion.operand) orelse return error.UnsupportedSignature;
+                    if (!p.hasComptimeField(owner)) return error.UnsupportedSignature;
+                    child.return_aggregate = coercion.operand;
+                }
             };
         }
         var returned: ?Inst.Ref = null;

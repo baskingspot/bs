@@ -548,6 +548,21 @@ test "a reflected argument tuple evaluates record fields once in source order" {
     , "start", 42);
 }
 
+test "a type switch selects a comptime integer return before the value switch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn count(comptime T: type) switch (@typeInfo(T)) { .@"struct" => comptime_int, else => unreachable } {
+        \\    return switch (@typeInfo(T)) { .@"struct" => |info| info.field_names.len, else => unreachable };
+        \\}
+        \\export fn start() u8 {
+        \\    const n = count(@TypeOf(.{}));
+        \\    comptime { if (n != 0) unreachable; }
+        \\    return count(struct { a: u8, b: bool });
+        \\}
+    , "start", 2);
+}
+
 test "comptime unions preserve the declared type, active field and payload" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
