@@ -26513,7 +26513,7 @@ const PointerField = struct {
     }
 
     fn valueType(f: PointerField) !Program.Record.FieldType {
-        if (f.value == .optional_error or f.value == .tagged) return f.value;
+        if (f.value == .optional_error or f.value == .tagged or f.value == .optional_context) return f.value;
         const optional = if (f.value == .optional) f.value.optional else try f.file.program.optionalPayload(f.ty);
         if (optional) |payload| {
             if (payload != .integer and !payload.scalar().zeroBit()) return error.UnsupportedSignature;
@@ -27067,7 +27067,11 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             return;
         }
         if (field.ty == .context or field.ty == .optional_context) {
-            if (s.locals.get(field.base).?.record.borrow != .none) return error.UnsupportedBody;
+            const dest = s.locals.get(field.base).?;
+            // Clearing a context cannot attach a new borrow to the caller's storage.
+            if (dest == .incomplete_pointer) {
+                if (store.rhs != .null_value) return error.UnsupportedBody;
+            } else if (dest.record.borrow != .none) return error.UnsupportedBody;
             const optional = field.ty == .optional_context;
             if (try s.storeContext(field.ptr, field.offset, if (optional) field.ty.optional_context else field.ty.context, optional, store.rhs, 0)) {
                 try s.locals.getPtr(field.base).?.record.borrowLocal(s.in_loop);
@@ -40811,6 +40815,12 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         const field_type = try f.valueType();
         if (field_type == .tagged) return s.snapshotVariant(ptr.ptr, f.offset, field_type.tagged, ptr.local);
         if (field_type == .optional_error) return s.loadOptionalError(ptr.ptr, f.offset, field_type.optional_error);
+        if (field_type == .optional_context) {
+            const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset } } });
+            var value: Local = .typed(.{ .optional_context = field_type.optional_context }, addr);
+            value.incomplete_pointer.local = ptr.local;
+            return value;
+        }
         if (field_type == .optional) return s.loadOptional(ptr.ptr, f.offset, field_type.optional);
         const scalar = field_type.scalar;
         return .typed(scalar, try s.add(.{ .width = scalar.storage(), .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset } } }));

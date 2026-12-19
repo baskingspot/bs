@@ -504,6 +504,47 @@ test "cast result locations preserve the payload type through optional and error
     try tests.checkSource(&s, source ++ "export fn start() u8 { return run(255); }", "start", error.OutOfRange);
 }
 
+test "projected optional contexts use the pointer word for presence" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const R = @import("state.zig");
+        \\const Ops = struct { probe: *const fn (*R) usize };
+        \\fn ops() Ops { return .{ .probe = probe }; }
+        \\export fn start() u8 { const o = ops(); _ = o; return 37; }
+        \\fn probe(r: *R) usize {
+        \\    if (r.ctx) |p| {
+        \\        r.ctx = null;
+        \\        return @intFromPtr(p);
+        \\    }
+        \\    return 3;
+        \\}
+        },
+        .{ .path = "state.zig", .bytes =
+        \\guard: u64,
+        \\ctx: ?*anyopaque align(@max(@alignOf(?*anyopaque), 4)),
+        \\id: ?@import("types.zig").Id,
+        },
+        .{ .path = "types.zig", .bytes = "pub const Id = i16;" },
+    };
+    try s.beginFiles(&files, "start");
+    const replay = try s.state.building.units.get("root.zig:probe").?.state.ready.prepareReplay();
+    const R = struct { guard: u64, ctx: ?*anyopaque, id: ?i16 };
+    var cells: [@sizeOf(R) + 8]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const ptr = try mem.alloc(@sizeOf(R), @alignOf(R));
+    try mem.store(ptr + @offsetOf(R, "guard"), 8, 17);
+    try mem.store(ptr + @offsetOf(R, "ctx"), 8, 0x1234567800000000);
+    var scratch: [64]u64 = undefined;
+    for ([_]u64{ 0x1234567800000000, 3 }) |expected| {
+        try testing.expectEqual(expected, try replay.executeMemory(&.{ptr}, &.{}, &scratch, 16, &mem, &.{}));
+    }
+    try testing.expectEqual(17, try mem.load(ptr + @offsetOf(R, "guard"), 8));
+    try s.generate();
+    gpa.free(try s.finish());
+}
+
 test "projected optional aliases follow payload layout across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
