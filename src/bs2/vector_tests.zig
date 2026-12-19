@@ -11,6 +11,19 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "boolean vector result and parameter preserve lane order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn flags(a: bool, b: bool) @Vector(4, bool) { return .{ a, b, b, a }; }
+        \\fn all(v: @Vector(4, bool)) bool { return @reduce(.And, v); }
+        \\export fn start() u8 {
+        \\    const v = flags(false, true);
+        \\    return if (all(flags(true, true)) and !all(v) and !v[0] and v[2]) 42 else 0;
+        \\}
+    , "start", 42);
+}
+
 test "arrays of reflected wide lanes copy all words independently" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

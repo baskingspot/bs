@@ -48159,6 +48159,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             const ref = info.ret_ty_body[info.ret_ty_body.len - 2];
             const args = p.storeOperands(ref);
             if (args.rhs.toIndex()) |i| if (error_flow.isCall(p.tag(i))) try child.bindLocal(args.rhs);
+            child.return_aggregate = ref.toRef();
             break :blk (try child.boundType(ref.toRef())).vector;
         };
         if (kind == .inline_tuple) child.return_aggregate = try p.result(info.ret_ty_body);

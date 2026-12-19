@@ -6038,7 +6038,8 @@ pub const Signature = struct {
     }
 
     pub fn vectorLane(sig: *Signature, index: usize, v: Vector) !Scalar {
-        const lane = try v.storageLane();
+        // Private calls snapshot logical lanes, just like a coercion to [N]bool.
+        const lane: Scalar = if (v.lane.child().is(.bool_type) and v.len > 0 and v.len <= Vector.max_lanes) .boolean else try v.storageLane();
         sig.vector_lens[index] = @intCast(v.len);
         return lane;
     }
@@ -6743,7 +6744,7 @@ pub const Signature = struct {
         const len = sig.vector_lens[index];
         if (len != 0) {
             const lane = sig.scalars[index];
-            if (len * lane.layout().size == 16 and (lane != .integer or lane.integer.bits() == @backingInt(lane.storage()))) return layout.place(.vector);
+            if (lane != .boolean and len * lane.layout().size == 16 and (lane != .integer or lane.integer.bits() == @backingInt(lane.storage()))) return layout.place(.vector);
             return layout.place(.{ .passing = .read_only });
         }
         if (sig.callbacks.isSet(index)) return layout.place(.callback);
@@ -8470,7 +8471,11 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
                     else => return error.UnsupportedSignature,
                 } };
             }
-            if (p.tag(i) == .vector_type) break :blk .{ .scalar = try sig.vectorLane(index, try p.literalVector(i)) };
+            if (p.tag(i) == .vector_type) {
+                const v = try p.literalVector(i);
+                if (c_abi and v.indirect()) return error.UnsupportedSignature;
+                break :blk .{ .scalar = try sig.vectorLane(index, v) };
+            }
             if (p.tag(i) == .extended and p.data(i).extended.opcode == .enum_decl)
                 break :blk .{ .scalar = try resolver.anonymousEnum(index, i) };
             if (!c_abi and p.tag(i) == .extended and p.data(i).extended.opcode == .union_decl)
