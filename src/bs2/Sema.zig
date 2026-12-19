@@ -33423,12 +33423,24 @@ fn initVariantField(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.R
     if (layout != null and tagged.tag_offset == null and tagged.variants[index].layout_only != null) {
         const record = s.reads.items[layout.?].fact.record;
         const path = try s.importPath(item.operand);
-        const slot: CallbackSlot = .{ .layout = layout.?, .field = @intCast(try record.fieldIndex(tagged.name)), .variant = @intCast(index), .direct = path == null };
-        const observed = try s.observeCallback(slot, path orelse .decl(item.name), s.next_order);
-        s.next_order += 1;
-        try s.scalars.append(s.arena, observed);
-        const number = observed.read.value.integer.number;
-        const address = if (path != null) try s.coerce(.{ .literal = number }, usize_type) else blk: {
+        const address = blk: {
+            if (path) |target| {
+                var reached: std.ArrayList(Files.Namespace) = .empty;
+                if (try s.importedDecl(target, &reached)) |bound| {
+                    if (bound.field == null and bound.file.program.isFunctionDecl(bound.decl)) {
+                        // Layout replay sees the pointer width, not the alias prototype.
+                        try s.visit(&.{});
+                        const sig = try CallbackSlot.signature(s, tagged, index) orelse return error.TypeMismatch;
+                        break :blk try s.optionalCallbackArgument(item.operand, sig, depth);
+                    }
+                }
+            }
+            const slot: CallbackSlot = .{ .layout = layout.?, .field = @intCast(try record.fieldIndex(tagged.name)), .variant = @intCast(index), .direct = path == null };
+            const observed = try s.observeCallback(slot, path orelse .decl(item.name), s.next_order);
+            s.next_order += 1;
+            try s.scalars.append(s.arena, observed);
+            const number = observed.read.value.integer.number;
+            if (path != null) break :blk try s.coerce(.{ .literal = number }, usize_type);
             if (item.operand == .null_value) break :blk try s.coerce(.{ .literal = 0 }, usize_type);
             const op = item.operand.toIndex() orelse return error.TypeMismatch;
             if (p.tag(op) != .ptr_from_int) return error.UnsupportedBody;

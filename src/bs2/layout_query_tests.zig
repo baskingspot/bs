@@ -417,6 +417,25 @@ test "explicit callback casts in extern initializers preserve addresses and alig
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "align(16) " ++ body, "start"));
 }
 
+test "extern union optional callback initializes from a function and checks the alias prototype" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const Source = struct { const Fn = *align(1) const fn (";
+    const body =
+        \\) callconv(.c) u8;
+        \\    flags: usize,
+        \\    slot: extern union { handler: ?Fn, bits: usize },
+        \\};
+        \\fn add(x: u32) callconv(.c) u8 { return @intCast(x + 3); }
+        \\export fn start() u8 {
+        \\    const a = Source{ .flags = 4, .slot = .{ .handler = add } };
+        \\    return a.slot.handler.?(39);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "u32" ++ body, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "u64" ++ body, "start"));
+}
+
 test "extern initialization copies optional union callbacks and checks the alias prototype" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
