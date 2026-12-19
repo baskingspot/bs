@@ -36334,7 +36334,6 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
     if (args.len > 1) if (try AddressJoin.resolve(s, args, &.{})) |j| return AddressJoin.shape(j.set, j.payload, s);
     var peers: Program.ScalarPeers = .empty;
     var extended: ?Inst.Ref = null;
-    var enum_peer: ?*const Enum = null;
     var error_peers: ErrorPeers = .{};
     var address_payload: ?Program.Result.OptionalSingle = null;
     var optional_peer = false;
@@ -36397,7 +36396,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
                     loaded_error = .{ .undef_error = if (slot.ty.bare_error) |closed| closed.explicit() else .all };
                 } else {
                     if (args.len == 1) return .{ .type_value = try scalarTypeValue(v.ty) };
-                    if (type_peer or optional_peer or enum_peer != null) return error.TypeMismatch;
+                    if (type_peer or optional_peer) return error.TypeMismatch;
                     try peers.add(v.ty, false);
                     continue;
                 }
@@ -36412,7 +36411,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             else => null,
         };
         if (optional) |child| {
-            if (enum_peer != null or optional_peer or type_peer) return error.TypeMismatch;
+            if (optional_peer or type_peer) return error.TypeMismatch;
             if (payload) |prev| if (!std.meta.eql(prev, child)) return error.TypeMismatch;
             payload = child;
             if (args.len == 1) break;
@@ -36420,6 +36419,21 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             continue;
         }
         const local = if (args.len > 1) try s.addressOperand(inferred.?) else inferred.?;
+        // Literals contribute no nominal site. Only a coercion to the
+        // resulting type needs to check that the member exists.
+        if (local == .enum_literal or enumOfValue(local) != null) {
+            if (index != singletons or nulls != 0) return error.TypeMismatch;
+            var ty = enumOfValue(local);
+            for (args[index + 1 ..]) |other| {
+                const peer = try s.queryOperand(other);
+                if (peer == .enum_literal or peer == .undefined_value) continue;
+                const e = enumOfValue(peer) orelse return error.TypeMismatch;
+                if (ty != null and ty != e) return error.TypeMismatch;
+                ty = e;
+            }
+            try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
+            return if (ty) |e| .{ .enum_type = e } else .{ .type_value = .{ .ref = .enum_literal_type } };
+        }
         if (PackedType.of(local)) |ty| {
             if (index != 0) return error.TypeMismatch;
             for (args[1..]) |other| {
@@ -36610,16 +36624,6 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             if (local != .optional_literal) return error.TypeMismatch;
             continue;
         }
-        if (index == 0 and local == .enum_literal) {
-            for (args[1..]) |other| if (try s.queryOperand(other) != .enum_literal) return error.TypeMismatch;
-            try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
-            return .{ .type_value = .{ .ref = .enum_literal_type } };
-        }
-        if (index == 0) enum_peer = enumOfValue(local);
-        if (enum_peer) |ty| {
-            if (enumOfValue(local) != ty) return error.TypeMismatch;
-            continue;
-        }
         switch (local) {
             .void_value => error_peers.has_void = true,
             .undef => |ty| try peers.add(try ty.scalar(), true),
@@ -36637,12 +36641,12 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
     try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
     const has_null = nulls != 0;
     if (extended) |ty| {
-        if (type_peer or optional_peer or enum_peer != null or error_peers.has_void or error_peers.sets.items.len != 0 or payload != null or has_null) return error.TypeMismatch;
+        if (type_peer or optional_peer or error_peers.has_void or error_peers.sets.items.len != 0 or payload != null or has_null) return error.TypeMismatch;
         if (ty == .f128_type) try peers.checkFloat(f128) else try peers.checkFloat(f80);
         return .{ .type_value = .{ .ref = if (ty == .c_longdouble_type and peers.float_width != null) .f80_type else ty } };
     }
     if (error_peers.sets.items.len != 0 or error_peers.has_void) {
-        if (type_peer or has_null or optional_peer or enum_peer != null) return error.TypeMismatch;
+        if (type_peer or has_null or optional_peer) return error.TypeMismatch;
         const success = try error_peers.success(peers);
         if (error_peers.sets.items.len == 0) return .{ .type_value = .{ .ref = .void_type } };
         const set = try s.peerSet(error_peers.sets.items);
@@ -36671,7 +36675,6 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
     }
     if (type_peer) return .{ .type_value = .{ .ref = .type_type } };
     if (optional_peer) return .{ .type_value = .optional_comptime_int };
-    if (enum_peer) |ty| return .{ .enum_type = ty };
     const scalar = try peers.result() orelse return .{ .type_value = .{ .ref = if (peers.float_literal) .comptime_float_type else .comptime_int_type } };
     if (scalar == .integer and scalar.integer.bits() > 64) return .{ .type_value = .{ .layout_int = scalar.integer } };
     return .{ .type_value = try scalarTypeValue(scalar) };

@@ -358,6 +358,28 @@ test "an anonymous enum parameter resolves a computed tag in its backing type" {
     , "start", 1);
 }
 
+test "anytype preserves dot literals until an ordinary or reified enum supplies the peer type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn check(a: anytype, b: anytype) u8 {
+        \\    const T = @TypeOf(a, b);
+        \\    if (@typeInfo(@TypeOf(a)) != .enum_literal) return 1;
+        \\    if (@TypeOf(a, .absent) != @EnumLiteral()) return 2;
+        \\    if (T != @TypeOf(b) or T != @TypeOf(b, .absent)) return 3;
+        \\    return compare(T, a, b);
+        \\}
+        \\fn compare(comptime T: type, a: T, b: T) u8 { return if (a == b) 42 else 4; }
+        \\export fn start() u8 {
+    ;
+    inline for (.{ "enum { foo }", "@Enum(u0, .exhaustive, &.{\"foo\"}, &.{0})" }) |site| {
+        const source = prefix ++ "const E = " ++ site ++ "; const s: struct { E } = .{.foo};";
+        try tests.checkSource(&s, source ++ "return check(.foo, s[0]); }", "start", 42);
+        try testing.expectError(error.MissingMember, s.compile(source ++ "return check(.absent, s[0]); }", "start"));
+        try testing.expectError(error.TypeMismatch, s.compile(source ++ "const F = " ++ site ++ "; return if (@TypeOf(.foo, s[0], F.foo) == E) 1 else 2; }", "start"));
+    }
+}
+
 test "@Enum consumes reflected names and computed tags in a sibling comptime parameter" {
     var s = Session.init(gpa);
     defer s.deinit();
