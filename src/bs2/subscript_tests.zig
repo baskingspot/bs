@@ -1579,6 +1579,57 @@ test "tuple parameters coerce saved and literal fields in order" {
     , "main", 321);
 }
 
+test "generic tuple forwarding keeps both integer words and signedness" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(t: anytype) u8 {
+        \\    if (@TypeOf(t) != struct { u128, i128 }) return 5;
+        \\    if (@TypeOf(t[0]) != u128 or @TypeOf(t[1]) != i128) return 1;
+        \\    if (t[0] != 0x8123456789abcdef_0123456789abcdef) return 2;
+        \\    if (t[1] != -0x123456789abcdef0_fedcba9876543210) return 3;
+        \\    return 42;
+        \\}
+        \\fn forward(t: anytype) u8 { return read(t); }
+        \\fn pack(a: u128, b: i128) u8 {
+        \\    const t = .{a, b};
+        \\    if (t[0] != a or t[1] != b) return 4;
+        \\    return forward(t);
+        \\}
+        \\export fn answer() u8 { return pack(0x8123456789abcdef_0123456789abcdef, -0x123456789abcdef0_fedcba9876543210); }
+    , "answer", 42);
+}
+
+test "generic tuple forwarding keeps extended float types and payloads" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(t: anytype) u8 {
+        \\    if (@TypeOf(t[0]) != f80 or @TypeOf(t[1]) != f128) return 1;
+        \\    if (@as(u80, @bitCast(t[0])) != 0x8000_0000000000000000) return 2;
+        \\    if (@as(u128, @bitCast(t[1])) != 0x7fff800000000001_0123456789abcdef) return 3;
+        \\    return 42;
+        \\}
+        \\fn forward(t: anytype) u8 { return read(t); }
+        \\fn pack(a: f80, b: f128) u8 { return forward(.{a, b}); }
+        \\export fn answer() u8 { return pack(-0.0, @bitCast(@as(u128, 0x7fff800000000001_0123456789abcdef))); }
+    , "answer", 42);
+}
+
+test "fixed tuple identity includes the high word and floating zero sign" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(t: anytype) u8 {
+        \\    if (@TypeOf(t) != @TypeOf(.{@as(u128, 0x8000000000000000_0000000000000001), @as(f80,-0.0)})) return 1;
+        \\    if (@TypeOf(t) == @TypeOf(.{@as(u128, 1), @as(f80,-0.0)})) return 2;
+        \\    if (@TypeOf(t) == @TypeOf(.{@as(u128, 0x8000000000000000_0000000000000001), @as(f80,0.0)})) return 3;
+        \\    return 42;
+        \\}
+        \\export fn answer() u8 { return read(.{@as(u128, 0x8000000000000000_0000000000000001), @as(f80,-0.0)}); }
+    , "answer", 42);
+}
+
 test "tuple variable keeps a fixed record beside a runtime field" {
     var s = Session.init(gpa);
     defer s.deinit();

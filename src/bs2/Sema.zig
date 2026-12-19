@@ -4167,7 +4167,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
                     .void_value => .void_value,
                     .literal => |n| .{ .integer = .{ .literal = n } },
                     .runtime => |ty| .typed(ty, try s.parameter(slot, ty.storage())),
-                    .indirect => |ty| indirectLocal(ty, try s.parameter(slot, .qword)),
+                    .indirect => .typed(.{ .integer = usize_type }, try s.parameter(slot, .qword)),
                     .array_ptr => |array| .sequenceParameter(.{
                         .elem = .{ .scalar = array.ty.elem },
                         .passing = if (array.mode == .writable) .mutable_array else .const_array,
@@ -4290,15 +4290,18 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
             continue;
         }
         if (s.caller.instance.len != 0 and s.caller.instance[index] == .tuple) {
+            // A single-word runtime slot may have erased a comptime default.
+            var recover_fields = true;
             for (s.caller.instance[index].tuple, tuples[index]) |field, *element| {
+                if (field == .runtime) recover_fields = false;
                 if (field == .array_ptr) element.sequence.len = try s.coerce(.{ .literal = field.array_ptr.ty.len }, usize_type);
                 // Parameter instructions must precede all loads.
                 if (field == .indirect) {
-                    const ptr = if (field.indirect == .vector) element.indirect_vector.ptr else element.packed_words.ptr;
-                    element.* = try s.loadTupleField(field.indirect, ptr);
+                    element.* = try s.loadTupleField(field.indirect, element.integer.value.ref);
                 }
             }
-            try s.locals.put(s.arena, param.toRef(), .{ .tuple = .{ .values = tuples[index] } });
+            const fields = if (recover_fields) try s.inferredTupleFields(tuples[index]) else null;
+            try s.locals.put(s.arena, param.toRef(), .{ .tuple = .{ .values = tuples[index], .fields = fields } });
         }
         if (info.signature.runtime(index) and info.signature.passing[index].isArray()) {
             s.locals.getPtr(param.toRef()).?.sequence.len = try s.coerce(.{ .literal = info.signature.parameter(index).array_len }, usize_type);
@@ -34131,6 +34134,12 @@ fn tupleConstant(s: *Sema, value: Local) !?TupleField.Constant {
     if (value == .void_value) return .{ .bits = 0 };
     if (value == .sequence) return .{ .bytes = try s.knownBytes(value.sequence) };
     if (value == .integer and value.integer == .literal) return .{ .bits = value.integer.literal };
+    if (value == .wide_int) return .{ .bits = value.wide_int.number };
+    if (value == .extended_float) return .{ .bits = value.extended_float.bits() };
+    if (value == .wide or value == .extended_pair) {
+        const pair = if (value == .wide) value.wide else value.extended_pair.bits;
+        return .{ .bits = s.knownWide(pair) orelse return null };
+    }
     _, const ref = try s.localWord(value);
     const kind = s.values.items[ref].kind;
     return if (kind == .constant) .{ .bits = kind.constant } else null;
@@ -34174,7 +34183,7 @@ fn tupleCoercion(s: *Sema, ty: Program.TypeValue, value: Local) !Local {
     if (ty == .vector) return s.coerceVector(value, ty.vector);
     if (ty.indirectInt()) |int| return indirectLocal(ty, try s.wordPointer(.{ .integer = int }, value));
     if (ty.wordPair()) |int| return .{ .wide = try s.wideOperand(value, int) };
-    if (ty.extendedFloat()) return .{ .extended_float = try s.extendedCast(ty.ref, value, false) };
+    if (ty.extendedFloat()) return s.coerceExtended(ty.ref, value);
     if (ty.is(.type_type)) return if (value == .type_value) value else error.TypeMismatch;
     if (ty.is(.void_type)) return if (value == .void_value) value else error.TypeMismatch;
     if (ty.is(.comptime_int_type)) {
@@ -34200,12 +34209,14 @@ fn tupleAddress(s: *Sema, ty: Program.TypeValue, value: Local) !ir.Ref {
         _ = try ty.vector.storageLane();
         return (try s.vectorArray(value)).ptr;
     }
-    if (ty.wordPair() != null) return (try s.stackWide(value.wide)).ptr;
+    if (ty.extendedFloat()) return (try s.stackWide(try s.extendedOperand(ty.ref, value))).ptr;
+    if (ty.wordPair()) |int| return (try s.stackWide(try s.wideOperand(value, int))).ptr;
     return s.wordPointer(.{ .integer = ty.layout_int }, value);
 }
 
 fn loadTupleField(s: *Sema, ty: Program.TypeValue, ptr: ir.Ref) !Local {
     if (ty == .vector and !ty.vector.indirect()) return s.vectorParameter(ptr, try ty.vector.storageLane(), ty.vector.len);
+    if (ty.extendedFloat()) return s.loadExtended(ptr, ty.ref);
     if (ty.wordPair()) |int| return s.loadWide(ptr, int);
     return indirectLocal(ty, ptr);
 }
@@ -34229,6 +34240,8 @@ fn tupleDefault(s: *Sema, field: TupleField) !Local {
     if (fixed == .bytes) return s.comptimeBytes(fixed.bytes);
     if (field.ty.is(.void_type)) return .void_value;
     if (field.ty.is(.comptime_int_type)) return .{ .integer = .{ .literal = fixed.bits } };
+    if (field.ty.extendedFloat()) return .{ .extended_float = .fromBits(field.ty.ref, fixed.bits) };
+    if (field.ty.wordPair()) |int| return .{ .wide_int = .{ .ty = int, .number = fixed.bits } };
     const scalar = try field.ty.scalar();
     return .typed(scalar, try s.add(.{ .width = scalar.storage(), .kind = .{ .constant = @intCast(fixed.bits) } }));
 }
@@ -34281,6 +34294,13 @@ fn coerceTuple(s: *Sema, fields: []const TupleField, source: Local) !Local {
     return .{ .tuple = .{ .values = values, .fields = fields } };
 }
 
+fn tuplePairType(value: Local) ?Program.TypeValue {
+    if (value.extendedType()) |ty| return .{ .ref = ty };
+    if (value == .wide) return .{ .layout_int = value.wide.ty };
+    if (value == .wide_int and value.wide_int.ty.isWordPair()) return .{ .layout_int = value.wide_int.ty };
+    return null;
+}
+
 fn inferredTupleFields(s: *Sema, elements: []const Local) !?[]const TupleField {
     const fields = try s.evaluation.scratch.alloc(TupleField, elements.len);
     for (elements, fields) |element, *field| {
@@ -34323,7 +34343,7 @@ fn inferredTupleFields(s: *Sema, elements: []const Local) !?[]const TupleField {
             .integer => |n| if (n == .literal) .{ .ref = .comptime_int_type } else try scalarTypeValue(.{ .integer = n.value.ty }),
             .boolean => .{ .ref = .bool_type },
             .float => |ref| try scalarTypeValue(.{ .float = s.values.items[ref].width }),
-            else => return null,
+            else => tuplePairType(element) orelse return null,
         };
         field.* = .{ .ty = ty, .fixed = try s.tupleConstant(element) };
     }
@@ -34370,7 +34390,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
             .pointer => |ptr| if (ptr.record_writer != null) return error.UnsupportedExpression,
             .incomplete_pointer => |ptr| if (ptr.optional or ptr.base != null) return error.UnsupportedExpression,
             .scalar_ptr, .slice_ptr, .optional_single => {},
-            .integer, .wide, .wide_int, .spill, .boolean, .float, .float_literal, .type_value, .nominal_type, .source_location, .enum_value, .tuple, .void_value, .anonymous, .null_value, .enum_literal, .optional_slice => {},
+            .integer, .wide, .wide_int, .spill, .boolean, .float, .float_literal, .extended_pair, .extended_float, .type_value, .nominal_type, .source_location, .enum_value, .tuple, .void_value, .anonymous, .null_value, .enum_literal, .optional_slice => {},
             .record => |r| if (r.borrow != .none or r.ty.hasBorrow(.any)) return error.UnsupportedExpression,
             else => return error.UnsupportedExpression,
         }
@@ -34409,8 +34429,10 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, borrows_loca
             dep.observed = .string_bytes;
         },
         .type_value, .source_location => needs_expansion = true,
-        .wide => |pair| if (is_comptime and s.knownWide(pair) == null) return error.RuntimeArgument,
-        .void_value, .float_literal, .wide_int, .spill => {},
+        .wide, .extended_pair, .wide_int, .extended_float => {
+            if (try s.tupleConstant(element) != null) needs_expansion = true else if (is_comptime) return error.RuntimeArgument;
+        },
+        .void_value, .float_literal, .spill => {},
         else => {
             if (!is_comptime or literalNumber(element) != null) continue;
             _, const ref = try s.localWord(element);
@@ -37119,16 +37141,14 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     }
                     const shape = try s.symbols.alloc(Program.Argument.Field, value.tuple.values.len);
                     for (value.tuple.values, shape, 0..) |element, *field, n| {
-                        const field_ty: ?Program.TypeValue = if (element == .wide)
-                            .{ .layout_int = element.wide.ty }
-                        else if (value.tuple.fields) |types|
+                        const field_ty: ?Program.TypeValue = if (value.tuple.fields) |types|
                             types[n].ty
                         else if (multiwordType(element)) |ty|
                             .{ .layout_int = ty }
                         else
-                            null;
+                            tuplePairType(element);
                         if (field_ty) |ty| {
-                            if (ty == .vector or ty == .layout_int) {
+                            if (ty == .vector or ty == .layout_int or ty.extendedFloat()) {
                                 const slot = (try frame.layout.field(.indirect)).start;
                                 field.* = .{ .indirect = ty };
                                 frame.inputs[slot] = try s.tupleAddress(ty, element);
