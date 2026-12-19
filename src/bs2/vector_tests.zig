@@ -11,6 +11,58 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "packed lane pointers compare vector addresses and dereference live slots" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var x: @Vector(2, u15) = .{ 0x4567, 0x1234 };
+        \\    var y: @Vector(2, u15) = .{ 0x4567, 0x1234 };
+        \\    const p = &x[1];
+        \\    if (&x[0] != p or &y[1] == p) return 3;
+        \\    if ((&x[0]).* != 0x4567 or p.* != 0x1234) return 1;
+        \\    x[1] = 42;
+        \\    if ((&x[0]).* != 0x4567 or p.* != 42) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "vector pointer indexing preserves lane permissions" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const x: @Vector(2, u32) = .{ 31, 7 };
+        \\    var y: @Vector(2, u32) = .{ 11, 19 };
+        \\    if (!@typeInfo(@TypeOf(&(&x)[1])).pointer.attrs.@"const") return 1;
+        \\    if (@typeInfo(@TypeOf(&(&y)[0])).pointer.attrs.@"const") return 2;
+        \\    (&y)[1] = (&x)[0];
+        \\    if (y[1] != 31 or (&y)[0] != 11) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "bitcast argument splits a captured vector in lane order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const Half = @Vector(8, u8);
+        \\    const Full = @Vector(16, u8);
+        \\    const S = struct {
+        \\        fn read(parts: [2]Half) u8 { return parts[0][7] - parts[1][0]; }
+        \\        fn split(v: Full) u8 { return read(@bitCast(v)); }
+        \\    };
+        \\    var v: Full = @splat(1);
+        \\    v[7] = 55;
+        \\    v[8] = 13;
+        \\    return S.split(v);
+        \\}
+    , "start", 42);
+}
+
 test "optional vector peers select the presence and snapshot every lane in either order" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -5572,7 +5572,17 @@ pub const Signature = struct {
             if (leaf == 0) return error.UnsupportedSignature;
             child = row.elem_type;
         }
-        const elem = try arrayTypeValue(sig.instance, p, array.params, child);
+        var elem = try arrayTypeValue(sig.instance, p, array.params, child);
+        if (elem == .ref) if (elem.ref.toIndex()) |i| {
+            if (p.tag(i) == .vector_type) {
+                elem = .{ .vector = try p.literalVector(i) };
+            } else if (@TypeOf(resolver) != @TypeOf(null) and (p.tag(i) == .decl_val or generic.captureSlot(p.zir, i) != null)) {
+                const named = try resolver.signatureType(child);
+                if (named != .vector) return error.UnsupportedSignature;
+                elem = .{ .vector = named.vector };
+            }
+        };
+        if (elem == .vector and rows == null) return sig.vectorArrayParameter(index, p, .{ .len = len, .inner = leaf, .vector = elem.vector });
         const scalar: Scalar = if (elem.is(.void_type)) .void_value else try elem.scalar();
         if (scalar == .optional) return error.UnsupportedSignature;
         sig.arrayParameter(index, .{ .elem = scalar, .len = len }, .value);
@@ -5584,6 +5594,14 @@ pub const Signature = struct {
             sig.nested_arrays.set(index);
             sig.aggregate_info[index] = .{ .nested_array = try shape.intern(p.local_records) };
         } else _ = try scalar.layout().array(len);
+    }
+
+    fn vectorArrayParameter(sig: *Signature, index: usize, p: *const Program, a: TypeValue.VectorArray) !void {
+        const shape: NestedArray = .{ .len = a.len, .elem = a.element() };
+        sig.passing[index] = .array_value;
+        sig.scalars[index] = try a.vector.storageLane();
+        sig.nested_arrays.set(index);
+        sig.aggregate_info[index] = .{ .nested_array = try shape.intern(p.local_records) };
     }
 
     fn arrayParameter(sig: *Signature, index: usize, ty: FixedArray, mode: generic.Array.Mode) void {
@@ -7583,14 +7601,13 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
                 sig.setElement(index, .{ .record = arg.record_type.record });
             } else if (arg == .type_arg and arg.type_arg == .array and arg.type_arg.array.sentinel == null) {
                 sig.arrayParameter(index, arg.type_arg.array.ty, .value);
+            } else if (arg == .type_arg and arg.type_arg == .vector) {
+                if (decl.linkage != .normal) return error.UnsupportedSignature;
+                sig.passing[index] = .value;
+                sig.scalars[index] = try sig.vectorLane(index, arg.type_arg.vector);
             } else if (arg == .type_arg and arg.type_arg == .vector_array) {
                 if (decl.linkage != .normal) return error.UnsupportedSignature;
-                const a = arg.type_arg.vector_array;
-                const shape: Signature.NestedArray = .{ .len = a.len, .elem = a.element() };
-                sig.passing[index] = .array_value;
-                sig.scalars[index] = try a.vector.storageLane();
-                sig.nested_arrays.set(index);
-                sig.aggregate_info[index] = .{ .nested_array = try shape.intern(p.local_records) };
+                try sig.vectorArrayParameter(index, p, arg.type_arg.vector_array);
             } else if (arg == .inferred_pointer or (arg == .type_arg and arg.type_arg == .pointer)) {
                 const ptr = if (arg == .inferred_pointer) arg.inferred_pointer else arg.type_arg.pointer;
                 sig.pointerParameter(index, ptr);
