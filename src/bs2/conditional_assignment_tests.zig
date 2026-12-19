@@ -196,6 +196,28 @@ test "null preserves an array pointer's bound, constness and storage origin" {
     , "start"));
 }
 
+test "a labeled break initializes a returned aggregate field after its effects" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct { x: u32, y: u32 };
+        \\const Output = struct { pair: Pair };
+        \\var calls: u32 = 0;
+        \\fn make(n: u32) error{Stopped}!Output {
+        \\    return .{ .pair = pair: {
+        \\        if (n == 0) return error.Stopped;
+        \\        calls += 1;
+        \\        break :pair .{ .x = n, .y = calls };
+        \\    } };
+        \\}
+        \\export fn start() u32 {
+        \\    const out = make(41) catch return 1;
+        \\    _ = make(0) catch return out.pair.x + out.pair.y * calls;
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
 test "branch hints leave short circuit and fallback effects on the selected edge" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

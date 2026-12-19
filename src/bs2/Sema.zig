@@ -5280,6 +5280,23 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     count += 1;
                     continue;
                 }
+                // A sole field can forward its result pointer into a labeled
+                // initializer. Its final void break leaves the component stores
+                // for the enclosing validation, with no intervening field reads.
+                if (count == statements.len and discarded == 0 and store == null and components.values.count() == 0 and
+                    nested.len != 0 and p.tree.nodeTag(nested[nested.len - 1]) == .@"break" and
+                    p.tree.isTokenPrecededByTags(p.tree.nodeMainToken(node), &.{ .identifier, .colon }) and
+                    p.tag(body[body.len - 1]) == .ret_load and index + 1 < body.len and p.tag(body[index + 1]) == .validate_ptr_struct_init)
+                {
+                    const fields = aggregate.Stores.components(&p.zir, body[index + 1]);
+                    if (fields.len != 1 or index == 0 or fields[0] != body[index - 1]) return unsupported;
+                    const inner = p.blockBody(inst);
+                    if (inner.len < 2 or try p.voidTarget(inner[inner.len - 1]) != inst) return unsupported;
+                    const prefix = nested[0 .. nested.len - 1];
+                    for (prefix) |stmt| if (p.tree.nodeTag(stmt) == .@"defer" or p.tree.nodeTag(stmt) == .@"errdefer") return unsupported;
+                    const joined = try std.mem.concat(s.arena, Inst.Index, &.{ inner[0 .. inner.len - 1], body[index + 1 ..] });
+                    return s.statementsBeforeReturn(prefix, joined, result, depth + 1, null);
+                }
                 // The aggregate evaluates its fields in order. Running a block
                 // here would move its writes ahead of earlier field reads.
                 if (count < statements.len and p.tree.nodeTag(statements[count]) == .simple_var_decl) {
