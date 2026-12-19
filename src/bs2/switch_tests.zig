@@ -1514,6 +1514,33 @@ test "returned switches trap only on selected unreachable prongs" {
     }
 }
 
+test "returned switches on runtime union fields capture only the selected payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Types = struct { const Value = struct { n: i96 }; };
+        \\const Choice = union(enum) { low, value: Types.Value, high };
+        \\const Options = struct { choice: Choice };
+        \\const R = struct { n: u8 };
+        \\var trace: u32 = 0;
+        \\fn make(n: u8) R {
+        \\    trace = trace * 10 + n;
+        \\    return .{ .n = n };
+        \\}
+        \\fn fromWide(n: i96) R { return make(@intCast(n - 0x10000000000000000)); }
+        \\fn pick(choice: Choice) R {
+        \\    return switch (choice) { .high => make(9), .low => make(2), .value => |v| fromWide(v.n) };
+        \\}
+        \\fn run(opts: Options) u8 { return pick(opts.choice).n; }
+        \\export fn start() u8 {
+        \\    if (run(.{ .choice = .low }) != 2) return 1;
+        \\    if (run(.{ .choice = .{ .value = .{ .n = 0x10000000000000005 } } }) != 5) return 2;
+        \\    if (run(.{ .choice = .high }) != 9) return 3;
+        \\    return if (trace == 259) 42 else 4;
+        \\}
+    , "start", 42);
+}
+
 test "returned switches forward record slots and fallible status from the selected call" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

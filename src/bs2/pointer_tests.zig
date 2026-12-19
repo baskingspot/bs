@@ -2689,6 +2689,8 @@ test "default callback borrows an imported embedded receiver across layout edits
     files[2].bytes = "const Self = @This(); ctx: ?*anyopaque, pub fn count(i: Self) usize { _ = i.ctx; return 0; }";
     try tests.checkFiles(&s, &files, "start", 37);
     files[2].bytes = "const Self = @This(); time: i96, pub fn count(_: Self) usize { return 0; }";
+    try tests.checkFiles(&s, &files, "start", 37);
+    files[2].bytes = "const Self = @This(); time: i129, pub fn count(_: Self) usize { return 0; }";
     try testing.expectError(error.UnsupportedSignature, s.beginFiles(&files, "start"));
     files[2].bytes = "ctx: ?*anyopaque, pub fn count(_: *@This()) usize { return 0; }";
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));

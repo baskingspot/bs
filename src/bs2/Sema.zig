@@ -22909,8 +22909,9 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
         _ = try s.add(.{ .width = .byte, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + pos, .value = tag } } });
     }
     const base = offset + tagged.payloadOffset();
-    const ty = try tagged.payload(index);
+    const ty = try s.variantType(tagged, index);
     switch (ty) {
+        .record => |r| return s.initRecordElement(ptr, base, r, item.operand, try s.arena.alloc(aggregate.InitField, r.fields.len), stores, depth + 1),
         .array => |a| {
             const dst = try s.fieldPtr(ptr, base);
             const rhs = item.operand.toIndex() orelse return error.TypeMismatch;
@@ -25729,6 +25730,7 @@ const PointerLayout = struct {
                     else => ty = .layout_only,
                 }
             } else if (ty == .layout_only) {
+                if (p.typeValue(f.raw.ty).wordPair()) |int| ty = .{ .wide = int };
                 // A value copy needs the address, not the pointee's layout.
                 if (f.raw.ty.toIndex()) |idx| if (p.tag(idx) == .ptr_type and p.data(idx).ptr_type.size == .one) {
                     const ptr = (try pointer.decode(&p.zir, f.raw.ty)).?;
@@ -31177,6 +31179,35 @@ fn switchExit(s: *Sema, block: Inst.Index, arm: switch_cases.Arm, result: Progra
     _ = try s.statementArm(block, target, arm.body, result, depth, ret);
 }
 
+fn returnTaggedSwitch(s: *Sema, i: Inst.Index, obj: Local, result: Program.Result, node: Ast.Node.Index, depth: u32) !void {
+    const zir = s.file.program.zir;
+    const block = zir.getSwitchBlock(i);
+    if (block.has_continue) return error.UnsupportedExpression;
+    const field = obj.tagged_field;
+    const pos = field.ty.tag_offset orelse return error.UnsupportedUnionTag;
+    var fields: switch_cases.UnionFields = .empty;
+    for (field.ty.variants) |v| try fields.put(s.arena, v.name, v.ty);
+    const arms = try switch_cases.unionArms(s.arena, zir, block, &fields, 63 - depth, null);
+    const tag = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = field.ptr, .offset = field.offset + pos } } });
+    s.runtime_depth += 1;
+    defer s.runtime_depth -= 1;
+    const pending = s.early_returns.items.len;
+    for (arms, 0..) |arm, n| {
+        const sel = arm.selection;
+        if (sel.tag_capture or sel.capture == .by_ref) return error.UnsupportedExpression;
+        defer s.endSelection(i, sel);
+        const split = if (n + 1 < arms.len) try s.switchRange(.{ .ty = byte, .ref = tag }, .{ .first = arm.field, .last = arm.field }) else null;
+        if (sel.capture == .by_val) {
+            const capture = block.payload_capture_placeholder.unwrap() orelse i;
+            try s.locals.put(s.arena, capture.toRef(), try s.variantPayload(obj, arm.field));
+        }
+        _ = try sel.expression(zir, i);
+        try s.returnArm(sel.body, result, node, depth + 1);
+        if (split) |guard| try s.afterGuard(guard);
+    }
+    return s.joinReturns(pending);
+}
+
 fn returnSwitch(s: *Sema, i: Inst.Index, key: Operand, sw: switch_cases.Switch, result: Program.Result, node: Ast.Node.Index, depth: u32, tail: ?Inst.Index) !void {
     const p = &s.file.program;
     defer s.endSwitchCapture(sw);
@@ -31251,7 +31282,9 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 }
                 // Errors and traps need no scalar peer type. Return from
                 // each prong, joining only the packed results when inlined.
-                const key, const sw = try s.decodeSwitch(i, depth, .expression);
+                const operand = try s.infer(p.zir.getSwitchBlock(i).main_operand, depth + 1, null);
+                if (operand == .tagged_field) return s.returnTaggedSwitch(i, operand, result, node, depth);
+                const key, const sw = try s.typedSwitch(i, depth, .expression, operand);
                 return s.returnSwitch(i, key, sw, result, node, depth, null);
             }
             if (isTry(p.tree, node)) {
@@ -40933,11 +40966,29 @@ fn loadVariant(s: *Sema, obj: Local, name: []const u8) !Local {
     return s.variantPayload(obj, index);
 }
 
+fn variantType(s: *Sema, tagged: *const Program.Record.Tagged, index: usize) !Program.Record.FieldType {
+    const v = tagged.variants[index];
+    if (v.resolved == null and v.layout_only == null) if (v.ty.toIndex()) |i| {
+        const file = s.files.by_path.get(tagged.file).?;
+        if (file.program.tag(i) == .field_ptr_load) {
+            const owner = try s.namedUnion(file, tagged.inst);
+            const record = try owner.qualifiedRecord(s, v.ty) orelse return error.UnsupportedUnionType;
+            if (record.hasBorrow(.any)) return error.UnsupportedUnionType;
+            return .{ .record = record };
+        }
+    };
+    return tagged.payload(index);
+}
+
 fn variantPayload(s: *Sema, obj: Local, index: usize) !Local {
     const field = obj.tagged_field;
     const tagged = field.ty;
     const pos = field.offset + tagged.payloadOffset();
-    const payload = try tagged.payload(index);
+    const payload = try s.variantType(tagged, index);
+    if (payload == .record) {
+        if (field.frozen != null) return error.UnsupportedBody;
+        return s.recordCopy(.{ .ty = payload.record, .ptr = try s.fieldPtr(field.ptr, pos), .borrows_local = field.borrows_local });
+    }
     if (payload == .array) return s.copyArrayField(field.ptr, pos, payload.array);
     if (payload == .error_union) {
         if (field.frozen != null) return error.UnsupportedBody;
@@ -42443,7 +42494,7 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
         if (!by_ref and (p.tag(operand) == .alloc_mut or p.tag(operand) == .resolve_inferred_alloc or p.tag(operand) == .make_ptr_const)) return error.UnsupportedExpression;
         var variants: switch_cases.UnionFields = .empty;
         const fields, const active, const selected = if (local == .tagged_field) blk: {
-            const index = frozenTag(local) orelse return error.UnsupportedExpression;
+            const index = frozenTag(local) orelse return null;
             for (local.tagged_field.ty.variants) |v| try variants.put(s.arena, v.name, v.ty);
             break :blk .{ &variants, index, try switch_cases.selectUnion(s.arena, p.zir, block, &variants, index, null) };
         } else blk: {

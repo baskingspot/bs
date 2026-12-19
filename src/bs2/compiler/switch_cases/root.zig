@@ -172,10 +172,8 @@ pub const UnionFields = std.array_hash_map.String(Inst.Ref);
 
 pub const UnionArm = struct { field: usize, selection: Selection };
 
-/// A runtime loop can revisit any inhabited field. Specialize each once,
-/// including inline and catch-all prongs, never once per iteration.
+/// Specialize each inhabited field once, including inline and catch-all prongs.
 pub fn unionArms(arena: Allocator, zir: Zir, block: Zir.UnwrappedSwitchBlock, fields: *const UnionFields, limit: usize, labels: anytype) ![]const UnionArm {
-    if (!block.has_continue) return error.UnsupportedExpression;
     if (fields.count() > limit or block.totalItemsLen() > limit) return error.ExpressionTooDeep;
     const arms = try arena.alloc(UnionArm, fields.count());
     var n: usize = 0;
