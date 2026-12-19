@@ -2170,6 +2170,23 @@ test "error type reads reuse reordered imports but invalidate changed membership
     }
 }
 
+test "error switch statements translate saved status codes before dispatch" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn probe(n: u8) u8 {
+        \\    var x: error{Z,A}!u8 = n;
+        \\    if (n == 1) x = error.Z;
+        \\    if (n == 2) x = error.A;
+        \\    if (x) |v| return v else |e| switch (e) {
+        \\        error.A => return 3,
+        \\        error.Z => return 7,
+        \\    }
+        \\}
+        \\export fn start() u8 { return probe(1) * 4 + probe(2) + probe(11); }
+    , "start", 42);
+}
+
 test "error switch statements bind the call payload only on success" {
     var s = Session.init(gpa);
     defer s.deinit();

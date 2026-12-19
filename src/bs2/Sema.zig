@@ -35300,10 +35300,15 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
     if (p.tag(block) == .switch_block_err_union) {
         const sw = p.zir.getSwitchBlock(block);
         const success = sw.non_err_case.?;
-        if (sw.catch_or_if_src_node_offset.unwrap().?.toAbsolute(s.baseline) != stmt or
-            !error_flow.callSyntax(p.tree, branch_ast.ast.cond_expr) or success.operand_is_ref) return unsupported;
+        if (sw.catch_or_if_src_node_offset.unwrap().?.toAbsolute(s.baseline) != stmt or success.operand_is_ref) return unsupported;
+        const operand = sw.main_operand.toIndex() orelse return unsupported;
         const saved = try s.saveCallTrace();
-        const call, const codes = try s.callWithErrorNames(sw.main_operand.toIndex() orelse return unsupported, depth);
+        const call, const codes = if (s.locals.contains(sw.main_operand) or s.unionVariable(operand) != null)
+            try s.savedWithErrorNames(operand)
+        else if (error_flow.callSyntax(p.tree, branch_ast.ast.cond_expr))
+            try s.callWithErrorNames(operand, depth)
+        else
+            return unsupported;
         var body = success.body;
         if (p.tag(body[0]) == .ensure_err_union_payload_void) {
             if (call.ty != .error_void) return error.TypeMismatch;
