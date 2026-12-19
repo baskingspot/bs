@@ -360,6 +360,18 @@ pub fn discardedSwitch(tree: Ast, zir: Zir, inst: Inst.Index, baseline: Node, re
     return if (node.toAbsolute(baseline) == rhs) rhs else null;
 }
 
+// AstGen omits dbg_var_val in comptime scopes. Bind the read at its
+// declaration so a later store cannot change the captured value.
+pub fn indexedConst(tree: Ast, zir: Zir, baseline: Node, body: []const Inst.Index, remaining: []const Node) bool {
+    if (remaining.len == 0 or tree.nodeTag(remaining[0]) != .simple_var_decl) return false;
+    const z: Reader = .{ .zir = zir };
+    const local = tree.simpleVarDecl(remaining[0]);
+    if (tree.tokenTag(local.ast.mut_token) != .keyword_const or local.ast.type_node != .none or
+        local.ast.init_node.unwrap() != z.data(body[0]).pl_node.src_node.toAbsolute(baseline)) return false;
+    for (body[1..]) |inst| if (z.tag(inst) == .dbg_var_val) return false;
+    return true;
+}
+
 pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, statements: []const Node, scope: Scope) error{UnsupportedBody}!void {
     const z: Reader = .{ .zir = zir };
     var counter = false;
@@ -373,6 +385,10 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
         const inst = body[pos];
         const tag = z.tag(inst);
         switch (tag) {
+            .elem_ptr_load => {
+                if (scope == .runtime_body and indexedConst(tree, zir, scope.runtime_body, body[pos..], statements[n..])) n += 1;
+                continue;
+            },
             .switch_block, .switch_block_err_union => {
                 if (scope == .runtime_body and discardedSwitch(tree, zir, inst, scope.runtime_body, statements[n..]) != null) n += 1;
                 continue;

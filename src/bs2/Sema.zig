@@ -36493,6 +36493,11 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         }
         if (pos == updates.return_start) break;
         switch (p.tag(inst)) {
+            .elem_ptr_load => {
+                if (!iteration.indexedConst(p.tree, p.zir, s.baseline, parts[0][pos..], statements[count..])) continue;
+                try s.bindLocal(inst.toRef());
+                count += 1;
+            },
             .compile_error => return s.compileError(inst),
             .switch_block, .switch_block_err_union => {
                 const node = iteration.discardedSwitch(p.tree, p.zir, inst, s.baseline, statements[count..]) orelse continue;
@@ -37732,7 +37737,11 @@ fn statementBranches(s: *Sema, block: Inst.Index, branch_ast: Ast.full.If, cond:
     const invert = fallback_node != null and p.tag(then_last) == .@"break" and exitsFunction(p.tag(last));
     // Only the isolated arm must terminate. The other arm can bind the
     // enclosing block's value, regardless of which arm appears first.
-    if (s.value_block != null and s.inline_loop == null and !invert and !exitsFunction(p.tag(then_last)) and try s.loopBreakValue(then_last) == null) return error.RuntimeArgument;
+    if (s.value_block != null and s.inline_loop == null and !invert and !exitsFunction(p.tag(then_last)) and try s.loopBreakValue(then_last) == null) {
+        // Two fallthrough arms leave the enclosing block's value untouched.
+        if (p.tag(then_last) != .@"break" or p.tag(last) != .@"break" or
+            try p.breakTarget(then_last) != block or try p.breakTarget(last) != block) return error.RuntimeArgument;
+    }
     if (branch_ast.error_token == null and p.tag(then_last) == .@"break") {
         if (fallback_node) |fallback| {
             const yes = singleStore(p, branch_ast.ast.then_expr, cond.yes);

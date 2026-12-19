@@ -11,6 +11,26 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "computed shuffle mask reads signed indices in a comptime loop" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const seed: []const i32 = &.{ -5, 3, -1 };
+        \\    const mask = comptime blk: {
+        \\        var indices: [3]i32 = undefined;
+        \\        for (&indices, 0..) |*elem, i| {
+        \\            const n = seed[i];
+        \\            if (n >= 0) { elem.* = @mod(n, 2); } else { elem.* = @mod(n, -3); }
+        \\        }
+        \\        break :blk indices;
+        \\    };
+        \\    const x = @shuffle(u8, @Vector(2, u8){ 7, 9 }, @Vector(3, u8){ 4, 2, 8 }, mask);
+        \\    return if (x[0] == 2 and x[1] == 9 and x[2] == 4) 42 else 0;
+        \\}
+    , "start", 42);
+}
+
 test "boolean vector result and parameter preserve lane order" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
