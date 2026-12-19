@@ -4697,14 +4697,16 @@ pub const Factory = struct {
         }
         if (body.len == 3) {
             const ptr = try pointer.decode(&p.zir, field.ty) orelse return error.UnsupportedSignature;
-            if (ptr.passing == .many or ptr.passing == .mutable_many) {
+            const slice = ptr.passing == .slice or ptr.passing == .mutable_slice;
+            if (slice or ptr.passing == .many or ptr.passing == .mutable_many) {
                 if (ptr.elem != body[0].toRef()) return error.UnsupportedSignature;
                 const slot = generic.captureSlot(p.zir, body[0]) orelse return error.UnsupportedSignature;
                 const elem: Element = switch (try f.capture(p, slot)) {
                     .inline_enum => |e| .{ .enumeration = e },
-                    .type_arg => |ty| .{ .scalar = try ty.scalar() },
+                    .type_arg => |ty| if (slice) return f.sliceField(p, body[0], field.ty) else .{ .scalar = try ty.scalar() },
                     else => return error.UnsupportedSignature,
                 };
+                if (slice) return .{ .slice = .{ .elem = elem, .writable = ptr.passing == .mutable_slice } };
                 return .{ .many = .{ .elem = elem, .passing = ptr.passing } };
             }
             return f.sliceField(p, body[0], field.ty);

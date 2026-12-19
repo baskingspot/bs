@@ -10,6 +10,40 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "enum array borrows share writes and reinitialization but not snapshots" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const box = "fn Box(comptime V: type) type { return struct { const View = struct { vals: []";
+    const body =
+        \\V };
+        \\    inline fn read() usize {
+        \\        comptime {
+        \\            var vals: [3]V = undefined;
+        \\            vals = .{ .red, .green, .blue };
+        \\            const a = View{ .vals = &vals };
+        \\            const b = View{ .vals = &vals };
+    ;
+    const end =
+        \\        }
+        \\    }
+        \\}; }
+        \\export fn start() usize {
+        \\    const E = @Enum(u8, .exhaustive, &.{"red", "green", "blue"}, &.{3, 7, 12});
+        \\    return Box(E).read();
+        \\}
+    ;
+    const alias = "a.vals[0] = a.vals[1]; vals[2] = .red; return @backingInt(vals[0]) + @backingInt(b.vals[0]) + @backingInt(a.vals[2]);";
+    const reset = "vals = undefined; a.vals[0] = .green; return @backingInt(b.vals[0]);";
+    const copy = "const old = vals; a.vals[0] = .green; return @backingInt(b.vals[0]) + @backingInt(old[0]);";
+    try tests.checkSource(&s, box ++ body ++ alias ++ end, "start", 17);
+    try tests.checkSource(&s, box ++ body ++ reset ++ end, "start", 7);
+    try tests.checkSource(&s, box ++ body ++ "vals = .{ .blue, .red, .green }; return @backingInt(a.vals[0]) + @backingInt(b.vals[2]);" ++ end, "start", 19);
+    try tests.checkSource(&s, box ++ body ++ copy ++ end, "start", 10);
+    try testing.expectError(error.Uninitialized, s.begin(box ++ body ++ "vals = undefined; a.vals[1] = .red; return @backingInt(b.vals[0]);" ++ end, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(box ++ "const " ++ body ++ alias ++ end, "start"));
+    try testing.expectError(error.RuntimeArgument, s.begin(box ++ body ++ "a.vals[0] = .green; return @intFromPtr(b.vals.ptr);" ++ end, "start"));
+}
+
 test "comptime scalar slice and local view share edited global data" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -2593,15 +2593,17 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                     if (array.sentinel != .none) return error.UnsupportedBody;
                     const query: LayoutQuery = .{ .sema = s, .file = s.file };
                     const len = try query.length(array.len, 0);
-                    const enumeration = try s.enumTarget(array.elem_type);
-                    const lane = if (enumeration) |e| e.tag else try (try s.boundType(array.elem_type)).integer();
+                    if (try s.enumTarget(array.elem_type)) |e| {
+                        if (e.tag.bits() > 64) return error.UnsupportedBody;
+                        const seq = try s.arrayStorage(.{ .enumeration = e }, len, null);
+                        try s.bindMutableAggregate(store.lhs, .{ .sequence = seq });
+                        continue;
+                    }
+                    const lane = try (try s.boundType(array.elem_type)).integer();
                     if (lane.bits() > 64 or len > max_vector_lanes) return error.UnsupportedBody;
                     const values = try s.arena.alloc(?Literal, len);
                     @memset(values, null);
-                    try s.locals.put(s.arena, store.lhs, .{ .comptime_array = .{
-                        .runtime_depth = s.runtime_depth,
-                        .slots = if (enumeration) |e| .{ .tags = .{ .ty = e, .values = values } } else .{ .integers = .{ .lane = lane, .values = values } },
-                    } });
+                    try s.locals.put(s.arena, store.lhs, .{ .comptime_array = .{ .runtime_depth = s.runtime_depth, .slots = .{ .integers = .{ .lane = lane, .values = values } } } });
                     continue;
                 };
                 const initial_value = try s.typedAggregate(target, store.rhs, &components);
@@ -2669,6 +2671,12 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                 if (s.locals.get(store.lhs)) |local| switch (local) {
                     .comptime_record => |record| {
                         try s.assignComptimeRecord(record, store.rhs);
+                        continue;
+                    },
+                    .sequence => |seq| {
+                        if (!seq.array or seq.writer != store.lhs or seq.elem != .enumeration or store.rhs != .undef) return error.TypeMismatch;
+                        const layout = try seq.elem.layout().array(try seq.fixedLen(s));
+                        if (layout.size != 0) try s.poison(seq.ptr, try s.coerce(.{ .literal = layout.size }, usize_type));
                         continue;
                     },
                     .comptime_integer, .comptime_strings, .comptime_optional, .comptime_address, .optional_slot, .single_slot, .single_payload, .union_slot, .packed_ptr, .pointer, .cursor, .vector_storage => {},
@@ -13944,8 +13952,7 @@ fn enumTarget(s: *Sema, target: Inst.Ref) anyerror!?*const Enum {
     if (ref.toIndex()) |i| if (p.tag(i) == .elem_type) {
         const ptr = s.resultLocationPtr(i) catch return null;
         if (s.variables.get(ptr)) |v| return v.enum_type;
-        if (s.locals.get(ptr)) |v| if (v == .enum_slot) return v.enum_slot.ty;
-        if (s.pointerLocal(ptr)) |v| if (v == .comptime_element and v.comptime_element.array.slots == .tags) return v.comptime_element.array.slots.tags.ty;
+        if (s.pointerLocal(ptr)) |v| if (v == .enum_slot) return v.enum_slot.ty;
         if (try s.resultField(ptr, 0)) |field| if (field.ty == .tag) return s.fieldEnum(field.record, field.ty);
     };
     if (ref.toIndex()) |i| if (isTypeQuery(p, i)) try s.bindLocal(ref);
@@ -15869,6 +15876,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
             .literal_view => |view| .{ .literal_view = view },
             .function => |value| .{ .function = value },
             .integer => |ptr| .{ .pointer = ptr },
+            .enumeration => |slot| .{ .enum_slot = slot },
             .slice => |slot| .{ .descriptor = slot },
             .field => |address| address.value(),
             .scalar => |ptr| .{ .scalar_ptr = ptr },
@@ -20996,6 +21004,7 @@ const ElementAddress = union(enum) {
     field: FieldAddress,
     address: Cursor,
     integer: Pointer,
+    enumeration: @FieldType(Local, "enum_slot"),
     scalar: @FieldType(Local, "scalar_ptr"),
     lane: @FieldType(Local, "lane_ptr"),
     slice: Descriptor,
@@ -21094,6 +21103,7 @@ fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !Elem
         if (use != .store or !writableElement(seq, target.lhs)) return error.TypeMismatch;
         return .{ .type_id = try s.elementPtr(seq, index) };
     }
+    if (seq.elem == .enumeration) return .{ .enumeration = try s.enumElement(seq, target.lhs, index) };
     if (seq.elem == .vector) {
         if (use != .store or !writableElement(seq, target.lhs)) return error.TypeMismatch;
         return .{ .vector = try s.vectorSlots(try s.elementPtr(seq, index), seq.elem.vector) };
@@ -26689,6 +26699,15 @@ fn recordElementAddress(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) 
     };
 }
 
+fn enumElement(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) !@FieldType(Local, "enum_slot") {
+    return .{
+        .ty = seq.elem.enumeration,
+        .ptr = try s.elementPtr(seq, index),
+        .writable = writableElement(seq, base),
+        .alignment = s.offsetProof(seq.alignment, seq.allow_zero, seq.elem, index).alignment,
+    };
+}
+
 fn integerElement(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) !Pointer {
     if (seq.elem != .scalar or seq.elem.scalar != .integer) return error.TypeMismatch;
     const proof = s.offsetProof(seq.alignment, seq.allow_zero, seq.elem, index);
@@ -27348,12 +27367,6 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (base == .function_records and (op == .elem_ptr_load or op == .elem_ptr_node)) {
         const index = try s.tupleIndex(start_ref, depth, base.function_records.len);
         return .{ .function_record = base.function_records[index] };
-    }
-    if (base == .comptime_array and base.comptime_array.slots == .tags and op == .elem_ptr_load) {
-        const tags = base.comptime_array.slots.tags;
-        const index = try s.tupleIndex(start_ref, depth, tags.values.len);
-        const value = tags.values[index] orelse return error.Uninitialized;
-        return .{ .enum_value = .{ .ty = tags.ty, .ref = try s.add(try s.constant(value, tags.ty.tag)) } };
     }
     if (base == .array_snapshot and op == .slice_end) {
         const cell = base.array_snapshot.cell;
@@ -28021,16 +28034,11 @@ const LiteralView = struct {
 const InlineArray = struct {
     const Type = struct { ref: Inst.Ref, scope: ?names.Container = null };
     runtime_depth: u32,
-    slots: union(enum) {
-        integers: struct { lane: Int, values: []?Literal },
-        tags: struct { ty: *const Enum, values: []?Literal },
-        names: []?[]const u8,
-        types: []?Type,
-    },
+    slots: union(enum) { integers: struct { lane: Int, values: []?Literal }, names: []?[]const u8, types: []?Type },
 
     fn len(a: InlineArray) usize {
         return switch (a.slots) {
-            inline .integers, .tags => |items| items.values.len,
+            .integers => |ints| ints.values.len,
             .names => |items| items.len,
             .types => |items| items.len,
         };
@@ -28532,6 +28540,7 @@ fn storeArrayElements(s: *Sema, dst: ir.Ref, elem: Program.Element, ptrs: []cons
         const operand = try stores.take(ptr.toRef());
         switch (elem) {
             .scalar => |scalar| try s.storeScalar(dst, offset, scalar, operand, depth),
+            .enumeration => |ty| try s.storeTag(dst, offset, ty, operand, depth),
             .record_address => |record| {
                 if (try s.storeRecordPointer(dst, offset, record, .{ .target = null, .writable = true }, operand, depth)) borrows_local = true;
             },
@@ -28793,7 +28802,7 @@ fn copyToFreshArray(s: *Sema, ptr: ir.Ref, src: ir.Ref, bytes: u32) !void {
 
 fn arrayCopy(s: *Sema, seq: Sequence) !Local {
     switch (seq.elem) {
-        .scalar, .slice, .row, .vector_row, .vector, .address => {},
+        .scalar, .enumeration, .slice, .row, .vector_row, .vector, .address => {},
         .record => |record| if (record.hasBorrow(.any)) return error.UnsupportedBody,
         else => return error.UnsupportedBody,
     }
@@ -31197,6 +31206,11 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         }
         if (addr == .union_slot) return s.assignUnion(addr.union_slot, store.rhs);
         if (addr == .vector) return s.assignVector(addr.vector, store.rhs, 0);
+        if (addr == .enumeration) {
+            const slot = addr.enumeration;
+            if (!slot.writable) return error.TypeMismatch;
+            return s.storeTag(slot.ptr, 0, slot.ty, store.rhs, 0);
+        }
         if (addr == .tuple_slice) {
             const t = addr.tuple_slice.storage;
             const index = addr.tuple_slice.index;
@@ -31443,10 +31457,6 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
                 .integers => |ints| {
                     const ref = try s.scalarValue(.{ .integer = ints.lane }, store.rhs, 0);
                     ints.values[elem.index] = s.knownInt(.typed(ints.lane, ref)) orelse return error.RuntimeArgument;
-                },
-                .tags => |tags| {
-                    const ref = try s.enumFieldValue(tags.ty, store.rhs, 0);
-                    tags.values[elem.index] = s.knownInt(.typed(tags.ty.tag, ref)) orelse return error.RuntimeArgument;
                 },
                 .names => |items| items[elem.index] = try s.stringArgument(store.rhs, 0),
                 .types => |items| {
@@ -33261,6 +33271,7 @@ const ForInputs = struct {
                     };
                     if (item.borrow != .none) {
                         if (seq.elem == .record) break :blk (try s.recordElementAddress(seq, item.borrow, index)).value();
+                        if (seq.elem == .enumeration) break :blk .{ .enum_slot = try s.enumElement(seq, item.borrow, index) };
                         break :blk .{ .pointer = try s.integerElement(seq, item.borrow, index) };
                     }
                     break :blk try s.elementValue(seq, index, item.capture);
