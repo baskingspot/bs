@@ -53321,7 +53321,7 @@ fn switchRange(s: *Sema, key: Typed, range: switch_cases.Range) !ir.Ref {
 
 fn armOperand(s: *Sema, ref: Inst.Ref) Inst.Ref {
     const p = &s.file.program;
-    // AstGen pushes the enclosing call, initializer, assignment or folded return location
+    // AstGen pushes the enclosing shift, call, initializer, assignment or folded return location
     // into each arm. The consumer checks the type of the joined value.
     if (ref.toIndex()) |i| if (p.tag(i) == .as_node and !s.locals.contains(ref)) {
         const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
@@ -53331,7 +53331,7 @@ fn armOperand(s: *Sema, ref: Inst.Ref) Inst.Ref {
             else => {},
         };
     };
-    return ref;
+    return shiftOperand(p, ref);
 }
 
 fn optionalPeer(s: *const Sema, ref: Inst.Ref) bool {

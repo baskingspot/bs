@@ -10,6 +10,19 @@ const execute = @import("tests.zig").execute;
 const native = @import("tests.zig").native;
 const prepareGraph = @import("tests.zig").prepareGraph;
 
+test "conditional vector shift counts reduce each lane before checking the count" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn probe(x: @Vector(2, i5), n: @Vector(2, u3)) u8 {
+        \\    const left = x << if (comptime @as(?u3, 5)) |b| n % @as(@Vector(2, u3), @splat(b)) else n;
+        \\    const right = x >> if (comptime @as(?u3, 5)) |b| n % @as(@Vector(2, u3), @splat(b)) else n;
+        \\    return if (left[0] == -16 and left[1] == 4 and right[0] == -1 and right[1] == 0) 42 else 1;
+        \\}
+        \\export fn start() u8 { return probe(.{ -3, 1 }, .{ 4, 7 }); }
+    , "start", 42);
+}
+
 test "inferred wide conditional evaluates the shift only in its selected arm" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
