@@ -29003,10 +29003,28 @@ fn literalOwner(s: *Sema, ty: Inst.Ref) !?*const Program.Record {
 fn recordLiteral(s: *Sema, source: *const Program, record: *const Program.Record, name: []const u8) !Local {
     const file = s.files.by_path.get(record.file).?;
     const p = &file.program;
-    if (record.fileOwned()) {
+    const local = if (file == s.file and !record.fileOwned()) s.localOrdinal(record.inst) catch null else null;
+    if (local == null and record.factory == null) {
+        const member = try names.findMember(&p.zir, .file, p.zir.typeDecls(record.inst), name) orelse return error.MissingMember;
+        const decl = p.zir.getDeclaration(member);
+        if (p != source and !decl.is_pub) return error.PrivateFunction;
+        try p.checkDecl(decl);
+        if (decl.kind != .@"const" or decl.linkage != .normal) return error.TypeMismatch;
         var parent: Inst.Index = .main_struct_inst;
         var symbol: []const u8 = undefined;
         const index = blk: {
+            if (record.inst == .main_struct_inst) {
+                symbol = file.path;
+                break :blk p.decls.getIndex(name) orelse return error.MissingMember;
+            }
+            if (record.name.len == 0) {
+                // A selector arm has no declaring name. Its member's type
+                // annotation must resolve back to this exact arm.
+                const ty = try p.declName(try p.result(decl.type_body orelse return error.TypeMismatch));
+                const i = p.decls.getIndex(ty) orelse return error.TypeMismatch;
+                symbol = file.symbols[i];
+                break :blk i;
+            }
             if (p.decls.getIndex(record.name)) |i| if (namespace.container(&p.zir, p.decls.values()[i]) == record.inst) {
                 symbol = file.symbols[i];
                 break :blk i;
@@ -29021,17 +29039,11 @@ fn recordLiteral(s: *Sema, source: *const Program, record: *const Program.Record
             symbol = try std.mem.join(s.arena, ":", path.names);
             break :blk root;
         };
-        const member = try names.findMember(&p.zir, .file, p.zir.typeDecls(record.inst), name) orelse return error.MissingMember;
-        const decl = p.zir.getDeclaration(member);
-        if (p != source and !decl.is_pub) return error.PrivateFunction;
-        try p.checkDecl(decl);
-        if (decl.kind != .@"const" or decl.linkage != .normal) return error.TypeMismatch;
         // Layout alone cannot guard a folded initializer across edits.
         if (file == s.file) try s.reads.append(s.arena, .declSource(p, index)) else try s.visit(&.{});
         return try s.selfRecordConstant(record.inst, decl, .{ .file = file, .record = record, .symbol = symbol, .parent = parent }) orelse error.TypeMismatch;
     }
-    if (file != s.file) return error.UnsupportedExpression;
-    const decl = try s.localMember(try s.localOrdinal(record.inst), name);
+    const decl = try s.localMember(local orelse return error.UnsupportedExpression, name);
     if (decl.kind != .@"const" or decl.linkage != .normal) return error.TypeMismatch;
     return try s.selfRecordConstant(record.inst, decl, null) orelse error.TypeMismatch;
 }
@@ -29046,9 +29058,21 @@ fn selfRecordConstant(s: *Sema, owner: Inst.Index, decl: Program.Decl, named: ?s
     if (!optional and !address and !try p.isThisBody(annotation)) {
         if (named == null or annotation.len != 2 or p.tag(annotation[0]) != .decl_val or try p.result(annotation) != annotation[0].toRef()) return null;
         const name = try p.declName(annotation[0].toRef());
-        if (try names.findMember(&p.zir, .file, p.zir.typeDecls(owner), name) != null) return null;
-        const id = namespace.declaringName(&p.zir, p.zir.typeDecls(named.?.parent), owner) orelse return null;
-        if (!std.mem.eql(u8, p.zir.nullTerminatedString(id), name)) return null;
+        const member = try names.findMember(&p.zir, .file, p.zir.typeDecls(owner), name);
+        if (owner == .main_struct_inst) {
+            if (!try p.isThisAlias(member orelse return null)) return null;
+        } else if (member != null) {
+            return null;
+        } else if (named.?.record.name.len == 0) {
+            var reached: std.ArrayList(Files.Namespace) = .empty;
+            var origin: Files.Origin = .empty;
+            const ns = try s.files.bind(.alias, s.arena, file, .decl(name), &reached, &origin) orelse return null;
+            if (s.files.by_path.values()[ns.file] != file or ns.container != owner) return null;
+            try s.visit(reached.items);
+        } else {
+            const id = namespace.declaringName(&p.zir, p.zir.typeDecls(named.?.parent), owner) orelse return null;
+            if (!std.mem.eql(u8, p.zir.nullTerminatedString(id), name)) return null;
+        }
     }
     if (address and file != s.file) return error.UnsupportedExpression;
     const body = decl.value_body orelse return null;

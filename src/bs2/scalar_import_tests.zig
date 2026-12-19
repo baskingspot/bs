@@ -6,6 +6,31 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "record defaults use the selected struct and file's own constants" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const lib =
+        \\const Self = @This();
+        \\n: u8,
+        \\pub const empty: Self = .{ .n = 17 };
+        \\const Selected = switch (@import("builtin").os.tag) {
+        \\    .windows => void,
+        \\    else => struct {
+        \\        n: u8,
+        \\        pub const empty: Selected = .{ .n = 25 };
+        \\    },
+        \\};
+        \\pub const Options = struct { selected: Selected = .empty, file: Self = .empty };
+    ;
+    const root =
+        \\export fn start() u8 {
+        \\    const opts: @import("lib.zig").Options = .{};
+        \\    return opts.selected.n + opts.file.n;
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "lib.zig", .bytes = lib } }, "start", 42);
+}
+
 test "projected optional integer keeps its type through orelse return" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
