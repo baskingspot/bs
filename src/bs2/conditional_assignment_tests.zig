@@ -23,6 +23,54 @@ test "a labeled arm assigns the array before yielding its address" {
     , "start", 42);
 }
 
+test "null preserves an array pointer's bound, constness and storage origin" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(skip: bool, n: u8) u8 {
+        \\    var buf: [2]u8 = undefined;
+        \\    var maybe = if (skip) null else fill: {
+        \\        buf = .{ n, 9 };
+        \\        break :fill &buf;
+        \\    };
+        \\    const data = maybe orelse return 3;
+        \\    maybe = null;
+        \\    if (maybe != null) return 4;
+        \\    data[1] += data[0];
+        \\    return buf[1];
+        \\}
+        \\fn read(take: bool, buf: *const [2]u8) u8 {
+        \\    const maybe = if (take) buf else null;
+        \\    if (@TypeOf(maybe) != @TypeOf(null, buf)) return 6;
+        \\    const data = maybe orelse return 1;
+        \\    if (@TypeOf(data) != *const [2]u8) return 8;
+        \\    return data[1];
+        \\}
+        \\export fn start() u8 {
+        \\    const buf = [2]u8{ 4, 7 };
+        \\    return pick(true, 5) + pick(false, 22) + read(true, &buf) + read(false, &buf);
+        \\}
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn write(take: bool, buf: *const [2]u8) u8 {
+        \\    const maybe = if (take) buf else null;
+        \\    const data = maybe orelse return 0;
+        \\    data[0] = 7;
+        \\    return data[0];
+        \\}
+        \\export fn start() u8 { const buf = [2]u8{ 1, 2 }; return write(true, &buf); }
+    , "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn escape(take: bool, fallback: *[2]u8) *[2]u8 {
+        \\    var buf = [2]u8{ 1, 2 };
+        \\    const maybe = if (take) &buf else null;
+        \\    const data = maybe orelse return fallback;
+        \\    return data;
+        \\}
+        \\export fn start() u8 { var buf: [2]u8 = undefined; return escape(true, &buf)[0]; }
+    , "start"));
+}
+
 test "branch hints leave short circuit and fallback effects on the selected edge" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

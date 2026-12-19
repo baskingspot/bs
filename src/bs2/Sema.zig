@@ -17570,21 +17570,20 @@ fn inferVariable(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref) !?Variable {
         try s.locals.put(s.arena, dest, value);
         return null;
     }
-    if (value == .sequence and value.sequence.array_ptr) {
-        const seq = value.sequence;
+    if (value.peerSequence()) |seq| if (seq.array_ptr) {
         if (s.evaluation.depth != 0) {
             try s.locals.put(s.arena, dest, value);
             return null;
         }
         if (seq.elem != .scalar) return error.UnsupportedSignature;
-        const cursor = try s.newCursor(seq.elem, if (seq.writer == .none) .const_array else .mutable_array, false);
+        const cursor = try s.newCursor(seq.elem, if (seq.writer == .none) .const_array else .mutable_array, value == .optional_slice);
         cursor.field_alignment = seq.alignment;
         cursor.array_len = try seq.fixedLen(s);
         cursor.sentinel_bits = seq.exactSentinel(s);
         try s.storeCursorAddress(cursor, seq.ptr, seq.local_storage);
         try s.locals.put(s.arena, dest, .{ .cursor = cursor });
         return null;
-    }
+    };
     if (value == .sequence and value.sequence.array and !s.locals.contains(rhs)) {
         const tag = s.file.program.tag(rhs.toIndex().?);
         if (!error_flow.isCall(tag) and tag != .array_cat and tag != .deref and tag != .decl_val) return error.UnsupportedBody;
@@ -18183,6 +18182,7 @@ fn storePointer(s: *Sema, cursor: *Cursor, rhs: Inst.Ref, depth: u32) !void {
         return s.storeCursorAddress(cursor, ptr.ptr, true);
     }
     if (cursor.passing.isArray()) {
+        if (cursor.optional and rhs == .null_value) return s.storeCursorAddress(cursor, try s.coerce(.{ .literal = 0 }, usize_type), false);
         if (rhs.toIndex()) |i| if (s.file.program.tag(i) == .ptr_from_int) {
             const ptr = try s.addressFromInt(i, alignmentBytes(cursor.elem, cursor.field_alignment), depth, false);
             return s.storeCursorAddress(cursor, ptr, s.mayBorrowLocal(ptr));
@@ -30053,10 +30053,10 @@ fn lowerArm(s: *Sema, block: Inst.Index, source: ArmSource, body: []const Inst.I
 }
 
 fn mergeSequence(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, a: PointerPeers.Arm, b: PointerPeers.Arm, peer: PointerPeer, writer: Inst.Ref) !Sequence {
-    // A shared constant length needs no transfer. Define it after the
-    // join so neither arm's private definition escapes its block.
-    const len = s.knownInt(.typed(usize_type, a.len.?));
-    const fixed = len != null and len == s.knownInt(.typed(usize_type, b.len.?));
+    // Array pointers carry their bound in the type, even on a null edge.
+    // Define a shared length after the join, outside either arm's scope.
+    const len = if (peer.len) |bound| bound else s.knownInt(.typed(usize_type, a.len.?));
+    const fixed = peer.len != null or (len != null and len == s.knownInt(.typed(usize_type, b.len.?)));
     if (!fixed) try s.joinOperands(yes, no, &.{ a.ptr, a.len.? }, &.{ b.ptr, b.len.? });
     return .{
         .elem = peer.elem,
@@ -33112,7 +33112,11 @@ const PointerPeers = struct {
 
     fn result(peers: PointerPeers) !PointerPeer {
         var peer = peers.resolved orelse return error.TypeMismatch;
-        if (peers.has_null and pointer_type.nullPeer(peer.size()) != .zero_address) return error.TypeMismatch;
+        if (peers.has_null and pointer_type.nullPeer(peer.size()) != .zero_address) {
+            if (peer.len == null or peer.allow_zero) return error.TypeMismatch;
+            peer.optional = true;
+        }
+        if (peer.optional and (peer.size() == .many or peer.size() == .c)) return error.TypeMismatch;
         if (peers.tuple) {
             if (!peer.sizes.contains(.slice)) return error.TypeMismatch;
             peer.sentinel = null;
@@ -33580,7 +33584,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
                 }, null));
             }
             const ty = try peer.typeValue();
-            if (peer.optional) return .{ .optional_pointer_type = try .init(try scalarTypeValue(peer.elem.scalar), .slice, ty.pointer.attrs, peer.sentinel) };
+            if (peer.optional) return .{ .optional_pointer_type = (try s.infoPayload(.{ .type_value = ty })).pointer_info };
             return .{ .type_value = ty };
         }
         if (index == 0 and local.arrayValue() and local.sequence.elem == .address) {
