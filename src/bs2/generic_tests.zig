@@ -75,6 +75,27 @@ test "comptime unions preserve the declared type, active field and payload" {
     , "start"));
 }
 
+test "assigning a factory result to a parameter copy reads the old fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Pair(comptime T: type) type { return struct { a: T, b: T }; }
+        \\fn Other(comptime T: type) type { return struct { a: T, b: T }; }
+        \\fn make(comptime T: type) Pair(T) { return .{ .a = 3, .b = 8 }; }
+        \\fn check(comptime T: type, original: Pair(T)) T {
+        \\    var p = original;
+        \\    p = change(T, p, p.a);
+        \\    if (original.a != 3 or original.b != 8) return 0;
+        \\    return p.a * 10 + p.b;
+        \\}
+        \\export fn start() u8 { return check(u8, make(u8)); }
+        \\fn change(comptime T: type, p: Pair(T), bias: T)
+    ;
+    const body = "(T) { return .{ .a = p.b + bias, .b = p.a }; }";
+    try tests.checkSource(&s, source ++ " Pair" ++ body, "start", 113);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ " Other" ++ body, "start"));
+}
+
 test "computed record parameters use the producing factory specialization" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -29536,9 +29536,13 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         if (dest.record.borrow != .none or !dest.record.writable(store.lhs)) return error.TypeMismatch;
         const src = try s.recordOperand(store.rhs, dest.record.ty, 0);
         if (dest.record.ty.factory != null) {
-            const a = dest.record.producer orelse return error.UnsupportedBody;
-            const b = src.producer orelse return error.UnsupportedBody;
-            if (a != b) {
+            if (dest.record.producer == null or src.producer == null) {
+                // A parameter has no producing call to rebind. Recheck nominal
+                // identity on edits even when the two layouts stay the same.
+                try s.visit(&.{});
+            } else if (dest.record.producer != src.producer) {
+                const a = dest.record.producer.?;
+                const b = src.producer.?;
                 const dep = &s.bindings.items[@max(a, b)].dependency;
                 if (dep.assigned_from) |prev| if (prev != @min(a, b)) return error.UnsupportedBody;
                 dep.assigned_from = @min(a, b);
