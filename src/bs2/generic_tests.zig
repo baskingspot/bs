@@ -2727,6 +2727,62 @@ test "anytype writes through aliased array pointers on every call" {
     }
 }
 
+test "inline tuples keep the external record pointer through forwarding" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const State = struct { bytes: []const u8, n: u8 };
+        \\const Other = struct { bytes: []const u8, n: u8 };
+        \\fn read(args: anytype) u8 {
+        \\    if (@TypeOf(args[0]) != *State or @TypeOf(args[0]) == *Other) return 0;
+        \\    return args[0].bytes[1] + args[0].n;
+        \\}
+        \\fn forward(args: anytype) u8 { return read(args); }
+        \\fn run(userdata: ?*anyopaque) u8 {
+        \\    const t: *State = @ptrCast(@alignCast(userdata));
+        \\    const args = .{t};
+        \\    t.n = 9;
+        \\    return forward(args);
+        \\}
+        \\export fn start() u8 {
+        \\    var state: State = .{ .bytes = "a!", .n = 1 };
+        \\    return run(&state);
+        \\}
+    , "start", 42);
+}
+
+test "inline tuples reject pointers projected from local records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.UnsupportedExpression, s.begin(
+        \\const State = struct { n: u8 };
+        \\fn read(args: anytype) u8 { return args[0].n; }
+        \\export fn start() u8 {
+        \\    var state: State = .{ .n = 42 };
+        \\    const raw: *anyopaque = &state;
+        \\    const t: *State = @ptrCast(@alignCast(raw));
+        \\    return read(.{t});
+        \\}
+    , "start"));
+}
+
+test "inline tuple record pointers count against the call borrow budget" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.BudgetExceeded, s.begin(
+        \\const State = struct { n: u8 };
+        \\fn read(args: anytype) u8 { return args[0][0].n; }
+        \\fn run(t: *const State) u8 {
+        \\    const row = .{ t, t, t, t, t };
+        \\    return read(.{ row, row, row, row, row });
+        \\}
+        \\export fn start() u8 {
+        \\    const state: State = .{ .n = 42 };
+        \\    return run(&state);
+        \\}
+    , "start"));
+}
+
 test "anytype forwards tuple strings and named pointers to fixed parameters" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

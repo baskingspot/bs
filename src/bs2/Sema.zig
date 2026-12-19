@@ -35528,7 +35528,7 @@ fn tupleOperand(s: *Sema, ty: Program.TypeValue, ref: Inst.Ref, depth: u32) !Loc
 }
 
 fn tupleCoercion(s: *Sema, ty: Program.TypeValue, value: Local) !Local {
-    if (ty == .tuple_record) return if (value == .record and (try s.tupleFieldRecord(ty)).sameType(value.record.ty)) value else error.TypeMismatch;
+    if (ty == .tuple_record) return if (value == .record and value.record.borrow == .none and (try s.tupleFieldRecord(ty)).sameType(value.record.ty)) value else error.TypeMismatch;
     if (ty == .vector) return s.coerceVector(value, ty.vector);
     if (ty.indirectInt()) |int| return indirectLocal(ty, try s.wordPointer(.{ .integer = int }, value));
     if (ty.wordPair()) |int| return .{ .wide = try s.wideOperand(value, int) };
@@ -35740,36 +35740,55 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
             .incomplete_pointer => |ptr| if (ptr.optional or ptr.base != null) return error.UnsupportedExpression,
             .scalar_ptr, .slice_ptr, .optional_single => {},
             .integer, .wide, .wide_int, .spill, .boolean, .float, .float_literal, .extended_pair, .extended_float, .type_value, .nominal_type, .source_location, .enum_value, .tuple, .void_value, .anonymous, .null_value, .enum_literal, .optional_slice => {},
-            .record => |r| if (r.borrow != .none or r.ty.hasBorrow(.any)) return error.UnsupportedExpression,
+            .record => |r| {
+                if (r.borrow == .none) {
+                    if (r.ty.hasBorrow(.any)) return error.UnsupportedExpression;
+                    continue;
+                }
+                // Expansion shares the IR address and nominal type, never the
+                // caller's ZIR binding. Local projections still need that binding.
+                if (r.local_projection or r.borrows_local or r.context_owner != null) return error.UnsupportedExpression;
+                if (r.writer) |base| {
+                    const owner = s.locals.get(base) orelse return error.UnsupportedExpression;
+                    if (owner != .record or owner.record.borrow == .none) return error.UnsupportedExpression;
+                }
+                element.record.writer = null;
+            },
             else => return error.UnsupportedExpression,
         }
     }
     return .{ .tuple = .{ .values = elements, .fields = try s.inferredTupleFields(elements), .inferred = true } };
 }
 
-fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, borrows_local: *bool, remaining: *usize, depth: u32) !bool {
+fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *CallArguments, remaining: *usize, depth: u32) !bool {
     if (depth >= 64) return error.ExpressionTooDeep;
     // Aliases can repeat the same subtree exponentially many times.
     if (elements.len > remaining.*) return error.BudgetExceeded;
     remaining.* -= elements.len;
     var needs_expansion = false;
     for (elements) |element| switch (element) {
+        .record => |r| {
+            if (is_comptime) return error.RuntimeArgument;
+            if (r.borrow == .none) continue;
+            try frame.rememberRecord(.{ .base = null, .ty = r.ty, .writable = r.borrow == .writable, .local = false });
+            needs_expansion = true;
+        },
         inline .captured_error, .enum_value => |e| {
             if (is_comptime and s.values.items[e.ref].kind != .constant) return error.RuntimeArgument;
             needs_expansion = true;
         },
         .tuple => |tuple| {
             needs_expansion = true;
-            _ = try s.checkTuple(tuple.values, is_comptime, borrows_local, remaining, depth + 1);
+            _ = try s.checkTuple(tuple.values, is_comptime, frame, remaining, depth + 1);
         },
         inline .pointer, .scalar_ptr, .slice_ptr, .optional_single, .optional_slice, .incomplete_pointer => |ptr, tag| {
             if (is_comptime) return error.RuntimeArgument;
             const local = if (tag == .incomplete_pointer) ptr.local else ptr.local_storage;
-            if (local) borrows_local.* = true;
+            if (local) frame.local.data = true;
             needs_expansion = true;
         },
         .sequence => |seq| {
-            if (seq.local_storage) borrows_local.* = true;
+            if (seq.local_storage) frame.local.data = true;
             if (!is_comptime) continue;
             const ptr = s.values.items[seq.ptr].kind;
             if (ptr != .data or s.values.items[seq.len].kind != .constant) return error.RuntimeArgument;
@@ -37266,7 +37285,8 @@ const CallArguments = struct {
         if (signed) a.signed.set(span.start);
     }
 
-    fn rememberRecord(a: *CallArguments, record: RecordPointer) void {
+    fn rememberRecord(a: *CallArguments, record: RecordPointer) !void {
+        if (a.record_count == a.records.len) return error.BudgetExceeded;
         a.records[a.record_count] = record;
         a.record_count += 1;
     }
@@ -37469,7 +37489,7 @@ const CallArguments = struct {
                         const ptr = value.incomplete_pointer;
                         break :blk .{ .ptr = ptr.ptr, .base = ptr.base, .local = ptr.local };
                     } else try s.recordAddress(arg, ty.elem, writable, false, ty.alignment, depth);
-                    a.rememberRecord(.{ .base = address.base, .writable = writable, .local = address.local, .local_address = address.local });
+                    try a.rememberRecord(.{ .base = address.base, .writable = writable, .local = address.local, .local_address = address.local });
                     a.inputs[slot] = address.ptr;
                 },
                 else => return error.UnsupportedSignature,
@@ -37509,7 +37529,7 @@ const CallArguments = struct {
         } else if (ty.elem == .record) {
             const record = if (op.inferred != .none) op.inferred.record else try s.recordInput(op.call, arg, ty.elem, depth + 1);
             if (span.len != 0) {
-                a.rememberRecord(.snapshot(record));
+                try a.rememberRecord(.snapshot(record));
                 a.inputs[slot] = try s.recordArgument(record);
             }
         } else if (op.enum_type) |e| {
@@ -38127,7 +38147,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         if (first.passing == .writable and !receiver_writable) return error.TypeMismatch;
         const span = try sig.place(&frame.layout, 0);
         if (span.len != 0) {
-            frame.rememberRecord(if (first.passing == .value) .snapshot(obj) else .{
+            try frame.rememberRecord(if (first.passing == .value) .snapshot(obj) else .{
                 .base = obj.writer,
                 .ty = obj.ty,
                 .writable = first.passing == .writable,
@@ -38151,7 +38171,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 const value = if (op.value) |v| v.* else try s.inferArgument(i, arg, depth + 1);
                 tuples[index] = (try s.coerceTuple(tuple_fields, value)).tuple;
                 var remaining: usize = 4096;
-                _ = try s.checkTuple(tuples[index].values, false, &frame.local.data, &remaining, 0);
+                _ = try s.checkTuple(tuples[index].values, false, &frame, &remaining, 0);
                 break :blk .{ .inline_tuple = null };
             } else if (sig.emptyVector(param)) |ty| blk: {
                 const value = try op.vectorInput(s, ty, depth);
@@ -38547,7 +38567,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 if (value == .anonymous and value.anonymous.inferred) {
                     if (value.anonymous.ty.fields == null) return error.UnsupportedSignature;
                     var remaining: usize = 4096;
-                    _ = try s.checkTuple(value.anonymous.values, false, &frame.local.data, &remaining, 0);
+                    _ = try s.checkTuple(value.anonymous.values, false, &frame, &remaining, 0);
                     const local = try s.arena.create(Local);
                     local.* = value;
                     named.inline_locals[index] = local;
@@ -38556,7 +38576,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 if (value == .tuple) {
                     tuples[index] = value.tuple;
                     var remaining: usize = 4096;
-                    const needs_expansion = try s.checkTuple(value.tuple.values, param.is_comptime, &frame.local.data, &remaining, 0);
+                    const needs_expansion = try s.checkTuple(value.tuple.values, param.is_comptime, &frame, &remaining, 0);
                     if (expansion != null or param.is_comptime or needs_expansion) {
                         inline_only = true;
                         break :blk .{ .inline_tuple = null };
