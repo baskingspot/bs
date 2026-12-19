@@ -1067,6 +1067,7 @@ const Local = union(enum) {
     error_literal: error_flow.Value,
     error_identity: ir.Ref,
     fallible: Emitted,
+    open_void: CapturedError,
     identity_union: struct { call: Emitted, identity: ir.Ref },
     union_success: *const Local,
     optional_present: *const Local,
@@ -32523,6 +32524,7 @@ fn savedUnion(s: *Sema, i: Inst.Index) !Emitted {
     };
     const local = s.locals.get(i.toRef()) orelse return error.UnsupportedExpression;
     if (local == .undef_union) return error.Uninitialized;
+    if (local == .open_void) return .{ .ty = .{ .error_void = null }, .value = local.open_void.ref };
     return if (local == .fallible) local.fallible else error.TypeMismatch;
 }
 
@@ -32559,6 +32561,7 @@ fn unionSource(s: *Sema, ref: Inst.Ref, dest: *ErrorLocal) !?Emitted {
 fn savedWithErrorNames(s: *Sema, i: Inst.Index) !struct { Emitted, *ErrorNames } {
     var call = try s.savedUnion(i);
     const set = call.ty.errors() orelse {
+        if (s.locals.get(i.toRef())) |local| if (local == .open_void) return .{ call, local.open_void.names };
         const variable = s.unionVariable(i) orelse return error.UnsupportedExpression;
         return .{ call, &variable.error_type.?.codes };
     };
@@ -36116,6 +36119,14 @@ fn convertUnion(s: *Sema, dest_type: UnionTarget, ref: Inst.Ref, depth: u32, mod
         try s.checkVoidPayload(ref, depth);
         break :blk Local.void_value;
     } else try s.infer(ref, depth, null);
+    // An anyerror status is meaningful only beside its name table. Keep
+    // both in the expanding frame, even for a known success.
+    if (mode == .implicit and target == .error_void and target.error_void == null and (local == .error_literal or local == .void_value)) {
+        const codes = try s.arena.create(ErrorNames);
+        codes.* = .{ .names = .empty, .open = true };
+        const code = if (local == .error_literal) try codes.code(s.arena, local.error_literal.name) else 0;
+        return .{ .open_void = .{ .names = codes, .ref = try s.coerce(.{ .literal = code }, byte) } };
+    }
     var ty = target;
     const word = if (local == .fallible) blk: {
         const call = local.fallible;
@@ -39370,6 +39381,10 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             const len: u32 = if (local == .bool_lanes) @intCast(local.bool_lanes.len) else @backingInt(s.values.items[local.bool_vector].width);
             return .{ .type_value = .{ .vector = .{ .len = len, .lane = .{ .ref = .bool_type } } } };
+        }
+        if (local == .open_void) {
+            try error_peers.addUnion(s.arena, .{ .error_void = null }, true, &peers);
+            continue;
         }
         if (local == .fallible or local == .undef_union or local == .identity_union) {
             const ty = if (local == .fallible) local.fallible.ty else if (local == .identity_union) local.identity_union.call.ty else local.undef_union;
@@ -43886,6 +43901,12 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     break :blk .fixed;
                 }
                 if (param.is_comptime and value != .tuple) {
+                    if (value == .open_void or (value == .fallible and value.fallible.ty == .error_void)) {
+                        const status = if (value == .open_void) value.open_void.ref else value.fallible.value;
+                        if (s.values.items[status].kind != .constant) return error.RuntimeArgument;
+                        for (s.values.items[start..]) |v| if (v.kind != .constant) return error.RuntimeArgument;
+                        break :blk try named.inlineLocal(index, value);
+                    }
                     if (value.hasLanes()) {
                         try s.requireConstantLanes(value);
                         inline_only = true;

@@ -578,6 +578,31 @@ test "continue and break discard only the current iteration's frames" {
     ), "start", 42);
 }
 
+test "comptime anytype keeps the status and name of each void error union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const probe =
+        \\fn probe(comptime x: anytype) u8 {
+        \\    x catch |e| return if (e == error.Lost) 7 else 1;
+        \\    return 5;
+        \\}
+    ;
+    try tests.checkSource(&s, probe ++
+        \\export fn start() u8 {
+        \\    if (probe(@as(anyerror!void, {})) != 5) return 1;
+        \\    if (probe(@as(anyerror!void, error.Other)) != 1) return 2;
+        \\    if (probe(@as(error{Lost}!void, error.Lost)) != 7) return 3;
+        \\    if (probe(@as(anyerror!void, error.Lost)) != 7) return 4;
+        \\    return probe(@as(anyerror!void, {}));
+        \\}
+    , "start", 5);
+    try testing.expectError(error.RuntimeArgument, s.begin(probe ++
+        \\fn get(b: bool) error{Lost}!void { if (b) return error.Lost; }
+        \\fn run(b: bool) u8 { return probe(get(b)); }
+        \\export fn start() u8 { return run(true); }
+    , "start"));
+}
+
 test "catch reads a mutable void error union without an errorable call" {
     var s = Session.init(gpa);
     defer s.deinit();
