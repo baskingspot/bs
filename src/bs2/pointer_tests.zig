@@ -7968,6 +7968,44 @@ test "a writable argument alone does not establish an initialized value" {
     try testing.expectError(error.Uninitialized, s.begin(source ++ "set(&status); status = undefined;" ++ read, "start"));
 }
 
+test "a direct integer copy defines its output only while the callee proves the store" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "fn move(from: *const u16, to: *u16) void { ";
+    const copy = head ++ "to.* = from.*;";
+    const caller =
+        \\}
+        \\export fn start() u8 {
+        \\    var x: u16 = undefined;
+        \\    var y: u16 = undefined;
+    ;
+    const run = "x = 513; move(&x, &y); ";
+    const read = "return @intFromBool(x == y); }";
+    const tail = caller ++ run ++ read;
+    try tests.checkSource(&s, copy ++ tail, "start", 1);
+    try s.begin("\n" ++ copy ++ tail, "start");
+    try testing.expectEqual(2, s.state.building.reused);
+    try s.generate();
+    testing.allocator.free(try s.finish());
+    inline for (.{
+        "_ = from; _ = to;",
+        "_ = from; to.* = undefined;",
+        "to.* = from.*; to.* = undefined;",
+        "if (to.* == 0) unreachable; to.* = from.*;",
+        "if (from.* == 0) to.* = from.*;",
+    }) |body| try testing.expectError(error.Uninitialized, s.begin(head ++ body ++ tail, "start"));
+    try tests.checkSource(&s, copy ++ tail, "start", 1);
+    inline for (.{
+        run ++ "y = undefined;",
+        "move(&x, &y);",
+        "_ = &x; move(&y, &y);",
+        run ++ "const p = &y; p.* = undefined;",
+        "x = 513; x = undefined; move(&x, &y);",
+        "x = 513; if (y == 0) unreachable; move(&x, &y);",
+        "x = 513; if (x == 0) move(&x, &y);",
+    }) |body| try testing.expectError(error.Uninitialized, s.begin(copy ++ caller ++ body ++ "return @intCast(y >> 8); }", "start"));
+}
+
 test "borrowing on a returning edge does not define the fallthrough local" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

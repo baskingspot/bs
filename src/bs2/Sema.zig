@@ -433,6 +433,7 @@ const Variable = struct {
     // An address can escape before the first definite assignment. Keep
     // ref null for direct reads, and reuse this storage on the first store.
     uninitialized_slot: ?ir.Ref = null,
+    copy_call: ?ir.Ref = null,
     comptime_depth: ?u32 = null,
     enum_type: ?*const Enum = null,
     packed_type: ?PackedType = null,
@@ -31040,6 +31041,16 @@ fn loadVariable(s: *Sema, ptr: Inst.Ref) !Local {
         if (value.kind != .constant) return error.RuntimeArgument;
         return .typed(v.ty, try s.add(value));
     };
+    if (current.copy_call) |call| {
+        // The proof lasts only within this block and across pure reads.
+        const start = if (s.blocks.getLastOrNull()) |block| block.end else 0;
+        if (call < start) return error.Uninitialized;
+        for (s.values.items[call + 1 ..]) |value| switch (value.kind) {
+            .constant, .load, .binary => {},
+            else => return error.Uninitialized,
+        };
+        return s.loadScalar(current.uninitialized_slot.?, current.ty);
+    }
     const ref = current.ref orelse {
         if (s.query_depth != 0) if (try current.queryInteger(s)) |value| return value;
         return error.Uninitialized;
@@ -34501,6 +34512,10 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
             if (current.comptime_depth) |depth| if (depth != s.runtime_depth) return error.UnsupportedBody;
             // A loop back edge holds pointers into the live SSA definitions.
             if (s.loop_continue != null and current.ref != null) return error.Uninitialized;
+            if (current.copy_call != null) {
+                try s.poisonElement(current.uninitialized_slot.?, .{ .scalar = current.ty });
+                current.copy_call = null;
+            }
             current.ref = null;
             return;
         }
@@ -39919,7 +39934,7 @@ fn comparisonOperand(s: *Sema, ref: Inst.Ref, peer: Inst.Ref, depth: u32) !Local
     const p = &s.file.program;
     if (ref.toIndex()) |i| if (p.tag(i) == .load) {
         if (s.variables.get(p.data(i).un_node.operand)) |v| {
-            if (s.query_depth == 0 and v.ref == null and v.plainInteger())
+            if (s.query_depth == 0 and v.ref == null and v.copy_call == null and v.plainInteger())
                 return .{ .undef = try scalarTypeValue(v.ty) };
         }
     };
@@ -46378,10 +46393,11 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     var spec = callee.genericSignature(decl.decl, s.arena, &named, context, &site) catch |err| return s.signatureFailure(decl, site, err);
     const instance = try s.symbols.alloc(Program.Argument, if (spec) |g| g.params.len else 0);
     if (scope == .local and expansion != null and spec == null) named.inline_namespace = scope.local;
-    var sig: Program.Signature = if (spec != null)
-        try .init(s.symbols, instance.len, undefined, instance)
+    const function = if (spec == null)
+        callee.resolveFunction(decl.decl, &.{}, expansion, &named, context, &site) catch |err| return s.signatureFailure(decl, site, err)
     else
-        (callee.resolveFunction(decl.decl, &.{}, expansion, &named, context, &site) catch |err| return s.signatureFailure(decl, site, err)).signature;
+        null;
+    var sig: Program.Signature = if (function) |f| f.signature else try .init(s.symbols, instance.len, undefined, instance);
     // Inferred sets normally collect names during expansion. A noinline
     // call needs the specialized body before we can interpret its status.
     const fallible = if (spec) |g| g.wrapper == .fallible else sig.result.fallible();
@@ -47937,6 +47953,14 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     });
     const saved = try s.callTrace(i, &args, sig.result);
     const raw = try s.callValue(null, &sig, &frame);
+    if (ordinary and depth == 0 and s.runtime_depth == 0 and s.query_depth == 0 and !s.in_loop and
+        function != null and args.refs.len == 2 and sig.result == .plain_void and sig.count == 2)
+    {
+        if (s.copyOutput(callee, function.?, args.refs, frame.words(), raw)) |destination| {
+            destination.copy_call = raw;
+            s.bindings.items[s.bindings.items.len - 1].dependency.inferred_source = decl.source();
+        }
+    }
     if (saved) |trace| try trace.finish(s, raw);
     if (infer_frame) {
         if (sig.result != .error_void) return error.UnsupportedSignature;
@@ -47946,6 +47970,44 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     if (named.packed_result) |ty| return .{ .inline_packed = ty.local(value) };
     if (named.result) |ty| if (!sig.result.fallible()) return .enumResult(ty, sig.result, value);
     return .{ .emitted = .{ .ty = sig.result, .value = value, .identity_in_slot = sig.result == .error_single and sig.result.errors() == null, .payload_enum = named.result, .result_ptr = output.result_ptr, .borrows_local = result_borrow.local, .owns_table = output.owns_table, .context_owner = result_borrow.context_owner, .binding = s.bindings.items.len - 1 } };
+}
+
+// Prove the entire helper is `second.* = first.*` and both operands
+// are distinct local integer slots, not aliases or projections.
+fn copyOutput(s: *Sema, p: *const Program, f: Program.Function, refs: []const Inst.Ref, words: []const ir.Ref, call: ir.Ref) ?*Variable {
+    const out = s.variables.getPtr(refs[1]) orelse return null;
+    const dst = out.uninitialized_slot orelse return null;
+    const src = s.pointerAt(refs[0]) orelse return null;
+    if (words.len != 2 or words[0] != src.ptr or words[1] != dst or src.ptr == dst or
+        src.ty != out.ty.integer or out.ty.zeroBit() or src.ty.isWordPair()) return null;
+    for (refs) |ref| if (s.file.program.tag(ref.toIndex() orelse return null) != .alloc_mut) return null;
+    if (f.params.len != 2 or f.signature.passing[0] != .read_only or f.signature.passing[1] != .writable) return null;
+    const body = f.body;
+    if (body.len != 6 or p.tag(body[0]) != .dbg_stmt or p.tag(body[1]) != .ref_deref or
+        p.tag(body[2]) != .deref or p.tag(body[3]) != .store_node or
+        p.tag(body[4]) != .restore_err_ret_index_unconditional or p.tag(body[5]) != .ret_implicit) return null;
+    const store = p.storeOperands(body[3]);
+    if (store.lhs != body[1].toRef() or store.rhs != body[2].toRef() or
+        p.data(body[1]).un_node.operand != f.params[1].toRef() or p.data(body[2]).un_node.operand != f.params[0].toRef()) return null;
+
+    // From allocation to call, require a full constant store and no
+    // intervening reads, control flow or unknown effects.
+    const first = @min(src.ptr, dst);
+    if (s.blocks.getLastOrNull()) |block| if (first < block.end) return null;
+    var defined = false;
+    for (s.values.items[first..call]) |value| switch (value.kind) {
+        .alloc, .constant => {},
+        .poison => |fill| if (fill.dst == src.ptr) {
+            defined = false;
+        },
+        .store => |write| {
+            if (write.ptr != src.ptr or write.offset != 0 or value.width != out.ty.storage() or
+                s.values.items[write.value].kind != .constant) return null;
+            defined = true;
+        },
+        else => return null,
+    };
+    return if (defined) out else null;
 }
 
 fn frameErrors(s: *Sema, decl: Files.Decl) !Program.ErrorSet {
