@@ -51495,7 +51495,7 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
         return selected;
     }
     const operand = block.main_operand.toIndex() orelse return null;
-    if (isTypeQuery(p, operand) or p.tag(operand) == .decl_val) try s.bindLocal(block.main_operand);
+    if (isTypeQuery(p, operand) or p.tag(operand) == .decl_val or (p.tag(operand) == .switch_block and switch_cases.hasCapture(block))) try s.bindLocal(block.main_operand);
     if (p.tag(operand) == .field_ptr_load) {
         const field = p.zir.extraData(Inst.Field, p.data(operand).pl_node.payload_index).data;
         const lhs = field.lhs.toIndex() orelse return null;

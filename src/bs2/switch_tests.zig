@@ -55,6 +55,25 @@ test "nested switch assignment excludes early returns from the join in either or
     try tests.checkSource(&s, head ++ "2 => n, 1...1 => 11, 0 => return 7," ++ tail, "start", 45);
 }
 
+test "signedness switches construct and capture the selected union payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(comptime A: type, comptime B: type) u8 {
+        \\    const a = @typeInfo(A).int;
+        \\    const b = @typeInfo(B).int;
+        \\    return switch (@as(union(enum) { shift: u8, mask: u8 }, switch (a.signedness) {
+        \\        .signed => switch (b.signedness) {
+        \\            .signed => .{ .shift = b.bits - a.bits },
+        \\            .unsigned => .{ .mask = a.bits - @intFromBool(a.bits <= b.bits) },
+        \\        },
+        \\        .unsigned => .{ .mask = a.bits },
+        \\    })) { .shift => |n| n, .mask => |n| n + 32 };
+        \\}
+        \\export fn start() u8 { return choose(i8, u16) + choose(i8, i11); }
+    , "start", 42);
+}
+
 test "scalar pointer prongs borrow the operand or a constant inline item" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

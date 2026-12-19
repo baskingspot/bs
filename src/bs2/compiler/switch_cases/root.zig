@@ -999,7 +999,10 @@ const Reader = struct {
             .array_init, .array_init_ref, .array_init_anon => if (array != i.toRef()) return error.UnsupportedExpression,
             .slice_start => if (source != i.toRef()) return error.UnsupportedExpression,
             .splat_op_result_ty => {},
-            .validate_struct_init_ty, .struct_init_field_type => if (r.mode != .return_expression) return error.UnsupportedExpression,
+            .validate_struct_init_ty, .validate_struct_init_result_ty, .struct_init_field_type => if (r.mode != .return_expression) {
+                const init = value.toIndex() orelse return error.UnsupportedExpression;
+                if (r.zir.instructions.items(.tag)[@backingInt(init)] != .struct_init) return error.UnsupportedExpression;
+            },
             .struct_init => if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedExpression,
             .switch_block => if (value != i.toRef()) return error.UnsupportedExpression,
             .extended => {
