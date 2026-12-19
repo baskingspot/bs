@@ -2143,7 +2143,18 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
                 if (exit.ret) |ret| {
                     const ty = parent.body_result orelse return error.UnsupportedBody;
                     if (ty == .record) {
-                        for (ty.record.fields) |field| if (!field.fixed and field.ty != .scalar and field.ty != .void_value) return error.UnsupportedBody;
+                        for (ty.record.fields) |field| if (!field.fixed) switch (field.ty) {
+                            .scalar, .void_value, .many, .record_pointer => {},
+                            else => return error.UnsupportedBody,
+                        };
+                        if (p.tag(ret.toIndex().?) == .ret_load) {
+                            const value = s.locals.get(ret).?.record;
+                            if (value.borrows_local) return error.UnsupportedBody;
+                            outputs.returned = true;
+                            result.* = .{ .record = ty.record };
+                            try s.endReturn(value.ptr);
+                            return s.finish(.qword);
+                        }
                         s.return_ptr = try s.stackSpace(ty.record.layout);
                         result.* = .{ .record = ty.record };
                     } else {
@@ -2651,6 +2662,21 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
         switch (p.tag(i)) {
             .memset, .memcpy, .memmove, .atomic_store => try s.lowerMemory(i, stmt),
             .validate_ptr_array_init, .validate_ptr_struct_init => {
+                if (tree.nodeTag(stmt) == .@"return" and p.tag(i) == .validate_ptr_struct_init) {
+                    const dest = s.folded_return orelse return error.UnsupportedBody;
+                    const parent = s.outer orelse return error.UnsupportedBody;
+                    const ty = parent.body_result orelse return error.UnsupportedBody;
+                    if (ty != .record or index + 1 >= body.len) return error.UnsupportedBody;
+                    const ret = body[body.len - 1];
+                    for (body[index + 1 .. body.len - 1]) |extra| if (p.tag(extra) != .restore_err_ret_index_unconditional) return error.UnsupportedBody;
+                    if (p.tag(ret) != .ret_load or p.data(ret).un_node.operand != aggregate.Stores.destination(&p.zir, i)) return error.UnsupportedBody;
+                    const fields = try components.record(&p.zir, i, try s.arena.alloc(aggregate.InitField, ty.record.fields.len));
+                    const value = try s.recordInit(.{ .record = ty.record }, fields, &components, depth);
+                    if (components.values.count() != 0) return error.UnsupportedBody;
+                    try s.locals.put(s.arena, ret.toRef(), value);
+                    dest.* = ret.toRef();
+                    return true;
+                }
                 if (tree.nodeTag(stmt) != .assign) return error.UnsupportedBody;
                 try s.assignAggregate(i, &components);
             },
@@ -10170,8 +10196,11 @@ fn materializeRecord(s: *Sema, output: *const Comptime.RecordOutput) !ir.Ref {
 fn storeFrozenRecord(s: *Sema, dest: ir.Ref, output: *const Comptime.RecordOutput) !void {
     for (output.ty.fields) |field| if (field.ty == .tagged) try s.clearVariant(dest, field.offset, field.ty.tagged.layout);
     if (output.words.items.len > (Comptime.max_values -| s.values.items.len) / 2) return error.NoSpaceLeft;
+    const table = if (output.storage) |storage| try s.dataAddress(s.inlineData(.{ .literal_aggregate = storage })) else null;
     for (output.words.items) |word| {
-        const v = if (word.bytes) |bytes|
+        const v = if (word.interior) |offset|
+            try s.fieldPtr(table.?, offset)
+        else if (word.bytes) |bytes|
             try s.dataAddress(s.inlineData(.{ .string = .{ .literal = bytes } }))
         else if (word.global) |global|
             try s.materializeGlobal(global)
@@ -25603,7 +25632,10 @@ fn storeField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record
         .optional_record => |child| try s.storeOptionalRecordValue(try s.fieldPtr(ptr, offset), child, operand, null),
         .many => |many| {
             const address = (try s.manyArgument(operand, many, depth)).slice_ptr;
-            if (address.local_storage) return error.UnsupportedBody;
+            if (address.local_storage) {
+                const source = s.values.items[address.ptr].kind;
+                if (many.passing != .many or source != .comptime_snapshot or source.comptime_snapshot.seal == null) return error.UnsupportedBody;
+            }
             _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = address.ptr } } });
         },
         .record_pointer, .optional_single, .optional_many => {
@@ -25796,6 +25828,17 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
             if (obj != .optional_record_slot or !obj.optional_record_slot.ty.sameType(try s.bodyRecord(child) orelse return error.UnsupportedSignature)) return error.TypeMismatch;
             local = true;
             break :blk obj.optional_record_slot.ptr;
+        }
+        if (s.folded_return != null and s.outer != null and s.evaluation.depth != 0 and !field.writable and !field.optional and field.target != null) {
+            if (literalAddressIndex(&s.file.program, operand)) |i| {
+                const elem = try s.pointee(record, field, .value);
+                if (elem != .record or s.locals.contains(i.toRef())) return error.UnsupportedBody;
+                for (elem.record.fields) |member| if (member.ty == .many) {
+                    const value = try s.literalAddress(i, elem.record, depth);
+                    try checkAlignment(elem, value.record.field_alignment, field.alignment);
+                    break :blk try s.sealSnapshot(value.record.ptr, elem.record.layout, .{ .record = elem.record });
+                };
+            }
         }
         if (!field.optional and (field.local_child != null or (record.factory != null and field.target != null))) {
             const elem: Program.Element = child_type: {

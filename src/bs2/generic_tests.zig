@@ -8,6 +8,39 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a returned factory member resolves after the evaluation arena is gone" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Box(comptime V: type) type {
+        \\    return struct {
+        \\        const Inner = struct { vals: [*]const V, n: u8 };
+        \\        inner: *const Inner,
+        \\        inline fn make() @This() {
+        \\            comptime {
+        \\                const names = @typeInfo(V).@"enum".field_names;
+        \\                var work: [names.len]V = undefined;
+        \\                for (&work, @typeInfo(V).@"enum".field_values) |*x, i| x.* = @fromBackingInt(@intCast(i));
+        \\                const final = work;
+        \\                var result: @This() = undefined;
+        \\                result.inner = &.{ .vals = &final, .n = 7 };
+        \\                return result;
+        \\            }
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const E =
+    ;
+    const end =
+        \\    const x = Box(E).make();
+        \\    return x.inner.n + @as(u8, @backingInt(x.inner.vals[0]));
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "@Enum(u8, .exhaustive, &.{\"red\"}, &.{5});" ++ end, "start", 12);
+    try tests.checkSource(&s, source ++ "@Enum(u8, .exhaustive, &.{\"red\"}, &.{9});" ++ end, "start", 16);
+}
+
 test "forwarded factory members keep their method scope and the comptime caller's storage" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -11,6 +11,54 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime record snapshots preserve aliases through relocation, edits and failed attempts" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Inner = struct { p: [*]const u8, q: [*]const u8 };
+        \\const Outer = struct { inner: *const Inner, direct: [*]const u8 };
+        \\inline fn make() Outer {
+        \\    comptime {
+        \\        var work: [3]u8 = .{ 3, 7, 12 };
+        \\        work[1] =
+    ;
+    const middle = ";\n" ++
+        \\        const final = work;
+        \\        work[1] = 10;
+        \\        return .{ .inner = &.{ .p = &final, .q =
+    ;
+    const tail =
+        \\ };
+        \\    }
+        \\}
+        \\fn same(p: [*]const u8, q: [*]const u8, r: [*]const u8) bool { return p == q and q == r; }
+        \\export fn start() u8 {
+        \\    const x = make();
+        \\    if (!same(x.inner.p, x.inner.q, x.direct)) unreachable;
+        \\    return x.inner.q[1];
+        \\}
+    ;
+    const good = middle ++ "&final }, .direct = &final" ++ tail;
+    try tests.checkSource(&s, head ++ "9" ++ good, "start", 9);
+    try tests.checkSource(&s, head ++ "9" ++ good, "start", 9);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "9" ++ middle ++ "&work }, .direct = &final" ++ tail, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "9" ++ middle ++ "&final }, .direct = &work" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "9" ++ middle ++ "&final[1] }, .direct = &final" ++ tail, "start"));
+    try testing.expectError(error.Uninitialized, s.begin(head ++ "undefined" ++ good, "start"));
+    try tests.checkSource(&s, head ++ "5" ++ good, "start", 5);
+    try tests.checkSource(&s, head ++ "9" ++ good, "start", 9);
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\const View = struct { p: [*]const u8 };
+        \\fn make(n: u8) View {
+        \\    var work: [3]u8 = .{ 3, 7, 12 };
+        \\    work[1] = n;
+        \\    const final = work;
+        \\    return .{ .p = &final };
+        \\}
+        \\export fn start() u8 { const x = make(9); return x.p[1]; }
+    , "start"));
+}
+
 test "an inline comptime return initializes the caller's record slot" {
     var s = Session.init(gpa);
     defer s.deinit();

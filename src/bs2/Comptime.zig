@@ -118,11 +118,66 @@ pub fn init(gpa: Allocator, scratch: Allocator, symbols: Allocator) Comptime {
     };
 }
 
+// One atom for the whole result. An allocation reached through two fields
+// gets one offset, even if one of the fields is in a nested record.
+const FrozenStorage = struct {
+    offsets: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    bytes: std.ArrayList(u8) = .empty,
+    slots: std.ArrayList(constant_data.Table.Slot) = .empty,
+    alignment: u32 = 1,
+
+    fn add(f: *FrozenStorage, g: *const Graph, parent: *Sema, ptr: u64, ty: Program.Record.FieldType) !u32 {
+        const index = g.seals.types.get(ptr) orelse return error.UnsupportedBody;
+        const obj = parent.evaluation.snapshots.items[index];
+        const layout = switch (obj) {
+            .array => |a| blk: {
+                if (ty != .many or ty.many.passing != .many or !ty.many.elem.same(a.elem)) return error.UnsupportedBody;
+                if (a.elem != .scalar and a.elem != .enumeration) return error.UnsupportedBody;
+                break :blk try a.elem.layout().array(a.len);
+            },
+            .record => |r| blk: {
+                if (ty != .record_pointer or ty.record_pointer.writable) return error.UnsupportedBody;
+                break :blk r.layout;
+            },
+        };
+        const slot = try f.offsets.getOrPut(g.arena, ptr);
+        if (slot.found_existing) return slot.value_ptr.*;
+        const base = std.mem.alignForward(u32, @intCast(f.bytes.items.len), layout.alignment);
+        slot.value_ptr.* = base;
+        f.alignment = @max(f.alignment, layout.alignment);
+        const end = base + layout.size;
+        if (end > max_values) return error.NoSpaceLeft;
+        try f.bytes.appendNTimes(g.arena, 0, end - f.bytes.items.len);
+        switch (obj) {
+            .array => for (f.bytes.items[base..end], 0..) |*b, i| {
+                b.* = @intCast(try g.mem.load(ptr + i, 1));
+            },
+            .record => |r| for (r.fields) |field| {
+                if (field.fixed or field.ty == .void_value) continue;
+                const offset = base + field.offset;
+                const src = ptr + field.offset;
+                switch (field.ty) {
+                    .many => {
+                        const target = try f.add(g, parent, try g.mem.load(src, 8), field.ty);
+                        try f.slots.append(g.arena, .{ .offset = offset, .target = .{ .interior = target } });
+                    },
+                    .scalar => |scalar| for (0..scalar.layout().size) |i| {
+                        f.bytes.items[offset + i] = @intCast(try g.mem.load(src + i, 1));
+                    },
+                    else => return error.UnsupportedBody,
+                }
+            },
+        }
+        return base;
+    }
+};
+
 pub const RecordOutput = struct {
-    pub const Word = struct { offset: u32, width: ir.Width, bits: u64, bytes: ?[]const u8, global: ?*const Sema.Binding = null };
+    pub const Word = struct { offset: u32, width: ir.Width, bits: u64, bytes: ?[]const u8, global: ?*const Sema.Binding = null, interior: ?u32 = null };
 
     ty: *const Program.Record,
     words: std.ArrayList(Word),
+    storage: ?constant_data.Table = null,
 
     pub fn wordAt(out: *const RecordOutput, offset: u32) Word {
         return out.wordPtr(offset).*;
@@ -136,6 +191,7 @@ pub const RecordOutput = struct {
     // Extract initialized words only, never padding or virtual addresses.
     fn read(out: *RecordOutput, arena: Allocator, parent: *Sema, graph: *const Graph, address: u64) !void {
         const mem = &graph.mem;
+        var storage: FrozenStorage = .{};
         var remaining: usize = max_values;
         for (out.ty.fields) |field| {
             if (field.fixed or field.ty == .void_value) continue;
@@ -156,6 +212,12 @@ pub const RecordOutput = struct {
             if (ty == .callback) return error.UnsupportedBody;
             if (ty == .record_pointer or ty == .context or ty == .optional_context or ty == .optional_single or ty == .optional_many or ty == .many) {
                 const ptr = try mem.load(address + base, 8);
+                if (graph.seals.types.contains(ptr)) {
+                    if (!graph.outputs.returned or parent.evaluation.depth != 1) return error.UnsupportedBody;
+                    const offset = try storage.add(graph, parent, ptr, ty);
+                    try out.words.append(arena, .{ .offset = base, .width = .qword, .bits = 0, .bytes = null, .interior = offset });
+                    continue;
+                }
                 const nullable = ty == .optional_context or ty == .optional_single or ty == .optional_many or (ty == .record_pointer and ty.record_pointer.optional) or (ty == .many and ty.many.passing.acceptsZero());
                 const global = if (ptr == 0 and nullable)
                     null
@@ -195,6 +257,11 @@ pub const RecordOutput = struct {
                 try out.words.append(arena, .{ .offset = offset, .width = width, .bits = try mem.load(address + offset, size), .bytes = null });
             }
         }
+        if (storage.bytes.items.len != 0) out.storage = .{
+            .bytes = try arena.dupe(u8, storage.bytes.items),
+            .alignment = storage.alignment,
+            .slots = try arena.dupe(constant_data.Table.Slot, storage.slots.items),
+        };
     }
 };
 
@@ -252,6 +319,14 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
     const outer_snapshots = ctx.snapshots;
     ctx.snapshots = .empty;
     defer ctx.snapshots = outer_snapshots;
+    // An inline wrapper borrows the caller's factory identity. Layouts it
+    // discovers belong to this graph, including on a failed evaluation.
+    const factory = if (owner.enclosing) |e| e.factory else null;
+    const saved = if (factory) |f| f.* else null;
+    if (factory) |f| f.members = .empty;
+    defer if (factory) |f| {
+        f.* = saved.?;
+    };
     var graph: Graph = .{ .arena = a, .seals = .{ .arena = a }, .file_initializer = if (receiver != null) .{ .path = owner.file.path, .root = root } else null };
     const wrapper = try graph.lower(parent, owner, .{ .wrapper = .{ .root = root, .initializer = initializer } });
     const frames = try a.alloc(ir.Frame, 4);
