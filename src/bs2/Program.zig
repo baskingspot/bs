@@ -8314,6 +8314,14 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
         } else p.element(ref) catch |err| blk: {
             if (@TypeOf(resolver) == @TypeOf(null) or passing != .value or decl.linkage != .normal) return err;
             const i = ref.toIndex() orelse return err;
+            if (!c_abi and p.tag(i) == .call) {
+                const call = try generic.directCall(p.zir, param_body[0 .. param_body.len - 1], ref, &.{});
+                break :blk .{ .scalar = switch (try resolver.computedResult(decl, call, &.{})) {
+                    .scalar => |scalar| scalar,
+                    .extended => |extended| sig.extendedParameter(index, extended),
+                    else => return error.UnsupportedSignature,
+                } };
+            }
             if (p.tag(i) == .vector_type) break :blk .{ .scalar = try sig.vectorLane(index, try p.literalVector(i)) };
             if (p.tag(i) == .extended and p.data(i).extended.opcode == .enum_decl)
                 break :blk .{ .scalar = try resolver.anonymousEnum(index, i) };
