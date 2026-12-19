@@ -1343,6 +1343,30 @@ test "a byte element can start an unaligned imported extern record" {
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "an extern trailing empty array decays at its field offset without gaining elements" {
+    const head =
+        \\const Entry = extern struct { ino: u64, off: u64, len: u16, kind: u8, name: [0]u8 };
+        \\fn edit(buf: []align(8) u8, index: usize) usize {
+        \\    const entry: *align(1) Entry = @ptrCast(&buf[index]);
+    ;
+    const tail =
+        \\}
+        \\export fn start() usize {
+        \\    var data align(8) = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31 };
+        \\    const pos = edit(&data, 1);
+        \\    return pos * 100 + data[21];
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++
+        \\    const name: [*]u8 = &entry.name;
+        \\    name[1] += 3;
+        \\    return @intFromPtr(name) - @intFromPtr(buf.ptr);
+    ++ tail, "start", 2024);
+    try testing.expectError(error.IndexOutOfBounds, s.begin(head ++ "return entry.name[0];" ++ tail, "start"));
+}
+
 test "record casts cannot increase alignment or discard const" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

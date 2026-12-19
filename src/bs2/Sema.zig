@@ -18656,6 +18656,21 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
                 if (try s.loadRecordPointer(f.owner, f.ty, ptr.ptr, f.offset, ptr.local, base)) |value| return value;
                 return f.embedded(s, ptr);
             }
+            if (obj == .cast_record and obj.cast_record.child == .record) {
+                const view = obj.cast_record;
+                const ty = view.child.record;
+                const member = ty.fields[try ty.fieldIndex(name)];
+                if (ty.kind != .@"extern" or member.ty != .array) return null;
+                // Keep the declared length (including zero) until the address
+                // is coerced. The field offset can precede trailing padding.
+                return try s.recordField(.{
+                    .ty = ty,
+                    .ptr = view.ptr,
+                    .borrow = if (view.writable) .writable else .read_only,
+                    .field_alignment = view.alignment,
+                    .local_projection = view.local,
+                }, member, field.lhs, base);
+            }
             if (obj == .record) {
                 const ty = obj.record.ty;
                 const index = try ty.fieldIndex(name);
@@ -20561,6 +20576,9 @@ fn underaligned(elem: Program.Element, alignment: ?std.mem.Alignment) bool {
 // between the cast and the field access must be visible to the load.
 const CastRecord = struct {
     ptr: ir.Ref,
+    writable: bool,
+    alignment: ?std.mem.Alignment,
+    local: bool,
     child: union(enum) { record: *const Program.Record, overlay: *const UnionType },
 
     fn load(view: CastRecord, s: *Sema) !Local {
@@ -20651,6 +20669,8 @@ const PointerCast = struct {
             },
         };
         const required = if (one.alignment) |a| a.toByteUnits() else layout.alignment;
+        view.writable = one.writable;
+        view.alignment = one.alignment;
         switch (source) {
             .record => |r| {
                 if (r.borrow != .read_only or one.writable or one.allow_zero) return error.TypeMismatch;
@@ -20673,12 +20693,14 @@ const PointerCast = struct {
                 if (view.child != .record or !original.sameType(view.child.record)) return error.TypeMismatch;
                 if (one.writable and !ptr.writable) return error.TypeMismatch;
                 if (required > alignmentBytes(ptr.elem, ptr.alignment)) return error.TypeMismatch;
+                view.local = ptr.local_storage;
                 view.ptr = ptr.ptr;
             },
             else => {
                 if (source == .pointer and source.pointer.allow_zero and !one.allow_zero) return error.TypeMismatch;
                 const indexed = kind == .@"extern" and !is_union and s.elementTarget(cast.source) != null;
                 view.ptr = try cast.recordStorage(q, source, layout.size, required, one.writable, if (indexed) .indexed else .cell);
+                view.local = if (source == .sequence) source.sequence.local_storage else source.pointer.local_storage;
             },
         }
         return .{ .cast_record = view };
