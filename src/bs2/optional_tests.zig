@@ -9,6 +9,25 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional indirect record arguments preserve depth, identity and null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const R = struct { x: u8 };
+        \\const Other = struct { x: u8 };
+        \\fn read(p: ?*const *const *const R) u8 {
+        \\    if (p == null) return 7;
+        \\    return p.?.*.*.x;
+        \\}
+        \\fn pass(p: *const *const *const R) u8 { return read(p); }
+        \\export fn start() u8 { const r =
+    ;
+    const tail = "{ .x = 35 }; const p = &r; const q = &p; return read(null) + ";
+    try tests.checkSource(&s, prefix ++ " R" ++ tail ++ "pass(&q); }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ " R" ++ tail ++ "read(q); }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ " Other" ++ tail ++ "read(&q); }", "start"));
+}
+
 test "switch null peers distinguish present false in either order" {
     var s = Session.init(gpa);
     defer s.deinit();

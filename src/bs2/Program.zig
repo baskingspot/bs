@@ -1885,6 +1885,7 @@ pub const Element = union(enum) {
     vector: Vector,
     record: *const Record,
     record_address: *const Record,
+    const_indirect: *const ConstIndirect,
     union_storage: *const UnionStorage,
     // For single-pointer parameters and results. The container instruction is
     // unique within a live file revision, even without a record layout.
@@ -1894,6 +1895,8 @@ pub const Element = union(enum) {
     address: Address,
     callback: *const Signature,
     type_value,
+
+    pub const ConstIndirect = struct { record: *const Record, depth: u8 };
 
     pub const Address = struct {
         child: ?Int, // null is anyopaque, never a named incomplete type
@@ -1991,6 +1994,7 @@ pub const Element = union(enum) {
     }
 
     pub fn same(a: Element, b: Element) bool {
+        if (a == .const_indirect and b == .const_indirect) return a.const_indirect.depth == b.const_indirect.depth and a.const_indirect.record.same(b.const_indirect.record);
         if (a == .callback and b == .callback) return a.callback.eql(b.callback);
         if (a == .record and b == .record) return a.record.same(b.record);
         if (a == .record_row and b == .record_row) return a.record_row.len == b.record_row.len and a.record_row.record.sameType(b.record_row.record);
@@ -2021,7 +2025,7 @@ pub const Element = union(enum) {
         if (e == .extended) return .{ .size = 16, .alignment = 16 };
         if (e == .vector) return e.vector.layout() catch unreachable;
         if (e == .slice) return .{ .size = 16, .alignment = 8 };
-        if (e == .type_value or e == .callback or e == .address or e == .record_address) return .{ .size = 8, .alignment = 8 };
+        if (e == .type_value or e == .callback or e == .address or e == .record_address or e == .const_indirect) return .{ .size = 8, .alignment = 8 };
         return if (e == .record) e.record.layout else e.scalar.layout();
     }
 };
@@ -5400,12 +5404,13 @@ pub const Signature = struct {
             return saved;
         }
     };
-    const AggregateInfo = extern union { record: ?*const Record, union_storage: *const Element.UnionStorage, incomplete: ?*const Inst.Data, array_len: u32, nested_array: *const NestedArray, sentinel: u64, callback: *const Signature, named: *const Named, error_type: ?*const Result };
+    const AggregateInfo = extern union { record: ?*const Record, const_indirect: *const Element.ConstIndirect, union_storage: *const Element.UnionStorage, incomplete: ?*const Inst.Data, array_len: u32, nested_array: *const NestedArray, sentinel: u64, callback: *const Signature, named: *const Named, error_type: ?*const Result };
     aggregate_info: []AggregateInfo,
     nested_arrays: std.bit_set.Static(max_parameters),
     sentinel_slices: std.bit_set.Static(max_parameters),
     incomplete: std.bit_set.Static(max_parameters),
     address_params: std.bit_set.Static(max_parameters),
+    indirect_records: std.bit_set.Static(max_parameters),
     named_params: std.bit_set.Static(max_parameters),
     named_result: ?*const Named = null,
     callbacks: std.bit_set.Static(max_parameters),
@@ -5496,6 +5501,7 @@ pub const Signature = struct {
             .sentinel_slices = .empty,
             .incomplete = .empty,
             .address_params = .empty,
+            .indirect_records = .empty,
             .named_params = .empty,
             .callbacks = .empty,
             .scalars = try arena.alloc(Scalar, count),
@@ -6627,6 +6633,12 @@ pub const Signature = struct {
             .tagged_optional = false,
         };
         const info = sig.aggregate_info[index];
+        if (sig.indirect_records.isSet(index)) return .{
+            .elem = .{ .const_indirect = info.const_indirect },
+            .passing = .read_only,
+            .array_len = 0,
+            .tagged_optional = false,
+        };
         if (sig.address_params.isSet(index)) return .{
             .elem = .{ .address = .init(if (sig.incomplete.isSet(index)) null else sig.scalars[index].integer, .forSingle(sig.writable_children.isSet(index), false)) },
             .passing = sig.passing[index],
@@ -7788,6 +7800,19 @@ fn errorParameterType(p: *const Program, i: Inst.Index, resolver: anytype) !?*co
     return saved;
 }
 
+fn indirectRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, context: ?Context) !?Element.ConstIndirect {
+    var child = ref;
+    var depth: u8 = 0;
+    while (pointer.decode(&p.zir, child) catch return null) |ptr| {
+        if (ptr.passing != .read_only) return null;
+        depth = std.math.add(u8, depth, 1) catch return error.UnsupportedSignature;
+        child = ptr.elem;
+    }
+    if (depth < 2) return null;
+    const record = try p.resultRecord(child, resolver, context) orelse return null;
+    return .{ .record = record, .depth = depth - 1 };
+}
+
 fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variadic: bool, c_abi: bool, resolver: anytype, context: ?Context, site: *generic.Site) !Function {
     const external = decl.linkage == .@"extern";
     var noalias_bits = bits;
@@ -7901,6 +7926,19 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
         if (decl.linkage == .normal and !c_abi) {
             const enclosing = if (@TypeOf(resolver) == @TypeOf(null)) null else resolver.enclosing;
             if (try p.tupleParameter(ref, enclosing)) |tuple| nested = .{ .record = tuple };
+            const optional = if (ref.toIndex()) |i| p.tag(i) == .optional_type else false;
+            const child = if (optional) p.data(ref.toIndex().?).un_node.operand else ref;
+            if (try p.indirectRecord(child, resolver, context)) |shape| {
+                const arena = if (@TypeOf(resolver) == @TypeOf(null)) p.local_records.arena else resolver.sema.symbols;
+                const saved = try arena.create(Element.ConstIndirect);
+                saved.* = shape;
+                sig.indirect_records.set(index);
+                sig.optional_pointers.setValue(index, optional);
+                sig.aggregate_info[index] = .{ .const_indirect = saved };
+                sig.passing[index] = .read_only;
+                _ = try sig.place(&layout, index);
+                continue;
+            }
         }
         if (decl.linkage == .normal) if (ref.toIndex()) |i| if (p.tag(i) == .optional_type) {
             const child = try p.typeOperand(p.data(i).un_node.operand);
