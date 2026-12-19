@@ -19597,6 +19597,9 @@ fn externalData(s: *Sema, index: usize, address: bool) !?Local {
     const writable = decl.kind == .@"var";
     try s.reads.append(s.arena, .declSource(p, index));
     const ptr = try s.dataAddress(s.inlineData(.{ .extern_address = p.decls.keys()[index] }));
+    if (address) if (ty.toIndex()) |i| if (p.tag(i) == .extended and p.data(i).extended.opcode == .opaque_decl) {
+        return .{ .incomplete_pointer = .{ .ptr = ptr, .identity = &p.zir.instructions.items(.data)[@backingInt(i)], .writable = writable } };
+    };
     if (p.tag(body[0]) != .decl_val) return error.UnsupportedDeclaration;
     const e = try s.namedEnum(.decl(try p.declName(ty)), false) orelse return error.UnsupportedDeclaration;
     try checkExternEnum(e);

@@ -121,6 +121,23 @@ test "file exports give aliases the same enum storage and C entry" {
     try testing.expectError(error.TypeMismatch, s.begin(twin ++ "export fn probe() u8 { var f: *const fn () callconv(.c) A = &get; f = &get; return @intFromEnum(f()); }", "probe"));
 }
 
+test "an opaque extern borrows the exported variable's live address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\var storage: u32 = 13;
+        \\extern var handle: opaque {};
+        \\export fn probe() u32 {
+        \\    @export(&storage, .{ .name = "handle" });
+        \\    storage = 83;
+        \\    return @as(*align(1) u32, @ptrCast(&handle)).*;
+        \\}
+    ;
+    const image = try s.compile(source, "probe");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 83 });
+}
+
 test "namespace exports keep the enum tag, nested declaration and extern reads distinct" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
