@@ -93,6 +93,7 @@ frame_errors: ?std.StringHashMapUnmanaged(Program.ErrorSet),
 depth: usize,
 active_receivers: [8]?*const Inst.Data = undefined,
 remaining: usize,
+lowering_limit: usize,
 quota: u32,
 branches_left: u32,
 reads_error_codes: bool,
@@ -114,6 +115,7 @@ pub fn init(gpa: Allocator, scratch: Allocator, symbols: Allocator) Comptime {
         .frame_errors = .empty,
         .depth = 0,
         .remaining = 1024,
+        .lowering_limit = 1024,
         .quota = default_quota,
         .branches_left = default_quota,
         .reads_error_codes = false,
@@ -338,6 +340,20 @@ pub const Outputs = struct {
 
 pub const Initializer = struct { ty: ?*const Program.Record, local: bool };
 
+// Large explicit branch quotas often mean more distinct calls to lower.
+// Only grant the increase once, even across speculative quota restores.
+// Each graph can own virtual memory, so an unbounded quota cannot buy
+// unbounded graph construction.
+fn chargeLowering(ctx: *Comptime) !void {
+    if (ctx.remaining == 0) {
+        const limit = @min(ctx.quota, 4096);
+        if (limit <= ctx.lowering_limit) return error.BudgetExceeded;
+        ctx.remaining = limit - ctx.lowering_limit;
+        ctx.lowering_limit = limit;
+    }
+    ctx.remaining -= 1;
+}
+
 // A wrapper can need a layout before its final return exists. Only a closed
 // prefix has a unique execution up to the query. Never inspect open loop IR.
 pub fn dimension(ctx: *Comptime, s: *Sema, result: ir.Ref) anyerror!u64 {
@@ -348,8 +364,8 @@ pub fn dimension(ctx: *Comptime, s: *Sema, result: ir.Ref) anyerror!u64 {
         .ret => return error.RuntimeArgument,
     };
     const values = s.values.items;
-    if (ctx.remaining == 0 or values.len > max_values) return error.BudgetExceeded;
-    ctx.remaining -= 1;
+    if (values.len > max_values) return error.BudgetExceeded;
+    try ctx.chargeLowering();
     for (values) |v| switch (v.kind) {
         .parameter => return error.RuntimeArgument,
         .loop_param => |p| if (p.back == 0) return error.RuntimeArgument,
@@ -682,8 +698,7 @@ const Graph = struct {
     fn lower(g: *Graph, parent: *Sema, owner: Files.Decl, request: Input) !ir.Program.Definition {
         const a = g.arena;
         const ctx = parent.evaluation;
-        if (ctx.remaining == 0) return error.BudgetExceeded;
-        ctx.remaining -= 1;
+        try ctx.chargeLowering();
         var sema = Sema.init(a, a, parent.files, owner, ctx);
         const body = (switch (request) {
             .wrapper => |w| if (w.initializer) |init_record|

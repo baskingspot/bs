@@ -2304,6 +2304,19 @@ test "integer vector lanes share wrapper graphs but pay for every source call" {
             }
         }
     }
+    // A larger branch quota grants only the additional lowerings, once.
+    var evaluation = Comptime.init(gpa, a, a);
+    evaluation.remaining = 0;
+    evaluation.quota = 1027;
+    var raised = Sema.init(a, a, &files, start, &evaluation);
+    _ = try raised.analyze(null);
+    try testing.expectEqual(0, evaluation.remaining);
+    var repeated = Sema.init(a, a, &files, start, &evaluation);
+    try testing.expectError(error.BudgetExceeded, repeated.analyze(null));
+    evaluation.quota = std.math.maxInt(u32);
+    var capped = Sema.init(a, a, &files, start, &evaluation);
+    _ = try capped.analyze(null);
+    try testing.expectEqual(4096 - 1027 - 3, evaluation.remaining);
 }
 
 test "inferred integer repeats and calls spend the same quota in source order" {
