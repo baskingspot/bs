@@ -17,22 +17,29 @@ const startup = @embedFile("test_start.bin");
 const frames = protocol.exit ++ protocol.query_test_metadata ++ protocol.run_test ++
     protocol.greeting ++ protocol.started ++ protocol.result;
 
+pub const Hooks = struct { setup: []const u8, teardown: []const u8 };
+
+fn jump(code: []u8, at: usize, symbol: []const u8) TextReloc {
+    @memcpy(code[at..][0..5], "\xe9\x00\x00\x00\x00"); // jmp rel32
+    return .call(symbol, at + 1);
+}
+
 /// The arena owns the code and relocations. File and symbol names are borrowed.
-pub fn make(arena: Allocator, file: []const u8, tests: []const Test, symbols: []const []const u8) !Atom {
+pub fn make(arena: Allocator, file: []const u8, tests: []const Test, symbols: []const []const u8, hooks: ?Hooks) !Atom {
     assert(tests.len == symbols.len);
     const metadata = try protocol.metadata(arena, tests);
     const table = startup.len + frames.len + metadata.len;
     if (table + symbols.len * 5 > std.math.maxInt(i32)) return error.ImageTooLarge;
     const code = try arena.alloc(u8, table + symbols.len * 5);
-    const calls = try arena.alloc(TextReloc, symbols.len);
+    const calls = try arena.alloc(TextReloc, symbols.len + @as(usize, if (hooks != null) 2 else 0));
     @memcpy(code[0..startup.len], startup);
     @memcpy(code[startup.len..][0..frames.len], &frames);
     @memcpy(code[startup.len + frames.len .. table], metadata);
-    for (symbols, calls, 0..) |symbol, *call, i| {
-        const at = table + 5 * i;
-        @memcpy(code[at..][0..5], "\xe9\x00\x00\x00\x00"); // jmp rel32
-        call.* = .call(symbol, at + 1);
+    if (hooks) |h| {
+        calls[0] = jump(code, startup.len - 10, h.setup);
+        calls[1] = jump(code, startup.len - 5, h.teardown);
     }
+    for (symbols, calls[calls.len - symbols.len ..], 0..) |symbol, *call, i| call.* = jump(code, table + 5 * i, symbol);
     return .{ .name = ":tests", .file = file, .line = 1, .code = code, .calls = calls };
 }
 
@@ -78,7 +85,7 @@ test "ELF runner reports every status in order and distinguishes test and write 
         const tests = try a.alloc(Test, case[0].len);
         for (tests, case[0]) |*t, name| t.* = .{ .name = name, .function_start = 0, .decl = .main_struct_inst, .file_index = 0, .container = .main_struct_inst };
         const image = try elf.linkExecutable(a, &.{
-            try make(a, "t.zig", tests, case[0]),
+            try make(a, "t.zig", tests, case[0], null),
             .{ .name = "trace", .code = probe_trace, .calls = &.{}, .file = "t.zig", .line = 6 },
             // Return (rsp & 15) ^ 8: zero only on a SysV-aligned call.
             .{ .name = "pass", .code = "\x89\xe0\x24\x0f\x34\x08\xc3", .calls = &.{}, .file = "t.zig", .line = 1 },
@@ -106,24 +113,37 @@ test "listen accepts run before metadata and after failure, rejects incomplete o
     const tests = [_]Test{
         .{ .name = "ok", .function_start = 0, .decl = .main_struct_inst, .file_index = 0, .container = .main_struct_inst },
         .{ .name = "bad", .function_start = 0, .decl = .main_struct_inst, .file_index = 0, .container = .main_struct_inst },
+        .{ .name = "skip", .function_start = 0, .decl = .main_struct_inst, .file_index = 0, .container = .main_struct_inst },
     };
+    // Use the first trace address as a counter. Setup stores three, each
+    // body changes it, teardown returns it and clears it for the next run.
     const image = try elf.linkExecutable(a, &.{
-        try make(a, "t.zig", &tests, &.{ "a", "b" }),
-        .{ .name = "a", .code = probe_trace, .calls = &.{}, .file = "t.zig", .line = 1 },
-        .{ .name = "b", .code = "\xb0\x01\xc3", .calls = &.{}, .file = "t.zig", .line = 2 },
+        try make(a, "t.zig", &tests, &.{ "a", "b", "c" }, .{ .setup = "init", .teardown = "deinit" }),
+        .{ .name = "init", .code = "\x41\xc6\x47\x18\x03\xc3", .calls = &.{}, .file = "t.zig", .line = 4 },
+        .{ .name = "deinit", .code = "\x31\xc0\x41\x86\x47\x18\xc3", .calls = &.{}, .file = "t.zig", .line = 5 },
+        .{ .name = "a", .code = "\x41\xc6\x47\x18\x00" ++ probe_trace, .calls = &.{}, .file = "t.zig", .line = 1 },
+        .{ .name = "b", .code = "\x41\xfe\x4f\x18\xb0\x01\xc3", .calls = &.{}, .file = "t.zig", .line = 2 },
+        .{ .name = "c", .code = "\x41\xfe\x4f\x18\xb0\x02\xc3", .calls = &.{}, .file = "t.zig", .line = 3 },
     }, &.{}, ":tests", .with_args);
     try tmp.dir.writeFile(io, .{ .sub_path = "app", .data = image, .flags = .{ .permissions = .executable_file } });
+    const standalone = try std.process.run(a, io, .{ .argv = &.{"./app"}, .cwd = .{ .dir = tmp.dir } });
+    try testing.expectEqualStrings("\x00\x01\x01", standalone.stdout);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, standalone.term);
     const run = protocol.run_test;
+    const two = "\x02\x00\x00\x00".*;
+    const leaks = "\x04\x00\x00\x00".*; // two leaks at bit 33
     const one = "\x01\x00\x00\x00".*;
     const zero = "\x00\x00\x00\x00".*;
     const reply = protocol.started ++ protocol.result[0..8].*;
     const pass = reply ++ zero ++ zero ++ zero;
+    const skip = reply ++ two ++ two ++ leaks;
     for ([_]struct { []const u8, []const u8, u8 }{
-        .{ &(run ++ one ++ run ++ zero ++ protocol.exit), &(reply ++ one ++ one ++ zero ++ pass), 0 },
+        .{ &(run ++ one ++ run ++ zero ++ protocol.exit), &(reply ++ one ++ one ++ leaks ++ pass), 0 },
+        .{ &(run ++ two ++ run ++ two ++ protocol.exit), &(skip ++ skip), 0 },
         .{ &(run ++ zero ++ run ++ zero ++ protocol.exit), &(pass ++ pass), 0 },
         .{ run[0..7], "", 2 },
         .{ run ++ "\x01\x00\x00", "", 2 },
-        .{ run ++ "\x02\x00\x00\x00", "", 1 },
+        .{ run ++ "\x03\x00\x00\x00", "", 1 },
         .{ &protocol.started, "", 1 }, // run tag with zero body length
     }) |case| {
         try tmp.dir.writeFile(io, .{ .sub_path = "in", .data = case[0] });

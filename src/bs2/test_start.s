@@ -58,6 +58,11 @@
     add %r14, %rax
     call .Ltest
     mov %al, 12(%rsp)
+    mov $0x7fffffff, %ecx         # TestResults.Flags.leak_count: u31 at bit 33
+    cmp %rcx, %rdx
+    cmova %ecx, %edx
+    shl $1, %edx
+    mov %edx, 16(%rsp)
     mov %rsp, %rsi
     mov $20, %edx
     call .Lwrite
@@ -115,6 +120,10 @@
 .Lcall:
     mov %r14, %rax
     call .Ltest
+    test %rdx, %rdx               # standalone has only one status byte
+    jz .Lreport
+    mov $1, %al
+.Lreport:
     mov %al, (%rsp)
     or %al, %r13b                 # only failure (1) sets bit zero
     mov 16(%rsp), %edi
@@ -141,7 +150,14 @@
     lea 24(%r15), %rdx
     mov %rdx, 8(%r15)
     movq $32, 16(%r15)
-    jmp *%rax
+    push %rax                     # aligned calls; save target, then status
+    call .Lsetup
+    call *(%rsp)
+    mov %al, (%rsp)
+    call .Lteardown
+    mov %rax, %rdx
+    pop %rax
+    ret
 
 .Lread:
     xor %edi, %edi
@@ -170,6 +186,14 @@
 
 .Lfd: .ascii "--bs2-fd="
 .Llisten: .asciz "--listen=-"
+# Last two five-byte slots become rel32 jumps for allocator users.
+.Lsetup:
+    ret
+    .space 4
+.Lteardown:
+    xor %eax, %eax
+    ret
+    .space 2
 .Lexit:
 .set .Lquery, .Lexit + 8
 .set .Lrequest, .Lquery + 8

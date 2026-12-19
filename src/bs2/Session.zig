@@ -147,6 +147,7 @@ const Snapshot = struct {
     startup: elf.Startup = .plain,
     tests: ?[]const runner.Test = null,
     test_symbols: []const []const u8 = &.{},
+    test_allocator: ?test_start.Hooks = null,
     math: math_symbols.Runtime = .none,
     data_exports: bool = false,
     deferred_retention: std.array_hash_map.String(Location) = .empty,
@@ -493,7 +494,23 @@ const Snapshot = struct {
                 if (table.symbol) |symbol| try queue.table(s, symbol, literal, sema.queries.items);
                 continue;
             }
-            const i = queue.next(s.units.count()) orelse break;
+            const i = queue.next(s.units.count()) orelse {
+                // Wait for the full data closure, including replayed globals.
+                // Tests that never use this cell need no allocator or extra imports.
+                if (queue.tests.items.len == 0 or s.test_allocator != null or
+                    !s.data.contains(import_path.std_prefix ++ "testing.zig:allocator_instance")) break;
+                const path = import_path.test_allocator;
+                try s.files.enqueue(a, path);
+                const previous = if (session.committed) |*prev| &prev.files else &Files.empty;
+                try s.files.observe(session.gpa, a, .{ .bytes = @embedFile("test_allocator.zig") }, previous, &session.diagnostic);
+                const file = s.files.by_path.get(path).?;
+                const setup = file.declaration(file.program.decls.getIndex("setup").?);
+                const teardown = file.declaration(file.program.decls.getIndex("teardown").?);
+                s.test_allocator = .{ .setup = setup.symbol, .teardown = teardown.symbol };
+                try queue.demand(setup, 0);
+                try queue.demand(teardown, 0);
+                continue;
+            };
             s.files.reads_output_mode = false;
             const key = queue.work.keys()[i];
             const work = queue.work.values()[i];
@@ -1178,6 +1195,10 @@ const Snapshot = struct {
         var live: Symbols = .empty;
         if (s.entry) |entry| try live.put(scratch, entry, {});
         for (queue.symbols.items) |test_symbol| try live.put(scratch, test_symbol, {});
+        if (s.test_allocator) |hooks| {
+            try live.put(scratch, hooks.setup, {});
+            try live.put(scratch, hooks.teardown, {});
+        }
         // An in-body @export queues a global name for a normal declaration.
         // Use the object writer's symbol boundary for both code and data.
         for (s.units.keys(), s.units.values()) |name, *unit| {
@@ -1762,7 +1783,7 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
     const relocatable = attempt.output == .object or attempt.output == .library;
     const object_start = relocatable and attempt.entry != null;
     const atoms = try scratch.allocator().alloc(Atom, count + @as(usize, @intFromBool(attempt.tests != null or object_start)));
-    if (attempt.tests) |tests| atoms[count] = try test_start.make(scratch.allocator(), attempt.files.by_path.keys()[0], tests, attempt.test_symbols);
+    if (attempt.tests) |tests| atoms[count] = try test_start.make(scratch.allocator(), attempt.files.by_path.keys()[0], tests, attempt.test_symbols, attempt.test_allocator);
     var call: [1]TextReloc = undefined;
     if (object_start) {
         call[0] = .call(attempt.entry.?, attempt.startup.callOffset());

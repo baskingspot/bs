@@ -1860,3 +1860,65 @@ test "test discovery visits intermediate aliases in the project and excludes lib
         try testing.expectEqual(expected_reuse, s.committed.?.reused);
     }
 }
+
+test "runner hooks follow the selected allocator cell across revisions" {
+    const plain = "test { try @import(\"std\").testing.expect(true); }";
+    const user =
+        \\test {
+        \\    if (@import("root").value != 42) return error.Bad;
+        \\    const a = @import("std").testing.allocator;
+        \\    if (a.n != 7) return error.Bad;
+        \\    a.n = 0;
+        \\}
+    ;
+    const leak = "test { const a = @import(\"std\").testing.allocator; a.n = 1; }";
+    const sources = std.StaticStringMap([:0]const u8).initComptime(.{
+        .{ "compiler:test_runner.zig", "pub const value = @import(\"bs2_test_allocator.zig\").value;" },
+        .{ "compiler:bs2_test_allocator.zig", "pub const value: u8 = 42;" },
+        .{ "std:std.zig", "pub const testing = @import(\"testing.zig\"); pub const heap = @import(\"heap.zig\");" },
+        .{
+            "std:testing.zig",
+            \\pub fn expect(ok: bool) !void { if (!ok) return error.Bad; }
+            \\pub const allocator: *SafeAllocator = &allocator_instance;
+            \\pub var allocator_instance: SafeAllocator = undefined;
+            \\pub const SafeAllocator = struct {
+            \\    n: usize,
+            \\    const Options = struct { canary: u32, check_write_after_free: bool };
+            \\    pub fn init(page: usize, options: Options) SafeAllocator {
+            \\        _ = options;
+            \\        return .{ .n = page };
+            \\    }
+            \\    pub fn deinit(self: *SafeAllocator) usize { return self.n; }
+            \\};
+        },
+        .{ "std:heap.zig", "pub const SafeAllocator = @import(\"testing.zig\").SafeAllocator; pub const page_allocator: usize = 7;" },
+    });
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const Step = enum { unrelated, reject, add, replay, leaking };
+    revisions: for ([_]Step{ .unrelated, .reject, .add, .reject, .replay, .leaking, .unrelated, .add }) |step| {
+        _ = try s.requestTests("root.zig", &.{});
+        var requested = try s.supply(switch (step) {
+            .unrelated => plain,
+            .leaking => leak,
+            else => user,
+        });
+        while (requested) |path| {
+            if (step == .reject and std.mem.eql(u8, path, "std:heap.zig")) {
+                try testing.expectError(error.Syntax, s.supply("pub const"));
+                continue :revisions;
+            }
+            requested = try s.supply(sources.get(path).?);
+        }
+        try testing.expect(step != .reject);
+        try s.generate();
+        const image = try s.finish();
+        defer gpa.free(image);
+        const snapshot = &s.committed.?;
+        try testing.expectEqual(step != .unrelated, snapshot.files.by_path.contains("std:heap.zig"));
+        try testing.expectEqual(step != .unrelated, snapshot.files.by_path.contains(paths.test_allocator));
+        if (step == .replay) try testing.expectEqual(snapshot.units.count(), snapshot.reused);
+        const status: u8 = @intFromBool(step == .leaking);
+        if (helpers.native) try helpers.executeOutput(image, .{ .exited = status }, &.{status});
+    }
+}

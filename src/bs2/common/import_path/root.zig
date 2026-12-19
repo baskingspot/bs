@@ -15,6 +15,10 @@ pub const Error = mem.Allocator.Error || error{ OutsidePackage, NamedModule, For
 pub const std_prefix = "std:";
 const compiler_prefix = "compiler:";
 pub const test_runner = compiler_prefix ++ "test_runner.zig";
+// The supplied Zig runner can import siblings in compiler:. Keep embedded
+// sources in their own namespace so those imports cannot claim their slots.
+const bs2_prefix = "bs2:";
+pub const test_allocator = bs2_prefix ++ "test_allocator.zig";
 
 pub fn isMain(name: []const u8) bool {
     return mem.findScalar(u8, name, ':') == null;
@@ -27,6 +31,7 @@ pub fn stdRelative(name: []const u8) ?[]const u8 {
 pub fn library(name: []const u8) ?struct { directory: []const u8, relative: []const u8 } {
     if (stdRelative(name)) |file| return .{ .directory = "std", .relative = file };
     if (mem.cutPrefix(u8, name, compiler_prefix)) |file| return .{ .directory = "compiler", .relative = file };
+    if (mem.cutPrefix(u8, name, bs2_prefix)) |file| return .{ .directory = "bs2", .relative = file };
     return null;
 }
 
