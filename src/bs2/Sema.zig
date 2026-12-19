@@ -1896,6 +1896,7 @@ pub const Binding = struct {
     optional_output: ?ir.Ref = null,
     recovered_view: ?ir.Ref = null,
     local_table: ?ir.Ref = null,
+    frozen_record: ?*const Comptime.RecordOutput = null,
 };
 
 const String = union(enum) {
@@ -2654,9 +2655,20 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
                             .scalar, .void_value, .many, .record_pointer => {},
                             else => return error.UnsupportedBody,
                         };
-                        if (p.tag(ret.toIndex().?) == .ret_load) {
-                            const value = s.locals.get(ret).?.record;
-                            if (value.borrows_local) return error.UnsupportedBody;
+                        // The wrapper returns storage to RecordOutput.readFields,
+                        // not to a runtime caller. It checks the final pointer
+                        // values for globals or sealed snapshots after all calls.
+                        const inst = ret.toIndex().?;
+                        const local = switch (p.tag(inst)) {
+                            .ret_load => s.locals.get(ret).?.record,
+                            .ret_node => blk: {
+                                const operand = p.data(inst).un_node.operand;
+                                if (s.recordSource(operand) == operand) break :blk null;
+                                break :blk try s.recordOperand(operand, ty.record, 0);
+                            },
+                            else => null,
+                        };
+                        if (local) |value| {
                             outputs.returned = true;
                             result.* = .{ .record = ty.record };
                             try s.endReturn(value.ptr);
@@ -13527,7 +13539,11 @@ fn materializeRecord(s: *Sema, output: *const Comptime.RecordOutput) !ir.Ref {
 fn storeFrozenRecord(s: *Sema, dest: ir.Ref, output: *const Comptime.RecordOutput) !void {
     for (output.ty.fields) |field| if (field.ty == .tagged) try s.clearVariant(dest, field.offset, field.ty.tagged.layout);
     if (output.words.items.len > (Comptime.max_values -| s.values.items.len) / 2) return error.NoSpaceLeft;
-    const table = if (output.storage) |storage| try s.dataAddress(s.inlineData(.{ .literal_aggregate = storage })) else null;
+    const table = if (output.storage) |storage| blk: {
+        var binding = s.inlineData(.{ .literal_aggregate = storage });
+        if (s.evaluation.depth != 0) binding.frozen_record = output;
+        break :blk try s.dataAddress(binding);
+    } else null;
     for (output.words.items) |word| {
         if (word.poison) {
             try s.poison(try s.fieldPtr(dest, word.offset), try s.coerce(.{ .literal = @backingInt(word.width) / 8 }, usize_type));

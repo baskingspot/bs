@@ -128,6 +128,7 @@ pub fn init(gpa: Allocator, scratch: Allocator, symbols: Allocator) Comptime {
 // One atom for the whole result. An allocation reached through two fields
 // gets one offset, even if one of the fields is in a nested record.
 const FrozenStorage = struct {
+    forwarded: ?u64 = null,
     offsets: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     bytes: std.ArrayList(u8) = .empty,
     slots: std.ArrayList(constant_data.Table.Slot) = .empty,
@@ -318,10 +319,35 @@ pub const RecordOutput = struct {
                     continue;
                 }
                 if (graph.seals.types.contains(ptr)) {
-                    if (!graph.outputs.returned or parent.evaluation.depth != 1) return error.UnsupportedBody;
+                    if (!graph.outputs.returned or storage.forwarded != null) return error.UnsupportedBody;
                     const offset = try storage.add(graph, parent, ptr, ty);
                     try out.words.append(arena, .{ .offset = base, .width = .qword, .bits = 0, .bytes = null, .interior = offset, .poison = false });
                     continue;
+                }
+                // An inline constructor can forward a nested block's sealed
+                // table. Preserve its offsets together, never the graph address.
+                if (ptr >= Graph.table_base) {
+                    const index = (ptr - Graph.table_base) >> 32;
+                    if (index >= graph.tables.items.len) return error.UnsupportedBody;
+                    if (graph.tables.items[index].binding.frozen_record) |source| {
+                        if (graph.file_initializer == null or record != out.ty or !source.ty.sameType(record)) return error.UnsupportedBody;
+                        const offset: u32 = @truncate(ptr);
+                        if (out.words.items.len >= source.words.items.len) return error.UnsupportedBody;
+                        const word = source.words.items[out.words.items.len];
+                        if (word.offset != base or word.interior != offset) return error.UnsupportedBody;
+                        if (storage.forwarded == null) {
+                            if (storage.bytes.items.len != 0) return error.UnsupportedBody;
+                            storage.forwarded = index;
+                            const table = source.storage.?;
+                            out.storage = .{
+                                .bytes = try arena.dupe(u8, table.bytes),
+                                .alignment = table.alignment,
+                                .slots = try arena.dupe(constant_data.Table.Slot, table.slots),
+                            };
+                        } else if (storage.forwarded.? != index) return error.UnsupportedBody;
+                        try out.words.append(arena, word);
+                        continue;
+                    }
                 }
                 const nullable = ty == .optional_context or ty == .optional_single or ty == .optional_many or (ty == .record_pointer and ty.record_pointer.optional) or (ty == .many and ty.many.passing.acceptsZero());
                 const global = if (ptr == 0 and nullable)
@@ -866,7 +892,7 @@ const Graph = struct {
                         if (!slot.found_existing) slot.value_ptr.* = &sema.bindings.items[cursor];
                         break :blk global_base + (@as(u64, slot.index) << 32);
                     },
-                    .literal_aggregate => |literal| if (literal.slots.len == 0 or literal.slots[0].target == .interior)
+                    .literal_aggregate => |literal| if (binding.frozen_record == null and (literal.slots.len == 0 or literal.slots[0].target == .interior))
                         try g.mem.input(literal.bytes, literal.alignment)
                     else blk: {
                         // Opaque like globals: never read zero relocation placeholders.

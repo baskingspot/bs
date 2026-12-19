@@ -11,6 +11,58 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a file receiver forwards a nested comptime record and its array snapshots" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Inner = struct { p: [*]const u8 };
+        \\const R = struct {
+        \\    inner: *const Inner,
+        \\    q: [*]const u8,
+        \\    fn get(self: R, i: usize) u8 { return self.inner.p[i] + self.q[0]; }
+        \\};
+        \\inline fn make() R {
+        \\    comptime {
+        \\        var work: [2]u8 = .{ 1, 35 };
+        \\        const first = work;
+        \\        work[0] = 7;
+        \\        const second = work;
+        \\        return .{ .inner = &.{ .p = &first }, .q = &second };
+        \\    }
+        \\}
+        \\const r = make();
+        \\export fn start() u8 { return r.get(1); }
+    , "start", 42);
+}
+
+test "a non-retaining comptime call leaves the result free to own a snapshot" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const R = struct {
+        \\    p: [*]const u8 = undefined,
+        \\    n: u8 = 0,
+        \\    fn fill(self: *R, bytes: []u8) void {
+        \\        bytes[0] = 40;
+        \\        self.n = 2;
+        \\    }
+        \\};
+        \\inline fn make() R {
+        \\    comptime {
+        \\        var r = R{};
+        \\        var work: [1]u8 = undefined;
+        \\        r.fill(&work);
+    ;
+    const tail =
+        \\        return r;
+        \\    }
+        \\}
+        \\export fn start() u8 { const r = make(); return r.p[0] + r.n; }
+    ;
+    try tests.checkSource(&s, head ++ "const final = work; r.p = &final;" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "r.p = &work;" ++ tail, "start"));
+}
+
 test "nested tuple fields survive capture by a comptime block" {
     var s = Session.init(gpa);
     defer s.deinit();
