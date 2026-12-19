@@ -9,6 +9,41 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional enum parameters preserve imported identity, null and all tag bits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const lib = @import("lib.zig");
+        \\fn read(e: ?lib.E) u8 {
+        \\    if (e) |v| return if (@backingInt(v) == 0xffffffff) 40 else 2;
+        \\    return 0;
+        \\}
+        \\inline fn forward(e: ?lib.E) u8 { return read(e); }
+        \\fn fromOptions(o: lib.Options) u8 { return forward(o.e); }
+    ;
+    const valid = prefix ++
+        \\export fn start() u8 {
+        \\    if (read(null) != 0 or forward(.zero) != 2 or read(lib.E.last) != 40) return 1;
+        \\    return fromOptions(.{}) + fromOptions(.{ .e = .zero }) + fromOptions(.{ .e = .last });
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = valid },
+        .{ .path = "lib.zig", .bytes = "pub const E = enum(u32) { zero, last = 0xffffffff, _ }; pub const Options = struct { e: ?E = null };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = prefix ++ "const Other = enum(u32) { zero, last = 0xffffffff, _ }; export fn start() u8 { return read(@as(?Other, .zero)); }";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[0].bytes = prefix ++
+        \\fn known(comptime e: ?lib.E) u8 { return read(e); }
+        \\fn runtime(e: ?lib.E) u8 { return known(e); }
+        \\export fn start() u8 { return runtime(.zero); }
+    ;
+    try testing.expectError(error.RuntimeArgument, s.compileFiles(&files, "start"));
+    files[0].bytes = valid;
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "computed enum tags reach namespace checks again after edits" {
     var s = Session.init(gpa);
     defer s.deinit();

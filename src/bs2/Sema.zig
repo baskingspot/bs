@@ -1227,10 +1227,11 @@ const Local = union(enum) {
         } };
     }
 
-    fn enumParameter(e: *const Enum, passing: pointer.Passing, ref: ir.Ref) Local {
-        if (passing == .value and e.large_values != null) return .{ .indexed_enum = .{ .ty = e, .ref = ref } };
-        if (passing == .value) return .{ .enum_value = .{ .ty = e, .ref = ref } };
-        return .{ .enum_slot = .{ .ty = e, .ptr = ref, .writable = passing == .writable } };
+    fn enumParameter(e: *const Enum, ty: Program.Parameter, ref: ir.Ref) Local {
+        if (ty.passing != .value) return .{ .enum_slot = .{ .ty = e, .ptr = ref, .writable = ty.passing == .writable } };
+        if (ty.elem.scalar == .optional) return .{ .optional_enum = .{ .ty = e, .ref = ref } };
+        if (e.large_values != null) return .{ .indexed_enum = .{ .ty = e, .ref = ref } };
+        return .{ .enum_value = .{ .ty = e, .ref = ref } };
     }
 
     fn enumAddress(obj: Local, expected: *const Enum, writable: bool) !ir.Ref {
@@ -4330,7 +4331,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         else if (ty.wideInteger()) |int|
             pairLocal(info.signature.extended[index], int, try s.parameter(slot, .qword), try s.parameter(slot + 1, .qword))
         else if (named.enums[index]) |e|
-            .enumParameter(e, ty.passing, try s.parameter(slot, if (ty.passing == .value) ty.elem.scalar.storage() else .qword))
+            .enumParameter(e, ty, try s.parameter(slot, if (ty.passing == .value) ty.elem.scalar.storage() else .qword))
         else if (named.unions[index]) |u|
             u.local(try s.unionSlot(u.fields, try s.parameter(slot, .qword)))
         else if (named.records[index]) |ty_info|
@@ -10755,6 +10756,12 @@ const NamedParams = struct {
 
     pub fn optionalParameter(params: *NamedParams, index: usize, child: Inst.Ref) !Program.Element {
         switch (try params.signatureType(child)) {
+            .enum_type => |e| {
+                const tag = try e.runtimeTag();
+                if (Program.storageWidth(tag) == .qword) return error.UnsupportedEnum;
+                params.enums[index] = e;
+                return .{ .scalar = .{ .optional = .{ .integer = tag } } };
+            },
             .integer => |int| {
                 if (int.bits() > 64) return error.UnsupportedSignature;
                 return .{ .scalar = .{ .optional = .{ .integer = int } } };
@@ -36597,11 +36604,12 @@ const CallArguments = struct {
             }
         } else if (op.enum_type) |e| {
             const word = if (op.inferred != .none) op.inferred.word else blk: {
-                const value = if (op.value) |v| v.* else try s.enumArgument(op.call, arg, depth + 1, e);
+                const value: Local = if (op.value) |v| v.* else if (arg == .null_value) .null_value else try s.enumArgument(op.call, arg, depth + 1, e);
+                if (ty.elem.scalar == .optional) break :blk (try s.optionalEnum(op.call, e, if (value == .null_value) null else value)).optional_enum.ref;
                 const checked = try s.enumValue(op.call, e, value);
                 break :blk if (checked == .indexed_enum) checked.indexed_enum.ref else checked.enum_value.ref;
             };
-            a.putWord(span, word, e.tag.signedness() == .signed);
+            a.putWord(span, word, ty.elem.scalar == .integer and e.tag.signedness() == .signed);
         } else if (ty.elem.scalar.wideOptional()) {
             const opt = try s.wideOptionalValue(ty.elem.scalar.optional, arg, depth + 1);
             a.inputs[slot..][0..2].* = .{ opt.ref, opt.status.? };
@@ -38423,7 +38431,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
         else if (sig.error_params.isSet(index))
             if (sig.aggregate_info[index].error_type) |dest| try child.decodeErrorWord(dest.*, inputs[slot]) else .{ .error_identity = inputs[slot] }
         else if (named.enums[index]) |e|
-            .enumParameter(e, ty.passing, inputs[slot])
+            .enumParameter(e, ty, inputs[slot])
         else if (named.records[index]) |record|
             record.parameter(ty.passing, inputs[slot])
         else if (ty.passing == .value) .typed(ty.elem.scalar, inputs[slot]) else .borrowedParameter(ty, param, inputs[slot], sig.result);
