@@ -7542,6 +7542,14 @@ fn scalarInitializer(s: *Sema, file: *const Files.File, ref: Inst.Ref, ty: Progr
     return s.coerceScalar(value, if (ty == .optional) ty.optional.scalar() else ty);
 }
 
+fn scalarName(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *ScalarWalk, baseline: Ast.Node.Index) !Files.ScalarDecl {
+    const p = &file.program;
+    var fields: [names.max_fields][]const u8 = undefined;
+    const path = try names.readLexical(&p.zir, i.toRef(), null, &fields);
+    const node = if (p.tag(i) == .field_ptr_load) p.data(i).pl_node.src_node.toAbsolute(baseline) else null;
+    return s.bindConstant(file, path, walk, node);
+}
+
 fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWalk, depth: u32, baseline: Ast.Node.Index) anyerror!ScalarValue {
     errdefer s.expressionFailure(file, baseline, ref);
     if (depth >= 64 or walk.remaining == 0) return error.ExpressionTooDeep;
@@ -7724,6 +7732,16 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
             const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
             if ((tag == .cmp_eq or tag == .cmp_neq) and (bin.lhs == .void_type or bin.rhs == .void_type)) {
                 const other = if (bin.lhs == .void_type) bin.rhs else bin.lhs;
+                // A function returning void is still a function. Resolve its
+                // namespace on replay without evaluating the function body.
+                if (other.toIndex()) |query| if (p.tag(query) == .typeof_builtin) {
+                    const operand = try p.scalarBody(p.blockBody(query));
+                    if (operand.toIndex()) |name| if (p.tag(name) == .decl_val or p.tag(name) == .field_ptr_load) {
+                        const bound = try s.scalarName(file, name, walk, baseline);
+                        const is_void = !bound.file.program.isFunctionDecl(bound.decl) and (try s.resolveScalar(bound, walk, depth + 3)) == .void_value;
+                        return .{ .boolean = is_void == (tag == .cmp_eq) };
+                    };
+                };
                 var fields: [names.max_fields][]const u8 = undefined;
                 if (names.readLexical(&p.zir, other, null, &fields)) |path| {
                     var origin: Files.Origin = .empty;
@@ -7776,11 +7794,8 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
             return s.zonNumber(p, imp.res_ty, try s.zonScalar(file, p.zir.nullTerminatedString(imp.path)));
         },
         .decl_val, .field_ptr_load => {
-            var fields: [names.max_fields][]const u8 = undefined;
-            const next = try names.readLexical(&p.zir, ref, null, &fields);
-            const node = if (p.tag(i) == .field_ptr_load) p.data(i).pl_node.src_node.toAbsolute(baseline) else null;
             if (depth + 1 >= 64) return error.ExpressionTooDeep;
-            return s.resolveScalar(try s.bindConstant(file, next, walk, node), walk, depth + 1);
+            return s.resolveScalar(try s.scalarName(file, i, walk, baseline), walk, depth + 1);
         },
         .abs, .negate, .add, .sub, .mul, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat, .bit_and, .bit_or, .xor, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem => |tag| {
             // The ordinary folder needs typed IR operands. Only the resulting

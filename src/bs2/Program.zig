@@ -246,7 +246,7 @@ pub fn checkDecl(p: *const Program, decl: Decl) !void {
     }
 }
 
-fn isFunctionDecl(p: *const Program, decl: Decl) bool {
+pub fn isFunctionDecl(p: *const Program, decl: Decl) bool {
     return p.tree.tokenTag(p.tree.nodeMainToken(decl.src_node)) == .keyword_fn;
 }
 

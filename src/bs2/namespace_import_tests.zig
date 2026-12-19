@@ -76,6 +76,39 @@ test "an imported config snapshots a null optional record beside a scalar" {
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "a scalar type predicate follows the selected function or void placeholder across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const left = "pub const system = @import(\"left.zig\");";
+    const right = "pub const system = @import(\"right.zig\");";
+    const present = "pub fn lock() void { @compileError(\"body not demanded\"); }";
+    const absent = "pub const lock = {};";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const enabled = @TypeOf(api.system.lock) != void;
+        \\const disabled = void == @TypeOf(api.system.lock);
+        \\export fn start() u8 {
+        \\    if (enabled) return api.system.id;
+        \\    if (disabled) return 7;
+        \\    return 0;
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = left },
+        .{ .path = "left.zig", .bytes = present ++ "pub const id = 31;" },
+        .{ .path = "right.zig", .bytes = absent },
+    };
+    try tests.checkFiles(&s, &files, "start", 31);
+    files[1].bytes = right;
+    try tests.checkFiles(&s, &files, "start", 7);
+    files[3].bytes = present ++ "pub const id = 53;";
+    try tests.checkFiles(&s, &files, "start", 53);
+    files[1].bytes = left;
+    try tests.checkFiles(&s, &files, "start", 31);
+    files[2].bytes = absent;
+    try tests.checkFiles(&s, &files, "start", 7);
+}
+
 test "a type alias selects its namespace before binding the call across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
