@@ -5272,7 +5272,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                             else => return unsupported,
                         };
                         const key, const sw = try s.decodeSwitch(inst, depth, .statement);
-                        try s.returnSwitch(inst, key, sw, result, node, depth, last);
+                        try s.returnSwitch(inst, key, sw, result, node, depth, last, null);
                         return true;
                     }
                 }
@@ -5729,7 +5729,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                                 else => return unsupported,
                             };
                             const key, const sw = try s.decodeSwitch(block, depth, if (success) .returns else .statement);
-                            try s.returnSwitch(block, key, sw, result, stmt, depth, ret);
+                            try s.returnSwitch(block, key, sw, result, stmt, depth, ret, null);
                             return true;
                         }
                     }
@@ -32317,7 +32317,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         if (binding and (recovers or (!address and success.body.len != 1))) return s.catchBinding(block, &call, status, cases, result, handler, depth);
         const edge = try s.compare(.neq, status, try s.coerce(.{ .literal = 0 }, byte), byte);
         if (edge == .runtime or edge.known) {
-            try s.returnSwitch(block, .typed(byte, status), cases, result, handler, depth, null);
+            try s.returnSwitch(block, .typed(byte, status), cases, result, handler, depth, null, null);
             if (edge == .known) return true;
             try s.afterGuard(edge.runtime);
         }
@@ -35858,18 +35858,19 @@ fn returnTaggedSwitch(s: *Sema, i: Inst.Index, obj: Local, result: Program.Resul
     return s.joinReturns(pending);
 }
 
-fn returnSwitch(s: *Sema, i: Inst.Index, key: Operand, sw: switch_cases.Switch, result: Program.Result, node: Ast.Node.Index, depth: u32, tail: ?Inst.Index) !void {
+fn returnSwitch(s: *Sema, i: Inst.Index, key: Operand, sw: switch_cases.Switch, result: Program.Result, node: Ast.Node.Index, depth: u32, tail: ?Inst.Index, captured: ?UnionExpression) !void {
     const p = &s.file.program;
     defer s.endSwitchCapture(sw);
-    if (sw.select(s.knownInt(key))) |arm| {
+    if (captured == null) if (sw.select(s.knownInt(key))) |arm| {
         try s.bindSwitchCapture(key, sw, arm);
         return s.switchExit(i, arm, result, node, depth, tail);
-    }
+    };
     s.runtime_depth += 1;
     defer s.runtime_depth -= 1;
     const pending = s.early_returns.items.len;
     var cases = sw.cases;
     var fallback = sw.fallback;
+    var fallback_index = cases.len;
     // An inline join needs a value on its fallthrough edge. Share
     // trailing traps and put the last value after the trap instead.
     const trap_default = s.inline_depth != 0 and switch_cases.directExit(p.zir, fallback.body, .@"unreachable") != null;
@@ -35883,13 +35884,14 @@ fn returnSwitch(s: *Sema, i: Inst.Index, key: Operand, sw: switch_cases.Switch, 
             s.invertBranch(split);
             try s.endTrap();
             fallback = case.arm;
+            fallback_index = index;
         } else {
-            try s.bindSwitchCapture(key, sw, case.arm);
+            if (captured) |u| try u.bind(s, sw, index) else try s.bindSwitchCapture(key, sw, case.arm);
             try s.switchExit(i, case.arm, result, node, depth, tail);
         }
         try s.afterGuard(split);
     }
-    try s.bindSwitchCapture(key, sw, fallback);
+    if (captured) |u| try u.bind(s, sw, fallback_index) else try s.bindSwitchCapture(key, sw, fallback);
     try s.switchExit(i, fallback, result, node, depth, tail);
     return s.joinReturns(pending);
 }
@@ -35941,10 +35943,15 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 }
                 // Errors and traps need no scalar peer type. Return from
                 // each prong, joining only the packed results when inlined.
-                const operand = try s.infer(p.zir.getSwitchBlock(i).main_operand, depth + 1, null);
+                const block = p.zir.getSwitchBlock(i);
+                const operand = try s.infer(block.main_operand, depth + 1, null);
                 if (operand == .tagged_field) return s.returnTaggedSwitch(i, operand, result, node, depth);
+                if (operand == .union_slot and switch_cases.hasCapture(block)) {
+                    const key, const sw, const captured = try s.unionSwitch(i, operand.union_slot, depth);
+                    return s.returnSwitch(i, key, sw, result, node, depth, null, captured);
+                }
                 const key, const sw = try s.typedSwitch(i, depth, .return_expression, operand);
-                return s.returnSwitch(i, key, sw, result, node, depth, null);
+                return s.returnSwitch(i, key, sw, result, node, depth, null, null);
             }
             if (isTry(p.tree, node)) {
                 if (result == .error_void or result == .plain_void) {
@@ -49557,7 +49564,7 @@ fn dispatchStatements(s: *Sema, block: Inst.Index, dispatch: StatementSwitch, re
         for (sw.cases) |case| {
             if (case.arm.result == .void_value) break;
         } else {
-            try s.returnSwitch(block, operand_key, sw, result, stmt, depth, null);
+            try s.returnSwitch(block, operand_key, sw, result, stmt, depth, null, null);
             return true;
         }
     }
@@ -50012,7 +50019,7 @@ const UnionExpression = struct {
     }
 };
 
-fn unionExpression(s: *Sema, owner: Inst.Index, slot: UnionSlot, depth: u32, expected: ?Program.Scalar) !Local {
+fn unionSwitch(s: *Sema, owner: Inst.Index, slot: UnionSlot, depth: u32) !struct { Operand, switch_cases.Switch, UnionExpression } {
     const zir = s.file.program.zir;
     const block = zir.getSwitchBlock(owner);
     const tag = slot.ty.tag orelse return error.UnsupportedUnionTag;
@@ -50021,7 +50028,26 @@ fn unionExpression(s: *Sema, owner: Inst.Index, slot: UnionSlot, depth: u32, exp
     for (arms) |arm| if (arm.selection.tag_capture or arm.selection.capture == .by_ref or (arm.selection.whole_union and arm.selection.capture != .none)) return error.UnsupportedExpression;
     const sw = try s.unionCases(owner, arms, tag);
     const key = try s.loadTag(slot.ptr, slot.storage.tag_offset orelse return error.UnsupportedUnionTag, tag);
-    return s.switchArms(.typed(tag.tag, key.enum_value.ref), sw, depth, .{ .scalar = expected }, .{ .slot = slot, .arms = arms });
+    return .{ .typed(tag.tag, key.enum_value.ref), sw, .{ .slot = slot, .arms = arms } };
+}
+
+fn unionExpression(s: *Sema, owner: Inst.Index, slot: UnionSlot, depth: u32, expected: ?Program.Scalar) !Local {
+    const key, const sw, const captured = try s.unionSwitch(owner, slot, depth);
+    return s.switchArms(key, sw, depth, .{ .scalar = expected }, captured);
+}
+
+fn wideArm(s: *Sema, value: Local, peer: *Int) !Wide {
+    // Each pair already extends to 128 bits, so a wider peer never needs
+    // to insert a conversion in a previously closed arm.
+    switch (value) {
+        inline .wide, .wide_int => |v| peer.* = try peer.peer(v.ty),
+        .integer => |n| if (n == .value) {
+            peer.* = try peer.peer(n.value.ty);
+        },
+        else => return error.TypeMismatch,
+    }
+    if (!peer.isWordPair()) return error.UnsupportedExpression;
+    return s.wideOperand(value, peer.*);
 }
 
 fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32, context: ArmContext, captured: ?UnionExpression) anyerror!Local {
@@ -50051,6 +50077,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
     var live: usize = 0;
     var error_codes: ?*ErrorNames = null;
     var identities: ?IdentityJoin = null;
+    var wide: ?Int = null;
     var peer: Operand = .{ .literal = 0 };
     var word: ?Program.Scalar = null;
     var enumeration: ?*const Enum = null;
@@ -50095,8 +50122,15 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
         }
         const input = try IdentityJoin.operand(context, s, case.arm.result, depth + 1);
         const value = if (float) |target| try s.floatArm(target, input) else if (has_null) try s.nullPeer(input) else input;
-        if (float != null and value == .extended_pair) {
-            const pair = value.extended_pair.bits;
+        if (live == 1 and float == null and !has_null) {
+            // A leading literal can take its type from the fallback binding.
+            const first = if (value == .integer) s.locals.get(s.armOperand(sw.fallback.result)) orelse value else value;
+            if (WideDispatch.intType(first)) |ty| if (ty.isWordPair()) {
+                wide = ty;
+            };
+        }
+        if (wide != null or (float != null and value == .extended_pair)) {
+            const pair = if (wide) |*ty| try s.wideArm(value, ty) else value.extended_pair.bits;
             arm.* = .{ .split = split, .yes = try s.endArm(pair.lo), .second = pair.hi };
             try s.beginElse(split);
             continue;
@@ -50165,20 +50199,21 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
     if (plain_enum != null and word != null) return error.TypeMismatch;
     if (captured) |u| try u.bind(s, sw, sw.cases.len - @intFromBool(trap_default)) else try s.bindSwitchCapture(key, sw, sw.fallback);
     if (live == 0) return context.value(s, sw.fallback.result, depth + 1);
-    if (address_join != null or identities != null or (float != null and Program.floatWidth(float.?) == null)) {
+    if (address_join != null or identities != null or wide != null or (float != null and Program.floatWidth(float.?) == null)) {
         var pair = if (address_join) |*j| try j.arm(s, sw.fallback.result, depth + 1) else blk: {
             const value = try IdentityJoin.operand(context, s, sw.fallback.result, depth + 1);
             if (identities) |*join| break :blk try join.arm(s, value);
-            const x = try s.extendedOperand(float.?, value);
+            const x = if (wide) |*ty| try s.wideArm(value, ty) else try s.extendedOperand(float.?, value);
             break :blk [2]ir.Ref{ x.lo, x.hi };
         };
         if (identities != null and !identities.?.open) return error.UnsupportedExpression;
         var it = std.mem.reverseIterator(arms);
         while (it.next()) |arm| {
             const word_ref = s.blocks.items[arm.yes].exit.jump.value;
-            pair = try s.mergePair(arm.split, arm.yes, try s.endArm(pair[0]), .{ word_ref, arm.second.? }, pair);
+            pair = try s.mergePair(arm.split, arm.yes, try s.endArm(pair[0]), .{ word_ref, arm.second orelse return error.TypeMismatch }, pair);
         }
         if (address_join) |j| return j.finish(s, pair);
+        if (wide) |ty| return pairLocal(.none, ty, pair[0], pair[1]);
         if (float) |target| return pairLocal(target, extendedCarrier(target), pair[0], pair[1]);
         const payload = identities.?.payload orelse return .{ .error_identity = pair[1] };
         return .{ .identity_union = .{ .call = .{ .ty = try .errorScalar(payload, null), .value = pair[0] }, .identity = pair[1] } };

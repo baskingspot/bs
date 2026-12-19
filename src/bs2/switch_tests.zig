@@ -2246,6 +2246,61 @@ test "returned switches coerce the selected string to the slice result" {
     , "start", 42);
 }
 
+test "runtime switch joins both words of captured signed integers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Stamp = struct { n: i96 };
+        \\const U = union(enum) { none, relative: Stamp, absolute: Stamp };
+        \\fn read(u: U) u32 {
+        \\    const n: i96 = switch (u) {
+        \\        .none => 0x7fffffff_ffffffff_ffffffff,
+        \\        .relative => |v| v.n,
+        \\        .absolute => |v| v.n,
+        \\    };
+        \\    if (n == 0x7fffffff_ffffffff_ffffffff) return 7;
+        \\    if (n == 0x12345678_00000000_00000025) return 13;
+        \\    if (n == -0x23456789_00000000_00000031) return 42;
+        \\    return 0;
+        \\}
+        \\const Table = struct { call: *const fn (U) u32 };
+        \\export fn start() u32 {
+        \\    const t = Table{ .call = read };
+        \\    if (t.call(.none) != 7) return 1;
+        \\    if (t.call(.{ .relative = .{ .n = 0x12345678_00000000_00000025 } }) != 13) return 2;
+        \\    return t.call(.{ .absolute = .{ .n = -0x23456789_00000000_00000031 } });
+        \\}
+    , "start", 42);
+}
+
+test "returned union switches capture runtime payloads for optional records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = struct { n: u32 };
+        \\const U = union(enum) { none, x: A, y: A };
+        \\fn add(d: A) A { return .{ .n = d.n + 3 }; }
+        \\fn pick(u: U) ?A {
+        \\    return switch (u) {
+        \\        .none => null,
+        \\        .x => |d| d,
+        \\        .y => |d| add(d),
+        \\    };
+        \\}
+        \\fn run(u: U) u32 {
+        \\    const v = pick(u) orelse return 7;
+        \\    return v.n;
+        \\}
+        \\const Table = struct { call: *const fn (U) u32 };
+        \\export fn start() u32 {
+        \\    const t = Table{ .call = run };
+        \\    if (t.call(.none) != 7) return 1;
+        \\    if (t.call(.{ .x = .{ .n = 13 } }) != 13) return 2;
+        \\    return t.call(.{ .y = .{ .n = 39 } });
+        \\}
+    , "start", 42);
+}
+
 test "returned switches forward record slots and fallible status from the selected call" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
