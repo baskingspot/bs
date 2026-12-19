@@ -3741,6 +3741,7 @@ pub const TypeValue = union(enum) {
         if (ty == .single_pointer or ty == .pointer) return 8;
         if (ty.is(.bool_type)) return 1;
         if (ty.extendedFloat()) return 16;
+        if (ty == .ref) if (floatWidth(ty.ref)) |width| return @backingInt(width) / 8;
         return wordBytes(ty.layout_int);
     }
 

@@ -10,6 +10,23 @@ const numeric = @import("numeric_tests.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime vector results retain scalar calls until the interpreter runs" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn rem(x: f32, y: f32) f32 { return @rem(x, y); }
+        \\inline fn map(comptime T: type, lhs: T, rhs: T) T {
+        \\    var result: T = undefined;
+        \\    inline for (0..2) |i| result[i] = rem(lhs[i], rhs[i]);
+        \\    return result;
+        \\}
+        \\export fn start() u8 {
+        \\    const v = comptime map(@Vector(2, f32), .{ -7.5, 8.25 }, .{ 4.0, 3.0 });
+        \\    return if (v[0] == -3.5 and v[1] == 2.25) 42 else 1;
+        \\}
+    , "start", 42);
+}
+
 test "float pointer views preserve backing bytes and alias compatible storage" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

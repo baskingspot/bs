@@ -2376,6 +2376,12 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
         const ty, const ref = try s.localWord(value);
         break :blk .{ .emitted = .{ .ty = .{ .scalar = ty }, .value = ref } };
     };
+    if (call == .inline_vector and (call.inline_vector == .float_vector or call.inline_vector == .bool_lanes)) {
+        const lanes = call.inline_vector;
+        result.* = .{ .vector = (try vectorTypeValue(vectorLen(lanes), s.vectorElement(lanes).scalar)).vector };
+        try s.endReturn((try s.vectorArray(lanes)).ptr);
+        return s.finish(.qword);
+    }
     if (call == .inline_vector and call.inline_vector == .indirect_vector) {
         const v = call.inline_vector.indirect_vector;
         result.* = .{ .vector = v.ty };
@@ -47087,7 +47093,10 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
                 const numbers = try s.arena.alloc(Number, vector.len);
                 for (numbers, 0..) |*n, j| {
                     const input = child.values.items[try child.vectorLane(lanes, @intCast(j))].kind;
-                    if (input != .constant) return error.RuntimeArgument;
+                    if (input != .constant) {
+                        if (depth == 0) return error.RuntimeArgument;
+                        return .{ .inline_vector = lanes };
+                    }
                     n.* = .{ .small = input.constant };
                 }
                 break :blk .{ .vector = .{ .numbers = .{ .ty = vector, .lanes = numbers } } };
