@@ -6,6 +6,7 @@ const codegen_tests = @import("src/bs2/codegen_tests.zig");
 const extended = @import("src/bs2/compiler/ir/extended.zig");
 const fused = @import("src/bs2/compiler/ir/fused.zig");
 const component_tests = @import("src/bs2/component_tests.zig");
+const declaration_tests = @import("src/bs2/declaration_tests.zig");
 const host_tests = @import("src/bs2/host_tests.zig");
 const leaf_tests = @import("src/bs2/leaf_tests.zig");
 const math_symbols = @import("src/bs2/math_symbols.zig");
@@ -193,6 +194,7 @@ pub fn build(b: *std.Build) void {
         bs2.addImport(name, module);
     }
     bs2.import_table.get("iteration").?.addImport("aggregate", bs2.import_table.get("aggregate").?);
+    bs2.import_table.get("local_namespace").?.addImport("iteration", bs2.import_table.get("iteration").?);
     const ir = domains.add("compiler/ir");
     ir.addImport("word_math", word_math);
     ir.addImport("half", domains.add("compiler/half"));
@@ -235,9 +237,13 @@ pub fn build(b: *std.Build) void {
         const deps = component.import_table;
         for (deps.keys(), deps.values()) |name, dep| components.addImport(name, dep);
     }
+    // Both names and aggregate (via iteration) are dependencies of the
+    // syntax group, so their own tests need a different root module.
+    domains.group("declaration_tests").addImport(frontend.name, frontend.module);
     const syntax = domains.group("syntax_tests");
     syntax.addImport(frontend.name, frontend.module);
     syntax.addImport("names", names);
+    syntax.addImport("iteration", bs2.import_table.get("iteration").?);
     syntax.addImport("ir", ir);
     unit_step.dependOn(bs2_step);
     const coverage = domains.add("tooling/coverage");
@@ -1158,7 +1164,7 @@ const Bs2Domains = struct {
         const step = d.b.step("test-" ++ name, "Run bs2 " ++ name ++ " tests");
         step.dependOn(&d.b.addRunArtifact(d.b.addTest(.{ .root_module = module })).step);
         // New domains run independently until a batch imports them.
-        inline for (.{ codegen_tests, component_tests, host_tests, leaf_tests, syntax_tests }) |batch| if (@hasDecl(batch, name)) return module;
+        inline for (.{ codegen_tests, component_tests, declaration_tests, host_tests, leaf_tests, syntax_tests }) |batch| if (@hasDecl(batch, name)) return module;
         d.suite.dependOn(step);
         return module;
     }

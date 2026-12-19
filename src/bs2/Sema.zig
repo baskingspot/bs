@@ -732,7 +732,7 @@ const UnionType = struct {
         var reached: std.ArrayList(Files.Namespace) = .empty;
         var fields: [names.max_fields][]const u8 = undefined;
         const path = try names.read(&ty.file.program.zir, ref, null, &fields);
-        const scope = if (ty.reified()) null else try PointerLayout.lexicalScope(&ty.file.program, ty.owner, path);
+        const scope = if (ty.reified()) null else try namespace.lexicalScope(&ty.file.program.zir, &ty.file.program.decls, ty.owner, path);
         var origin: Files.Origin = .empty;
         const def: Files.MemberType = if (scope != null)
             try s.files.memberType(s.arena, ty.file, scope, path, &reached, &origin)
@@ -780,7 +780,7 @@ const UnionType = struct {
         var ns: Files.Namespace = .init(s.files.by_path.getIndex(ty.file.path).?, inst, if (name) |n| p.zir.nullTerminatedString(n) else null);
         if (name == null and ty.kind == .ordinary and !ty.reified() and namespace.declaringName(&p.zir, p.zir.typeDecls(ty.owner), inst) != null) {
             var parts: [64][]const u8 = undefined;
-            const path = try containerPath(p, inst, &parts);
+            const path = try namespace.containerPath(&p.zir, inst, &parts);
             ns.parent = path.parent;
             ns.name = try std.mem.join(s.arena, ":", path.names);
         }
@@ -9414,7 +9414,7 @@ const LayoutQuery = struct {
             if (p.tag(i) != .decl_val and p.tag(i) != .field_ptr_load) continue;
             var parts: [names.max_fields][]const u8 = undefined;
             const path = names.read(&p.zir, i.toRef(), null, &parts) catch continue;
-            if (container != .main_struct_inst and try PointerLayout.siblingDecl(p, .{ .owner = container, .scope = .file }, path) != null) return true;
+            if (container != .main_struct_inst and try namespace.siblingDecl(&p.zir, .{ .owner = container, .scope = .file }, path) != null) return true;
             if (p.tag(i) == .decl_val) {
                 const alias = p.decls.get(path.start.decl) orelse continue;
                 if (try PointerLayout.blockAlias(p, alias) != null) return true;
@@ -9516,7 +9516,7 @@ const LayoutQuery = struct {
             if (parent == null and decl.captures.len != 0 and field.type_body.len == 2 and p.tag(field.type_body[0]) == .decl_val) {
                 const ref = try p.scalarBody(field.type_body);
                 const scope: names.Container = .{ .owner = inst, .scope = .local };
-                const sibling = try PointerLayout.siblingDecl(p, scope, .decl(try p.declName(ref)));
+                const sibling = try namespace.siblingDecl(&p.zir, scope, .decl(try p.declName(ref)));
                 var reached: std.ArrayList(Files.Namespace) = .empty;
                 const enclosing = if (sibling != null) scope else CapturedRecord.outer(q.sema, inst);
                 layouts[field.idx] = try PointerLayout.storage(q.sema, q.file, enclosing, ref, null, depth + 1, &reached);
@@ -9768,8 +9768,8 @@ const LayoutQuery = struct {
         const p = &s.file.program;
         if (namespace.structIndex(&p.zir, e.owner.toRef()) == null or p.zir.getStructDecl(e.owner).layout == .@"packed") return null;
         const path = names.Path.decl(try p.declName(ref));
-        const scope = try PointerLayout.lexicalScope(p, e.owner, path) orelse return null;
-        const member = (try PointerLayout.siblingDecl(p, scope, path)).?;
+        const scope = try namespace.lexicalScope(&p.zir, &p.decls, e.owner, path) orelse return null;
+        const member = (try namespace.siblingDecl(&p.zir, scope, path)).?;
         if (namespace.container(&p.zir, p.zir.getDeclaration(member)) != e.owner) return null;
         return .{ .file = s.files.by_path.getIndex(s.file.path).?, .container = e.owner, .parent = scope.owner, .name = null };
     }
@@ -14991,7 +14991,7 @@ const NamedParams = struct {
         const name = if (parts) |pair| pair[1] else path;
         if (!std.mem.eql(u8, name, try p.declName(ref)) or namespace.structIndex(&p.zir, e.owner.toRef()) == null) return null;
         if (parts == null and p.decls.contains(name)) return null;
-        const parent = e.parent orelse (try PointerLayout.lexicalScope(p, e.owner, .decl(name)) orelse return null).owner;
+        const parent = e.parent orelse (try namespace.lexicalScope(&p.zir, &p.decls, e.owner, .decl(name)) orelse return null).owner;
         return .{ .file = params.sema.files.by_path.getIndex(params.file.path).?, .container = e.owner, .parent = parent, .name = path };
     }
 
@@ -15539,8 +15539,8 @@ const NamedParams = struct {
         var fields: [names.max_fields][]const u8 = undefined;
         const path = try names.read(&p.zir, ref, null, &fields);
         const outer = switch (p.data(scope.owner).extended.opcode) {
-            .enum_decl => try PointerLayout.lexicalScope(p, scope.owner, path) orelse return null,
-            .struct_decl => if (try PointerLayout.siblingDecl(p, scope.container(), path) != null) scope.container() else return null,
+            .enum_decl => try namespace.lexicalScope(&p.zir, &p.decls, scope.owner, path) orelse return null,
+            .struct_decl => if (try namespace.siblingDecl(&p.zir, scope.container(), path) != null) scope.container() else return null,
             else => return null,
         };
         const s = params.sema;
@@ -29169,7 +29169,7 @@ pub fn capturedSelf(s: *const Sema, owner: Inst.Index, slot: u16) bool {
     if (s.localOwner()) |parent| if (namespace.capturedSelf(zir, zir.typeDecls(parent), owner, slot)) return true;
     for (s.namespaces.items) |ns| {
         var stack: [64]Inst.Index = undefined;
-        const chain = PointerLayout.ancestry(&s.file.program, ns.owner, owner, &stack) orelse continue;
+        const chain = namespace.ancestry(zir, ns.owner, owner, &stack, .named) orelse continue;
         const parent = if (chain.len == 1) ns.owner else chain[chain.len - 2];
         return namespace.capturedSelf(zir, zir.typeDecls(parent), owner, slot);
     }
@@ -29750,7 +29750,7 @@ fn recordLiteral(s: *Sema, source: *const Program, record: *const Program.Record
             // The outer declaration owns the source read. The immediate
             // parent, not a same-named file declaration, binds the self type.
             var parts: [64][]const u8 = undefined;
-            const path = try containerPath(p, record.inst, &parts);
+            const path = try namespace.containerPath(&p.zir, record.inst, &parts);
             const root = p.decls.getIndex(path.names[0]) orelse return error.UnsupportedExpression;
             parent = path.parent;
             parts[0] = file.symbols[root];
@@ -30820,29 +30820,13 @@ fn containerMethodScope(s: *Sema, path: []const u8, inst: Inst.Index) !CallScope
         if (s.localMethodScope(inst)) |scope| return scope else |err| if (err != error.UnknownNamespace) return err;
     }
     var parts: [64][]const u8 = undefined;
-    const scope = try containerPath(&file.program, inst, &parts);
+    const scope = try namespace.containerPath(&file.program.zir, inst, &parts);
     return .{ .file_namespace = .{
         .file = index,
         .container = inst,
         .parent = scope.parent,
         .name = try std.mem.join(s.arena, ":", scope.names),
     } };
-}
-
-fn containerPath(p: *const Program, inst: Inst.Index, parts: *[64][]const u8) !struct { parent: Inst.Index, names: []const []const u8 } {
-    var stack: [parts.len]Inst.Index = undefined;
-    const chain = PointerLayout.ancestry(p, .main_struct_inst, inst, &stack) orelse return error.UnknownNamespace;
-    var parent: Inst.Index = .main_struct_inst;
-    for (chain, 0..) |child, i| {
-        const name = namespace.declaringName(&p.zir, p.zir.typeDecls(parent), child) orelse return error.UnknownNamespace;
-        parts[i] = p.zir.nullTerminatedString(name);
-        if (std.mem.findScalar(u8, parts[i], ':') != null) return error.UnsupportedName;
-        parent = child;
-    }
-    return .{
-        .parent = if (chain.len > 1) chain[chain.len - 2] else .main_struct_inst,
-        .names = parts[0..chain.len],
-    };
 }
 
 fn localMethodScope(s: *Sema, owner: Inst.Index) !CallScope {
@@ -30852,7 +30836,7 @@ fn localMethodScope(s: *Sema, owner: Inst.Index) !CallScope {
     const parent = for (s.namespaces.items, 0..) |ns, ordinal| {
         if (ns.owner == owner) return .{ .local = ordinal };
         var stack: [64]Inst.Index = undefined;
-        const chain = PointerLayout.ancestry(&s.file.program, ns.owner, owner, &stack) orelse continue;
+        const chain = namespace.ancestry(zir, ns.owner, owner, &stack, .named) orelse continue;
         var enclosing = try s.localScope(ordinal);
         for (chain[0 .. chain.len - 1]) |child| {
             enclosing = try s.childMethodScope(enclosing, child);
@@ -32305,8 +32289,8 @@ fn packedOrMember(p: *const Program, scope: Program.Enclosing, ref: Inst.Ref) !?
     if (try names.findMember(&p.zir, scope.container().scope, p.zir.typeDecls(scope.owner), name)) |index| return index;
     if (scope.source != null or scope.factory != null or !isPacked(p, scope.owner.toRef())) return null;
     const path = names.Path.decl(name);
-    const parent = try PointerLayout.lexicalScope(p, scope.owner, path) orelse return null;
-    const index = (try PointerLayout.siblingDecl(p, parent, path)).?;
+    const parent = try namespace.lexicalScope(&p.zir, &p.decls, scope.owner, path) orelse return null;
+    const index = (try namespace.siblingDecl(&p.zir, parent, path)).?;
     return if (namespace.container(&p.zir, p.zir.getDeclaration(index)) == scope.owner) index else null;
 }
 
@@ -32662,7 +32646,7 @@ fn packedFields(s: *Sema, def: TypeDefinition, decl: anytype, walk: *ScalarWalk,
         // the enum that owns it. Resolve from the declaration, not the caller.
         if (ref.toIndex()) |idx| if (p.tag(idx) == .decl_val and walk.factory(def.file) == null) {
             const path: names.Path = .decl(try p.declName(ref));
-            if (try PointerLayout.lexicalScope(p, def.extended().?, path)) |scope| {
+            if (try namespace.lexicalScope(&p.zir, &p.decls, def.extended().?, path)) |scope| {
                 source = ref;
                 container = scope;
                 ref = try s.packedMemberType(p, p.zir.typeDecls(scope.owner), ref);
@@ -33532,7 +33516,7 @@ fn namedTable(s: *Sema, operand: Inst.Ref, member: ?[]const u8) !?Local {
         // namespace. Evaluate its owner just as for a local binding.
         var fields: [names.max_fields][]const u8 = undefined;
         const path = names.read(&p.zir, operand, null, &fields) catch return null;
-        if (s.caller.enclosing) |e| if (try PointerLayout.lexicalScope(p, e.owner, path) != null) return null;
+        if (s.caller.enclosing) |e| if (try namespace.lexicalScope(&p.zir, &p.decls, e.owner, path) != null) return null;
         var walk: ScalarWalk = .{};
         var origin: Files.Origin = .empty;
         const bound = s.files.bind(.projection, s.arena, s.file, path, &walk.reached, &origin) catch |err| switch (err) {
@@ -39854,66 +39838,13 @@ const PointerLayout = struct {
         return .{ .size = try std.math.add(u32, payload.size, payload.alignment), .alignment = payload.alignment };
     }
 
-    fn siblingDecl(p: *const Program, scope: ?names.Container, path: names.Path) !?Inst.Index {
-        const container = scope orelse return null;
-        if (path.start != .decl) return null;
-        return names.findMember(&p.zir, .file, p.zir.typeDecls(container.owner), path.start.decl);
-    }
-
-    // A qualified payload can start in an enclosing type, and its record
-    // fields can refer back past the namespace that declares the record.
-    fn lexicalScope(p: *const Program, owner: Inst.Index, path: names.Path) !?names.Container {
-        if (path.start != .decl or p.decls.contains(path.start.decl)) return null;
-        var stack: [64]Inst.Index = undefined;
-        const chain = containerChain(p, .main_struct_inst, owner, &stack, .lexical) orelse return null;
-        var n = chain.len;
-        while (n > 0) {
-            n -= 1;
-            const scope: names.Container = .{ .owner = chain[n], .scope = .file };
-            if (try siblingDecl(p, scope, path) != null) return scope;
-        }
-        return null;
-    }
-
-    fn ancestry(p: *const Program, parent: Inst.Index, owner: Inst.Index, stack: []Inst.Index) ?[]Inst.Index {
-        return containerChain(p, parent, owner, stack, .named);
-    }
-
-    fn containerChain(p: *const Program, parent: Inst.Index, owner: Inst.Index, stack: []Inst.Index, comptime kind: enum { named, lexical }) ?[]Inst.Index {
-        if (stack.len == 0) return null;
-        for (p.zir.typeDecls(parent)) |idx| {
-            const child = namespace.container(&p.zir, p.zir.getDeclaration(idx)) orelse continue;
-            stack[0] = child;
-            if (child == owner) return stack[0..1];
-            if (containerChain(p, child, owner, stack[1..], kind)) |rest| return stack[0 .. rest.len + 1];
-        }
-        // Anonymous field types inherit the enclosing scope but contribute
-        // no declaration name to a symbol path.
-        if (kind == .lexical) switch (p.data(parent).extended.opcode) {
-            inline .struct_decl, .union_decl => |op| {
-                var fields = if (op == .struct_decl) p.zir.getStructDecl(parent).iterateFields() else p.zir.getUnionDecl(parent).iterateFields();
-                while (fields.next()) |field| {
-                    const body = if (op == .struct_decl) field.type_body else field.type_body orelse continue;
-                    for (body) |inst| {
-                        const child = namespace.containerIndex(&p.zir, inst.toRef()) orelse continue;
-                        stack[0] = child;
-                        if (child == owner) return stack[0..1];
-                        if (containerChain(p, child, owner, stack[1..], kind)) |rest| return stack[0 .. rest.len + 1];
-                    }
-                }
-            },
-            else => {},
-        };
-        return null;
-    }
-
     // memberType's prefix starts at the lookup, which may be an alias. Only
     // qualify an enum under the container that actually declares it.
     fn siblingEnumName(s: *Sema, file: *const Files.File, scope: ?names.Container, member: Files.MemberType, index: Inst.Index) !?[]const u8 {
         const zir = &member.file.program.zir;
         if (member.file == file and scope != null) {
             const owner = scope.?.owner;
-            if (namespace.declaringName(zir, zir.typeDecls(owner), index)) |name| {
+            if (namespace.lexicalName(zir, zir.typeDecls(owner), index)) |name| {
                 const parent = fileContainerName(file, owner) catch return null;
                 const qualified = try s.evaluation.symbols.print("{s}:{s}", .{ parent, zir.nullTerminatedString(name) });
                 return qualified;
@@ -39949,7 +39880,7 @@ const PointerLayout = struct {
     fn fieldErrors(s: *Sema, p: *const Program, scope: ?names.Container, path: names.Path, reached: *std.ArrayList(Files.Namespace)) !Program.ErrorSet {
         var walk: SetWalk = .{ .sema = s };
         var builder: Program.SetBuilder = .empty;
-        if (try siblingDecl(p, scope, path)) |idx| {
+        if (try namespace.siblingDecl(&p.zir, scope, path)) |idx| {
             if (path.fields.len != 0) return error.UnsupportedSignature;
             try builder.visit(p, p.zir.getDeclaration(idx), scope.?.owner, &walk);
         } else try walk.visit(&builder, p, path);
@@ -40250,7 +40181,7 @@ const PointerLayout = struct {
             // can lead back to this record through another module.
             if (field != null and child == ref and (ptr.passing == .slice or ptr.passing == .mutable_slice)) {
                 var parts: [names.max_fields][]const u8 = undefined;
-                if (names.read(&p.zir, ptr.elem, null, &parts) catch null) |path| if (path.fields.len != 0 and try siblingDecl(p, scope, path) == null) {
+                if (names.read(&p.zir, ptr.elem, null, &parts) catch null) |path| if (path.fields.len != 0 and try namespace.siblingDecl(&p.zir, scope, path) == null) {
                     field.?.value = .{ .record_slice = .{ .target = try path.clone(s.evaluation.symbols), .writable = ptr.passing == .mutable_slice } };
                 };
             }
@@ -40279,11 +40210,11 @@ const PointerLayout = struct {
         var fields: [names.max_fields][]const u8 = undefined;
         const path = try names.read(&p.zir, child, null, &fields);
         var origin: Files.Origin = .empty;
-        var sibling = try siblingDecl(p, scope, path);
+        var sibling = try namespace.siblingDecl(&p.zir, scope, path);
         if (sibling == null and scope != null) {
-            if (try lexicalScope(p, scope.?.owner, path)) |outer| {
+            if (try namespace.lexicalScope(&p.zir, &p.decls, scope.?.owner, path)) |outer| {
                 scope = outer;
-                sibling = try siblingDecl(p, scope, path);
+                sibling = try namespace.siblingDecl(&p.zir, scope, path);
             }
         }
         const ns: ?Files.Namespace = if (sibling) |idx| blk: {
@@ -40300,7 +40231,9 @@ const PointerLayout = struct {
                 try p.checkDecl(alias);
                 return try specializedLayout(s, file, scope, body, call, .{ .sibling = if (field) |f| &f.sibling_factory else null }, reached) orelse error.UnsupportedSignature;
             }
-            if (path.fields.len == 0) if (try blockAlias(p, alias)) |block| {
+            // A conditional container needs memberType to select its owner
+            // and record the reads that can change the selected arm.
+            if (path.fields.len == 0 and namespace.conditionalOwners(&p.zir, alias) == null) if (try blockAlias(p, alias)) |block| {
                 if (depth >= 64) return error.ExpressionTooDeep;
                 if (try reifiesUnion(p, block)) {
                     // Fold in the declaring namespace, as for a function result.
@@ -40501,7 +40434,7 @@ const PointerLayout = struct {
         const opt = elem.toIndex() orelse return null;
         if (p.tag(opt) != .optional_type) return null;
         const child = (try p.typeOperand(p.data(opt).un_node.operand)).toIndex() orelse return null;
-        if (p.tag(child) != .decl_val or try siblingDecl(p, scope, .decl(try p.declName(child.toRef()))) != null) return null;
+        if (p.tag(child) != .decl_val or try namespace.siblingDecl(&p.zir, scope, .decl(try p.declName(child.toRef()))) != null) return null;
         const payload = p.recordType(child) catch |err| switch (err) {
             error.UnsupportedSignature => return null,
             else => return err,
@@ -40693,7 +40626,7 @@ const PointerLayout = struct {
                         var fields: [names.max_fields][]const u8 = undefined;
                         const path = try names.readLexical(&p.zir, ptr.elem, null, &fields);
                         var origin: Files.Origin = .empty;
-                        _ = try s.files.memberType(s.arena, file, try lexicalScope(p, owner, path), path, reached, &origin);
+                        _ = try s.files.memberType(s.arena, file, try namespace.lexicalScope(&p.zir, &p.decls, owner, path), path, reached, &origin);
                     };
                     const item = &items[seen.count() - 1];
                     if (bytes) {
@@ -41015,7 +40948,7 @@ const PointerLayout = struct {
         var reached: std.ArrayList(Files.Namespace) = .empty;
         var origin: Files.Origin = .empty;
         const bound: Files.ScalarDecl = if (mode == .sibling and scope != null and target.fields.len == 0) blk: {
-            const idx = try siblingDecl(&file.program, scope, target) orelse return null;
+            const idx = try namespace.siblingDecl(&file.program.zir, scope, target) orelse return null;
             break :blk .{ .file = file, .decl = file.program.zir.getDeclaration(idx), .index = null, .owner = scope.?.owner };
         } else try s.files.bindScoped(.scalar, s.arena, file, scope, target, &reached, &origin);
         const p = &bound.file.program;
@@ -41393,7 +41326,7 @@ const PointerLayout = struct {
             if (arg.len != 2 or p.tag(arg[0]) != .decl_val or try p.result(arg) != arg[0].toRef()) return error.UnsupportedSignature;
             const walk = q.scalar.?.walk;
             const name = try p.declName(arg[0].toRef());
-            const idx = try siblingDecl(p, walk.container, .decl(name)) orelse return error.UnsupportedSignature;
+            const idx = try namespace.siblingDecl(&p.zir, walk.container, .decl(name)) orelse return error.UnsupportedSignature;
             const decl = p.zir.getDeclaration(idx);
             try p.checkDecl(decl);
             if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.UnsupportedSignature;
@@ -41541,7 +41474,7 @@ const PointerLayout = struct {
                     layout.* = optionalPointer(ptr, field) orelse return error.UnsupportedDeclaration;
                     if (qualified) {
                         field.value = try p.namedPointerField(s.evaluation.symbols, ns.container, ptr);
-                        if (try siblingDecl(p, walk.container, field.value.record_pointer.target.?) != null) return error.UnsupportedDeclaration;
+                        if (try namespace.siblingDecl(&p.zir, walk.container, field.value.record_pointer.target.?) != null) return error.UnsupportedDeclaration;
                         field.value.record_pointer.optional = true;
                     } else if (try p.optionalRecordPointer(s.symbols, f.*, ns.container, null)) |ty| field.value = ty;
                 } else {
@@ -41552,7 +41485,7 @@ const PointerLayout = struct {
                     } else if (ptr.passing == .many or ptr.passing == .mutable_many) {
                         var parts: [names.max_fields][]const u8 = undefined;
                         const path = try names.read(&p.zir, ptr.elem, null, &parts);
-                        if (try siblingDecl(p, walk.container, path) != null) return error.UnsupportedDeclaration;
+                        if (try namespace.siblingDecl(&p.zir, walk.container, path) != null) return error.UnsupportedDeclaration;
                         field.value = .{ .record_many = .{ .target = try path.clone(s.evaluation.symbols), .passing = ptr.passing } };
                     }
                 }
@@ -41562,7 +41495,7 @@ const PointerLayout = struct {
                 const scope = walk.container;
                 if (ns.parent != .main_struct_inst) if ((try p.typeOperand(array.len)).toIndex()) |bound| {
                     if (p.tag(bound) == .decl_val)
-                        walk.container = try lexicalScope(p, ns.container, .decl(try p.declName(bound.toRef()))) orelse scope;
+                        walk.container = try namespace.lexicalScope(&p.zir, &p.decls, ns.container, .decl(try p.declName(bound.toRef()))) orelse scope;
                 };
                 const len = try q.length(array.len, depth + 1);
                 if (array.elem_type.toIndex() == null) {
@@ -41630,7 +41563,7 @@ const PointerLayout = struct {
                 }
                 var scope = walk.container;
                 if (ns.parent != .main_struct_inst) if (f.ty.toIndex()) |idx| {
-                    if (p.tag(idx) == .decl_val and try siblingDecl(p, scope, .decl(try p.declName(f.ty))) == null)
+                    if (p.tag(idx) == .decl_val and try namespace.siblingDecl(&p.zir, scope, .decl(try p.declName(f.ty))) == null)
                         scope = .{ .owner = ns.parent, .scope = .file };
                 };
                 layout.* = try storage(s, file, scope, f.ty, field, depth, &reached);
@@ -42484,7 +42417,7 @@ const CapturedRecord = struct {
             field.* = .{ .raw = f };
             if (Program.generic.captureSlot(p.zir, f.type_body[0]) != null) continue;
             const scope: names.Container = .{ .owner = c.inst, .scope = .local };
-            const enclosing = if (p.tag(f.type_body[0]) == .decl_val and try PointerLayout.siblingDecl(p, scope, .decl(try p.declName(f.ty))) == null) outer(s, c.inst) else scope;
+            const enclosing = if (p.tag(f.type_body[0]) == .decl_val and try namespace.siblingDecl(&p.zir, scope, .decl(try p.declName(f.ty))) == null) outer(s, c.inst) else scope;
             _ = try PointerLayout.storage(s, s.file, enclosing, f.ty, field, 0, &reached);
         }
         try s.visit(reached.items);

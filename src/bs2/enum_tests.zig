@@ -1547,6 +1547,38 @@ test "nested enum method casts use the lexical enum and check the backing width"
     try tests.checkSource(&s, head ++ "255" ++ tail, "start", 255);
 }
 
+test "a selected nested enum resolves the parameter of its own method after an edit" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Lock = @import("lock.zig").Lock;
+        \\export fn start() u8 {
+        \\    const lock = Lock{ .state = @fromBackingInt(42) };
+        \\    return lock.read();
+        \\}
+        },
+        .{ .path = "lock.zig", .bytes =
+        \\pub const Lock = struct {
+        \\    const State = if (@import("options.zig").enabled) enum(u8) {
+        \\        off = 0, _,
+        \\        fn number(x: State) u8 { return @backingInt(x); }
+        \\    } else enum(u8) {
+        \\        off = 0, _,
+        \\        fn number(x: State) u8 { return @backingInt(x) - 1; }
+        \\    };
+        \\    state: State,
+        \\    pub fn read(lock: Lock) u8 { return lock.state.number(); }
+        \\};
+        },
+        .{ .path = "options.zig", .bytes = undefined },
+    };
+    inline for (.{ "true", "false", "true" }, .{ 42, 41, 42 }) |flag, expected| {
+        files[2].bytes = "pub const enabled = " ++ flag ++ ";";
+        try tests.checkFiles(&s, &files, "start", expected);
+    }
+}
+
 test "nested enum method signatures follow the declaring namespace across alias edits" {
     var s = Session.init(gpa);
     defer s.deinit();

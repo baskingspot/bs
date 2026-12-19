@@ -8,6 +8,7 @@ const testing = std.testing;
 const frontend = @import("frontend");
 const Zir = frontend.Zir;
 const Inst = Zir.Inst;
+const iteration = @import("iteration");
 const names = @import("names");
 
 pub const Namespace = struct {
@@ -154,6 +155,105 @@ pub fn container(zir: *const Zir, decl: Inst.Declaration.Unwrapped) ?Inst.Index 
     return containerIndex(zir, body[0].toRef());
 }
 
+/// Both arms can introduce a type under the same spelling. An arm that
+/// returns an alias introduces none. The caller selects the live arm.
+pub fn conditionalOwners(zir: *const Zir, decl: Inst.Declaration.Unwrapped) ?[2]?Inst.Index {
+    if (decl.kind != .@"const") return null;
+    const body = decl.value_body orelse return null;
+    if (body.len == 0) return null;
+    const last = zir.instructions.get(@backingInt(body[body.len - 1]));
+    if (last.tag != .break_inline) return null;
+    const block = last.data.@"break".operand.toIndex() orelse return null;
+    const tag = zir.instructions.items(.tag)[@backingInt(block)];
+    if (tag != .block and tag != .block_inline) return null;
+    const cond = iteration.Branch.read(zir.*, block) catch return null;
+    var owners: [2]?Inst.Index = .{ null, null };
+    for ([_][]const Inst.Index{ cond.yes, cond.no }, &owners) |arm, *owner| {
+        if (arm.len != 2) continue;
+        const exit = zir.instructions.get(@backingInt(arm[1]));
+        if (exit.tag != .@"break" and exit.tag != .break_inline) continue;
+        const br = exit.data.@"break";
+        if (br.operand != arm[0].toRef() or zir.extraData(Inst.Break, br.payload_index).data.block_inst != block) continue;
+        owner.* = containerIndex(zir, br.operand);
+    }
+    return if (owners[0] == null and owners[1] == null) null else owners;
+}
+
+pub fn siblingDecl(zir: *const Zir, scope: ?names.Container, path: names.Path) !?Inst.Index {
+    const ns = scope orelse return null;
+    if (path.start != .decl) return null;
+    return names.findMember(zir, .file, zir.typeDecls(ns.owner), path.start.decl);
+}
+
+/// Search from the innermost container out. Imports and known file names
+/// bypass this walk. No result borrows the scratch path.
+pub fn lexicalScope(zir: *const Zir, roots: *const names.Declarations, owner: Inst.Index, path: names.Path) !?names.Container {
+    if (path.start != .decl or roots.contains(path.start.decl)) return null;
+    var stack: [64]Inst.Index = undefined;
+    const chain = ancestry(zir, .main_struct_inst, owner, &stack, .lexical) orelse return null;
+    var n = chain.len;
+    while (n > 0) {
+        n -= 1;
+        const scope: names.Container = .{ .owner = chain[n], .scope = .file };
+        if (try siblingDecl(zir, scope, path) != null) return scope;
+    }
+    return null;
+}
+
+/// Return the path below parent, including owner, in the caller's stack.
+/// An exhausted stack cannot prove a path. Only direct declarations are
+/// stable symbol components; anonymous fields and arms inherit scope too.
+pub fn ancestry(zir: *const Zir, parent: Inst.Index, owner: Inst.Index, stack: []Inst.Index, comptime kind: enum { named, lexical }) ?[]const Inst.Index {
+    if (stack.len == 0) return null;
+    for (zir.typeDecls(parent)) |idx| {
+        const decl = zir.getDeclaration(idx);
+        const children: [2]?Inst.Index = if (container(zir, decl)) |child|
+            .{ child, null }
+        else if (kind == .lexical)
+            conditionalOwners(zir, decl) orelse continue
+        else
+            continue;
+        for (children) |item| {
+            const child = item orelse continue;
+            stack[0] = child;
+            if (child == owner) return stack[0..1];
+            if (ancestry(zir, child, owner, stack[1..], kind)) |rest| return stack[0 .. rest.len + 1];
+        }
+    }
+    if (kind == .lexical) switch (zir.instructions.items(.data)[@backingInt(parent)].extended.opcode) {
+        inline .struct_decl, .union_decl => |op| {
+            var fields = if (op == .struct_decl) zir.getStructDecl(parent).iterateFields() else zir.getUnionDecl(parent).iterateFields();
+            while (fields.next()) |field| {
+                const body = if (op == .struct_decl) field.type_body else field.type_body orelse continue;
+                for (body) |inst| {
+                    const child = containerIndex(zir, inst.toRef()) orelse continue;
+                    stack[0] = child;
+                    if (child == owner) return stack[0..1];
+                    if (ancestry(zir, child, owner, stack[1..], kind)) |rest| return stack[0 .. rest.len + 1];
+                }
+            }
+        },
+        else => {},
+    };
+    return null;
+}
+
+pub fn containerPath(zir: *const Zir, inst: Inst.Index, parts: *[64][]const u8) !struct { parent: Inst.Index, names: []const []const u8 } {
+    var stack: [parts.len]Inst.Index = undefined;
+    const chain = ancestry(zir, .main_struct_inst, inst, &stack, .named) orelse return error.UnknownNamespace;
+    var parent: Inst.Index = .main_struct_inst;
+    for (chain, 0..) |child, i| {
+        const name = declaringName(zir, zir.typeDecls(parent), child) orelse return error.UnknownNamespace;
+        parts[i] = zir.nullTerminatedString(name);
+        if (std.mem.findScalar(u8, parts[i], ':') != null) return error.UnsupportedName;
+        parent = child;
+    }
+    return .{
+        .parent = if (chain.len > 1) chain[chain.len - 2] else .main_struct_inst,
+        .names = parts[0..chain.len],
+    };
+}
+
 /// AstGen captures the declaration name in `const T = struct { n: u8 =
 /// @sizeOf(T) }`. A declaration capture needs no runtime environment, but
 /// only the declaration that introduced this exact type can mean self.
@@ -191,6 +291,18 @@ pub fn declaringName(zir: *const Zir, decls: []const Inst.Index, owner: Inst.Ind
     for (decls) |index| {
         const decl = zir.getDeclaration(index);
         if (container(zir, decl) == owner) return decl.name;
+    }
+    return null;
+}
+
+/// A selected type can use its declaration's name for a self reference,
+/// even when there is no unconditional symbol path to that type.
+pub fn lexicalName(zir: *const Zir, decls: []const Inst.Index, owner: Inst.Index) ?Zir.NullTerminatedString {
+    if (declaringName(zir, decls, owner)) |name| return name;
+    for (decls) |idx| {
+        const decl = zir.getDeclaration(idx);
+        const arms = conditionalOwners(zir, decl) orelse continue;
+        if (arms[0] == owner or arms[1] == owner) return decl.name;
     }
     return null;
 }
@@ -236,6 +348,60 @@ fn testBody(zir: *const Zir) []const Inst.Index {
     const body = zir.getDeclaration(decl).value_body.?;
     const last = zir.instructions.get(@backingInt(body[body.len - 1]));
     return zir.getFnInfo(last.data.@"break".operand.toIndex().?).body;
+}
+
+test "a declaration owns both literal arms but never the type behind an alias" {
+    var zir = try lower(
+        \\const Outer = struct {
+        \\    const State = if (flag) enum { yes } else enum { no };
+        \\    const Other = if (flag) State else enum { other };
+        \\    const Alias = if (flag) State else Other;
+        \\};
+        \\const flag = true;
+    );
+    defer zir.deinit(testing.allocator);
+    const outer = zir.getDeclaration(zir.typeDecls(.main_struct_inst)[0]).value_body.?[0];
+    const decls = zir.typeDecls(outer);
+    const arms = conditionalOwners(&zir, zir.getDeclaration(decls[0])).?;
+    var parts: [64][]const u8 = undefined;
+    for (arms, [_][]const u8{ "yes", "no" }) |arm, label| {
+        const owner = arm.?;
+        try testing.expectEqualStrings(label, zir.nullTerminatedString(zir.getEnumDecl(owner).field_names[0]));
+        try testing.expectEqual(zir.getDeclaration(decls[0]).name, lexicalName(&zir, decls, owner));
+        try testing.expect(lexicalName(&zir, decls[1..], owner) == null);
+        const scope = (try lexicalScope(&zir, &.empty, owner, .decl("State"))).?;
+        try testing.expectEqual(outer, scope.owner);
+        try testing.expectEqual(decls[0], (try siblingDecl(&zir, scope, .decl("State"))).?);
+        try testing.expectError(error.UnknownNamespace, containerPath(&zir, owner, &parts));
+    }
+    const other = conditionalOwners(&zir, zir.getDeclaration(decls[1])).?;
+    try testing.expect(other[0] == null and other[1] != null);
+    try testing.expect(conditionalOwners(&zir, zir.getDeclaration(decls[2])) == null);
+}
+
+test "anonymous field types inherit lexical scope without a symbol component" {
+    var zir = try lower(
+        \\const Outer = struct {
+        \\    const Byte = u8;
+        \\    const Record = union { value: struct { number: Byte } };
+        \\    const Alias = Record;
+        \\};
+    );
+    defer zir.deinit(testing.allocator);
+    const outer = zir.getDeclaration(zir.typeDecls(.main_struct_inst)[0]).value_body.?[0];
+    const record = zir.getDeclaration(zir.typeDecls(outer)[1]).value_body.?[0];
+    var fields = zir.getUnionDecl(record).iterateFields();
+    const payload = fields.next().?.type_body.?[0];
+    var stack: [3]Inst.Index = undefined;
+    try testing.expect(ancestry(&zir, .main_struct_inst, payload, stack[0..2], .lexical) == null);
+    try testing.expectEqualSlices(Inst.Index, &.{ outer, record, payload }, ancestry(&zir, .main_struct_inst, payload, &stack, .lexical).?);
+    try testing.expectEqual(outer, (try lexicalScope(&zir, &.empty, payload, .decl("Byte"))).?.owner);
+    try testing.expect(try lexicalScope(&zir, &.empty, payload, .decl("Missing")) == null);
+    var parts: [64][]const u8 = undefined;
+    try testing.expectError(error.UnknownNamespace, containerPath(&zir, payload, &parts));
+    const path = try containerPath(&zir, record, &parts);
+    try testing.expectEqual(outer, path.parent);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "Outer", "Record" }), path.names);
 }
 
 test "anonymous sites keep their test scope and stay distinct across unrelated edits" {

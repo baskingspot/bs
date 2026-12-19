@@ -1,6 +1,5 @@
 const testing = @import("std").testing;
 
-pub const aggregate = @import("compiler/aggregate/root.zig");
 pub const backend = @import("compiler/backend/root.zig");
 pub const cleanups = @import("compiler/cleanups/root.zig");
 pub const comptime_call = @import("compiler/comptime_call/root.zig");
