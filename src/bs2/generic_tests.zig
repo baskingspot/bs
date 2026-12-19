@@ -952,6 +952,42 @@ test "a factory check demands the nested record in its specialization" {
     try tests.checkSource(&s, prefix ++ "u32)); }", "start", 0);
 }
 
+test "default pointers share a factory constant after return and follow edits to its bytes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const Box = @import("box.zig").Box;
+        \\export fn start() u8 {
+        \\    const x = Box(u8).read();
+        \\    if (Box(u16).read() != x) return 2;
+        \\    return x;
+        \\}
+    ;
+    const prefix =
+        \\pub fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        data: *const Data = &empty,
+        \\        const Data = struct { item: T };
+        \\        fn make() @This() { return .{}; }
+        \\        pub fn read() T {
+        \\            const first = make();
+        \\            const other: @This() = .{};
+        \\            const custom: @This() = .{ .data = &.{ .item = 5 } };
+        \\            if (custom.data.item != 5) return 3;
+        \\            if (first.data != other.data) return 1;
+        \\            return first.data.item;
+        \\        }
+        \\        const empty = Data{ .item =
+    ;
+    const suffix = " }; }; }";
+    const a = prefix ++ "42" ++ suffix;
+    const b = prefix ++ "79" ++ suffix;
+    for ([_][:0]const u8{ a, b, "const unrelated = 0;" ++ b, a }, [_]u8{ 42, 79, 79, 42 }, 0..) |lib, expected, i| {
+        try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "box.zig", .bytes = lib } }, "start", expected);
+        if (i == 2) try testing.expect(s.committed.?.reused >= 2);
+    }
+}
+
 test "factory pointers read the nested record in each specialization across layout edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

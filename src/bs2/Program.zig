@@ -1219,7 +1219,15 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         // Inline enums and unions have no declaration of their own to observe on replay.
         if (ty == .tag and ty.tag.name.len == 0) observe_source = true;
         if (ty == .tagged and ty.tagged.name.len == 0) observe_source = true;
-        if (context != null and f.default_body != null and ty != .scalar and ty != .array and ty != .optional_many and ty != .record) return null;
+        if (context != null and f.default_body != null and ty != .scalar and ty != .array and ty != .optional_many and ty != .record) {
+            if (ty != .record_pointer or ty.record_pointer.optional or ty.record_pointer.target == null) return null;
+            const body = f.default_body.?;
+            if (body.len != 2 and !(body.len == 3 and p.tag(body[0]) == .validate_ref_ty)) return null;
+            const ref = body[body.len - 2];
+            if (p.tag(ref) != .decl_ref or try p.result(body) != ref.toRef()) return null;
+            // The default reads a sibling constant whose bytes can change without a layout edit.
+            observe_source = true;
+        }
         if (f.fixed and ty != .scalar and ty != .array and ty != .record and ty != .callback) return null;
         if (f.fixed and ty == .array) observe_source = true;
         field.* = .{ .name = f.name, .ty = ty, .offset = undefined, .default_body = f.default_body, .fixed = f.fixed };

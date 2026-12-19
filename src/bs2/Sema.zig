@@ -24539,7 +24539,7 @@ fn namedTable(s: *Sema, operand: Inst.Ref, member: ?[]const u8) !?Local {
     try p.checkDecl(decl);
     _ = try p.scalarResult(body, value.toRef());
     try s.reads.append(s.arena, .declSource(p, index));
-    var binding = try s.recordTable(record, literal);
+    var binding = try s.recordTable(p, record, literal);
     binding.decl = s.file.declaration(index);
     binding.dependency.target = .decl(name);
     return .{ .record = .{ .ty = record, .ptr = try s.dataAddress(binding), .borrow = .immutable_data } };
@@ -24700,7 +24700,7 @@ fn staticRecordAddress(s: *Sema, child: *const Program.Record, writable: bool, o
         const elem = try s.recordElement(literal.ty);
         if (elem != .record or elem.record != child) return error.TypeMismatch;
     } else if (p.tag(index) == .struct_init_ref and p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .elem_type) return error.TypeMismatch;
-    return s.dataAddress(try s.recordTable(child, literal));
+    return s.dataAddress(try s.recordTable(p, child, literal));
 }
 
 pub fn globalTable(s: *Sema, table: constant_data.GlobalTable) !constant_data.Table {
@@ -24710,11 +24710,10 @@ pub fn globalTable(s: *Sema, table: constant_data.GlobalTable) !constant_data.Ta
     const fields = try s.arena.alloc(aggregate.InitField, table.record.fields.len);
     const literal = try aggregate.structInitOrRef(&p.zir, table.literal, fields);
     if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .elem_type) return error.TypeMismatch;
-    return (try s.recordTable(table.record, literal)).dependency.kind.literal_aggregate;
+    return (try s.recordTable(p, table.record, literal)).dependency.kind.literal_aggregate;
 }
 
-fn recordTable(s: *Sema, child: *const Program.Record, literal: aggregate.StructInit) !Binding {
-    const p = &s.file.program;
+fn recordTable(s: *Sema, p: *const Program, child: *const Program.Record, literal: aggregate.StructInit) !Binding {
     // Only literal fields can outlive this frame. Never publish a stack
     // address or keep initializer references across edits.
     for (child.fields) |field| if (field.fixed or (field.ty != .scalar and field.ty != .callback and field.ty != .record_pointer)) return error.UnsupportedSignature;
@@ -25199,6 +25198,29 @@ fn checkFixed(s: *Sema, record: *const Program.Record, field: Program.Record.Fie
     }
 }
 
+fn factoryPointerDefault(s: *Sema, record: *const Program.Record, field: Program.Record.Field) !Binding {
+    const f = record.factory.?;
+    const file = s.files.by_path.get(record.file).?;
+    const p = &file.program;
+    const name = try p.declName(try p.result(field.default_body.?));
+    const index = try names.findMember(&p.zir, f.scope, p.zir.typeDecls(f.owner), name) orelse return error.MissingMember;
+    const decl = p.zir.getDeclaration(index);
+    try p.checkDecl(decl);
+    if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.UnsupportedBody;
+    if (field.ty.record_pointer.writable) return error.TypeMismatch;
+    const body = decl.value_body orelse return error.UnsupportedBody;
+    const value = (try p.scalarBody(body)).toIndex() orelse return error.TypeMismatch;
+    const literal = try s.readStruct(p, value);
+    const child = (try s.pointee(record, field.ty.record_pointer, .value)).record;
+    if (!std.mem.eql(u8, child.name, try p.declName(literal.ty))) return error.TypeMismatch;
+    for (child.fields) |member| if (member.ty != .scalar) return error.UnsupportedBody;
+    var binding = try s.recordTable(p, child, literal);
+    // Two constructors must point at the same constant, even in different functions.
+    const prefix = (try s.recordTypeArgument(record)).symbol;
+    binding.dependency.kind.literal_aggregate.symbol = try s.symbols.print(":member:{d}:{s}:{s}", .{ prefix.len, prefix, name });
+    return binding;
+}
+
 fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, fields: []const aggregate.InitField, layout: u32, depth: u32) !bool {
     var borrows_local = false;
     var initialized = fields.len;
@@ -25306,6 +25328,14 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                 _ = try s.add(.{ .width = value.width, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + field.offset + member.offset, .value = bits } } });
             }
             if (!overridden) initialized += 1;
+            continue;
+        }
+        if (record.factory != null and field.ty == .record_pointer and !field.ty.record_pointer.optional) {
+            const binding = try s.factoryPointerDefault(record, field);
+            if (overridden) continue;
+            const value = try s.dataAddress(binding);
+            _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + field.offset, .value = value } } });
+            initialized += 1;
             continue;
         }
         // Field decoding checks that these defaults are null.
