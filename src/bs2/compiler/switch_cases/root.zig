@@ -947,12 +947,11 @@ const Reader = struct {
                 if (tag == .block) {
                     const block = r.zir.extraData(Inst.Block, r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index);
                     const nested = r.zir.bodySlice(block.end, block.data.body_len);
-                    // A void initializer can leave an empty block beside its constant result.
-                    if (directExit(r.zir, nested, .@"break")) |exit| {
-                        const br = r.zir.instructions.items(.data)[@backingInt(exit)].@"break";
-                        if (br.operand == .void_value and r.zir.extraData(Inst.Break, br.payload_index).data.block_inst == i) continue;
+                    if (nested.len == 0) return error.UnsupportedExpression;
+                    if (r.zir.instructions.items(.tag)[@backingInt(nested[nested.len - 1])] != .condbr) {
+                        try r.voidBlock(i, nested);
+                        continue;
                     }
-                    if (nested.len == 0 or r.zir.instructions.items(.tag)[@backingInt(nested[nested.len - 1])] != .condbr) return error.UnsupportedExpression;
                 }
                 var ref = i.toRef();
                 for (body[next .. body.len - 1]) |user| {
@@ -1080,6 +1079,12 @@ const Reader = struct {
         return ref;
     }
 
+    // A void field can be spelled `{}`. Never skip statements or a nonlocal break.
+    fn voidBlock(r: Reader, i: Inst.Index, body: []const Inst.Index) !void {
+        const nested: Reader = .{ .zir = r.zir, .target = i, .offset = 0 };
+        if (directExit(r.zir, body, .@"break") == null or try nested.result(body, .@"break") != .void_value) return error.UnsupportedExpression;
+    }
+
     fn packedRef(r: *Reader, item: Item) !Inst.Ref {
         const body = r.take(item.bodyLen() orelse return error.UnsupportedExpression);
         const ref = try r.result(body, .break_inline);
@@ -1095,12 +1100,8 @@ const Reader = struct {
                     _ = try nested.itemRef(r.zir.bodySlice(b.end, b.data.body_len), .name);
                 },
                 .block => {
-                    // A void field can be spelled `{}`. Never skip statements.
                     const b = r.zir.extraData(Inst.Block, inst.data.pl_node.payload_index);
-                    const inner = r.zir.bodySlice(b.end, b.data.body_len);
-                    var nested = r.*;
-                    nested.target = i;
-                    if (directExit(r.zir, inner, .@"break") == null or try nested.result(inner, .@"break") != .void_value) return error.UnsupportedExpression;
+                    try r.voidBlock(i, r.zir.bodySlice(b.end, b.data.body_len));
                 },
                 else => return error.UnsupportedExpression,
             }

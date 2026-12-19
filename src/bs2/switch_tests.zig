@@ -7,6 +7,35 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "switch expressions on caught tagged results load each active payload before joining" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const U = union(enum) { empty, small: u8, big: u32 };
+        \\fn make(id: u8) !U {
+        \\    return switch (id) {
+        \\        2 => U{ .big = 0x123456 },
+        \\        1 => U{ .small = 201 },
+        \\        0 => U{ .empty = {
+    ;
+    const tail =
+        \\        } },
+        \\        else => return error.Unknown,
+        \\    };
+        \\}
+        \\fn read(id: u8) u32 {
+        \\    const n = switch (make(id) catch unreachable) {
+        \\        .big, .small => |x| x,
+        \\        U.empty => 7,
+        \\    };
+        \\    return n;
+        \\}
+        \\export fn answer() u32 { return read(0) + read(1) * 10 + read(2); }
+    ;
+    try tests.checkSource(&s, head ++ tail, "answer", 1195063);
+    try testing.expectError(error.UnsupportedExpression, s.begin(head ++ "unreachable;" ++ tail, "answer"));
+}
+
 test "scalar pointer prongs borrow the operand or a constant inline item" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
