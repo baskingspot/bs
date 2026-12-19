@@ -8,6 +8,25 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "packed union defaults query the enclosing layout and overlay nested fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn probe() u8 {
+        \\    const N = struct {
+        \\        const U = packed union {
+        \\            raw: u32,
+        \\            parts: packed struct { lo: u8 = @alignOf(U) + 1, hi: u24 = @sizeOf(U) + 2 },
+        \\        };
+        \\    };
+        \\    var u: N.U = .{ .parts = .{} };
+        \\    if (u.raw != 0x605) return 0;
+        \\    u.parts.lo = 42;
+        \\    return if (u.raw == 0x62a) u.parts.lo else 1;
+        \\}
+    , "probe", 42);
+}
+
 test "returned records store packed fields at their padded width" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

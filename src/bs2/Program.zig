@@ -7645,8 +7645,11 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             try p.externType(ref, passing)
         else if (ref.toIndex() != null and (passing == .slice or passing == .mutable_slice or
             ((passing == .many or passing == .mutable_many) and p.namedSignatureType(ref.toIndex().?))))
-            .{ .record = self orelse try p.resultRecord(ref, resolver, context) orelse return error.UnsupportedSignature }
-        else if (self) |r| blk: {
+        blk: {
+            if (self orelse try p.resultRecord(ref, resolver, context)) |r| break :blk .{ .record = r };
+            if (@TypeOf(resolver) == @TypeOf(null) or passing != .slice or decl.linkage != .normal) return error.UnsupportedSignature;
+            break :blk try resolver.unionSliceParameter(index, ref);
+        } else if (self) |r| blk: {
             if ((index != 0 and passing == .value) or passing.isSlice() or passing.isMany()) return error.UnsupportedSignature;
             break :blk .{ .record = r };
         } else if (decl.linkage == .normal and (passing == .read_only or passing == .writable)) blk: {

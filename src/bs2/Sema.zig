@@ -5812,6 +5812,7 @@ const ScalarWalk = struct {
     container: ?names.Container = null,
     local: ?Inst.Index = null,
     default_record: ?*const Program.Record = null,
+    packed_default: ?Inst.Index = null,
     captures: ?struct { file: *const Files.File, factory: *const Program.Factory } = null,
     named_type: bool = false,
     // Depth alone doesn't bound repeated expansion of `next = prev + prev`.
@@ -6937,18 +6938,23 @@ const LayoutQuery = struct {
 
     fn defaultContainer(q: LayoutQuery, ref: Inst.Ref) !?DefaultContainer {
         const ctx = q.scalar orelse return null;
-        const record = ctx.walk.default_record orelse return null;
         const i = ref.toIndex() orelse return null;
         const p = &q.file.program;
-        // A referenced constant can belong to another container or file.
-        if ((ctx.walk.owner() orelse .main_struct_inst) != record.inst or !std.mem.eql(u8, p.file_path, record.file)) return null;
-        if (names.isThis(&p.zir, ref)) return .{ .record = record };
-        if (record.fileOwned() or record.factory != null or q.file != q.sema.file) return null;
+        const inst = ctx.walk.packed_default orelse blk: {
+            const record = ctx.walk.default_record orelse return null;
+            // A referenced constant can belong to another container or file.
+            if ((ctx.walk.owner() orelse .main_struct_inst) != record.inst or !std.mem.eql(u8, p.file_path, record.file)) return null;
+            if (names.isThis(&p.zir, ref)) return .{ .record = record };
+            if (record.fileOwned() or record.factory != null) return null;
+            break :blk record.inst;
+        };
+        if (q.file != q.sema.file) return null;
         const slot = Program.generic.captureSlot(p.zir, i) orelse return null;
+        if (slot >= namespace.captures(&p.zir, inst).len) return null;
         if (q.sema.replaying) try q.sema.restoreNamespaces();
-        if (q.sema.capturedSelf(record.inst, slot)) return .{ .record = record };
+        if (ctx.walk.packed_default == null and q.sema.capturedSelf(inst, slot)) return .{ .record = ctx.walk.default_record.? };
         for (q.sema.namespaces.items) |ns| {
-            const owner = namespace.payloadOwner(&p.zir, ns.decls, record.inst, slot) orelse continue;
+            const owner = namespace.payloadOwner(&p.zir, ns.decls, inst, slot) orelse continue;
             return .{ .outer_union = owner };
         }
         return null;
@@ -11583,6 +11589,12 @@ const NamedParams = struct {
         return .fromSlice(result.type_value.pointer);
     }
 
+    pub fn unionSliceParameter(params: *NamedParams, index: usize, ref: Inst.Ref) !Program.Element {
+        const ty = try params.signatureType(ref);
+        if (ty != .union_type) return error.UnsupportedSignature;
+        return params.unionParameter(index, ty.union_type, false);
+    }
+
     fn unionParameter(params: *NamedParams, index: usize, fields: *const UnionType, optional: bool) !Program.Element {
         const arg = try params.sema.arena.create(UnionArg);
         arg.* = .{ .fields = fields, .optional = optional };
@@ -12690,6 +12702,26 @@ fn unionArgument(s: *Sema, call: Inst.Index, ref: Inst.Ref, fields: *const Union
     return value;
 }
 
+fn unionSlice(s: *Sema, owner: *const UnionType, operand: Inst.Ref, stores: ?*aggregate.Stores, depth: u32) anyerror!Local {
+    const p = &s.file.program;
+    const addr = operand.toIndex() orelse return error.TypeMismatch;
+    if (p.tag(addr) != .ref) return error.TypeMismatch;
+    const i = referenceBase(p, operand).toIndex() orelse return error.TypeMismatch;
+    if (p.tag(i) != .array_init) return error.UnsupportedExpression;
+    const array = try aggregate.arrayInit(&p.zir, i);
+    const spec = try p.arrayType(array.ty);
+    if (spec.sentinel != .none) return error.UnsupportedExpression;
+    if (try s.localUnion(spec.elem_type) != owner) return error.TypeMismatch;
+    if (try p.integer(spec.len) != array.operands.len) return error.ArrayLengthMismatch;
+    const values = try s.arena.alloc(UnionValue, array.operands.len);
+    for (values, array.operands) |*value, ref| {
+        const literal = try s.readStruct(p, ref.toIndex() orelse return error.TypeMismatch);
+        if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .array_init_elem_type and try s.localUnion(literal.ty) != owner) return error.TypeMismatch;
+        value.* = (try s.unionInit(owner, literal.fields, stores, depth + 1)).union_value;
+    }
+    return .{ .union_slice = values };
+}
+
 fn unionInit(s: *Sema, owner: *const UnionType, items: []const aggregate.InitField, stores: ?*aggregate.Stores, depth: u32) !Local {
     if (depth >= 64) return error.ExpressionTooDeep;
     if (items.len != 1) return error.TypeMismatch;
@@ -12704,22 +12736,7 @@ fn unionInit(s: *Sema, owner: *const UnionType, items: []const aggregate.InitFie
     const zir = &owner.file.program.zir;
     if (try pointer.decode(zir, ty)) |ptr| {
         if (ptr.passing == .slice and names.isThis(zir, ptr.elem)) {
-            const addr = operand.toIndex() orelse return error.TypeMismatch;
-            if (p.tag(addr) != .ref) return error.TypeMismatch;
-            const i = referenceBase(p, operand).toIndex() orelse return error.TypeMismatch;
-            if (p.tag(i) != .array_init) return error.UnsupportedExpression;
-            const array = try aggregate.arrayInit(&p.zir, i);
-            const spec = try p.arrayType(array.ty);
-            if (spec.sentinel != .none) return error.UnsupportedExpression;
-            if (try s.localUnion(spec.elem_type) != owner) return error.TypeMismatch;
-            if (try p.integer(spec.len) != array.operands.len) return error.ArrayLengthMismatch;
-            const values = try s.arena.alloc(UnionValue, array.operands.len);
-            for (values, array.operands) |*value, ref| {
-                const literal = try s.readStruct(p, ref.toIndex() orelse return error.TypeMismatch);
-                if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .array_init_elem_type) return error.TypeMismatch;
-                value.* = (try s.unionInit(owner, literal.fields, stores, depth + 1)).union_value;
-            }
-            payload.* = .{ .union_slice = values };
+            payload.* = try s.unionSlice(owner, operand, stores, depth);
             return .{ .union_value = .{ .ty = owner, .active = active, .payload = payload } };
         }
     }
@@ -23707,6 +23724,36 @@ pub fn constructorBits(s: *Sema, file: *const Files.File, ty: Program.Factory.No
     return value.raw;
 }
 
+// A field default may read the byte image of a captured constant. Resolve
+// both captures in the declaring struct before interpreting the low bits.
+fn packedDefaultImage(s: *Sema, owner: Inst.Index, dest: PackedType, load: Inst.Index, depth: u32) !Number {
+    const p = &s.file.program;
+    const addr = p.data(load).un_node.operand.toIndex() orelse return error.TypeMismatch;
+    if (p.tag(addr) != .as_node) return error.UnsupportedExpression;
+    const as = p.zir.extraData(Inst.As, p.data(addr).pl_node.payload_index).data;
+    const cast = PointerCast.read(p, as.operand) orelse return error.UnsupportedExpression;
+    const q: LayoutQuery = .{ .sema = s, .file = s.file };
+    const one = try q.singlePointer(as.dest_type, depth) orelse return error.TypeMismatch;
+    const child = try s.unionPayloadType(s.file, owner, one.child);
+    if (child != dest.def.ref or dest.def.file != s.file or one.writable or one.is_volatile or one.allow_zero) return error.TypeMismatch;
+    if (p.tag(cast.source.toIndex() orelse return error.TypeMismatch) != .ref) return error.UnsupportedExpression;
+    const base = referenceBase(p, cast.source).toIndex() orelse return error.TypeMismatch;
+    const slot = Program.generic.captureSlot(p.zir, base) orelse return error.UnsupportedCapture;
+    const capture = namespace.captures(&p.zir, owner)[slot].unwrap();
+    if (capture != .instruction or p.tag(capture.instruction) != .array_init) return error.UnsupportedCapture;
+    const array = try q.array(try p.arrayInit(capture.instruction), null);
+    const layout = q.integerShape(dest.carrier.bits()).layout;
+    const alignment = if (one.alignment) |a| a.toByteUnits() else layout.alignment;
+    if (!array.elem.same(.byte) or array.len() < layout.size or alignment > 1) return error.TypeMismatch;
+    if (layout.size > 8) return error.UnsupportedSignature;
+    var bytes: [8]u8 = undefined;
+    for (array.storage.operands[0..layout.size], 0..) |operand, j| {
+        if (operand == .undef) return error.Uninitialized;
+        try constant_data.write(p, bytes[j..], array.elem.scalar, operand);
+    }
+    return .{ .small = std.mem.readVarInt(u64, bytes[0..layout.size], .little) & ir.lowMask(@intCast(dest.carrier.bits())) };
+}
+
 fn packedRecord(s: *Sema, record: PackedType, input: PackedInit, walk: *ScalarWalk, depth: u32) !PackedValue {
     if (depth >= 64) return error.ExpressionTooDeep;
     if (record.carrier.bits() > 64 and input.slots == null and input.words == null) return error.UnsupportedDeclaration;
@@ -23722,6 +23769,12 @@ fn packedRecord(s: *Sema, record: PackedType, input: PackedInit, walk: *ScalarWa
         const ty = field.slot.ty;
         // Defaults are checked even when overridden, in the declaring file.
         const default = if (field.default) |body| blk: {
+            const previous = walk.packed_default;
+            walk.packed_default = if (file == s.file) record.def.extended() else null;
+            defer walk.packed_default = previous;
+            if (ty == .record and file == s.file) if ((try p.result(body)).toIndex()) |i| {
+                if (p.tag(i) == .deref) break :blk try s.packedDefaultImage(record.def.extended().?, ty.record, i, depth);
+            };
             const ref = try p.scalarBody(body);
             if (ref == .undef) {
                 if (!supplied.contains(field.name)) {
@@ -25777,7 +25830,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (op == .elem_ptr_node) return .{ .union_slot = slot };
         return s.unionCopy(slot);
     }
-    if (base == .union_slice and op == .elem_ptr_load) {
+    if (base == .union_slice and (op == .elem_ptr_load or op == .elem_ptr_node)) {
         const index = try s.tupleIndex(start_ref, depth, base.union_slice.len);
         return .{ .union_value = base.union_slice[index] };
     }
@@ -40760,7 +40813,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         };
         if (op.value != null and (named.unions[index] != null or named.records[index] != null or named.vectors[index] != null or named.widened.isSet(index))) return error.UnsupportedSignature;
         if (named.unions[index]) |u| {
-            u.value = if (sig.passing[index] == .read_only)
+            u.value = if (sig.passing[index] == .slice)
+                try s.unionSlice(u.fields, arg, null, depth + 1)
+            else if (sig.passing[index] == .read_only)
                 try s.unionPointerArgument(arg, u.fields, sig.alignments[index], depth + 1)
             else if (u.optional)
                 u.local(try s.unionInput(i, arg, u, depth + 1))
