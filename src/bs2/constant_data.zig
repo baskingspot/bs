@@ -253,7 +253,7 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
         },
         .uninitialized => return .bss(symbol, @max(1, layout.size), layout.alignment),
     };
-    if (kind == .rodata and elem == .slice and elem.slice.nested and elem.slice.elem == Program.Element.byte.scalar.integer)
+    if (kind == .rodata and elem == .slice and elem.slice.child == .nested and elem.slice.child.nested == Program.Element.byte.scalar.integer)
         return stringRows(arena, scratch, p, symbol, operands);
     // Even a zero-length slice needs an aligned address for the relocation.
     const bytes = try arena.alloc(u8, @max(1, layout.size));

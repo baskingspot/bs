@@ -10,6 +10,40 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "inferred arrays of record slices keep separate lengths and access" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() usize {
+        \\    const T = struct { v: bool };
+        \\    const a = [_][]const T{ &[_]T{.{ .v = false }}, &[_]T{.{ .v = false }, .{ .v = true }} };
+        \\    var b = [_][]const T{&[_]T{.{ .v = false }}};
+        \\    b[0] = a[1];
+        \\    if (!b[0][1].v) return 0;
+        \\    return a.len * 1000 + b.len * 100 + a[0].len * 10 + b[0].len;
+        \\}
+    , "main", 2112);
+
+    const prefix =
+        \\export fn main() u8 {
+        \\    const T = struct { v: bool };
+        \\    var items = [_]T{.{ .v = false }};
+    ;
+    try tests.checkSource(&s, prefix ++
+        \\    const a = [_][]T{&items};
+        \\    a[0][0].v = true;
+        \\    return @intFromBool(items[0].v);
+        \\}
+    , "main", 1);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++
+        \\    var a = [_][]const T{&items};
+        \\    _ = &a;
+        \\    a[0][0].v = true;
+        \\    return 0;
+        \\}
+    , "main"));
+}
+
 test "only the C pointer in a mixed extern record accepts null" {
     var s = Session.init(gpa);
     defer s.deinit();

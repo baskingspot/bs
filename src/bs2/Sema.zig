@@ -2517,7 +2517,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
     return false;
 }
 
-const string_element: Program.Element = .{ .slice = .{ .elem = byte, .writable = false, .nested = false } };
+const string_element: Program.Element = .{ .slice = .{ .child = .{ .integer = byte }, .writable = false } };
 
 fn appendStrings(s: *Sema, list: *std.ArrayList([]const u8), rhs: Inst.Ref) !void {
     const p = &s.file.program;
@@ -3379,7 +3379,7 @@ fn bindLocalStorage(s: *Sema, ordinal: usize, decl: Program.Decl, order: u32) !s
     const binding = try s.dataBinding(.decl(name), .{ .local = ordinal }, order, bound, .empty, owner) orelse return error.UnsupportedDeclaration;
     if (binding.dependency.kind != .global) {
         const elem = binding.dependency.kind.data.elem;
-        if (elem != .scalar and !(decl.kind == .@"const" and elem == .slice and elem.slice.nested)) return error.UnsupportedSignature;
+        if (elem != .scalar and !(decl.kind == .@"const" and elem == .slice and elem.slice.child == .nested)) return error.UnsupportedSignature;
     }
     return .{ .binding = binding };
 }
@@ -4480,6 +4480,7 @@ fn parameter(s: *Sema, slot: u8, width: ir.Width) !ir.Ref {
 
 fn observeElement(s: *Sema, elem: Program.Element) !void {
     if (elem == .record) _ = try s.observeRecord(elem.record);
+    if (elem == .slice and elem.slice.child == .record) _ = try s.observeRecord(elem.slice.child.record);
 }
 
 fn observeRecord(s: *Sema, record: *const Program.Record) !u32 {
@@ -5864,6 +5865,13 @@ const LayoutQuery = struct {
         if (try pointer.decode(&p.zir, ref)) |ptr| {
             if (q.scalar == null and q.file == q.sema.file) if (try q.sema.callbackType(ref, ptr)) |sig| return .{ .callback = sig };
             if (!ptr.passing.isSlice()) return .{ .address = try .decode(ptr) };
+            if (q.scalar == null and q.file == q.sema.file and (ptr.passing == .slice or ptr.passing == .mutable_slice) and
+                ptr.elem.toIndex() != null and try pointer.decode(&p.zir, ptr.elem) == null)
+            {
+                const child = try q.sema.recordElement(ptr.elem);
+                if (child != .record) return error.UnsupportedSignature;
+                return .{ .slice = .{ .child = .{ .record = child.record }, .writable = ptr.passing == .mutable_slice } };
+            }
             return Program.Element.sliceElement(p, ptr);
         }
         if (ref.toIndex()) |i| {
@@ -11120,7 +11128,7 @@ fn enumOperands(s: *Sema, ref: Inst.Ref, tag: ?Int) ![]const Inst.Ref {
     const elem = local.sequence.elem;
     if (tag) |t| {
         if (elem != .scalar or elem.scalar != .integer or elem.scalar.integer != t) return error.TypeMismatch;
-    } else if (elem != .slice or elem.slice.elem != byte or elem.slice.writable) return error.TypeMismatch;
+    } else if (!elem.same(string_element)) return error.TypeMismatch;
     const start = try p.integer(slice.start);
     const end = try p.integer(slice.end);
     if (start < 0 or end < start or end > operands.len) return error.IndexOutOfBounds;
@@ -14129,8 +14137,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             const d = p.data(i);
             if (try s.stringTable(d.un_node.operand, if (tag == .optional_payload_safe_ptr) .decl_ref else .decl_val)) |table| {
                 const elements = table.elements orelse return s.unwrapNull(d.un_node.src_node.toAbsolute(s.baseline));
-                const elem: Program.Element = .{ .slice = .{ .elem = byte, .writable = false, .nested = false } };
-                return s.initArray(.literal(elem, elements, null), null, depth);
+                return s.initArray(.literal(string_element, elements, null), null, depth);
             }
             const value = if (tag == .optional_payload_safe_ptr) blk: {
                 const slot = try s.localAt(d.un_node.operand, depth + 1) orelse blk_slot: {
@@ -38744,7 +38751,7 @@ fn checkSlice(src: Program.Element, mutable: bool, elem: Program.Element, writab
     // Only a read-only outer view can add const or drop a child sentinel:
     // a store through a writable view must preserve the original slot type.
     if (!writable and src == .slice and elem == .slice and (!elem.slice.writable or src.slice.writable) and
-        src.slice.nested == elem.slice.nested and src.slice.elem == elem.slice.elem and
+        std.meta.eql(src.slice.child, elem.slice.child) and
         (elem.slice.sentinel == null or src.slice.sentinel == elem.slice.sentinel)) return;
     if (!writable and src == .address and elem == .address and src.address.passing == .writable and elem.address.passing == .read_only and src.address.child == elem.address.child) return;
     if (!std.meta.eql(src, elem) or (writable and !mutable)) return error.TypeMismatch;
@@ -39259,7 +39266,7 @@ fn structOperands(s: *Sema, ref: Inst.Ref, kind: enum { labels, types, attrs }, 
         if (kind == .types and local == .type_list and local.type_list.values.len == 0) return &.{};
         if (local.arrayValue()) {
             const elem = local.sequence.elem;
-            if (kind == .labels and elem == .slice and elem.slice.elem == byte and !elem.slice.writable) {
+            if (kind == .labels and elem.same(string_element)) {
                 if (s.const_arrays.get(p.data(i).un_node.operand)) |refs| return refs;
                 if (s.knownInt(.typed(usize_type, local.sequence.len)) == 0) return &.{};
             }
@@ -40478,7 +40485,7 @@ fn loadVariant(s: *Sema, obj: Local, name: []const u8) !Local {
         if (ty == .array) return s.arrayCopy(try slot.arrayView(s, ty, name));
         if (ty == .slice) return s.loadDescriptor(.{
             .ptr = try s.fieldPtr(slot.ptr, offset),
-            .child = .{ .elem = ty.slice.elem.scalar.integer, .writable = false, .nested = false },
+            .child = .{ .child = .{ .integer = ty.slice.elem.scalar.integer }, .writable = false },
         }, .none);
         return s.loadScalar(try s.fieldPtr(slot.ptr, offset), ty.scalar);
     }
