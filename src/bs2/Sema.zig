@@ -6716,6 +6716,19 @@ const LayoutQuery = struct {
             const operand = try p.typeOperand(p.data(i).un_node.operand);
             var ty = if (q.scalar != null) try q.resolveType(operand, depth + 1) else blk: {
                 const local = try q.sema.infer(operand, depth + 1, null);
+                if (local == .nominal_type) {
+                    const t = local.nominal_type;
+                    // A pointer needs the declaration's identity, not its layout.
+                    const one = try q.singlePointer(operand, depth + 1) orelse return error.TypeMismatch;
+                    return .{ .single_pointer = .{
+                        .child = .{ .incomplete = &t.file.program.zir.instructions.items(.data)[@backingInt(t.index)] },
+                        .writable = one.writable,
+                        .is_volatile = one.is_volatile,
+                        .alignment = one.alignment,
+                        .allow_zero = one.allow_zero,
+                        .optional = true,
+                    } };
+                }
                 if (local != .type_value) return error.TypeMismatch;
                 break :blk local.type_value;
             };

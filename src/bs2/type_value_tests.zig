@@ -775,6 +775,24 @@ test "function reflection reads prototypes without analyzing bodies" {
     , "probe", 3);
 }
 
+test "function reflection preserves optional pointer qualifiers and pointee identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = extern struct { x: u32 };
+        \\const B = extern struct { x: u32 };
+        \\fn read(_: ?*A) void { @compileError("unused"); }
+        \\export fn probe() u32 {
+        \\    if (@TypeOf(read) == void) return 1;
+        \\    if (@TypeOf(read) != fn (?*A) void) return 2;
+        \\    if (@TypeOf(read) == fn (?*B) void) return 3;
+        \\    if (@TypeOf(read) == fn (?*const A) void) return 4;
+        \\    if (@TypeOf(read) == fn (*A) void) return 5;
+        \\    return 0;
+        \\}
+    , "probe", 0);
+}
+
 test "function type queries follow prototype edits and defer inferred error sets" {
     var s = Session.init(gpa);
     defer s.deinit();
