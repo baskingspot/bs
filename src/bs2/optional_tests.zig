@@ -292,6 +292,30 @@ test "one possible payload in error union" {
     , "start", 42);
 }
 
+test "orelse record argument uses the edited default only for null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "const Loc = struct { start: i32 = ";
+    const body =
+        \\ };
+        \\fn read(a: Loc) i32 { return a.start; }
+        \\fn get(a: ?Loc) i32 { return read(a orelse .{}); }
+        \\export fn start() i32 {
+        \\    if (get(Loc{ .start = 23 }) != 23) return 0;
+        \\    return -get(null);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "-1" ++ body, "start", 1);
+    try tests.checkSource(&s, head ++ "-7" ++ body, "start", 7);
+    try testing.expectError(error.TypeMismatch, s.compile(
+        \\const Loc = struct { start: i32 = -1 };
+        \\const Other = struct { start: i32 = -1 };
+        \\fn read(a: Other) i32 { return a.start; }
+        \\fn get(a: ?Loc) i32 { return read(a orelse .{}); }
+        \\export fn start() i32 { return get(null); }
+    , "start"));
+}
+
 test "orelse returns a contextual record before later cleanups" {
     var s = Session.init(gpa);
     defer s.deinit();

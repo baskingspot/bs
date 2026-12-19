@@ -51077,7 +51077,17 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         const a = if (arm_value == .record) arm_value.record else arm_value.optional_record;
         const yes = try s.endArm(try s.recordArgument(a));
         try second.beginElse(s, split);
-        const other = try s.infer(else_ref, depth + 1, null);
+        // An anonymous .{} in an argument names the call as its result type.
+        // The typed peer supplies the record; the call still checks its identity.
+        const other = other: {
+            if (else_ref.toIndex()) |literal| if (p.tag(literal) == .struct_init_empty_result and !s.locals.contains(else_ref)) {
+                if (p.data(literal).un_node.operand.toIndex()) |target| switch (p.tag(target)) {
+                    .call, .field_call => break :other try s.recordInit(.{ .record = a.ty }, &.{}, null, depth + 1),
+                    else => {},
+                };
+            };
+            break :other try s.infer(else_ref, depth + 1, null);
+        };
         const b = switch (other) {
             .record => |r| r,
             .optional_record => |r| r,
