@@ -2196,6 +2196,43 @@ test "error and optional address peers preserve failure, null and a nonzero addr
     , "start"));
 }
 
+test "forward joined optional addresses after unwrapping the error union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const compare =
+        \\fn same(comptime T: type, a: T, b: T) bool {
+        \\    return a == b;
+        \\}
+    ;
+    try tests.checkSource(&s, compare ++
+        \\fn check(a: anytype, b: anytype) bool {
+        \\    const x = a catch return false;
+        \\    const y = b catch return false;
+        \\    return same(@TypeOf(x, y), x, y);
+        \\}
+        \\export fn start() u8 {
+        \\    var a: error{Foo} = error.Foo;
+        \\    var b: *const [5:0]u8 = @ptrFromInt(4096);
+        \\    var c: ?[*:0]u8 = null;
+        \\    var x: u8 = 0;
+        \\    _ = .{ &a, &b, &c, &x };
+        \\    const ptr = switch (x) { 0 => b, 1 => a, else => c };
+        \\    const nil = switch (x) { 0 => c, 1 => a, else => b };
+        \\    if (!check(ptr, ptr) or !check(nil, nil)) return 1;
+        \\    if (check(nil, ptr) or check(ptr, nil)) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(compare ++
+        \\export fn start() u8 {
+        \\    var a: ?[*:0]const u8 = null;
+        \\    var b: ?[*:0]const u16 = null;
+        \\    _ = .{ &a, &b };
+        \\    return @intFromBool(same(@TypeOf(a), a, b));
+        \\}
+    , "start"));
+}
+
 test "conditional union peers translate status without changing the payload" {
     var s = Session.init(gpa);
     defer s.deinit();

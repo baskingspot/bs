@@ -3168,7 +3168,7 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
     if (local == .reified_fields or local == .reified_attrs) return local;
     if (local == .record_fields or local == .record_attrs or local == .optional_literal_string or local == .default_ptr) return local;
     if (local == .union_fields or local == .union_attrs or local == .union_info or local == .container_layout) return local;
-    if (local == .record_pointer_type or local == .indirect_type) return local;
+    if (local == .record_pointer_type or local == .optional_pointer_type or local == .indirect_type) return local;
     if (local == .function_type or local == .function_pointer_type or local == .convention or local == .function_info or local == .function_params or local == .function_attrs or local == .param_attrs or local == .reflected_type) return local;
     if (local == .record_type or local == .nominal_type or local == .struct_type or local == .struct_info or local == .field_names or local == .tuple_fields or local == .tuple_attrs or local == .error_set or local == .inferred_set or local == .error_literal) return local;
     // Vector arguments contain only immutable numbers, including spill limbs.
@@ -18083,7 +18083,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 return s.convertError(value, binding.error_set, .implicit);
             }
             if (binding == .error_union_type) return AddressJoin.cast(s, binding.error_union_type, cast.operand, depth + 1);
-            if (binding == .reflected_pointer) return s.reflectedSlice(cast.operand, binding.reflected_pointer, depth + 1);
+            if (binding == .reflected_pointer) return .{ .sequence = try s.sequenceAs(cast.operand, try reflectedSliceType(binding.reflected_pointer), depth + 1) };
             if (binding == .struct_type and binding.struct_type == .tuple) {
                 const fields = binding.struct_type.tuple.fields orelse return error.UnsupportedExpression;
                 if (cast.operand == .undef) {
@@ -23310,14 +23310,14 @@ fn pointerTypeValue(ptr: pointer.Reflection) Local {
     return .{ .reflected_pointer = ptr };
 }
 
-fn reflectedSlice(s: *Sema, arg: Inst.Ref, ptr: pointer.Reflection, depth: u32) !Local {
+fn reflectedSliceType(ptr: pointer.Reflection) !Program.Result.Slice {
     if (ptr.size != .slice or ptr.attrs.is_volatile) return error.UnsupportedSignature;
-    return .{ .sequence = try s.sequenceAs(arg, .{
+    return .{
         .elem = .{ .scalar = try ptr.child.scalar() },
         .passing = try pointer.Passing.forSlice(ptr.attrs.is_const, ptr.sentinel != null).qualified(ptr.attrs.allow_zero),
         .alignment = ptr.attrs.alignment,
         .sentinel_bits = ptr.sentinel,
-    }, depth) };
+    };
 }
 
 // @Pointer takes an optional child value. AstGen places the implicit
@@ -41536,11 +41536,9 @@ const AddressJoin = struct {
         if (eu.set != .explicit) return error.UnsupportedSignature;
         const set = closedSet(eu.set.explicit) orelse return error.UnsupportedSignature;
         const child = eu.payload.*;
-        const ty: Program.Result.OptionalSingle = if (child == .optional_pointer_type and child.optional_pointer_type.size == .many) blk: {
-            const info = (child.optional_pointer_type.runtimeType() orelse return error.UnsupportedSignature).pointer;
-            if (info.attrs.is_volatile or (info.sentinel != null and info.sentinel != 0)) return error.UnsupportedSignature;
-            break :blk .{ .child = .{ .scalar = .{ .integer = info.child } }, .passing = info.passing(), .alignment = info.attrs.alignment, .nested = false };
-        } else if (child == .type_value and child.type_value == .single_pointer and child.type_value.single_pointer.optional)
+        const ty = if (child == .optional_pointer_type)
+            try optionalManyType(child.optional_pointer_type)
+        else if (child == .type_value and child.type_value == .single_pointer and child.type_value.single_pointer.optional)
             try pointerLane(.{ .single_pointer = child.type_value.single_pointer })
         else
             return error.TypeMismatch;
@@ -42141,6 +42139,13 @@ fn recordIdentity(local: Local) ?*const Program.Record {
     };
 }
 
+fn optionalManyType(ptr: pointer.Reflection) !Program.Result.OptionalSingle {
+    if (ptr.size != .many) return error.TypeMismatch;
+    const info = (ptr.runtimeType() orelse return error.UnsupportedSignature).pointer;
+    if (info.attrs.is_volatile or (info.sentinel != null and info.sentinel != 0)) return error.UnsupportedSignature;
+    return .{ .child = .{ .scalar = .{ .integer = info.child } }, .passing = info.passing(), .alignment = info.attrs.alignment, .nested = false };
+}
+
 fn optionalPointerShape(ty: Program.Result.OptionalSingle) !?Local {
     if (ty.nested) return null;
     if (ty.passing.isMany()) {
@@ -42452,8 +42457,8 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
     }
     return switch (ty) {
         .function_pointer_type => |ptr| if (ptr == .callback) .{ .inline_callback_type = ptr.callback } else error.UnsupportedSignature,
-        // These types borrow the caller's analysis arena.
-        .function_type, .nominal_type, .reflected_pointer, .record_pointer_type, .indirect_type, .union_type, .error_union_type, .error_set, .record_array_type => blk: {
+        // Keep reflected types and types borrowing the caller's arena inline.
+        .function_type, .nominal_type, .reflected_pointer, .optional_pointer_type, .record_pointer_type, .indirect_type, .union_type, .error_union_type, .error_set, .record_array_type => blk: {
             if (ty == .nominal_type and ty.nominal_type.pointer_mutable == null) return error.UnsupportedSignature;
             const local = try s.arena.create(Local);
             local.* = ty;
@@ -47060,6 +47065,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     if (value.optional_single.local_storage) frame.local.data = true;
                     break :blk try named.inlineLocal(index, value);
                 }
+                if (value == .optional_slice) {
+                    s.includeSequence(&frame.local, arg, value.optional_slice);
+                    break :blk try named.inlineLocal(index, value);
+                }
                 if (value == .lane_ptr) {
                     if (value.lane_ptr.slot.local_storage) frame.local.data = true;
                     break :blk try named.inlineLocal(index, value);
@@ -47252,9 +47261,22 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     continue;
                 }
                 if (binding == .reflected_pointer) {
-                    const value = try s.reflectedSlice(arg, binding.reflected_pointer, depth + 1);
-                    s.includeSequence(&frame.local, arg, value.sequence);
-                    instance[index] = try named.inlineLocal(index, value);
+                    const seq = try s.sequenceAs(arg, try reflectedSliceType(binding.reflected_pointer), depth + 1);
+                    s.includeSequence(&frame.local, arg, seq);
+                    instance[index] = try named.inlineLocal(index, .{ .sequence = seq });
+                    continue;
+                }
+                if (binding == .optional_pointer_type) {
+                    const info = binding.optional_pointer_type;
+                    if (info.size == .slice) {
+                        const seq = try s.optionalSliceValue(try reflectedSliceType(info), arg, depth + 1);
+                        s.includeSequence(&frame.local, arg, seq);
+                        instance[index] = try named.inlineLocal(index, .{ .optional_slice = seq });
+                    } else {
+                        const ptr = try s.optionalSingleValue(try optionalManyType(info), arg, depth + 1);
+                        if (ptr.local_storage) frame.local.data = true;
+                        instance[index] = try named.inlineLocal(index, .{ .optional_single = ptr });
+                    }
                     continue;
                 }
                 if (binding == .error_union_type) {

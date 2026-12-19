@@ -1256,6 +1256,14 @@ test "tuple pointer peers drop slice sentinels in either order and keep optional
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try tests.checkSource(&s,
+        \\inline fn bothAbsent(expected: anytype, actual: anytype) bool {
+        \\    const T = @TypeOf(expected, actual);
+        \\    return check(T, expected, actual);
+        \\}
+        \\fn check(comptime T: type, expected: T, actual: T) bool {
+        \\    comptime if (T != ?[]const u8) @compileError("optional peer");
+        \\    return expected == null and actual == null;
+        \\}
         \\fn choose(t: bool, x: u8) u8 {
         \\    var a: [:0]const u8 = "abc";
         \\    var b = &.{ x, @as(u8, 19) };
@@ -1266,6 +1274,9 @@ test "tuple pointer peers drop slice sentinels in either order and keep optional
         \\    const r = if (t) b else a;
         \\    const z = if (t) a else empty;
         \\    const opt = if (t) absent else b;
+        \\    const rev = if (t) b else absent;
+        \\    if (bothAbsent(@as(?[]const u8, null), opt) != t) return 0;
+        \\    if (bothAbsent(rev, @as(?[]const u8, null)) == t) return 0;
         \\    if (t) {
         \\        if (opt != null or z.len != 3 or r.len != 2) return 0;
         \\        return r[0] + r[1];
