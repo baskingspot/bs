@@ -9719,6 +9719,10 @@ const LayoutQuery = struct {
                 if (local == .nominal_type) {
                     const t = local.nominal_type;
                     if (t.pointer_mutable != null) return pointerShape(false, false);
+                    if (t.file.program.data(t.index).extended.opcode == .enum_decl) {
+                        const e = try q.sema.fileEnum(t.file, t.index, null);
+                        return q.integerShape(e.tag.bits());
+                    }
                     if (t.file == q.file and hasFactoryField(p, t.index)) {
                         if (try q.containerShape(t.index, depth, shapes)) |info| return info;
                     }
@@ -53190,12 +53194,19 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
     if (ty == .indirect_type and ty.indirect_type.layer != .slot and ty.indirect_type.elem == .record) {
         if (s.forwardedRecord(ty.indirect_type.elem)) |r| return .{ .record_pointer_type = .{ .ty = r, .passing = .read_only, .optional = ty.indirect_type.layer == .optional } };
     }
+    if (ty == .nominal_type and ty.nominal_type.pointer_mutable == null) {
+        const t = ty.nominal_type;
+        return switch (t.file.program.data(t.index).extended.opcode) {
+            .enum_decl => .{ .inline_enum = try s.fileEnum(t.file, t.index, null) },
+            .struct_decl => .{ .inline_struct = .{ .declared = .{ .file = t.file, .inst = t.index } } },
+            else => error.UnsupportedSignature,
+        };
+    }
     return switch (ty) {
         .namespace_ref => |selected| if (selected != ref) s.typeArgument(call, selected, returns_names, saved, depth + 1) else error.TypeMismatch,
         .function_pointer_type => |ptr| if (ptr == .callback) .{ .inline_callback_type = ptr.callback } else error.UnsupportedSignature,
         // Keep reflected types and types borrowing the caller's arena inline.
         .function_type, .nominal_type, .reflected_pointer, .optional_pointer_type, .record_pointer_type, .indirect_type, .union_type, .optional_enum_type, .error_union_type, .error_set, .inline_array_type => blk: {
-            if (ty == .nominal_type and ty.nominal_type.pointer_mutable == null) return error.UnsupportedSignature;
             const local = try s.arena.create(Local);
             local.* = ty;
             saved.* = local;

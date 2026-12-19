@@ -13,6 +13,27 @@ const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
+test "reflected field declarations retain their type in a generic call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Tag = enum(u8) { a, b };
+        \\const Packet = extern struct { tag: Tag, flags: packed struct(u16) { bits: u16 } };
+        \\inline fn width(T: type) u8 {
+        \\    return switch (@typeInfo(T)) {
+        \\        .@"enum" => |e| @bitSizeOf(e.tag_type),
+        \\        .@"struct" => |st| if (st.layout == .@"packed") @bitSizeOf(T) else 0,
+        \\        else => @compileError("unexpected type"),
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    inline for (@typeInfo(Packet).@"struct".field_types) |F| n += width(F) + @sizeOf(F);
+        \\    return n;
+        \\}
+    , "start", 27);
+}
+
 test "reflected enum fields expose their tag type" {
     var s = Session.init(gpa);
     defer s.deinit();
