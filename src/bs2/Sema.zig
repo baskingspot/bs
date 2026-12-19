@@ -25798,7 +25798,11 @@ fn copyToFreshArray(s: *Sema, ptr: ir.Ref, src: ir.Ref, bytes: u32) !void {
 }
 
 fn arrayCopy(s: *Sema, seq: Sequence) !Local {
-    if (seq.elem != .scalar and seq.elem != .slice and seq.elem != .row and seq.elem != .vector_row and seq.elem != .vector and seq.elem != .address) return error.UnsupportedBody;
+    switch (seq.elem) {
+        .scalar, .slice, .row, .vector_row, .vector, .address => {},
+        .record => |record| if (record.hasBorrow(.any)) return error.UnsupportedBody,
+        else => return error.UnsupportedBody,
+    }
     const layout = try seq.elem.layout().array(try Program.Array.storageCount(try seq.fixedLen(s), seq.sentinel));
     const ptr = try s.stackSpace(layout);
     try s.copyToFreshArray(ptr, seq.ptr, layout.size);
@@ -38556,6 +38560,15 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 }
                 if (value == .sequence) {
                     const seq = value.sequence;
+                    if (value.arrayValue() and seq.elem == .record) {
+                        // ArrayInfo only describes scalar elements. Keep the nominal
+                        // element type in the expanded call and snapshot mutable storage.
+                        if (seq.elem.record.hasBorrow(.any)) return error.UnsupportedBody;
+                        const local = try s.arena.create(Local);
+                        local.* = if (seq.writer == .none) value else try s.arrayCopy(seq);
+                        named.inline_locals[index] = local;
+                        break :blk .inline_local;
+                    }
                     op.inferred = .{ .sequence = seq };
                     if (seq.array or seq.array_ptr) break :blk .{ .inferred_array = try seq.arrayInfo(s) };
                     break :blk .{ .inferred_pointer = try seq.sliceInfo(s) };

@@ -1027,6 +1027,24 @@ test "static factory aliases validate captures again after edits" {
     }
 }
 
+test "reflected record array fields pass by value to generic functions" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn read(xs: anytype) u8 { return xs[0].n * 10 + xs[1].n; }
+        \\fn project(comptime T: type, value: T) u8 {
+        \\    inline for (@typeInfo(@TypeOf(value)).@"struct".field_names) |name| {
+        \\        return read(@field(value, name));
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const Item = struct { n: u8 };
+        \\    const Row = struct { items: [2]Item };
+        \\    return project(Row, Row{ .items = .{ .{ .n = 4 }, .{ .n = 2 } } });
+        \\}
+    , "start", 42);
+}
+
 test "inline peer forwarding retains the caller's local record across files" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
