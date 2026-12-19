@@ -8,7 +8,6 @@ const testing = std.testing;
 const binary16 = @import("half");
 const memory = @import("memory");
 const Int = @import("types").Int;
-const Layout = @import("types").Layout;
 
 pub const word_math = @import("word_math");
 
@@ -696,6 +695,23 @@ pub const VectorCast = enum {
     }
 };
 
+pub const BaseAddress = struct { base: Ref, offset: usize };
+
+pub fn baseAddress(values: []const Value, ref: Ref) !?BaseAddress {
+    // Each subslice adds a byte offset. A fixed length alone doesn't prove a known start.
+    var base = ref;
+    var offset: usize = 0;
+    while (true) {
+        const ptr = values[base].kind;
+        if (ptr == .data or ptr == .constant or ptr == .alloc) return .{ .base = base, .offset = offset };
+        if (ptr != .binary or ptr.binary.op != .add) return null;
+        const start = values[ptr.binary.rhs].kind;
+        if (start != .constant) return null;
+        offset = try std.math.add(usize, offset, start.constant);
+        base = ptr.binary.lhs;
+    }
+}
+
 /// A definition's index in Function.values is its Ref. All uses point back.
 pub const Value = struct {
     /// Relative to the declaration. Synthetic values inherit the last row.
@@ -732,7 +748,7 @@ pub const Value = struct {
         /// Volatile Valgrind client request: RAX points to the request,
         /// RDX carries the default and result. May read and write memory.
         client_request: struct { ptr: Ref, default: Ref },
-        alloc: Layout,
+        alloc: struct { size: u32, alignment: u32, scalar: bool = false },
         data: u32,
         /// Same binding ordinals as data, resolved in the current thread.
         tls_address: u32,
@@ -758,7 +774,12 @@ pub const Value = struct {
         /// Raise the shared quota only if execution reaches this directive.
         comptime_quota: u32,
         /// Mark storage undefined and return dst. Only native Debug code chooses a byte pattern.
-        poison: struct { dst: Ref, bytes: Ref },
+        poison: struct {
+            dst: Ref,
+            bytes: Ref,
+            /// Explicit assignment to a borrowed scalar, not its initial allocation.
+            local: ?Width = null,
+        },
         /// Interpreter-only storage transfer. Returns dst without observing the bytes.
         comptime_move: struct { src: Ref, dst: Ref, bytes: u32 },
         /// Copy into disjoint storage, preserving undefined bytes. Returns dst.
@@ -888,6 +909,63 @@ pub const Function = struct {
 
     fn start(f: *const Function, block: usize) Ref {
         return if (block == 0) 0 else f.blocks[block - 1].end;
+    }
+
+    fn accessMask(f: Function, local: Ref, access: anytype, width: Width) u64 {
+        const addr = (baseAddress(f.values, access.ptr) catch return 0) orelse return 0;
+        const offset = addr.offset +| access.offset;
+        if (addr.base != local or offset >= 8) return 0;
+        return width.mask() << @intCast(offset * 8);
+    }
+
+    /// After validation, follow only surviving assignments. A byte is undefined
+    /// at a join if any incoming edge still carries it. Calls prove no stores.
+    pub fn undefinedLoad(f: Function, arena: Allocator) !?Ref {
+        const Edge = struct { block: Ref, mask: u64 };
+        var pending: std.ArrayList(Edge) = .empty;
+        var seen: []u64 = &.{};
+        for (f.blocks, 0..) |origin, i| {
+            for (f.values[f.start(i)..origin.end], f.start(i)..) |value, site| {
+                if (value.kind != .poison) continue;
+                const poison = value.kind.poison;
+                var mask = (poison.local orelse continue).mask();
+                if (seen.len == 0) seen = try arena.alloc(u64, f.blocks.len);
+                @memset(seen, 0);
+                var block = origin;
+                var first = site + 1;
+                while (true) {
+                    for (f.values[first..block.end], first..) |v, index| switch (v.kind) {
+                        .store => |w| {
+                            mask &= ~f.accessMask(poison.dst, w, v.width);
+                            if (mask == 0) break;
+                        },
+                        .load => |r| if (mask & f.accessMask(poison.dst, r, v.width) != 0) return @intCast(index),
+                        else => {},
+                    } else switch (block.exit) {
+                        .trap, .ret => {},
+                        .branch => |b| {
+                            try pending.append(arena, .{ .block = b.yes, .mask = mask });
+                            try pending.append(arena, .{ .block = b.no, .mask = mask });
+                        },
+                        inline .jump, .enter => |j| try pending.append(arena, .{ .block = j.target, .mask = mask }),
+                        .repeat => |r| {
+                            // A break feeds the header its terminating arguments.
+                            const guard = f.values[f.start(r.target)].kind.loop_param.guard;
+                            try pending.append(arena, .{ .block = if (r.exits) f.blocks[guard].exit.branch.no else r.target, .mask = mask });
+                        },
+                    }
+                    while (pending.pop()) |edge| {
+                        mask = edge.mask & ~seen[edge.block];
+                        if (mask == 0) continue;
+                        seen[edge.block] |= mask;
+                        block = f.blocks[edge.block];
+                        first = f.start(edge.block);
+                        break;
+                    } else break;
+                }
+            }
+        }
+        return null;
     }
 
     fn split(f: Function, block: usize) ?Ref {

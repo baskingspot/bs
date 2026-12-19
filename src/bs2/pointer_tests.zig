@@ -8006,6 +8006,73 @@ test "a direct integer copy defines its output only while the callee proves the 
     }) |body| try testing.expectError(error.Uninitialized, s.begin(copy ++ caller ++ body ++ "return @intCast(y >> 8); }", "start"));
 }
 
+test "an explicit undefined assignment invalidates a borrowed scalar until a full store" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn leave(_: *u16) void {}
+        \\export fn start() u8 { return probe(true) + probe(false); }
+        \\fn probe(b: bool) u8 {
+        \\    var y: u16 = undefined;
+        \\    leave(&y);
+        \\    y = 77;
+    ;
+    const read = "return @intCast(y); }";
+    inline for (.{
+        "y = undefined; leave(&y); if (b) return 1;",
+        "if (b) { y = undefined; }",
+        "if (b) { y = 4; } else { y = undefined; }",
+        "y = undefined; if (b) { y = 4; }",
+        "y = undefined; if (b) { y = y + 1; } else { y = 4; }",
+        "y = undefined; const p: *u8 = @ptrCast(&y); p.* = 6; if (b) return 1;",
+        "y = undefined; const p: *[2]u8 = @ptrCast(&y); if (b) { p[0] = 6; } else { p[1] = 7; }",
+        "const p = &y; p.* = undefined; if (b) return 1;",
+    }) |body| try testing.expectError(error.Uninitialized, s.begin(head ++ body ++ read, "start"));
+    try tests.checkSource(&s, head ++ "if (b) { y = undefined; return 1; }" ++ read, "start", 78);
+    try tests.checkSource(&s, head ++ "y = undefined; if (b) { y = 4; } else { y = 9; }" ++ read, "start", 13);
+    try tests.checkSource(&s, head ++ "if (b) { y = undefined; } y = 6;" ++ read, "start", 12);
+    try tests.checkSource(&s, head ++ "y = undefined; const p: *u8 = @ptrCast(&y); p.* = 6; if (b) return p.*; return 1; }", "start", 7);
+    try tests.checkSource(&s, head ++ "y = undefined; const p: *[2]u8 = @ptrCast(&y); p[0] = 7; p[1] = 0; if (b) return 1;" ++ read, "start", 8);
+}
+
+test "only retained inline expansions check reads of borrowed scalars" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn leave(_: *u16) void {}
+        \\inline fn bad() u16 {
+        \\    var y: u16 = 77;
+        \\    leave(&y);
+        \\    y = undefined;
+        \\    return y;
+        \\}
+        \\export fn start() u16 {
+    ;
+    try testing.expectError(error.Uninitialized, s.begin(head ++ "return bad(); }", "start"));
+    try tests.checkSource(&s, head ++ "const z: @TypeOf(bad()) = 14; return z; }", "start", 14);
+}
+
+test "a borrowed scalar must be restored before the next iteration reads it" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn leave(_: *u16) void {}
+        \\export fn start() u8 { return probe(2); }
+        \\fn probe(n: u8) u8 {
+        \\    var y: u16 = 77;
+        \\    leave(&y);
+        \\    var i: u8 = 0;
+        \\    var total: u16 = 0;
+        \\    while (i < n) : (i += 1) {
+        \\        total += y;
+        \\        y = undefined;
+    ;
+    const tail = "} return @intCast(total); }";
+    try testing.expectError(error.Uninitialized, s.begin(head ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "y = 9;" ++ tail, "start", 86);
+    try tests.checkSource(&s, head ++ "if (n == 2) break; y = 9;" ++ tail, "start", 77);
+}
+
 test "borrowing on a returning edge does not define the fallthrough local" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

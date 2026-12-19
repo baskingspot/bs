@@ -22954,7 +22954,7 @@ pub fn zeroSizeAddress(alignment: usize) u64 {
 
 fn stackSpace(s: *Sema, layout: Layout) !ir.Ref {
     if (layout.size == 0) return s.coerce(.{ .literal = zeroSizeAddress(layout.alignment) }, usize_type);
-    return s.add(.{ .width = .qword, .kind = .{ .alloc = layout } });
+    return s.add(.{ .width = .qword, .kind = .{ .alloc = .{ .size = layout.size, .alignment = layout.alignment } } });
 }
 
 fn bindVariable(s: *Sema, ref: Inst.Ref, initial: Variable) !void {
@@ -23002,6 +23002,7 @@ fn stackInteger(s: *Sema, value: Typed, writable: bool) !Pointer {
 fn stackScalar(s: *Sema, scalar: Program.Scalar, initial: ?ir.Ref, alignment: u32) !ir.Ref {
     const ptr = try s.stackSpace(.{ .size = scalar.layout().size, .alignment = alignment });
     if (scalar.zeroBit()) return ptr;
+    s.values.items[ptr].kind.alloc.scalar = true;
     if (initial) |value| {
         _ = try s.add(.{ .width = scalar.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = 0, .value = value } } });
     } else try s.poisonElement(ptr, .{ .scalar = scalar });
@@ -23894,7 +23895,7 @@ const PointerCast = struct {
             if (child.integer.bits() != ptr.ty.bits() and !(target == .single_pointer and child.integer == byte)) {
                 if (target != .single_pointer or source != .pointer or child.layout().size <= ptr.element().layout().size or
                     ptr.ty.bits() != ptr.element().layout().size * 8) return error.TypeMismatch;
-                const addr = try s.baseAddress(ptr.ptr) orelse return error.TypeMismatch;
+                const addr = try ir.baseAddress(s.values.items, ptr.ptr) orelse return error.TypeMismatch;
                 const storage = s.values.items[addr.base].kind;
                 if (storage != .alloc or child.layout().size > storage.alloc.size -| addr.offset) return error.TypeMismatch;
             }
@@ -27425,7 +27426,7 @@ fn recordInit(s: *Sema, elem: Program.Element, fields: []const aggregate.InitFie
         var offset = v.kind.store.offset;
         if (v.kind.store.ptr != ptr) {
             if (!arrays and !has_union) continue;
-            const address = try s.baseAddress(v.kind.store.ptr) orelse continue;
+            const address = try ir.baseAddress(values, v.kind.store.ptr) orelse continue;
             if (address.base != ptr) continue;
             offset += @intCast(address.offset);
         }
@@ -29103,6 +29104,14 @@ fn storeThrough(s: *Sema, ptr: Pointer, operand: Inst.Ref, depth: u32) !void {
 fn storeScalar(s: *Sema, ptr: ir.Ref, offset: u32, ty: Program.Scalar, operand: Inst.Ref, depth: u32) !void {
     if (operand == .undef) {
         if (ty.zeroBit()) return;
+        // Keep this obligation on the instruction. A type query can discard
+        // the entire inline expansion and reuse its value and block indices.
+        const dest = s.values.items[ptr].kind;
+        if (s.evaluation.depth == 0 and offset == 0 and dest == .alloc and dest.alloc.scalar) {
+            const bytes = try s.coerce(.{ .literal = ty.layout().size }, usize_type);
+            _ = try s.add(.{ .width = .qword, .kind = .{ .poison = .{ .dst = ptr, .bytes = bytes, .local = ty.storage() } } });
+            return;
+        }
         return s.poisonElement(try s.fieldPtr(ptr, offset), .{ .scalar = ty });
     }
     const value = try s.aggregateScalar(ty, operand, depth);
@@ -37683,6 +37692,11 @@ fn finish(s: *Sema, width: ir.Width) !ir.Function {
     };
     const f: ir.Function = .{ .values = s.values.items, .arguments = s.arguments.items, .blocks = s.blocks.items, .result = width, .trace = s.trace };
     try f.validate();
+    if (try f.undefinedLoad(s.arena)) |load| {
+        const line = s.caller.decl.src_line + 1 + (f.values[load].line orelse 0);
+        s.diagnostic = .at(s.file.path, .{ .line = line, .column = 1 }, .{ .lowering = "use of undefined value here causes illegal behavior" });
+        return error.Uninitialized;
+    }
     return f;
 }
 
@@ -44930,7 +44944,7 @@ fn checkPointee(s: *Sema, address: FieldAddress, elem: Program.Element, writable
 fn recoverParent(s: *Sema, address: FieldAddress, field: AddressType, offset: u32, alignment: usize, checked: bool) !ir.Ref {
     try s.checkPointee(address, field.elem, field.writable);
     const ptr = if (offset == 0) address.ptr else blk: {
-        if (try s.baseAddress(address.ptr)) |a| if (a.offset == offset) break :blk a.base;
+        if (try ir.baseAddress(s.values.items, address.ptr)) |a| if (a.offset == offset) break :blk a.base;
         break :blk (try s.binary(.sub_wrap, usize_type, .typed(usize_type, address.ptr), .{ .literal = offset })).value.ref;
     };
     const retained = @min(alignmentBytes(field.elem, field.alignment), alignmentBytes(field.elem, address.alignment));
@@ -48968,32 +48982,15 @@ fn knownSlice(s: *Sema, rhs: Inst.Ref, elem: Program.Element) !Sequence {
     return seq;
 }
 
-const BaseAddress = struct { base: ir.Ref, offset: usize };
-
-fn staticAddress(s: *const Sema, ref: ir.Ref) !?BaseAddress {
-    const addr = try s.baseAddress(ref) orelse return null;
+fn staticAddress(s: *const Sema, ref: ir.Ref) !?ir.BaseAddress {
+    const addr = try ir.baseAddress(s.values.items, ref) orelse return null;
     return if (s.values.items[addr.base].kind == .alloc) null else addr;
 }
 
 fn sameRecordAddress(s: *const Sema, left: ir.Ref, right: ir.Ref) !bool {
-    const a = try s.baseAddress(left) orelse return false;
-    const b = try s.baseAddress(right) orelse return false;
+    const a = try ir.baseAddress(s.values.items, left) orelse return false;
+    const b = try ir.baseAddress(s.values.items, right) orelse return false;
     return a.base == b.base and a.offset == b.offset;
-}
-
-fn baseAddress(s: *const Sema, ref: ir.Ref) !?BaseAddress {
-    // Each subslice adds a byte offset. A fixed length alone doesn't prove a known start.
-    var base = ref;
-    var offset: usize = 0;
-    while (true) {
-        const ptr = s.values.items[base].kind;
-        if (ptr == .data or ptr == .constant or ptr == .alloc) return .{ .base = base, .offset = offset };
-        if (ptr != .binary or ptr.binary.op != .add) return null;
-        const start = s.values.items[ptr.binary.rhs].kind;
-        if (start != .constant) return null;
-        offset = try std.math.add(usize, offset, start.constant);
-        base = ptr.binary.lhs;
-    }
 }
 
 fn knownBytes(s: *Sema, seq: Sequence) ![]const u8 {
