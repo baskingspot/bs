@@ -1718,6 +1718,7 @@ query_depth: u32,
 address_bits: Inst.Ref,
 projection_depth: u8,
 inline_depth: u8,
+inline_parent: ?*const Sema = null,
 discard_slice: bool,
 // Only enclosing runtime decisions restrict comptime writes. An inline
 // loop step is back at the body's entry depth even if it emitted joins.
@@ -41001,7 +41002,7 @@ fn factoryLayout(s: *Sema, scope: *const Program.Enclosing) !*const Program.Reco
     return scope.factory.?.resolveLayout(s.symbols, &file.program, &params);
 }
 
-fn forwardedRecord(s: *Sema, elem: Program.Element) ?Program.Argument.RecordType {
+fn forwardedRecord(s: *const Sema, elem: Program.Element) ?Program.Argument.RecordType {
     // A forwarded local belongs to the original caller's namespace list.
     for (s.caller.instance) |arg| {
         const ty = switch (arg) {
@@ -41015,6 +41016,10 @@ fn forwardedRecord(s: *Sema, elem: Program.Element) ?Program.Argument.RecordType
             else => return null,
         }
     }
+    // Tuple expansion can carry a caller-local record through a frame
+    // with no symbol of its own. Only the exact bound record can inherit
+    // that symbol; an incomplete declaration may have several instances.
+    if (elem == .record) if (s.inline_parent) |parent| return parent.forwardedRecord(elem);
     return null;
 }
 
@@ -43304,7 +43309,7 @@ fn tupleParent(s: *Sema, ty: Inst.Ref, ptr: ir.Ref, depth: u32) !?Local {
     return .{ .tuple_storage = slots };
 }
 
-fn identifiesRecord(s: *Sema, identity: *const Inst.Data, record: *const Program.Record) bool {
+fn identifiesRecord(s: *const Sema, identity: *const Inst.Data, record: *const Program.Record) bool {
     const file = s.files.by_path.get(record.file).?;
     return record.factory == null and identity == &file.program.zir.instructions.items(.data)[@backingInt(record.inst)];
 }
@@ -46545,6 +46550,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
     child.discard_slice = discard_slice;
     child.error_names = codes;
     child.inline_depth = s.inline_depth + 1;
+    child.inline_parent = s;
     // An expanded body belongs to the caller's atom, even across files.
     child.inline_line = s.debugLine();
     child.resumeOutput(s);

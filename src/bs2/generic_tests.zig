@@ -8,6 +8,37 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "recursive calls through an expanded tuple retain the caller-local specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const walk = @import("walk.zig");
+        \\fn start(x: anytype) u8 { return walk.forward(.{x.next}); }
+        \\export fn main() u8 {
+        \\    const Node = struct { next: ?*const @This() };
+        \\    const a: Node = @import("list.zon");
+        \\    return start(a);
+        \\}
+        },
+        .{ .path = "walk.zig", .bytes =
+        \\fn visit(x: anytype) u8 {
+        \\    switch (@typeInfo(@TypeOf(x))) {
+        \\        .@"struct" => return 1 + visit(x.next),
+        \\        .optional => if (x) |p| return visit(p) else return 0,
+        \\        .pointer => return visit(x.*),
+        \\        else => return 100,
+        \\    }
+        \\}
+        \\pub fn forward(args: anytype) u8 { return visit(args[0]); }
+        },
+        .{ .path = "list.zon", .bytes = ".{ .next = .{ .next = null } }" },
+    };
+    try tests.checkFiles(&s, &files, "main", 1);
+    files[2].bytes = ".{ .next = null }";
+    try tests.checkFiles(&s, &files, "main", 0);
+}
+
 test "tuple expansion keeps a generic record's optional self link" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
