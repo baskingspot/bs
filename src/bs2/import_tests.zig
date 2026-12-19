@@ -1729,6 +1729,34 @@ test "test discovery follows selected callers and replays nested calls in namesp
     }
 }
 
+test "test filters defer export attributes and sections until their file is reached" {
+    const root =
+        \\const tls = @import("tls.zig");
+        \\test "skip" {}
+        \\test "reach" { _ = tls; }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for ([_][:0]const u8{
+        "export var _tls_start: ?*anyopaque linksection(\".tls\") = null;",
+        "export var index: u32 linksection(\".custom\") = 0;",
+    }) |source| {
+        _ = try s.requestTests("root.zig", &.{"skip"});
+        try testing.expectEqualStrings("tls.zig", (try s.supply(root)).?);
+        try testing.expect(try s.supply(source) == null);
+        try s.generate();
+        gpa.free(try s.finish());
+
+        _ = try s.requestTests("root.zig", &.{"reach"});
+        try testing.expectEqualStrings("tls.zig", (try s.supply(root)).?);
+        try testing.expectError(error.UnsupportedDeclaration, s.supply(source));
+        const d = s.diagnostic orelse return error.ExpectedDiagnostic;
+        try testing.expectEqualStrings("tls.zig", d.file);
+        try testing.expectEqual(8, d.location.column);
+        try testing.expectEqual(error.UnsupportedDeclaration, d.reason.declaration_failure);
+    }
+}
+
 test "a rejected selection keeps parsed files but rechecks bytes and module edges" {
     const root =
         \\const api = @import("api");

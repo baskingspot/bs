@@ -211,8 +211,6 @@ pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *
         // Most fieldless declarations are namespaces. Wait for a type use.
         if (zir.getStructDecl(container).field_names.len != 0) try structures.append(arena, i);
     }
-    // Section names can refer to constants declared after the export.
-    for (p.decls.values()) |decl| if (decl.linkage == .@"export" and decl.linksection_body != null) try p.checkDecl(decl);
     // A field can name an enum declared later in the file.
     for (structures.items) |i| {
         const decl = zir.getDeclaration(i);
@@ -285,11 +283,9 @@ fn indexDecl(p: *Program, arena: Allocator, name: []const u8, decl: Decl) !?Inst
     const slot = try p.decls.getOrPut(arena, name);
     if (slot.found_existing) return error.DuplicateName;
     slot.value_ptr.* = decl;
-    p.checkAttributes(decl) catch |err| {
-        if (decl.linkage == .@"export") return err;
-        return null;
-    };
     if (decl.kind == .@"var") return null;
+    // Test discovery validates exports only when it reaches their namespace.
+    if (decl.linkage != .@"export") p.checkAttributes(decl) catch return null;
     const body = decl.value_body orelse return null;
     const value = (p.result(body) catch return null).toIndex() orelse return null;
     // AstGen anchors functions at their prototypes. Compare the entire

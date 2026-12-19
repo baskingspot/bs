@@ -177,6 +177,7 @@ const Snapshot = struct {
         // old backing arrays instead of keeping every capacity in an arena.
         gpa: Allocator,
         scratch: Allocator,
+        failure: *?Diagnostic,
         selection: ?TestSelection,
         main: ?Program.Main = null,
         work: std.array_hash_map.String(Work) = .empty,
@@ -226,6 +227,17 @@ const Snapshot = struct {
             if (q.selection != null) try q.work.ensureUnusedCapacity(q.gpa, file.export_count);
             for (file.program.decls.values(), 0..) |decl, index| {
                 if (decl.linkage != .@"export") continue;
+                file.program.checkDecl(decl) catch |err| {
+                    const span = file.program.tree.nodeToSpan(decl.src_node);
+                    q.failure.* = .{
+                        .file = try q.gpa.dupe(u8, file.path),
+                        .location = file.program.lines.location(span.main).?,
+                        .span = .{ .start = span.start, .main = span.main, .end = span.end },
+                        .file_only = false,
+                        .reason = .{ .declaration_failure = err },
+                    };
+                    return err;
+                };
                 try q.addExport(s, file.declaration(index));
             }
         }
@@ -375,10 +387,10 @@ const Snapshot = struct {
         }
     };
 
-    fn roots(s: *Snapshot, selection: ?TestSelection) !Queue {
+    fn roots(s: *Snapshot, selection: ?TestSelection, failure: *?Diagnostic) !Queue {
         const scratch = s.pending.allocator();
         s.files.selections = .{ .arena = scratch };
-        var queue: Queue = .{ .gpa = s.arena.child_allocator, .scratch = scratch, .selection = selection };
+        var queue: Queue = .{ .gpa = s.arena.child_allocator, .scratch = scratch, .selection = selection, .failure = failure };
         errdefer queue.work.deinit(queue.gpa);
         try queue.reach(s, 0, .main_struct_inst, null);
         if (selection == null) {
@@ -1767,7 +1779,7 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
         // exports before observing lazy files, then resume analysis from
         // those roots only if an observation changes.
         if (files.observed < previous.observed) {
-            if (d.queue == null) d.queue = try d.snapshot.roots(null);
+            if (d.queue == null) d.queue = try d.snapshot.roots(null, &s.diagnostic);
             const path = previous.by_path.keys()[files.observed];
             try files.enqueue(arena, path);
             return path;
@@ -1777,7 +1789,7 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
         s.state = .relink;
         return null;
     }
-    if (d.queue == null) d.queue = try d.snapshot.roots(d.selection);
+    if (d.queue == null) d.queue = try d.snapshot.roots(d.selection, &s.diagnostic);
     var scratch = std.heap.ArenaAllocator.init(s.gpa);
     defer scratch.deinit();
     while (try d.snapshot.prepare(s, &d.queue.?, &scratch, emission)) |needed| {
