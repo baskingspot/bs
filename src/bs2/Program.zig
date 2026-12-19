@@ -4116,24 +4116,52 @@ pub const AggregatePeer = union(enum) {
             if (vector) merged.vector.elem = (try lanes.result()).?;
             return merged;
         }
-        for (operands[1..]) |other| merged = try merged.combine(other, scratch);
-        return merged;
-    }
-
-    fn combine(a: AggregatePeer, b: AggregatePeer, scratch: Allocator) !AggregatePeer {
-        if (a == .record or b == .record) {
-            if (a != .record or b != .record or !a.record.sameType(b.record)) return error.TypeMismatch;
-            return a;
+        if (merged == .record) {
+            for (operands[1..]) |other| if (other != .record or !merged.record.sameType(other.record)) return error.TypeMismatch;
+            return merged;
         }
-        if (a == .tuple_len or b == .tuple_len) return error.UnsupportedExpression;
-        if (TupleField.same(a.tuple, b.tuple)) return a;
-        if (a.tuple.len != b.tuple.len) return error.TypeMismatch;
-        const fields = try scratch.dupe(TupleField, a.tuple);
-        for (fields, b.tuple) |*field, other| {
-            if (!std.meta.eql(field.ty, other.ty)) return error.UnsupportedSignature;
-            if (!field.sameDefault(other)) field.fixed = null;
+        var same = true;
+        for (operands) |other| {
+            if (other == .record) return error.TypeMismatch;
+            if (other == .tuple_len) return error.UnsupportedExpression;
+            if (other.tuple.len != merged.tuple.len) return error.TypeMismatch;
+            same = same and TupleField.same(merged.tuple, other.tuple);
+        }
+        if (same) return merged;
+        const fields = try scratch.dupe(TupleField, merged.tuple);
+        for (fields, 0..) |*field, i| {
+            for (operands[1..]) |other| {
+                if (!std.meta.eql(field.ty, other.tuple[i].ty)) {
+                    field.* = try integerField(operands, i);
+                    break;
+                }
+                if (!field.sameDefault(other.tuple[i])) field.fixed = null;
+            }
         }
         return .{ .tuple = fields };
+    }
+
+    fn integerField(operands: []const AggregatePeer, index: usize) !TupleField {
+        var peers: ScalarPeers = .empty;
+        var resolved = operands[0].tuple[index];
+        var common: ?Int.Literal = null;
+        for (operands, 0..) |operand, i| {
+            const field = operand.tuple[index];
+            const int = if (field.ty.is(.comptime_int_type)) null else field.ty.integer() catch return error.TypeMismatch;
+            if (int) |ty| if (peers.widest == null or ty.bits() > peers.widest.?.bits()) {
+                resolved.ty = field.ty;
+            };
+            try peers.add(if (int) |ty| .{ .integer = ty } else null, field.fixed != null);
+            // Compare mathematical values, not differently sized sign extensions.
+            const value = if (field.fixed) |fixed| if (int != null and int.?.signedness() == .signed)
+                storageWidth(int.?).signedValue(@intCast(fixed.bits))
+            else
+                fixed.bits else null;
+            if (i == 0) common = value else if (common != value) common = null;
+        }
+        const dest = (try peers.result()).?.integer;
+        resolved.fixed = if (common != null and dest.fits(common.?)) .{ .bits = common.? & storageWidth(dest).mask() } else null;
+        return resolved;
     }
 };
 

@@ -3181,7 +3181,7 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
     if (local == .tuple or local == .anonymous) {
         const values = try s.arena.dupe(Local, if (local == .tuple) local.tuple.values else local.anonymous.values);
         for (values) |*field| {
-            if (field.* == .wide_int or field.* == .spill or field.* == .comptime_address) continue;
+            if (field.* == .wide_int or field.* == .spill or field.* == .comptime_address or field.* == .type_info) continue;
             if (literalNumber(field.*) != null or field.* == .float_literal or field.* == .extended_float or field.* == .type_value or field.* == .void_value) continue;
             const ty, const id = outer.localWord(field.*) catch return error.RuntimeArgument;
             field.* = .typed(ty, try s.captureWord(outer.values.items[id]));
@@ -43624,7 +43624,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
         switch (element.*) {
             .undefined_value, .undef => {},
             .union_value => |v| element.* = try v.snapshot(s),
-            .union_slot, .captured_error => {},
+            .union_slot, .captured_error, .type_info => {},
             .literal_view => |view| if (!view.pointer) return error.UnsupportedExpression,
             .packed_words => if (multiwordType(element.*) == null) return error.UnsupportedExpression,
             .pointer => |ptr| if (ptr.record_writer != null) return error.UnsupportedExpression,
@@ -54493,30 +54493,34 @@ fn boundPeer(s: *Sema, ref: Inst.Ref) !Program.AggregatePeer {
 }
 
 const AggregateJoin = struct {
-    shape: @FieldType(Program.ArrayType, "ty"),
-    vector: bool,
-    sentinel: ?u64 = null,
+    peer: Program.AggregatePeer,
 
     fn resolve(s: *Sema, peers: []const Program.AggregatePeer) !AggregateJoin {
-        return switch (try Program.AggregatePeer.resolve(peers, s.evaluation.scratch)) {
-            .array => |a| .{ .shape = a.ty, .vector = false, .sentinel = a.sentinel },
-            .vector => |v| .{ .shape = v, .vector = true },
+        const peer = try Program.AggregatePeer.resolve(peers, s.evaluation.scratch);
+        return switch (peer) {
+            .array, .vector, .tuple => .{ .peer = peer },
             else => error.UnsupportedExpression,
         };
     }
 
     fn optionalArm(j: AggregateJoin, s: *Sema, value: Local) ![2]ir.Ref {
-        if (optionalVector(value)) |v| if (!std.meta.eql(v, (try vectorTypeValue(j.shape.len, j.shape.elem)).vector)) return error.TypeMismatch;
+        const shape = j.peer.vector;
+        if (optionalVector(value)) |v| if (!std.meta.eql(v, (try vectorTypeValue(shape.len, shape.elem)).vector)) return error.TypeMismatch;
         const payload = if (value == .optional_wide) value.optional_wide.payload else &value;
-        const ptr = if (payload) |v| try j.arm(s, v.*) else (try s.arrayStorage(.{ .scalar = j.shape.elem }, j.shape.len, null)).ptr;
+        const ptr = if (payload) |v| try j.arm(s, v.*) else (try s.arrayStorage(.{ .scalar = shape.elem }, shape.len, null)).ptr;
         return .{ ptr, try s.widePresence(value) };
     }
 
     fn arm(j: AggregateJoin, s: *Sema, value: Local) !ir.Ref {
-        const elem = j.shape.elem;
+        if (j.peer == .tuple) {
+            const tuple = try s.coerceTuple(j.peer.tuple, value);
+            return (try s.storeFields(j.peer.tuple, tuple.tuple.values, .tuple)).ptr;
+        }
         // A load already snapshots a mutable array in its own arm.
-        if (value.arrayValue() and !j.vector) return value.sequence.ptr;
-        const seq = try s.arrayStorage(.{ .scalar = elem }, j.shape.len, j.sentinel);
+        if (value.arrayValue() and j.peer == .array) return value.sequence.ptr;
+        const shape = if (j.peer == .vector) j.peer.vector else j.peer.array.ty;
+        const elem = shape.elem;
+        const seq = try s.arrayStorage(.{ .scalar = elem }, shape.len, if (j.peer == .array) j.peer.array.sentinel else null);
         if (value == .tuple) {
             if (!TupleField.arrayLike(value.tuple.fields orelse return error.UnsupportedSignature)) return error.TypeMismatch;
             for (value.tuple.values, 0..) |item, index| {
@@ -54528,14 +54532,21 @@ const AggregateJoin = struct {
     }
 
     fn finish(j: AggregateJoin, s: *Sema, ptr: ir.Ref) !Local {
-        if (j.vector) return s.loadLanes(ptr, j.shape.elem, j.shape.len, false);
+        if (j.peer == .tuple) {
+            const fields = j.peer.tuple;
+            const shape = try s.fieldLayout(fields, .tuple);
+            const slots: TupleStorage = .{ .ptr = ptr, .layout = shape.layout, .offsets = shape.offsets, .fields = fields, .initial = &.{}, .local_slices = &.{} };
+            return slots.snapshot(s);
+        }
+        if (j.peer == .vector) return s.loadLanes(ptr, j.peer.vector.elem, j.peer.vector.len, false);
+        const array = j.peer.array;
         // No arm's length definition dominates the join.
         return .{ .sequence = .{
             .ptr = ptr,
-            .elem = .{ .scalar = j.shape.elem },
-            .len = try s.coerce(.{ .literal = j.shape.len }, usize_type),
+            .elem = .{ .scalar = array.ty.elem },
+            .len = try s.coerce(.{ .literal = array.ty.len }, usize_type),
             .array = true,
-            .sentinel = j.sentinel,
+            .sentinel = array.sentinel,
             .local_storage = true,
         } };
     }
@@ -55628,7 +55639,7 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         try second.beginElse(s, split);
         const b = try j.optionalArm(s, try s.conditionalOperand(else_ref, depth + 1, null, null));
         const pair = try s.mergePair(split, yes, try s.endArm(b[0]), a, b);
-        return s.runtimeOptionalVector((try vectorTypeValue(j.shape.len, j.shape.elem)).vector, pair[0], pair[1]);
+        return s.runtimeOptionalVector((try vectorTypeValue(j.peer.vector.len, j.peer.vector.elem)).vector, pair[0], pair[1]);
     }
     if (arm_value.arrayValue() or arm_value.hasLanes() or arm_value == .tuple) {
         const j = try AggregateJoin.resolve(s, &.{ (try s.aggregatePeer(arm_value)).?, try s.boundPeer(s.armOperand(else_ref)) });

@@ -4778,6 +4778,34 @@ test "array joins check both lengths but execute only the selected initializer" 
     , "start"));
 }
 
+test "tuple peers resolve each field and select both runtime arms" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(t: bool) u32 {
+        \\    const a = .{ 1, 2, 7 };
+        \\    const b = .{ @as(u32, 3), @as(i16, -4), @as(u8, 7) };
+        \\    const T = @TypeOf(a, b);
+        \\    const first = @typeInfo(T);
+        \\    const second = @typeInfo(@TypeOf(b, a));
+        \\    inline for (.{first, second}) |info| {
+        \\        const fields = info.@"struct".field_types;
+        \\        if (fields[0] != u32 or fields[1] != i16 or fields[2] != u8) return 1;
+        \\        if (!info.@"struct".field_attrs[2].@"comptime") return 4;
+        \\    }
+        \\    if (T != @TypeOf(b, a) or @sizeOf(T) != 8) return 2;
+        \\    const x = if (t) a else b;
+        \\    const y = if (t) b else a;
+        \\    if (x[1] != (if (t) @as(i16, 2) else -4)) return 3;
+        \\    return x[0] * 10 + y[0] + x[2];
+        \\}
+        \\export fn start() u32 { return choose(true) * 100 + choose(false); }
+    , "start", 2038);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn start() u8 { return @sizeOf(@TypeOf(.{true}, .{@as(u8, 1)})); }
+    , "start"));
+}
+
 test "later array and vector peers select the shape without evaluating tuple arms" {
     var s: Session = .init(gpa);
     defer s.deinit();
