@@ -1033,6 +1033,7 @@ const Local = union(enum) {
     wide_vector: Program.WideVector,
     pair_array: Program.PairLanes,
     pair_array_type: Program.Vector,
+    record_array_type: RecordArrayType,
     vector_storage: Sequence,
     // Target bits in a comptime vector are not interpreter addresses.
     target_address: ir.Ref,
@@ -33778,6 +33779,7 @@ fn queryOperand(s: *Sema, arg: Inst.Ref) !Local {
         const ptr = p.data(i).un_node.operand;
         const owner = if (s.locals.contains(ptr)) s else s.outer orelse s;
         if (owner.file == s.file) if (owner.locals.get(ptr)) |local| {
+            if (owner == s and local.arrayValue() and local.sequence.elem == .record) return local;
             if (try owner.aggregateLoadType(local)) |ty| return .{ .undef = ty };
         };
     };
@@ -33812,6 +33814,17 @@ fn queryOperand(s: *Sema, arg: Inst.Ref) !Local {
     };
     return s.bindingValue(arg, 0);
 }
+
+const RecordArrayType = struct {
+    elem: *const Program.Record,
+    len: u32,
+
+    fn check(ty: RecordArrayType, s: *Sema, value: Local) !void {
+        if (!value.arrayValue() or value.sequence.elem != .record or
+            !ty.elem.sameType(value.sequence.elem.record) or try value.sequence.fixedLen(s) != ty.len)
+            return error.TypeMismatch;
+    }
+};
 
 fn aggregatePeer(s: *Sema, local: Local) !?Program.AggregatePeer {
     if (local == .empty_vector) return .{ .vector = .{ .len = 0, .elem = try local.empty_vector.lane.child().scalar() } };
@@ -34329,6 +34342,12 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             if (peer.optional) return .{ .optional_pointer_type = (try s.infoPayload(.{ .type_value = ty })).pointer_info };
             return .{ .type_value = ty };
         }
+        if (index == 0 and local.arrayValue() and local.sequence.elem == .record) {
+            const ty: RecordArrayType = .{ .elem = local.sequence.elem.record, .len = try local.sequence.fixedLen(s) };
+            for (args[1..]) |other| try ty.check(s, try s.queryOperand(other));
+            try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
+            return .{ .record_array_type = ty };
+        }
         if (index == 0 and local.arrayValue() and local.sequence.elem == .address) {
             const len = try local.sequence.fixedLen(s);
             var elem = local.sequence.elem.address;
@@ -34784,9 +34803,8 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
     const ty = try s.typeBinding(arg);
     return switch (ty) {
         .function_pointer_type => |ptr| if (ptr == .callback) .{ .inline_callback_type = ptr.callback } else error.UnsupportedSignature,
-        // Keep the caller's generated tag identity or error set and payload
-        // in the expanded body. These bindings borrow the analysis arena.
-        .record_pointer_type, .union_type, .error_union_type, .error_set => blk: {
+        // These types borrow the caller's analysis arena.
+        .record_pointer_type, .union_type, .error_union_type, .error_set, .record_array_type => blk: {
             const local = try s.arena.create(Local);
             local.* = ty;
             saved.* = local;
@@ -36047,6 +36065,16 @@ fn pairArrayLiteral(s: *Sema, literal: aggregate.ArrayInit, depth: u32, ordinary
         lane.hi = try s.runtimeValue(lane.hi);
     };
     return .{ .lane = elem, .lanes = lanes };
+}
+
+fn recordArrayArgument(s: *Sema, value: Local) !*const Local {
+    // ArrayInfo only describes scalar elements. Keep the nominal element
+    // type in the expanded call and snapshot mutable storage.
+    const seq = value.sequence;
+    if (seq.elem.record.hasBorrow(.any)) return error.UnsupportedBody;
+    const local = try s.arena.create(Local);
+    local.* = if (seq.writer == .none) value else try s.arrayCopy(seq);
+    return local;
 }
 
 fn inferArgument(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, depth: u32) anyerror!Local {
@@ -38561,12 +38589,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 if (value == .sequence) {
                     const seq = value.sequence;
                     if (value.arrayValue() and seq.elem == .record) {
-                        // ArrayInfo only describes scalar elements. Keep the nominal
-                        // element type in the expanded call and snapshot mutable storage.
-                        if (seq.elem.record.hasBorrow(.any)) return error.UnsupportedBody;
-                        const local = try s.arena.create(Local);
-                        local.* = if (seq.writer == .none) value else try s.arrayCopy(seq);
-                        named.inline_locals[index] = local;
+                        named.inline_locals[index] = try s.recordArrayArgument(value);
                         break :blk .inline_local;
                     }
                     op.inferred = .{ .sequence = seq };
@@ -38663,6 +38686,13 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             if (param.ty == .parameter and instance[param.ty.parameter] == .inline_local) {
                 const binding = named.inline_locals[param.ty.parameter].*;
                 if (param.is_comptime or param.optional or op.value != null) return error.UnsupportedSignature;
+                if (binding == .record_array_type) {
+                    const value = try s.inferArgument(i, arg, depth + 1);
+                    try binding.record_array_type.check(s, value);
+                    instance[index] = .inline_local;
+                    named.inline_locals[index] = try s.recordArrayArgument(value);
+                    continue;
+                }
                 const ty = try s.arena.create(Program.Result);
                 ty.* = switch (binding) {
                     .error_set => |set| .{ .bare_error = closedSet(set) },
@@ -40942,7 +40972,7 @@ fn typeInfoField(s: *Sema, field: Inst.Field) !?Local {
 
 fn infoPayload(s: *Sema, binding: Local) !Local {
     if (binding == .inferred_set) return .{ .error_set_info = try Program.ErrorSet.inferredNames(&binding.inferred_set.file.program, binding.inferred_set.func, s.arena) };
-    if (binding == .pair_array_type) return binding;
+    if (binding == .pair_array_type or binding == .record_array_type) return binding;
     if (binding == .type_value and binding.type_value.is(.void_type)) return .void_value;
     if (binding == .union_type) return .{ .union_info = binding.union_type.info() };
     if (binding == .function_type) return .{ .function_info = binding.function_type };
@@ -41231,7 +41261,7 @@ fn infoOwner(s: *Sema, ref: Inst.Ref) !?Local {
     if (p.tag(ptr) != .ref) return null;
     const value = try s.findLocal(p.data(ptr).un_tok.operand) orelse return null;
     return switch (value) {
-        .numeric_info, .vector_info, .array_info, .record_array_info, .pair_array_type, .pointer_info, .function_pointer_type, .record_pointer_type, .optional_info, .struct_info, .enum_info, .opaque_info, .union_info, .error_set_info, .error_union_info, .function_info => value,
+        .numeric_info, .vector_info, .array_info, .record_array_info, .pair_array_type, .record_array_type, .pointer_info, .function_pointer_type, .record_pointer_type, .optional_info, .struct_info, .enum_info, .opaque_info, .union_info, .error_set_info, .error_union_info, .function_info => value,
         else => null,
     };
 }
@@ -41539,6 +41569,13 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             if (std.mem.eql(u8, name, "sentinel_ptr")) return .{ .sentinel_ptr = false };
             if (!std.mem.eql(u8, name, "child")) return error.UnsupportedExpression;
             return .{ .nominal_type = .{ .file = s.files.by_path.get(a.file).?, .index = a.inst } };
+        }
+        if (info == .record_array_type) {
+            const a = info.record_array_type;
+            if (std.mem.eql(u8, name, "len")) return .{ .integer = .{ .literal = a.len } };
+            if (std.mem.eql(u8, name, "sentinel_ptr")) return .{ .sentinel_ptr = false };
+            if (!std.mem.eql(u8, name, "child")) return error.UnsupportedExpression;
+            return .{ .struct_type = .{ .record = .{ .file = s.files.by_path.get(a.elem.file).?, .ty = a.elem } } };
         }
         if (info == .pair_array_type) {
             if (std.mem.eql(u8, name, "child")) return .{ .type_value = info.pair_array_type.lane.child() };
@@ -43488,7 +43525,7 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
 
 fn typeId(local: Local) !std.lang.TypeId {
     const ty = switch (local) {
-        .pair_array_type => return .array,
+        .pair_array_type, .record_array_type => return .array,
         .function_type => return .@"fn",
         .pointer_info, .reflected_pointer, .function_pointer_type, .record_pointer_type => return .pointer,
         .error_set, .inferred_set => return .error_set,

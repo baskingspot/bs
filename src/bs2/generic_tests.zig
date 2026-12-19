@@ -1027,6 +1027,34 @@ test "static factory aliases validate captures again after edits" {
     }
 }
 
+test "record array peers require equal lengths and nominal element identity" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\inline fn pair(a: anytype, b: anytype) u8 {
+        \\    const T = @TypeOf(a, b);
+        \\    return inner(T, a, b);
+        \\}
+        \\fn inner(comptime T: type, a: T, b: T) u8 {
+        \\    if (@typeInfo(T).array.child != @TypeOf(a[0])) return 0;
+        \\    return a[0].n * 10 + b[0].n + @typeInfo(T).array.len;
+        \\}
+        \\export fn start() u8 {
+        \\    const A = struct { n: u8 };
+    ;
+    const call = "return pair([1]A{.{ .n = 4 }}, ";
+    try tests.checkSource(&s, prefix ++ call ++ "[1]A{.{ .n = 1 }}); }", "start", 42);
+    try tests.checkSource(&s, prefix ++
+        \\    var a = [1]A{.{ .n = 42 }};
+        \\    _ = &a;
+        \\    const T = @TypeOf(a, a);
+        \\    return @typeInfo(T).array.len;
+        \\}
+    , "start", 1);
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "const B = struct { n: u8 };" ++ call ++ "[1]B{.{ .n = 1 }}); }", "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ call ++ "[2]A{.{ .n = 1 }, .{ .n = 3 }}); }", "start"));
+}
+
 test "reflected record array fields pass by value to generic functions" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
