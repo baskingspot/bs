@@ -9,6 +9,22 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "anonymous error payload preserves wide fields through catch" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(ok: bool) anyerror!struct { x: i96 } {
+        \\    if (!ok) return error.Bad;
+        \\    return .{ .x = 18446744073709551657 };
+        \\}
+        \\fn read(ok: bool) u8 {
+        \\    const a = get(ok) catch return 1;
+        \\    return @intCast(a.x - 18446744073709551616);
+        \\}
+        \\export fn start() u8 { return read(true) + read(false); }
+    , "start", 42);
+}
+
 test "inline error set merges preserve both sides of a fallible result" {
     var s = Session.init(gpa);
     defer s.deinit();

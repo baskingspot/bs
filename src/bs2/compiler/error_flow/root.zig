@@ -417,7 +417,10 @@ fn checkedResult(zir: Zir, body: []const Inst.Index, ref: Inst.Ref, set: Inst.Re
             };
             if (prefix.len != 0) return error.UnsupportedSignature;
         },
-        .extended => if (body.len != 1 or (ty.data.extended.opcode != .this and ty.data.extended.opcode != .tuple_decl and ty.data.extended.opcode != .closure_get)) return error.UnsupportedSignature,
+        .extended => if (body.len != 1 or switch (ty.data.extended.opcode) {
+            .this, .tuple_decl, .struct_decl, .closure_get => false,
+            else => true,
+        }) return error.UnsupportedSignature,
         .array_type => return .{ .error_set = set, .payload = ref, .array_body = body, .optional = false },
         .ptr_type => if (body.len != 1) {
             // Program validates the entire dimension expression with generic.fixedArray.

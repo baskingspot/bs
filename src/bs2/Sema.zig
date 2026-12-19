@@ -10528,6 +10528,14 @@ fn undefinedValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
         };
     }
     const p = &s.file.program;
+    if (Program.comparisonOp(p.tag(i)) != null) {
+        const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+        if (bin.lhs == .undef or bin.rhs == .undef) {
+            const peer = if (bin.lhs == .undef) bin.rhs else bin.lhs;
+            if (literalNumber(try s.infer(peer, depth + 1, null)) == null) return error.Uninitialized;
+            return .{ .undef = .{ .ref = .bool_type } };
+        }
+    }
     if (p.tag(i) == .float_from_int or p.tag(i) == .float_cast or p.tag(i) == .int_cast) {
         const cast = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
         const source = try s.undefinedType(cast.rhs, depth + 1) orelse return null;

@@ -7621,6 +7621,10 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if (ty.payload.toIndex()) |i| if (p.tag(i) == .extended and p.data(i).extended.opcode == .tuple_decl) {
             break :blk .{ .error_record = .{ .payload = try p.tupleLayout(i, null, decl.src_node), .errors = set } };
         };
+        if (ty.payload.toIndex()) |i| if (p.tag(i) == .extended and p.data(i).extended.opcode == .struct_decl) {
+            const record = try p.namedRecord("", i) orelse return error.UnsupportedSignature;
+            break :blk .{ .error_record = .{ .payload = record, .errors = set } };
+        };
         if (ty.nested_payload) |inner| {
             const record = try p.resultRecord(inner, resolver, context) orelse return error.UnsupportedSignature;
             break :blk .{ .error_record = .{ .payload = record, .errors = set, .wrapper = .optional_union } };

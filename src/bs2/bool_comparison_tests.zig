@@ -5,6 +5,21 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comparing undefined with a comptime integer yields an undefined bool" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var a = undefined == 23;
+        \\    var b = 17 < undefined;
+        \\    a = true;
+        \\    b = false;
+        \\    return if (a and !b) 42 else 0;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.Uninitialized, s.begin("export fn start() u8 { const x = undefined == 1; return if (x) 1 else 2; }", "start"));
+}
+
 test "short circuit chains reach panic only after both operands" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
