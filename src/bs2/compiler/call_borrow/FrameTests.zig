@@ -83,6 +83,41 @@ test "scalar transfers need no retained storage and differ from an unknown call"
     try testing.expect(!actual[3].closed());
 }
 
+test "a repeated field transfer sees a new pointer in the same receiver" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // *record.out = record.value
+    const leaf = try analyze(a, &.{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 0 } } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 0, .offset = 8 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 0, .value = 2 } } },
+        .{ .width = .qword, .kind = .{ .constant = 0 } },
+    }, &.{}, 4);
+    for ([_]bool{ false, true }) |save_local| {
+        const f: ir.Function = .{
+            .values = &.{
+                .{ .width = .qword, .kind = .{ .parameter = 0 } },
+                .{ .width = .qword, .kind = .{ .alloc = .{ .size = 16, .alignment = 8 } } },
+                .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 0, .value = 0 } } },
+                .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 8, .value = 0 } } },
+                .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
+                .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 8, .value = if (save_local) 1 else 0 } } },
+                .{ .width = .qword, .kind = .{ .call = .{ .start = 1, .len = 1 } } },
+            },
+            .arguments = &.{ 1, 1 },
+            .blocks = &.{.{ .end = 7, .exit = .{ .ret = 6 } }},
+            .result = .qword,
+        };
+        try f.validate();
+        const bindings: []const struct { call_ref: ?ir.Ref } = &.{ .{ .call_ref = 4 }, .{ .call_ref = 6 } };
+        const body = try Frame.analyze(a, a, f, bindings, &.{}) orelse return error.MissingFrame;
+        const actual = try Frame.solve(a, testing.allocator, &.{ .init(leaf, &.{}), .init(body, &.{ &.{0}, &.{0} }) });
+        try testing.expectEqual(!save_local, actual[1].closed());
+    }
+}
+
 test "frame privacy ignores a trapping store but includes a store before repeat" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

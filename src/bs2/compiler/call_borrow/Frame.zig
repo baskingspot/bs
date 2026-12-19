@@ -528,6 +528,8 @@ const Scan = struct {
     const max_effects = 512;
     const Slot = std.math.IntFittingRange(0, 2 * max_effects - 1);
     effect_slots: [2 * max_effects]u16 = @splat(0),
+    applied: [64]Applied = undefined,
+    applied_mask: u64 = 0,
     current: Step = undefined,
     scratch: Allocator,
     arena: Allocator,
@@ -544,6 +546,28 @@ const Scan = struct {
     intermediate: Set = .empty,
     children: Set = .empty,
     copied: std.ArrayList(struct { offset: Offset, from: Address }) = .empty,
+
+    // Methods on the same receiver often repeat the same field transfers.
+    // With one actual address and no other argument or result involved,
+    // only a change to local memory or loans can change the substitution.
+    // Summary flags and exposed effects only grow, so replay adds nothing.
+    const Applied = struct { receiver: Address, effect: Effect, guarded: bool, expanded: bool, requires: ?Guard };
+
+    fn repeated(s: *Scan, c: Call, args: []const Ref, e: Effect) bool {
+        if (e.from.base != e.to.base or e.from.base >= args.len) return false;
+        // Only two indirect paths can produce a large cross product.
+        if (e.from.via == .direct or e.to.via == .direct) return false;
+        const actual = s.values[args[e.from.base]].items;
+        if (actual.len != 1) return false;
+        const hash = @backingInt(e.from.via) *% 0x9e3779b1 +% @backingInt(e.to.via) *% 0x85ebca77;
+        const index: u6 = @intCast(hash >> 26);
+        const bit = @as(u64, 1) << index;
+        const key: Applied = .{ .receiver = actual[0], .effect = e, .guarded = c.guarded, .expanded = c.expanded, .requires = c.requires };
+        if (s.applied_mask & bit != 0 and std.meta.eql(s.applied[index], key)) return true;
+        s.applied_mask |= bit;
+        s.applied[index] = key;
+        return false;
+    }
 
     fn add(s: *Scan, dst: Ref, p: Address) !void {
         if (try insert(s.scratch, &s.values[dst], p.checked(s.guarded))) s.progress = true;
@@ -689,6 +713,7 @@ const Scan = struct {
     fn store(s: *Scan, to: Address, from: Address) !void {
         if (to.base >= local) {
             if (try write(s.scratch, &s.memory[to.allocation()], to.offset, from.checked(s.guarded), s.current.variant)) {
+                s.applied_mask = 0;
                 s.progress = true;
             }
         } else if (from.base < local) {
@@ -785,6 +810,7 @@ const Scan = struct {
                         if (c.guarded) for (args) |arg| for (s.values[arg].items) |p| {
                             if (p.base < local or s.lent[p.allocation()]) continue;
                             s.lent[p.allocation()] = true;
+                            s.applied_mask = 0;
                             s.progress = true;
                         };
                         const targets = node.targets[step.src];
@@ -811,6 +837,7 @@ const Scan = struct {
                                 if (c.known) |fact| if (e.requires) |g| {
                                     if (g.slot == fact.slot and g.offset == fact.offset and g.value != fact.value) continue;
                                 };
+                                if (s.repeated(c, args, e)) continue;
                                 try s.resolve(&s.inputs, e.from, args);
                                 if (s.inputs.items.len == 0) continue;
                                 try s.resolve(&s.outputs, e.to, args);
