@@ -13958,8 +13958,9 @@ fn reifyUnion(s: *Sema, i: Inst.Index) !Local {
         const owners = try s.arena.alloc(?names.Container, a.len());
         for (a.slots.types, refs, owners) |slot, *ref, *owner| {
             const item = slot orelse return error.Uninitialized;
-            ref.* = item.ref;
-            owner.* = item.scope;
+            if (item != .operand) return error.UnsupportedUnionType;
+            ref.* = item.operand.ref;
+            owner.* = item.operand.scope;
         }
         scopes = owners;
         break :blk refs;
@@ -16674,7 +16675,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
             .scalar => |ptr| .{ .scalar_ptr = ptr },
             .lane => |ptr| .{ .lane_ptr = ptr },
             .union_slot => |slot| slot.parent(s),
-            .record, .tuple_slice, .vector, .address, .type_id => error.TypeMismatch,
+            .record, .tuple_slice, .tuple_field, .vector, .address, .type_id => error.TypeMismatch,
         },
         .deref => blk: {
             const operand = p.data(i).un_node.operand;
@@ -21410,6 +21411,11 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
         break :blk try s.newCursor(.{ .scalar = .{ .integer = try child.integer() } }, ptr.passing, false);
     } else blk: {
         const local = try s.typeBinding(target);
+        if (local == .factory and store.rhs == .undef) {
+            const record = try s.factoryLayout(local.factory);
+            try s.bindMutableAggregate(store.lhs, .{ .record = .{ .ty = record, .ptr = try s.stackSpace(record.layout) } });
+            return null;
+        }
         if (local == .error_set) {
             try s.bindErrorLocal(.{ .ty = .{ .bare_error = closedSet(local.error_set) } }, store, null);
             return null;
@@ -22080,6 +22086,7 @@ const ElementAddress = union(enum) {
     lane: @FieldType(Local, "lane_ptr"),
     slice: Descriptor,
     tuple_slice: struct { storage: TupleStorage, index: usize },
+    tuple_field: struct { ptr: ir.Ref, field: *const Program.Record.Field },
     type_id: ir.Ref,
     record: struct { ptr: ir.Ref, ty: *const Program.Record },
 };
@@ -22119,6 +22126,13 @@ fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !Elem
         const index = try s.coerce(try s.expression(target.rhs, depth + 1, usize_type), usize_type);
         try s.checkBound(index, .lt, try s.coerce(.{ .literal = len }, usize_type));
         return .{ .integer = .{ .ty = byte, .ptr = try s.indexPtr(addr.ptr, index, 1), .writable = true, .is_volatile = true, .local_storage = peer.local_storage } };
+    }
+    if (base == .record and base.record.ty.kind == .tuple and use == .store) {
+        if (!base.record.writable(target.lhs)) return error.TypeMismatch;
+        const fields = base.record.ty.fields;
+        const field = &fields[try s.tupleIndex(target.rhs, depth, fields.len)];
+        if (field.fixed or (field.ty != .scalar and field.ty != .optional_record)) return error.UnsupportedBody;
+        return .{ .tuple_field = .{ .ptr = base.record.ptr, .field = field } };
     }
     if (base == .indirect_vector_slot and use == .borrow) return .{ .lane = try base.indirect_vector_slot.borrow(s, target.rhs, depth) };
     if (base == .literal_view) {
@@ -29370,7 +29384,10 @@ const LiteralView = struct {
 // Captures alias these slots through successive unrolled iterations. A type
 // built from the finished array snapshots the values, never the pointers.
 const InlineArray = struct {
-    const Type = struct { ref: Inst.Ref, scope: ?names.Container = null };
+    const Type = union(enum) {
+        operand: struct { ref: Inst.Ref, scope: ?names.Container = null },
+        optional_record: *const Program.Record,
+    };
     runtime_depth: u32,
     slice: bool = false,
     writable: bool = true,
@@ -32714,6 +32731,10 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             if (!slot.writable) return error.TypeMismatch;
             return s.storeTag(slot.ptr, 0, slot.ty, store.rhs, 0);
         }
+        if (addr == .tuple_field) {
+            const t = addr.tuple_field;
+            return s.storeField(t.ptr, t.field.offset, null, t.field.ty, store.rhs, 0);
+        }
         if (addr == .tuple_slice) {
             const t = addr.tuple_slice.storage;
             const index = addr.tuple_slice.index;
@@ -33049,9 +33070,10 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
         const element: ?@FieldType(Local, "comptime_element") = blk: {
             if (s.pointerLocal(store.lhs)) |local| if (local == .comptime_element) break :blk local.comptime_element;
             const target = s.elementTarget(store.lhs) orelse break :blk null;
-            const array = s.locals.get(target.lhs) orelse break :blk null;
-            if (array != .comptime_array or array.comptime_array.slots != .numbers) break :blk null;
-            break :blk .{ .array = array.comptime_array, .index = try s.tupleIndex(target.rhs, 0, array.comptime_array.len()) };
+            const value = s.locals.get(target.lhs) orelse break :blk null;
+            if (value != .comptime_array) break :blk null;
+            const array = value.comptime_array;
+            break :blk .{ .array = array, .index = try s.tupleIndex(target.rhs, 0, array.len()) };
         };
         if (element) |elem| {
             if (!elem.array.writable) return error.TypeMismatch;
@@ -33072,11 +33094,12 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
                     items[elem.index] = try number.clone(s.evaluation.scratch);
                 },
                 .types => |items| {
-                    const value = try s.typeInitializer(store.rhs) orelse return error.Uninitialized;
-                    items[elem.index] = switch (value) {
-                        .projected => |ty| if (ty.file == s.file) .{ .ref = ty.ref, .scope = ty.scope } else return error.UnsupportedUnionType,
-                        .plain => |ty| if (ty == .ref) .{ .ref = ty.ref } else return error.UnsupportedUnionType,
-                        .declaration => unreachable,
+                    if (store.rhs == .undef) return error.Uninitialized;
+                    items[elem.index] = switch (try s.infer(store.rhs, 0, null)) {
+                        .projected_type => |ty| if (ty.file == s.file) .{ .operand = .{ .ref = ty.ref, .scope = ty.scope } } else return error.UnsupportedUnionType,
+                        .type_value => |ty| if (ty == .ref) .{ .operand = .{ .ref = ty.ref } } else return error.UnsupportedUnionType,
+                        .optional_record_type => |r| .{ .optional_record = r },
+                        else => return error.TypeMismatch,
                     };
                 },
             }
@@ -40909,7 +40932,7 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
     return switch (ty) {
         .function_pointer_type => |ptr| if (ptr == .callback) .{ .inline_callback_type = ptr.callback } else error.UnsupportedSignature,
         // These types borrow the caller's analysis arena.
-        .nominal_type, .reflected_pointer, .record_pointer_type, .indirect_type, .union_type, .error_union_type, .error_set, .record_array_type => blk: {
+        .function_type, .nominal_type, .reflected_pointer, .record_pointer_type, .indirect_type, .union_type, .error_union_type, .error_set, .record_array_type => blk: {
             if (ty == .nominal_type and ty.nominal_type.pointer_mutable == null) return error.UnsupportedSignature;
             const local = try s.arena.create(Local);
             local.* = ty;
@@ -40973,29 +40996,33 @@ fn optionalScalarType(ty: Program.TypeValue) !?Program.TypeValue {
     return .{ .optional = try Program.Payload.fromScalar(scalar) };
 }
 
+// Resolve a sibling alias like Tag(U) in the frame that owns U.
+fn siblingTypeCall(s: *Sema, ref: Inst.Ref) !?Local {
+    if (s.localOwner() == null) return null;
+    const p = &s.file.program;
+    const name = p.declName(ref) catch return null;
+    const found = try s.caller.lookup(name);
+    if (found != .sibling) return null;
+    const decl = p.zir.getDeclaration(found.sibling);
+    if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
+    const body = decl.value_body orelse return null;
+    const root = p.result(body) catch return null;
+    _ = Program.generic.directCall(p.zir, body[0 .. body.len - 1], root, &.{}) catch return null;
+    try p.checkDecl(decl);
+    if (s.projection_depth >= 64) return error.ExpressionTooDeep;
+    s.projection_depth += 1;
+    defer s.projection_depth -= 1;
+    const baseline = s.baseline;
+    defer s.baseline = baseline;
+    s.baseline = decl.src_node;
+    try s.bindLocal(root);
+    return s.locals.get(root) orelse error.TypeMismatch;
+}
+
 fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
     const p = &s.file.program;
     const ref = try Program.generic.castTarget(p.zir, target);
-    // Resolve a sibling alias like Tag(U) in the frame that owns U.
-    if (s.localOwner() != null) alias: {
-        const name = p.declName(ref) catch break :alias;
-        const found = try s.caller.lookup(name);
-        if (found != .sibling) break :alias;
-        const decl = p.zir.getDeclaration(found.sibling);
-        if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) break :alias;
-        const body = decl.value_body orelse break :alias;
-        const root = p.result(body) catch break :alias;
-        _ = Program.generic.directCall(p.zir, body[0 .. body.len - 1], root, &.{}) catch break :alias;
-        try p.checkDecl(decl);
-        if (s.projection_depth >= 64) return error.ExpressionTooDeep;
-        s.projection_depth += 1;
-        defer s.projection_depth -= 1;
-        const baseline = s.baseline;
-        defer s.baseline = baseline;
-        s.baseline = decl.src_node;
-        try s.bindLocal(root);
-        return s.locals.get(root) orelse error.TypeMismatch;
-    }
+    if (try s.siblingTypeCall(ref)) |local| return local;
     if (ref == .anyerror_type) return .{ .error_set = .all };
     if (s.extended_argument) |arg| if (arg.call == ref) return .{ .type_value = .{ .ref = arg.ty } };
     if (s.extended_result) |ty| if (ref.toIndex()) |i| {
@@ -41504,8 +41531,45 @@ fn lookupFailure(s: *Sema, err: LookupError, file: *const Files.File, expr: Ast.
 
 const isTupleDecl = Program.isTupleDecl;
 
+// A factory can outlive the loop that assembled its tuple. Freeze the fields
+// and key the capture by their types, not the shared @Tuple instruction.
+fn reifiedTuple(s: *Sema, i: Inst.Index, a: InlineArray) !Local {
+    if (a.slots != .types) return error.TypeMismatch;
+    const fields = try s.symbols.alloc(Program.Record.Field, a.len());
+    const layouts = try s.arena.alloc(Layout, a.len());
+    const offsets = try s.arena.alloc(u32, a.len());
+    var name: Io.Writer.Allocating = .init(s.symbols);
+    try name.writer.writeAll(":tuple:");
+    for (fields, layouts, a.slots.types, 0..) |*field, *layout, slot, index| {
+        const ty: Program.Record.FieldType = switch (slot orelse return error.Uninitialized) {
+            .optional_record => |r| blk: {
+                const key = try s.recordTypeArgument(r) orelse return error.UnsupportedSignature;
+                try name.writer.print("?{d}:{s}", .{ key.symbol.len, key.symbol });
+                layout.* = try PointerLayout.payloadLayout(r.layout, true);
+                break :blk .{ .optional_record = r };
+            },
+            .operand => |item| blk: {
+                if (item.scope != null or item.ref.toIndex() != null) return error.UnsupportedSignature;
+                const scalar = try Program.Scalar.fromRef(item.ref);
+                try name.writer.print("{s};", .{@tagName(item.ref)});
+                layout.* = scalar.layout();
+                break :blk .{ .scalar = scalar };
+            },
+        };
+        field.* = .{ .name = try s.symbols.print("{d}", .{index}), .ty = ty, .offset = undefined, .default_body = null, .fixed = false };
+    }
+    const layout = try Layout.structure(.tuple, layouts, offsets);
+    const record = try s.file.program.resolvedTuple(s.symbols, i, s.baseline, fields, offsets, layout);
+    return .{ .struct_type = .{ .record = .{ .file = s.file, .ty = record, .symbol = name.written() } } };
+}
+
 fn tupleDecl(s: *Sema, i: Inst.Index, depth: u32) !Local {
     const p = &s.file.program;
+    const ext = p.data(i).extended;
+    if (ext.opcode == .reify_tuple) {
+        const operand = p.zir.extraData(Inst.UnNode, ext.operand).data.operand;
+        if (s.inlineArrayOperand(operand)) |a| return s.reifiedTuple(i, a);
+    }
     const decl = try aggregate.Tuple.read(&p.zir, i);
     if (decl.len() > Comptime.max_values) return error.NoSpaceLeft;
     const fields = try s.evaluation.scratch.alloc(TupleField, decl.len());
@@ -46117,6 +46181,10 @@ fn frozenCapture(s: *Sema, i: Inst.Index) Program.Argument {
     const p = &s.file.program;
     if (p.tag(i) == .str) return .{ .string = .whole(p.data(i).str.get(p.zir)) };
     const value = s.locals.get(i.toRef()) orelse return .fixed;
+    if (value == .struct_type and value.struct_type == .record) {
+        const r = value.struct_type.record;
+        if (r.symbol) |symbol| return .{ .record_type = .{ .record = r.ty, .symbol = symbol } };
+    }
     if (value == .source_location) return .{ .source_location = value.source_location };
     if (value == .integer and value.integer == .literal) return .{ .literal = value.integer.literal };
     if (value == .type_value and value.type_value == .single_pointer and value.type_value.single_pointer.child == .scalar) return .{ .type_arg = value.type_value };
@@ -46545,13 +46613,27 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
         } else if (kind == .type_value) blk: {
             if (operand.toIndex()) |inst| if (p.tag(inst) == .extended and (p.data(inst).extended.opcode == .struct_decl or p.data(inst).extended.opcode == .opaque_decl)) {
                 if (inputs.len != 0) return error.UnsupportedSignature;
-                try checkFactoryArgs(decl.instance);
+                // A reflected prototype borrows this frame. Only the types
+                // computed from it can survive as frozen captures.
+                var frozen: ?[]Program.Argument = null;
+                for (decl.instance, 0..) |arg, index| {
+                    if (arg != .inline_local or named.inline_locals[index].* != .function_type) {
+                        try checkFactoryArgs(&.{arg});
+                        continue;
+                    }
+                    for (namespace.captures(&p.zir, inst)) |capture| {
+                        const item = capture.unwrap();
+                        if (item == .instruction and item.instruction == params[index]) return error.UnsupportedCapture;
+                    }
+                    if (frozen == null) frozen = try s.symbols.dupe(Program.Argument, decl.instance);
+                    frozen.?[index] = .fixed;
+                }
                 const origin: Program.Factory.Origin = if (decl.enclosing) |scope|
                     .{ .local = .{ .prefix = decl.symbol, .source = scope.source orelse return error.UnsupportedSignature } }
                 else
                     .{ .file = p.decls.getIndex(p.zir.nullTerminatedString(decl.decl.name)) orelse return error.UnsupportedSignature };
                 const e = try s.symbols.create(Files.Decl.Enclosing);
-                var factory: Program.Factory = .init(origin, inst, params, decl.instance);
+                var factory: Program.Factory = .init(origin, inst, params, frozen orelse decl.instance);
                 try child.freezeCaptures(&factory);
                 // Expanded calls have no instantiated symbol. Their methods do:
                 // different captures can give the same method different ABIs.
@@ -46566,6 +46648,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             const local = try child.typeBinding(operand);
             if (local == .struct_type) switch (local.struct_type) {
                 .tuple, .anonymous, .reified => break :blk .{ .struct_type = local.struct_type },
+                .record => |r| if (r.symbol != null) break :blk .{ .struct_type = local.struct_type },
                 else => {},
             };
             if (local == .enum_type) break :blk .{ .enum_type = local.enum_type };
@@ -47435,6 +47518,8 @@ fn prototypeSlot(s: *Sema, ref: Inst.Ref) !*const Local {
                 const child = try p.typeOperand(p.data(i).un_node.operand);
                 if (child.toIndex()) |idx| if (p.tag(idx) == .ptr_type and p.data(idx).ptr_type.size != .one)
                     break :blk .{ .optional_pointer_type = try s.pointerReflection(p.data(idx).ptr_type) };
+                if (try s.siblingTypeCall(child)) |t| if (t == .factory)
+                    break :blk .{ .optional_record_type = try s.factoryLayout(t.factory) };
                 break :blk try s.infer(ref, 0, null);
             },
             else => {},
@@ -50965,7 +51050,7 @@ fn typeId(local: Local) !std.lang.TypeId {
         .error_union_type => return .error_union,
         .struct_type => return .@"struct",
         .enum_type => return .@"enum",
-        .optional_pointer_type, .optional_union_type => return .optional,
+        .optional_pointer_type, .optional_union_type, .optional_record_type => return .optional,
         .nominal_type => |t| {
             if (t.pointer_mutable != null) return .pointer;
             if (t.file.program.data(t.index).extended.opcode == .union_decl) return .@"union";

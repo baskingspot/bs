@@ -132,6 +132,38 @@ test "anytype preserves null terminated C pointer arrays" {
     , "start", 40);
 }
 
+test "a factory freezes tuples built from function parameters across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn Args(comptime F: type) type {
+        \\    const info = @typeInfo(F).@"fn";
+        \\    var fields: [info.param_types.len]type = undefined;
+        \\    inline for (info.param_types, 0..) |t, i| fields[i] = t.?;
+        \\    return @Tuple(&fields);
+        \\}
+        \\export fn start() u16 {
+        \\    const S = struct {
+        \\        fn Box(comptime F: type) type {
+        \\            const T = Args(F);
+        \\            return struct { t: T };
+        \\        }
+        \\        const Flag = Box(fn (bool) void);
+        \\        const Count = Box(fn (u16, u8) void);
+        \\        const Some = Box(fn (?Flag) void);
+        \\    };
+        \\    var a: S.Some = undefined;
+        \\    a.t[0] = null;
+        \\    if (a.t[0] != null) return 1;
+        \\    var b: S.Count = undefined;
+        \\    b.t[0] = 320;
+        \\    b.t[1] = 7;
+        \\    return b.t[0]
+    ;
+    try tests.checkSource(&s, head ++ " + b.t[1]; }", "start", 327);
+    try tests.checkSource(&s, head ++ " - b.t[1]; }", "start", 313);
+}
+
 test "an anytype borrow divides the caller's wide integer in place" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

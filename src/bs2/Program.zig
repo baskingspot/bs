@@ -3961,7 +3961,7 @@ pub const Anonymous = struct {
 pub const StructFields = union(enum) {
     tuple: struct { count: usize, fields: ?[]const TupleField = null },
     anonymous: Anonymous,
-    record: struct { file: *const Files.File, ty: *const Record },
+    record: struct { file: *const Files.File, ty: *const Record, symbol: ?[]const u8 = null },
     declared: Declaration,
     reified: *const Reified,
 
