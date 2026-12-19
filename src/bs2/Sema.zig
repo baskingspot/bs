@@ -62018,6 +62018,16 @@ fn stringView(s: *Sema, arg: Inst.Ref, depth: u32) !Program.Argument.String {
     const p = &s.file.program;
     const i = arg.toIndex() orelse return error.TypeMismatch;
     if (p.tag(i) == .str) return .whole(p.data(i).str.get(p.zir));
+    // AstGen reuses a switch ref for its payload. Read a captured string
+    // where it is bound, without replaying the switch or emitting an
+    // address in the nested comptime argument's frame.
+    var scope: ?*Sema = s;
+    while (scope) |frame| : (scope = frame.outer) {
+        const local = frame.locals.get(arg) orelse continue;
+        if (frame == s or local != .sequence or local.sequence.array or local.sequence.writer != .none) break;
+        const seq = try frame.coerceSequence(arg, local.sequence, .{ .elem = .{ .scalar = .{ .integer = byte } }, .passing = .slice });
+        return frame.storageView(seq);
+    }
     // A bound comptime choice already has a value. Check its byte slice
     // and storage below rather than decoding the block a second time.
     if (p.tag(i) == .block_comptime and !s.locals.contains(arg)) {

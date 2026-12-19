@@ -9072,6 +9072,32 @@ test "named anytype arguments preserve source order through a folded field looku
     , "start", 42);
 }
 
+test "a nested comptime lookup uses the switch payload before reading a runtime field" {
+    var session = Session.init(testing.allocator);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const Key = union(enum) { none, named: []const u8 };
+        \\fn find(comptime T: type, comptime key: []const u8) ?comptime_int {
+        \\    inline for (@typeInfo(T).@"struct".field_names, 0..) |name, i| {
+        \\        if (name[0] == key[0]) return i;
+        \\    }
+        \\    return null;
+        \\}
+        \\fn read(xs: anytype, comptime key: Key) u8 {
+        \\    const value = switch (key) {
+        \\        .none => 0,
+        \\        .named => |name| blk: {
+        \\            const i = comptime find(@TypeOf(xs), name) orelse unreachable;
+        \\            break :blk @field(xs, name) + i;
+        \\        },
+        \\    };
+        \\    return value;
+        \\}
+        \\fn run(x: u8, y: u8) u8 { return read(.{ .a = x, .b = y }, .{ .named = "b" }); }
+        \\export fn start() u8 { return run(3, 7); }
+    , "start", 8);
+}
+
 test "literal tuple names select logical fields when repacking generic arguments" {
     const body =
         \\fn combine(xs: anytype) usize { return xs[0] + xs[1].len + xs[2]; }
