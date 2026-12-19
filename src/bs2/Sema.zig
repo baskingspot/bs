@@ -52129,6 +52129,7 @@ fn optionalManyType(ptr: pointer.Reflection) !Program.Result.OptionalSingle {
 }
 
 fn opaquePointerShape(local: Local) ?@FieldType(Program.TypeValue, "single_pointer") {
+    if (local == .default_ptr) return .{ .child = .{ .incomplete = null }, .writable = false, .is_volatile = false, .optional = true, .alignment = null };
     if (local == .optional_single) {
         const ty = local.optional_single.ty;
         if (ty.child != .incomplete or ty.nested or (ty.passing != .read_only and ty.passing != .writable)) return null;
@@ -52241,10 +52242,7 @@ fn localShape(s: *Sema, local: Local) !?Local {
         return pointerTypeValue(try .init(child.type_value, word.size, .{ .is_const = true, .is_volatile = false, .allow_zero = false }, null));
     }
     if (local == .optional_single) return optionalPointerShape(local.optional_single.ty);
-    if (local == .incomplete_pointer and local.incomplete_pointer.identity == null) {
-        const ptr = local.incomplete_pointer;
-        return .{ .type_value = .{ .single_pointer = .{ .child = .{ .incomplete = null }, .writable = ptr.writable, .is_volatile = false, .optional = ptr.optional, .alignment = ptr.alignment } } };
-    }
+    if (opaquePointerShape(local)) |ptr| if (ptr.child.incomplete == null) return .{ .type_value = .{ .single_pointer = ptr } };
     if (local == .pointer) return .{ .type_value = .{ .single_pointer = .{ .child = .{ .scalar = .{ .integer = local.pointer.ty } }, .writable = local.pointer.writable, .is_volatile = local.pointer.is_volatile, .allow_zero = local.pointer.allow_zero, .optional = false, .alignment = local.pointer.field_alignment } } };
     if (local == .scalar_ptr) return .{ .type_value = .{ .single_pointer = .{ .child = .{ .scalar = local.scalar_ptr.ty }, .writable = local.scalar_ptr.writable, .is_volatile = false, .optional = false, .alignment = local.scalar_ptr.alignment } } };
     if (local == .empty_tuple_ptr) return .{ .type_value = .{ .single_pointer = .{ .child = .empty_tuple, .writable = false, .is_volatile = false, .optional = false, .alignment = null } } };
@@ -63408,9 +63406,12 @@ fn loadLocalMember(s: *Sema, i: Inst.Index, lhs: Inst.Ref, storage: Local, name:
         const attr = obj.reified_attrs;
         if (std.mem.eql(u8, name, "align")) return .{ .pointer_alignment = attr.alignment };
         if (std.mem.eql(u8, name, "comptime")) return .{ .boolean = try s.coerce(.{ .literal = 0 }, byte) };
-        if (std.mem.eql(u8, name, "default_value_ptr")) return if (attr.default != null) .{ .default_ptr = reifiedDefault(attr) } else .null_value;
     }
-    if (obj == .tuple_attrs and std.mem.eql(u8, name, "default_value_ptr")) return if (obj.tuple_attrs.fixed != null) .{ .default_ptr = obj.tuple_attrs } else .null_value;
+    if ((obj == .reified_attrs or obj == .tuple_attrs) and std.mem.eql(u8, name, "default_value_ptr")) {
+        if (obj == .reified_attrs and obj.reified_attrs.default != null) return .{ .default_ptr = reifiedDefault(obj.reified_attrs) };
+        if (obj == .tuple_attrs and obj.tuple_attrs.fixed != null) return .{ .default_ptr = obj.tuple_attrs };
+        return .{ .optional_single = try s.nullSingle(.{ .child = .{ .incomplete = null }, .passing = .read_only, .nested = false }) };
+    }
     if (obj == .record_attrs) {
         const attr = obj.record_attrs.field();
         if (std.mem.eql(u8, name, "comptime")) return .{ .boolean = try s.coerce(.{ .literal = @intFromBool(attr.is_comptime) }, byte) };

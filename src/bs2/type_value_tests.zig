@@ -165,6 +165,11 @@ test "reflected default pointers retain their opaque payload through generic com
         \\    const A = @Struct(.auto, null, &.{"x"}, &.{u8}, &@splat(.{}));
         \\    const info = @typeInfo(A).@"struct";
         \\    if (!pair(null, info.field_attrs[0].default_value_ptr)) return 1;
+        \\    if (@TypeOf(info.field_attrs[0].default_value_ptr) != ?*const anyopaque) return 3;
+        \\    const attrs = @typeInfo(struct { comptime u32 = 1, u8 }).@"struct".field_attrs;
+        \\    if (@TypeOf(attrs[0].default_value_ptr) != ?*const anyopaque) return 4;
+        \\    if (@TypeOf(attrs[1].default_value_ptr) != ?*const anyopaque) return 5;
+        \\    if (attrs[0].default_value_ptr == null or attrs[1].default_value_ptr != null) return 6;
         \\    var a: u8 = 1;
         \\    var b: u8 = 2;
         \\    if (!pair(&a, &a) or pair(&a, &b) or pair(null, &a)) return 2;
