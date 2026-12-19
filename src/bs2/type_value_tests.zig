@@ -35,6 +35,69 @@ test "type info switches reflect the bound record's declaring file across layout
     try testing.expect(s.committed.?.reused != 0);
 }
 
+test "constant exits select a local type before returning it" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        fn choose(comptime T: type) type {
+        \\            const Result = blk: {
+        \\                if (@sizeOf(T) <= @sizeOf(u16)) break :blk void;
+        \\                break :blk T;
+        \\            };
+        \\            return Result;
+        \\        }
+        \\    };
+        \\    const A = S.choose(u16);
+        \\    if (A != void) return 1;
+        \\    if (S.choose(u32) != u32) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "constant exits skip unrelated switch types" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        const key = 7;
+        \\        fn choose(comptime T: type) type {
+        \\            return switch (key) {
+        \\                6 => struct { field: T.missing },
+        \\                7 => T,
+        \\                else => unreachable,
+        \\            };
+        \\        }
+        \\    };
+        \\    if (S.choose(u16) != u16) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "constant exits in member initializers respect both paths" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        const a = blk: {
+        \\            if (true) { break :blk @as(u8, 35); }
+        \\            break :blk @as(u8, 1);
+        \\        };
+        \\        const b = blk: {
+        \\            if (false) break :blk @as(u8, 2);
+        \\            break :blk @as(u8, 7);
+        \\        };
+        \\    };
+        \\    return S.a + S.b;
+        \\}
+    , "start", 42);
+}
+
 test "comptime-only record receiver reads a constant snapshot" {
     var s = Session.init(gpa);
     defer s.deinit();

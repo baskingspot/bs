@@ -2142,6 +2142,7 @@ fn initializerOperand(s: *Sema, ref: Inst.Ref) !Local {
     const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
     var buf: [2]Ast.Node.Index = undefined;
     const statements = p.tree.blockStatements(&buf, node) orelse return s.infer(ref, 0, null);
+    if (guardedPair(p.tree, statements)) return s.conditionalValue(i, 0, null, null);
     const body = p.blockBody(i);
     if (statements.len == 0 or p.tree.nodeTag(statements[statements.len - 1]) != .@"break" or
         body.len == 0 or try p.breakTarget(body[body.len - 1]) != i) return error.UnsupportedBody;
@@ -37574,7 +37575,8 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             if (value != .packed_value or value.packed_value.ty.def.file != expected.file or value.packed_value.ty.def.ref != expected.inst.toRef()) return error.TypeMismatch;
             return .{ .packed_value = value.packed_value };
         }
-        if (child.type_result) if (operand.toIndex()) |inst| if (p.tag(inst) == .block) {
+        // A returned local already holds the result of its initializer block.
+        if (child.type_result and !child.locals.contains(operand)) if (operand.toIndex()) |inst| if (p.tag(inst) == .block) {
             const cond = try p.conditional(inst);
             const edge = try child.branch(try p.scalarResult(p.blockBody(inst), cond.condition), 0);
             if (edge != .known) return error.RuntimeArgument;

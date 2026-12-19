@@ -886,7 +886,7 @@ const Reader = struct {
                 switch (ext.opcode) {
                     .restore_err_ret_index, .int_from_error => {},
                     .std_lang_value => if (ext.small != @backingInt(Inst.StdLangValue.clobbers) and ext.small != @backingInt(Inst.StdLangValue.signedness) and ext.small != @backingInt(Inst.StdLangValue.reduce_op)) return error.UnsupportedExpression,
-                    .select => if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedExpression,
+                    .select, .struct_decl, .enum_decl, .union_decl, .opaque_decl => if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedExpression,
                     // Never skip a volatile instruction independent of the arm result.
                     .@"asm", .asm_expr => if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedAssembly,
                     else => return error.UnsupportedExpression,
