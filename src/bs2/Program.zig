@@ -894,8 +894,10 @@ pub const byte_tag: Layout = .{ .size = 1, .alignment = 1 };
 pub fn unionVariants(p: *const Program, arena: Allocator, name: []const u8, inst: Inst.Index, variants: []Record.Tagged.Variant, tag_layout: ?Layout) !*const Record.Tagged {
     var payload: Layout = .{ .size = 0, .alignment = 1 };
     var has_slice = false;
+    var direct = true;
     for (variants) |*variant| {
         if (variant.ty == .void_type or variant.ty == .noreturn_type) continue;
+        if (variant.layout_only != null or variant.resolved != null) direct = false;
         const layout: Layout = variant.layout_only orelse if (try pointer.decode(&p.zir, variant.ty)) |ptr| blk: {
             if (ptr.passing == .read_only and ptr.elem.toIndex() != null and p.tag(ptr.elem.toIndex().?) == .block_inline) {
                 variant.layout_only = .{ .size = 8, .alignment = 8 };
@@ -935,6 +937,7 @@ pub fn unionVariants(p: *const Program, arena: Allocator, name: []const u8, inst
         .has_slice = has_slice,
         .has_pointer = false,
         .has_record_pointer = false,
+        .relocatable = has_slice and direct,
         // The direct descriptor above is always []const u8. Nested and
         // layout-only alternatives may carry other kinds of addresses.
         .read_only_bytes = has_slice and for (variants) |v| {
@@ -1693,6 +1696,8 @@ pub const Record = struct {
         has_slice: bool,
         has_pointer: bool,
         read_only_bytes: bool,
+        // Const pointer alternatives can move with the union without being byte slices.
+        relocatable: bool = false,
         // A storage-only record may carry an address without being a pointer variant.
         has_record_pointer: bool,
         tag_offset: ?u32, // Extern and single-field ordinary unions have no discriminant.
@@ -1727,6 +1732,7 @@ pub const Record = struct {
             return switch (t.variants[i].ty) {
                 .void_type => .void_value,
                 .slice_const_u8_type => .{ .slice = .{ .elem = .byte, .writable = false } },
+                .slice_const_u8_sentinel_0_type => .{ .sentinel_slice = .{ .optional = false, .end = .zero_byte } },
                 else => |ref| .{ .scalar = try Scalar.fromElementRef(ref) },
             };
         }
@@ -1871,6 +1877,7 @@ pub const Record = struct {
                 if (b != .tagged or !std.mem.eql(u8, a.tagged.file, b.tagged.file) or !std.mem.eql(u8, a.tagged.name, b.tagged.name) or a.tagged.variants.len != b.tagged.variants.len) return false;
                 if (a.tagged.tag_offset != b.tagged.tag_offset or !std.meta.eql(a.tagged.layout, b.tagged.layout)) return false;
                 if (a.tagged.read_only_bytes != b.tagged.read_only_bytes) return false;
+                if (a.tagged.relocatable != b.tagged.relocatable) return false;
                 if (a.tagged.has_slice != b.tagged.has_slice or a.tagged.has_pointer != b.tagged.has_pointer or a.tagged.has_record_pointer != b.tagged.has_record_pointer) return false;
                 for (a.tagged.variants, b.tagged.variants) |x, y| {
                     if (!std.mem.eql(u8, x.name, y.name) or !std.meta.eql(x.layout_only, y.layout_only)) return false;
@@ -2014,16 +2021,38 @@ pub const Record = struct {
         return r.byteView(.read_only);
     }
 
-    // Moving external storage can carry opaque error payloads, but must
-    // never certify their hidden borrows as read-only byte descriptors.
-    pub fn byteView(r: *const Record, use: enum { read_only, relocate }) bool {
+    // Moving whole records between external buffers copies descriptors and
+    // opaque payloads without certifying their borrows as read-only bytes.
+    pub fn byteView(r: *const Record, use: enum { read_only, relocate, many }) bool {
         var found = false;
         for (r.fields) |field| switch (field.ty) {
             .scalar => {},
-            .array => |a| if (use != .relocate or !a.elem.same(.byte)) return false,
-            .record => |child| if (!child.scalarFields()) return false,
+            .array => |a| switch (use) {
+                .read_only => return false,
+                .relocate => if (!a.elem.same(.byte)) return false,
+                .many => if (a.elem != .scalar) return false,
+            },
+            .tag => if (use != .relocate) return false,
+            .record_pointer => |ptr| switch (use) {
+                .read_only => return false,
+                .relocate => if (!ptr.optional or ptr.writable) return false,
+                .many => if (ptr.writable or ptr.is_volatile or ptr.optional or ptr.optional_child != null or ptr.array_len != null) return false,
+            },
+            .array_storage => |a| {
+                if (use != .many or a.copy != .byte_views) return false;
+                found = true;
+            },
+            .record_slice => {
+                if (use != .relocate) return false;
+                found = true;
+            },
+            .record => |child| {
+                if (child.scalarFields()) continue;
+                if (use != .relocate or !child.byteView(.relocate)) return false;
+                found = true;
+            },
             .tagged => |tagged| {
-                if (!tagged.read_only_bytes) return false;
+                if (!tagged.read_only_bytes and (use != .relocate or !tagged.relocatable)) return false;
                 found = true;
             },
             .slice => |slice| {
@@ -2031,8 +2060,9 @@ pub const Record = struct {
                 found = true;
             },
             .optional_storage => |opt| {
-                if (opt.view == .none or (opt.view == .opaque_error and use != .relocate)) return false;
-                found = true;
+                if (use == .read_only and opt.view != .read_only_bytes) return false;
+                if (use == .many and opt.view == .none) return false;
+                found = found or opt.has_slice or opt.view != .none;
             },
             else => return false,
         };
@@ -7197,7 +7227,8 @@ pub const Signature = struct {
         };
         if (elem != .type_arg or elem.type_arg != .optional_many) return sig.resolveSlice(slice);
         const ptr = elem.type_arg.optional_many;
-        const i = slice.sentinel orelse return .optionalMany(ptr, !slice.writable, null);
+        const sentinel = slice.sentinel orelse return .optionalMany(ptr, !slice.writable, null);
+        const i = sentinel.parameter;
         const end = sig.instance[i];
         if (spec.params[i].optional or end != .many_payload) return error.TypeMismatch;
         if (end.many_payload != .address) return error.UnsupportedSignature;
@@ -7212,8 +7243,9 @@ pub const Signature = struct {
             if (elem.type_arg.is(.void_type)) break :blk Scalar.void_value;
             break :blk try elem.type_arg.scalar();
         } else try Scalar.fromElementRef(slice.elem);
-        const bits = if (slice.sentinel) |i| blk: {
-            const end = sig.instance[i];
+        const bits: ?u64 = if (slice.sentinel) |sentinel| blk: {
+            if (sentinel == .zero) break :blk 0;
+            const end = sig.instance[sentinel.parameter];
             if (end != .value_arg or !std.meta.eql(end.value_arg.ty, child)) return error.TypeMismatch;
             break :blk switch (end.value_arg.value) {
                 .bits => |bits| bits,
@@ -8649,8 +8681,15 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if (try p.namedErrorResult(ty.payload, set, resolver, context)) |named| break :blk named;
         if (ty.payload.toIndex()) |i| if (p.tag(i) == .ptr_type and p.data(i).ptr_type.flags.has_align) {
             const ptr = try pointer.aligned(&p.zir, p.data(i).ptr_type);
-            if (ptr.size != .slice) return error.UnsupportedSignature;
             const alignment = try p.signatureAlignment(ptr.alignment, resolver);
+            if (ptr.size == .one) {
+                const child = try p.optionalChild(ptr.child, resolver);
+                if (child != .scalar) return error.UnsupportedSignature;
+                var single = Result.Single.init(child, ptr.passing());
+                single.alignment = alignment;
+                break :blk .{ .error_single = .{ .payload = single, .errors = set } };
+            }
+            if (ptr.size != .slice) return error.UnsupportedSignature;
             const view = try ptr.resolve(try intType(ptr.child), alignment);
             break :blk .{ .error_slice = .{ .payload = Result.fromSlice(view).slice, .errors = set } };
         };

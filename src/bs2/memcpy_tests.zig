@@ -90,6 +90,39 @@ test "external byte storage relocates a record with an opaque optional error pay
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "external relocation preserves nested record slices and tagged payloads" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Child = struct { id: usize };
+        \\const Item = struct { children: []Child, id: usize };
+        \\const Value = union(enum) { n: usize, bytes: []const u8, data: *const [16]u8 };
+        \\inline fn relocate(comptime T: type, dst: [*]align(8) u8, src: []u8) usize {
+        \\    const ptr: [*]align(@alignOf(T)) T = @ptrCast(dst);
+        \\    const items: []align(@alignOf(T)) T = @ptrCast(@alignCast(src));
+        \\    @memcpy(ptr[0..items.len], items);
+        \\    return items.len;
+        \\}
+        \\fn move(dst: [*]align(8) u8, src: []u8) usize {
+        \\    return relocate(Entry, dst, src);
+        \\}
+        \\export fn start() usize {
+        \\    var src = [_]usize{ 8, 0, 19, 8, 0, 0 };
+        \\    var dst = [_]usize{ 0, 0, 0, 0, 0, 0 };
+        \\    const bytes: []u8 = @ptrCast(&src);
+        \\    const count = move(@ptrCast(&dst), bytes);
+        \\    return count + dst[2] + dst[3];
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "const Entry = Item;", "start", 29);
+    try tests.checkSource(&s, source ++ "const Entry = struct { item: Item, value: Value };", "start", 28);
+    try tests.checkSource(&s, source ++ "const Entry = struct { item: Item, value: ?*const Value, range: ?Child };", "start", 28);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++
+        \\const Mutable = union(enum) { n: usize, bytes: []const u8, data: *u8 };
+        \\const Entry = struct { item: Item, value: Mutable };
+    , "start"));
+}
+
 test "many destinations move whole overlapping rows, padded records and vectors" {
     var s = Session.init(gpa);
     defer s.deinit();

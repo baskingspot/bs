@@ -3369,6 +3369,59 @@ test "forwarded factories bind nested element types and recheck the selected ini
     try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
     files[0].bytes = rule ++ "[]const u8" ++ fields;
     try tests.checkFiles(&s, &files, "start", 48);
+
+    files[2].bytes = factory ++
+        \\ 0 };
+        \\        pub fn pop(self: *Self) ?T {
+        \\            if (self.items.len == 0) return null;
+        \\            const val = self.items[self.items.len - 1];
+        \\            self.items[self.items.len - 1] = undefined;
+        \\            self.items.len -= 1;
+        \\            return val;
+        \\        }
+        \\    };
+        \\}
+    ;
+    files[0].bytes = rule ++ "[]const u8 }; const Range = struct { first: usize, len: u8 }; " ++ head ++
+        \\rule: Rule, range: Range }) = .empty };
+        \\fn run(s: *State) usize {
+        \\    const val = s.stack.pop() orelse return 0;
+        \\    return val.range.first;
+        \\}
+        \\export fn start() usize {
+        \\    var state: State = .{};
+        \\    var data = [_]usize{ 0, 0, 0, 0, 19, 2, 0, 0, 0, 0, 42, 3 };
+        \\    const raw: [*]usize = @ptrFromInt(@intFromPtr(&state));
+        \\    raw[0] = @intFromPtr(&data);
+        \\    raw[1] = 2;
+        \\    raw[2] = 2;
+        \\    if (run(&state) != 42 or run(&state) != 19) return 1;
+        \\    return run(&state);
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 0);
+
+    // A scalar-only declaration already has a file-cached record. The
+    // element load and optional return must agree on that exact type.
+    files[0].bytes = head ++
+        \\code: usize }) = .empty };
+        \\fn run(s: *State, alias: [*]usize) usize {
+        \\    const val = s.stack.pop() orelse return 7;
+        \\    alias[0] = 99;
+        \\    return val.id * 10 + val.code;
+        \\}
+        \\export fn start() usize {
+        \\    var state: State = .{};
+        \\    var data = [_]usize{ 4, 2 };
+        \\    const raw: [*]usize = @ptrFromInt(@intFromPtr(&state));
+        \\    raw[0] = @intFromPtr(&data);
+        \\    raw[1] = 1;
+        \\    raw[2] = 1;
+        \\    if (run(&state, &data) != 42 or data[0] != 99) return 1;
+        \\    return run(&state, &data);
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 7);
 }
 
 test "labeled optional and error guards borrow only the successful field" {

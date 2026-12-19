@@ -7,6 +7,106 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "return switch initializes a record or forwards a bare error call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Header = struct { len: u64, size: u4 };
+        \\fn bad() error{Bad} { return error.Bad; }
+        \\fn read(n: u32) error{Short}!u32 {
+        \\    if (n == 7) return error.Short;
+        \\    return n;
+        \\}
+        \\fn header(n: u32, m: u32) error{Short,Bad}!Header {
+        \\    return switch (try read(n)) {
+        \\        0...0xfffffff0 - 1 => |v| .{ .len = v, .size = 4 },
+        \\        0xfffffff0...0xffffffff - 1 => bad(),
+        \\        0xffffffff => .{ .len = try read(m), .size = 12 },
+        \\    };
+        \\}
+        \\export fn run() u32 {
+        \\    const a = header(0xffffffef, 7) catch return 1;
+        \\    if (a.len != 0xffffffef or a.size != 4) return 2;
+        \\    const b = header(0xffffffff, 23) catch return 3;
+        \\    if (b.len != 23 or b.size != 12) return 4;
+        \\    if (header(0xfffffff0, 7)) |_| return 5 else |e| if (e != error.Bad) return 6;
+        \\    if (header(7, 23)) |_| return 7 else |e| if (e != error.Short) return 8;
+        \\    if (header(0xffffffff, 7)) |_| return 9 else |e| if (e != error.Short) return 10;
+        \\    return 42;
+        \\}
+    , "run", 42);
+}
+
+test "a terminal tagged switch breaks to its enclosing value arm or returns" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Value = union(enum) { ok: u8, bad };
+        \\const Entry = struct { rule: union(enum) { literal: u8, expr: u8 }, value: Value };
+        \\fn compute(entry: *const Entry, count: *u8) !u8 {
+        \\    const cfa = switch (entry.rule) {
+        \\        .literal => |n| n,
+        \\        .expr => |n| cfa: {
+        \\            count.* += n;
+        \\            const value = entry.value;
+        \\            switch (value) {
+        \\                .ok => |g| break :cfa g,
+        \\                else => return error.Invalid,
+        \\            }
+        \\        },
+        \\    };
+        \\    return cfa + 2;
+        \\}
+        \\fn check(entry: Entry) u8 {
+        \\    var count: u8 = 0;
+        \\    const n = compute(&entry, &count) catch return count;
+        \\    return n + count;
+        \\}
+        \\export fn run() u8 {
+        \\    if (check(.{ .rule = .{ .literal = 7 }, .value = .bad }) != 9) return 1;
+        \\    if (check(.{ .rule = .{ .expr = 3 }, .value = .{ .ok = 15 } }) != 20) return 2;
+        \\    if (check(.{ .rule = .{ .expr = 5 }, .value = .bad }) != 5) return 3;
+        \\    return 42;
+        \\}
+    , "run", 42);
+}
+
+test "a tagged switch runs a fallible binding before its labeled break" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Rule = union(enum) { none, offset: u8, literal: u8 };
+        \\fn read(n: u8, count: *u8) error{Bad}!u8 {
+        \\    count.* += 1;
+        \\    if (n == 0) return error.Bad;
+        \\    return n + 1;
+        \\}
+        \\const Entry = struct { rule: Rule };
+        \\fn compute(entry: *const Entry, count: *u8) !u8 {
+        \\    const cfa = switch (entry.rule) {
+        \\        .none => return error.Bad,
+        \\        .offset => |n| cfa: {
+        \\            const x = try read(n, count);
+        \\            break :cfa try read(x, count);
+        \\        },
+        \\        .literal => |n| n,
+        \\    };
+        \\    return cfa + 2;
+        \\}
+        \\fn check(entry: Entry) u8 {
+        \\    var count: u8 = 0;
+        \\    const n = compute(&entry, &count) catch return count;
+        \\    return n + count;
+        \\}
+        \\export fn run() u8 {
+        \\    if (check(.{ .rule = .{ .offset = 4 } }) != 10) return 1;
+        \\    if (check(.{ .rule = .{ .offset = 0 } }) != 1) return 2;
+        \\    if (check(.{ .rule = .{ .literal = 7 } }) != 9) return 3;
+        \\    return 42;
+        \\}
+    , "run", 42);
+}
+
 test "a failed try in a switch prong exits only the expanded function" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -378,9 +478,10 @@ test "nested switches share a fallible union return destination" {
     defer s.deinit();
     try tests.checkSource(&s,
         \\const U = union(enum) { nop, number: u32, other: u32 };
-        \\fn read(k: u8, n: u8) !U {
+        \\fn read(k: u8, n: u8) error{Bad}!U {
         \\    return switch (k) {
         \\        1 => .{ .other = n },
+        \\        9 => read(5, n),
         \\        else => switch (n) {
         \\            1 => .nop,
         \\            2 => .{ .number = k },
@@ -393,9 +494,9 @@ test "nested switches share a fallible union return destination" {
         \\    return switch (u) { .nop => 3, .number => |v| v, .other => |v| v + 1 };
         \\}
         \\export fn start() u32 {
-        \\    return pick(1, 5) + pick(8, 2) * 2 + pick(7, 1) * 4 + pick(5, 0) * 8 + pick(3, 0) * 16;
+        \\    return pick(1, 5) + pick(8, 2) * 2 + pick(7, 1) * 4 + pick(9, 0) * 8 + pick(3, 0) * 16 + pick(9, 2);
         \\}
-    , "start", 154);
+    , "start", 159);
 }
 
 test "a captured record survives a fallible tuple return beside a borrowed pointer" {
@@ -1366,6 +1467,27 @@ test "returned switch on an imported union pointer binds value and const pointer
         .{ .path = "api.zig", .bytes = api },
     };
     try tests.checkFiles(&s, &files, "start", 20318);
+}
+
+test "a union pointer switch preserves the captured byte slice's sentinel" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\fn read(u: *const U) error{Missing}![:0]const u8 {
+        \\    switch (u.*) {
+        \\        .text => |bytes| return bytes,
+        \\        else => return error.Missing,
+        \\    }
+        \\}
+        \\const Raw = struct { bytes: []const u8, tag: usize };
+        \\export fn start() usize {
+        \\    var data = Raw{ .bytes = "*X", .tag = 0 };
+        \\    const bytes = read(@ptrCast(&data)) catch return 0;
+        \\    return bytes[0] + bytes.len;
+        \\}
+    ;
+    try tests.checkSource(&s, "const U = union(enum) { text: [:0]const u8, number: u64 };" ++ body, "start", 44);
+    try testing.expectError(error.TypeMismatch, s.begin("const U = union(enum) { text: []const u8, number: u64 };" ++ body, "start"));
 }
 
 test "union switch returns bind the selected payload before promoting the surviving value" {

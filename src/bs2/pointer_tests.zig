@@ -2322,6 +2322,36 @@ test "singleton array coercion preserves alignment only at a known zero slice of
     , "start", 42);
 }
 
+test "a fallible register pointer keeps its byte alignment through forwarding and try" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Cpu = struct { pub const Gpr = u32; };
+        \\fn reg(bytes: []u8) error{Bad}!*align(1) Cpu.Gpr {
+        \\    if (bytes.len != @sizeOf(Cpu.Gpr)) return error.Bad;
+        \\    return @ptrCast(bytes);
+        \\}
+    ;
+    const tail =
+        \\fn update(bytes: []u8) error{Bad}!u32 {
+        \\    const p = try forward(bytes);
+        \\    if (@TypeOf(p) != *align(1) u32) return 1;
+        \\    (try reg(bytes)).* = p.* + 1;
+        \\    return (try reg(bytes)).*;
+        \\}
+        \\export fn run() u32 {
+        \\    var buf: [5]u8 align(4) = .{ 99, 41, 0, 0, 0 };
+        \\    const n = update(buf[1..]) catch return 2;
+        \\    if (buf[0] != 99 or buf[1] != 42) return 3;
+        \\    _ = update(buf[2..]) catch return n;
+        \\    return 4;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "fn forward(bytes: []u8) error{Bad}!*align(1) u32 { return reg(bytes); }" ++ tail, "run", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "fn forward(bytes: []u8) error{Bad}!*u32 { return reg(bytes); }" ++ tail, "run"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "fn forward(bytes: []u8) error{Bad}!*u32 { return try reg(bytes); }" ++ tail, "run"));
+}
+
 test "scalar argument alignCast checks the address before strengthening alignment" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -5738,9 +5768,12 @@ test "an embedded record keeps its enclosing namespace when borrowed" {
         \\const Ops = struct { read: *const fn (*const Outer) usize = read };
         \\fn ops() Ops { return .{}; }
         \\export fn start() u8 { const o = ops(); _ = o; return 37; }
-        \\fn read(p: *const Outer) usize { if (p.inner.fields.
+        \\fn get(p: *const Outer, comptime name: []const u8) ?[:0]const u8 {
+        \\    return @field(p.inner.fields, name);
+        \\}
+        \\fn read(p: *const Outer) usize { if (get(p, "
     ;
-    const tail = ") |text| return text.len; return 42; }";
+    const tail = "\")) |text| return text.len + text[text.len]; return 42; }";
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try s.begin(head ++ "text" ++ tail, "start");
@@ -8625,6 +8658,50 @@ test "a fallible record call reads a temporary but only returns the other input 
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "if (n > 0) opts else other), .tag = n }; }", "start"));
     try tests.checkSource(&s, head ++ "other), .tag = n + 1 }; }", "start", 42);
     try testing.expectEqual(3, s.committed.?.reused);
+}
+
+test "a slice capture lends the original union field to an optional pointer result" {
+    const head =
+        \\const Value = union(enum) { num: u64, small: u32 };
+        \\const Other = union(enum) { num: u64, small: u32 };
+        \\const Attr = struct { id: u64, link: ?*const u8, value:
+    ;
+    const body =
+        \\};
+        \\const List = struct {
+        \\    attrs: []const Attr,
+        \\    fn find(self: *const List, id: u64) ?*
+    ;
+    const tail =
+        \\Value {
+        \\        for (self.attrs) |*attr| {
+        \\            if (attr.id == id) return &attr.value;
+        \\        }
+        \\        return null;
+        \\    }
+        \\};
+        \\const Unit = struct { value: ?*const Value };
+        \\fn lookup(attrs: []const Attr, id: u64) Unit {
+        \\    const list: List = .{ .attrs = attrs };
+        \\    return .{ .value = list.find(id) };
+        \\}
+        \\export fn start() u64 {
+        \\    const attrs = [_]Attr{
+        \\        .{ .link = null, .id = 3, .value = .{ .num = 11 } },
+        \\        .{ .link = null, .id = 5, .value = .{ .num = 47 } },
+        \\    };
+        \\    if (lookup(&attrs, 6).value != null) return 1;
+        \\    const ptr = lookup(&attrs, 5).value orelse return 2;
+        \\    return switch (ptr.*) { .num => |n| n, .small => 3 };
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const good = head ++ "Value" ++ body ++ "const " ++ tail;
+    try tests.checkSource(&s, good, "start", 47);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ body ++ "const " ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Value" ++ body ++ tail, "start"));
+    try tests.checkSource(&s, good, "start", 47);
 }
 
 test "a saved optional pointer may borrow the receiver's slice but not its own storage" {

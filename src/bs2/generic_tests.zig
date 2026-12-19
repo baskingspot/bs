@@ -8,6 +8,54 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a queued factory method takes an anonymous record by value and tracks its size across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const Rule = union(enum) { none, pair: struct { x: u8, y: ";
+    const tail = " } };\n" ++
+        \\const api = @import("list.zig");
+        \\const State = struct {
+        \\    stack: api.List(struct { rule: Rule, code: u8 }),
+        \\    rule: Rule,
+        \\    code: u8,
+        \\};
+        \\fn save(vm: *State) u8 {
+        \\    return vm.stack.append(.{ .rule = vm.rule, .code = vm.code });
+        \\}
+        \\export fn start() u8 {
+        \\    var vm: State = undefined;
+        \\    vm.rule = .none;
+        \\    vm.code = 10;
+        \\    return save(&vm);
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "i64" ++ tail },
+        .{ .path = "list.zig", .bytes =
+        \\fn aligned(comptime T: type, buf: []align(16) u8, n: usize) error{Empty}![]align(@alignOf(T)) T {
+        \\    if (n == 0) return error.Empty;
+        \\    const ptr: [*]align(@alignOf(T)) T = @ptrCast(buf.ptr);
+        \\    return ptr[0..n];
+        \\}
+        \\pub fn List(comptime T: type) type {
+        \\    return struct {
+        \\        n: u8,
+        \\        pub fn append(self: *@This(), item: T) u8 {
+        \\            _ = self;
+        \\            var data: [64]u8 align(16) = undefined;
+        \\            const result = aligned(T, &data, 2) catch return 0;
+        \\            result[1] = item;
+        \\            return result[1].code + @sizeOf(T);
+        \\        }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = head ++ "i32" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 26);
+}
+
 test "factory slice fields preserve captured record elements" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -20,6 +68,22 @@ test "factory slice fields preserve captured record elements" {
         \\    return view.items[1].value;
         \\}
     , "start", 42);
+}
+
+test "a factory method initializes a mutable slice from an empty array of its captured record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { value: u8 };
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        items: []T,
+        \\        fn init() Self { return Self{ .items = &[_]T{} }; }
+        \\    };
+        \\}
+        \\export fn start() usize { return List(Item).init().items.len; }
+    , "start", 0);
 }
 
 test "factory slice fields accept reflected array elements from another file" {
@@ -706,11 +770,16 @@ test "a sibling table alias follows the returned factory's field namespace" {
         \\    const Table = tables.auto(u64, Entry);
         \\    const Entry = struct { line: u32 };
         \\};
+        \\fn make() Cache {
+        \\    return .{ .table = .{ .entries = undefined, .index = 17 }, .version = 42 };
+        \\}
         \\fn offset(bytes: []u8) usize {
         \\    const p: *Cache = @ptrCast(@alignCast(bytes));
         \\    return @intFromPtr(&p.version) - @intFromPtr(p);
         \\}
         \\export fn start() usize {
+        \\    const c = make();
+        \\    if (c.table.index != 17 or c.version != 42) return 0;
         \\    var buf: [64]u8 align(8) = undefined;
         \\    return offset(&buf);
         \\}
@@ -792,13 +861,16 @@ test "sibling table methods follow the returned declaration and its captures acr
         \\        pub const Element = T;
         \\        pub fn deinit(self: *@This(), out: *usize) void {
         \\            inline for (@typeInfo(T).@"struct".field_types) |Field| out.* += @sizeOf(Field);
+        \\            const Key = @FieldType(T, "key");
+        \\            const Value = @FieldType(T, "value");
+        \\            out.* += @sizeOf(Key) + 2 * @sizeOf(Value);
         \\            self.* = undefined;
         \\        }
         \\    };
         \\}
         },
     };
-    try tests.checkFiles(&s, &files, "start", 44);
+    try tests.checkFiles(&s, &files, "start", 72);
     // Each list uses the same Data declaration but captures a different V.
     var methods: usize = 0;
     for (s.committed.?.units.keys(), s.committed.?.units.values()) |key, unit| {
@@ -808,9 +880,9 @@ test "sibling table methods follow the returned declaration and its captures acr
     }
     try testing.expectEqual(4, methods);
     files[0].bytes = root ++ "u8 }; };";
-    try tests.checkFiles(&s, &files, "start", 42);
+    try tests.checkFiles(&s, &files, "start", 68);
     files[1].bytes = tables ++ " + 3; } }; }";
-    try tests.checkFiles(&s, &files, "start", 48);
+    try tests.checkFiles(&s, &files, "start", 74);
 }
 
 test "a computed slice child determines the return type and preserves the caller's storage" {
@@ -1194,9 +1266,13 @@ test "a nested method captures the parent factory's enum and slice element helpe
     try tests.checkFiles(&s, &files, "start", 43);
 }
 
-test "a nested column recovers a borrowed record from a copied pointer table" {
+test "a nested column recovers plain and borrowed records from a copied pointer table" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
+    const plain =
+        \\const lib = @import("lib.zig");
+        \\const Row = struct { line: u32, n: u32, file: u32 };
+    ;
     const types =
         \\const lib = @import("lib.zig");
         \\const Row = struct { data: []const u8, n: u32, kind: enum { a, b } };
@@ -1261,14 +1337,29 @@ test "a nested column recovers a borrowed record from a copied pointer table" {
     try tests.checkFiles(&s, &files, "start", 44);
     files[0].bytes = run ++ "const buf: []u8 = @ptrCast(&data); const bytes = buf[1..].ptr;" ++ read ++ edited;
     try tests.checkFiles(&s, &files, "start", error.ReachedUnreachable);
-    files[0].bytes = types ++ edited ++ "fn run(state: *State) []Row {" ++ storage ++ bytes ++
+    const escape = edited ++ "fn run(state: *State) []Row {" ++ storage ++ bytes ++
         \\    return state.table.column(.cost, bytes);
         \\}
         \\export fn start() usize { var state: State = undefined; return run(&state).len; }
     ;
+    inline for (.{ plain, types }) |schema| {
+        files[0].bytes = schema ++ escape;
+        try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+        files[0].bytes = schema ++ "fn run(state: *State) u8 {" ++ storage ++ bytes ++ read ++ edited;
+        try tests.checkFiles(&s, &files, "start", 43);
+    }
+    const rows = files[0].bytes;
+    files[0].bytes = types ++ edited ++ "fn run(state: *State) u8 { var data = [_]u64{ 8, 37 };" ++ bytes ++
+        \\    const xs = state.table.column(.id, bytes);
+        \\    xs[1] += 4;
+        \\    return @intCast(data[1] + xs.len + state.table.n);
+        \\}
+        \\export fn start() u8 { var state: State = undefined; return run(&state); }
+    ;
+    try tests.checkFiles(&s, &files, "start", 44);
+    files[1].bytes = head ++ middle ++ "0" ++ target ++ cast ++ tail;
     try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
-    files[0].bytes = run ++ bytes ++ read ++ edited;
-    try tests.checkFiles(&s, &files, "start", 43);
+    files[0].bytes = rows;
     files[1].bytes = head ++ middle ++ "1" ++ target ++ cast ++ tail;
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
     files[1].bytes = head ++ middle ++ slot ++ target ++ "@ptrCast(bytes)" ++ tail;
@@ -5462,6 +5553,30 @@ test "anytype incoming record slices preserve borrowed byte fields and child lay
     const Symbol = struct { name: ?[]const u8, location: ?Location };
     try tests.checkSource(&s, source ++ "return lend(items); }", "start", @sizeOf([2]Symbol) + @alignOf(Symbol));
     try testing.expectError(error.UnsupportedBody, s.begin(source ++ "return measure(items); }", "start"));
+}
+
+test "aligned many pointers can back records with const pointers and union arrays" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Cie = struct { id: usize };
+        \\const Rule = union(enum) { none, offset: i64, expression: []const u8 };
+        \\const Entry = struct { pc: usize, cie: *const Cie, rule: Rule, regs: [3]u16, rules: [3]Rule };
+        \\fn entries(bytes: [*]
+    ;
+    const tail =
+        \\u8, n: usize) []Entry {
+        \\    const ptr: [*]Entry = @ptrCast(bytes);
+        \\    return ptr[0..n];
+        \\}
+        \\export fn start() usize {
+        \\    var buf: [512]u8 align(8) = undefined;
+        \\    return entries(&buf, 2).len;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "align(8) " ++ tail, "start", 2);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "align(8) const " ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ tail, "start"));
 }
 
 test "incoming record slices keep inline bytes and optional error storage across byte views" {

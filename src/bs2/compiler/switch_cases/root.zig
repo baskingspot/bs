@@ -923,7 +923,7 @@ const Reader = struct {
             for (body[0 .. body.len - 2]) |prefix| if (r.zir.instructions.items(.tag)[@backingInt(prefix)] != .dbg_stmt) return error.UnsupportedExpression;
             // Lower the whole scope on the selected edge so that a binding's
             // initializer or a statement call runs before the break operand.
-            if (r.mode == .inferred) for (nested) |child| {
+            if (r.mode == .inferred or r.mode == .return_expression) for (nested) |child| {
                 if (r.zir.instructions.items(.tag)[@backingInt(child)] == .dbg_var_val or r.statementCall(child)) return .init(body, i.toRef(), index);
             };
             const outer = reader.target == r.target;

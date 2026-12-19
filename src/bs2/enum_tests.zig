@@ -2011,6 +2011,25 @@ test "target stack growth follows builtin aliases in comparisons and switches" {
     try tests.checkSource(&s, builtin ++ body, "start", 42);
 }
 
+test "target architecture arguments retain std.Target.Cpu.Arch identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const platform = @import("builtin");
+        \\const sp = reg(platform.target.cpu.arch);
+        \\fn reg(arch: Arch) u16 { return switch (arch) { .x86_64 => 7, else => 31 }; }
+        \\export fn start() u16 { return sp; }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = body ++ "const Arch = @import(\"std\").Target.Cpu.Arch;" },
+        .{ .path = "std:std.zig", .bytes = "pub const Target = @import(\"Target.zig\");" },
+        .{ .path = "std:Target.zig", .bytes = "pub const Cpu = struct { pub const Arch = enum { aarch64, x86_64 }; };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 7);
+    files[0].bytes = body ++ "const Arch = enum { aarch64, x86_64 };";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
 test "target byte order arguments retain std.lang.Endian identity" {
     var s = Session.init(gpa);
     defer s.deinit();

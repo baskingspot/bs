@@ -887,6 +887,13 @@ const Snapshot = struct {
                     try session.saveDiagnostic(.at(u.file, .{ .line = u.line + proof.site.line, .column = proof.site.column }, .{ .expression_failure = error.UnsupportedBody }));
                     return error.UnsupportedBody;
                 };
+                if (dep.require_storage) |site| {
+                    const callee = if (r.kind == .call) s.units.getPtr(r.target) else null;
+                    if (callee == null or !callee.?.retention.returns_storage) {
+                        try session.saveDiagnostic(.at(u.file, .{ .line = u.line + site.line, .column = site.column }, .{ .expression_failure = error.UnsupportedBody }));
+                        return error.UnsupportedBody;
+                    }
+                }
                 if (dep.require_reads) |proof| {
                     const callee = if (r.kind == .call) s.units.getPtr(r.target) else null;
                     if (callee == null or !proof.slots.subsetOf(callee.?.retention.read_addresses)) {

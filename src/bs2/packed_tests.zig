@@ -1305,6 +1305,33 @@ test "packed local aliases share storage while value copies stay fixed" {
     , "start", 0x63);
 }
 
+test "a packed write after try initializes only the bits on the continuing path" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn take(n: u8) error{ReadFailed, EndOfStream}!u8 {
+        \\    if (n == 0) return error.ReadFailed;
+        \\    return n;
+        \\}
+        \\fn read(n: u8) error{ReadFailed, EndOfStream, Overflow}!u8 {
+        \\    const Byte = packed struct { bits: u7, more: bool };
+        \\    var byte: Byte = undefined;
+    ;
+    const tail =
+        \\    const extended: u8 = byte.bits;
+        \\    return extended;
+        \\}
+        \\export fn probe() u8 { return read(0xab) catch 255; }
+    ;
+    try tests.checkSource(&s, head ++ "byte = @bitCast(try take(n));" ++ tail, "probe", 43);
+    inline for (.{
+        "byte.more = (try take(n)) != 0;",
+        "if (n != 1) byte = @bitCast(try take(n));",
+        "if (n == 1) { byte.more = true; } else { byte = @bitCast(try take(n)); }",
+        "_ = try take(n); _ = &byte;",
+    }) |body| try testing.expectError(error.Uninitialized, s.begin(head ++ body ++ tail, "probe"));
+}
+
 test "packed field pointer aliases an initially undefined local" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -394,6 +394,20 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
         const inst = body[pos];
         const tag = z.tag(inst);
         switch (tag) {
+            .loop => {
+                if (scope != .runtime_body or !counter or n == statements.len or tree.nodeTag(statements[n]) != .assign_destructure) continue;
+                const ds = tree.assignDestructure(statements[n]);
+                if (ds.comptime_token != null or z.data(inst).pl_node.src_node.toAbsolute(scope.runtime_body) != ungroup(tree, ds.ast.value_expr)) return error.UnsupportedBody;
+                for (ds.ast.variables) |variable| {
+                    const decl = tree.fullVarDecl(variable) orelse return error.UnsupportedBody;
+                    if (decl.ast.type_node != .none or decl.comptime_token != null or tree.tokenTag(decl.ast.mut_token) != .keyword_const) return error.UnsupportedBody;
+                    if (body.len - pos <= 2 or z.tag(body[pos + 1]) != .resolve_inferred_alloc or z.tag(body[pos + 2]) != .dbg_var_ptr) return error.UnsupportedBody;
+                    pos += 2;
+                }
+                counter = false;
+                n += 1;
+                continue;
+            },
             .elem_ptr_load => {
                 if (scope == .runtime_body and indexedConst(tree, zir, scope.runtime_body, body[pos..], statements[n..])) n += 1;
                 continue;
@@ -535,7 +549,9 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
             const inner = z.data(inst).str_op.operand.toIndex() orelse return error.UnsupportedBody;
             if (tree.nodeTag(stmt) != .simple_var_decl or z.tag(inner) != .loop or z.data(inner).pl_node.src_node.toAbsolute(scope.runtime_body) != tree.simpleVarDecl(stmt).ast.init_node.unwrap()) return error.UnsupportedBody;
             counter = false;
-        } else if (tag == .store_node and scope != .step and tree.fullFor(stmt) != null) {
+        } else if (tag == .store_node and scope != .step and (tree.fullFor(stmt) != null or
+            (scope == .runtime_body and tree.nodeTag(stmt) == .assign_destructure and tree.fullFor(ungroup(tree, tree.assignDestructure(stmt).ast.value_expr)) != null)))
+        {
             // AstGen initializes the private index before evaluating the inputs.
             if (counter or !isCounter(zir, z.bin(inst))) return error.UnsupportedBody;
             counter = true;

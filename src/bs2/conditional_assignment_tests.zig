@@ -418,6 +418,60 @@ test "a labeled break initializes a returned aggregate field after its effects" 
     , "start", 42);
 }
 
+test "later return fields run once after either break from the first field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct { x: u8, y: u8 };
+        \\const Out = struct { pair: Pair, after: u8 };
+        \\var calls: u8 = 0;
+        \\fn mark(n: u8) u8 {
+        \\    calls += n;
+        \\    return calls;
+        \\}
+        \\fn make(n: ?u8) Out {
+        \\    return .{ .pair = pair: {
+        \\        if (n) |v| break :pair .{ .x = v, .y = mark(3) };
+        \\        break :pair .{ .x = 9, .y = mark(5) };
+        \\    }, .after = mark(1) };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = make(7);
+        \\    if (a.pair.x != 7 or a.pair.y != 3 or a.after != 4) return 1;
+        \\    const b = make(null);
+        \\    if (b.pair.x != 9 or b.pair.y != 9 or b.after != 10) return 2;
+        \\    return calls;
+        \\}
+    , "start", 10);
+}
+
+test "a labeled return field snapshots earlier reads before either break" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Source = struct { x: u8, flag: bool };
+        \\const Pair = struct { x: u8, y: u8 };
+        \\const Out = struct { before: u8, flag: bool, pair: ?Pair, after: u8 };
+        \\fn make(p: *Source, skip: bool) Out {
+        \\    return .{ .before = p.x, .flag = p.flag, .pair = pair: {
+        \\        p.x += 3;
+        \\        p.flag = false;
+        \\        if (skip) break :pair null;
+        \\        p.x += 2;
+        \\        break :pair .{ .x = p.x, .y = 5 };
+        \\    }, .after = p.x };
+        \\}
+        \\export fn start() u8 {
+        \\    var p: Source = .{ .x = 34, .flag = true };
+        \\    const a = make(&p, true);
+        \\    if (a.before != 34 or !a.flag or a.pair != null or a.after != 37) return 1;
+        \\    const b = make(&p, false);
+        \\    if (b.before != 37 or b.flag or b.after != 42) return 2;
+        \\    return b.pair.?.x;
+        \\}
+    , "start", 42);
+}
+
 test "branch hints leave short circuit and fallback effects on the selected edge" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -987,6 +1041,27 @@ test "a loop initializes nested fields directly in a qualified union payload" {
         \\}
         \\export fn start() u8 { return score(4); }
     , "start", 18);
+}
+
+test "typed if destructure joins both fields and propagates errors only from the selected arm" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn take(n: u8) !u8 {
+        \\    if (n == 0) return error.Empty;
+        \\    return n;
+        \\}
+        \\fn read(version: u8, n: u8) !u8 {
+        \\    const a: u8, const b: u8 = if (version >= 5) .{ try take(n), try take(n - 1) } else .{ version, 0 };
+        \\    return a * 3 + b;
+        \\}
+        \\export fn start() u8 {
+        \\    const x = read(4, 0) catch return 1;
+        \\    const y = read(5, 8) catch return 2;
+        \\    _ = read(5, 1) catch return x + y;
+        \\    return 3;
+        \\}
+    , "start", 43);
 }
 
 test "inferred block destructure snapshots distinct types before cleanup" {

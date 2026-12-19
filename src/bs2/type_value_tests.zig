@@ -3464,6 +3464,25 @@ test "union receivers snapshot values before later arguments and borrow pointers
     try testing.expectError(error.TypeMismatch, session.begin(head ++ "aligned(); }", "start"));
 }
 
+test "a tagged field borrows its offset for a const method receiver" {
+    const prefix = "const Address = union(enum) { one: u8, two: u16, fn read(a: *";
+    const suffix =
+        \\Address) u16 {
+        \\    return switch (a.*) { .one => |x| x, .two => |x| x };
+        \\} };
+        \\const Message = struct { header: u64, from: Address };
+        \\fn read(m: *const Message) u16 { return m.from.read(); }
+        \\export fn start() u16 {
+        \\    const m = Message{ .header = 0, .from = .{ .two = 513 } };
+        \\    return read(&m);
+        \\}
+    ;
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session, prefix ++ "const " ++ suffix, "start", 513);
+    try testing.expectError(error.TypeMismatch, session.begin(prefix ++ suffix, "start"));
+}
+
 test "a union value resolves its method in the declaring file" {
     var session = Session.init(gpa);
     defer session.deinit();
@@ -4398,6 +4417,57 @@ test "a tagged result preserves the selected pointer's pointee and ABI" {
     try tests.checkSource(&session, source, "start", 42);
 }
 
+test "a fallible tagged result borrows the exact const array" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head = "const Form = union(enum) { data: *const [";
+    const body =
+        \\]u8, other: u64 };
+        \\fn take(p: *[16]u8) error{Bad}!*[16]u8 {
+        \\    if (p[0] == 0) return error.Bad;
+        \\    return p;
+        \\}
+        \\fn parse(p: *[16]u8) error{Bad}!Form {
+        \\    return .{ .data = try take(p) };
+        \\}
+        \\export fn start() u8 {
+        \\    var a: [16]u8 = @splat(7);
+        \\    const form = parse(&a) catch return 0;
+    ;
+    const read = "a[15] = 35; return form.data[0] + form.data[15]; }";
+    try tests.checkSource(&session, head ++ "16" ++ body ++ read, "start", 42);
+    try testing.expectError(error.TypeMismatch, session.begin(head ++ "17" ++ body ++ read, "start"));
+    try testing.expectError(error.UnsupportedBody, session.begin(head ++ "16" ++ body ++ "form.data[0] = 2; return a[0]; }", "start"));
+}
+
+test "a tagged byte slice requires and preserves its zero sentinel" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head =
+        \\const Form = union(enum) { string: [:0]const u8, other: u64 };
+        \\fn take(bytes: []u8, comptime end: u8) error{Short}![:end]u8 {
+        \\    if (bytes.len == 0) return error.Short;
+        \\    return bytes[0 .. bytes.len - 1 :end];
+        \\}
+        \\fn parse(bytes: []u8) error{Short}!Form {
+        \\    return .{ .string =
+    ;
+    const tail =
+        \\    };
+        \\}
+        \\fn read(p: [:0]const u8) u8 { return p[0] + p[1] + p[p.len]; }
+        \\export fn start() u8 {
+        \\    var bytes = [_]u8{ 4, 7, 0 };
+        \\    const form = parse(&bytes) catch return 0;
+        \\    bytes[0] = 35;
+        \\    return read(form.string);
+        \\}
+    ;
+    try tests.checkSource(&session, head ++ "try take(bytes, 0)" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, session.begin(head ++ "try take(bytes, 1)" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, session.begin(head ++ "bytes" ++ tail, "start"));
+}
+
 test "tagged pointer payloads preserve access and cannot escape the caller" {
     var session = Session.init(gpa);
     defer session.deinit();
@@ -4746,6 +4816,34 @@ test "a sibling parameter layout resolves qualified and optional enum fields" {
     try tests.checkFiles(&session, &files, "start", 42);
 }
 
+test "a fallible sibling result copies a partially filled array of imported records" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Items = @import("items.zig");
+        \\const Module = struct {
+        \\    const Batch = struct { buf: [2]Items.Item, len: usize };
+        \\    fn load(n: usize) error{Empty}!Batch {
+        \\        if (n == 0) return error.Empty;
+        \\        var batch: Batch = .{ .buf = undefined, .len = n };
+        \\        batch.buf[0] = .{ .x = 41 };
+        \\        return batch;
+        \\    }
+        \\    fn read(n: usize) usize {
+        \\        const b = load(n) catch return 7;
+        \\        return b.buf[0].x + b.len;
+        \\    }
+        \\};
+        \\export fn start() usize { return Module.read(1) + Module.read(0); }
+        },
+        .{ .path = "items.zig", .bytes = "pub const Item = struct { x: usize };" },
+    };
+    try tests.checkFiles(&session, &files, "start", 49);
+    files[1].bytes = "pub const Item = struct { x: usize, bytes: []const u8 = undefined };";
+    try testing.expectError(error.UnsupportedBody, session.beginFiles(&files, "start"));
+}
+
 test "a fallible record return preserves inline union storage and undefined elements" {
     var session = Session.init(gpa);
     defer session.deinit();
@@ -4844,6 +4942,22 @@ test "a returned slice of inline union elements borrows the table" {
         .{ .path = "inner.zig", .bytes = "pub const Inner = union(enum) { small: u8, big: u32 };" },
     };
     try tests.checkFiles(&session, &files, "start", 42);
+    const select = table ++
+        \\fn get(p: *const Inner) u8 { const v = p.*; return v.small; }
+        \\fn change(p: *Inner) u8 { const v = p.*; return v.small; }
+        \\fn pick(t: *const Table, ids: []const u8) u8 {
+        \\    var sum: u8 = 0;
+        \\    for (ids) |id| {
+        \\        const selected = for (t.items()) |*item| {
+        \\            if (get(item) == id) break item;
+        \\        } else { continue; };
+        \\        sum +=
+    ;
+    const tail = "(selected); } return sum; } export fn start() u8 {" ++ init ++ "return pick(&t, \"\\x25\\x25\\x06\"); }";
+    files[0].bytes = select ++ "get" ++ tail;
+    try tests.checkFiles(&session, &files, "start", 74);
+    files[0].bytes = select ++ "change" ++ tail;
+    try testing.expectError(error.TypeMismatch, session.beginFiles(&files, "start"));
     files[0].bytes = table ++ "fn escape() []const Inner {" ++ init ++ "return t.items(); } export fn start() usize { return escape().len; }";
     try testing.expectError(error.UnsupportedBody, session.beginFiles(&files, "start"));
     const local =

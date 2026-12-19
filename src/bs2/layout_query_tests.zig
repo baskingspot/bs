@@ -124,6 +124,9 @@ test "namespace field lists follow edits to the reflected struct" {
         try tests.checkSource(&s, prefix ++ "const Elem = struct { a: u32, b: u8 align(8), c: u8 };" ++ suffix, "start", 20);
         try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const Elem = enum { a, b };" ++ suffix, "start"));
     }
+    const reflected = "const Elem = struct { a: u64, b: Row };" ++ body ++ "export fn start() usize { return count(); }";
+    try tests.checkSource(&s, "const Row = struct { data: []const u8, opt: ?struct { cols: []u8 } };" ++ reflected, "start", 66);
+    try tests.checkSource(&s, "const Row = struct { data: []const u8, opt: ?struct { n: u64, cols: []u8 } };" ++ reflected, "start", 74);
 }
 
 test "nested result sizes its pointer array from the factory and cannot publish local bytes" {

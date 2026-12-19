@@ -10,6 +10,73 @@ const ir = @import("ir");
 
 pub const Descriptor = enum { constant, input, unknown };
 
+// The hidden result follows the slice's two input words. Each return must
+// write both words verbatim. Later fields may call scalar constructors
+// or copy subrecords, but cannot overwrite the returned descriptor.
+pub fn returnsStorage(f: ir.Function) bool {
+    var start: usize = 0;
+    var found = false;
+    for (f.blocks) |block| {
+        defer start = block.end;
+        if (block.exit != .ret) continue;
+        if (block.exit.ret != 2) return false;
+        var pair: u2 = 0;
+        for (f.values[start..block.end]) |v| switch (v.kind) {
+            .store => |st| {
+                if (st.ptr != 2 and f.values[st.ptr].kind != .alloc) {
+                    pair = 0;
+                } else if (st.ptr == 2 and st.offset < 16) {
+                    if (v.width != .qword or st.value > 1 or st.offset != st.value * 8) return false;
+                    pair |= @as(u2, 1) << @intCast(st.value);
+                }
+            },
+            .call => |c| {
+                if (c.target != null or c.abi.extended_result != null or c.len != 1) return false;
+                const arg = f.values[f.arguments[c.start]].kind;
+                if (arg == .constant) continue;
+                if (arg != .binary or arg.binary.lhs != 1 or f.values[arg.binary.rhs].kind != .constant) return false;
+            },
+            .copy_bytes => |copy| {
+                const dest = f.values[copy.dst].kind;
+                if (dest != .binary or dest.binary.op != .add or dest.binary.lhs != 2) return false;
+                const offset = f.values[dest.binary.rhs].kind;
+                if (offset != .constant or offset.constant < 16) return false;
+            },
+            .parameter, .load, .constant, .alloc, .binary, .widen => {},
+            else => pair = 0,
+        };
+        if (pair != 3) return false;
+        found = true;
+    }
+    return found;
+}
+
+// A freshly initialized one-element stack slice. The call result must
+// still be untouched when its first word supplies the indexed address.
+pub fn freshStorage(values: []const ir.Value, args: []const ir.Ref, blocks: []const ir.Block, ptr: ir.Ref, size: u64) ?struct { call: ir.Ref, storage: ir.Ref } {
+    const addr = values[ptr].kind;
+    if (addr != .binary or addr.binary.pointer_check != .offset or addr.binary.op != .add) return null;
+    const base = addr.binary.lhs;
+    const load = values[base].kind;
+    if (load != .load or load.load.offset != 0) return null;
+    const ref = load.load.ptr;
+    const init = values[ref].kind;
+    if (init != .call or init.call.target != null or init.call.len != 3) return null;
+    const inputs = args[init.call.start..][0..3];
+    const storage = inputs[0];
+    for (blocks) |block| if (block.end > storage and block.end <= base) return null;
+    if (storage >= ref or values[storage].kind != .alloc or values[storage].kind.alloc.size != size) return null;
+    if (values[inputs[1]].kind != .constant or values[inputs[1]].kind.constant != 1) return null;
+    if (inputs[2] <= storage or values[inputs[2]].kind != .alloc) return null;
+    for (values[storage + 1 .. base], storage + 1..) |v, i| switch (v.kind) {
+        .alloc, .constant, .copy, .load => {},
+        .call => if (i != ref) return null,
+        .store => |st| if (st.ptr <= ref or values[st.ptr].kind != .alloc) return null,
+        else => return null,
+    };
+    return .{ .call = ref, .storage = storage };
+}
+
 // Look for writeSliceField's complete pair in the current block. A call
 // or an indirect store may have replaced either word through an alias.
 pub fn replacedSlice(values: []const ir.Value, blocks: []const ir.Block, ptr: ir.Ref, offset: u32) bool {
@@ -494,6 +561,7 @@ pub fn byteUses(f: ir.Function) ByteUses {
 // still index the caller's full argument list.
 pub const Expansion = struct {
     values: []const ir.Value,
+    first: usize = 0,
     blocks: []const ir.Block,
     arguments: []const ir.Ref,
     inputs: []const ir.Ref,
@@ -502,6 +570,14 @@ pub const Expansion = struct {
 
     pub fn unused(f: Expansion) bool {
         return f.required.subsetOf(scanInputs(f, .unused, null));
+    }
+
+    pub fn readsAddress(f: Expansion, slot: usize) bool {
+        if (f.inputs[slot] >= f.first) return false;
+        var read = f;
+        read.required = .empty;
+        read.required.set(slot);
+        return scanInputs(read, .address, null).isSet(slot);
     }
 
     pub const Dispatch = struct { start: usize, end: usize, handle: ir.Ref };
@@ -571,7 +647,7 @@ const Scan = enum { unused, bytes, scalar, record, address };
 fn scanInputs(f: anytype, comptime mode: Scan, bytes: ?*ByteUses) Inputs {
     const expanded = @TypeOf(f) == Expansion;
     var scan = if (expanded)
-        ExpandedScan{ .inputs = f.inputs, .unused = f.required }
+        ExpandedScan{ .inputs = f.inputs, .unused = f.required, .first = f.first, .values = if (mode == .address) f.values else &.{} }
     else
         InputScan{ .values = f.values, .mode = mode };
     if (expanded) if (f.result) |ref| scan.use(ref);
@@ -612,8 +688,10 @@ fn scanInputs(f: anytype, comptime mode: Scan, bytes: ?*ByteUses) Inputs {
         .binary => |b| {
             // checkCopy compares (dst -| src) | (src -| dst) only to trap.
             // Charge both operands if the distance reaches any other use.
-            if (mode == .address and (b.op == .sub_sat or b.op == .bit_or)) continue;
-            if (expanded or scan.derivedInput(v) == null) scan.use(b.lhs);
+            if (!expanded and mode == .address and (b.op == .sub_sat or b.op == .bit_or)) continue;
+            if (expanded) {
+                if (mode != .address or b.op != .add or b.lhs >= f.first) scan.use(b.lhs);
+            } else if (scan.derivedInput(v) == null) scan.use(b.lhs);
             scan.use(b.rhs);
         },
         // The bound can trap but only the index flows to the result.
@@ -655,10 +733,19 @@ fn scanInputs(f: anytype, comptime mode: Scan, bytes: ?*ByteUses) Inputs {
 const ExpandedScan = struct {
     inputs: []const ir.Ref,
     unused: Inputs,
+    first: usize,
+    values: []const ir.Value,
 
     fn use(s: *ExpandedScan, ref: ir.Ref) void {
+        // Only one offset from a caller address can be deferred to its use.
+        // A second offset charges the first before it loses its identity.
+        const base = if (ref >= s.first and ref - s.first < s.values.len) blk: {
+            const v = s.values[ref - s.first];
+            if (v.kind == .binary and v.kind.binary.op == .add) break :blk v.kind.binary.lhs;
+            break :blk ref;
+        } else ref;
         var slots = s.unused.iterator(.{});
-        while (slots.next()) |slot| if (s.inputs[slot] == ref) s.unused.unset(slot);
+        while (slots.next()) |slot| if (s.inputs[slot] == base) s.unused.unset(slot);
     }
 };
 

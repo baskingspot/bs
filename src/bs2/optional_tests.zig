@@ -9,6 +9,52 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "try replaces an optional record through a pointer only on success" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Cache = struct { bytes: []const u8, version: u16 };
+        \\const Unit = struct { cache: ?Cache };
+        \\fn make(fail: bool) !Cache {
+        \\    if (fail) return error.Bad;
+        \\    return .{ .bytes = "(", .version = 2 };
+        \\}
+        \\fn fill(u: *Unit, fail: bool) !void { u.cache = try make(fail); }
+        \\export fn start() u16 {
+        \\    var u: Unit = .{ .cache = null };
+        \\    fill(&u, false) catch return 1;
+        \\    fill(&u, true) catch {
+        \\        const c = u.cache orelse return 3;
+        \\        return c.version + c.bytes[0];
+        \\    };
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
+test "a returned for expression selects an element address or null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { code: u64, value: u8 };
+        \\const Table = struct {
+        \\    items: []Item,
+        \\    fn get(t: *const Table, code: u64) ?*const Item {
+        \\        return for (t.items) |*it| {
+        \\            if (it.code == code) break it;
+        \\        } else null;
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var items = [_]Item{ .{ .code = 3, .value = 7 }, .{ .code = 5, .value = 42 } };
+        \\    const t = Table{ .items = &items };
+        \\    if (t.get(6) != null) return 1;
+        \\    const found = t.get(5) orelse return 2;
+        \\    return found.value;
+        \\}
+    , "start", 42);
+}
+
 test "recursive slice of optional records leaves the next field intact" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -280,14 +326,24 @@ test "temporary records lay out optional arrays of slices beside a slice table" 
         \\    pair: ?[2][]const u8,
         \\    dirs: []const []const u8,
         \\    guard: u8,
-        \\    fn init(dirs: []const []const u8) Paths {
+        \\    fn init(have: bool, first: []const u8) Paths {
+        \\        const dirs: []const []const u8 = &.{ "abcdef", "x" };
+        \\        if (have) return .{ .pair = .{ first, "xy" }, .dirs = dirs, .guard = 39 };
         \\        return .{ .pair = null, .dirs = dirs, .guard = 39 };
         \\    }
         \\};
         \\fn read(p: *const Paths) u8 {
+        \\    if (p.pair) |v| {
+        \\        if (v[0].len != 1 or v[1][1] != 'y') return 0;
+        \\        return p.guard + @as(u8, @intCast(v[0].len + v[1].len));
+        \\    }
+        \\    if (p.dirs[0][5] != 'f') return 0;
         \\    return p.guard + @as(u8, @intCast(p.dirs[1].len));
         \\}
-        \\export fn start() u8 { return read(&.init(&.{ "abcdef", "hey" })); }
+        \\export fn start() u8 {
+        \\    if (read(&.init(false, "")) != 40) return 0;
+        \\    return read(&.init(true, "a"));
+        \\}
     , "start", 42);
 }
 
@@ -396,6 +452,42 @@ test "caching a record with a slice keeps its borrow on the same receiver" {
     , "start"));
 }
 
+test "reset through a pointer restores nested defaults and clears a cached record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Rule = union(enum) { reg: u8, none, expression: []const u8 };
+        \\const Range = struct { start: usize, len: u8 };
+        \\const Row = struct {
+        \\    offset: u64 = 17,
+        \\    rule: Rule = .none,
+        \\    columns: Range = .{ .start = undefined, .len = 25 },
+        \\};
+        \\const Vm = struct { current: Row, cached: ?Row };
+        \\fn reset(vm: *Vm) void {
+        \\    vm.current = .{};
+        \\    vm.cached = null;
+        \\}
+        \\fn run(vm: *Vm) u8 {
+        \\    vm.cached = vm.current;
+        \\    if (vm.cached == null) return 1;
+        \\    reset(vm);
+        \\    if (vm.cached != null) return 2;
+        \\    return 0;
+        \\}
+        \\export fn start() u8 {
+        \\    var vm: Vm = undefined;
+        \\    vm.current.offset = 91;
+        \\    vm.current.columns.start = 12;
+        \\    vm.current.columns.len = 3;
+        \\    vm.current.rule = .{ .reg = 8 };
+        \\    if (run(&vm) != 0) return 3;
+        \\    if (vm.current.rule != .none) return 4;
+        \\    return @as(u8, @intCast(vm.current.offset)) + vm.current.columns.len;
+        \\}
+    , "start", 42);
+}
+
 test "testing an optional anonymous record for null does not read its slice" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -410,6 +502,26 @@ test "testing an optional anonymous record for null does not read its slice" {
         \\    const data = Raw{ .words = .{ 0, 0, 0, 0 }, .byte = 17 };
         \\    const full = Raw{ .words = .{ 23, 1, 0, 1 }, .byte = 11 };
         \\    return read(@ptrCast(&data)) + read(@ptrCast(&full));
+        \\}
+    , "start", 40);
+}
+
+test "a borrowed slice element exposes its optional record in place" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const State = struct { last: ?struct { n: u64, items: []const u8 }, after: u8 };
+        \\fn read(bytes: [*]u8, len: usize) u8 {
+        \\    const rows: [*]State = @ptrCast(@alignCast(bytes));
+        \\    var n: u8 = 0;
+        \\    for (rows[0..len]) |*s| {
+        \\        if (s.last) |*lr| { n += @intCast(lr.n); } else { n += s.after; }
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    var data = [_]u64{ 0, 0, 0, 0, 17, 23, 1, 0, 1, 11 };
+        \\    return read(@ptrCast(&data), 2);
         \\}
     , "start", 40);
 }
@@ -1406,6 +1518,47 @@ test "a null break skips writes and joins both words of an aligned slice" {
     , "start", 19);
 }
 
+test "an optional slice break crosses a void label from a loop or nested guard" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(x: u8, bytes: []const u8) ?[]const u8 {
+        \\    if (x == 0) return null;
+        \\    return bytes[1..];
+        \\}
+        \\fn run(n: u8, xs: ?[]const u8) u8 {
+        \\    var count: u8 = 0;
+        \\    const value: ?[]const u8 = outer: {
+        \\        if (n == 0) { break :outer null; }
+        \\        inner: {
+        \\            const bytes = xs orelse break :inner;
+        \\            if (bytes.len < 2) break :inner;
+        \\            for (bytes) |x| {
+        \\                count += 1;
+        \\                if (x == 1) continue;
+        \\                if (pick(x, bytes)) |view| break :outer view;
+        \\            }
+        \\            if (xs) |again| {
+        \\                if (pick(n - 1, again)) |view| break :outer view;
+        \\            }
+        \\            count += 10;
+        \\        }
+        \\        count += 20;
+        \\        break :outer null;
+        \\    };
+        \\    if (value) |v| return count + @as(u8, @intCast(v.len)) + v[0];
+        \\    return count;
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(0, "abc") != 0) return 1;
+        \\    if (run(1, null) != 20 or run(1, "a") != 20) return 2;
+        \\    if (run(1, "\x01\x00") != 32) return 3;
+        \\    if (run(2, "\x01\x00") != 3) return 4;
+        \\    return run(1, "\x00\x26\x04");
+        \\}
+    , "start", 42);
+}
+
 test "guarded breaks skip optional initializers and their dependent calls" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -2247,32 +2400,40 @@ test "incomplete pointer captures an optional record before clearing it" {
     ;
     var s = Session.init(gpa);
     defer s.deinit();
-    var files = [_]Session.Source{
-        .{ .path = "root.zig", .bytes = source },
-        .{ .path = "child.zig", .bytes = "const File = @import(\"file.zig\"); pad: i96, input: ?File," },
-        .{ .path = "file.zig", .bytes = "handle: i32, flags: Flags, const Flags = struct { nonblocking: bool };" },
-    };
-    try s.beginFiles(&files, "start");
-    const File = struct { handle: i32, flags: struct { nonblocking: bool } };
-    const Child = struct { pad: i96, input: ?File };
-    var cells: [64]memory.Cell = undefined;
-    var mem = memory.Memory.init(&cells);
-    const graph = try tests.prepareGraph(&s, "root.zig:take", &mem);
-    const ptr = try mem.alloc(@sizeOf(Child), @alignOf(Child));
-    const input = ptr + @offsetOf(Child, "input");
-    var frames: [4]ir.Frame = undefined;
-    var scratch: [64]u64 = undefined;
-    try mem.store(input + @sizeOf(File), 1, 0);
-    try testing.expectEqual(7, try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 32 }, &mem));
-    try mem.store(input + @offsetOf(File, "handle"), 4, 1234);
-    try mem.store(input + @offsetOf(File, "flags"), 1, 1);
-    try mem.store(input + @sizeOf(File), 1, 1);
-    try testing.expectEqual(1234, try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 32 }, &mem));
-    try testing.expectEqual(0, try mem.load(input + @sizeOf(File), 1));
-    s.cancel();
-
-    files[2].bytes = "handle: i32, data: []const u8,";
-    try testing.expectError(error.UnsupportedSignature, s.beginFiles(&files, "start"));
+    inline for (.{
+        struct { handle: i32, flags: struct { nonblocking: bool } },
+        struct { handle: i32, data: []const u8 },
+    }, .{
+        "handle: i32, flags: Flags, const Flags = struct { nonblocking: bool };",
+        "handle: i32, data: []const u8,",
+    }) |File, decl| {
+        try s.beginFiles(&.{
+            .{ .path = "root.zig", .bytes = source },
+            .{ .path = "child.zig", .bytes = "const File = @import(\"file.zig\"); pad: i96, input: ?File," },
+            .{ .path = "file.zig", .bytes = decl },
+        }, "start");
+        defer s.cancel();
+        const Child = struct { pad: i96, input: ?File };
+        var cells: [128]memory.Cell = undefined;
+        var mem = memory.Memory.init(&cells);
+        const graph = try tests.prepareGraph(&s, "root.zig:take", &mem);
+        const ptr = try mem.alloc(@sizeOf(Child), @alignOf(Child));
+        const input = ptr + @offsetOf(Child, "input");
+        var frames: [4]ir.Frame = undefined;
+        var scratch: [64]u64 = undefined;
+        try mem.store(input + @sizeOf(File), 1, 0);
+        try testing.expectEqual(7, try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 32 }, &mem));
+        try mem.store(input + @offsetOf(File, "handle"), 4, 1234);
+        if (@hasField(File, "flags")) {
+            try mem.store(input + @offsetOf(File, "flags"), 1, 1);
+        } else {
+            try mem.store(input + @offsetOf(File, "data"), 8, ptr);
+            try mem.store(input + @offsetOf(File, "data") + 8, 8, 0);
+        }
+        try mem.store(input + @sizeOf(File), 1, 1);
+        try testing.expectEqual(1234, try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 32 }, &mem));
+        try testing.expectEqual(0, try mem.load(input + @sizeOf(File), 1));
+    }
 }
 
 test "nested optional storage snapshots a dereferenced record through an incomplete pointer" {
@@ -4040,6 +4201,29 @@ test "optional slices preserve sentinel requirements and reject escaping borrows
     try testing.expectError(error.TypeMismatch, s.begin(id ++ "fn get() ?[]u8 { return id(\"ab\"); }" ++ main, "start"));
     try testing.expectError(error.UnsupportedBody, s.begin(id ++ "fn get() ?[]const u8 { const a = [_]u8{1,2}; return id(&a); }" ++ main, "start"));
     try testing.expectError(error.UnsupportedSignature, s.begin("export fn get() ?[]const u8 { return null; }" ++ main, "start"));
+}
+
+test "generic optional slices distinguish a zero sentinel from null and plain slices" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const get = "fn get(comptime which: []const u8, present: bool) ?";
+    const body =
+        \\    if (!present) return null;
+        \\    return if (which.len == 1) "abc" else "";
+        \\}
+        \\export fn start() u8 {
+        \\    const x = get("a", true) orelse return 1;
+        \\    const y = get("", true) orelse return 2;
+        \\    if (get("a", false) != null) return 3;
+        \\    return x[1] + x[x.len] + y[y.len];
+        \\}
+    ;
+    try tests.checkSource(&s, get ++ "[:0]const u8 {" ++ body, "start", 'b');
+    try tests.checkSource(&s, get ++ "[]const u8 {" ++ body, "start", error.OutOfBounds);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn get(comptime _: bool, xs: []const u8) ?[:0]const u8 { return xs; }
+        \\export fn start() u8 { return get(true, "abc").?[0]; }
+    , "start"));
 }
 
 test "expanded returns and breaks stop polling an optional slice" {

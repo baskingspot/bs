@@ -11,6 +11,8 @@ const names = @import("names");
 
 pub const Callback = @import("Callback.zig");
 
+const Sentinel = union(enum) { zero, parameter: usize };
+
 /// Indices count source parameters, including comptime arguments.
 pub const Type = union(enum) {
     ref: Inst.Ref,
@@ -27,7 +29,7 @@ pub const Type = union(enum) {
         child: union(enum) { parameter: usize, type_of: usize, named: Inst.Index, capture: u16, ref: Inst.Ref },
         writable: bool,
         alignment: ?Inst.Ref = null,
-        many_sentinel: ?union(enum) { zero, parameter: usize } = null,
+        many_sentinel: ?Sentinel = null,
         many: bool = false,
     },
     type_of: usize,
@@ -40,7 +42,7 @@ pub const Type = union(enum) {
 
 pub const Slice = struct {
     parameter: ?usize,
-    sentinel: ?usize = null,
+    sentinel: ?Sentinel = null,
     elem: Inst.Ref,
     writable: bool,
     aligned: ?Inst.Index = null,
@@ -776,13 +778,17 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
     const inst = zir.instructions.get(@backingInt(last));
     if (body.len == 2 and inst.tag == .block) return addressChoice(zir, body[0], last, params);
     if (body.len != 1 and inst.tag != .ptr_type) return error.UnsupportedSignature;
-    if (body.len == 2 and inst.tag == .ptr_type and inst.data.ptr_type.flags.has_sentinel and (inst.data.ptr_type.size == .many or inst.data.ptr_type.size == .slice)) {
+    if (inst.tag == .ptr_type and inst.data.ptr_type.flags.has_sentinel and (inst.data.ptr_type.size == .many or inst.data.ptr_type.size == .slice)) {
         const ptr = inst.data.ptr_type;
         var flags = ptr.flags;
         flags.has_sentinel = false;
         if (ptr.size == .slice) flags.is_mutable = false;
         if (@as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
         const info = zir.extraData(Inst.PtrType, ptr.payload_index);
+        // AstGen folds the coercion to u8, leaving no as_node.
+        if (body.len == 1 and ptr.size == .slice and info.data.elem_type == .u8_type and zir.extra[info.end] == @backingInt(Inst.Ref.zero_u8))
+            return .{ .slice = .{ .parameter = null, .sentinel = .zero, .elem = .u8_type, .writable = ptr.flags.is_mutable } };
+        if (body.len != 2) return error.UnsupportedSignature;
         const first = zir.instructions.get(@backingInt(body[0]));
         if (first.tag != .as_node or zir.extra[info.end] != @backingInt(body[0].toRef())) return error.UnsupportedSignature;
         const cast = zir.extraData(Inst.As, first.data.pl_node.payload_index).data;
@@ -801,7 +807,7 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
         if (sentinel != .parameter) return error.UnsupportedSignature;
         return .{ .slice = .{
             .parameter = try Slice.childParameter(child),
-            .sentinel = sentinel.parameter,
+            .sentinel = .{ .parameter = sentinel.parameter },
             .elem = info.data.elem_type,
             .writable = ptr.flags.is_mutable,
         } };

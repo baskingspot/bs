@@ -281,13 +281,18 @@ test "undefined memset poisons only the selected Debug bytes and leaves replay s
     }
 }
 
-test "a generic clear poisons exactly the live records including padding" {
+test "a generic clear poisons exactly the live records and tagged unions including padding" {
+    try checkClear("struct { tag: u8, name: ?[]const u8 }", @sizeOf(struct { tag: u8, name: ?[]const u8 }));
+    try checkClear("union(enum) { empty, done }", @sizeOf(union(enum) { empty, done }));
+    try checkClear("union(enum) { empty, bytes: []const u8 }", @sizeOf(union(enum) { empty, bytes: []const u8 }));
+}
+
+fn checkClear(comptime item: []const u8, comptime stride: usize) !void {
     var s = Session.init(gpa);
     defer s.deinit();
     _ = try s.request("root.zig", null);
-    try testing.expectEqualStrings("api.zig", (try s.supply(
+    try testing.expectEqualStrings("api.zig", (try s.supply("const Item = " ++ item ++ ";" ++
         \\const api = @import("api.zig");
-        \\const Item = struct { tag: u8, name: ?[]const u8 };
         \\items: api.List(Item),
         \\export fn wipe(ctx: *anyopaque) void {
         \\    const buf: *@This() = @ptrCast(@alignCast(ctx));
@@ -319,8 +324,7 @@ test "a generic clear poisons exactly the live records including padding" {
         if (std.mem.endsWith(u8, s.state.building.units.keys()[job.ticket.index], ":clear")) break job;
     } else return error.TestUnexpectedResult;
     const scratch = try arena.allocator().alloc(u64, job.input.values.len);
-    const stride = @sizeOf(struct { tag: u8, name: ?[]const u8 });
-    var cells: [5 * stride + 24]memory.Cell = undefined;
+    var cells: [std.mem.alignForward(usize, 5 * stride, 8) + 24]memory.Cell = undefined;
     var mem = memory.Memory.init(&cells);
     const base = try mem.alloc(5 * stride, 8);
     const list = try mem.alloc(24, 8);

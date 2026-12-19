@@ -220,6 +220,50 @@ test "nested optional error payloads keep slice types and anonymous enum tags" {
     , "start", 42);
 }
 
+test "an optional field takes a returned array slot but cannot publish a callee local" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Items = @import("views.zig");
+        \\const E = error{Empty};
+        \\const Module = struct {
+        \\    slot: ?(E!Batch) = null,
+        \\    const Batch = struct { buf: [2]Items.Item, len: usize };
+        \\    fn load() E!Batch {
+    ;
+    const tail =
+        \\    }
+        \\    fn get(c: *Module) E!*Batch {
+        \\        if (c.slot == null) c.slot = load();
+        \\        return if (c.slot.?) |*b| b else |err| err;
+        \\    }
+        \\};
+        \\export fn start() usize {
+        \\    var c: Module = .{};
+        \\    const b = Module.get(&c) catch return 7;
+    ;
+    const read_len = tail ++ "return b.len; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "return error.Empty;" ++ read_len },
+        .{ .path = "views.zig", .bytes = "pub const Item = struct { x: []const u8 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 7);
+    files[0].bytes = head ++
+        \\var batch: Batch = .{ .buf = undefined, .len = 1 };
+        \\var local: [1]u8 = .{41};
+        \\batch.buf[0] = .{ .x = &local };
+        \\return batch;
+    ++ read_len;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    files[1].bytes = "pub const Item = struct { x: usize };";
+    files[0].bytes = head ++
+        \\var batch: Batch = .{ .buf = undefined, .len = 1 };
+        \\batch.buf[0] = .{ .x = 41 };
+        \\return batch;
+    ++ tail ++ "return b.buf[0].x + b.len; }";
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "optional error fields cache failures and lend the stored success payload" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -6580,6 +6624,36 @@ test "fallible forwarding cannot restore an erased slice sentinel" {
     try testing.expectError(error.TypeMismatch, s.begin("fn get() ![]const u8 { return \"abc\"; }" ++ body, "main"));
     try tests.checkSource(&s, terminated ++ body, "main", 3);
     try testing.expectEqual(3, s.committed.?.reused);
+}
+
+test "an expanded copy may read a temporary slice table but cannot publish its descriptors" {
+    const head =
+        \\const Handle = struct { ptr: ?*anyopaque };
+        \\var storage: [8]u8 = undefined;
+        \\var saved: []const u8 = undefined;
+        \\fn alloc(h: Handle, n: usize) error{Bad}![]u8 {
+        \\    if (h.ptr != null) return error.Bad;
+        \\    return storage[0..n];
+        \\}
+        \\fn get(h: Handle, x: []const u8, y: []const u8) ![]const u8 {
+        \\    const result = try join(h, &.{ x, y });
+        \\    return result;
+        \\}
+        \\export fn start() u8 {
+        \\    const v = get(.{ .ptr = null }, "abc", "x*") catch return 0;
+        \\    return v[1];
+        \\}
+        \\inline fn join(h: Handle, paths: []const []const u8) ![]const u8 {
+        \\    const src = paths[1];
+        \\    const dst = try alloc(h, src.len);
+        \\    @memcpy(dst, src);
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "return dst; }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "return @as([*]const u8, @ptrCast(paths.ptr))[0..16]; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @as([*]const u8, @ptrCast(paths[1..].ptr))[0..16]; return dst; }", "start"));
+    try tests.checkSource(&s, head ++ "return src; }", "start", 42);
 }
 
 test "a fallible copy can return its allocation but not the local source on replay" {

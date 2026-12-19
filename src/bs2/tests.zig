@@ -3377,12 +3377,17 @@ test "for values save either break operand before cleanup and call else only on 
 }
 
 test "terminal break supplies the value and only exhaustion returns from the function" {
-    inline for (.{ "for (0..n) |i|", "while (i < n) : (i += 1)", "for (0..0) |i|" }, 0..) |loop, index| {
+    const body = " { if (i < skip) continue; break i; } else return n + 99;";
+    inline for (.{
+        "for (0..n) |i|" ++ body,
+        "while (i < n) : (i += 1)" ++ body,
+        "for (0..0) |i|" ++ body,
+        "blk: { for (0..n) |i| { if (i < skip) continue else break :blk i; } return n + 99; };",
+    }, 0..) |loop, index| {
         var s = Session.init(testing.allocator);
         defer s.deinit();
         const counter = if (index == 1) "var i: usize = 0;" else "";
         try s.begin("export fn pick(n: usize, skip: usize) usize {" ++ counter ++ "const value = " ++ loop ++
-            \\ { if (i < skip) continue; break i; } else return n + 99;
             \\    return value + 10;
             \\}
             \\export fn start() usize { return pick(2, 1); }

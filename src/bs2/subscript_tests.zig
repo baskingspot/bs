@@ -400,6 +400,23 @@ test "expanded operation stores keep both tags and reject borrowed descriptors" 
     try tests.checkSource(&s, head ++ add ++ add ++ tail, "start", error.ReachedUnreachable);
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var messages: [1]List.Element = undefined; b.add(.{ .action = .{ .value = 33, .bytes = &messages } });" ++ tail, "start"));
     try tests.checkSource(&s, head ++ "b.add(.{ .action = .{ .value = 18, .bytes = &.{} } });" ++ tail, "start", 27);
+
+    const start = comptime std.mem.find(u8, head, "export fn start").?;
+    const forward =
+        \\fn submit(op: Op) u32 {
+        \\    var items: [1]Op.Storage = undefined;
+        \\    var b = Batch.init(&items);
+        \\    b.add(op);
+    ++ tail ++
+        \\export fn start() u32 {
+        \\    var messages: [1]List.Element = undefined;
+        \\    return submit(.{ .action = .{ .value = 33, .bytes = &messages } });
+        \\}
+    ;
+    try tests.checkSource(&s, head[0..start] ++ forward, "start", 42);
+    // A body-only edit invalidates the constructor's slice proof.
+    const end = comptime std.mem.find(u8, head, ", .userdata").?;
+    try testing.expectError(error.UnsupportedBody, s.begin(head[0..end] ++ "[0..0]" ++ head[end..start] ++ forward, "start"));
 }
 
 test "mutable ordinary union slices check the declaration, writer and active member" {
@@ -1199,6 +1216,37 @@ test "borrowed loop captures forward pointer fields but not the caller's slots" 
     try testing.expectError(error.TypeMismatch, s.begin(local ++ "save(r, &tmp);" ++ tail, "main"));
 }
 
+test "a writable loop capture accepts a record with a fallible tagged field" {
+    const head =
+        \\const Value = union(enum) { number: u64, other: u8 };
+        \\const Attr = struct { link: ?*const u8, id: u64, value: Value };
+        \\fn parse(id: u64) error{Bad}!Value {
+        \\    if (id == 0) return error.Bad;
+        \\    return .{ .number = id + 1 };
+        \\}
+        \\fn fill(items: []
+    ;
+    const loop =
+        \\Attr, ids: []const u64) error{Bad}!void {
+        \\    for (items, ids) |*item, id| item.* = .{ .link = null, .id = id, .value = try parse(id) };
+        \\}
+        \\export fn start() u64 {
+        \\    var items: [2]Attr = undefined;
+        \\    const ids = [_]u64{ 7,
+    ;
+    const tail =
+        \\    };
+        \\    fill(&items, &ids) catch return 99;
+        \\    return items[0].id + items[1].value.number;
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ loop ++ "34" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ loop ++ "0" ++ tail, "start", 99);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ loop ++ "34" ++ tail, "start"));
+}
+
 test "borrowed loop captures update scalar fields without exposing descriptor slots" {
     const head =
         \\const Item = struct { link: ?*const u8, count: usize, bytes: []const u8 };
@@ -1453,6 +1501,45 @@ test "indexed record initializers keep many pointer borrows through element copi
     try testing.expect(s.state.building.units.get("root.zig:put").?.retention.stores_descriptor);
     s.cancel();
     try testing.expectError(error.UnsupportedBody, s.begin(put ++ "var tmp = [_]u8{ 5, 9 }; const view = tmp[0..bytes.len];" ++ store, "start"));
+}
+
+test "borrowed record slices preserve pointer identity across whole element copies" {
+    const head =
+        \\const Info = struct { x: usize };
+        \\const Entry = struct { pc: usize, info: *const Info };
+        \\const Ops = struct {
+        \\    get: *const fn ([]const Entry, usize) ?*const Entry = find,
+        \\    put: *const fn (*const Entry, []Entry, usize) void = populate,
+        \\};
+        \\export fn start() u8 { const ops = Ops{}; _ = ops; return 0; }
+        \\fn find(entries: []const Entry, pc: usize) ?*const Entry {
+        \\    const entry = &entries[pc % entries.len];
+        \\    return if (entry.pc == pc) entry else null;
+        \\}
+        \\fn populate(entry: *const Entry, entries: []Entry, i: usize) void {
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(head ++ "entries[i] = entry.*; }", "start");
+    const put = s.state.building.units.get("root.zig:populate").?;
+    const get = s.state.building.units.get("root.zig:find").?.state.ready;
+    try testing.expect(put.retention.stores_descriptor);
+    var cells: [128]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const out = try mem.alloc(32, 8);
+    const src = try mem.alloc(16, 8);
+    try mem.store(out, 8, 27);
+    try mem.store(src, 8, 3);
+    try mem.store(src + 8, 8, 104);
+    var scratch: [128]u64 = undefined;
+    _ = try put.state.ready.executeMemory(&.{ src, out, 2, 1 }, &.{}, &scratch, 128, &mem, &.{});
+    try testing.expectEqual(27, try mem.load(out, 8));
+    try testing.expectEqual(104, try mem.load(out + 24, 8));
+    try testing.expectEqual(out + 16, try get.executeMemory(&.{ out, 2, 3 }, &.{}, &scratch, 128, &mem, &.{}));
+    try testing.expectEqual(0, try get.executeMemory(&.{ out, 2, 5 }, &.{}, &scratch, 128, &mem, &.{}));
+    try testing.expectError(error.OutOfBounds, put.state.ready.executeMemory(&.{ src, out, 2, 2 }, &.{}, &scratch, 128, &mem, &.{}));
+    s.cancel();
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const view: []const Entry = entries; view[i] = entry.*; }", "start"));
 }
 
 test "whole record element stores publish incoming slices but reject stack views" {
@@ -5790,6 +5877,31 @@ test "inline value break skips later trips without an else" {
         \\    return n * 10 + x;
         \\}
     , "main", 127);
+}
+
+test "guarded for break preserves the selected slice and peer slot across continue" {
+    const source =
+        \\fn match(keys: []const []const u8, values: [][]const u8, ids: []const u8) u8 {
+        \\    var total: u8 = 0;
+        \\    for (ids) |id| {
+        \\        const key, const slot = for (keys, values) |k, *v| {
+        \\            if (k[0] == id) break .{ k, v };
+        \\        } else continue;
+        \\        total += key[1] + @as(u8, @intCast(slot.len));
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn main() u8 {
+        \\    const keys = [_][]const u8{ "ab", "cd" };
+        \\    var values = [_][]const u8{ "1", "1234" };
+        \\    return match(&keys, &values, "cxc");
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "main", 208);
+    const end = comptime std.mem.find(u8, source, "v }").?;
+    try testing.expectError(error.Lowering, s.begin(source[0..end] ++ "id, " ++ source[end..], "main"));
 }
 
 test "for exhaustion distinguishes null from false and zero breaks" {
