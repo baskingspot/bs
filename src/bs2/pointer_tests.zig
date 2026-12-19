@@ -7341,6 +7341,20 @@ test "both branches define the borrowed integer and later writes keep its addres
     if (tests.native) try tests.execute(image, .{ .exited = 60 });
 }
 
+test "a writable argument alone does not establish an initialized value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn leave(_: *u16) void {}
+        \\fn set(p: *u16) void { p.* = 42; }
+        \\export fn start() u8 {
+        \\    var status: u16 = undefined;
+    ;
+    const read = "return @truncate(status + 1); }";
+    try testing.expectError(error.Uninitialized, s.begin(source ++ "leave(&status);" ++ read, "start"));
+    try testing.expectError(error.Uninitialized, s.begin(source ++ "set(&status); status = undefined;" ++ read, "start"));
+}
+
 test "borrowing on a returning edge does not define the fallthrough local" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

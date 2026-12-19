@@ -4181,7 +4181,7 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
         if (ty.toIndex() == null or p.tag(ty.toIndex().?) != .array_type) {
             if (scope == .local or (owner != null and bound.enclosing != null and bound.enclosing.?.source != null)) {
                 if (s.evaluation.depth != 0) return error.RuntimeArgument;
-                local_cell = try p.localUndefined(decl, ty, owner.?);
+                local_cell = try p.undefinedStorage(decl, ty, owner);
             }
             break :blk null;
         }
@@ -17875,6 +17875,7 @@ fn prototypeName(s: *Sema, block: Inst.Index, depth: u32) ![]const u8 {
 fn typeSpelling(s: *Sema, ty: Program.TypeValue) anyerror![]const u8 {
     switch (ty) {
         .ref => |ref| {
+            if (ref == .undefined_type) return "@TypeOf(undefined)";
             if (@backingInt(ref) > @backingInt(Inst.Ref.noreturn_type)) return error.UnsupportedExpression;
             return std.mem.cutSuffix(u8, @tagName(ref), "_type").?;
         },
@@ -30222,6 +30223,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         return dest.field_address.storeVoid(s, store.rhs);
     if (s.locals.get(store.lhs)) |dest| if (dest.arrayValue() and dest.sequence.writer == store.lhs) {
         const seq = dest.sequence;
+        if (store.rhs == .undef) return s.poison(seq.ptr, try s.sequenceBytes(seq));
         if (seq.elem == .vector) return s.copyArray(seq.ptr, seq.elem, try seq.fixedLen(s), null, store.rhs, 0);
         if (s.vectorSource(store.rhs)) |src| if (src.vectorValue()) return s.storeVector(dest.sequence, src);
         if (seq.elem == .scalar) if (store.rhs.toIndex()) |rhs| if (s.file.program.tag(rhs) == .load)

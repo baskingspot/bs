@@ -2122,7 +2122,7 @@ fn storageRecord(p: *const Program, child: Inst.Ref, owner: ?Inst.Index) !*const
     return ty;
 }
 
-pub fn localUndefined(p: *const Program, decl: Decl, declared: Inst.Ref, owner: Inst.Index) !Global {
+pub fn undefinedStorage(p: *const Program, decl: Decl, declared: Inst.Ref, owner: ?Inst.Index) !Global {
     const body = decl.type_body.?;
     const ptr = try pointer.decode(&p.zir, declared);
     const child = if (ptr) |info| info.elem else declared;
@@ -2451,6 +2451,14 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
     const operand = try p.result(body);
     const ty = if (decl.type_body) |annotation| blk: {
         const declared = try p.result(annotation);
+        if (decl.kind == .@"var" and operand == .undef and body.len == 1) {
+            if (try pointer.decode(&p.zir, declared)) |outer| {
+                if (outer.passing.isSlice() and outer.elem.toIndex() == null) return p.undefinedStorage(decl, declared, owner);
+                if (outer.passing == .many) if (try pointer.decode(&p.zir, outer.elem)) |inner| {
+                    return .{ .ty = .{ .address = try .decode(inner) }, .storage = .{ .pointer = .{ .passing = outer.passing } }, .operand = operand, .owner = owner, .alignment = null, .read_only = false, .tags = &.{} };
+                };
+            }
+        }
         if (annotation.len == 1) return p.scalarGlobal(decl, body[0 .. body.len - 1], declared, operand);
         const last = annotation[annotation.len - 2];
         if (owner == null and decl.kind == .@"var" and try p.namedOptionalBody(annotation)) {
@@ -2479,13 +2487,6 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
             const record = try p.storageRecord(child, owner);
             if (record.layout.size == 0) return error.UnsupportedSignature;
             return .{ .ty = .{ .record = record }, .storage = .optional_record, .operand = operand, .owner = owner, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
-        }
-        if (decl.kind == .@"var" and operand == .undef and body.len == 1) {
-            if (try pointer.decode(&p.zir, declared)) |outer| {
-                if (outer.passing == .many) if (try pointer.decode(&p.zir, outer.elem)) |inner| {
-                    return .{ .ty = .{ .address = try .decode(inner) }, .storage = .{ .pointer = .{ .passing = outer.passing } }, .operand = operand, .owner = owner, .alignment = null, .read_only = false, .tags = &.{} };
-                };
-            }
         }
         if (annotation.len != 2 or annotation[0].toRef() != declared) return error.UnsupportedDeclaration;
         if (p.countType(declared) != null) return p.scalarGlobal(decl, body[0 .. body.len - 1], declared, operand);

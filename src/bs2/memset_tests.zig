@@ -8,6 +8,21 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "assigning undefined poisons the entire array until each element is written" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn run() u8 {
+        \\    var a = [3]u16{ 1, 2, 3 };
+        \\    a = undefined;
+        \\    a[0] = 42;
+    ;
+    const image = try s.compile(prefix ++ "if (a[2] != 0xaaaa) return 0; return @intCast(a[0]); } export fn start() u8 { return run(); }", "start");
+    defer gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+    try testing.expectError(error.Uninitialized, s.begin(prefix ++ "return @intCast(a[2] + 1); } export fn start() u8 { return comptime run(); }", "start"));
+}
+
 test "undefined scalar initializers poison only their aggregate member" {
     var s = Session.init(gpa);
     defer s.deinit();
