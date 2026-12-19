@@ -841,7 +841,7 @@ const TupleStorage = struct {
 
 const Local = union(enum) {
     va_list: ir.Ref,
-    source_location: Inst.Src,
+    source_location: *const Program.SourceLocation,
     undef: Program.TypeValue,
     undef_integer: struct { ty: Int, address: ir.Ref },
     undef_error: error_flow.Set,
@@ -2570,6 +2570,7 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) !Local {
             return .{ .enum_type = try s.fileEnum(file, n.inst, null) };
         }
         return switch (binding.arg) {
+            .source_location => |loc| .{ .source_location = loc },
             .type_arg => |ty| .{ .type_value = ty },
             .record_type => |ty| .{ .record_type = ty },
             .inline_enum => |e| .{ .enum_type = e },
@@ -2680,7 +2681,7 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
     // Vector arguments contain only immutable numbers, including spill limbs.
     // The enclosing specialization outlives this nested evaluation.
     if (local == .wide_int or local == .spill or local == .extended_float or local == .vector_arg) return local;
-    if (local == .void_value or local == .null_value or local == .undefined_value or local == .optional_noreturn or local == .function or local == .options or local == .optional_bytes or local == .optional_literal or local == .float_literal or local == .target_cpu) return local;
+    if (local == .void_value or local == .null_value or local == .undefined_value or local == .optional_noreturn or local == .function or local == .options or local == .optional_bytes or local == .optional_literal or local == .float_literal or local == .target_cpu or local == .source_location) return local;
     if (local == .pointer_info or local == .array_info or local == .optional_info or local == .pointer_attrs or local == .pointer_size or local == .pointer_alignment or local == .sentinel_ptr) return local;
     if (local == .type_value or local == .enum_type or local == .union_type or local == .enum_literal or local == .info_type or local == .type_info or local == .numeric_info or local == .vector_info or local == .signedness or (local == .integer and local.integer == .literal)) return local;
     if (local == .tuple) {
@@ -4368,6 +4369,7 @@ fn bindInstance(s: *Sema, params: []const Inst.Index, sig: *const Program.Signat
             .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record, .void_value => continue,
             .function => try s.callbackLocal(params[index], .{ .parameter = @intCast(index) }),
             .target_cpu => .target_cpu,
+            .source_location => |loc| .{ .source_location = loc },
             .options => |o| .{ .options = o.fields },
             .inline_tuple => |addr| if (addr) |ptr| .{ .empty_tuple_ptr = ptr } else continue,
             .tuple, .inline_local => continue,
@@ -9599,6 +9601,21 @@ const NamedParams = struct {
         return false;
     }
 
+    pub fn namedComptimeType(params: *const NamedParams, ref: Inst.Ref) !union(enum) { source_location, value: NamedType } {
+        const s = params.sema;
+        var fields: [names.max_fields][]const u8 = undefined;
+        const path = try names.read(&params.file.program.zir, ref, null, &fields);
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        const def = try s.typeDefinition(params.file, path, &reached);
+        if (def.is_source_location) {
+            // Calls recheck the nominal type on replay. The specialized body
+            // reads only the location in its symbol, not the type's layout.
+            if (params.call) |call| try call.appendSlice(s.arena, reached.items);
+            return .source_location;
+        }
+        return .{ .value = try s.resolvedType(params.file, path, null, def, reached) };
+    }
+
     // @TypeOf observes the declaration, not its ABI carrier.
     pub fn enumOf(params: *const NamedParams, ty: Program.generic.Type, instance: []const Program.Argument) !?*const Enum {
         if (ty == .parameter and instance[ty.parameter] == .inline_enum) return instance[ty.parameter].inline_enum;
@@ -10735,6 +10752,11 @@ fn importSet(s: *Sema, owner: *const Files.File, target: names.Path, argument: ?
 fn resolveType(s: *Sema, owner: *const Files.File, target: names.Path, call: ?*std.ArrayList(Files.Namespace)) !NamedType {
     var reached: std.ArrayList(Files.Namespace) = .empty;
     const def = try s.typeDefinition(owner, target, &reached);
+    return s.resolvedType(owner, target, call, def, reached);
+}
+
+fn resolvedType(s: *Sema, owner: *const Files.File, target: names.Path, call: ?*std.ArrayList(Files.Namespace), def: TypeDefinition, path: std.ArrayList(Files.Namespace)) !NamedType {
+    var reached = path;
     if (def.extended()) |i| {
         const opcode = def.file.program.data(i).extended.opcode;
         if (i == .main_struct_inst or opcode == .this) return .file_record;
@@ -10805,6 +10827,7 @@ const TypeDefinition = struct {
     file: *const Files.File,
     ref: Inst.Ref,
     is_info: bool = false,
+    is_source_location: bool = false,
     baseline: Ast.Node.Index = .root,
     enum_name: ?[]const u8 = null,
     union_name: ?[]const u8 = null,
@@ -10905,6 +10928,8 @@ fn typeDefinition(s: *Sema, owner: *const Files.File, target: names.Path, reache
         if (body.len == 2 and body[0].toRef() == ref and (file.program.tag(body[0]) == .extended or file.program.tag(body[0]) == .ptr_type or file.program.tag(body[0]) == .int_type)) {
             var def: TypeDefinition = .{ .file = file, .ref = ref };
             if (def.extended()) |i| switch (file.program.data(i).extended.opcode) {
+                .struct_decl => def.is_source_location = parent == null and std.mem.eql(u8, file.program.zir.nullTerminatedString(decl.name), "SourceLocation") and
+                    std.mem.eql(u8, import_path.stdRelative(file.path) orelse "", "lang.zig"),
                 .enum_decl, .union_decl => |op| {
                     if (op == .union_decl) def.is_info = bound.isTypeInfo();
                     const name = file.program.zir.nullTerminatedString(decl.name);
@@ -14201,7 +14226,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 return .{ .nominal_type = .{ .file = s.file, .index = i } };
             if (opcode == .builtin_src) {
                 s.observed_position = true;
-                return .{ .source_location = p.zir.extraData(Inst.Src, p.data(i).extended.operand).data };
+                return .{ .source_location = try s.sourceLocation(p.zir.extraData(Inst.Src, p.data(i).extended.operand).data) };
             }
             if (isTupleDecl(p, i)) return s.tupleDecl(i, depth);
             if (opcode == .error_from_int) {
@@ -34008,7 +34033,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
             .union_value => |v| element.* = try v.snapshot(s),
             .union_slot, .captured_error => {},
             .packed_words => if (multiwordType(element.*) == null) return error.UnsupportedExpression,
-            .integer, .wide, .wide_int, .spill, .boolean, .float, .float_literal, .type_value, .nominal_type, .enum_value, .tuple, .void_value, .anonymous, .null_value, .enum_literal, .optional_slice => {},
+            .integer, .wide, .wide_int, .spill, .boolean, .float, .float_literal, .type_value, .nominal_type, .source_location, .enum_value, .tuple, .void_value, .anonymous, .null_value, .enum_literal, .optional_slice => {},
             .record => |r| if (r.borrow != .none or r.ty.hasBorrow(.any)) return error.UnsupportedExpression,
             else => return error.UnsupportedExpression,
         }
@@ -34045,7 +34070,7 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, borrows_loca
             if (dep.kind != .string) return error.RuntimeArgument;
             dep.observed = .string_bytes;
         },
-        .type_value => needs_expansion = true,
+        .type_value, .source_location => needs_expansion = true,
         .wide => |pair| if (is_comptime and s.knownWide(pair) == null) return error.RuntimeArgument,
         .void_value, .float_literal, .wide_int, .spill => {},
         else => {
@@ -36357,6 +36382,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 break :blk .{ .inline_vector = .{ .empty = ty } };
             } else if (op.value != null and param.ty != .any_type) blk: {
                 const value = op.value.?.*;
+                if (value == .source_location) break :blk .{ .source_location = value.source_location };
                 if (sig.typeArgument(param)) {
                     if (value != .type_value) return error.TypeMismatch;
                     break :blk .{ .type_arg = value.type_value };
@@ -36423,7 +36449,13 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 named.inline_locals[index] = local;
                 break :blk .inline_local;
             } else if (Program.Signature.namedComptime(callee, param)) blk: {
-                const expected = try s.namedType(decl.file, param.ty.ref, null);
+                const resolved = try named.namedComptimeType(param.ty.ref);
+                if (resolved == .source_location) {
+                    const value = try s.inferArgument(i, arg, depth + 1);
+                    if (param.optional or value != .source_location) return error.TypeMismatch;
+                    break :blk .{ .source_location = value.source_location };
+                }
+                const expected = resolved.value;
                 if (!param.optional and (expected == .record or expected == .file_record)) {
                     const ty = if (expected == .record) expected.record else try named.fileRecord(param.ty.ref, .value) orelse return error.UnsupportedSignature;
                     break :blk try named.comptimeRecord(index, try s.comptimeRecordInput(i, arg, ty, depth + 1));
@@ -36559,6 +36591,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 const direct = if (!param.is_comptime and op.value == null) try s.inferredCall(arg, depth + 1, &captured) else null;
                 const value = if (op.value) |v| v.* else direct orelse try s.inferArgument(i, arg, depth + 1);
                 if (param.ty == .type_of and value != .tuple) return error.TypeMismatch;
+                if (value == .source_location) break :blk .{ .source_location = value.source_location };
                 if (value == .float_literal) break :blk .{ .float_literal = @bitCast(value.float_literal) };
                 if (!param.is_comptime) if (value.extendedType()) |ty| {
                     op.inferred = .{ .wide = try s.extendedOperand(ty, value) };
@@ -37351,6 +37384,7 @@ fn freezeCaptures(s: *Sema, factory: *Program.Factory) !void {
 // Keep runtime slots opaque until demanded, just like runtime parameters.
 fn frozenCapture(s: *Sema, i: Inst.Index) Program.Argument {
     const value = s.locals.get(i.toRef()) orelse return .fixed;
+    if (value == .source_location) return .{ .source_location = value.source_location };
     if (value == .integer and value.integer == .literal) return .{ .literal = value.integer.literal };
     if (value == .type_value and (value.type_value == .array or value.type_value == .small)) return .{ .type_arg = value.type_value };
     if (value == .type_value and value.type_value == .ref and value.type_value.ref.toIndex() == null) return .{ .type_arg = value.type_value };
@@ -37362,7 +37396,7 @@ fn frozenCapture(s: *Sema, i: Inst.Index) Program.Argument {
 
 fn checkFactoryArgs(instance: []const Program.Argument) !void {
     for (instance) |arg| switch (arg) {
-        .record_type, .function, .options, .value_arg, .enum_arg, .null_enum, .string => {},
+        .record_type, .function, .options, .value_arg, .enum_arg, .null_enum, .string, .source_location => {},
         .type_arg => |ty| switch (ty) {
             .ref => |ref| if (ref.toIndex() != null) return error.UnsupportedSignature,
             .small => {},
@@ -39373,24 +39407,35 @@ fn importedData(s: *Sema, ref: Inst.Ref, use: enum { value, store }) !?Local {
     return value;
 }
 
-fn sourceField(s: *Sema, loc: Inst.Src, name: []const u8) !Local {
-    const line = std.mem.eql(u8, name, "line");
-    if (line or std.mem.eql(u8, name, "column")) {
-        const ty = try Program.intType(.u32_type);
-        const n = if (line) loc.line else loc.column;
-        return .{ .integer = .typed(ty, try s.add(try s.constant(n + 1, ty))) };
-    }
+fn sourceLocation(s: *Sema, loc: Inst.Src) !*const Program.SourceLocation {
     const path = s.file.path;
     const owner: import_path.Named = import_path.named(path) orelse if (import_path.library(path)) |lib|
         .{ .module = lib.directory, .relative = lib.relative }
     else
         .{ .module = s.files.root_module, .relative = path };
+    const site: Program.SourceLocation = .{
+        .file = owner.relative,
+        .module = owner.module,
+        .fn_name = s.test_name orelse s.file.program.zir.nullTerminatedString(s.caller.decl.name),
+        .line = loc.line + 1,
+        .column = loc.column + 1,
+    };
+    return site.clone(s.symbols);
+}
+
+fn sourceField(s: *Sema, loc: *const Program.SourceLocation, name: []const u8) !Local {
+    const line = std.mem.eql(u8, name, "line");
+    if (line or std.mem.eql(u8, name, "column")) {
+        const ty = try Program.intType(.u32_type);
+        const n = if (line) loc.line else loc.column;
+        return .{ .integer = .typed(ty, try s.add(try s.constant(n, ty))) };
+    }
     const bytes = if (std.mem.eql(u8, name, "file"))
-        owner.relative
+        loc.file
     else if (std.mem.eql(u8, name, "module"))
-        owner.module
+        loc.module
     else if (std.mem.eql(u8, name, "fn_name"))
-        s.test_name orelse s.file.program.zir.nullTerminatedString(s.caller.decl.name)
+        loc.fn_name
     else
         return error.MissingMember;
     var value = try s.inlineString(.{ .literal = bytes });

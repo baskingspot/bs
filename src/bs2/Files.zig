@@ -245,6 +245,9 @@ pub const Decl = struct {
             .fixed => try name.writer.writeByte('f'),
             .shared_table => try name.writer.writeByte('S'),
             .target_cpu => try name.writer.writeByte('P'),
+            .source_location => |loc| try name.writer.print("@{d}:{d}:{d}:{s}{d}:{s}{d}:{s}", .{
+                loc.line, loc.column, loc.module.len, loc.module, loc.file.len, loc.file, loc.fn_name.len, loc.fn_name,
+            }),
             .void_value => try name.writer.writeByte('z'),
             .singleton => |kind| try name.writer.writeByte(if (kind == .null) 'n' else 'u'),
             .null_enum => try name.writer.writeByte('N'),

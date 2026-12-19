@@ -3696,12 +3696,30 @@ pub const UnionInfo = struct {
     payload_scopes: []const ?names.Container,
 };
 
+pub const SourceLocation = struct {
+    module: []const u8,
+    file: []const u8,
+    fn_name: []const u8,
+    line: u32,
+    column: u32,
+
+    pub fn clone(loc: SourceLocation, arena: Allocator) !*const SourceLocation {
+        const copy = try arena.create(SourceLocation);
+        copy.* = loc;
+        copy.module = try arena.dupe(u8, loc.module);
+        copy.file = try arena.dupe(u8, loc.file);
+        copy.fn_name = try arena.dupe(u8, loc.fn_name);
+        return copy;
+    }
+};
+
 // One entry per source parameter.
 pub const Argument = union(enum) {
     fixed,
     shared_table,
     // The only CPU value currently constructible is the compilation target.
     target_cpu,
+    source_location: *const SourceLocation,
     type_arg: TypeValue,
     record_type: RecordType,
     value_arg: ScalarArgument,
@@ -3795,6 +3813,8 @@ pub const Argument = union(enum) {
     fn sameCapture(a: Argument, b: Argument) bool {
         return switch (a) {
             .string => b == .string and std.mem.eql(u8, a.string, b.string),
+            .source_location => |x| b == .source_location and x.line == b.source_location.line and x.column == b.source_location.column and
+                std.mem.eql(u8, x.module, b.source_location.module) and std.mem.eql(u8, x.file, b.source_location.file) and std.mem.eql(u8, x.fn_name, b.source_location.fn_name),
             .enum_arg => b == .enum_arg and std.mem.eql(u8, a.enum_arg, b.enum_arg),
             .options => a.sameOptions(b),
             .function => a.sameFunction(b),
@@ -3849,6 +3869,7 @@ pub const Argument = union(enum) {
                 };
                 arg.function = key;
             }
+            if (arg.* == .source_location) arg.source_location = try arg.source_location.clone(arena);
             if (arg.* == .string) arg.string = try arena.dupe(u8, arg.string);
             if (arg.* == .enum_arg) arg.enum_arg = try arena.dupe(u8, arg.enum_arg);
             if (arg.* == .options) {
@@ -4724,7 +4745,7 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
             else => error.UnsupportedSignature,
         },
         .type_of => |i| switch (args[i]) {
-            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .undef_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .singleton, .function, .inferred_record => error.UnsupportedSignature,
+            .source_location, .target_cpu, .type_arg, .record_type, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .undef_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .singleton, .function, .inferred_record => error.UnsupportedSignature,
             else => sig.scalarParameter(i),
         },
         .peers => |query| blk: {
@@ -5294,6 +5315,12 @@ pub const Signature = struct {
             }
             return error.MissingMember;
         }
+        if (arg == .source_location) {
+            if (param.ty == .any_type) return;
+            if (@TypeOf(resolver) == @TypeOf(null) or param.optional or !namedComptime(p, param)) return error.UnsupportedSignature;
+            if (try resolver.namedComptimeType(param.ty.ref) != .source_location) return error.TypeMismatch;
+            return;
+        }
         if (arg == .target_cpu) {
             if (!p.cpuParameter(param)) return error.UnsupportedSignature;
             return;
@@ -5776,7 +5803,7 @@ pub const Signature = struct {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
             .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record => true,
-            .target_cpu, .type_arg, .record_type, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
+            .source_location, .target_cpu, .type_arg, .record_type, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
         };
     }
 
@@ -5977,11 +6004,7 @@ pub const Signature = struct {
                 continue;
             }
             if (!a.runtime(index) or !b.runtime(index)) {
-                if (a.instance[index] == .function) {
-                    if (!a.instance[index].sameFunction(b.instance[index])) return false;
-                } else if (a.instance[index] == .record_type) {
-                    if (!a.instance[index].sameRecordType(b.instance[index])) return false;
-                } else if (a.instance[index] == .spill) {
+                if (a.instance[index] == .spill) {
                     const x = a.instance[index].spill;
                     if (b.instance[index] != .spill or x.ty != b.instance[index].spill.ty or !x.number.eql(b.instance[index].spill.number)) return false;
                 } else if (a.instance[index] == .vector_arg) {
@@ -5992,15 +6015,11 @@ pub const Signature = struct {
                     for (x.lanes, y.lanes) |lhs, rhs| if (lhs.order(rhs) != .eq) return false;
                 } else if (a.instance[index] == .string) {
                     if (b.instance[index] != .string or !std.mem.eql(u8, a.instance[index].string, b.instance[index].string)) return false;
-                } else if (a.instance[index] == .enum_arg) {
-                    if (b.instance[index] != .enum_arg or !std.mem.eql(u8, a.instance[index].enum_arg, b.instance[index].enum_arg)) return false;
-                } else if (a.instance[index] == .options) {
-                    if (!a.instance[index].sameOptions(b.instance[index])) return false;
                 } else if (a.instance[index] == .tuple) {
                     const fields = a.instance[index].tuple;
                     if (b.instance[index] != .tuple or fields.len != b.instance[index].tuple.len) return false;
                     for (fields, b.instance[index].tuple) |x, y| if (!std.meta.eql(x, y)) return false;
-                } else if (!std.meta.eql(a.instance[index], b.instance[index])) return false;
+                } else if (!a.instance[index].sameCapture(b.instance[index])) return false;
                 continue;
             }
             const x = a.parameter(index);

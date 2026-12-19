@@ -252,6 +252,58 @@ test "direct @src projections retain distinct columns" {
     try tests.checkSource(&s, "export fn main() u32 { return @src().column + @src().column; }", "main", 78);
 }
 
+test "@src arguments keep the caller's identity across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\export fn main() u32 {
+        \\    const site = @src();
+        \\    const lib = @import("lib.zig");
+        \\    if (lib.Id(site) != lib.Id(site) or lib.Id(@src()) == lib.Id(@src())) return 1;
+        \\    return lib.read(.{@src()});
+        \\}
+    ;
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ body, 73, 0 },
+        .{ "\n" ++ body, 83, 0 },
+        .{ "\n" ++ body ++ "\n", 83, 1 },
+        .{ body, 73, 0 },
+    }) |edit| {
+        try tests.checkFiles(&s, &.{
+            .{ .path = "root.zig", .bytes = edit[0] },
+            .{ .path = "lib.zig", .bytes =
+            \\const Location = @import("std").lang.SourceLocation;
+            \\pub fn Id(comptime site: Location) type { return struct { comptime { _ = site; } }; }
+            \\pub fn read(args: anytype) u32 {
+            \\    if (args[0].fn_name[0] != 'm' or args[0].file[0] != 'r') return 2;
+            \\    return position(args[0]);
+            \\}
+            \\fn position(comptime loc: Location) u32 { return loc.line * 10 + loc.column; }
+            },
+            .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
+            .{ .path = "std:lang.zig", .bytes = "pub const SourceLocation = struct { line: u32, column: u32 };" },
+        }, "main", edit[1]);
+        try testing.expectEqual(edit[2], s.committed.?.reused);
+    }
+}
+
+test "@src specialization replays by value and moves with the caller" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body = "export fn main() u32 { return pos(@src()); }\nfn pos(loc: anytype) u32 { return loc.line * 100 + loc.column; }";
+    for ([_]struct { [:0]const u8, u8, usize }{
+        .{ body, 135, 0 },
+        .{ body ++ "\n", 135, 2 },
+        .{ body, 135, 2 },
+        .{ "  " ++ body, 137, 0 },
+        .{ "\n  " ++ body, 237, 0 },
+        .{ "\n  " ++ body ++ "\n", 237, 2 },
+    }) |edit| {
+        try tests.checkSource(&s, edit[0], "main", edit[1]);
+        try testing.expectEqual(edit[2], s.committed.?.reused);
+    }
+}
+
 test "@src rebinds the root module even with identical files" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
