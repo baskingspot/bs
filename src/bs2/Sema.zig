@@ -23935,7 +23935,8 @@ fn typeSpelling(s: *Sema, ty: Program.TypeValue) anyerror![]const u8 {
 }
 
 fn tagName(s: *Sema, i: Inst.Index, depth: u32) !Local {
-    const value = try s.infer(s.file.program.data(i).un_node.operand, depth + 1, null);
+    var value = try s.infer(s.file.program.data(i).un_node.operand, depth + 1, null);
+    if (value == .tagged_field) value = try s.fieldDiscriminant(value);
     if (value == .enum_literal) return s.inlineString(.{ .literal = value.enum_literal });
     if (value == .type_info) return s.inlineString(.{ .literal = @tagName(try typeId(value.type_info.*)) });
     if (value == .union_value) {
@@ -53738,6 +53739,11 @@ fn localShape(s: *Sema, local: Local) !?Local {
     if (IndirectType.of(s, local)) |ty| return .{ .indirect_type = ty };
     if (local == .union_value) return .{ .union_type = local.union_value.ty };
     if (local == .union_slot) return .{ .union_type = local.union_slot.ty };
+    if (local == .tagged_field) {
+        const ty = local.tagged_field.ty;
+        if (ty.captured or ty.factory != null) return null;
+        return .{ .union_type = try s.namedUnion(s.files.by_path.get(ty.file).?, ty.inst) };
+    }
     if (local.literalPointer())
         return pointerTypeValue(.{ .child = .{ .ref = .comptime_int_type }, .size = .one, .attrs = .{ .is_const = true, .is_volatile = false, .allow_zero = false } });
     if (local == .packed_ptr) return local.packed_ptr.view().fieldType(s);
@@ -55393,6 +55399,9 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
         switch (element.*) {
             .undefined_value, .undef => {},
             .union_value => |v| element.* = try v.snapshot(s),
+            .tagged_field => |v| if (v.writable) {
+                element.* = try s.snapshotVariant(v.ptr, v.offset, v.ty, v.borrows_local);
+            },
             .union_slot, .captured_error, .error_identity, .error_literal, .type_info => {},
             .literal_view => |view| if (!view.pointer) return error.UnsupportedExpression,
             .packed_words => if (multiwordType(element.*) == null) return error.UnsupportedExpression,
@@ -55458,6 +55467,11 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *Call
     remaining.* -= elements.len;
     var needs_expansion = false;
     for (elements) |element| switch (element) {
+        .tagged_field => |v| {
+            if (is_comptime) return error.RuntimeArgument;
+            if (v.borrows_local) frame.local.data = true;
+            needs_expansion = true;
+        },
         .record => |r| {
             if (is_comptime) return error.RuntimeArgument;
             needs_expansion = true;
@@ -60036,6 +60050,14 @@ const ArgumentBinding = struct {
         }
         if (param.ty == .type_of and value != .tuple) return error.TypeMismatch;
         if (!param.is_comptime) if (UnionType.of(value)) |ty| return named.inlineLocal(index, try s.unionArgumentValue(value, ty, ordinary));
+        if (value == .tagged_field) {
+            if (param.is_comptime) return error.RuntimeArgument;
+            const field = value.tagged_field;
+            if (field.borrows_local) frame.local.data = true;
+            if (field.writable) value = try s.snapshotVariant(field.ptr, field.offset, field.ty, field.borrows_local);
+            if (ordinary) value.tagged_field.frozen = null;
+            return named.inlineLocal(index, value);
+        }
         if (value == .enum_literal or value == .type_info) return named.inlineLocal(index, value);
         if (param.is_comptime and value.typeCell() != null) return named.inlineLocal(index, value);
         if (param.is_comptime and value == .anonymous and value.anonymous.types_only) return named.inlineLocal(index, value);
@@ -65568,7 +65590,7 @@ fn fieldDiscriminant(s: *Sema, obj: Local) !Local {
     const field = obj.tagged_field;
     const pos = field.ty.tag_offset orelse return error.UnsupportedUnionTag;
     const ty = try s.namedUnion(s.files.by_path.get(field.ty.file).?, field.ty.inst);
-    const tag = ty.tag.?;
+    const tag = ty.tag orelse return error.TypeMismatch;
     if (frozenTag(obj)) |index| return .{ .enum_value = .{ .ty = tag, .ref = try s.coerce(.{ .literal = index }, tag.tag) } };
     return s.loadTag(field.ptr, field.offset + pos, tag);
 }

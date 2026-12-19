@@ -8565,6 +8565,41 @@ test "nested generic argument preserves a comptime @Tuple result beside runtime 
     , "start", 73);
 }
 
+test "an anytype parameter retains a returned union's type and tag" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = union(enum) { left: u8, right: u8 };
+        \\fn make(b: bool) Item {
+        \\    if (b) return .{ .left = 1 };
+        \\    return .{ .right = 2 };
+        \\}
+        \\fn size(item: anytype) u8 {
+        \\    if (@TypeOf(item) != Item) @compileError("wrong union");
+        \\    return @intCast(@tagName(item).len);
+        \\}
+        \\export fn start() u8 { return size(make(true)) * 10 + size(make(false)); }
+    , "start", 45);
+}
+
+test "a tuple forwards a returned tagged union and the selected slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Item = union(enum) { text: []const u8, other };
+        \\fn make(bytes: []const u8) Item { return .{ .text = bytes }; }
+        \\export fn start() u8 {
+        \\    const item = make("!\x09");
+        \\    switch (item) {
+        \\        .text => |bytes| return read(.{ item, bytes }),
+        \\        .other => return 1,
+        \\    }
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "fn read(args: anytype) u8 { return args[0].text[0] + args[1][1]; }", "start", 42);
+    try testing.expectError(error.RuntimeArgument, s.begin(source ++ "fn read(comptime args: anytype) u8 { return args[0].text[0]; }", "start"));
+}
+
 test "tuple snapshots a nested union payload and checks its declaration" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
