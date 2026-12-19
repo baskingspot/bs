@@ -698,7 +698,7 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
         // Only materialized records need field encoders. An undefined child
         // consumes its whole layout without visiting any of its fields.
         switch (field.ty) {
-            .scalar => |ty| if (ty != .integer and ty != .boolean and ty != .float) return error.UnsupportedSignature,
+            .scalar => |ty| if (ty != .integer and ty != .boolean and ty != .float and ty != .void_value) return error.UnsupportedSignature,
             .many => |ptr| if (!ptr.passing.isC()) return error.UnsupportedSignature,
             .wide => {},
             .array, .record, .record_pointer, .context, .optional_context, .slice, .sentinel_slice => if (global == null) return error.UnsupportedSignature,
@@ -822,6 +822,7 @@ pub fn write(p: *const Program, dest: []u8, ty: Program.Scalar, operand: Ref) !v
         @memset(dest[0..ty.layout().size], 0xaa);
         return;
     }
+    if (ty == .void_value) return if (operand == .void_value) {} else error.TypeMismatch;
     if (ty == .boolean) {
         dest[0] = switch (operand) {
             .bool_true => 1,
@@ -858,6 +859,7 @@ test "constant data matches little-endian fields, row stride and zero padding wi
         \\const pairs = [_]Pair{.{ .tag = 42, .n = 0xfedcba9876543210_0123456789abcdef }};
         \\const signed = [_]i16{ -32768, -1, 32767 };
         \\const flags = [3]bool{true, false, true};
+        \\const tuples = [2]struct { u32, u8, void }{ .{ 0x12345678, 9, {} }, .{ 10, 11, {} } };
         \\const empty: [0]u64 = .{};
     , &failure);
     defer p.deinit(gpa);
@@ -867,6 +869,7 @@ test "constant data matches little-endian fields, row stride and zero padding wi
         .{ "pairs", 16, &.{ 0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } },
         .{ "signed", 2, &.{ 0, 128, 255, 255, 255, 127 } },
         .{ "flags", 1, &.{ 1, 0, 1 } },
+        .{ "tuples", 4, &.{ 0x78, 0x56, 0x34, 0x12, 9, 0, 0, 0, 10, 0, 0, 0, 11, 0, 0, 0 } },
         .{ "empty", 8, &.{0} },
     };
     for (cases) |case| {

@@ -10,6 +10,35 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "tuple array reads use padded stride and copy the element before mutation" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "export fn probe() u32 { const S = struct { ";
+    const body =
+        \\ rows: [2]struct { u32, u8, void } = .{ .{ 4, 3, {} }, .{ 31, 7, {} } };
+        \\    };
+        \\    const saved = S.rows[1];
+        \\    S.rows[1][0] = 10;
+        \\    if (S.rows[0][0] != 4 or S.rows[1][0] != 10 or saved[2] != {}) return 0;
+        \\    return saved[0] + S.rows[1][1];
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "var" ++ body, "probe", 38);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const" ++ body, "probe"));
+}
+
+test "a tuple exposes an empty union field type without requiring its layout" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn probe() u8 {
+        \\    const T = struct { union {} };
+        \\    const field = @typeInfo(T).@"struct".field_types[0];
+        \\    return if (@typeInfo(field) == .@"union") 42 else 0;
+        \\}
+    , "probe", 42);
+}
+
 test "borrowed record slice fields keep their declaring type and access across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

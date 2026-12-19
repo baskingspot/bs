@@ -971,7 +971,7 @@ fn tupleLayout(p: *const Program, inst: Inst.Index, owner: ?Inst.Index, baseline
             const member = try names.findMember(&p.zir, .local, p.zir.typeDecls(owner orelse return error.UnsupportedSignature), name) orelse return error.UnsupportedSignature;
             ref = (try p.recordDecl(p.zir.getDeclaration(member))).toRef();
         };
-        const elem = try p.element(ref);
+        const elem = try p.plainElement(try p.typeOperand(ref));
         const ty: Record.FieldType = switch (elem) {
             .scalar => |t| .{ .scalar = t },
             .record => |r| if (r.layout.size == 0) .{ .record = r } else return error.UnsupportedSignature,
@@ -1744,6 +1744,11 @@ pub const Record = struct {
         return error.MissingMember;
     }
 
+    pub fn positionalFields(r: *const Record, fields: []aggregate.InitField, operands: []const Inst.Ref) !void {
+        if (operands.len != r.fields.len) return error.ArrayLengthMismatch;
+        for (fields, r.fields, operands) |*field, member, operand| field.* = .{ .name = member.name, .operand = operand, .field_type = .none };
+    }
+
     pub fn initField(r: *const Record, fields: []const aggregate.InitField, index: usize) !Field {
         const name = fields[index].name;
         for (fields[0..index]) |prev| if (std.mem.eql(u8, name, prev.name)) return error.DuplicateName;
@@ -2015,6 +2020,11 @@ pub fn recordType(p: *const Program, i: Inst.Index) !?*const Record {
 
 pub fn element(p: *const Program, ref: Inst.Ref) !Element {
     const ty = try p.typeOperand(ref);
+    if (ty.toIndex()) |i| if (p.isTupleDecl(i)) return .{ .record = try p.tupleLayout(i, null, .root) };
+    return p.plainElement(ty);
+}
+
+fn plainElement(p: *const Program, ty: Inst.Ref) !Element {
     if (ty == .u0_type) return .{ .scalar = .{ .integer = zero_bit } };
     if (ty == .void_type) return .{ .scalar = .void_value };
     const i = ty.toIndex() orelse return .{ .scalar = try Scalar.fromElementRef(ty) };
@@ -2723,6 +2733,12 @@ pub fn arrayType(p: *const Program, ref: Inst.Ref) !Inst.ArrayTypeSentinel {
 pub fn recordFields(p: *const Program, elem: Element, operand: Inst.Ref, fields: []aggregate.InitField, default_owner: ?Inst.Index) ![]const aggregate.InitField {
     const value = operand.toIndex() orelse return error.UnsupportedExpression;
     const record: aggregate.StructInit = switch (p.tag(value)) {
+        .array_init => blk: {
+            if (elem != .record or elem.record.kind != .tuple) return error.TypeMismatch;
+            const literal = try aggregate.arrayInit(&p.zir, value);
+            try elem.record.positionalFields(fields, literal.operands);
+            break :blk .{ .ty = literal.ty, .fields = fields };
+        },
         // An anonymous .{} takes its type from this element's result location.
         .struct_init_empty_result => return &.{},
         .struct_init_empty => .{ .ty = p.data(value).un_node.operand, .fields = &.{} },
@@ -3417,7 +3433,7 @@ pub const TypeValue = union(enum) {
     ref: Inst.Ref,
     // Tuple fields keep their nominal identity within this file revision.
     zero_enum: *const Enum,
-    tuple_record: struct { file: []const u8, inst: Inst.Index, layout: Layout },
+    tuple_record: struct { file: []const u8, inst: Inst.Index, layout: ?Layout },
     optional_comptime_int,
     optional: Payload,
     optional_wide: WideChild,
@@ -3638,7 +3654,7 @@ pub const TupleField = struct {
 
     pub fn layout(field: TupleField) !Layout {
         if (field.fixed != null or field.ty.is(.void_type) or field.ty == .zero_enum or (field.ty == .small and field.ty.small == zero_bit)) return .{ .size = 0, .alignment = 1 };
-        if (field.ty == .tuple_record) return field.ty.tuple_record.layout;
+        if (field.ty == .tuple_record) return field.ty.tuple_record.layout orelse error.EmptyUnion;
         if (field.ty == .pointer and field.ty.pointer.size == .slice) return .{ .size = 16, .alignment = 8 };
         if (field.ty == .pointer or field.ty == .single_pointer or field.ty == .array_pointer) return .{ .size = 8, .alignment = 8 };
         return (try field.ty.scalar()).layout();

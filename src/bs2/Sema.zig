@@ -3548,7 +3548,12 @@ fn bindLocalStorage(s: *Sema, ordinal: usize, decl: Program.Decl, order: u32) !s
     const binding = try s.dataBinding(.decl(name), .{ .local = ordinal }, order, bound, .empty, owner) orelse return error.UnsupportedDeclaration;
     if (binding.dependency.kind != .global) {
         const elem = binding.dependency.kind.data.elem;
-        if (elem != .scalar and !(decl.kind == .@"const" and elem == .slice and elem.slice.child == .nested)) return error.UnsupportedSignature;
+        switch (elem) {
+            .scalar => {},
+            .record => |r| if (r.kind != .tuple) return error.UnsupportedSignature,
+            .slice => |slice| if (decl.kind != .@"const" or slice.child != .nested) return error.UnsupportedSignature,
+            else => return error.UnsupportedSignature,
+        }
     }
     return .{ .binding = binding };
 }
@@ -23877,7 +23882,7 @@ fn typeSlice(s: *Sema, operand: Inst.Ref, depth: u32) !Local {
 fn initRecordElement(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, operand: Inst.Ref, fields: []aggregate.InitField, stores: ?*aggregate.Stores, depth: u32) !bool {
     const p = &s.file.program;
     const i = operand.toIndex() orelse return error.UnsupportedExpression;
-    if (error_flow.isCall(p.tag(i))) {
+    if (error_flow.isCall(p.tag(i)) or p.tag(i) == .block) {
         const value = try s.recordOperand(operand, record, depth + 1);
         try s.copyRecordFields(try s.fieldPtr(ptr, offset), value);
         return value.borrows_local;
@@ -24634,8 +24639,7 @@ fn tupleFields(s: *Sema, p: *const Program, record: *const Program.Record, i: In
         for (fields, record.fields, ptrs) |*field, member, addr| field.* = .{ .name = member.name, .operand = try values.take(addr.toRef()), .field_type = .none };
     } else {
         const literal = try aggregate.arrayInit(&p.zir, i);
-        if (literal.operands.len != fields.len) return error.ArrayLengthMismatch;
-        for (fields, record.fields, literal.operands) |*field, member, operand| field.* = .{ .name = member.name, .operand = operand, .field_type = .none };
+        try record.positionalFields(fields, literal.operands);
     }
     return fields;
 }
@@ -25181,11 +25185,17 @@ fn elementValue(s: *Sema, seq: Sequence, index: ir.Ref, owner: Inst.Ref) !Local 
         .type_value => .{ .type_id = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr, .offset = 0 } } }) },
         .callback => |sig| .{ .function_pointer = .{ .signature = sig, .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr, .offset = 0 } } }) } },
         .record => |r| blk: {
-            const record: RecordValue = .{ .ptr = ptr, .ty = r, .borrows_local = seq.local_storage and r.hasBorrow(.any) };
             // A projection reads the field in place. A value must survive a
             // later replacement of the element, even through another view.
-            if (owner.toIndex()) |i| if (s.file.program.tag(i) == .elem_ptr_node) break :blk .{ .record = record };
-            break :blk s.recordCopy(record);
+            const projection = s.elementTarget(owner);
+            if (r.kind == .tuple) {
+                var tuple = try s.recordParameter(r, ptr);
+                const target = projection orelse break :blk tuple.tuple_storage.snapshot(s);
+                tuple.tuple_storage.read_only = !writableElement(seq, target.lhs);
+                break :blk tuple;
+            }
+            const record: RecordValue = .{ .ptr = ptr, .ty = r, .borrows_local = seq.local_storage and r.hasBorrow(.any) };
+            break :blk if (projection != null) .{ .record = record } else s.recordCopy(record);
         },
         .extended => |ty| s.loadExtended(ptr, ty),
         .scalar => |scalar| try s.loadScalar(ptr, scalar),
@@ -36909,7 +36919,7 @@ fn recordOperand(s: *Sema, arg: Inst.Ref, ty: *const Program.Record, depth: u32)
         .elem_ptr_load => try s.lowerSubscript(inst, depth),
         .decl_val => try s.rootLocal(inst),
         .field_ptr_load => try s.fieldLocal(inst, depth),
-        .optional_payload_unsafe, .deref => try s.infer(arg, depth, null),
+        .optional_payload_unsafe, .deref, .block => try s.infer(arg, depth, null),
         .call, .field_call, .builtin_call => try s.contextualCall(inst, depth, .{ .record = ty }),
         .struct_init, .struct_init_empty => try s.aggregateInit(inst, depth, null),
         else => return error.TypeMismatch,
@@ -37193,6 +37203,12 @@ fn tupleDecl(s: *Sema, i: Inst.Index, depth: u32) !Local {
     for (fields, 0..) |*field, index| {
         const item = decl.field(index);
         if (item.ty.toIndex()) |idx| if (isTupleDecl(p, idx)) return error.UnsupportedSignature;
+        // An empty union has a type to reflect, but no value layout.
+        if (namespace.containerIndex(&p.zir, item.ty)) |inst| if (p.data(inst).extended.opcode == .union_decl and p.zir.getUnionDecl(inst).field_names.len == 0) {
+            if (item.default != .none) return error.UnsupportedSignature;
+            field.* = .{ .ty = .{ .tuple_record = .{ .file = p.file_path, .inst = inst, .layout = null } } };
+            continue;
+        };
         if (namespace.structIndex(&p.zir, item.ty)) |inst| {
             const record = try p.recordType(inst) orelse return error.UnsupportedSignature;
             if (item.default != .none or record.layout.size != 0) return error.UnsupportedSignature;
@@ -45646,7 +45662,11 @@ fn typeId(local: Local) !std.lang.TypeId {
         .struct_type => return .@"struct",
         .enum_type => return .@"enum",
         .optional_pointer_type, .optional_union_type => return .optional,
-        .nominal_type => |t| return if (t.pointer_mutable != null) .pointer else if (t.isOpaque()) .@"opaque" else error.TypeMismatch,
+        .nominal_type => |t| {
+            if (t.pointer_mutable != null) return .pointer;
+            if (t.file.program.data(t.index).extended.opcode == .union_decl) return .@"union";
+            return if (t.isOpaque()) .@"opaque" else error.TypeMismatch;
+        },
         .union_type => return .@"union",
         .type_value => |value| value,
         else => return error.TypeMismatch,
