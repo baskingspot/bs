@@ -148,6 +148,7 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     const Location = struct { start: i32, size: u32, is_tls: bool = false };
     var offsets: std.StringHashMapUnmanaged(Location) = .empty;
     defer offsets.deinit(gpa);
+    try offsets.ensureTotalCapacity(gpa, @intCast(atoms.len + data.len));
     var dwarf: Dwarf = .empty;
     defer dwarf.deinit(gpa);
     var entry_file: ?[]const u8 = null;

@@ -1682,10 +1682,13 @@ pub fn mayPerformIo(s: *const Session) bool {
 }
 
 pub fn generate(s: *Session) !void {
+    if (s.state != .building) return;
     errdefer s.cancel();
     var worker = std.heap.ArenaAllocator.init(s.gpa);
     defer worker.deinit();
-    while (try s.next(worker.allocator())) |job| {
+    // Unlike jobs returned by next, inline jobs cannot outlive pending IR.
+    while (s.jobs.next(s.state.building.units.values())) |ready| {
+        const job: Job = .{ .ticket = ready.ticket, .input = ready.input.*, .arena = worker.allocator() };
         assert(try s.accept(try job.run()));
         _ = worker.reset(.retain_capacity);
     }
