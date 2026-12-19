@@ -121,6 +121,50 @@ test "atomic effects alias ordinary accesses and return the old value at runtime
     , "start", 42);
 }
 
+test "atomic exchange keeps the logical type across storage widths" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(comptime T: type, a: T, b: T) u8 {
+        \\    var x: T = b;
+        \\    @atomicStore(T, &x, a, .release);
+        \\    if (x != a or @atomicLoad(T, &x, .acquire) != a) return 1;
+        \\    if (@atomicRmw(T, &x, .Xchg, b, .seq_cst) != a) return 2;
+        \\    if (@cmpxchgStrong(T, &x, b, a, .seq_cst, .seq_cst) != null) return 3;
+        \\    if (@sizeOf(T) != 0) {
+        \\        if (@cmpxchgStrong(T, &x, b, b, .seq_cst, .seq_cst).? != a) return 4;
+        \\    }
+        \\    return 7;
+        \\}
+        \\export fn start() u8 {
+        \\    return check(bool, false, true) + check(u0, 0, 0) + check(u1, 1, 0) +
+        \\        check(i4, -8, -1) + check(i15, -16384, 1) + check(u24, 0xffffff, 2) +
+        \\        check(enum(u19) { a = 524287, b = 3 }, .a, .b);
+        \\}
+    , "start", 49);
+}
+
+test "atomic packed locals exchange the whole backing integer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(comptime T: type, a: T, b: T) u8 {
+        \\    const U = @typeInfo(T).@"struct".backing_integer.?;
+        \\    var x: T = b;
+        \\    @atomicStore(T, &x, a, .release);
+        \\    if (@as(U, @bitCast(@atomicLoad(T, &x, .acquire))) != 0x80001) return 1;
+        \\    if (@as(U, @bitCast(@atomicRmw(T, &x, .Xchg, b, .seq_cst))) != 0x80001) return 2;
+        \\    if (@cmpxchgStrong(T, &x, b, a, .seq_cst, .seq_cst) != null) return 3;
+        \\    const old = @cmpxchgStrong(T, &x, b, b, .seq_cst, .seq_cst).?;
+        \\    if (@as(U, @bitCast(old)) != 0x80001) return 4;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 {
+        \\    return check(packed struct { n: u19, flag: bool }, .{ .n = 1, .flag = true }, .{ .n = 3, .flag = false });
+        \\}
+    , "start", 42);
+}
+
 test "atomic enum exchanges share storage with ordinary accesses and preserve the tag" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -225,6 +269,18 @@ test "atomic stores publish nullable callback addresses with the requested order
 test "atomic order restrictions and pointer identity" {
     var s = Session.init(gpa);
     defer s.deinit();
+    inline for (.{
+        "var x: bool = true; _ = @atomicLoad(u8, &x, .acquire);",
+        "var x: bool = true; @atomicStore(u8, &x, 1, .release);",
+        "var x: bool = true; _ = @atomicRmw(bool, &x, .Add, false, .seq_cst);",
+        "var x: u5 = 0; _ = @cmpxchgStrong(u8, &x, 0, 1, .seq_cst, .seq_cst);",
+        "var x: u0 = 0; @atomicStore(u0, &x, 0, .acquire);",
+        "var x: u24 align(1) = 1; @atomicStore(u24, &x, 2, .release);",
+        "var x: A = .{ .a = 1 }; _ = @atomicLoad(B, &x, .acquire);",
+    }) |bad| {
+        const types = "const A = packed struct { a: u5 }; const B = packed struct { a: u5 }; ";
+        try testing.expectError(error.TypeMismatch, s.begin(types ++ "export fn start() u8 { " ++ bad ++ " return 0; }", "start"));
+    }
     inline for (.{
         .{ "_ = @atomicLoad(u32, &x, .", "release" },
         .{ "_ = @atomicLoad(u32, &x, .", "acq_rel" },

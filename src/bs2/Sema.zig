@@ -25300,6 +25300,10 @@ fn packedDefinition(s: *Sema, file: *const Files.File, ty: Inst.Ref, walk: *Scal
     // Local aliases refer directly to the same declaration in this file's ZIR.
     if (file == s.file) if (s.locals.get(ref)) |local| {
         if (local == .union_type) if (local.union_type.overlay) |record| return record.def;
+        if (local == .struct_type and local.struct_type == .declared) {
+            const d = local.struct_type.declared;
+            return .{ .file = d.file, .ref = d.inst.toRef() };
+        }
     };
     if (namespace.ownerIndex(&file.program.zir, ref) != null) return .{ .file = file, .ref = ref };
     var path: [names.max_fields][]const u8 = undefined;
@@ -28122,16 +28126,29 @@ fn poisonElement(s: *Sema, dst: ir.Ref, elem: Program.Element) !void {
 
 const AtomicCell = struct {
     ptr: Pointer,
+    boolean: bool = false,
     enumeration: ?*const Enum = null,
     packed_type: ?PackedType = null,
 
+    fn width(cell: AtomicCell) !ir.Width {
+        const ptr = cell.ptr;
+        const storage = ir.Width.forBits(ptr.ty.bits()) orelse return error.UnsupportedExpression;
+        try checkAlignment(ptr.element(), ptr.field_alignment, null);
+        return storage;
+    }
+
     fn checkPackedType(cell: AtomicCell, s: *Sema, ref: Inst.Ref) !void {
         const target = try Program.generic.castTarget(s.file.program.zir, ref);
-        const value = try s.findLocal(target) orelse return error.TypeMismatch;
-        if (value != .struct_type or !std.meta.eql(value.struct_type, cell.packed_type.?.declaration())) return error.TypeMismatch;
+        if (try s.findLocal(target)) |value| {
+            if (value != .struct_type or !std.meta.eql(value.struct_type, cell.packed_type.?.declaration())) return error.TypeMismatch;
+            return;
+        }
+        const actual = try s.localPackedType(target) orelse return error.TypeMismatch;
+        if (!std.meta.eql(actual.def, cell.packed_type.?.def)) return error.TypeMismatch;
     }
 
     fn result(cell: AtomicCell, ref: ir.Ref) Local {
+        if (cell.boolean) return .{ .boolean = ref };
         if (cell.packed_type) |ty| return .{ .packed_value = .{ .ty = ty, .ref = ref } };
         if (cell.enumeration) |ty| return .{ .enum_value = .{ .ty = ty, .ref = ref } };
         return .{ .integer = .typed(cell.ptr.ty, ref) };
@@ -28149,9 +28166,10 @@ const AtomicCell = struct {
             try cell.checkPackedType(s, cast.dest_type);
             return s.packedRecordOperand(ty, cast.operand);
         }
-        if (cell.enumeration) |ty| {
+        if (cell.boolean or cell.enumeration != null) {
             const value = try s.infer(ref, depth + 1, null);
-            if (value != .enum_value or value.enum_value.ty != ty) return error.TypeMismatch;
+            if (cell.boolean) return if (value == .boolean) value.boolean else error.TypeMismatch;
+            if (value != .enum_value or value.enum_value.ty != cell.enumeration.?) return error.TypeMismatch;
             return value.enum_value.ref;
         }
         const value = try s.expression(ref, depth + 1, null);
@@ -28183,17 +28201,28 @@ fn atomicCell(s: *Sema, ref: Inst.Ref, depth: u32) !AtomicCell {
     if (ref.toIndex()) |i| if (s.file.program.tag(i) == .field_ptr) if (try s.recordProjection(ref)) |proj| {
         if (try s.nominalCell(proj.record, proj.field, proj.base)) |cell| return cell;
     };
-    if (s.pointerLocal(ref)) |local| if (local == .enum_slot) {
-        const slot = local.enum_slot;
-        return .{ .enumeration = slot.ty, .ptr = try .enumStorage(slot) };
+    if (s.pointerLocal(ref)) |local| switch (local) {
+        .enum_slot => |slot| return .{ .enumeration = slot.ty, .ptr = try .enumStorage(slot) },
+        .scalar_ptr => |addr| if (addr.ty == .boolean) return .{ .boolean = true, .ptr = .{
+            .ptr = addr.ptr,
+            .ty = byte,
+            .writable = addr.writable,
+            .field_alignment = addr.alignment,
+            .local_storage = addr.local_storage,
+        } },
+        .packed_ptr => |addr| {
+            if (addr.slot.ty != .record or addr.slot.offset != 0 or addr.slot.ty.record.carrier != addr.carrier) return error.TypeMismatch;
+            return .{ .packed_type = addr.slot.ty.record, .ptr = .{
+                .ptr = addr.ptr,
+                .ty = addr.carrier,
+                .writable = addr.writable,
+                .field_alignment = addr.alignment,
+                .local_storage = !addr.borrowed,
+            } };
+        },
+        else => {},
     };
     return .{ .ptr = try s.pointerValue(ref, depth, false) };
-}
-
-fn atomicWidth(ty: Int) !ir.Width {
-    const width = ir.Width.forBits(ty.bits()) orelse return error.UnsupportedExpression;
-    if (ty.bits() != @backingInt(width)) return error.UnsupportedExpression;
-    return width;
 }
 
 fn atomicOrder(s: *Sema, ref: Inst.Ref) !std.lang.AtomicOrder {
@@ -28252,24 +28281,24 @@ fn lowerCmpxchg(s: *Sema, inst: Inst.Index, depth: u32) !Local {
     }
     const cell = try s.atomicCell(args.ptr, depth);
     const ptr = cell.ptr;
-    try checkAlignment(ptr.element(), ptr.field_alignment, null);
-    const width = try atomicWidth(ptr.ty);
+    const width = try cell.width();
     if (cell.packed_type != null and width == .qword) return error.UnsupportedExpression;
     if (cell.enumeration != null and width == .qword) return error.UnsupportedEnum;
     const expected = try cell.operand(s, args.expected_value, depth);
     const value = if (cell.packed_type) |ty|
         try s.packedInput(ty, args.new_value, null, depth + 1, null)
-    else if (cell.enumeration != null)
+    else if (cell.enumeration != null or cell.boolean)
         try cell.operand(s, args.new_value, depth)
     else
         try s.coerce(try s.expression(args.new_value, depth + 1, ptr.ty), ptr.ty);
+    const payload: Program.Payload = if (cell.boolean) .boolean else .{ .integer = ptr.ty };
+    if (ptr.ty.bits() == 0) return .{ .optional = .{ .ty = payload, .ref = try s.coerce(.{ .literal = 1 }, usize_type) } };
     const old = try s.add(.{ .width = width, .kind = .{ .cmpxchg = .{ .ptr = ptr.ptr, .expected = expected, .value = value } } });
     const edge = try s.runtimeCompare(.eq, old, expected, ptr.ty);
-    const payload: Program.Payload = .{ .integer = ptr.ty };
     if (width == .qword) return .{ .optional = .{ .ty = payload, .ref = old, .status = try s.edgeValue(edge) } };
     const yes = try s.endArm(try s.coerce(.{ .literal = 1 }, usize_type));
     try s.beginElse(edge.runtime);
-    const no = try s.endArm(try s.packPayload(old));
+    const no = try s.endArm(try s.packPayload(try s.restorePadding(ptr.ty, old, .low)));
     const merged = try s.merge(edge.runtime, yes, no, .qword);
     if (cell.enumeration) |ty| return .{ .optional_enum = .{ .ty = ty, .ref = merged } };
     if (cell.packed_type) |ty| return .{ .optional_packed = .{ .ty = ty, .ref = merged } };
@@ -28356,27 +28385,37 @@ fn lowerAtomic(s: *Sema, comptime Args: type, inst: Inst.Index, depth: u32) !Loc
     };
     const cell = try s.atomicCell(args.ptr, depth);
     const ptr = cell.ptr;
-    try checkAlignment(ptr.element(), ptr.field_alignment, null);
-    const width = try atomicWidth(ptr.ty);
+    const width = try cell.width();
     if (Args == Inst.AtomicLoad) {
         if (cell.packed_type != null) {
             try cell.checkPackedType(s, args.elem_type);
         } else if (cell.enumeration) |ty| {
             if (try s.enumTarget(args.elem_type) != ty) return error.TypeMismatch;
+        } else if (cell.boolean) {
+            if (try (try s.boundType(args.elem_type)).scalar() != .boolean) return error.TypeMismatch;
         } else if (try (try s.boundType(args.elem_type)).integer() != ptr.ty) return error.TypeMismatch;
-        return cell.result(try s.add(.{ .width = width, .kind = .{ .atomic_load = ptr.ptr } }));
+        if (ptr.ty.bits() == 0) return cell.result(try s.add(try s.constant(0, ptr.ty)));
+        const load = try s.add(.{ .width = width, .kind = .{ .atomic_load = ptr.ptr } });
+        return cell.result(try s.restorePadding(ptr.ty, load, .low));
     }
     const value = try cell.operand(s, args.operand, depth);
-    if (Args == Inst.AtomicStore) return s.atomicStore(ptr.ptr, width, value, order);
-    if (cell.enumeration != null and op != .Xchg) return error.TypeMismatch;
-    return cell.result(try s.add(.{ .width = width, .kind = .{ .atomic_rmw = .{
+    if (Args == Inst.AtomicStore) {
+        if (ptr.ty.bits() == 0) return .void_value;
+        return s.atomicStore(ptr.ptr, width, value, order);
+    }
+    if ((cell.enumeration != null or cell.boolean) and op != .Xchg) return error.TypeMismatch;
+    if (ptr.ty.bits() == 0) return cell.result(value);
+    // Arithmetic at storage width can leave noncanonical padding for a later CAS.
+    if (ptr.ty.bits() != @backingInt(width) and op != .Xchg) return error.UnsupportedExpression;
+    const old = try s.add(.{ .width = width, .kind = .{ .atomic_rmw = .{
         .ptr = ptr.ptr,
         .value = value,
         .op = switch (op) {
             inline else => |tag| @field(ir.AtomicRmw, @tagName(tag)),
         },
         .signed = ptr.ty.signedness() == .signed,
-    } } }));
+    } } });
+    return cell.result(try s.restorePadding(ptr.ty, old, .low));
 }
 
 // Immutable numbers live in the enclosing analysis arena, never in IR memory.
@@ -36974,7 +37013,7 @@ fn boolValue(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!ir.Ref {
     if (depth >= 64) return error.ExpressionTooDeep;
     if (try s.findLocal(condition)) |local| return if (local == .boolean) local.boolean else error.UnsupportedCondition;
     if (condition.toIndex()) |i| switch (s.file.program.tag(i)) {
-        .bit_not, .bit_and, .bit_or, .xor, .reduce, .@"try", .call, .field_call, .builtin_call, .elem_ptr_load, .field_ptr_named_load, .block, .loop, .switch_block, .block_comptime, .load, .deref, .optional_payload_safe, .optional_payload_unsafe => {
+        .bit_not, .bit_and, .bit_or, .xor, .reduce, .@"try", .call, .field_call, .builtin_call, .elem_ptr_load, .field_ptr_named_load, .block, .loop, .switch_block, .block_comptime, .load, .deref, .optional_payload_safe, .optional_payload_unsafe, .atomic_load, .atomic_rmw => {
             const previous = s.comptime_argument;
             defer s.comptime_argument = previous;
             if (s.folded_return != null and error_flow.isCall(s.file.program.tag(i))) s.comptime_argument = true;
@@ -37174,7 +37213,7 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
             }
             return s.compare(.neq, local.boolean, try s.coerce(.{ .literal = 0 }, byte), byte);
         },
-        .bit_not, .bit_and, .bit_or, .xor, .@"try", .reduce, .call, .field_call, .builtin_call, .elem_ptr_load, .field_ptr_named_load, .block, .loop, .switch_block, .block_comptime, .load, .deref, .optional_payload_safe, .optional_payload_unsafe => return s.compare(.neq, try s.boolValue(condition, depth), try s.coerce(.{ .literal = 0 }, byte), byte),
+        .bit_not, .bit_and, .bit_or, .xor, .@"try", .reduce, .call, .field_call, .builtin_call, .elem_ptr_load, .field_ptr_named_load, .block, .loop, .switch_block, .block_comptime, .load, .deref, .optional_payload_safe, .optional_payload_unsafe, .atomic_load, .atomic_rmw => return s.compare(.neq, try s.boolValue(condition, depth), try s.coerce(.{ .literal = 0 }, byte), byte),
         .as_node => {
             const cast = p.zir.extraData(Inst.As, p.data(cmp).pl_node.payload_index).data;
             // AstGen wraps arms of a generic boolean return in @as(ret_type, ...).
