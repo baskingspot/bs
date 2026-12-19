@@ -578,10 +578,13 @@ test "qualified global field stores and reads share storage across initializer e
     var files = [_]Session.Source{
         .{ .path = "root.zig", .bytes =
         \\const api = @import("api.zig");
-        \\fn read() u8 { return api.tls.area.alignment; }
+        \\const Reader = struct {
+        \\    const platform = api;
+        \\    fn read() u8 { return platform.tls.area.alignment; }
+        \\};
         \\export fn start() u8 {
-        \\    api.tls.area.alignment = read() + 31;
-        \\    return read();
+        \\    api.tls.area.alignment = Reader.read() + 31;
+        \\    return Reader.read();
         \\}
         },
         .{ .path = "api.zig", .bytes = "pub const tls = @import(\"state.zig\");" },

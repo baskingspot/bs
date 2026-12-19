@@ -3348,7 +3348,7 @@ fn embed(s: *Sema, file: *const Files.File, path: []const u8) !String {
 
 fn importedDecl(s: *Sema, target: names.Path, reached: *std.ArrayList(Files.Namespace)) !?Files.ScalarDecl {
     var origin: Files.Origin = .empty;
-    return s.files.bind(.scalar, s.arena, s.file, target, reached, &origin) catch |err| switch (err) {
+    return s.files.bindScoped(.scalar, s.arena, s.file, ScalarWalk.lexical(s).container, target, reached, &origin) catch |err| switch (err) {
         error.OutOfMemory, error.MissingFile => return err,
         else => return null,
     };
