@@ -10,6 +10,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an indexed borrow passes a whole row or one scalar without repeating the index" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const rows: [3][2]u64 = .{ .{ 1, 2 }, .{ 3, 4 }, .{ 0xfedcba9876543210, 0x123456789abcdef } };
+        \\var calls: u8 = 0;
+        \\fn index(i: usize) usize { calls += 1; return i; }
+        \\fn pair(m: *const [2]u64) bool { return m[0] == 0xfedcba9876543210 and m[1] == 0x123456789abcdef; }
+        \\fn single(m: *const [1]u64) u64 { return m[0]; }
+        \\export fn start() u8 {
+        \\    const m = &rows[index(
+    ;
+    const tail =
+        \\)];
+        \\    if (!pair(m)) return 1;
+        \\    if (single(&m[index(1)]) != 0x123456789abcdef) return 3;
+        \\    return calls;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "2" ++ tail, "start", 2);
+    try tests.checkSource(&s, head ++ "3" ++ tail, "start", error.OutOfBounds);
+    try tests.checkSource(&s, head ++ "1" ++ tail, "start", 1);
+}
+
 test "a preceding byte cannot misalign a sixteen-byte global array" {
     var s = Session.init(gpa);
     defer s.deinit();

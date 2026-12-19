@@ -6,6 +6,22 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a root constant reads a table's outer length and validates rows on replay" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\export fn start() u8 { return size; }
+        \\const size: comptime_int = rows.len;
+        \\const rows: [
+    ;
+    const rows = "][2]u64 = .{ .{ 1, 2 }, .{ 3, 4 }, .{ 5, 6 }";
+    try tests.checkSource(&s, head ++ "3" ++ rows ++ " };", "start", 3);
+    try testing.expectError(error.ArrayLengthMismatch, s.begin(head ++ "4" ++ rows ++ " };", "start"));
+    try testing.expectError(error.OutOfRange, s.begin(head ++ "4" ++ rows ++ ", .{ 7, -1 } };", "start"));
+    try testing.expectError(error.ExpressionTooDeep, s.begin(head ++ "size" ++ rows ++ " };", "start"));
+    try tests.checkSource(&s, head ++ "4" ++ rows ++ ", .{ 7, 8 } };", "start", 4);
+}
+
 test "a method follows a sibling namespace alias through re-exports and edits" {
     const head =
         \\const api = @import("api.zig");

@@ -322,8 +322,17 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
     return .initialized(symbol, kind, bytes, layout.alignment, &.{});
 }
 
-fn writeRow(p: *const Program, dest: []u8, ty: Program.Element.Row, operand: Ref) !void {
-    if (operand == .undef) return @memset(dest, 0xaa);
+// A length-only read still checks the initializer, without allocating its storage.
+pub fn validateLiteral(p: *const Program, array: Program.Array) !void {
+    if (array.elem != .scalar and array.elem != .row) return error.UnsupportedSignature;
+    try writeElements(p, null, array.elem, array.storage.operands);
+}
+
+fn writeRow(p: *const Program, dest: ?[]u8, ty: Program.Element.Row, operand: Ref) !void {
+    if (operand == .undef) {
+        if (dest) |bytes| @memset(bytes, 0xaa);
+        return;
+    }
     const i = operand.toIndex() orelse return error.TypeMismatch;
     if (p.tag(i) == .array_init_ref) return error.TypeMismatch;
     const init = try p.arrayInit(i);
@@ -339,12 +348,16 @@ fn writeRow(p: *const Program, dest: []u8, ty: Program.Element.Row, operand: Ref
         }
         if (!expected.same(try p.element(actual))) return error.TypeMismatch;
     }
-    const elem = ty.element();
-    const stride = elem.layout().size;
-    if (elem == .scalar and stride > @sizeOf(u64)) return error.UnsupportedSignature;
-    for (init.operands, 0..) |item, index| {
-        const cell = dest[index * stride ..][0..stride];
-        if (elem == .row) try writeRow(p, cell, elem.row, item) else try write(p, cell, elem.scalar, item);
+    try writeElements(p, dest, ty.element(), init.operands);
+}
+
+fn writeElements(p: *const Program, dest: ?[]u8, child: Program.Element, operands: []const Ref) anyerror!void {
+    const stride = child.layout().size;
+    if (child == .scalar and stride > @sizeOf(u64)) return error.UnsupportedSignature;
+    var scratch: [8]u8 = undefined;
+    for (operands, 0..) |item, i| {
+        const bytes = if (dest) |out| out[i * stride ..][0..stride] else null;
+        if (child == .row) try writeRow(p, bytes, child.row, item) else try write(p, bytes orelse scratch[0..stride], child.scalar, item);
     }
 }
 

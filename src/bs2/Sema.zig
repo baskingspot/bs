@@ -6196,6 +6196,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
 const ScalarWalk = struct {
     reached: std.ArrayList(Files.Namespace) = .empty,
     container: ?names.Container = null,
+    layout_depth: u32 = 0,
     local: ?Inst.Index = null,
     default_record: ?*const Program.Record = null,
     packed_default: ?Inst.Index = null,
@@ -7938,6 +7939,19 @@ fn recordList(s: *Sema, def: TypeDefinition, p: *const Program, ref: Inst.Ref, w
 fn projectedField(s: *Sema, bound: Files.ScalarDecl, name: []const u8, walk: *ScalarWalk, initial_depth: u32, unwrap: bool) !Projection {
     var current = bound;
     const program = &bound.file.program;
+    if (!unwrap and std.mem.eql(u8, name, "len") and bound.decl.kind == .@"const") {
+        if (try program.constantArray(bound.decl)) |literal| {
+            // Array bounds can refer back to this projection. Layout queries
+            // start their own depth counter, but share the scalar walk.
+            walk.layout_depth += initial_depth + 1;
+            defer walk.layout_depth -= initial_depth + 1;
+            const declared = if (bound.decl.type_body) |body| try program.result(body) else null;
+            const query: LayoutQuery = .{ .sema = s, .file = bound.file, .scalar = .{ .walk = walk, .baseline = bound.decl.src_node } };
+            const array = try query.array(literal.init, declared);
+            try constant_data.validateLiteral(program, array);
+            return .{ .scalar = .{ .integer = .{ .number = array.len(), .ty = usize_type } } };
+        }
+    }
     const annotation = try program.scalarBody(bound.decl.type_body orelse return error.UnsupportedExpression);
     const def = sibling: {
         if (bound.owner) |owner| if (annotation.toIndex()) |i| if (program.tag(i) == .decl_val) {
@@ -8308,7 +8322,7 @@ fn scalarEnumEqual(s: *Sema, file: *const Files.File, value: Inst.Index, literal
 
 fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWalk, depth: u32, baseline: Ast.Node.Index) anyerror!ScalarValue {
     errdefer s.expressionFailure(file, baseline, ref);
-    if (depth >= 64 or walk.remaining == 0) return error.ExpressionTooDeep;
+    if (walk.layout_depth + depth >= 64 or walk.remaining == 0) return error.ExpressionTooDeep;
     walk.remaining -= 1;
     const p = &file.program;
     if (ref == .void_value) return .void_value;
@@ -45221,7 +45235,9 @@ fn arrayPointerValue(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, len:
 
 fn arrayPointerSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u32) !Sequence {
     const elem = target.elem;
-    const single = if (elem == .scalar and elem.scalar == .integer) try s.scalarBorrow(arg, depth) else null;
+    // An indexed address may already point to an entire row. Infer it once
+    // before deciding whether it needs the single-element conversion.
+    const single = if (elem == .scalar and elem.scalar == .integer and s.elementTarget(arg) == null) try s.scalarBorrow(arg, depth) else null;
     const value: Local = if (single) |ptr| .{ .pointer = ptr } else try s.borrowSource(arg, target, depth);
     if (value == .sequence) return value.sequence;
     if (value != .pointer and value != .field_address and value != .scalar_ptr) return error.TypeMismatch;
