@@ -1271,6 +1271,26 @@ test "membership distinguishes tuple indices, anonymous fields and sequence prop
     try testing.expectError(error.IndexOutOfBounds, s.compile("export fn answer() u8 { return if (@hasDecl(@This(), \"x\"[1..0])) 1 else 0; }", "answer"));
 }
 
+test "@hasDecl observes the selected bytes of a named conditional string" {
+    const caller =
+        \\const name = if (choose) "found" else "other";
+        \\pub const found = 1;
+        \\export fn answer() u8 { return if (@hasDecl(@This(), name)) 42 else 7; }
+    ;
+    const yes = caller ++ "\nconst choose = true;";
+    const no = caller ++ "\nconst choose = false;";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    for ([_][:0]const u8{ yes, no, yes }, [_]u8{ 42, 7, 42 }) |source, expected| {
+        const image = try s.compile(source, "answer");
+        defer s.gpa.free(image);
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        try fresh.begin(source, "answer");
+        try tests.checkScalarRevision(&fresh, image, expected, null);
+    }
+}
+
 test "@hasDecl rebinds the namespace and reuses only unchanged answers" {
     const caller =
         \\const chosen = @import("router.zig").target;

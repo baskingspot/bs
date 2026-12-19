@@ -5143,13 +5143,30 @@ fn needsEvaluation(p: *const Program, array: Program.Array) bool {
     return false;
 }
 
+fn conditionalString(s: *Sema, bound: Files.Decl, walk: *ScalarWalk) !?Program.StringInit {
+    const p = &bound.file.program;
+    const decl = bound.decl;
+    if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null or bound.enclosing != null) return null;
+    const body = decl.value_body orelse return null;
+    if (body.len != 2 or p.tag(body[0]) != .block or try p.result(body) != body[0].toRef()) return null;
+    // Data lookup also probes non-string declarations. Don't run their conditions.
+    const cond = p.conditional(body[0]) catch return null;
+    for ([_][]const Inst.Index{ cond.yes, cond.no }) |arm| {
+        if (arm.len != 2 or p.tag(arm[0]) != .str) return null;
+    }
+    const selected = try s.selectedScalar(bound.file, body[0], walk, 0, decl.src_node);
+    const i = selected.toIndex() orelse return error.TypeMismatch;
+    if (p.tag(i) != .str) return error.TypeMismatch;
+    return .{ .literal = p.data(i).str.get(p.zir) };
+}
+
 fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound: Files.Decl, reached: std.ArrayList(Files.Namespace), owner: ?Inst.Index) !?Binding {
     // Replay rebinds the data, so its length reads belong to this binding,
     // not to separate observations in the caller's instruction stream.
     var walk: ScalarWalk = .{ .reached = reached };
     const p = &bound.file.program;
     const decl = bound.decl;
-    const str = try p.constantString(decl);
+    const str = try p.constantString(decl) orelse try s.conditionalString(bound, &walk);
     const block = if (scope == .lexical) p.arrayBlock(decl) else null;
     const cell = p.hasStorage(decl);
     const query: LayoutQuery = .{ .sema = s, .file = bound.file, .scalar = .{ .walk = &walk, .baseline = decl.src_node, .owner = &bound } };
