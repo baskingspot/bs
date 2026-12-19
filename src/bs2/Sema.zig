@@ -15930,7 +15930,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 if (try s.infer(cast.operand, depth + 1, null) != .void_value) return error.TypeMismatch;
                 return .void_value;
             }
-            if (cast.operand.toIndex()) |op| if (p.tag(op) == .optional_payload_unsafe) {
+            if (cast.operand.toIndex()) |op| if (p.tag(op) == .optional_payload_unsafe or p.tag(op) == .@"try") {
                 if (try s.contextRecordType(try p.typeOperand(cast.dest_type))) |ty|
                     return .{ .record = try s.recordOperand(cast.operand, ty, depth + 1) };
             };
@@ -37828,7 +37828,7 @@ fn recordOperand(s: *Sema, arg: Inst.Ref, ty: *const Program.Record, depth: u32)
         .elem_ptr_load => try s.lowerSubscript(inst, depth),
         .decl_val => try s.rootLocal(inst),
         .field_ptr_load => try s.fieldLocal(inst, depth),
-        .optional_payload_unsafe, .deref, .block => try s.infer(arg, depth, null),
+        .optional_payload_unsafe, .@"try", .deref, .block => try s.infer(arg, depth, null),
         .call, .field_call, .builtin_call => try s.contextualCall(inst, depth, .{ .record = ty }),
         .struct_init, .struct_init_empty => try s.aggregateInit(inst, depth, null),
         else => return error.TypeMismatch,

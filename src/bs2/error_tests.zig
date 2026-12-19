@@ -286,6 +286,28 @@ test "error slice and optional address use the callee's alignment" {
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "typed try resolves a record constructor and propagates failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Token = struct {
+        \\    n: u8,
+        \\    fn init(fail: bool) error{Busy}!Token {
+        \\        if (fail) return error.Busy;
+        \\        return .{ .n = 35 };
+        \\    }
+        \\};
+        \\fn read(fail: bool) error{Busy}!u8 {
+        \\    const n = while (true) {
+        \\        const token: Token = try .init(fail);
+        \\        break token.n;
+        \\    };
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return (read(false) catch 1) + (read(true) catch 7); }
+    , "start", 42);
+}
+
 test "error fallback copies the suffix only when its labeled arm runs" {
     var s = Session.init(gpa);
     defer s.deinit();
