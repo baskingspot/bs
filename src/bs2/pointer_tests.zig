@@ -6253,6 +6253,44 @@ test "union field addresses and parent pointers follow inactive field layout edi
     , "start", 1);
 }
 
+test "a recursive link recovers a parent declared in the method's namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Node = struct { next: ?*Node = null };
+        \\const Other = struct { next: ?*Other = null };
+        \\const Queue = struct {
+    ;
+    const body =
+        \\    pub fn read(head: *Node) u64 {
+        \\        const node = head.next orelse return 0;
+        \\        const request: *Get = @alignCast(@fieldParentPtr("node", node));
+        \\        return request.total;
+        \\    }
+        \\};
+        \\export fn start() u64 { var head = Node{}; return Queue.read(&head); }
+    ;
+    try s.begin(prefix ++ "const Get = struct { total: u64, node: Node };" ++ body, "start");
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "root.zig:Queue:read", &mem);
+    const Node = struct {
+        const Self = @This();
+        next: ?*Self = null,
+    };
+    const Get = struct { total: u64, node: Node };
+    const head = try mem.alloc(@sizeOf(Node), @alignOf(Node));
+    const get = try mem.alloc(@sizeOf(Get), @alignOf(Get));
+    try mem.store(head, 8, get + @offsetOf(Get, "node"));
+    try mem.store(get + @offsetOf(Get, "total"), 8, 42);
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [64]u64 = undefined;
+    try testing.expectEqual(42, try graph.execute(&.{head}, &frames, &scratch, .{ .blocks = 16 }, &mem));
+    try s.generate();
+    testing.allocator.free(try s.finish());
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const Get = struct { total: u64, node: Other };" ++ body, "start"));
+}
+
 test "field parent pointers update the original record and follow layout edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

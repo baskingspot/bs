@@ -36156,8 +36156,18 @@ fn tupleParent(s: *Sema, ty: Inst.Ref, ptr: ir.Ref, depth: u32) !?Local {
     return .{ .tuple_storage = slots };
 }
 
+fn identifiesRecord(s: *Sema, identity: *const Inst.Data, record: *const Program.Record) bool {
+    const file = s.files.by_path.get(record.file).?;
+    return record.factory == null and identity == &file.program.zir.instructions.items(.data)[@backingInt(record.inst)];
+}
+
 fn recoverParent(s: *Sema, address: FieldAddress, field: AddressType, offset: u32, alignment: usize, checked: bool) !ir.Ref {
-    if (!address.matches(field.elem) or (field.writable and !address.writable) or address.is_volatile) return error.TypeMismatch;
+    if ((field.writable and !address.writable) or address.is_volatile) return error.TypeMismatch;
+    // A linked node can arrive through a recursive pointer before its layout
+    // is known. Compare its declaration with the parent's complete field.
+    if (address.elem == .incomplete and field.elem == .record) {
+        if (!s.identifiesRecord(address.elem.incomplete orelse return error.TypeMismatch, field.elem.record)) return error.TypeMismatch;
+    } else if (!address.matches(field.elem)) return error.TypeMismatch;
     const ptr = if (offset == 0) address.ptr else (try s.binary(.sub_wrap, usize_type, .typed(usize_type, address.ptr), .{ .literal = offset })).value.ref;
     const retained = @min(alignmentBytes(field.elem, field.alignment), alignmentBytes(field.elem, address.alignment));
     try s.checkParentAlignment(ptr, retained, alignment, checked);
@@ -36216,7 +36226,11 @@ fn embeddedParent(s: *Sema, ty: Inst.Ref, name: []const u8, address: FieldAddres
     const one = try query.singlePointer(try s.file.program.typeOperand(ty), depth) orelse return error.TypeMismatch;
     if (one.is_volatile or one.allow_zero or one.alignment != null) return error.UnsupportedSignature;
     var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
-    const parent = try params.fileRecord(try s.file.program.typeOperand(one.child), .pointer) orelse return error.UnsupportedSignature;
+    const ref = try s.file.program.typeOperand(one.child);
+    const parent = if (names.isThis(&s.file.program.zir, ref))
+        try params.fileRecord(ref, .pointer) orelse return error.UnsupportedSignature
+    else
+        try params.pointerIdentity(ref);
     if (parent != .incomplete) return error.UnsupportedSignature;
     const ns = s.incomplete_types.get(parent.incomplete.?).?;
     const layout = try PointerLayout.resolve(s, ns, 0);
@@ -36418,8 +36432,7 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
     if (elem == .record) {
         if (r.ty != elem.record) return error.TypeMismatch;
     } else if (elem.incomplete) |identity| {
-        const file = s.files.by_path.get(r.ty.file).?;
-        if (r.ty.factory != null or identity != &file.program.zir.instructions.items(.data)[@backingInt(r.ty.inst)]) return error.TypeMismatch;
+        if (!s.identifiesRecord(identity, r.ty)) return error.TypeMismatch;
     }
     if ((r.borrow != .none) != (p.tag(address) == .param or p.tag(address) == .as_node or p.tag(address) == .optional_payload_safe_ptr)) return error.TypeMismatch;
     if (writable and !r.writable(base)) return error.TypeMismatch;
