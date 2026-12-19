@@ -1073,18 +1073,17 @@ const Snapshot = struct {
         return false;
     }
 
-    fn managedStorage(s: *const Snapshot, first: TextReloc) bool {
+    fn resultStorage(s: *const Snapshot, first: TextReloc) call_borrow.Storage.Source {
         var edge = first;
         for (0..s.units.count()) |_| {
-            if (edge.kind != .call) return false;
-            const unit = s.units.getPtr(edge.target) orelse return false;
+            if (edge.kind != .call) return .unknown;
+            const unit = s.units.getPtr(edge.target) orelse return .unknown;
             switch (unit.retention.storage) {
-                .unknown => return false,
-                .managed => return true,
                 .forward => |binding| edge = unit.relocations[binding],
+                else => return unit.retention.storage,
             }
         }
-        return false;
+        return .unknown;
     }
 
     fn rejectOutput(session: *Session, callee: *const Unit) !void {
@@ -1223,7 +1222,7 @@ const Snapshot = struct {
             for (u.bindings(), u.relocations) |*dep, r| {
                 if (dep.expanded_borrow != null) expanded_calls = true;
                 if (dep.check_expanded != null) guarded = true;
-                if (dep.require_managed) |site| if (!s.managedStorage(r)) return s.rejectRetention(session, name, site);
+                if (dep.require_managed) |site| if (s.resultStorage(r) != .managed) return s.rejectRetention(session, name, site);
                 if (dep.require_external) |proof| if (!s.externalResult(r, proof.args)) {
                     try session.saveDiagnostic(.at(u.file, .{ .line = u.line + proof.site.line, .column = proof.site.column }, .{ .expression_failure = error.UnsupportedBody }));
                     return error.UnsupportedBody;
@@ -1263,7 +1262,11 @@ const Snapshot = struct {
                         continue;
                     }
                     if (s.consumesTable(u, dep, callee)) continue;
-                    const non_destinations = callee.retention.unused_inputs.unionWith(callee.retention.constructor_handles);
+                    var non_destinations = callee.retention.unused_inputs;
+                    if (!dep.require_unused.subsetOf(non_destinations)) switch (s.resultStorage(r)) {
+                        .constructor => |handles| non_destinations.setUnion(handles),
+                        else => {},
+                    };
                     if ((!dep.require_view or callee.retention.returns_view) and
                         (!dep.require_control or callee.retention.unused_inputs.isSet(1) or s.receivesMessage(callee)) and
                         dep.require_unused.subsetOf(non_destinations)) continue;

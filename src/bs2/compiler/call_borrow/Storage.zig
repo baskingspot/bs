@@ -1,5 +1,5 @@
-//! Distinguish allocation results from views of input tables. Each unit
-//! retains at most one forwarding edge, resolved again on body edits.
+//! Identify the producer of caller-owned results. Each unit retains at
+//! most one forwarding edge, resolved again on body edits.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -9,7 +9,23 @@ const ir = @import("ir");
 
 const borrow = @import("root.zig");
 
-pub const Source = union(enum) { unknown, managed, forward: u32 };
+pub const Source = union(enum) { unknown, managed, constructor: borrow.Inputs, forward: u32 };
+
+// A record wrapper inherits the destination proof only when it forwards
+// every input and the hidden output in the same slots, with no other uses.
+pub fn record(f: ir.Function, bindings: anytype, output: ir.Ref, handles: borrow.Inputs) Source {
+    if (f.blocks.len != 1 or f.blocks[0].exit != .ret or f.blocks[0].exit.ret != output) return .unknown;
+    const last = f.values.len - 1;
+    if (last == output + 1 and f.values[last].kind == .call) {
+        const c = f.values[last].kind.call;
+        if (c.target != null or c.variadic or c.abi.extended_result != null or c.len != last) return .unknown;
+        for (f.arguments[c.start..][0..c.len], 0..) |arg, i| {
+            if (arg != i or f.values[arg].kind != .parameter or f.values[arg].kind.parameter != i) return .unknown;
+        }
+        return .{ .forward = borrow.bindingIndex(bindings, @intCast(last)) orelse return .unknown };
+    }
+    return .{ .constructor = borrow.constructorHandles(f, output, handles) };
+}
 
 // The empty allocation takes the other arm of the byte-count guard. Its
 // aligned end-of-address-space pointer cannot name a nonempty allocation.

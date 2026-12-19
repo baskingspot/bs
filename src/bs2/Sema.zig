@@ -1702,7 +1702,6 @@ pub const Retention = struct {
     gather: ?call_borrow.Gather = null,
     dispatch_table: ?u8 = null,
     unused_inputs: call_borrow.Inputs,
-    constructor_handles: call_borrow.Inputs,
     record_inputs: call_borrow.Inputs,
     handles: call_borrow.Handles,
     handle_table: ?u32 = null,
@@ -1729,7 +1728,6 @@ pub const Retention = struct {
         .linux_body = .unknown,
         .require_wait = null,
         .unused_inputs = .empty,
-        .constructor_handles = .empty,
         .record_inputs = .empty,
         .handles = .empty,
         .receiver_dispatch = null,
@@ -5905,7 +5903,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
             binding.dependency.receiver_loan = saved;
         }
         if (result == .record and s.return_ptr != null and handles.count() != 0)
-            s.retention.constructor_handles = call_borrow.constructorHandles(input, s.return_ptr.?, handles);
+            s.retention.storage = call_borrow.Storage.record(input, s.bindings.items, s.return_ptr.?, handles);
         for (s.bindings.items) |*binding| if (binding.dependency.require_reads) |*proof| {
             if (proof.handles.count() != 1) continue;
             const ref = binding.call_ref orelse continue;

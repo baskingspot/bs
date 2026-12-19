@@ -9103,6 +9103,11 @@ test "a record constructor may pair a copied handle with a local slice only for 
     }
     try tests.checkSource(&s, local ++ head ++ "return .{ .handle = .{ .ptr = h.ptr, .tag = 0 }, .view = view(bytes) }; }", "start", 7);
     try testing.expectEqual(2, s.committed.?.reused);
+    const forward = local ++ head ++ "return init(bytes, h); }\nfn init(bytes: []u8, h: Handle) Wrapper { ";
+    try tests.checkSource(&s, forward ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(forward ++ store ++ tail, "start"));
+    try testing.expectEqual(8, s.diagnostic.?.location.line);
+    try tests.checkSource(&s, forward ++ tail, "start", 42);
     try testing.expectError(error.UnsupportedBody, s.begin(types ++ head ++ tail ++
         \\fn escape(h: Handle) Wrapper {
         \\    var bytes = [_]u8{ 7, 42 };
