@@ -156,7 +156,7 @@ pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.I
             if (tree.nodeTag(rhs) != .number_literal and tree.nodeTag(rhs) != .unreachable_literal and
                 !std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(rhs)), "@compileError")) return null;
         },
-        .as_node, .int_cast, .builtin_call, .switch_block, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .int_from_ptr, .elem_ptr_load => {},
+        .as_node, .int_cast, .builtin_call, .switch_block, .bool_not, .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .int_from_ptr, .elem_ptr_load => {},
         .int, .int_big, .shl, .shr, .abs, .negate, .add, .sub, .mul, .mul_add, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .min, .max, .sqrt, .floor, .ceil, .trunc, .round => {},
         .extended => switch (zir.instructions.items(.data)[@backingInt(root)].extended.opcode) {
             .round_op, .ret_addr, .min_multi, .max_multi => {},
@@ -182,7 +182,7 @@ fn checkOperands(zir: Zir, operands: []const Inst.Index, kind: enum { mask, buil
         .validate_array_init_ty, .array_init_elem_type, .array_init => if (kind == .scalar) return error.UnsupportedBody,
         .array_type, .bit_not, .vector_type, .splat_op_result_ty, .splat, .int_cast => if (kind != .mask) return error.UnsupportedBody,
         .dbg_stmt, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},
-        .decl_literal, .array_init_anon, .enum_literal, .error_value, .bool_not, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
+        .decl_literal, .array_init_anon, .enum_literal, .error_value, .bool_not, .bool_br_and, .bool_br_or, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
         .int, .int_big, .float, .float128, .abs, .negate, .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .min, .max => {},
         .int_type, .as_node, .bitcast, .float_cast, .float_from_int, .shl, .shr, .typeof_log2_int_type, .as_shift_operand => {},
         .sqrt, .floor, .ceil, .trunc, .round, .mul_add => {},

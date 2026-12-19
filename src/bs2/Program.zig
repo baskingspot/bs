@@ -5686,6 +5686,12 @@ pub const Factory = struct {
 
     pub fn selfType(f: *Factory, arena: Allocator, p: *const Program, operand: Inst.Ref, resolver: anytype) !?*const Record {
         if (!try f.isSelf(p, operand)) return null;
+        // makeRecord handles single-carrier wrappers. Multiple fields need
+        // the bit offsets computed by the packed signature resolver.
+        if (p.data(f.owner).extended.opcode == .struct_decl) {
+            const container = p.zir.getStructDecl(f.owner);
+            if (container.layout == .@"packed" and container.field_names.len > 1) return null;
+        }
         const record = try f.resolveLayout(arena, p, resolver);
         return record;
     }
@@ -6053,12 +6059,12 @@ pub fn factoryArguments(callee: *const Program, spec: generic.Signature, args: [
                 arg.* = .{ .type_arg = .{ .pointer = try pointer.Info.fromPassing(try intType(ptr.elem), ptr.passing, null) } };
                 continue;
             };
-        }
-        if (expr.len != 1 and (expr.len != 2 or p.tag(expr[0]) != .int or ref != expr[0].toRef())) return null;
-        if (param.isTypeArgument()) {
-            _ = try p.typeValue(ref).scalar();
-            arg.* = .{ .type_arg = .{ .ref = ref } };
+            if (expr.len != 1 and (expr.len != 2 or p.tag(expr[0]) != .int_type or ref != expr[0].toRef())) return null;
+            const ty = p.typeValue(ref);
+            _ = try ty.scalar();
+            arg.* = .{ .type_arg = ty };
         } else {
+            if (expr.len != 1 and (expr.len != 2 or p.tag(expr[0]) != .int or ref != expr[0].toRef())) return null;
             const ty = switch (param.ty) {
                 .parameter => |i| if (args[i] == .type_arg) try args[i].type_arg.scalar() else return null,
                 .ref => |ty| try callee.typeValue(ty).scalar(),
@@ -8765,6 +8771,12 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             };
             if (@TypeOf(resolver) != @TypeOf(null) and p.tag(last) == .field_call and p.tag(body[0]) == .import)
                 return resolver.computedResult(decl, try generic.importedCall(p.zir, body[0 .. body.len - 1]), &.{});
+            if (@TypeOf(resolver) != @TypeOf(null) and p.tag(last) == .field_call and p.tag(body[0]) == .decl_ref) {
+                const field = p.zir.extraData(Inst.FieldCall, p.data(last).pl_node.payload_index);
+                if (body.len < 4 or p.tag(body[body.len - 3]) != .dbg_stmt or field.data.obj_ptr != body[body.len - 4].toRef()) return error.UnsupportedSignature;
+                for (body[1 .. body.len - 3]) |step| if (p.tag(step) != .field_ptr) return error.UnsupportedSignature;
+                return resolver.computedResult(decl, .{ .name = p.zir.nullTerminatedString(field.data.field_name_start), .inst = last, .start = field.end, .count = field.data.flags.args_len, .params = &.{} }, &.{});
+            }
             if (@TypeOf(resolver) != @TypeOf(null) and p.tag(last) == .call) {
                 const call = try generic.directCall(p.zir, body[0 .. body.len - 1], last.toRef(), &.{});
                 return resolver.computedResult(decl, call, &.{});

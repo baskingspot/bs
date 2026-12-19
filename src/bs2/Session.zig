@@ -54,7 +54,7 @@ linux_range: std.SemanticVersion.Range,
 cpu: *const std.Target.Cpu.Model,
 jobs: Scheduler,
 committed: ?Snapshot,
-retry: Files.Retry = .{},
+retry: Files.Retry,
 state: union(enum) {
     idle,
     discovering: struct {
@@ -81,6 +81,7 @@ pub fn init(gpa: Allocator) Session {
         .cpu = Files.empty.cpu.model,
         .jobs = .empty,
         .committed = null,
+        .retry = .{},
         .state = .idle,
         .diagnostic = null,
         .failure_path = &.{},

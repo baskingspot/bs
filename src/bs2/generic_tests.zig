@@ -8,6 +8,53 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a sibling factory specializes slice types, a context and a boolean for a by-value receiver" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.beginFiles(&.{
+        .{ .path = "factory.zig", .bytes =
+        \\pub fn Table(comptime K: type, comptime V: type, comptime Context: type, comptime extra: bool) type {
+        \\    return struct {
+        \\        len: usize,
+        \\        pub fn count(self: @This()) usize {
+        \\            return self.len + @sizeOf(K) + @sizeOf(V) + @sizeOf(Context) + @intFromBool(extra);
+        \\        }
+        \\    };
+        \\}
+        },
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("factory.zig");
+        \\const Map = struct {
+        \\    const Context = struct {};
+        \\    const A = lib.Table([]const u8, []const u8, Context, false);
+        \\    const B = lib.Table([]const u8, []const u8, Context, true);
+        \\    a: A,
+        \\    b: B,
+        \\    fn count(self: Map) usize { return self.a.count() + self.b.count(); }
+        \\};
+        \\fn read(raw: *const anyopaque) usize {
+        \\    const map: *const Map = @ptrCast(@alignCast(raw));
+        \\    return map.count();
+        \\}
+        \\export fn start() u8 {
+        \\    const Ops = struct { f: *const fn (*const anyopaque) usize };
+        \\    const ops: *const Ops = &.{ .f = read };
+        \\    _ = ops;
+        \\    return 0;
+        \\}
+        },
+    }, "start");
+    var cells: [128]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "root.zig:read", &mem);
+    const ptr = try mem.alloc(16, 8);
+    try mem.store(ptr, 8, 3);
+    try mem.store(ptr + 8, 8, 11);
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    try testing.expectEqual(79, try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 32 }, &mem));
+}
+
 test "a file factory alias sizes an empty literal across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

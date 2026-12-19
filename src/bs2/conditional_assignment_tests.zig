@@ -30,6 +30,51 @@ test "conditional tags assigned to a union field require single-value payloads" 
     try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "count" ++ suffix, "start"));
 }
 
+test "an optional break guards enum choices and a switch adjusts a labeled argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Options = struct { fd: ?i32 };
+        \\fn lookup(p: *u8, found: bool) bool {
+        \\    p.* += 1;
+        \\    return found;
+        \\}
+        \\fn size(n: usize) u8 { return @intCast(n); }
+        \\fn choose(options: Options, found: bool, p: *u8) u8 {
+        \\    const Action = enum { nothing, edit, delete, add };
+        \\    const action: Action = a: {
+        \\        const fd = options.fd orelse break :a .nothing;
+        \\        const exists = lookup(p, found);
+        \\        if (fd >= 0) {
+        \\            break :a if (exists) .edit else .add;
+        \\        } else {
+        \\            if (exists) break :a .delete;
+        \\        }
+        \\        break :a .nothing;
+        \\    };
+        \\    const count = size(b: {
+        \\        var len: usize = 10;
+        \\        switch (action) {
+        \\            .add => len += 1,
+        \\            .delete => len -= 1,
+        \\            .nothing, .edit => {},
+        \\        }
+        \\        break :b len;
+        \\    });
+        \\    return if (action == .edit) count + 20 else count;
+        \\}
+        \\export fn start() u8 {
+        \\    var calls: u8 = 0;
+        \\    if (choose(.{ .fd = null }, true, &calls) != 10 or calls != 0) return 1;
+        \\    if (choose(.{ .fd = 0 }, true, &calls) != 30) return 2;
+        \\    if (choose(.{ .fd = -1 }, true, &calls) != 9) return 3;
+        \\    if (choose(.{ .fd = 2 }, false, &calls) != 11) return 4;
+        \\    if (choose(.{ .fd = -2 }, false, &calls) != 10) return 5;
+        \\    return calls + 38;
+        \\}
+    , "start", 42);
+}
+
 test "an optional capture runs fallible statements before joining its labeled value" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -36,6 +36,65 @@ test "try gates a labeled switch operand in a bare error return" {
     , "start", 42);
 }
 
+test "a while prong carries writes through redispatch to the outer switch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn run(key: u8, limit: u8) u8 {
+        \\    var n: u8 = 0;
+        \\    again: switch (key) {
+        \\        0 => while (true) {
+        \\            if (n == limit) continue :again
+    ;
+    const suffix =
+        \\;
+        \\            n += 1;
+        \\        },
+        \\        1 => return n * 10 + 1,
+        \\        else => return 0,
+        \\    }
+        \\}
+        \\export fn start() u8 { return run(0, 4) + run(1, 7); }
+    ;
+    try tests.checkSource(&s, prefix ++ " 1" ++ suffix, "start", 42);
+    try testing.expectError(error.OutOfRange, s.compile(prefix ++ " 256" ++ suffix, "start"));
+}
+
+test "nested guard and captured switch break to the same value label" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Key = enum { a, b, c };
+        \\var visits: u8 = 0;
+        \\fn pick(x: ?Key, y: Key) error{ A, B, C } {
+        \\    switch (key: {
+        \\        if (x) |v| if (v == .a) {
+        \\            break :key v;
+        \\        };
+        \\        if (comptime true) {
+        \\            switch (y) {
+        \\                else => |v| break :key v,
+        \\                .a => {},
+        \\            }
+        \\        }
+        \\        visits += 1;
+        \\        break :key @as(Key, .c);
+        \\    }) {
+        \\        .a => return error.A,
+        \\        .b => return error.B,
+        \\        .c => return error.C,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    if (pick(.a, .b) != error.A or visits != 0) return 1;
+        \\    if (pick(.c, .b) != error.B or visits != 0) return 2;
+        \\    if (pick(null, .a) != error.C or visits != 1) return 3;
+        \\    if (pick(null, .c) != error.C or visits != 1) return 4;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "switch argument loads only the selected width and returns on invalid sizes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

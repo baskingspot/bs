@@ -5066,16 +5066,49 @@ test "aligned slice pointee alignment does not change the following field offset
     try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
 }
 
+test "a record argument borrows a null-terminated table of mutable strings as const" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Rows = struct {
+        \\    entries: [:null]const ?[*:0]const u8,
+        \\    const Size = usize;
+        \\    fn count(self: Rows) Size { return self.entries.len; }
+        \\};
+        \\fn read(rows: Rows) u8 {
+        \\    if (rows.count() != 1) return 1;
+        \\    return rows.entries[0].?[0];
+        \\}
+        \\export fn start() u8 {
+        \\    var data = [_:0]u8{42};
+    ;
+    try tests.checkSource(&s, source ++
+        \\    var table = [_:null]?[*:0]u8{&data};
+        \\    return read(.{ .entries = table[0..1 :null] });
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++
+        \\    var table = [_]?[*:0]u8{&data};
+        \\    return read(.{ .entries = table[0..1] });
+        \\}
+    , "start"));
+}
+
 test "a null-terminated string table field iterates its nullable entries by length" {
     const source =
         \\const Rows = struct { entries: [:null]const ?[*:0]const u8 };
         \\const Block = struct { pad: usize, rows: Rows };
+        \\fn read(ptr: [*:null]const ?[*:0]const u8, len: usize) usize {
+        \\    if (ptr[len] != null) return 99;
+        \\    if (len == 0) return 0;
+        \\    return ptr[0].?[0];
+        \\}
         \\fn scan(p: *const Block) usize {
         \\    var sum: usize = 0;
         \\    for (p.rows.entries) |item| sum += item.?[0];
         \\    const copy = p.rows;
         \\    if (copy.entries[copy.entries.len] != null) return 99;
-        \\    return sum;
+        \\    return sum + read(copy.entries.ptr, copy.entries.len);
         \\}
         \\export fn start() u8 {
         \\    const Ops = struct { f: *const fn (*const Block) usize };
@@ -5102,7 +5135,7 @@ test "a null-terminated string table field iterates its nullable entries by leng
     try mem.store(table + 16, 8, 0);
     var frames: [4]ir.Frame = undefined;
     var scratch: [128]u64 = undefined;
-    try testing.expectEqual(187, try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 32 }, &mem));
+    try testing.expectEqual(252, try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 32 }, &mem));
     try mem.store(table + 8, 8, 0);
     try testing.expectError(error.ReachedUnreachable, graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 32 }, &mem));
     try mem.store(field, 8, table + 16);

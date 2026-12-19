@@ -9,6 +9,29 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "comptime enum predicates and field queries follow the target alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const builtin = @import("builtin");
+        \\const arch = builtin.cpu.arch;
+        \\const tags = @import("tags.zig");
+        \\const Tags = switch (arch) { .x86_64 => tags.Native, else => tags.Other };
+        \\export fn answer() u8 {
+        \\    if (comptime arch.isSPARC()) return 3;
+        \\    if (@hasField(Tags, "second")) return 42;
+        \\    if (comptime arch.isX86()) return 17;
+        \\    return 5;
+        \\}
+    };
+    const other = "pub const Other = enum(usize) { second };";
+    const present = other ++ "pub const Native = enum(usize) { first, second };";
+    const absent = other ++ "pub const Native = enum(usize) { first, third };";
+    for ([_][:0]const u8{ present, absent, present }, [_]u8{ 42, 17, 42 }) |bytes, expected| {
+        try helpers.checkFiles(&s, &.{ root, .{ .path = "tags.zig", .bytes = bytes } }, "answer", expected);
+    }
+}
+
 test "integer casts to optional imported record pointers check alignment and retain borrows" {
     var s = Session.init(gpa);
     defer s.deinit();

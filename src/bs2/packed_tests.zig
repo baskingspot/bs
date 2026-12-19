@@ -128,6 +128,27 @@ test "packed array rows preserve the element type and row stride" {
     , "start", 42);
 }
 
+test "nested packed fields use their factory's captured widths" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Pair(L: type, H: type) type {
+        \\    return packed struct(u5) {
+        \\        low: L, high: H,
+        \\        pub fn get(c: @This()) u8 { return c.high; }
+        \\    };
+        \\}
+        \\const A = Pair(u1, u4);
+        \\const B = Pair(u2, u3);
+        \\const Word = packed struct(u10) { a: A, b: B };
+        \\fn read(bits: u10) u8 {
+        \\    const w: Word = @bitCast(bits);
+        \\    return w.a.get() + w.b.get();
+        \\}
+        \\export fn start() u8 { return read(0b10100_10010); }
+    , "start", 14);
+}
+
 test "typed tuple breaks join packed values without losing field names" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

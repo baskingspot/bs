@@ -837,8 +837,10 @@ pub fn readAddresses(f: ir.Function) Inputs {
 // binding and destination slot for every occurrence, not the old body.
 pub const Loans = struct {
     pub const Edge = struct { binding: u32, from: u8, to: u8 };
-    safe: Inputs = .empty,
-    edges: []const Edge = &.{},
+    safe: Inputs,
+    edges: []const Edge,
+
+    pub const empty: Loans = .{ .safe = .empty, .edges = &.{} };
 
     fn source(scan: InputScan, ref: ir.Ref) ?u8 {
         const value = scan.values[ref];
@@ -848,7 +850,7 @@ pub const Loans = struct {
     pub fn analyze(a: Allocator, f: ir.Function, bindings: anytype, candidates: Inputs) !Loans {
         var safe = candidates;
         safe.setIntersection(scanBody(f, .address, null, true));
-        if (safe.count() == 0) return .{};
+        if (safe.count() == 0) return .empty;
         const scan: InputScan = .{ .values = f.values, .mode = .address };
         var edges: std.ArrayList(Edge) = .empty;
         for (f.values, 0..) |v, i| {
@@ -858,7 +860,7 @@ pub const Loans = struct {
             for (f.arguments[c.start..][0..c.len], 0..) |arg, slot| {
                 const from = source(scan, arg) orelse continue;
                 if (!safe.isSet(from)) continue;
-                const binding = bindingIndex(bindings, @intCast(i)) orelse return .{};
+                const binding = bindingIndex(bindings, @intCast(i)) orelse return .empty;
                 try edges.append(a, .{ .binding = binding, .from = from, .to = @intCast(slot) });
             }
         }

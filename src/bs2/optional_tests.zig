@@ -9,6 +9,36 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "switch prongs initialize sibling optional records and their nested flags" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Mode = union(enum) { pipe, ignore, extra: u8 };
+        \\const Options = struct { mode: Mode };
+        \\const Flags = struct { set: bool };
+        \\const Item = struct { n: u8, flags: Flags };
+        \\const Pair = struct { a: ?Item, b: ?Item };
+        \\fn make(opts: Options, n: u8) Pair {
+        \\    return .{
+        \\        .a = switch (opts.mode) { .pipe => .{ .n = n, .flags = .{ .set = true } }, else => null },
+        \\        .b = switch (opts.mode) { .ignore => .{ .n = n +
+    ;
+    const tail =
+        \\, .flags = .{ .set = false } }, else => null },
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const x = make(.{ .mode = .pipe }, 11);
+        \\    const y = make(.{ .mode = .ignore }, 20);
+        \\    if (x.b != null or y.a != null) return 1;
+        \\    if (!x.a.?.flags.set or y.b.?.flags.set) return 2;
+        \\    return x.a.?.n + y.b.?.n;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " 4" ++ tail, "start", 35);
+    try tests.checkSource(&s, head ++ " 9" ++ tail, "start", 40);
+}
+
 test "a pointer initializes a borrowed optional payload in place" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -11,6 +11,44 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a sibling table checks every comptime index against the parameter width" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Types = struct { pub fn Result(T: type) type { return T; } };
+        \\const Table = struct {
+        \\    fn widen(n: u2) u8 { return @as(u8, n) + 10; }
+        \\    const values = blk: {
+        \\        var out: [
+    ;
+    const suffix =
+        \\]u8 = undefined;
+        \\        for (0.., &out) |i, *v| v.* = widen(i);
+        \\        break :blk out;
+        \\    };
+        \\    fn get(i: usize) Types.Result(u8) { return values[i]; }
+        \\};
+        \\export fn start() u8 { return Table.get(3); }
+    ;
+    try tests.checkSource(&s, prefix ++ "4" ++ suffix, "start", 13);
+    try testing.expectError(error.OutOfRange, s.begin(prefix ++ "5" ++ suffix, "start"));
+}
+
+test "explicit comptime conditions short circuit nested boolean operands" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const enabled = true;
+        \\fn dead() bool { @compileError("unreachable operand"); }
+        \\export fn start() u8 {
+        \\    if (comptime !enabled and dead()) return 1;
+        \\    if (comptime (enabled and !enabled) or !enabled) return 2;
+        \\    if (comptime enabled and (enabled or dead())) return 42;
+        \\    return 3;
+        \\}
+    , "start", 42);
+}
+
 test "comptime record arrays copy fields without rebasing pointers" {
     var s = Session.init(gpa);
     defer s.deinit();
