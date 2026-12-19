@@ -1143,6 +1143,38 @@ test "comptime loops repeat discarded union, enum and error switches" {
     , "start", 5);
 }
 
+test "wide packed switch labels distinguish high bits and compare equivalent union views" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const P = packed struct {
+        \\    low: u60,
+        \\    part: packed union { raw: u8, signed: i8 },
+        \\    hi: u4,
+        \\};
+        \\fn pick(p: P) u32 {
+        \\    return switch (p) {
+        \\        .{ .low = 3, .part = .{ .signed = -1 }, .hi = 1 } => |x| x.hi,
+        \\        P{ .low = 3, .part = .{ .raw = 255 }, .hi =
+    ;
+    const tail =
+        \\        } => |x| x.hi,
+        \\        else => 4,
+        \\    };
+        \\}
+        \\export fn answer() u32 {
+        \\    const a = pick(.{ .low = 3, .part = .{ .raw = 255 }, .hi = 1 });
+        \\    const b = pick(.{ .low = 3, .part = .{ .signed = -1 }, .hi = 9 });
+        \\    const c = pick(.{ .low = 3, .part = .{ .raw = 15 }, .hi = 9 });
+        \\    const d = pick(.{ .low = 4, .part = .{ .raw = 255 }, .hi = 9 });
+        \\    return 1000 * a + 100 * b + 10 * c + d;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "9" ++ tail, "answer", 1944);
+    try testing.expectError(error.DuplicateSwitchValue, s.begin(head ++ "1" ++ tail, "answer"));
+    try testing.expectError(error.OutOfRange, s.begin(head ++ "16" ++ tail, "answer"));
+}
+
 test "packed switch labels compare all bits across signed union views" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

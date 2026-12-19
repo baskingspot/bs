@@ -50717,6 +50717,8 @@ fn typedSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode, inp
         break :blk try s.enumValue(i, tag, input);
     } else input;
     if (WideDispatch.intType(operand)) |ty| return WideDispatch.decode(s, i, depth, mode, operand, ty);
+    if (operand == .packed_words and operand.packed_words.ty == .record)
+        return WideDispatch.decode(s, i, depth, mode, operand, operand.packed_words.ty.record.carrier);
     if (operand == .captured_error) {
         const labels: SwitchLabels = .{ .sema = s, .ty = .{ .errors = operand.captured_error.names }, .owner = i };
         return .{ .typed(byte, operand.captured_error.ref), try decodeLabels(labels, depth, if (mode == .statement or mode == .returns) .error_statement else mode) };
@@ -50968,6 +50970,7 @@ const WideDispatch = struct {
     const Range = struct { first: Number, last: Number };
     seen: []Range,
     used: usize = 0,
+    record: ?PackedType = null,
 
     fn intType(operand: Local) ?Int {
         return switch (operand) {
@@ -50977,10 +50980,20 @@ const WideDispatch = struct {
         };
     }
 
+    fn packedLabel(s: *Sema, owner: Inst.Index, record: PackedType, ref: Inst.Ref, depth: u32) !Number {
+        const literal = try s.readStruct(&s.file.program, ref.toIndex() orelse return error.TypeMismatch);
+        var walk: ScalarWalk = .{};
+        if (literal.ty != owner.toRef()) try s.checkPackedLiteral(record, s.file, literal.ty, &walk);
+        const bytes = try s.wordBuffer(record.carrier);
+        _ = try s.packedRecord(record, .{ .file = s.file, .fields = literal.fields, .baseline = s.baseline, .words = bytes }, &walk, depth + 1);
+        try s.visit(walk.reached.items);
+        return Number.fromBytes(s.arena, bytes);
+    }
+
     fn resolve(d: *WideDispatch, s: *Sema, owner: Inst.Index, ty: Int, bounds: []const switch_cases.WideCase.Bounds, depth: u32) ![]const Range {
         const start = d.used;
         for (bounds) |pair| {
-            const first = try s.switchNumber(owner, ty, pair.first, depth + 1);
+            const first = if (d.record) |record| try packedLabel(s, owner, record, pair.first, depth) else try s.switchNumber(owner, ty, pair.first, depth + 1);
             const last = if (pair.last == pair.first) first else try s.switchNumber(owner, ty, pair.last, depth + 1);
             if (!first.fits(ty) or !last.fits(ty)) return error.OutOfRange;
             if (first.order(last) == .gt) return error.UnsupportedExpression;
@@ -51015,8 +51028,11 @@ const WideDispatch = struct {
         const block = zir.getSwitchBlock(owner);
         const known: ?Number = if (key == .packed_words) null else s.comptimeInteger(key) catch null;
         const arm_mode = if (known != null and (mode == .returns or mode == .statement)) switch_cases.Mode.known_statement else mode;
-        const raw = try switch_cases.wideDispatch(s.arena, zir, owner, 63 - depth, arm_mode);
-        var d: WideDispatch = .{ .seen = try s.arena.alloc(Range, block.totalItemsLen()) };
+        const record = if (key == .packed_words and key.packed_words.ty == .record) key.packed_words.ty.record else null;
+        const raw = try switch_cases.wideDispatch(s.arena, zir, owner, 63 - depth, arm_mode, record != null);
+        var d: WideDispatch = .{ .seen = try s.arena.alloc(Range, block.totalItemsLen()), .record = record };
+        // Compare the unsigned bit image. Captures still see the nominal key.
+        const bits: Local = if (record != null) .{ .packed_words = .{ .ty = .{ .integer = ty }, .ptr = key.packed_words.ptr } } else key;
         const cases = try s.arena.alloc(switch_cases.Case, raw.len - 1);
         const labels = try s.arena.alloc(switch_cases.Range, cases.len);
         var ordinal: Operand = .{ .literal = 0 };
@@ -51032,7 +51048,7 @@ const WideDispatch = struct {
                     if (n.order(range.first) != .lt and n.order(range.last) != .gt) ordinal = .{ .literal = index };
                 }
             } else {
-                const hit = try matches(s, owner, key, ranges);
+                const hit = try matches(s, owner, bits, ranges);
                 const code = try s.binary(.mul_wrap, byte, .typed(byte, hit), .{ .literal = index });
                 ordinal = try s.binary(.bit_or, byte, ordinal, code);
             }
@@ -51057,7 +51073,7 @@ const WideDispatch = struct {
     // before the arm can overwrite storage used by the previous iteration.
     fn emit(s: *Sema, owner: Inst.Index, node: Ast.Node.Index, ty: Int, ptr: ir.Ref, depth: u32) !void {
         const p = &s.file.program;
-        const cases = try switch_cases.wideDispatch(s.arena, p.zir, owner, 63 - depth, .dispatch);
+        const cases = try switch_cases.wideDispatch(s.arena, p.zir, owner, 63 - depth, .dispatch, false);
         // closedRepeat needs a back edge last, even for `else => unreachable`.
         const fallback = &cases[cases.len - 1];
         const invert = try armEnd(p, owner, fallback.arm) == .terminal;

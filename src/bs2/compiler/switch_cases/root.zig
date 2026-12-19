@@ -677,9 +677,10 @@ pub const WideCase = struct {
     arm: Arm,
 };
 
-pub fn wideDispatch(arena: Allocator, zir: Zir, i: Inst.Index, limit: usize, mode: Mode) ![]WideCase {
+pub fn wideDispatch(arena: Allocator, zir: Zir, i: Inst.Index, limit: usize, mode: Mode, record: bool) ![]WideCase {
     const block = zir.getSwitchBlock(i);
     if (block.has_continue != (mode == .dispatch) or block.has_under) return error.UnsupportedExpression;
+    if (record and block.anyRanges()) return error.TypeMismatch;
     const other = block.else_case orelse return error.UnsupportedExpression;
     if (other.is_inline or other.has_tag_capture or other.capture == .by_ref) return error.UnsupportedExpression;
     if (block.totalItemsLen() > limit) return error.ExpressionTooDeep;
@@ -693,7 +694,7 @@ pub fn wideDispatch(arena: Allocator, zir: Zir, i: Inst.Index, limit: usize, mod
         const body = reader.take(info.body_len);
         const ranges = try arena.alloc(WideCase.Bounds, c.item_infos.len + c.range_infos.len);
         for (c.item_infos, ranges[0..c.item_infos.len]) |item, *range| {
-            const ref = try reader.wideRef(item);
+            const ref = if (record) try reader.packedRef(item) else try reader.wideRef(item);
             range.* = .{ .first = ref, .last = ref };
         }
         for (c.range_infos, ranges[c.item_infos.len..]) |pair, *range| {
@@ -1091,7 +1092,7 @@ const Reader = struct {
         for (body[0 .. body.len - 1]) |i| {
             const inst = r.zir.instructions.get(@backingInt(i));
             switch (inst.tag) {
-                .dbg_stmt, .decl_val, .int, .negate, .struct_init, .struct_init_field_type, .struct_init_empty, .validate_struct_init_result_ty, .validate_struct_init_ty => {},
+                .dbg_stmt, .decl_val, .int, .int_big, .negate, .enum_literal, .decl_literal, .struct_init, .struct_init_field_type, .struct_init_empty, .validate_struct_init_result_ty, .validate_struct_init_ty => {},
                 .block_comptime => {
                     const b = r.zir.extraData(Inst.BlockComptime, inst.data.pl_node.payload_index);
                     if (b.data.reason != .type) return error.UnsupportedExpression;
