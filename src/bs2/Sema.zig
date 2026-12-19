@@ -35716,9 +35716,19 @@ fn commonType(lhs: Operand, rhs: Operand) !?Int {
 // Lay out a failing arm first so the other arm can continue without a join.
 fn errorArm(s: *Sema, edge: Edge, body: []const Inst.Index, on_true: bool) !bool {
     if (edge == .known and edge.known != on_true) return false;
+    const p = &s.file.program;
     const last = body[body.len - 1];
-    const trap = switch_cases.directExit(s.file.program.zir, body, .@"unreachable") != null;
-    if (!trap and s.file.program.tag(last) != .compile_error) return false;
+    switch (p.tag(last)) {
+        .@"unreachable" => _ = switch_cases.directExit(p.zir, body, .@"unreachable") orelse return false,
+        .panic => {
+            // Don't discard effects or checks needed to compute a message.
+            const message = switch_cases.directExit(p.zir, body[0 .. body.len - 1], .str) orelse return false;
+            if (p.data(last).un_node.operand != message.toRef()) return false;
+        },
+        .compile_error => {},
+        else => return false,
+    }
+    const trap = p.tag(last) != .compile_error;
     if (edge == .known) return if (trap) error.ReachedUnreachable else s.compileError(last);
     if (!on_true) s.invertBranch(edge.runtime);
     if (trap) try s.endTrap() else try s.endCompileError(last);

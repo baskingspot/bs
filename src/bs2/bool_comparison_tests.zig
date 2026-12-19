@@ -5,6 +5,24 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "short circuit chains reach panic only after both operands" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\var trace: u8 = 0;
+        \\fn mark(n: u8, x: bool) bool { trace = trace * 10 + n; return x; }
+        \\fn either(x: u8) bool { return mark(1, x == 5) or mark(2, x == 2) or @panic("or"); }
+        \\fn both(x: u8) bool { return mark(3, x != 5) and mark(4, x != 2) and @panic("and"); }
+        \\export fn answer() u8 { return if (
+    ;
+    try tests.checkSource(&s, source ++ "either(5)) trace else 0; }", "answer", 1);
+    try tests.checkSource(&s, source ++ "either(2)) trace else 0; }", "answer", 12);
+    try tests.checkSource(&s, source ++ "both(5)) 0 else trace; }", "answer", 3);
+    try tests.checkSource(&s, source ++ "both(2)) 0 else trace; }", "answer", 34);
+    try tests.checkSource(&s, source ++ "either(7)) trace else 0; }", "answer", error.ReachedUnreachable);
+    try tests.checkSource(&s, source ++ "both(7)) 0 else trace; }", "answer", error.ReachedUnreachable);
+}
+
 test "known short circuit results retain conditional calls and local writes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
