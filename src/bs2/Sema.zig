@@ -25617,6 +25617,14 @@ fn optionalSingleValue(s: *Sema, ty: Program.Result.OptionalSingle, ref: Inst.Re
     }
     const value = try s.infer(operand, depth + 1, null);
     if (value == .null_value) return s.nullSingle(ty);
+    // A local record's address and value share a binding. Check the borrow
+    // against the concrete record before erasing its type.
+    if (value == .record and value.record.borrow == .none and ty.child == .incomplete and ty.child.incomplete == null and
+        ty.passing.isSingle() and !ty.tagged() and isAddress(p, operand.toIndex() orelse return error.TypeMismatch))
+    {
+        const addr = try s.recordAddress(operand, .{ .record = value.record.ty }, ty.writable(), true, ty.alignment, depth);
+        return .{ .ty = ty, .ptr = addr.ptr, .local_storage = addr.local };
+    }
     if (ty.nested and !(value == .optional_single and value.optional_single.ty.nested)) {
         // Coerce the payload once. Even a null inner address is present.
         var inner = ty;

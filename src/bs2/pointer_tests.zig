@@ -565,6 +565,24 @@ test "aggregate pointer fields keep initialization and lifetime checks" {
     , "start"));
 }
 
+test "erasing a local record address to optional userdata preserves its identity" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const State = struct { x: u64 };
+        \\const Handle = struct { userdata: ?*anyopaque };
+        \\export fn start() u8 {
+        \\    var a = State{ .x = 1 };
+        \\    var b = State{ .x = 1 };
+        \\    const h = Handle{ .userdata = &a };
+        \\    if (h.userdata == null) return 1;
+        \\    if (h.userdata != @as(?*anyopaque, &a)) return 2;
+        \\    if (h.userdata == @as(?*anyopaque, &b)) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "optional many pointers erase to opaque without losing null or access" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
