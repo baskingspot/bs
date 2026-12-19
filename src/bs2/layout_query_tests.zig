@@ -2096,31 +2096,16 @@ test "methods on an options factory field share the projected storage" {
 test "an expanded list method receives a union specialized by its caller's factory" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    const files = [_]Session.Source{
-        .{ .path = "root.zig", .bytes =
-        \\const lib = @import("machine.zig");
-        \\const State = struct { machine: lib.Machine(.{ .wide = true }) };
-        \\fn run(state: *State) u64 { return state.machine.run(4294967338); }
-        \\export fn start() u64 { var state: State = undefined; return run(&state); }
-        },
-        .{ .path = "machine.zig", .bytes =
+    const machine =
         \\const api = @import("api.zig");
         \\const Options = struct { wide: bool };
         \\pub fn Machine(comptime options: Options) type {
         \\    const Word = if (options.wide) u64 else u32;
         \\    return struct {
-        \\        const Value = union(enum) { empty, data: Word };
         \\        const Self = @This();
         \\        list: api.List(Value),
-        \\        pub fn run(self: *Self, x: u64) u64 { return self.list.push(.{ .data = x }); }
-        \\    };
-        \\}
-        },
-        .{ .path = "api.zig", .bytes =
-        \\const lib = @import("lib.zig");
-        \\pub fn List(comptime T: type) type { return lib.Make(T, null); }
-        },
-        .{ .path = "lib.zig", .bytes =
+    ;
+    const list =
         \\pub const Mode = enum { special };
         \\pub fn Make(T: type, comptime mode: ?Mode) type {
         \\    return struct {
@@ -2135,16 +2120,79 @@ test "an expanded list method receives a union specialized by its caller's facto
         \\            return self.last();
         \\        }
         \\        pub fn push(self: *Self, item: T) u64 {
-        \\            switch (item) { .data => |x| return x + @sizeOf(T), else => {} }
+    ;
+    const append =
         \\            const ptr = self.add() catch return 7;
         \\            ptr.* = item;
         \\            return 0;
         \\        }
         \\    };
         \\}
+    ;
+    const backing =
+        \\var old: [2]u64 = .{ 17, 1 };
+        \\var words: [4]u64 = .{ 0, 0, 0, 0 };
+        \\fn allocate(comptime T: type, n: usize) error{Full}![]align(@alignOf(T)) T {
+        \\    if (n > @sizeOf(@TypeOf(words)) / @sizeOf(T)) return error.Full;
+        \\    const bytes: [*]u8 = @ptrCast(&words);
+        \\    const ptr: [*]align(@alignOf(T)) T = @ptrCast(@alignCast(bytes));
+        \\    return ptr[0..n];
+        \\}
+    ;
+    const grow =
+        \\            const initial: []u8 = @ptrCast(&old);
+        \\            const first: []T = @ptrCast(@alignCast(initial));
+        \\            self.items.ptr = first.ptr;
+        \\            self.items.len = 1;
+        \\            const fresh = allocate(T, self.items.len + 1) catch return 6;
+        \\            @memcpy(fresh[0..self.items.len], self.items);
+        \\            self.items.ptr = fresh.ptr;
+        \\            self.capacity = fresh.len;
+        \\            const ptr = self.add() catch return 7;
+        \\            ptr.* = item;
+        \\            const bytes: []u8 = @ptrCast(&words);
+        \\            if (words[0] != 17 or bytes[8] != 1 or bytes[24] != 1 or self.items.len != 2) return 9;
+        \\            return words[2] + @sizeOf(T);
+        \\        }
+        \\    };
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("machine.zig");
+        \\const State = struct { machine: lib.Machine(.{ .wide = true }) };
+        \\fn run(state: *State) u64 { return state.machine.run(4294967338); }
+        \\export fn start() u64 { var state: State = undefined; return run(&state); }
         },
+        .{ .path = "machine.zig", .bytes = machine ++
+            \\        const Value = union(enum) { empty, data: Word };
+            \\        pub fn run(self: *Self, x: u64) u64 { return self.list.push(.{ .data = x }); }
+            \\    };
+            \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\pub fn List(comptime T: type) type { return lib.Make(T, null); }
+        },
+        .{ .path = "lib.zig", .bytes = list ++ "switch (item) { .data => |x| return x + @sizeOf(T), else => {} }" ++ append },
     };
     try tests.checkFiles(&s, &files, "start", 4294967338 + @sizeOf(union(enum) { empty, data: u64 }));
+    files[3].bytes = backing ++ list ++ grow;
+    try tests.checkFiles(&s, &files, "start", 4294967338 + @sizeOf(union(enum) { empty, data: u64 }));
+
+    // The returned slot can outlive run. Storing a static byte view is fine,
+    // but retaining a view of run's stack must fail before emitting code.
+    const bytes = machine ++
+        \\        const Value = union(enum) { empty, data: Word, bytes: []const u8 };
+        \\        pub fn run(self: *Self, x: u64) u64 {
+    ;
+    const store = "return self.list.push(.{ .bytes = buf[0..] }); } }; }";
+    files[3].bytes = list ++ append;
+    files[1].bytes = bytes ++ "_ = x; const buf = \"hi\";" ++ store;
+    const image = try s.compileFiles(&files, "start");
+    defer s.gpa.free(image);
+    files[1].bytes = bytes ++ "var buf = [_]u8{ @truncate(x), 17 };" ++ store;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
 }
 
 test "layout option defaults follow architecture aliases and check the endian declaration" {
@@ -2239,6 +2287,55 @@ test "sibling aliases follow a factory's forwarded type arguments across edits" 
     try tests.checkFiles(&s, &files, "start", 24);
     files[1].bytes = lib ++ " len: usize }; }";
     try tests.checkFiles(&s, &files, "start", 32);
+}
+
+test "layout follows a conditional sibling alias to a captured record or void" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime Context: type, comptime skip: bool) type {
+        \\    return struct {
+        \\        const Selected = if (skip) void else Context;
+        \\        fn size(_: @This()) usize { return @sizeOf(Selected); }
+        \\    };
+        \\}
+        \\const C = struct { x: u64 };
+        \\export fn start() usize {
+        \\    const a: Box(C, false) = .{};
+        \\    const b: Box(C, true) = .{};
+        \\    return a.size() + 3 * b.size();
+        \\}
+    , "start", 8);
+}
+
+test "a qualified factory alias initializes its nested factory defaults" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const Outer = struct { const Cache = struct {
+        \\    const Item = struct { id: u32 };
+        \\    const Map = lib.Auto(u64, Item);
+        \\}; };
+        \\fn read(map: *Outer.Cache.Map) usize { return map.entries.len; }
+        \\export fn start() usize {
+        \\    var map: Outer.Cache.Map = .{};
+        \\    return read(&map);
+        \\}
+    ;
+    const lib =
+        \\pub fn Auto(comptime K: type, comptime V: type) type { return Custom(K, V); }
+        \\fn Custom(comptime K: type, comptime V: type) type { return struct {
+        \\    const Pair = struct { key: K, value: V };
+        \\    const Data = @import("list.zig").List(Pair);
+        \\    entries: Data = .{},
+        \\}; }
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = lib },
+        .{ .path = "list.zig", .bytes = "pub fn List(comptime T: type) type { return struct { pub const Item = T; bytes: [*]u8 = undefined, len: usize = 37 }; }" },
+    }, "start", 37);
 }
 
 test "nested fields bind both factory arguments in the declaring scope across edits" {

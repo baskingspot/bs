@@ -4770,7 +4770,9 @@ pub const Argument = union(enum) {
     inline_local,
     inline_struct: StructFields,
     inline_enum: *const Enum,
-    inline_union: struct { file: *const Files.File, index: Inst.Index },
+    // A factory captures the declaration. Expanded calls forwarding its
+    // element type also need the payload layout resolved by that factory.
+    inline_union: struct { file: *const Files.File, index: Inst.Index, storage: ?*const Element.UnionStorage = null },
     inline_callback_type: *const Signature,
     inline_error: struct { status: ir.Ref, names: *error_flow.Capture },
     inline_mask: ir.Ref,
@@ -7247,6 +7249,10 @@ pub const Signature = struct {
     fn resolveSliceResult(sig: *const Signature, spec: generic.Signature) !Result.Slice {
         const slice = spec.result.slice;
         const elem = sig.instance[slice.parameter orelse return sig.resolveSlice(slice)];
+        if (slice.sentinel == null and elem == .inline_union) return .{
+            .elem = .{ .union_storage = elem.inline_union.storage orelse return error.UnsupportedSignature },
+            .passing = .forSlice(!slice.writable, false),
+        };
         if (slice.sentinel == null) if (sliceRecord(elem)) |record| return .{
             .elem = .{ .record = record },
             .passing = .forSlice(!slice.writable, false),
@@ -7443,7 +7449,7 @@ pub const Signature = struct {
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
                 const size = p.data(index).ptr_type.size;
                 slice.alignment = try resolver.resultAlignment(decl, index, sig.instance);
-                if (slice.elem == .address or slice.elem == .record) {
+                if (slice.elem == .address or slice.elem == .record or slice.elem == .union_storage) {
                     if (size != .slice) return error.UnsupportedSignature;
                 } else {
                     if (slice.elem != .scalar or slice.elem.scalar != .integer) return error.UnsupportedSignature;

@@ -2045,6 +2045,28 @@ test "single pointer ranges borrow at most one element" {
     try testing.expectError(error.IndexOutOfBounds, s.begin(prefix ++ "return ptr[0..2][0]; }", "start"));
 }
 
+test "a single pointer to a record with a qualified field lends the caller's element" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Api = struct { const Handle = u32; };
+        \\const Item = struct { id: u8, handle: Api.Handle };
+        \\export fn start() u8 {
+        \\    var item: Item = undefined;
+        \\    item.id = 37;
+        \\    const items = one(&item);
+        \\    if (items.len != 1) return 0;
+        \\    item.id = 41;
+        \\    return items[0].id;
+        \\}
+    ;
+    const one = head ++ "fn one(p: *const Item) []const Item { return ";
+    try tests.checkSource(&s, one ++ "p[0..1]; }", "start", 41);
+    try testing.expectError(error.IndexOutOfBounds, s.begin(one ++ "p[0..2]; }", "start"));
+    try testing.expectError(error.RuntimeArgument, s.begin(one ++ "p[0..p.id]; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "fn one(p: *const Item) []Item { return p[0..1]; }", "start"));
+}
+
 test "an addressed record parameter lends one read-only element" {
     var s = Session.init(gpa);
     defer s.deinit();

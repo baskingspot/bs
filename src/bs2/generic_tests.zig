@@ -5889,6 +5889,17 @@ test "a forwarded record with an imported enum keeps its generic identity across
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
 }
 
+test "generic tuples pass a plain record alongside a runtime index" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\fn read(args: anytype) u8 { return args[0] + args[1].n; }
+        \\fn run(index: u8, item: Item) u8 { return read(.{ index, item }); }
+        \\export fn start() u8 { return run(7, .{ .n = 35 }); }
+    , "start", 42);
+}
+
 test "inline tuples snapshot slice records without exporting their storage" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

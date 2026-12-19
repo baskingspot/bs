@@ -9,6 +9,56 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an optional sibling record resolves imported packed fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const lib: Session.Source = .{ .path = "lib.zig", .bytes = "pub const Flags = packed struct(u8) { n: u7, set: bool };" };
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Outer = struct {
+        \\    item: ?Entry,
+        \\    const Entry = struct { flags: lib.Flags, data: []const u8 };
+        \\    fn make(n: u8) !Outer {
+        \\        const flags: lib.Flags = @bitCast(n);
+        \\        const entry: ?Entry = blk: {
+        \\            if (n == 0) break :blk null;
+        \\            break :blk .{ .flags = flags, .data = "abc" };
+        \\        };
+        \\        return .{ .item = entry };
+        \\    }
+        \\};
+        \\fn read(n: u8) u8 {
+        \\    const outer = Outer.make(n) catch return 0;
+        \\    const e = outer.item orelse return 7;
+        \\    return e.flags.n + e.data[0];
+        \\}
+        \\export fn start() u8 { return read(130) + read(0); }
+    };
+    try tests.checkFiles(&s, &.{ root, lib }, "start", 106);
+}
+
+test "guarded null breaks skip the fallible optional record initializer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct { x: u8, y: u8 };
+        \\fn get(n: u8) !u8 { if (n < 3) return error.Bad; return n; }
+        \\fn read(n: u8) !u8 {
+        \\    const pair: ?Pair = blk: {
+        \\        if (n == 0) break :blk null;
+        \\        if (n == 1) break :blk null;
+        \\        const x = try get(n);
+        \\        break :blk .{ .x = x, .y = n + 3 };
+        \\    };
+        \\    const p = pair orelse return 7;
+        \\    return p.x + p.y;
+        \\}
+        \\export fn start() u8 {
+        \\    return (read(0) catch 100) + (read(1) catch 100) + (read(2) catch 11) + (read(4) catch 100);
+        \\}
+    , "start", 36);
+}
+
 test "a nested field takes an anonymous record fallback from its optional peer" {
     var s = Session.init(gpa);
     defer s.deinit();

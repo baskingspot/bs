@@ -8,6 +8,31 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a qualified packed bitcast projects nested enum fields from a fallible byte" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const lib: Session.Source = .{ .path = "encoding.zig", .bytes =
+        \\pub const PE = packed struct(u8) {
+        \\    kind: Kind, rel: Rel, indirect: bool = false,
+        \\    pub const omit: PE = @bitCast(@as(u8, 255));
+        \\    pub const Kind = enum(u4) { signed = 11, _ };
+        \\    pub const Rel = enum(u3) { data = 3, _ };
+        \\};
+    };
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const EH = @import("encoding.zig");
+        \\fn takeByte() !u8 { return 0xbb; }
+        \\fn read() !u8 {
+        \\    const enc: EH.PE = @bitCast(try takeByte());
+        \\    if (enc == EH.PE.omit or @as(u8, @bitCast(EH.PE.omit)) != 255) return 0;
+        \\    if (enc.kind != .signed or enc.rel != .data or !enc.indirect) return 0;
+        \\    return @bitCast(enc);
+        \\}
+        \\export fn start() u8 { return read() catch 1; }
+    };
+    try tests.checkFiles(&s, &.{ root, lib }, "start", 0xbb);
+}
+
 test "a borrowed union loads a packed payload by declaration" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

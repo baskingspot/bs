@@ -7734,6 +7734,29 @@ test "nested try uses the callee's sibling error set" {
     , "start", 42);
 }
 
+test "factory methods resolve private sibling error set aliases" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Errors = struct { const Failure = error{Stopped}; };
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Fail = Errors.Failure;
+        \\        value: T,
+        \\        fn check(self: *Self) Fail!void {
+        \\            if (self.value == 13) return error.Stopped;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var box: Box(u8) = .{ .value = 13 };
+        \\    box.check() catch return 43;
+        \\    return 1;
+        \\}
+    , "start", 43);
+}
+
 test "methods resolve private sibling error sets in the declaring container" {
     var s = Session.init(gpa);
     defer s.deinit();

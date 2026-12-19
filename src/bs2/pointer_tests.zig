@@ -10309,6 +10309,31 @@ test "slice casts group bytes even when neither stride divides the other" {
     try tests.checkSource(&s, head ++ "const part: [][2]u8" ++ tail, "main", error.UnexpectedRemainder);
 }
 
+test "allocator byte ranges cast to slices of tagged unions" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Value = union(enum) {
+        \\    generic: usize,
+        \\    reg: struct { offset: usize, size: u8, value: usize },
+        \\    literal: struct { offset: usize, bytes: []const u8 },
+        \\};
+        \\var words: [13]usize = undefined;
+        \\fn remap(p: [*]u8, off: usize, n: usize) usize {
+        \\    const values: []Value = @ptrCast(@alignCast((p + off)[0..n]));
+        \\    return values.len;
+        \\}
+        \\export fn start() usize {
+        \\    const bytes: [*]u8 = @ptrCast(&words);
+        \\    return remap(bytes,
+    ;
+    const tail = "); }";
+    try tests.checkSource(&s, head ++ "8, 96" ++ tail, "start", 3);
+    try tests.checkSource(&s, head ++ "1, 0" ++ tail, "start", 0);
+    try tests.checkSource(&s, head ++ "1, 96" ++ tail, "start", error.ReachedUnreachable);
+    try tests.checkSource(&s, head ++ "8, 95" ++ tail, "start", error.UnexpectedRemainder);
+}
+
 test "zero-sized casts distinguish identity from an unknown destination count" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

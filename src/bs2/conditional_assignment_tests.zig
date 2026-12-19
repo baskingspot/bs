@@ -1292,6 +1292,26 @@ test "a loop initializer breaks with a slice from a fresh mutable iterator" {
     , "start", 7);
 }
 
+test "a labeled call argument reads its accumulator after the loop" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { attrs: []const u8 };
+        \\fn size(n: usize) u8 { return @intCast(n); }
+        \\fn run(items: []const Item) u8 {
+        \\    return size(max: {
+        \\        var n: usize = 0;
+        \\        for (items) |item| { n = @max(n, item.attrs.len); }
+        \\        break :max n;
+        \\    });
+        \\}
+        \\export fn start() u8 {
+        \\    const items = [_]Item{ .{ .attrs = "a" }, .{ .attrs = "abcdefg" }, .{ .attrs = "bc" } };
+        \\    return run(&items) + run(items[0..0]);
+        \\}
+    , "start", 7);
+}
+
 test "a labeled block break rejoins the loop body before its step" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

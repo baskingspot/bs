@@ -7,6 +7,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested switches compare only matching union pointee payloads" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { small: u32, large: u64 };
+        \\fn eql(a: *const U, b: *const U) bool {
+        \\    return switch (a.*) {
+        \\        .small => |x| switch (b.*) { .small => |y| x == y, else => false },
+        \\        .large => |x| switch (b.*) { .large => |y| x == y, else => false },
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var a = U{ .small = 7 };
+        \\    var b = U{ .small = 8 };
+        \\    var c = U{ .large = 7 };
+        \\    var d = U{ .large = 0x100000007 };
+        \\    if (!eql(&a, &a) or eql(&a, &b)) return 1;
+        \\    if (!eql(&d, &d) or eql(&c, &d)) return 2;
+        \\    if (eql(&a, &c) or eql(&c, &a)) return 3;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
 test "switch assigns a captured array through a field pointer only on success" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

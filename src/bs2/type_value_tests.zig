@@ -3404,6 +3404,17 @@ test "local union captures a computed type and borrows only the selected payload
     , "start", 42);
 }
 
+test "an explicit union address preserves the local's constness at a call" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head = "const U = union(enum) { n: u8, empty }; fn get(p: *";
+    const body = "U) u8 { return p.n; } export fn start() u8 { ";
+    const tail = " u = U{ .n = 42 }; return get(&u); }";
+    try tests.checkSource(&session, head ++ "const " ++ body ++ "const" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, session.begin(head ++ body ++ "const" ++ tail, "start"));
+    try tests.checkSource(&session, head ++ body ++ "var" ++ tail, "start", 42);
+}
+
 test "union pointer capture preserves constness and rejects widening or escaping stack borrows" {
     var session = Session.init(gpa);
     defer session.deinit();
@@ -4616,6 +4627,26 @@ test "nested union parameters resolve qualified record aliases in the declaring 
         \\export fn start() u8 { return read(other.Options.Choice{ .item = .{ .n = 35 } }); }
     ;
     try testing.expectError(error.TypeMismatch, session.beginFiles(&files, "start"));
+}
+
+test "imported union storage resolves record payloads outside the caller's ZIR" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkFiles(&session, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const U = @import("api.zig").U;
+        \\export fn start() u32 {
+        \\    var u = U{ .item = .{ .n = 42 } };
+        \\    _ = &u;
+        \\    return u.item.n;
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\pub const U = union(enum) { other: Other, item: Item };
+        \\const Other = struct { bytes: [16]u8 = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 } };
+        \\const Item = struct { n: u32 };
+        },
+    }, "start", 42);
 }
 
 test "imported union type arguments use the declaring file for payload layouts" {

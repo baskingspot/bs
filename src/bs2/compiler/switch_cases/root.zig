@@ -1057,7 +1057,7 @@ const Reader = struct {
                 const ptr = r.zir.instructions.get(@backingInt(field.lhs.toIndex() orelse return error.UnsupportedExpression));
                 if (ptr.tag != .ref or ptr.data.un_tok.operand != i.toRef()) return error.UnsupportedExpression;
             },
-            .deref, .ptr_from_int => if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedExpression,
+            .ptr_from_int => if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedExpression,
             .block, .@"try" => |tag| {
                 // A conditional or try must be on the result walk. Otherwise
                 // lowering the result alone could silently skip an effect.
@@ -1099,8 +1099,9 @@ const Reader = struct {
                 }
                 if (ref != value) return error.UnsupportedExpression;
             },
-            .optional_payload_safe => if (value != i.toRef()) {
-                // The unwrap may trap. Only admit it on the result walk.
+            .deref, .optional_payload_safe => |tag| if (value != i.toRef()) {
+                // Both can trap. The nested switch must consume this operand.
+                if (tag == .deref and r.suppliesResult(i, body[next], value)) continue;
                 const user = value.toIndex() orelse return error.UnsupportedExpression;
                 if (r.zir.instructions.items(.tag)[@backingInt(user)] != .switch_block or
                     r.zir.getSwitchBlock(user).main_operand != i.toRef()) return error.UnsupportedExpression;
