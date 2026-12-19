@@ -34,6 +34,7 @@ test "pointer capture advances an optional slice field in place" {
         \\const Input = struct { bytes: ?[]const u8 };
         \\fn take(s: *Input) u8 {
         \\    return if (s.bytes) |*bytes| next: {
+        \\        if (bytes.len == 0) break :next 3;
         \\        const n = bytes.*[0];
         \\        bytes.* = bytes.*[1..];
         \\        break :next n;
@@ -42,9 +43,9 @@ test "pointer capture advances an optional slice field in place" {
         \\export fn start() u8 {
         \\    var a = Input{ .bytes = "AB" };
         \\    var b = Input{ .bytes = null };
-        \\    return take(&a) + take(&a) + take(&b);
+        \\    return take(&a) + take(&a) + take(&a) + take(&b);
         \\}
-    , "start", 138);
+    , "start", 141);
 }
 
 test "optional sentinel slice fields distinguish the null default from an empty string" {
