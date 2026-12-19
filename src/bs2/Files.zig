@@ -27,6 +27,7 @@ pub const root = "root.zig";
 /// Discovery queues paths in this same index. Only the observed prefix
 /// has file pointers; binding starts once the queue is drained.
 by_path: std.array_hash_map.String(*File),
+retry: ?*Retry = null,
 abi: std.Target.Abi,
 linux_range: std.SemanticVersion.Range,
 active_selector: ?*Selector,
@@ -162,6 +163,12 @@ pub const File = struct {
         const record = try file.program.argumentRecord(name) orelse return file.program.local_records.nested.get(name);
         const index = file.program.decls.getIndex(record.name) orelse return null;
         return .{ .record = record, .symbol = file.symbols[index] };
+    }
+
+    fn destroy(file: *File) void {
+        const arena = file.arena;
+        file.program.deinit(arena.child_allocator);
+        arena.deinit();
     }
 
     fn sameImports(file: *const File, modules: *const import_path.Modules) bool {
@@ -1356,6 +1363,18 @@ fn lookup(files: *const Files, path: []const u8, index: usize) ?*File {
     return files.by_path.get(path);
 }
 
+/// Own only the last rejected selection's uncommitted files. Taking a file
+/// transfers its arena to the new attempt, never its reachability or units.
+pub const Retry = struct {
+    spare: std.StringHashMapUnmanaged(*File) = .empty,
+
+    pub fn clear(r: *Retry, gpa: Allocator) void {
+        var it = r.spare.valueIterator();
+        while (it.next()) |file| file.*.destroy();
+        r.spare.clearAndFree(gpa);
+    }
+};
+
 pub fn observe(files: *Files, gpa: Allocator, arena: Allocator, input: Input, previous: *const Files, failure: *?Diagnostic) !void {
     if (files.missing) |need| {
         files.missing = null;
@@ -1368,13 +1387,18 @@ pub fn observe(files: *Files, gpa: Allocator, arena: Allocator, input: Input, pr
     const modules = &files.modules;
     const path = files.by_path.keys()[files.observed];
     const file = reuse: {
+        const bytes = switch (input) {
+            .bytes => |source| source,
+            .syntax => |parsed| parsed.tree.source,
+        };
         if (previous.lookup(path, files.observed)) |prev| {
-            const bytes = switch (input) {
-                .bytes => |source| source,
-                .syntax => |parsed| parsed.tree.source,
-            };
             if (std.mem.eql(u8, bytes, prev.program.tree.source) and prev.sameImports(modules)) break :reuse prev;
         }
+        if (files.retry) |r| if (r.spare.fetchRemove(path)) |entry| {
+            const file = entry.value;
+            if (std.mem.eql(u8, bytes, file.program.tree.source) and file.sameImports(modules)) break :reuse file;
+            file.destroy();
+        };
         files.parsed += 1;
         break :reuse try File.parse(gpa, path, input, modules, failure);
     };
@@ -1404,11 +1428,11 @@ pub fn observe(files: *Files, gpa: Allocator, arena: Allocator, input: Input, pr
 
 pub fn releaseExcept(files: *const Files, gpa: Allocator, keep: *const Files) void {
     for (files.zon.values()[0..files.zon_observed]) |*zoir| zoir.deinit(gpa);
+    if (files.retry) |r| r.clear(gpa);
     for (files.by_path.values()[0..files.observed], 0..) |file, index| {
-        if (keep.lookup(file.path, index) != file) {
-            const arena = file.arena;
-            file.program.deinit(arena.child_allocator);
-            arena.deinit();
-        }
+        if (keep.lookup(file.path, index) == file) continue;
+        if (files.retry) |r| {
+            r.spare.put(gpa, file.path, file) catch file.destroy();
+        } else file.destroy();
     }
 }

@@ -14184,7 +14184,7 @@ const NamedParams = struct {
     pub fn siblingSet(params: *NamedParams, ref: Inst.Ref) !?Program.ErrorSet {
         const scope = params.enclosing orelse return null;
         const p = &params.file.program;
-        const member = try names.findMember(&p.zir, scope.container().scope, p.zir.typeDecls(scope.owner), try p.declName(ref)) orelse return null;
+        const member = try p.signatureMember(scope.container(), ref) orelse return null;
         const s = params.sema;
         var walk: SetWalk = .{ .sema = s };
         var builder: Program.SetBuilder = .empty;

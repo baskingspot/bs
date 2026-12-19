@@ -54,6 +54,7 @@ linux_range: std.SemanticVersion.Range,
 cpu: *const std.Target.Cpu.Model,
 jobs: Scheduler,
 committed: ?Snapshot,
+retry: Files.Retry = .{},
 state: union(enum) {
     idle,
     discovering: struct {
@@ -1216,6 +1217,7 @@ pub const Job = struct {
 
 pub fn deinit(s: *Session) void {
     s.cancel();
+    s.retry.clear(s.gpa);
     if (s.committed) |*prev| prev.release(&.empty);
     s.* = undefined;
 }
@@ -1299,6 +1301,7 @@ pub fn requestSelectedTests(s: *Session, root: []const u8, selection: TestSelect
     const d = &s.state.discovering;
     d.snapshot.startup = .with_args;
     d.snapshot.files.is_test = true;
+    d.snapshot.files.retry = &s.retry;
     d.selection = selection;
     if (selection == .filters) {
         const arena = d.snapshot.pending.allocator();
@@ -1395,6 +1398,7 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
         if (try files.nextZon(s.gpa, &s.diagnostic)) |path| return path;
     }
     files.modules = .empty;
+    files.retry = null;
     files.selections = null;
     d.queue.?.work.deinit(s.gpa);
     s.state = .{ .building = d.snapshot };

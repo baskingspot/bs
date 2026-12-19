@@ -5104,10 +5104,21 @@ fn isPrototype(p: *const Program, ref: Inst.Ref) bool {
     return (p.tag(proto) == .func or p.tag(proto) == .func_fancy) and p.zir.getFnInfo(proto).body.len == 0;
 }
 
+// All signature probes share the lexical lookup (including misses), never
+// the type computed from a specialization's arguments.
+pub fn signatureMember(p: *const Program, scope: names.Container, ref: Inst.Ref) !?Inst.Index {
+    const cache = p.local_records;
+    const key: LocalRecords.SignatureMember = .{ .owner = scope.owner, .scope = scope.scope, .ref = ref };
+    if (cache.signature_members.get(key)) |member| return member;
+    const member = try names.findMember(&p.zir, scope.scope, p.zir.typeDecls(scope.owner), try p.declName(ref));
+    try cache.signature_members.put(cache.arena, key, member);
+    return member;
+}
+
 pub fn optionalPrototypeAlias(p: *const Program, ref: Inst.Ref, enclosing: ?Enclosing) !?generic.Prototype {
     const scope = (enclosing orelse return null).container();
     if (p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
-    const index = try names.findMember(&p.zir, scope.scope, p.zir.typeDecls(scope.owner), try p.declName(ref)) orelse return null;
+    const index = try p.signatureMember(scope, ref) orelse return null;
     const decl = p.zir.getDeclaration(index);
     if (decl.kind != .@"const" or decl.type_body != null) return null;
     const body = decl.value_body orelse return null;
@@ -5351,15 +5362,8 @@ pub const Factory = struct {
         return structDecl(p, p.zir.getDeclaration(idx), .probe);
     }
 
-    // Specializations share the lexical lookup (including misses), never
-    // the type computed from the factory's arguments.
     pub fn signatureMember(f: *const Factory, p: *const Program, ref: Inst.Ref) !?Inst.Index {
-        const cache = p.local_records;
-        const key: LocalRecords.SignatureMember = .{ .owner = f.owner, .scope = f.scope, .ref = ref };
-        if (cache.signature_members.get(key)) |member| return member;
-        const member = try names.findMember(&p.zir, f.scope, p.zir.typeDecls(f.owner), try p.declName(ref));
-        try cache.signature_members.put(cache.arena, key, member);
-        return member;
+        return p.signatureMember(.{ .owner = f.owner, .scope = f.scope }, ref);
     }
 
     // Only Sema's sibling lookup can demand checks in the child's scope.
@@ -5674,7 +5678,7 @@ pub const Factory = struct {
         if (f.parent) |parent| if (generic.captureSlot(p.zir, i)) |slot|
             return namespace.capturedSelf(&p.zir, p.zir.typeDecls(parent.owner), f.owner, slot);
         if (p.tag(i) == .decl_val) {
-            const alias = try names.findMember(&p.zir, f.scope, p.zir.typeDecls(f.owner), try p.declName(ref)) orelse return false;
+            const alias = try f.signatureMember(p, ref) orelse return false;
             return p.isThisAlias(alias);
         }
         return p.tag(i) == .extended and p.data(i).extended.opcode == .this;
@@ -5697,8 +5701,7 @@ pub const Factory = struct {
 
     fn sliceAlias(f: *const Factory, p: *const Program, ref: Inst.Ref) !?Result.Slice {
         if (p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
-        const name = try p.declName(ref);
-        const idx = try names.findMember(&p.zir, f.scope, p.zir.typeDecls(f.owner), name) orelse return null;
+        const idx = try f.signatureMember(p, ref) orelse return null;
         const decl = p.zir.getDeclaration(idx);
         if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return null;
         var expr = decl.value_body orelse return null;
@@ -5737,7 +5740,7 @@ pub const Factory = struct {
 
     fn capturedType(f: *const Factory, p: *const Program, body: []const Inst.Index) !?Inst.Ref {
         if (body.len != 2 or try p.result(body) != body[0].toRef()) return null;
-        if (p.tag(body[0]) == .decl_val) return f.memberType(p, try p.declName(body[0].toRef()));
+        if (p.tag(body[0]) == .decl_val) return f.boundType(p, try f.signatureMember(p, body[0].toRef()) orelse return null);
         return f.typeCapture(p, body[0]);
     }
 

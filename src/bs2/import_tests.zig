@@ -1706,6 +1706,51 @@ test "test discovery follows selected callers and replays nested calls in namesp
     }
 }
 
+test "a rejected selection keeps parsed files but rechecks bytes and module edges" {
+    const root =
+        \\const api = @import("api");
+        \\test "reject" { _ = api.value(); @compileError("reject"); }
+        \\test "accept" { if (api.value() != 2) return error.Bad; }
+    ;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var modules: paths.Modules = .empty;
+    try modules.put(a, "app", .{ .root = "root.zig", .deps = .empty });
+    try modules.put(a, "left", .{ .root = "mod:left:lib.zig", .deps = .empty });
+    try modules.put(a, "right", .{ .root = "mod:right:lib.zig", .deps = .empty });
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for ([_][]const u8{ "left", "right" }) |target| {
+        try modules.getPtr("app").?.deps.put(a, "api", target);
+        const path = try a.print("mod:{s}:lib.zig", .{target});
+        _ = try s.requestTests("root.zig", &.{"reject"});
+        s.setModules(modules);
+        try testing.expectEqualStrings(path, (try s.supply(root)).?);
+        try testing.expectError(error.ComptimeError, s.supply("pub fn value() u8 { return 1; }"));
+        try testing.expectEqualStrings("reject", s.diagnostic.?.reason.lowering);
+        try testing.expect(s.committed == null);
+    }
+    _ = try s.requestTests("root.zig", &.{"accept"});
+    s.setModules(modules);
+    try testing.expectEqualStrings("mod:right:lib.zig", (try s.supply(root)).?);
+    try testing.expectEqual(null, try s.supply("pub fn value() u8 { return 2; }"));
+    try testing.expectEqual(1, s.state.building.files.parsed);
+    try s.generate();
+    const image = try s.finish();
+    defer gpa.free(image);
+    var fresh = Session.init(gpa);
+    defer fresh.deinit();
+    _ = try fresh.requestTests("root.zig", &.{"accept"});
+    fresh.setModules(modules);
+    _ = try fresh.supply(root);
+    _ = try fresh.supply("pub fn value() u8 { return 2; }");
+    try fresh.generate();
+    const clean = try fresh.finish();
+    defer gpa.free(clean);
+    try testing.expectEqualSlices(u8, clean, image);
+}
+
 test "library demand suspends one declaration and rebinds aliases after cancellation and redirects" {
     const root =
         \\const lib = @import("std");
