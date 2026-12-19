@@ -8,6 +8,36 @@ const relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an evaluated caller keeps its relocations but rebuilds its proof after edits" {
+    const caller =
+        \\const Sink = struct { saved: []const u8 };
+        \\export fn start() u8 {
+        \\    var sink = Sink{ .saved = "" };
+        \\    return lend(&sink);
+        \\}
+        \\fn lend(sink: *Sink) u8 {
+        \\    var bytes = [_]u8{ 7, comptime value() };
+        \\    return read(sink, &bytes);
+        \\}
+    ;
+    const read = "fn read(sink: *Sink, bytes: []const u8) u8 {";
+    const safe = caller ++ read ++ "_ = sink; return bytes[1]; }";
+    const first = "fn value() u8 { return 42; }";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, safe ++ first, "start", 42);
+    const unit = s.committed.?.units.get("root.zig:lend").?;
+    try testing.expect(unit.evaluated);
+    try testing.expectEqual(1, unit.relocations.len);
+    try testing.expectEqual(0, unit.dependencies.len);
+    try testing.expect(unit.frame == null);
+    try testing.expectError(error.UnsupportedBody, s.begin(caller ++ read ++ "sink.saved = bytes; return bytes[1]; }" ++ first, "start"));
+    try tests.checkSource(&s, safe ++ first, "start", 42);
+    try testing.expectEqual(3, s.committed.?.reused);
+    try tests.checkSource(&s, safe ++ "fn value() u8 { return 13; }", "start", 13);
+    try testing.expectEqual(2, s.committed.?.reused);
+}
+
 test "a suspended namespace check retains its owner across edits and cancellation" {
     const local = "const Local = struct { const Word = ";
     const body =

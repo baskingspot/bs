@@ -102,6 +102,7 @@ const Unit = struct {
     rows: []const Atom.Row,
     undefined_rip: ?usize,
     // One runtime binding per relocation, followed by query-only dependencies.
+    // For evaluated units these and the frame are valid only until finish.
     dependencies: []const Sema.Dependency,
     relocations: []TextReloc,
     aliases: std.ArrayList(Atom.Alias) = .empty,
@@ -597,8 +598,14 @@ const Snapshot = struct {
             }
             if (reuse) s.reused += 1;
             try queue.follow(s, &sema, &targets);
-            const imports = try a.alloc(Sema.ImportRead, sema.imports.items.len);
-            for (sema.imports.items, imports) |imp, *read| {
+            // Unit.valid never replays a body that evaluated another body.
+            // Follow its demands now, but keep only the link inputs once
+            // this revision has checked the calls against their callees.
+            const evaluated = sema.evaluations.items.len != 0;
+            const proofs = if (evaluated) queue.scratch else a;
+            const seen_imports = if (evaluated) &.{} else sema.imports.items;
+            const imports = try a.alloc(Sema.ImportRead, seen_imports.len);
+            for (seen_imports, imports) |imp, *read| {
                 read.* = imp.read;
                 read.target = try imp.read.target.clone(a);
                 read.query = switch (imp.read.query) {
@@ -608,13 +615,14 @@ const Snapshot = struct {
                     .equal => |other| .{ .equal = try other.clone(a) },
                 };
             }
-            const scalars = try a.alloc(Sema.ScalarRead, sema.scalars.items.len);
-            for (sema.scalars.items, scalars) |scalar, *read| {
+            const seen_scalars = if (evaluated) &.{} else sema.scalars.items;
+            const scalars = try a.alloc(Sema.ScalarRead, seen_scalars.len);
+            for (seen_scalars, scalars) |scalar, *read| {
                 read.* = scalar.read;
                 read.target = try scalar.read.target.clone(a);
                 if (read.source == .member) read.source.member.name = try a.dupe(u8, read.source.member.name);
             }
-            const deps = try a.alloc(Sema.Dependency, sema.bindings.items.len + sema.queries.items.len);
+            const deps = try proofs.alloc(Sema.Dependency, sema.bindings.items.len + sema.queries.items.len);
             const bindings = deps[0..sema.bindings.items.len];
             const queries = deps[bindings.len..];
             const relocations = try a.alloc(TextReloc, bindings.len);
@@ -626,7 +634,7 @@ const Snapshot = struct {
                     saved.* = .{ .factory = loan.factory, .edges = try a.dupe(call_borrow.Receiver.Edge, loan.edges) };
                     bindings[index].receiver_loan = saved;
                 };
-                if (binding.dependency.target) |target| bindings[index].target = try target.clone(a);
+                if (binding.dependency.target) |target| bindings[index].target = try target.clone(proofs);
                 const named: ?[]const u8 = if (binding.dependency.target != null) binding.decl.symbol else switch (binding.dependency.kind) {
                     .extern_address => |ext| try a.dupe(u8, ext.name),
                     .math => |name| name,
@@ -667,7 +675,7 @@ const Snapshot = struct {
                     .error_strings => queue.needs_error_names = true,
                     .error_name => |name| {
                         queue.needs_error_table = true;
-                        bindings[index].kind.error_name = try a.dupe(u8, name);
+                        bindings[index].kind.error_name = try proofs.dupe(u8, name);
                         relocations[index].target_offset = try (try s.files.errorCodes(a)).encode(name);
                     },
                     .literal_aggregate => |literal| {
@@ -680,7 +688,7 @@ const Snapshot = struct {
                             cell.public = .{ .name = name, .weak = def.weak, .order = data_base + def.order };
                         }
                         bindings[index].kind.literal_aggregate.bytes = cell.bytes;
-                        bindings[index].kind.literal_aggregate.slots = try a.dupe(constant_data.Table.Slot, literal.slots);
+                        bindings[index].kind.literal_aggregate.slots = try proofs.dupe(constant_data.Table.Slot, literal.slots);
                     },
                     .string => |str| {
                         // Inline replay borrows the previous snapshot only until
@@ -708,28 +716,28 @@ const Snapshot = struct {
             // Literals used only in type queries have no data slot to own them.
             for (sema.queries.items, queries) |binding, *query| {
                 query.* = binding.dependency;
-                if (query.target) |target| query.target = try target.clone(a);
+                if (query.target) |target| query.target = try target.clone(proofs);
                 if (query.export_name) |name| {
                     var root = binding.decl;
                     root.symbol = try a.dupe(u8, name);
                     query.export_name = root.symbol;
                     try queue.addExport(s, root);
                 } else if (query.kind == .call) try queue.demand(binding.decl, query.instance_quota);
-                if (query.kind == .error_name) query.kind.error_name = try a.dupe(u8, query.kind.error_name);
+                if (query.kind == .error_name) query.kind.error_name = try proofs.dupe(u8, query.kind.error_name);
                 if (query.kind == .literal_aggregate) {
-                    query.kind.literal_aggregate.bytes = try a.dupe(u8, query.kind.literal_aggregate.bytes);
+                    query.kind.literal_aggregate.bytes = try proofs.dupe(u8, query.kind.literal_aggregate.bytes);
                     query.kind.literal_aggregate.slots = &.{};
                 }
                 if (query.kind == .string and query.kind.string == .literal) {
                     const bytes = &query.kind.string.literal;
-                    bytes.* = try a.dupe(u8, bytes.*);
+                    bytes.* = try proofs.dupe(u8, bytes.*);
                 }
             }
-            const reads = try a.dupe(Program.Read, sema.reads.items);
+            const reads = try proofs.dupe(Program.Read, sema.reads.items);
             for (reads) |*read| {
                 if (read.fact != .builtin) continue;
-                read.owner = try a.dupe(u8, read.owner);
-                read.name = try a.dupe(u8, read.name);
+                read.owner = try proofs.dupe(u8, read.owner);
+                read.name = try proofs.dupe(u8, read.name);
             }
             var unit: Unit = .{
                 .file = file.path,
@@ -749,8 +757,8 @@ const Snapshot = struct {
                 .frame = if (reuse)
                     if (old.?.frame) |frame| try frame.clone(a) else null
                 else
-                    try call_borrow.Frame.analyze(scratch, a, lowered, sema.bindings.items, sema.retention.calls_indirect.items),
-                .evaluated = sema.evaluations.items.len != 0,
+                    try call_borrow.Frame.analyze(scratch, proofs, lowered, sema.bindings.items, sema.retention.calls_indirect.items),
+                .evaluated = evaluated,
                 .reads_error_codes = if (reuse) old.?.reads_error_codes else evaluation.reads_error_codes,
                 .reads_output_mode = s.files.reads_output_mode or (reuse and old.?.reads_output_mode),
                 .state = undefined,
@@ -1929,6 +1937,11 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
     };
     if (s.state == .building) {
         try s.jobs.finish(attempt.units.values());
+        for (attempt.units.values()) |*u| if (u.evaluated) {
+            u.reads = &.{};
+            u.dependencies = &.{};
+            u.frame = null;
+        };
         _ = attempt.pending.reset(.free_all);
     }
     errdefer s.cancel();
