@@ -319,6 +319,25 @@ test "comptime arrays keep distinct storage across calls and pointer offsets" {
     , "start"));
 }
 
+test "a reflected slice and pointer capture read both words at the same stride" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(comptime a: anytype, index: usize) u128 {
+        \\    var s: []const @typeInfo(@TypeOf(a)).array.child = undefined;
+        \\    s = &a;
+        \\    inline for (&a, 0..) |*ptr, i| {
+        \\        if (&(s.ptr + i)[0] != ptr or s[i] != ptr.*) return 0;
+        \\    }
+        \\    return s.ptr[index];
+        \\}
+        \\export fn start() u8 {
+        \\    if (read([2]u128{5, 0xfedcba98765432100000000000000005}, 1) != 0xfedcba98765432100000000000000005) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "an anytype borrow divides the caller's wide integer in place" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

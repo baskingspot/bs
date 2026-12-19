@@ -1506,6 +1506,7 @@ pub const Scalar = union(enum) {
 
     pub fn layout(ty: Scalar) Layout {
         if (ty.zeroBit()) return .{ .size = 0, .alignment = 1 };
+        if (ty == .integer and ty.integer.isWordPair()) return Record.wide_layout;
         const bytes = @divExact(@backingInt(ty.storage()), 8);
         return .{ .size = bytes, .alignment = bytes };
     }

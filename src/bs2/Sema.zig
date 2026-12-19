@@ -6942,12 +6942,18 @@ const LayoutQuery = struct {
                 }
             }
         };
-        return q.element(ty.elem);
+        return q.storageElement(ty.elem, ty.passing == .slice or ty.passing == .many);
     }
 
     fn element(q: LayoutQuery, operand: Inst.Ref) !Program.Element {
+        return q.storageElement(operand, false);
+    }
+
+    // Only immutable arrays and read-only views have two-word element loads.
+    fn storageElement(q: LayoutQuery, operand: Inst.Ref, allow_pair: bool) !Program.Element {
         const p = &q.file.program;
         const ref = if (q.scalar == null and q.file == q.sema.file) try q.sema.localTypeOperand(operand) else try p.typeOperand(operand);
+        if (allow_pair) if (p.typeValue(ref).wordPair()) |int| return .{ .scalar = .{ .integer = int } };
         if (p.countType(ref)) |int| return .{ .scalar = .{ .integer = int } };
         if (p.typeValue(ref).extendedFloat()) return .{ .extended = ref };
         if (q.scalar == null) if (try p.optionalElement(ref)) |elem| return elem;
@@ -7010,6 +7016,7 @@ const LayoutQuery = struct {
                     child = outer.elem_type;
                 }
                 const ty = try q.resolveType(child, 0);
+                if (allow_pair and rows == null) if (ty.wordPair()) |int| return .{ .scalar = .{ .integer = int } };
                 if (ty == .record_array) {
                     if (rows != null or q.scalar != null or q.file != q.sema.file or p.tag(i) != .array_type) return error.UnsupportedSignature;
                     const elem = try q.sema.recordElement((try p.arrayType(child)).elem_type);
@@ -16815,7 +16822,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 .extended_slot => |slot| return s.loadExtended(slot.ptr, slot.ty),
                 .integer_slot => |slot| return s.loadWide(slot.ptr, slot.ty),
                 .scalar_ptr => |ptr| return s.loadScalar(ptr.ptr, ptr.ty),
-                .pointer => |ptr| if (ptr.undefined_bytes != 0) return s.loadPointer(ptr) else break :blk false,
+                .pointer => |ptr| if (ptr.undefined_bytes != 0 or ptr.ty.isWordPair()) return s.loadPointer(ptr) else break :blk false,
                 else => {},
             };
             const base = try s.derefBase(operand, depth + 1) orelse return error.TypeMismatch;
@@ -21598,7 +21605,7 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
     } else if (decoded) |ptr| blk: {
         if (ptr.passing.isSlice() or ptr.passing == .many or ptr.passing == .mutable_many) {
             const query: LayoutQuery = .{ .sema = s, .file = s.file };
-            const elem = try query.element(ptr.elem);
+            const elem = try query.viewElement(ptr);
             if (!ptr.passing.isSlice() and elem != .record and (elem != .scalar or elem.scalar != .integer)) return error.UnsupportedSignature;
             break :blk try s.newCursor(elem, ptr.passing, false);
         }
@@ -26600,7 +26607,7 @@ fn immutableInteger(s: *Sema, operand: Inst.Ref, ty: Int, depth: u32) !?u64 {
 
 // Mutable bindings take a private copy of a static pointer table. Only
 // literal strings can supply relocations without borrowing a stack slot.
-fn immutableArray(s: *Sema, array: Program.Array, depth: u32) !Local {
+fn immutableArray(s: *Sema, array: Program.Array, depth: u32) anyerror!Local {
     const elem = array.elem;
     if (elem == .record and elem.record.projected) {
         const r = elem.record;
@@ -26638,6 +26645,16 @@ fn immutableArray(s: *Sema, array: Program.Array, depth: u32) !Local {
     for (array.storage.operands, 0..) |operand, index| {
         if (elem.scalar == .boolean) {
             constant_data.write(&s.file.program, bytes[index..], elem.scalar, operand) catch return s.initArray(array, null, depth);
+            continue;
+        }
+        if (elem.scalar.integer.isWordPair()) {
+            const pair = try s.wideValue(operand, depth + 1, elem.scalar.integer);
+            const lane = bytes[index * stride ..][0..stride];
+            for ([_]ir.Ref{ pair.lo, pair.hi }, 0..) |ref, word| {
+                const kind = s.values.items[ref].kind;
+                if (kind != .constant) return error.RuntimeArgument;
+                constant_data.writeBits(lane[word * 8 ..][0..8], kind.constant);
+            }
             continue;
         }
         const bits = try s.immutableInteger(operand, elem.scalar.integer, depth) orelse return s.initArray(array, null, depth);
@@ -28216,6 +28233,10 @@ fn loadScalar(s: *Sema, ptr: ir.Ref, scalar: Program.Scalar) !Local {
 }
 
 fn loadScalarAt(s: *Sema, ptr: ir.Ref, offset: u32, scalar: Program.Scalar, is_volatile: bool) !Local {
+    if (scalar == .integer and scalar.integer.isWordPair()) {
+        if (is_volatile) return error.UnsupportedBody;
+        return s.loadWide(try s.fieldPtr(ptr, offset), scalar.integer);
+    }
     if (scalar.zeroBit()) return Local.typed(scalar, try s.add(try s.constant(0, Program.zero_bit)));
     const load = try s.add(.{ .width = scalar.storage(), .kind = .{ .load = .{ .ptr = ptr, .offset = offset, .is_volatile = is_volatile } } });
     return Local.typed(scalar, if (scalar == .integer) try s.restorePadding(scalar.integer, load, .low) else load);
@@ -45521,9 +45542,11 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                                 break :blk try named.inlineLocal(index, .{ .vector_arg = try s.vectorNumbers(array, depth + 1, v) });
                             if ((try p.typeOperand(array.ty)).toIndex()) |ty| if (p.tag(ty) == .array_type or p.tag(ty) == .array_type_sentinel) {
                                 const query: LayoutQuery = .{ .sema = s, .file = s.file };
-                                const literal = try query.array(array, null);
-                                if (literal.elem != .scalar) return error.UnsupportedSignature;
-                                const value = try s.immutableArray(literal, depth + 1);
+                                const array_type = try p.arrayType(ty.toRef());
+                                if (try query.length(array_type.len, 0) != array.operands.len) return error.ArrayLengthMismatch;
+                                const elem = try query.storageElement(array_type.elem_type, array_type.sentinel == .none);
+                                if (elem != .scalar) return error.UnsupportedSignature;
+                                const value = try s.immutableArray(.literal(elem, array.operands, try query.sentinel(array_type, 0)), depth + 1);
                                 if (value.sequence.local_storage) return error.RuntimeArgument;
                                 break :blk try named.inlineLocal(index, value);
                             };
