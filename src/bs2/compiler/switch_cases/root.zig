@@ -1033,7 +1033,7 @@ const Reader = struct {
                 if (r.zir.instructions.items(.tag)[@backingInt(init)] != .struct_init) return error.UnsupportedExpression;
             },
             .struct_init => if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedExpression,
-            .switch_block => if (value != i.toRef()) return error.UnsupportedExpression,
+            .struct_init_anon, .switch_block => if (value != i.toRef()) return error.UnsupportedExpression,
             .extended => {
                 const ext = r.zir.instructions.items(.data)[@backingInt(i)].extended;
                 switch (ext.opcode) {

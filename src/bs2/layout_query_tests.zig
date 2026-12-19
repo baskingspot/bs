@@ -5,6 +5,53 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "layout query selects the platform before a returning fallback" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const builtin = @import("builtin");
+        \\fn size() !usize {
+        \\    const expected = switch (builtin.cpu.arch) {
+        \\        .x86_64, .aarch64 => .{ .size = 32 },
+        \\        else => return error.Other,
+        \\    };
+        \\    return if (@sizeOf(u129) == expected.size) @sizeOf(extern struct { x: u128, y: u8 }) else 0;
+        \\}
+        \\export fn start() usize { return size() catch 1; }
+    , "start", 32);
+}
+
+test "layout query reflects a packed field of an undefined file constant" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const data: packed struct { x: u5, y: u3 } = undefined;
+        \\export fn start() u8 { return @intFromBool(@TypeOf(&data.y) == *align(1:5:1) const u3); }
+    , "start", 1);
+}
+
+test "layout query counts anonymous fields containing packed values" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn count(v: anytype) usize { return @typeInfo(@TypeOf(v)).@"struct".field_names.len; }
+        \\export fn start() usize {
+        \\    const T = packed struct { flag: bool = false };
+        \\    return count(.{ .p = T{}, .n = 3 });
+        \\}
+    , "start", 2);
+}
+
+test "layout query returns empty slice of recursive union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a: u8, b: *U };
+        \\fn empty(comptime T: type) []T { return &[_]T{}; }
+        \\export fn start() usize { return empty(U).len; }
+    , "start", 0);
+}
+
 test "array fields follow sibling scalar aliases across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

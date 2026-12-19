@@ -7034,6 +7034,7 @@ const LayoutQuery = struct {
             if (q.scalar == null and q.file == q.sema.file and p.tag(i) == .param_comptime) {
                 const local = try q.sema.typeBinding(ref);
                 if (local == .record_type) return .{ .record = local.record_type.record };
+                if (local == .union_type) return q.sema.unionSliceElement(local.union_type);
                 if (local == .type_value and local.type_value.is(.void_type)) return .{ .scalar = .void_value };
             }
             if (q.scalar == null and q.file == q.sema.file) {
@@ -14694,6 +14695,18 @@ fn pointedUnion(s: *Sema, ptr: @FieldType(Local, "incomplete_pointer")) !?UnionS
 fn unionSlot(s: *Sema, ty: *const UnionType, ptr: ?ir.Ref) !UnionSlot {
     const storage = try s.unionStorage(ty);
     return .{ .ty = ty, .storage = storage, .ptr = ptr orelse try s.stackSpace(storage.layout) };
+}
+
+fn unionSliceElement(s: *Sema, ty: *const UnionType) !Program.Element {
+    if (ty.reified()) return error.UnsupportedSignature;
+    var reached: std.ArrayList(Files.Namespace) = .empty;
+    var field: Program.Record.FieldType = .layout_only;
+    const storage = try PointerLayout.taggedStorage(s, ty.file, ty.owner, try fileContainerName(ty.file, ty.owner), &field, 0, &reached);
+    if (field != .tagged) return error.UnsupportedSignature;
+    try s.visit(reached.items);
+    const u = try s.symbols.create(Program.Element.UnionStorage);
+    u.* = .{ .inst = ty.owner, .tagged = field.tagged, .storage = storage };
+    return .{ .union_storage = u };
 }
 
 fn unionStorage(s: *Sema, ty: *const UnionType) !Layout.Union {
@@ -42812,6 +42825,15 @@ fn inferredTupleFields(s: *Sema, elements: []const Local) !?[]const TupleField {
     const fields = try s.evaluation.scratch.alloc(TupleField, elements.len);
     for (elements, fields) |element, *field| {
         const ty: Program.TypeValue = switch (element) {
+            .packed_value => |v| {
+                const def = v.ty.def;
+                const kind = s.values.items[v.ref].kind;
+                field.* = .{
+                    .ty = .{ .tuple_record = .{ .file = def.file.path, .inst = def.ref.toIndex().?, .layout = null } },
+                    .fixed = if (kind == .constant) .{ .bits = kind.constant } else null,
+                };
+                continue;
+            },
             .record => |r| if (r.borrow == .none and r.ty.factory == null and r.ty.reified == null and !r.ty.hasBorrow(.any)) .tupleRecord(r.ty) else return null,
             .comptime_address => |addr| {
                 if (addr != .variable) return null;
@@ -44031,6 +44053,18 @@ fn packedAddressView(s: *Sema, ref: Inst.Ref, depth: u32) !?PackedPointer.View {
         var view = try s.packedAddressView(field.lhs, depth + 1) orelse return null;
         view.slot = try view.slot.member(p.zir.nullTerminatedString(field.field_name_start));
         return view;
+    }
+    if (p.tag(i) == .decl_ref) {
+        const found = try s.caller.lookup(try p.declName(ref));
+        if (found != .file) return null;
+        const decl = p.decls.values()[found.file];
+        const ty = try p.result(decl.type_body orelse return null);
+        if (!isPacked(p, ty)) return null;
+        try p.checkDecl(decl);
+        try s.reads.append(s.arena, .declSource(p, found.file));
+        var walk: ScalarWalk = .{};
+        const record = try s.packedType(.{ .file = s.file, .ref = ty }, &walk);
+        return .{ .carrier = record.carrier, .slot = .{ .ty = .{ .record = record }, .offset = 0 }, .writable = decl.kind == .@"var", .alignment = try p.declAlignment(decl) };
     }
     const local = s.locals.get(if (p.tag(i) == .ref) p.data(i).un_tok.operand else ref) orelse return null;
     if (local == .cursor) return (local.cursor.packed_view orelse return null).*;
@@ -46890,6 +46924,11 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             } else if (g.wrapper == .plain) {
                 sig.result = .{ .scalar = .{ .integer = ty.carrier() } };
             } else return error.UnsupportedSignature;
+        } else if (g.wrapper == .plain and g.result == .slice and g.result.slice.parameter != null and instance[g.result.slice.parameter.?] == .inline_local) {
+            const slice = g.result.slice;
+            const child = named.inline_locals[slice.parameter.?].*;
+            if (child != .union_type or slice.aligned != null or slice.sentinel != null) return error.UnsupportedSignature;
+            sig.result = .{ .slice = .{ .elem = try s.unionSliceElement(child.union_type), .passing = .forSlice(!slice.writable, false) } };
         } else if (g.wrapper == .plain and g.result == .type_of and sig.error_params.isSet(g.result.type_of)) {
             sig.result = (sig.aggregate_info[g.result.type_of].error_type orelse return error.UnsupportedSignature).*;
         } else if (g.wrapper == .plain and g.result == .type_call) {
@@ -48343,7 +48382,7 @@ fn rejectAddress(s: *Sema, op: std.math.CompareOperator, bits: ir.Ref) !void {
 
 fn checkSlice(src: Program.Element, mutable: bool, elem: Program.Element, writable: bool) !void {
     // Substituting the same declaration in two methods can allocate two layouts.
-    if (!writable and src == .union_storage and src.same(elem)) return;
+    if (src == .union_storage and (!writable or mutable) and src.same(elem)) return;
     // Only a read-only outer view can add const or drop a child sentinel:
     // a store through a writable view must preserve the original slot type.
     if (!writable and src == .slice and elem == .slice and (!elem.slice.writable or src.slice.writable) and
@@ -53431,6 +53470,15 @@ fn switchInitializer(s: *Sema, i: Inst.Index, node: Ast.Node.Index, sel: switch_
 }
 
 fn guardedSwitch(s: *Sema, i: Inst.Index, ret: Inst.Index, result: Program.Result) !bool {
+    const p = &s.file.program;
+    if (try s.platformSwitch(p.zir.getSwitchBlock(i))) |selected| {
+        if (selected.body.len != 0 and selected.body[selected.body.len - 1] == ret) {
+            try s.lowerReturn(ret, result);
+            return true;
+        }
+        try s.bindConst(i.toRef(), try s.infer(try selected.expression(p.zir, i), 1, null));
+        return false;
+    }
     const key, var sw = try s.decodeSwitch(i, 0, .expression);
     if (sw.select(s.knownInt(key))) |selected| {
         if (selected.result == ret.toRef()) {
