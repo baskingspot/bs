@@ -9,6 +9,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a labeled break before a catch binding skips the rest of the branch" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(n: u8) error{Bad}!u8 { if (n == 2) return error.Bad; return n + 5; }
+        \\fn run(n: u8) u8 {
+        \\    var saved: u8 = 1;
+        \\    done: {
+        \\        if (n != 0) {
+        \\            if (n == 1) break :done;
+        \\            saved = 4;
+        \\            const x = get(n) catch break :done;
+        \\            return x;
+        \\        }
+        \\        saved = 9;
+        \\    }
+        \\    return saved;
+        \\}
+        \\export fn start() u16 { return @as(u16, run(0)) * 1000 + run(1) * 100 + run(2) * 10 + run(3); }
+    , "start", 9148);
+}
+
 test "an empty error switch returns the successful payload" {
     var s = Session.init(gpa);
     defer s.deinit();

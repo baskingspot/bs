@@ -48977,7 +48977,26 @@ fn guardedStatements(s: *Sema, block: Inst.Index, split: ir.Ref, source: ArmSour
         const yes = try s.endArm(operand);
         try s.beginElse(split);
         try s.joinAssignments(split, yes, try s.endArm(operand), left, s.variables);
-    } else try s.afterGuard(split);
+    } else {
+        if (s.catch_label) |label| if (label.crosses(split)) {
+            // The arm returned. Only its earlier breaks reach the label, so
+            // merge their definitions before starting the guard's false arm.
+            if (s.inline_result != null or s.inline_transfer != null) return error.UnsupportedBody;
+            const incoming = s.variables;
+            defer s.variables = incoming;
+            const last = label.pending.pop().?;
+            s.variables = last.left;
+            s.variables.shrinkRetainingCapacity(incoming.count());
+            try s.resumeJump(last.yes);
+            while (label.crosses(split)) {
+                s.runtime_depth -= 1;
+                try label.joinLast(s);
+            }
+            try label.finishExit(s, split, null);
+            return false;
+        };
+        try s.afterGuard(split);
+    }
     return false;
 }
 
@@ -49218,11 +49237,10 @@ const CatchLabel = struct {
         try label.exit(s, edge.runtime, null, null);
     }
 
-    fn join(label: *CatchLabel, s: *Sema) !void {
-        while (label.pending.pop()) |edge| {
-            const no = try s.endArm(s.blocks.items[edge.split].exit.branch.lhs);
-            try s.joinAssignments(edge.split, edge.yes, no, edge.left, s.variables);
-        }
+    fn joinLast(label: *CatchLabel, s: *Sema) !void {
+        const edge = label.pending.pop().?;
+        const no = try s.endArm(s.blocks.items[edge.split].exit.branch.lhs);
+        try s.joinAssignments(edge.split, edge.yes, no, edge.left, s.variables);
     }
 
     fn breakArm(label: *CatchLabel, s: *Sema, split: ir.Ref, node: Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) !void {
@@ -49330,7 +49348,7 @@ fn labeledStatement(s: *Sema, block: Inst.Index, statements: []const Ast.Node.In
             for (s.variables.keys(), s.variables.values()) |key, *v| v.* = edge.left.get(key) orelse return error.UnsupportedBody;
             try s.resumeJump(edge.yes);
         }
-        try label.join(s);
+        while (label.pending.items.len != 0) try label.joinLast(s);
         return false;
     }
     return s.scopedStatements(statements, body, result, depth + 1, &scope);
@@ -49368,7 +49386,7 @@ fn valueStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const I
     if (label.pending.items.len == 0) return true;
     const fallback = s.locals.get(target.toRef()) orelse return error.UnsupportedBody;
     if (pending != s.early_returns.items.len or fallback != .optional_slice or s.knownInt(.typed(usize_type, fallback.optional_slice.ptr)) != 0) return error.UnsupportedBody;
-    try label.join(s);
+    while (label.pending.items.len != 0) try label.joinLast(s);
     try s.bindConst(target.toRef(), try s.loadCursor(target.toRef(), cursor));
     return true;
 }
@@ -70609,7 +70627,7 @@ fn valueExit(s: *Sema, block: Inst.Index, node: Ast.Node.Index, edge: Edge, body
         _ = try s.guardReturn(edge, body, s.body_result orelse return error.UnsupportedExpression, false, depth);
         return;
     }
-    if (!on_true and p.tree.nodeTag(node) == .@"orelse" and fallbackTag(p.tree, node) == .@"break") {
+    if (!on_true and (p.tree.nodeTag(node) == .@"orelse" or p.tree.nodeTag(node) == .@"catch") and fallbackTag(p.tree, node) == .@"break") {
         if (s.catch_label) |label| {
             if (try p.voidTarget(body[body.len - 1]) != label.target or s.runtime_depth != label.depth + label.pending.items.len) return error.UnsupportedBody;
             s.invertBranch(edge.runtime);
