@@ -4096,17 +4096,18 @@ fn constantRecord(s: *Sema, root: Files.Decl, initializer: Inst.Index, path: []c
     unreachable;
 }
 
-pub fn wrapRecord(s: *Sema, parent: ?*Sema, value: Inst.Index, expected: ?*const Program.Record, outputs: *Comptime.Outputs) !ir.Function {
+pub fn wrapRecord(s: *Sema, parent: *Sema, value: Inst.Index, initializer: Comptime.Initializer, outputs: *Comptime.Outputs) !ir.Function {
     const p = &s.file.program;
-    s.outer = parent;
-    s.baseline = if (parent) |outer| outer.baseline else s.caller.decl.src_node;
+    const expected = initializer.ty;
+    s.outer = if (initializer.local) parent else null;
+    s.baseline = if (initializer.local) parent.baseline else s.caller.decl.src_node;
     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(s.baseline))).?;
     const record = if (expected) |ty| switch (p.tag(value)) {
         .struct_init, .struct_init_empty, .struct_init_empty_result => blk: {
             const literal = try s.readStruct(p, value);
             const t = literal.ty.toIndex() orelse return error.TypeMismatch;
             // Anonymous initializers take their type from the field or declaration.
-            if (parent == null) switch (p.tag(t)) {
+            if (!initializer.local) switch (p.tag(t)) {
                 .struct_init_field_type, .array_init_elem_type, .declaration => {},
                 else => if (try p.recordType(t) != ty) return error.TypeMismatch,
             };
@@ -4117,24 +4118,39 @@ pub fn wrapRecord(s: *Sema, parent: ?*Sema, value: Inst.Index, expected: ?*const
         const result = try s.lowerCall(value, 0);
         if (result != .record) return error.ExpectedNamespace;
         const ty = result.record.ty;
-        if (parent) |outer| {
-            var rec = result.record;
-            if (ty.factory) |f| {
-                if (f.origin != .file or f.parent != null) return error.UnsupportedSignature;
-                const file = s.files.by_path.get(ty.file) orelse return error.UnsupportedSignature;
-                const copy: Program.Factory = .init(f.origin, f.owner, try outer.symbols.dupe(Inst.Index, f.params), try Program.Argument.clone(outer.symbols, f.args));
-                const scope = try outer.factoryScope(file, copy);
-                rec.ty = try outer.factoryLayout(&scope);
-            } else if (!ty.fileOwned()) return error.UnsupportedSignature;
-            for (rec.ty.fields) |field| if (field.fixed or (field.ty != .scalar and field.ty != .slice)) return error.UnsupportedSignature;
-            break :blk rec;
-        }
-        if (!ty.fileOwned()) return error.UnsupportedSignature;
-        break :blk result.record;
+        var rec = result.record;
+        // The factory's layout belongs to this graph even for a file initializer.
+        if (ty.factory) |f| {
+            if (f.origin != .file or f.parent != null) return error.UnsupportedSignature;
+            const file = s.files.by_path.get(ty.file) orelse return error.UnsupportedSignature;
+            const params = try parent.symbols.dupe(Inst.Index, f.params);
+            const scope = if (!initializer.local and borrowsEnum(f.args)) borrowed: {
+                const args = try parent.symbols.alloc(Program.Argument, f.args.len);
+                for (f.args, args) |*arg, *dest| {
+                    if (arg.* != .inline_enum) {
+                        dest.* = (try Program.Argument.clone(parent.symbols, arg[0..1]))[0];
+                        continue;
+                    }
+                    const e = arg.inline_enum;
+                    const p_enum = &e.key.file.program;
+                    if (e.key.capture != null or p_enum.tag(e.key.index) != .extended or p_enum.data(e.key.index).extended.opcode != .enum_decl) return error.UnsupportedSignature;
+                    dest.* = .{ .inline_enum = try parent.fileEnum(e.key.file, e.key.index, null) };
+                }
+                const factory = try parent.symbols.create(Program.Factory);
+                factory.* = .init(f.origin, f.owner, params, args);
+                break :borrowed (try parent.borrowedMethod(file, factory, value)).factory.*;
+            } else try parent.factoryScope(file, .init(f.origin, f.owner, params, try Program.Argument.clone(parent.symbols, f.args)));
+            rec.ty = try parent.factoryLayout(&scope);
+            if (!initializer.local and !ty.sameType(rec.ty)) return error.UnsupportedSignature;
+        } else if (!ty.fileOwned()) return error.UnsupportedSignature;
+        if (initializer.local) for (rec.ty.fields) |field| {
+            if (field.fixed or (field.ty != .scalar and field.ty != .slice)) return error.UnsupportedSignature;
+        };
+        break :blk rec;
     };
     // RecordOutput freezes an opaque context only at an exact global base.
     // Copying a borrowed slice would silently change its address.
-    if (parent == null and record.ty.hasBorrow(.slice)) return error.UnsupportedSignature;
+    if (!initializer.local and record.ty.hasBorrow(.slice)) return error.UnsupportedSignature;
     outputs.result = .{ .record = expected orelse record.ty };
     try s.endReturn(record.ptr);
     return s.finish(.qword);
@@ -4185,6 +4201,14 @@ fn recordMethod(s: *Sema, file: *const Files.File, scope: Program.Enclosing, mem
     var named: NamedParams = .{ .sema = s, .file = file, .enclosing = null, .call = reached };
     try sig.checkCallback(p, spec.result.prototype, &try s.declSignature(method), &named, method);
     return method;
+}
+
+fn constantMethodScope(s: *Sema, ty: *const Program.Record) !CallScope {
+    const factory = ty.factory orelse return s.recordMethodScope(ty);
+    if (borrowsScope(factory)) return s.borrowedMethod(s.files.by_path.get(ty.file).?, factory, ty.inst);
+    const scope = try s.symbols.create(Program.Enclosing);
+    scope.* = try s.factoryScope(s.files.by_path.get(ty.file).?, factory.*);
+    return .{ .factory = scope };
 }
 
 fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayList(Files.Namespace), origin: *Files.Origin, receiver: ?*?RecordValue) anyerror!Files.Decl {
@@ -4294,7 +4318,7 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
                 if (binding == .sibling) if (try s.siblingReceiver(name, binding.sibling)) |record| {
                     out.* = record;
                     origin.* = .empty;
-                    return s.resolve(.decl(target.fields[0]), try s.recordMethodScope(record.ty), reached, origin, null);
+                    return s.resolve(.decl(target.fields[0]), try s.constantMethodScope(record.ty), reached, origin, null);
                 };
             };
             var field_origin: Files.Origin = .empty;
@@ -4338,7 +4362,7 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
         const record = local.record;
         out.* = record;
         origin.* = .empty;
-        return s.resolve(.decl(r.path[last]), .{ .file_record = try s.observeRecord(record.ty) }, reached, origin, null);
+        return s.resolve(.decl(r.path[last]), try s.constantMethodScope(record.ty), reached, origin, null);
     }
     if (function.factory_method) |method| {
         const e = try s.factoryAliasScope(function.file, method.factory);

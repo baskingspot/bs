@@ -5023,6 +5023,8 @@ pub const Argument = union(enum) {
             },
             .vector_array_arg => |x| b == .vector_array_arg and std.meta.eql(x.ty, b.vector_array_arg.ty) and std.mem.eql(u8, x.bytes, b.vector_array_arg.bytes),
             .enum_arg => b == .enum_arg and std.mem.eql(u8, a.enum_arg, b.enum_arg),
+            .inline_enum => |e| b == .inline_enum and (e == b.inline_enum or (std.meta.eql(e.key, b.inline_enum.key) and
+                e.key.file.program.tag(e.key.index) == .extended and e.key.file.program.data(e.key.index).extended.opcode == .enum_decl)),
             .union_arg => |u| b == .union_arg and u.same(b.union_arg),
             .inline_optional => |opt| b == .inline_optional and std.meta.eql(opt.*, b.inline_optional.*),
             .options => a.sameOptions(b),

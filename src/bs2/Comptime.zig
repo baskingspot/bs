@@ -820,7 +820,7 @@ const Graph = struct {
         var sema = Sema.init(a, a, parent.files, owner, ctx);
         const body = (switch (request) {
             .wrapper => |w| if (w.initializer) |init_record|
-                sema.wrapRecord(if (init_record.local) parent else null, w.root, init_record.ty, &g.outputs)
+                sema.wrapRecord(parent, w.root, init_record, &g.outputs)
             else
                 sema.wrapComptime(parent, w.root, &g.outputs),
             .arguments => |words| sema.analyze(words),

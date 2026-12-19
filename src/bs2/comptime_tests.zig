@@ -11,6 +11,36 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a file constant rebinds its factory receiver after comptime initialization" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        n: T,
+        \\        inline fn make() @This() {
+        \\            comptime { return .{ .n = 42 }; }
+        \\        }
+        \\        fn get(self: @This()) T { return self.n; }
+        \\    };
+        \\}
+        \\const box = Box(u8).make();
+        \\export fn start() u8 { return box.get(); }
+    , "start", 42);
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        n: u8,
+        \\        inline fn make() @This() { comptime { return .{ .n = 3 }; } }
+        \\        fn get(self: @This()) ?T { return if (self.n == 3) .yes else null; }
+        \\    };
+        \\}
+        \\const E = enum(u8) { yes = 42 };
+        \\const box = Box(E).make();
+        \\export fn start() u8 { return @backingInt(box.get().?); }
+    , "start", 42);
+}
+
 test "a file receiver forwards a nested comptime record and its array snapshots" {
     var s = Session.init(gpa);
     defer s.deinit();
