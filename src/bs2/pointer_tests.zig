@@ -9,6 +9,76 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "row pointer arithmetic uses the byte displacement for known and runtime offsets" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(p: [*]align(32) [6]u8, n: usize) usize {
+        \\    const a = p + 12;
+        \\    const b = p - 8;
+        \\    const c = p + n;
+        \\    if (@typeInfo(@TypeOf(a)).pointer.attrs.@"align" != 8) return 1;
+        \\    if (@typeInfo(@TypeOf(b)).pointer.attrs.@"align" != 16) return 2;
+        \\    if (@typeInfo(@TypeOf(c)).pointer.attrs.@"align" != 2) return 3;
+        \\    return @intFromPtr(c) - @intFromPtr(b);
+        \\}
+        \\export fn start() usize { return check(@ptrFromInt(1024), 5); }
+    , "start", 78);
+}
+
+test "an aligned singleton retains its declared address alignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() usize {
+        \\    const S = struct {
+        \\        a: u8, b: u8,
+        \\        const value align(32) = @This(){ .a = 17, .b = 25 };
+        \\    };
+        \\    if (@intFromPtr(&S.value) % 32 != 0) return 1;
+        \\    return @typeInfo(@TypeOf(&S.value)).pointer.attrs.@"align".?;
+        \\}
+    , "start", 32);
+}
+
+test "an aligned array pointer result preserves the record stride and field offsets" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u16 {
+        \\    const S = struct {
+        \\        const A = extern struct { x: u16, y: u16 };
+        \\        const B = extern struct { a: u16, b: u16 };
+        \\        fn view(p: *align(2) [3]A) *align(1) [3]B {
+        \\            return @alignCast(@as(*[3]B, @ptrCast(p)));
+        \\        }
+        \\    };
+        \\    var items: [3]S.A = @splat(.{ .x = 11, .y = 13 });
+        \\    const p = S.view(&items);
+        \\    if (@typeInfo(@TypeOf(&p[2])).pointer.attrs.@"align" != 1) return 1;
+        \\    items[2].y = 42;
+        \\    return p[2].b;
+        \\}
+    , "start", 42);
+}
+
+test "slice descriptor alignment is independent of the element pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn assert(ok: bool) void { if (!ok) unreachable; }
+        \\fn check(p: *align(2) const []u32) usize {
+        \\    comptime assert(@TypeOf(&p.ptr) == *align(2) const [*]u32);
+        \\    comptime assert(@TypeOf(&p.len) == *align(2) const usize);
+        \\    return p.len;
+        \\}
+        \\export fn start() usize {
+        \\    var items: [7]u32 = @splat(11);
+        \\    return check(&&items);
+        \\}
+    , "start", 7);
+}
+
 test "a many pointer counts rows while a row address counts scalars" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

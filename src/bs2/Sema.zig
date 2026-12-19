@@ -131,6 +131,7 @@ const Table = call_borrow.Table;
 const Descriptor = struct {
     ptr: ir.Ref,
     child: Program.Element.Slice,
+    alignment: ?std.mem.Alignment = null,
     writable: bool = true,
     ownership: enum { owned, borrowed, returned } = .borrowed,
     local_storage: bool = false,
@@ -1295,7 +1296,7 @@ const Local = union(enum) {
             .borrow = if (ty.passing == .writable) .writable else .read_only,
             .field_alignment = ty.alignment,
         } };
-        if (ty.elem == .slice) return .{ .descriptor = .{ .ptr = ptr, .child = ty.elem.slice, .writable = ty.passing == .writable, .table = .parameters } };
+        if (ty.elem == .slice) return .{ .descriptor = .{ .ptr = ptr, .child = ty.elem.slice, .alignment = ty.alignment, .writable = ty.passing == .writable, .table = .parameters } };
         if (ty.elem.scalar == .optional) return .{ .optional_slot = .{ .ptr = ptr, .ty = ty.elem.scalar.optional, .writable = ty.passing.writableSingle(), .alignment = ty.alignment } };
         if (ty.elem.scalar != .integer) return .{ .scalar_ptr = .{ .ptr = ptr, .ty = ty.elem.scalar, .writable = ty.passing.writableSingle(), .alignment = ty.alignment } };
         return .{ .pointer = .{ .ty = ty.elem.scalar.integer, .ptr = ptr, .writable = ty.passing.writableSingle(), .is_volatile = ty.passing.isVolatile(), .allow_zero = ty.passing.allowZero(), .field_alignment = ty.alignment, .local_storage = true } };
@@ -15448,6 +15449,13 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                         return .{ .literal_view = .{ .values = view.values, .dims = dims, .pointer = true } };
                     }
                     if (source == .pointer_word) return source.pointer_word.view(p, one, true);
+                    if (source == .sequence and source.sequence.elem == .record) if (one.child.toIndex()) |idx| if (p.tag(idx) == .array_type) {
+                        if (one.is_volatile or one.allow_zero) return error.UnsupportedSignature;
+                        const array = try p.arrayType(one.child);
+                        const elem = try s.recordElement(array.elem_type);
+                        const len = std.math.cast(u32, try types.length(array.len, depth)) orelse return error.Overflow;
+                        return .{ .sequence = try ptr.recordArray(s, ref, source, elem, len, one.writable, one.alignment) };
+                    };
                     if (try ptr.record(types, one, source)) |view| return view;
                     return ptr.single(s, ref, source, try types.singlePointerType(one, depth));
                 }
@@ -19229,6 +19237,7 @@ fn storePointer(s: *Sema, cursor: *Cursor, rhs: Inst.Ref, depth: u32) !void {
 const SliceAddress = struct {
     base: Inst.Ref,
     writable: bool,
+    alignment: ?std.mem.Alignment = null,
     part: enum { whole, ptr, len } = .whole,
 
     fn load(a: SliceAddress, s: *Sema) !Local {
@@ -19243,7 +19252,8 @@ const SliceAddress = struct {
                 .local_storage = cursor.local_storage,
             } };
         };
-        const local = try s.localAt(a.base, 0) orelse return error.UnsupportedBody;
+        const base = try s.localAt(a.base, 0) orelse return error.UnsupportedBody;
+        const local = if (base == .descriptor) try s.loadDescriptor(base.descriptor, a.base) else base;
         if (local != .sequence) return error.TypeMismatch;
         return switch (a.part) {
             .whole => local,
@@ -19253,17 +19263,23 @@ const SliceAddress = struct {
     }
 
     fn shape(a: SliceAddress, s: *Sema) !Local {
-        const value = try a.load(s);
         return .{ .type_value = .{ .single_pointer = .{
             .child = switch (a.part) {
-                .whole => .{ .pointer = try value.sequence.sliceInfo(s) },
-                .ptr => .{ .pointer = try value.slice_ptr.info() },
+                .whole => .{ .pointer = try (try a.load(s)).sequence.sliceInfo(s) },
+                .ptr => blk: {
+                    if (s.locals.get(a.base)) |local| if (local == .descriptor) {
+                        const slice = local.descriptor.child;
+                        if (slice.child != .integer) return error.UnsupportedSignature;
+                        break :blk .{ .pointer = try .fromPassing(slice.child.integer, .forMany(!slice.writable, slice.sentinel != null), null) };
+                    };
+                    break :blk .{ .pointer = try (try a.load(s)).slice_ptr.info() };
+                },
                 .len => .{ .scalar = .{ .integer = usize_type } },
             },
             .writable = a.writable,
             .is_volatile = false,
             .optional = false,
-            .alignment = null,
+            .alignment = a.alignment,
         } } };
     }
 
@@ -19326,10 +19342,18 @@ fn sliceField(s: *const Sema, ref: Inst.Ref) ?SliceAddress {
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) != .field_ptr and p.tag(i) != .field_ptr_load) return null;
     const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
-    var addr = s.sliceAliasAddress(field.lhs) orelse return null;
+    var addr = s.sliceAliasAddress(field.lhs) orelse blk: {
+        const base = referenceBase(p, field.lhs);
+        const local = s.locals.get(base) orelse return null;
+        if (local != .descriptor or local.descriptor.writable) return null;
+        break :blk SliceAddress{ .base = base, .writable = false, .alignment = local.descriptor.alignment };
+    };
     if (addr.part != .whole) return null;
     const name = p.zir.nullTerminatedString(field.field_name_start);
     addr.part = if (std.mem.eql(u8, name, "len")) .len else if (std.mem.eql(u8, name, "ptr")) .ptr else return null;
+    if (addr.part == .len) if (addr.alignment) |alignment| {
+        addr.alignment = alignment.min(.@"8");
+    };
     return addr;
 }
 
@@ -20155,6 +20179,17 @@ const PointerCast = struct {
         };
         if (one.writable and !mutable and !cast.flags.const_cast) return error.TypeMismatch;
         return .{ .scalar_ptr = .{ .ty = .void_value, .ptr = addr, .writable = one.writable, .local_storage = local } };
+    }
+
+    fn recordArray(cast: PointerCast, s: *Sema, owner: Inst.Ref, source: Local, elem: Program.Element, len: u32, writable: bool, alignment: ?std.mem.Alignment) !Sequence {
+        if (source != .sequence or !source.sequence.array_ptr or source.sequence.elem != .record or elem != .record) return error.TypeMismatch;
+        const src = source.sequence.elem.record;
+        if (src.kind != .@"extern" or elem.record.kind != .@"extern" or src.hasBorrow(.any) or cast.flags.volatile_cast) return error.UnsupportedExpression;
+        if ((try elem.layout().array(len)).size > (try src.layout.array(try source.sequence.fixedLen(s))).size) return error.TypeMismatch;
+        const view = try s.pointerCast(owner, .{ .elem = elem, .passing = .forMany(!writable, false), .alignment = alignment }, source, cast.flags);
+        var seq = view.slice_ptr.view(owner, try s.coerce(.{ .literal = len }, usize_type));
+        seq.array_ptr = true;
+        return seq;
     }
 
     fn single(cast: PointerCast, s: *Sema, owner: Inst.Ref, source: Local, target: Program.TypeValue) !Local {
@@ -24878,11 +24913,11 @@ fn writableElement(seq: Sequence, base: Inst.Ref) bool {
 }
 
 fn recordElementAddress(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref) !FieldAddress {
-    if (underaligned(seq.elem, seq.alignment)) return error.TypeMismatch;
     if (!seq.local_storage and seq.elem.record.hasBorrow(.any)) return error.UnsupportedBody;
     return .{
         .elem = seq.elem,
         .ptr = try s.elementPtr(seq, index),
+        .alignment = s.offsetProof(seq.alignment, seq.allow_zero, seq.elem, index).alignment,
         .writable = writableElement(seq, base),
         .local = seq.local_storage,
         .borrows_local = seq.local_storage,
@@ -33667,10 +33702,11 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
     }
     if (result.singlePayload()) |single| {
         const address = if (single.array_len) |len| blk: {
-            const seq = if (PointerCast.read(p, ref)) |cast|
-                (try cast.single(s, ref, try cast.operand(s, depth), single.typeValue())).sequence
-            else
-                try s.sequenceAs(ref, .{ .elem = single.child, .passing = if (single.writable) .mutable_array else .const_array, .alignment = single.alignment }, depth + 1);
+            const seq = if (PointerCast.read(p, ref)) |cast| casted: {
+                const source = try cast.operand(s, depth);
+                if (single.child == .record) break :casted try cast.recordArray(s, ref, source, single.child, len, single.writable, single.alignment);
+                break :casted (try cast.single(s, ref, source, single.typeValue())).sequence;
+            } else try s.sequenceAs(ref, .{ .elem = single.child, .passing = if (single.writable) .mutable_array else .const_array, .alignment = single.alignment }, depth + 1);
             if (s.knownInt(.typed(usize_type, seq.len)) != len) return error.TypeMismatch;
             if (seq.local_storage) return error.UnsupportedBody;
             break :blk seq.ptr;
@@ -35728,6 +35764,9 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
     if (p.tag(i) == .typeof_builtin) {
         const frame = if (s.outer != null and s.outer.?.file == s.file) s.outer.? else s;
         if (try frame.packedAddressView(args[0], 0)) |view| if (try view.fieldType(frame)) |ty| return ty;
+        if (args[0].toIndex()) |idx| if (p.tag(idx) == .field_ptr) if (frame.sliceField(args[0])) |a| {
+            if (frame.locals.get(a.base)) |local| if (local == .descriptor) return a.shape(frame);
+        };
     }
     if (p.tag(i) == .typeof_builtin) if (s.outer) |outer| if (outer.file == s.file) {
         if (try outer.addressType(i.toRef())) |a| if (a.elem == .scalar) {
@@ -36696,7 +36735,6 @@ fn singleResult(s: *Sema, ref: Inst.Ref, call: Emitted) !Local {
         .slot = .{ .ty = ty.child.record_address, .ptr = ptr, .borrow = if (ty.inner_const) .read_only else .writable, .borrows_local = call.borrows_local },
         .writable = ty.writable,
     } };
-    if (ty.child == .incomplete or ty.child == .record) return recordBorrow(ty.child, ptr, ty.writable, call.borrows_local);
     if (ty.array_len) |len| return .{ .sequence = .{
         .elem = ty.child,
         .array = false,
@@ -36707,6 +36745,7 @@ fn singleResult(s: *Sema, ref: Inst.Ref, call: Emitted) !Local {
         .alignment = ty.alignment,
         .local_storage = call.borrows_local,
     } };
+    if (ty.child == .incomplete or ty.child == .record) return recordBorrow(ty.child, ptr, ty.writable, call.borrows_local);
     if (ty.child.scalar != .integer) return .{ .scalar_ptr = .{ .ty = ty.child.scalar, .ptr = ptr, .writable = ty.writable, .alignment = ty.alignment, .local_storage = call.borrows_local } };
     return .{ .pointer = .{
         .ty = ty.child.scalar.integer,
@@ -39092,9 +39131,18 @@ const CallArguments = struct {
                     a.local.data = true;
                 },
                 .slice => |child| {
+                    if (!writable) if (arg.toIndex()) |i| if (s.file.program.tag(i) == .ref) {
+                        const storage = try s.stackSpace(ty.elem.layout());
+                        _ = try s.storeDescriptor(.{ .ptr = storage, .child = child, .ownership = .owned }, 0, referenceBase(&s.file.program, arg), depth);
+                        try checkAlignment(ty.elem, null, ty.alignment);
+                        a.inputs[slot] = storage;
+                        a.local.data = true;
+                        return null;
+                    };
                     const value = try s.infer(arg, depth + 1, null);
                     if (value != .descriptor) return error.TypeMismatch;
                     const desc = value.descriptor;
+                    try checkAlignment(ty.elem, desc.alignment, ty.alignment);
                     if (!std.meta.eql(desc.child, child) or (writable and !desc.writable)) return error.TypeMismatch;
                     const table = desc.table orelse return error.UnsupportedBody;
                     if (a.descriptor_table != null and a.descriptor_table != table) return error.UnsupportedBody;
@@ -41957,8 +42005,8 @@ fn sequenceWithLength(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, dep
         return s.coerceSequence(arg, value.sequence, target);
     };
     if (PointerCast.read(p, arg)) |cast| return (try cast.contextual(s, arg, target, depth)).sequence;
-    if (passing.isArray()) return s.coerceSequence(arg, try s.arrayPointerSource(arg, target, depth), target);
-    const aligned = if (passing.isSlice()) PointerCast.alignOperand(p, arg) else null;
+    const aligned = PointerCast.alignOperand(p, arg);
+    if (passing.isArray() and aligned == null) return s.coerceSequence(arg, try s.arrayPointerSource(arg, target, depth), target);
     var value = try s.borrowSource(aligned orelse arg, target, depth);
     if (value == .slice_ptr) if (copy_len) |len| {
         const ptr = value.slice_ptr;
@@ -41971,8 +42019,8 @@ fn sequenceWithLength(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, dep
         const required = alignmentBytes(elem, alignment);
         if (required > alignmentBytes(seq.elem, seq.alignment))
             try s.requireCastAlignment(seq.ptr, if (seq.array_ptr) null else seq.len, required);
-        // The cast produces a slice. Even *const [0]T must retain const.
-        seq.array_ptr = false;
+        // For a slice result even *const [0]T must retain const.
+        if (passing.isSlice()) seq.array_ptr = false;
         seq.alignment = alignment;
     }
     const writable = passing.isWritableSequence();
