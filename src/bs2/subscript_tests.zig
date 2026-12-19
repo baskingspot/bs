@@ -3093,7 +3093,11 @@ test "nested slice arrays in constant storage relocate strings after edits" {
     ;
     const suffix =
         \\} };
-        \\export fn main() usize { return a[1].len + a[1][1].len + a[1][1][1]; }
+        \\fn read() usize { return a[1].len + a[1][1].len + a[1][1][1]; }
+        \\export fn main() usize {
+        \\    const folded = comptime read();
+        \\    return if (read() == folded) folded else 0;
+        \\}
     ;
     try tests.checkSource(&s, prefix ++ "\"xyz\"" ++ suffix, "main", 126);
     try tests.checkSource(&s, prefix ++ "\"12\"" ++ suffix, "main", 54);

@@ -873,8 +873,18 @@ const Graph = struct {
                             break :blk slot.value_ptr.*;
                         }
                         const input = try constant_data.encode(a, a, &decl.file.program, decl.symbol, .rodata, array);
-                        slot.value_ptr.* = try g.mem.input(input.bytes, input.alignment);
-                        break :blk slot.value_ptr.*;
+                        const base = try g.mem.input(input.bytes, input.alignment);
+                        // The linker resolves these self-references at runtime.
+                        // Patch only the interpreter's copy with its tagged base.
+                        const cells = g.mem.cells[g.mem.used - input.bytes.len .. g.mem.used];
+                        for (input.pointers) |ptr| {
+                            assert(ptr.encoding == .abs64 and std.mem.eql(u8, ptr.target, input.name));
+                            var bytes: [8]u8 = undefined;
+                            std.mem.writeInt(u64, &bytes, base + ptr.target_offset, .little);
+                            for (cells[ptr.offset..][0..8], bytes) |*cell, byte| cell.value = byte;
+                        }
+                        slot.value_ptr.* = base;
+                        break :blk base;
                     },
                     .string => |str| blk: {
                         const slot = if (binding.dependency.target != null) try g.inputs.getOrPut(a, decl.symbol) else null;
