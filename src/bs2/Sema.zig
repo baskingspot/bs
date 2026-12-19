@@ -15598,11 +15598,11 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                     if (s.evaluation.depth != 0) return .{ .sequence = try s.sequenceArgument(cast.operand, .type_value, .slice, depth + 1) };
                     return s.typeSlice(cast.operand, depth + 1);
                 }
-                if (ty.passing == .c) if (ty.elem.toIndex()) |child| {
-                    if (p.tag(child) == .optional_type or p.tag(child) == .ptr_type) {
+                if (ty.passing == .c or ty.passing == .read_only) if (ty.elem.toIndex()) |child| {
+                    if (p.tag(child) == .optional_type or (ty.passing == .c and p.tag(child) == .ptr_type)) {
                         const v = try s.infer(cast.operand, depth + 1, null);
                         if (v != .pointer_word) return error.TypeMismatch;
-                        return v.pointer_word.childView(p, ty.elem, .c, false);
+                        return v.pointer_word.childView(p, ty.elem, if (ty.passing == .c) .c else .one, false);
                     }
                 };
                 if (ty.passing.isMany() or ty.passing.isSlice()) {
@@ -25295,11 +25295,17 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     };
     const base = switch (storage) {
         .descriptor => |desc| try s.loadDescriptor(desc, lhs),
-        .pointer_word, .single_payload => try s.projectionBase(lhs, storage),
+        .pointer_word => |word| if (s.file.program.tag(lhs.toIndex().?) == .ref_deref) word.load() else try s.projectionBase(lhs, storage),
+        .single_payload => try s.projectionBase(lhs, storage),
         .slice_address => |addr| try addr.load(s),
         .pointer => if (op == .slice_end) Local{ .sequence = try s.oneElement(lhs, storage, null) } else storage,
         else => storage,
     };
+    if (base == .pointer_word and base.pointer_word.size == .c and (op == .elem_ptr_load or op == .elem_ptr_node)) {
+        // The borrow covers one binding, so only index zero names its word.
+        _ = try s.tupleIndex(start_ref, depth, 1);
+        return base.pointer_word.load();
+    }
     if (base == .union_array and (op == .elem_ptr_load or op == .elem_ptr_node)) {
         const slot = try s.unionElement(base.union_array, start_ref, depth);
         if (op == .elem_ptr_node) return .{ .union_slot = slot };
@@ -41489,7 +41495,14 @@ fn manyArgument(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
         },
         else => return error.TypeMismatch,
     };
-    if (!ptr.elem.same(elem) or (writable and !ptr.writable)) return error.TypeMismatch;
+    if (writable and !ptr.writable) return error.TypeMismatch;
+    if (!ptr.elem.same(elem)) {
+        if (ptr.elem != .scalar or elem != .scalar or ptr.elem.scalar != .integer or elem.scalar != .integer) return error.TypeMismatch;
+        const src = ptr.elem.scalar.integer;
+        const dst = elem.scalar.integer;
+        if (src.bits() != dst.bits() or src.signedness() != dst.signedness()) return error.TypeMismatch;
+        ptr.elem = elem;
+    }
     // Zig accepts a C pointer as a sentinel pointer after the non-null check below.
     if (terminated and ptr.sentinel != target.sentinel() and !ptr.is_c) return error.TypeMismatch;
     if (required > alignmentBytes(elem, ptr.alignment)) {

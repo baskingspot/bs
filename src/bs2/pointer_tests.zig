@@ -897,6 +897,35 @@ test "C pointer views distinguish tagged absence from a nullable address word" {
     , "start", 0x1234);
 }
 
+test "a typed optional pointer borrow keeps its C view through indexing" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var data = [_]u8{ 3, 7 };
+        \\    const opt: ?[*]const u8 = &data;
+        \\    const slot: *const ?[*]const u8 = &opt;
+        \\    const c: [*c]const [*c]const u8 = slot;
+        \\    return c.*[0] * 10 + c[0][1];
+        \\}
+    , "start", 37);
+}
+
+test "many pointers accept integer aliases with the same sign and bit count" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(p: [*]c_ushort) u16 { return p[1]; }
+        \\export fn start() u16 {
+        \\    var data = [_]u16{ 3, 60001 };
+        \\    return read(@as([*]u16, @ptrCast(&data)));
+        \\}
+    , "start", 60001);
+    inline for (.{ "[*]c_short", "[*]c_uint", "[*:0]c_ushort" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.begin("export fn start() usize { const p: [*]u16 = @ptrFromInt(4096); const q: " ++ ty ++ " = p; return @intFromPtr(q); }", "start"));
+    }
+}
+
 test "C pointer views round trip a borrowed optional many pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
