@@ -52,6 +52,28 @@ test "guarded packed field stores join the whole word and skip the untaken RHS" 
     try tests.checkSource(&s, source ++ "true, false" ++ tail ++ "0) bits else 0; }", "probe", 0xa5);
 }
 
+test "annotated packed constants pass by value across initializer edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const api = @import("api.zig");
+        \\fn bits(flags: api.Flags) u8 { return @bitCast(flags); }
+        \\export fn start() u8 { return bits(request); }
+        \\const request: api.Flags =
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ ".{ .last = true, .first = true };" },
+        .{ .path = "api.zig", .bytes = "pub const Flags = packed struct(u8) { first: bool = false, pad: u6 = 3, last: bool = false };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 0x87);
+    files[0].bytes = head ++ ".{ .last = true };";
+    try tests.checkFiles(&s, &files, "start", 0x86);
+    files[0].bytes = head ++ "Other{ .last = true }; const Other = packed struct(u8) { pad: u7 = 0, last: bool };";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[0].bytes = head ++ ".{};";
+    try tests.checkFiles(&s, &files, "start", 6);
+}
+
 test "selected result locations initialize packed locals across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

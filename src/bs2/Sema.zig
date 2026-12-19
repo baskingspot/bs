@@ -8416,6 +8416,17 @@ fn memberType(s: *Sema, p: *const Program, e: Program.Enclosing, index: Inst.Ind
     return null;
 }
 
+fn packedConstant(s: *Sema, bound: Files.ScalarDecl, def: TypeDefinition, fields: []const aggregate.InitField, walk: *ScalarWalk) !Local {
+    try s.checkConstantError(bound.file, bound.decl);
+    _ = try bound.file.program.scalarBody(bound.decl.value_body.?);
+    walk.container = null;
+    walk.captures = null;
+    const record = try s.packedLayout(def, walk, 0);
+    const value = try s.packedRecord(record, .{ .file = bound.file, .fields = fields, .baseline = bound.decl.src_node }, walk, 0);
+    try s.visit(walk.reached.items);
+    return .{ .packed_value = .{ .ty = record, .ref = try s.add(try s.constant(value.raw, record.carrier)) } };
+}
+
 fn recordConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk) !?Local {
     const decl = bound.decl;
     if (decl.kind != .@"const" or decl.linkage != .normal) return null;
@@ -8454,12 +8465,8 @@ fn recordConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk) !?Local 
             try s.visit(walk.reached.items);
             return .{ .union_value = .{ .ty = ty, .active = active, .payload = payload } };
         }
-        try s.checkConstantError(bound.file, decl);
-        _ = try p.scalarBody(body);
-        const record = try s.packedLayout(def, walk, 0);
-        const value = try s.packedRecord(record, .{ .file = bound.file, .fields = literal.fields, .baseline = decl.src_node }, walk, 0);
-        try s.visit(walk.reached.items);
-        return .{ .packed_value = .{ .ty = record, .ref = try s.add(try s.constant(value.raw, record.carrier)) } };
+        const packed_value = try s.packedConstant(bound, def, literal.fields, walk);
+        return packed_value;
     };
     const ty = (p.scalarBody(annotation) catch return null).toIndex() orelse return null;
     if (p.tag(ty) != .decl_val and p.tag(ty) != .field_ptr_load) return null;
@@ -8492,7 +8499,18 @@ fn recordConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk) !?Local 
         break :blk Files.Decl{ .file = bound.file, .decl = decl, .symbol = scope.prefix, .enclosing = scope, .instance = &.{} };
     };
     var params: NamedParams = .{ .sema = s, .file = bound.file, .enclosing = owner.enclosing, .call = &walk.reached };
-    const record = try params.fileRecord(ty.toRef(), .value) orelse return null;
+    const record = try params.fileRecord(ty.toRef(), .value) orelse {
+        if (bound.index == null or bound.field != null) return null;
+        const i = (try p.result(decl.value_body orelse return null)).toIndex() orelse return null;
+        if (p.tag(i) != .struct_init and p.tag(i) != .struct_init_empty_result and p.tag(i) != .struct_init_empty) return null;
+        const def = try s.packedDefinition(bound.file, ty.toRef(), walk);
+        if (!isPacked(&def.file.program, def.ref)) return null;
+        const literal = try s.readStruct(p, i);
+        if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .declaration and
+            !std.meta.eql(def, try s.packedDefinition(bound.file, literal.ty, walk))) return error.TypeMismatch;
+        const packed_value = try s.packedConstant(bound, def, literal.fields, walk);
+        return packed_value;
+    };
     walk.captures = null;
     try s.checkConstantError(bound.file, decl);
     const value = selected orelse (try s.selectedInitializer(bound, walk, &depth)).toIndex() orelse return error.UnsupportedExpression;

@@ -2637,8 +2637,9 @@ pub fn constantArray(p: *const Program, decl: Decl) !?struct { init: aggregate.A
     }
     const init = try p.arrayInit(i);
     // Empty record literals and vectors share initializer tags with arrays.
-    if (decl.kind == .@"var") switch (p.tag(init.ty.toIndex() orelse return null)) {
+    if (decl.kind == .@"var" or init.operands.len == 0) switch (p.tag(init.ty.toIndex() orelse return null)) {
         .array_type, .array_type_sentinel => {},
+        .vector_type => if (decl.kind == .@"var") return null,
         else => return null,
     };
     return .{ .init = init, .pointer = p.tag(i) == .array_init_ref };
