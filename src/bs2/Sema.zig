@@ -31404,6 +31404,9 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
     const unsupported = if (result != null and result.? == .error_void) error.UnsupportedTest else error.UnsupportedBody;
+    if (p.tag(block) == .switch_block_err_union and isCapture(p.tree, stmt)) {
+        return s.capturedCatch(stmt, block.toRef(), result orelse return unsupported, depth, .statement);
+    }
     if (p.tree.nodeTag(stmt) == .@"catch" and p.tag(block) == .block) {
         return s.catchStatement(block, result, depth, .statement);
     }

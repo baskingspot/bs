@@ -2159,6 +2159,41 @@ test "discarded catch evaluates the operand once and demands labels only on fail
     , "start", 237);
 }
 
+test "unbraced if guards a catch switch and forwards distinct errors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var trace: u32 = 0;
+        \\fn attempt(n: u8) error{A,B,C}!void {
+        \\    trace = trace * 10 + 2;
+        \\    if (n == 1) return error.A;
+        \\    if (n == 2) return error.B;
+        \\    if (n == 3) return error.C;
+        \\}
+        \\fn run(enabled: bool, n: u8) error{C,Other,A}!void {
+        \\    trace = 1;
+        \\    if (enabled) attempt(n) catch |err| switch (err) {
+        \\        error.B => return error.Other,
+        \\        else => |e| return e,
+        \\    };
+        \\    trace = trace * 10 + 3;
+        \\}
+        \\export fn start() u8 {
+        \\    run(false, 1) catch return 1;
+        \\    if (trace != 13) return 2;
+        \\    run(true, 0) catch return 3;
+        \\    if (trace != 123) return 4;
+        \\    if (run(true, 1)) return 5 else |e| if (e != error.A) return 6;
+        \\    if (trace != 12) return 7;
+        \\    if (run(true, 2)) return 8 else |e| if (e != error.Other) return 9;
+        \\    if (trace != 12) return 10;
+        \\    if (run(true, 3)) return 11 else |e| if (e != error.C) return 12;
+        \\    if (trace != 12) return 13;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "catch switch returns only the captured errors and resumes on handled errors and success" {
     var s = Session.init(gpa);
     defer s.deinit();
