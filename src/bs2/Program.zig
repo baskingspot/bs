@@ -3928,11 +3928,16 @@ pub const Enclosing = struct {
         return p.recordType(namespace.structIndex(&p.zir, capture.instruction.toRef()) orelse return null);
     }
 
+    pub fn factoryMember(e: Enclosing, arena: Allocator, record: *const Record) !Argument.RecordType {
+        if (e.factory != record.factory.?.parent) return error.UnsupportedSignature;
+        return .{ .record = record, .symbol = try arena.print(":member:{d}:{s}:{s}", .{ e.prefix.len, e.prefix, record.name }) };
+    }
+
     pub fn siblingRecord(e: Enclosing, arena: Allocator, p: *const Program, idx: Inst.Index, resolver: anytype) !?Argument.RecordType {
         const name = p.zir.nullTerminatedString(p.zir.getDeclaration(idx).name);
         if (e.factory) |f| {
             const record = try f.memberRecordAt(arena, p, idx, .demand) orelse return null;
-            return .{ .record = record, .symbol = try arena.print(":member:{d}:{s}:{s}", .{ e.prefix.len, e.prefix, name }) };
+            return try e.factoryMember(arena, record);
         }
         const child = try Factory.structDecl(p, idx, .demand) orelse return null;
         if (std.mem.findScalar(u8, name, ':') != null) return error.UnsupportedName;
@@ -4556,6 +4561,7 @@ pub const Factory = struct {
         child.* = .init(f.origin, inst, &.{}, &.{});
         child.parent = f;
         const r = try p.makeRecord(arena, name, inst, child, null) orelse return error.UnsupportedSignature;
+        child.record = r;
         try f.members.put(arena, name, r);
         return r;
     }

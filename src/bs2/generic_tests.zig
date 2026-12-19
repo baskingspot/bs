@@ -8,6 +8,39 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "forwarded factory members keep their method scope and the comptime caller's storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn change(ctx: anytype) void { mutate(ctx); }
+        \\fn mutate(ctx: anytype) void { if (ctx.longer(1, 0)) ctx.move(0, 1); }
+        \\fn Box(comptime V: type) type {
+        \\    return struct {
+        \\        const Context = struct {
+        \\            keys: [][]const u8,
+        \\            vals: []V,
+        \\            pub fn longer(c: @This(), a: usize, b: usize) bool { return c.keys[a].len > c.keys[b].len; }
+        \\            pub fn move(c: @This(), a: usize, b: usize) void { c.vals[a] = c.vals[b]; }
+        \\        };
+        \\        inline fn read() u8 {
+        \\            comptime {
+        \\                const names = @typeInfo(V).@"enum".field_names;
+        \\                var keys: [names.len][]const u8 = names[0..names.len].*;
+        \\                var vals: [names.len]V = undefined;
+        \\                for (&vals, @typeInfo(V).@"enum".field_values) |*x, i| x.* = @fromBackingInt(@intCast(i));
+        \\                change(Context{ .keys = &keys, .vals = &vals });
+        \\                return @backingInt(vals[0]);
+        \\            }
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 { const E = @Enum(u8, .exhaustive,
+    ;
+    const end = ", &.{3, 7, 12}); return Box(E).read(); }";
+    try tests.checkSource(&s, source ++ " &.{\"red\", \"green\", \"blue\"}" ++ end, "start", 7);
+    try tests.checkSource(&s, source ++ " &.{\"green\", \"red\", \"blue\"}" ++ end, "start", 3);
+}
+
 test "inline signatures use known arguments without specializing ordinary runtime calls" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

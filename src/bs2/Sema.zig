@@ -2755,8 +2755,9 @@ fn appendStrings(s: *Sema, list: *std.ArrayList([]const u8), rhs: Inst.Ref) !voi
 }
 
 fn statementCall(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !bool {
-    if (s.type_result or s.folded_return != null) {
-        // A folded initializer or function has no frame to execute effects.
+    if (s.type_result or (s.folded_return != null and s.outer == null)) {
+        // A folded function has no frame to execute effects. A comptime
+        // wrapper does, even when selecting a return for its parent.
         const value = try s.evaluate(s.caller, inst, stmt);
         if (value.result != .word or value.result.word != .plain_void) return error.TypeMismatch;
         return false;
@@ -38939,7 +38940,11 @@ fn recordTypeArgument(s: *Sema, record: *const Program.Record) !?Program.Argumen
     }
     const file = s.files.by_path.get(record.file) orelse return error.UnsupportedSignature;
     const symbol = if (record.factory) |f| identity: {
-        if (f.parent != null) return error.UnsupportedSignature;
+        if (f.parent != null) {
+            const scope = s.caller.enclosing orelse return error.UnsupportedSignature;
+            const member = try scope.factoryMember(s.arena, record);
+            return member;
+        }
         break :identity if (f.origin == .local) f.origin.local.prefix else (try s.factoryScope(file, f.*)).prefix;
     } else if (record.fileOwned())
         (try file.recordTypeArgument(record.name) orelse return error.UnsupportedSignature).symbol
@@ -41543,7 +41548,8 @@ fn finishBorrows(s: *Sema, records: []RecordPointer, local: LocalArguments, resu
     }
     const plan = try call_borrow.plan(records, sources, result);
     var check: ?Location = null;
-    if ((plan.check_table or local_record_pointer) and s.query_depth == 0) check = .{ .line = s.debugLine().?, .column = s.location.column };
+    // Only emitted units participate in the session's retention graph.
+    if ((plan.check_table or local_record_pointer) and s.query_depth == 0 and s.evaluation.depth == 0) check = .{ .line = s.debugLine().?, .column = s.location.column };
     var marks = plan.mark.iterator(.{});
     while (marks.next()) |i| {
         const marked = if (records[i].base) |base| s.locals.getPtr(base).?.record.borrowLocal(s.in_loop) else error.UnsupportedBody;
@@ -42477,17 +42483,20 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             const idx = addr.toIndex() orelse return error.TypeMismatch;
             const base = if (p.tag(idx) == .ref) p.data(idx).un_tok.operand else addr;
             receiver_writable = obj.record.writable(base);
-            if (obj.record.ty.local()) |factory| {
-                const e = try s.symbols.create(Files.Decl.Enclosing);
-                const file = s.files.by_path.get(obj.record.ty.file).?;
-                const lexical = factory.origin.local;
-                e.* = .{ .source = lexical.source, .prefix = lexical.prefix, .owner = factory.owner, .factory = factory, .factory_file = file };
-                scope = .{ .factory = e };
-                target = .decl(member);
-            } else if (obj.record.ty.factory) |factory| {
-                if (obj.record.ty.name.len != 0) return error.UnsupportedExpression;
+            if (obj.record.ty.factory) |factory| {
                 const self = if (s.caller.context(s.symbols)) |c| c.factory.record else null;
-                if (obj.record.producer) |slot| {
+                if (factory.origin == .local or factory.parent != null) {
+                    const file = s.files.by_path.get(obj.record.ty.file).?;
+                    const e = try s.symbols.create(Files.Decl.Enclosing);
+                    e.* = .{
+                        .source = if (factory.origin == .local) factory.origin.local.source else file.declaration(factory.origin.file).source(),
+                        .prefix = if (factory.parent != null) (try s.recordTypeArgument(obj.record.ty)).symbol else factory.origin.local.prefix,
+                        .owner = factory.owner,
+                        .factory = factory,
+                        .factory_file = file,
+                    };
+                    scope = .{ .factory = e };
+                } else if (obj.record.producer) |slot| {
                     scope = .{ .producer = slot };
                 } else if (self != obj.record.ty) {
                     // Self calls already have the right lexical scope. A literal
@@ -42660,7 +42669,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     var inline_only = named.union_result != null;
     // A method must not outlive the enum its factory borrowed from this lowering.
     if (decl.enclosing) |owner| if (owner.factory) |f| {
-        inline_only = inline_only or borrowsEnum(f.args);
+        inline_only = inline_only or f.parent != null or borrowsEnum(f.args);
     };
     if (namespace_receiver) |obj| {
         if (obj == .union_slot or obj == .union_value) {
@@ -43222,6 +43231,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 }
                 if (value == .record) {
                     const r = value.record;
+                    // A member layout can borrow the enclosing factory's enum.
+                    if (r.ty.factory) |f| if (f.parent != null) {
+                        inline_only = true;
+                    };
                     const address = r.borrow != .none or r.writer == arg;
                     if (address and r.field_alignment != null) return error.UnsupportedSignature;
                     if (!address) op.inferred = .{ .record = r };
