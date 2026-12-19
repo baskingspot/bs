@@ -7,6 +7,45 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "runtime union statement switch reads the selected payload by value or pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const U = union(enum) { pair: struct { x: u32, y: u32 }, small: u8, empty };
+        \\fn decode(u: U) u32 {
+        \\    switch (u) {
+        \\        .small => |*p| return 100 + @as(u32, p.*),
+        \\        .empty => return 7,
+        \\        .pair => |v| return v.x - v.y,
+        \\    }
+        \\}
+        \\const Table = struct { call: *const fn (U) u32 };
+        \\export fn start() u32 { const t = Table{ .call = decode }; return t.call(.
+    ;
+    try tests.checkSource(&s, head ++ "{ .pair = .{ .x = 501, .y = 23 } }); }", "start", 478);
+    try tests.checkSource(&s, head ++ "{ .small = 19 }); }", "start", 119);
+    try tests.checkSource(&s, head ++ "empty); }", "start", 7);
+}
+
+test "a tag-only union switch rejoins live arms before the next statement" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(take: bool) u8 {
+        \\    const U = union(enum) { live, done, number: u8 };
+        \\    const u = if (take) U{ .number = 19 } else .live;
+        \\    var n: u8 = 1;
+        \\    switch (u) {
+        \\        .live => {},
+        \\        .number => n = 3,
+        \\        else => unreachable,
+        \\    }
+        \\    return n + 1;
+        \\}
+        \\export fn start() u8 { return read(true) * 10 + read(false); }
+    , "start", 42);
+}
+
 test "a switch joins values of a distinct result enum at its tag width" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

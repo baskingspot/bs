@@ -172,6 +172,13 @@ pub const UnionFields = std.array_hash_map.String(Inst.Ref);
 
 pub const UnionArm = struct { field: usize, selection: Selection };
 
+/// AstGen can use the switch instruction itself instead of a placeholder.
+pub fn hasCapture(block: Zir.UnwrappedSwitchBlock) bool {
+    for (block.prong_infos) |info| if (info.capture != .none or info.has_tag_capture) return true;
+    if (block.else_case) |other| return other.capture != .none or other.has_tag_capture;
+    return false;
+}
+
 /// Specialize each inhabited field once, including inline and catch-all prongs.
 pub fn unionArms(arena: Allocator, zir: Zir, block: Zir.UnwrappedSwitchBlock, fields: *const UnionFields, limit: usize, labels: anytype) ![]const UnionArm {
     if (fields.count() > limit or block.totalItemsLen() > limit) return error.ExpressionTooDeep;
