@@ -7,6 +7,38 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a returning initializer runs the selected stores and defers without binding a value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn run(take: bool, p: *u8) u8 {
+        \\    defer p.* += 1;
+        \\    var a = if (take) {
+        \\        p.* += 2;
+        \\        return 7;
+        \\    } else true;
+        \\    _ = &a;
+        \\    return if (a) 11 else 1;
+        \\}
+        \\fn fixed(p: *u8) u8 {
+        \\    defer p.* += 1;
+        \\    var a = if (2 < 1) false else {
+        \\        p.* += 4;
+        \\        return 13;
+        \\    };
+        \\    _ = &a;
+        \\    return 0;
+        \\}
+        \\export fn start() u8 {
+        \\    var x: u8 = 0;
+        \\    const a = run(true, &x);
+        \\    const b = run(false, &x);
+        \\    const c = fixed(&x);
+        \\    return a + b + c + x;
+        \\}
+    , "start", 40);
+}
+
 test "catch break leaves a selected branch and runs the label's defer once" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

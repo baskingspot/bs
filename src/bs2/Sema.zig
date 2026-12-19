@@ -6079,6 +6079,10 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                         continue;
                     }
                     if (p.tag(alloc) != .alloc_inferred_mut) return unsupported;
+                    if (try s.returningIf(init_store.rhs)) |cond| {
+                        const value = try s.conditionalArms(init_store.rhs.toIndex().?, result, cond, depth, null, null) orelse return true;
+                        break :blk try s.inferredValue(ref, init_store.rhs, value, .empty) orelse continue;
+                    }
                     break :blk (s.inferVariable(ref, init_store.rhs) catch |err| return s.localTypeFailure(local, err)) orelse continue;
                 },
                 else => return unsupported,
@@ -6087,6 +6091,11 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             continue;
         }
         if (p.tree.tokenTag(local.ast.mut_token) != .keyword_const) return unsupported;
+        if (try s.returningIf(ref)) |cond| {
+            const value = try s.conditionalArms(ref.toIndex().?, result, cond, depth, null, null) orelse return true;
+            try s.bindConst(ref, value);
+            continue;
+        }
         if (isTry(p.tree, init_node)) {
             const i = ref.toIndex() orelse return unsupported;
             if (p.tag(i) == .as_node) {
@@ -19905,7 +19914,13 @@ fn inferVariable(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref) !?Variable {
     };
     if (try s.bindInferredAggregate(dest, rhs)) return null;
     var captured: ErrorNames = .empty;
-    var value = try s.inferredCall(rhs, 0, &captured) orelse try s.bindingValue(rhs, 0);
+    const value = try s.inferredCall(rhs, 0, &captured) orelse try s.bindingValue(rhs, 0);
+    return s.inferredValue(dest, rhs, value, captured);
+}
+
+fn inferredValue(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, initial: Local, captured: ErrorNames) !?Variable {
+    const p = &s.file.program;
+    var value = initial;
     if (value == .fallible) {
         const call = value.fallible;
         if (call.ty != .error_scalar or call.result_ptr != null or call.payload_enum != null) return error.UnsupportedExpression;
@@ -51362,23 +51377,43 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
     const outer = s.trace_targets;
     defer s.trace_targets = outer;
     const saved = try s.saveTrace(cond.no);
-    const value = try s.conditionalArms(i, node, cond, depth, arg_type, slice);
+    const value = try s.conditionalArms(i, null, cond, depth, arg_type, slice) orelse unreachable;
     if (saved) |index| if (value != .error_literal and value != .captured_error) {
         try s.restoreTrace(index, if (value == .fallible) try s.errorStatus(value.fallible) else null);
     };
     return value;
 }
 
-fn conditionalArms(s: *Sema, i: Inst.Index, node: Ast.Node.Index, cond: iteration.Branch, depth: u32, arg_type: ?Program.Scalar, slice: ?Program.Result.Slice) anyerror!Local {
+fn returningIf(s: *Sema, ref: Inst.Ref) !?iteration.Branch {
     const p = &s.file.program;
+    const i = ref.toIndex() orelse return null;
+    if (p.tag(i) != .block or s.locals.contains(ref)) return null;
+    if (p.tree.fullIf(p.data(i).pl_node.src_node.toAbsolute(s.baseline)) == null) return null;
+    const cond = try p.conditional(i);
+    for ([_][]const Inst.Index{ cond.yes, cond.no }) |arm| switch (p.tag(arm[arm.len - 1])) {
+        .ret_node, .ret_err_value, .ret_load => return cond,
+        else => {},
+    };
+    return null;
+}
+
+fn conditionalArms(s: *Sema, i: Inst.Index, result: ?Program.Result, cond: iteration.Branch, depth: u32, arg_type: ?Program.Scalar, slice: ?Program.Result.Slice) anyerror!?Local {
+    const p = &s.file.program;
+    const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
     const value_branch = try s.valueBranch(i, cond, depth);
     const edge = value_branch.edge;
     const flow = value_flow.plan(if (edge == .known) edge.known else null, @backingInt(i), valueTarget(p, cond.yes), valueTarget(p, cond.no));
     switch (flow.result()) {
         .none => {
-            // A selected trap or compile error still owns its diagnostic.
-            if (edge == .known) _ = try s.errorArm(edge, if (edge.known) cond.yes else cond.no, edge.known);
-            return error.UnsupportedExpression;
+            if (edge != .known) return error.UnsupportedExpression;
+            const body = if (edge.known) cond.yes else cond.no;
+            _ = try s.errorArm(edge, body, edge.known);
+            // A selected return ends the statement list before the binding has a type.
+            const ty = result orelse return error.UnsupportedExpression;
+            const stmt = p.tree.fullIf(node).?;
+            const target = if (edge.known) stmt.ast.then_expr else stmt.ast.else_expr.unwrap() orelse return error.UnsupportedBody;
+            if (!try s.selectedStatements(i, target, body, ty, depth)) return error.UnsupportedBody;
+            return null;
         },
         .yes, .no => |arm| {
             if (flow.yes == .exit) try s.valueExit(i, node, edge, cond.yes, true, depth);
@@ -51393,7 +51428,7 @@ fn conditionalArms(s: *Sema, i: Inst.Index, node: Ast.Node.Index, cond: iteratio
                 if (namespace.projection(&p.zir, selected)) |method| try s.checkLocal(method.owner);
                 if (arg_type == null and slice == null) if (try s.selectedImport(selected)) |value| return value;
             }
-            return s.conditionalOperand(selected, depth + 1, arg_type, slice);
+            return try s.conditionalOperand(selected, depth + 1, arg_type, slice);
         },
         .join => try value_branch.bindSuccess(s),
     }
@@ -51403,9 +51438,9 @@ fn conditionalArms(s: *Sema, i: Inst.Index, node: Ast.Node.Index, cond: iteratio
     // independent arms can be reordered to learn the float format first.
     if (arg_type == null and value_branch.payload == null and no.toIndex() != null and s.numericArm(yes, depth) == .integer and s.numericArm(no, depth) == .unknown) {
         s.invertBranch(edge.runtime);
-        return s.joinValues(i, edge.runtime, no, yes, depth, arg_type, slice);
+        return try s.joinValues(i, edge.runtime, no, yes, depth, arg_type, slice);
     }
-    return s.joinValues(i, edge.runtime, yes, no, depth, arg_type, slice);
+    return try s.joinValues(i, edge.runtime, yes, no, depth, arg_type, slice);
 }
 
 fn joinValues(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: Inst.Ref, else_value: Inst.Ref, depth: u32, arg_type: ?Program.Scalar, slice: ?Program.Result.Slice) anyerror!Local {
