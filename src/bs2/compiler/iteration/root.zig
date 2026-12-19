@@ -230,7 +230,7 @@ pub fn terminalExit(tree: Ast, zir: Zir, statements: []const Node, body: []const
     if (z.tag(loop) == .block_inline or tree.nodeData(last).opt_token_and_opt_node[0] == .none or z.tag(action) != .@"break") return error.UnsupportedBody;
     const br = z.data(action).@"break";
     if (br.operand != .void_value) return error.UnsupportedBody;
-    return .{ .statements = prefix, .ends_break = false, .outer_target = zir.extraData(Inst.Break, br.payload_index).data.block_inst };
+    return .{ .statements = prefix, .ends_break = false, .outer_target = z.breakTarget(action) };
 }
 
 /// Follow the value's dependencies only on exhaustion. A statement block
@@ -255,10 +255,54 @@ pub const ErrorLoop = struct {
     code: Inst.Ref,
 };
 
+pub fn exitsFunction(tag: Inst.Tag) bool {
+    return switch (tag) {
+        .ret_node, .ret_err_value, .@"unreachable", .panic => true,
+        else => false,
+    };
+}
+
 pub const Branch = struct {
     condition: Inst.Ref,
     yes: []const Inst.Index,
     no: []const Inst.Index,
+
+    pub const Targets = struct {
+        value_block: bool = false,
+        inline_loop: bool = false,
+        step: ?Inst.Index = null,
+        loop_value: ?Inst.Index = null,
+        label: ?Inst.Index = null,
+    };
+
+    pub const Order = enum { then_first, else_first, invalid_value };
+
+    /// Isolate a terminating arm so the live arm can bind the enclosing value.
+    /// A possible exit can change emission order but cannot prove termination.
+    pub fn statementOrder(b: Branch, tree: Ast, zir: Zir, block: Inst.Index, fallback: ?Node, targets: Targets) Order {
+        const z: Reader = .{ .zir = zir };
+        const first = b.yes[b.yes.len - 1];
+        const last = b.no[b.no.len - 1];
+        if (z.tag(first) != .@"break") {
+            if (targets.value_block and !targets.inline_loop and !exitsFunction(z.tag(first))) return .invalid_value;
+            return .then_first;
+        }
+        if (fallback != null and (exitsFunction(z.tag(last)) or z.tag(last) == .ret_load or z.tag(last) == .switch_continue)) return .else_first;
+
+        const yes = z.breakTarget(first);
+        const no = if (z.tag(last) == .@"break") z.breakTarget(last) else null;
+        if (targets.value_block and !targets.inline_loop and yes != targets.step and yes != targets.loop_value) {
+            if (yes != block or no == null or (no != block and no != targets.loop_value)) return .invalid_value;
+        }
+        // Prefer a definite then exit over an else-if that may terminate
+        // after comptime selection despite AstGen's trailing void break.
+        const other = fallback orelse return .then_first;
+        if (yes != block) return .then_first;
+        if (tree.fullIf(other) != null) return .else_first;
+        if (no != null and no != block and (targets.step != null or no == targets.label)) return .else_first;
+        if (targets.inline_loop and z.tag(last) == .break_inline) return .else_first;
+        return .then_first;
+    }
 
     pub fn read(zir: Zir, block: Inst.Index) !Branch {
         const z: Reader = .{ .zir = zir };
@@ -745,12 +789,14 @@ const Reader = struct {
         return z.breakOperand(i, target) == .void_value;
     }
 
+    fn breakTarget(z: Reader, i: Inst.Index) Inst.Index {
+        return z.zir.extraData(Inst.Break, z.data(i).@"break".payload_index).data.block_inst;
+    }
+
     fn breakOperand(z: Reader, i: Inst.Index, target: Inst.Index) ?Inst.Ref {
         const expected: Inst.Tag = if (z.tag(target) == .block_inline) .break_inline else .@"break";
-        if (z.tag(i) != expected) return null;
-        const br = z.data(i).@"break";
-        if (z.zir.extraData(Inst.Break, br.payload_index).data.block_inst != target) return null;
-        return br.operand;
+        if (z.tag(i) != expected or z.breakTarget(i) != target) return null;
+        return z.data(i).@"break".operand;
     }
 };
 
@@ -792,6 +838,34 @@ const Fixture = struct {
         return error.MissingLoop;
     }
 };
+
+test "a label exit changes arm order but cannot supply a surrounding value" {
+    var f = try Fixture.init("fn run(x: bool) void { out: { if (x) {} else break :out; } }");
+    defer f.deinit();
+    const tags = f.zir.instructions.items(.tag);
+    const outer = std.mem.findScalar(Inst.Tag, tags, .block).?;
+    const label: Inst.Index = @fromBackingInt(@intCast(outer));
+    const block: Inst.Index = @fromBackingInt(@intCast(std.mem.findScalarPos(Inst.Tag, tags, outer + 1, .block).?));
+    const node = std.mem.findScalar(Ast.Node.Tag, f.tree.nodes.items(.tag), .@"if").?;
+    const fallback = f.tree.fullIf(@fromBackingInt(@intCast(node))).?.ast.else_expr.unwrap().?;
+    const branch = try Branch.read(f.zir, block);
+    const Row = struct { Branch.Targets, Branch.Order };
+    for ([_]Row{
+        .{ .{}, .then_first },
+        .{ .{ .label = block }, .then_first },
+        .{ .{ .label = label }, .else_first },
+        .{ .{ .step = label }, .else_first },
+        .{ .{ .label = label, .value_block = true }, .invalid_value },
+        .{ .{ .step = label, .value_block = true }, .invalid_value },
+        .{ .{ .step = .main_struct_inst, .loop_value = label, .value_block = true }, .else_first },
+    }) |row| try testing.expectEqual(row[1], branch.statementOrder(f.tree, f.zir, block, fallback, row[0]));
+
+    // With the arms reversed a continue closes the first arm. It does
+    // not have to produce the value that the live arm will bind.
+    const reversed: Branch = .{ .condition = branch.condition, .yes = branch.no, .no = branch.yes };
+    try testing.expectEqual(.then_first, reversed.statementOrder(f.tree, f.zir, block, fallback, .{ .step = label, .value_block = true }));
+    try testing.expectEqual(.invalid_value, reversed.statementOrder(f.tree, f.zir, block, fallback, .{ .label = label, .value_block = true }));
+}
 
 test "while projections must share the condition operand even for discarded captures" {
     for ([_][:0]const u8{

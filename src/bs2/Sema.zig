@@ -48600,12 +48600,7 @@ fn joinOperands(s: *Sema, yes: ir.Ref, no: ir.Ref, lhs: []const ir.Ref, rhs: []c
     }
 }
 
-fn exitsFunction(tag: Inst.Tag) bool {
-    return switch (tag) {
-        .ret_node, .ret_err_value, .@"unreachable", .panic => true,
-        else => false,
-    };
-}
+const exitsFunction = iteration.exitsFunction;
 
 // A null result denotes an explicit comptime block, whose wrapper returns
 // the failing instruction rather than a function result.
@@ -48832,9 +48827,6 @@ fn statementBranches(s: *Sema, block: Inst.Index, branch_ast: Ast.full.If, cond:
     const fallback_node = branch_ast.ast.else_expr.unwrap();
     const then_last = cond.yes[cond.yes.len - 1];
     const last = cond.no[cond.no.len - 1];
-    // A return or switch redispatch leaves only the then arm live.
-    const invert = fallback_node != null and p.tag(then_last) == .@"break" and
-        (exitsFunction(p.tag(last)) or p.tag(last) == .ret_load or p.tag(last) == .switch_continue);
     if (s.catch_label) |label| if (label.slice_exit) |dest| {
         if (fallback_node == null and p.tree.nodeTag(branch_ast.ast.then_expr) == .@"break" and
             p.tag(then_last) == .@"break" and try p.breakTarget(then_last) == dest.owner and
@@ -48847,16 +48839,14 @@ fn statementBranches(s: *Sema, block: Inst.Index, branch_ast: Ast.full.If, cond:
             return false;
         }
     };
-    // Only the isolated arm must terminate. The other arm can bind the
-    // enclosing block's value, regardless of which arm appears first.
-    if (s.value_block != null and s.inline_loop == null and !invert and !exitsFunction(p.tag(then_last)) and !try s.breaksWithLoopValue(then_last)) {
-        if (p.tag(then_last) != .@"break") return error.RuntimeArgument;
-        const target = try p.breakTarget(then_last);
-        // A continue closes the arm without supplying the block's value.
-        const advances = if (s.loop_continue) |loop| target == loop.target else false;
-        if (!advances and (target != block or p.tag(last) != .@"break" or
-            (try p.breakTarget(last) != block and !try s.breaksWithLoopValue(last)))) return error.RuntimeArgument;
-    }
+    const order = cond.statementOrder(p.tree, p.zir, block, fallback_node, .{
+        .value_block = s.value_block != null,
+        .inline_loop = s.inline_loop != null,
+        .step = if (s.loop_continue) |loop| loop.target else null,
+        .loop_value = s.loopValueExit(),
+        .label = if (s.catch_label) |label| label.target else null,
+    });
+    if (order == .invalid_value) return error.RuntimeArgument;
     if (branch_ast.error_token == null and p.tag(then_last) == .@"break") {
         if (fallback_node) |fallback| {
             const yes = singleStore(p, branch_ast.ast.then_expr, cond.yes);
@@ -48884,15 +48874,7 @@ fn statementBranches(s: *Sema, block: Inst.Index, branch_ast: Ast.full.If, cond:
                 s.invertBranch(edge.runtime);
                 return s.guardedStatements(block, edge.runtime, .{ .node = fallback }, other, ty, depth);
             }
-            // A nested else-if can terminate after comptime selection even
-            // when AstGen appends a void break. Emit it before a live then
-            // arm, but prefer a definite loop exit on the then edge.
-            const label_exit = s.catch_label != null and p.tag(last) == .@"break" and try p.breakTarget(last) == s.catch_label.?.target;
-            const loop_exit = (s.loop_continue != null or label_exit) and p.tag(last) == .@"break" and try p.breakTarget(last) != block;
-            const possible_exit = p.tag(then_last) == .@"break" and try p.breakTarget(then_last) == block and
-                (p.tree.fullIf(fallback) != null or loop_exit);
-            const inline_exit = s.inline_loop != null and p.tag(last) == .break_inline and p.tag(then_last) == .@"break" and try p.breakTarget(then_last) == block;
-            if (invert or possible_exit or inline_exit) {
+            if (order == .else_first) {
                 s.invertBranch(edge.runtime);
                 second = first;
                 first = fallback;
@@ -49309,10 +49291,9 @@ const CatchLabel = struct {
     }
 };
 
-fn breaksWithLoopValue(s: *const Sema, action: Inst.Index) !bool {
-    const loop = s.loop_continue orelse return false;
-    const p = &s.file.program;
-    return loop.value != null and p.tag(action) == .@"break" and try p.breakTarget(action) == loop.exit;
+fn loopValueExit(s: *const Sema) ?Inst.Index {
+    const loop = s.loop_continue orelse return null;
+    return if (loop.value != null) loop.exit else null;
 }
 
 fn labeledStatement(s: *Sema, block: Inst.Index, statements: []const Ast.Node.Index, result: Program.Result, depth: u32) !bool {
@@ -71065,15 +71046,15 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
         // Only breaks to the same label supply peers. An enclosing loop
         // consumes its own break, leaving the final break on the false edge.
         var loop_guard = false;
-        if (s.loop_continue != null and breakGuards(p.tree, stmts[stmts.len - 2 ..]) != null) {
+        if (s.loopValueExit()) |exit| if (breakGuards(p.tree, stmts[stmts.len - 2 ..]) != null) {
             for (body) |inst| if (p.tag(inst) == .ensure_result_used) {
                 const guard = try p.ifStatement(inst);
-                if (try s.breaksWithLoopValue(guard.action)) {
+                if (p.tag(guard.action) == .@"break" and try p.breakTarget(guard.action) == exit) {
                     loop_guard = true;
                     break;
                 }
             };
-        }
+        };
         if (!loop_guard) if (breakGuards(p.tree, stmts)) |guards| {
             // Leading defers are common to every exit. Run them once after
             // saving the selected operand, without unwinding the caller.
