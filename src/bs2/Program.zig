@@ -632,8 +632,11 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
                     }
                 }
             }
-            if (@TypeOf(resolver) != @TypeOf(null) and f.default_body == null)
-                return resolver.capturedField(container, f.ty);
+            if (@TypeOf(resolver) != @TypeOf(null)) {
+                const ty = try resolver.capturedField(container, f.ty);
+                if (f.default_body != null and ty != .record) return error.UnsupportedSignature;
+                return ty;
+            }
             return error.UnsupportedSignature;
         },
         else => {},
@@ -1136,7 +1139,15 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             }
         }
         // Unlike scalar defaults, nested literals have no separate replay read.
-        if (ty == .record and f.default_body != null and f.default_body.?.len > 2) observe_source = true;
+        if (ty == .record) if (f.default_body) |body| {
+            if (body.len > 2) observe_source = true;
+            if (!f.fixed and body.len == 3 and p.tag(body[1]) == .struct_init_empty) {
+                // In `child: B = B{}`, AstGen reads the same capture slot
+                // with distinct closure_get instructions in the two bodies.
+                const slot = generic.captureSlot(p.zir, f.ty.toIndex() orelse return null) orelse return null;
+                if (p.data(body[1]).un_node.operand != body[0].toRef() or generic.captureSlot(p.zir, body[0]) != slot) return null;
+            }
+        };
         if (ty == .optional_record and f.default_body != null) observe_source = true;
         // Inline enums and unions have no declaration of their own to observe on replay.
         if (ty == .tag and ty.tag.name.len == 0) observe_source = true;

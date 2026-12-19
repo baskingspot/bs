@@ -5,6 +5,41 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested array defaults resolve a later sibling on repeated calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\export fn start() usize {
+        \\    const S = struct {
+        \\        const A = struct {
+        \\            c: B =
+    ;
+    const middle =
+        \\{},
+        \\            pub fn d() void { var f: A = .{}; f.e(); }
+        \\            pub fn e(g: A) void { if (g.c.buffer.len != 255) unreachable; }
+        \\        };
+        \\        const C = struct { buffer: [255]u8 = undefined };
+        \\        const B = struct { buffer: [
+    ;
+    const tail =
+        \\]u8 = undefined };
+        \\    };
+        \\    comptime { S.A.d(); S.A.d(); }
+        \\    return 1;
+        \\}
+    ;
+    const valid = head ++ "B" ++ middle ++ "255" ++ tail;
+    try tests.checkSource(&s, valid, "start", 1);
+    var fresh = Session.init(gpa);
+    defer fresh.deinit();
+    for ([_]*Session{ &s, &fresh }) |session| {
+        try testing.expectError(error.ReachedUnreachable, session.begin(head ++ "B" ++ middle ++ "17" ++ tail, "start"));
+    }
+    try tests.checkSource(&s, valid, "start", 1);
+    try testing.expectError(error.UnsupportedDeclaration, s.begin(head ++ "C" ++ middle ++ "255" ++ tail, "start"));
+}
+
 test "saved member functions keep their namespace and explicit argument order" {
     var s = Session.init(gpa);
     defer s.deinit();

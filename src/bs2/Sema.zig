@@ -19408,6 +19408,7 @@ fn localTypeOperand(s: *Sema, ty: Inst.Ref) !Inst.Ref {
     if (scope.factory != null) return ref;
     if (ext.opcode == .this) return scope.owner.toRef();
     if (ext.opcode != .closure_get) return ref;
+    if (scope.parent != null and s.capturedSelf(scope.owner, ext.small)) return scope.owner.toRef();
     const capture = namespace.captures(&p.zir, scope.owner)[ext.small].unwrap();
     if (capture != .instruction) return ref;
     const owner = namespace.ownerIndex(&p.zir, capture.instruction.toRef()) orelse return ref;
@@ -20345,6 +20346,13 @@ fn localRecord(s: *Sema, ty: Inst.Ref) !?*const Program.Record {
 }
 
 fn nestedEnum(s: *Sema, ref: Inst.Ref) !?*const Enum {
+    const child = try s.nestedContainer(ref) orelse return null;
+    if (s.file.program.data(child).extended.opcode != .enum_decl) return null;
+    const enumeration = try s.fileEnum(s.file, child, null);
+    return enumeration;
+}
+
+fn nestedContainer(s: *Sema, ref: Inst.Ref) !?Inst.Index {
     const p = &s.file.program;
     const i = ref.toIndex() orelse return null;
     const owner, const name = switch (p.tag(i)) {
@@ -20357,7 +20365,7 @@ fn nestedEnum(s: *Sema, ref: Inst.Ref) !?*const Enum {
             const slot = Program.generic.captureSlot(p.zir, i) orelse return null;
             const e = s.caller.enclosing orelse return null;
             if (p.data(e.owner).extended.opcode != .enum_decl or !s.capturedSelf(e.owner, slot)) return null;
-            return try s.fileEnum(s.file, e.owner, null);
+            return e.owner;
         },
         else => return null,
     };
@@ -20367,9 +20375,11 @@ fn nestedEnum(s: *Sema, ref: Inst.Ref) !?*const Enum {
     if (first.kind != .@"const" or first.type_body != null) return null;
     const decl = try p.nestedAlias(.checked, decls, first, s.files.abi);
     const child = namespace.container(&p.zir, decl) orelse return null;
-    if (p.data(child).extended.opcode != .enum_decl) return null;
-    const result = try s.fileEnum(s.file, child, null);
-    return result;
+    return switch (p.data(child).extended.opcode) {
+        .enum_decl => child,
+        .struct_decl => if (p.tag(i) == .field_ptr) child else null,
+        else => null,
+    };
 }
 
 fn enumScope(s: *Sema, ty: *const Enum) !CallScope {
@@ -22776,7 +22786,9 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                 initialized += 1;
                 continue;
             }
-            if (body.len == 2 and p.tag(initializer) == .struct_init_empty_result and initializer == body[0]) {
+            if ((body.len == 2 and p.tag(initializer) == .struct_init_empty_result and initializer == body[0]) or
+                (body.len == 3 and p.tag(initializer) == .struct_init_empty and initializer == body[1]))
+            {
                 if (overridden) continue;
                 if (try s.initRecord(ptr, offset + field.offset, field.ty.record, &.{}, null, depth + 1)) borrows_local = true;
                 initialized += 1;
@@ -36066,8 +36078,12 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 return .{ .optional_scalar = .{ .ty = try Program.Payload.fromScalar(child), .bits = bits } };
             }
         }
-        if (try s.nestedEnum(call.data.obj_ptr)) |ty| {
-            scope = try s.enumScope(ty);
+        if (try s.nestedContainer(call.data.obj_ptr)) |child| {
+            scope = switch (p.data(child).extended.opcode) {
+                .enum_decl => try s.enumScope(try s.fileEnum(s.file, child, null)),
+                .struct_decl => try s.localMethodScope(child),
+                else => unreachable,
+            };
             target = .decl(member);
         } else if (s.namespaceOwner(call.data.obj_ptr)) |owner| {
             scope = .{ .local = try s.localOrdinal(owner) };
