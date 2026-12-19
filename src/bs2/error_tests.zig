@@ -1288,6 +1288,36 @@ test "a successful error union can hold a null optional or a record snapshot" {
     , "start", 37);
 }
 
+test "typed vector results snapshot all lanes and translate failures into the local error set" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn make(fail: bool, n: f64) error{ Z, A }!@Vector(5, f64) {
+        \\    if (fail) return error.Z;
+        \\    return .{ 3, -7, 11, 19, n };
+        \\}
+        \\const V = @Vector(5, f64);
+        \\fn forward(fail: bool, n: f64) error{ Z, A }!V {
+        \\    const y: error{ Z, A }!V = make(fail, n);
+        \\    return y;
+        \\}
+        \\export fn start() u8 {
+        \\    var x: anyerror!@Vector(5, f64) = undefined;
+        \\    x = error.Other;
+        \\    if (x != error.Other) return 1;
+        \\    x = forward(false, 37);
+        \\    const v = x catch return 2;
+        \\    x = forward(true, 13);
+        \\    if (x != error.Z) return 3;
+        \\    x = .{ 1, 2, 3, 4, 5 };
+        \\    if (v[0] != 3 or v[1] != -7 or v[2] != 11 or v[3] != 19 or v[4] != 37) return 4;
+        \\    const w = x catch return 5;
+        \\    if (w[4] != 5) return 6;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "typed error union locals keep the full payload and switch by error name" {
     var s = Session.init(gpa);
     defer s.deinit();

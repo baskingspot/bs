@@ -442,17 +442,21 @@ const Variable = struct {
                 } else try slot.codes.code(s.arena, name);
                 return s.add(try s.constant(code, v.ty.integer));
             };
-            if (slot.ty == .error_record or v.enum_type != null) {
-                if (try s.unionSource(rhs, slot.ty)) |call| {
+            if (slot.ty == .error_record or slot.ty == .error_vector or v.enum_type != null) {
+                if (try s.unionSource(rhs, slot)) |call| {
                     try checkStoredPayload(slot.ty, v.enum_type, call);
-                    const set = slot.ty.errors() orelse return error.UnsupportedExpression;
                     try s.checkPropagation(slot.ty, call, s.baseline);
                     if (slot.payload_ptr) |ptr| {
                         if (call.result_ptr == null) return error.UnsupportedExpression;
                         if (ptr != call.result_ptr) try s.copyPresentPayload(ptr, call);
                     }
+                    const set = slot.ty.errors() orelse return if (slot.ty == .error_vector) call.value else error.UnsupportedExpression;
                     return s.translateErrors(call.ty, call.value, call.ty.storage(), .{ .dest = set });
                 }
+            }
+            if (slot.ty == .error_vector) {
+                try s.assignVector(try s.vectorSlots(slot.payload_ptr.?, slot.ty.error_vector.payload), rhs, 0);
+                return s.add(try s.constant(0, v.ty.integer));
             }
             if (slot.ty == .error_record) {
                 if (slot.ty.error_record.wrapper == .optional and rhs == .null_value) return s.packPayload(try s.coerce(.{ .literal = 1 }, byte));
@@ -5407,7 +5411,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     break :blk try components.take(alloc.toRef());
                 };
                 if (aligned == null and store == null) if (try s.unionTarget(try p.typeOperand(ty))) |target| {
-                    if (target.ty != .error_record) return error.TypeMismatch;
+                    if (target.ty != .error_record and target.ty != .error_vector) return error.TypeMismatch;
                     try s.bindErrorLocal(target, .{ .lhs = ref, .rhs = rhs }, &components);
                     continue;
                 };
@@ -5608,7 +5612,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     try s.locals.put(s.arena, ref, .{ .slice_success = .{ .value = value, .set = set } });
                     continue;
                 }
-                if (ty == .error_record or (ty == .error_scalar and (p.addresses.contains(ref) or ty.indirectLayout() != null or ty.errors() == null))) {
+                if (ty == .error_vector or ty == .error_record or (ty == .error_scalar and (p.addresses.contains(ref) or ty.indirectLayout() != null or ty.errors() == null))) {
                     try s.bindErrorLocal(target, .{ .lhs = ref, .rhs = cast.operand }, &components);
                     continue;
                 }
@@ -10836,7 +10840,8 @@ const NamedParams = struct {
         return if (builder.open) null else try builder.finish(params.sema.symbols);
     }
 
-    pub fn resolveResult(params: *NamedParams, ref: Inst.Ref, optional: bool) !Program.Result {
+    pub fn resolveResult(params: *NamedParams, ref: Inst.Ref, wrapper: @FieldType(Program.generic.Signature, "wrapper")) !Program.Result {
+        const optional = wrapper == .optional;
         if (!optional and params.file.program.tag(ref.toIndex().?) == .merge_error_sets)
             return .{ .bare_error = try params.mergedSet(ref) };
         const value = params.signatureType(ref) catch |err| {
@@ -10845,6 +10850,7 @@ const NamedParams = struct {
             return if (optional) .{ .optional_error = set } else .{ .bare_error = set };
         };
         if (value == .slice and !optional) return .fromSlice(value.slice);
+        if (value == .vector and wrapper == .fallible) return Program.Result.errorVector(value.vector, null);
         const int = if (value == .integer) value.integer else blk: {
             if (value != .enum_type) return error.UnsupportedSignature;
             const tag = try value.enum_type.runtimeTag();
@@ -16871,7 +16877,7 @@ fn callbackParams(s: *Sema, proto: *const Program.Signature) !CallbackParams {
         const file = s.files.by_path.get(named.file).?;
         var reached: std.ArrayList(Files.Namespace) = .empty;
         var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null, .call = if (file == s.file) null else &reached };
-        sig.result = try params.resolveResult(named.ref, false);
+        sig.result = try params.resolveResult(named.ref, .plain);
         if (sig.result != .scalar and (sig.result != .bare_error or named.error_set != null)) return error.UnsupportedSignature;
         result.result_enum = params.result;
         if (named.error_set) |ref| {
@@ -18394,7 +18400,7 @@ fn bindComptimeFailure(s: *Sema, ref: Inst.Ref) !bool {
 
 fn bindErrorLocal(s: *Sema, target: UnionTarget, store: Inst.Bin, components: ?*aggregate.Stores) !void {
     const ty = target.ty;
-    if (ty != .error_scalar and ty != .error_record and ty != .error_single and ty != .bare_error) return error.UnsupportedSignature;
+    if (ty != .error_scalar and ty != .error_vector and ty != .error_record and ty != .error_single and ty != .bare_error) return error.UnsupportedSignature;
     const slot = try s.arena.create(ErrorLocal);
     slot.* = .{ .ty = ty };
     // Keep a closed set in declaration order for switches, without
@@ -18413,10 +18419,14 @@ fn bindErrorLocal(s: *Sema, target: UnionTarget, store: Inst.Bin, components: ?*
             try s.initRecordAt(.{ .ty = ty.error_record.payload, .ptr = slot.payload_ptr.? }, i, stores);
             return s.variables.put(s.arena, store.lhs, .{ .ty = .{ .integer = width.integer() }, .error_type = slot, .ref = try s.add(try s.constant(0, width.integer())) });
         };
-    } else if (ty.indirectLayout() != null or s.file.program.addresses.contains(store.lhs)) {
+    } else if (ty.indirectLayout()) |layout| {
+        slot.payload_ptr = try s.stackSpace(layout);
+    } else if (s.file.program.addresses.contains(store.lhs)) {
         slot.payload_ptr = try s.stackSpace(ty.error_scalar.payload.layout());
     }
     try s.variables.put(s.arena, store.lhs, .{ .ty = .{ .integer = width.integer() }, .error_type = slot, .enum_type = target.payload_enum, .ref = null });
+    if (ty == .error_vector) if (components) |stores| if (store.rhs.toIndex()) |i| if (s.file.program.tag(i) == .validate_ptr_array_init)
+        return s.assignAggregate(i, stores);
     try s.assign(store, null);
 }
 
@@ -25748,6 +25758,10 @@ fn assignAggregate(s: *Sema, inst: Inst.Index, stores: *aggregate.Stores) !void 
         .sequence => |seq| if (local.arrayValue() and seq.writer == dest) seq else return error.TypeMismatch,
         else => return error.TypeMismatch,
     } else blk: {
+        if (s.variables.get(dest)) |variable| if (variable.error_type) |slot| if (slot.ty == .error_vector) {
+            s.variables.getPtr(dest).?.ref = try s.add(try s.constant(0, byte));
+            break :blk try s.vectorSlots(slot.payload_ptr.?, slot.ty.error_vector.payload);
+        };
         if (s.elementTarget(dest)) |target| {
             const addr = try s.checkedElement(target, 0, .store);
             if (addr != .vector) return error.UnsupportedBody;
@@ -28290,7 +28304,7 @@ const TryJoin = struct {
         const call = if (error_flow.isCall(p.tag(i)) and !s.locals.contains(ref))
             try s.tryCallResult(i, depth, j.result)
         else
-            try s.forwardLocal(try s.savedUnion(i), i, j.result);
+            try s.forwardLocal(try s.savedUnion(i), i, j.result, s.error_names);
         const ty: Program.Scalar = switch (call.ty) {
             .error_void => .void_value,
             .error_scalar => |u| u.payload,
@@ -28352,7 +28366,7 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, result: ?Program.R
                     if (use != .discard) try s.bindConst(inst.toRef(), payload);
                     return false;
                 }
-                break :blk try s.forwardLocal(try s.savedUnion(decoded.operand), decoded.operand, result.?);
+                break :blk try s.forwardLocal(try s.savedUnion(decoded.operand), decoded.operand, result.?, s.error_names);
             },
             .expression => {
                 if (p.tag(decoded.operand) == .block) {
@@ -28368,7 +28382,7 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, result: ?Program.R
                 // Open optional unions can only pack successes: convertUnion
                 // rejects errors with no stable status across the call.
                 if (local.fallible.ty.errors() == null) break :blk local.fallible;
-                break :blk try s.forwardLocal(local.fallible, decoded.operand, result.?);
+                break :blk try s.forwardLocal(local.fallible, decoded.operand, result.?, s.error_names);
             },
             .call => break :blk try s.tryCallResult(decoded.operand, depth, result.?),
         }
@@ -28434,6 +28448,7 @@ fn bindPayload(s: *Sema, ref: Inst.Ref, call: Emitted) !void {
         return s.bindConst(ref, .{ .tagged_field = .{ .ptr = call.result_ptr.?, .ty = ty, .borrows_local = ty.has_slice and call.borrows_local } });
     }
     if (call.ty == .error_array) return s.bindConst(ref, try call.arrayValue(s));
+    if (call.ty == .error_vector) return s.bindConst(ref, try s.loadVector(try s.vectorSlots(call.result_ptr.?, call.ty.error_vector.payload)));
     if (call.ty == .error_record) {
         if (call.ty.error_record.wrapper != .plain) {
             var inner = call;
@@ -28536,19 +28551,26 @@ fn savedUnion(s: *Sema, i: Inst.Index) !Emitted {
 
 // An assignment can replace the entire union or just supply its payload.
 // Retain the result of a plain call so the payload path never runs it twice.
-fn unionSource(s: *Sema, ref: Inst.Ref, dest: Program.Result) !?Emitted {
+fn unionSource(s: *Sema, ref: Inst.Ref, dest: *ErrorLocal) !?Emitted {
     const i = ref.toIndex() orelse return null;
-    if (s.locals.get(ref)) |local| return if (local == .fallible) local.fallible else null;
+    const set = dest.ty.errors();
+    const codes = if (dest.ty == .error_vector and set == null) &dest.codes else null;
+    if (s.locals.get(ref)) |local| {
+        if (local != .fallible) return null;
+        return if (codes != null) try s.forwardLocal(local.fallible, i, dest.ty, codes) else local.fallible;
+    }
     if (s.unionVariable(i)) |variable| if (variable.error_type) |slot| {
         if (slot.ty.fallible()) {
             const saved = try s.savedUnion(i);
-            return saved;
+            return if (codes != null) try s.forwardLocal(saved, i, dest.ty, codes) else saved;
         }
     };
     if (!error_flow.isCall(s.file.program.tag(i))) return null;
-    const result = try s.callResult(i, 0, .{ .dest = dest.errors() });
+    const result = try s.callResult(i, 0, .{ .dest = set, .names = codes });
     if (result == .emitted and result.emitted.ty.fallible()) return result.emitted;
     try s.bindConst(ref, switch (result) {
+        .inline_vector => |v| v,
+        .vector => |v| try s.constantVector(v),
         .enum_value => |e| .{ .enum_value = e },
         .optional_enum => |e| .{ .optional_enum = e },
         .emitted => |call| if (call.ty == .record) .{ .record = call.recordValue() } else return error.TypeMismatch,
@@ -31576,6 +31598,7 @@ fn unionTarget(s: *Sema, ref: Inst.Ref) !?UnionTarget {
     };
     if (payload != .type_value) return error.TypeMismatch;
     const ty = payload.type_value;
+    if (ty == .vector) return .{ .ty = try Program.Result.errorVector(ty.vector, errors) };
     if (ty == .pointer and ty.pointer.size == .slice) return .{ .ty = .{ .error_slice = .{ .payload = Program.Result.fromSlice(ty.pointer).slice, .errors = errors } } };
     return .{ .ty = try Program.Result.errorScalar(try ty.scalar(), errors) };
 }
@@ -31636,7 +31659,7 @@ fn decodeErrorWord(s: *Sema, ty: Program.Result, word: ir.Ref) !Local {
     return .{ .captured_error = .{ .names = codes, .ref = mapped } };
 }
 
-fn forwardLocal(s: *Sema, call: Emitted, source: Inst.Index, result: Program.Result) !Emitted {
+fn forwardLocal(s: *Sema, call: Emitted, source: Inst.Index, result: Program.Result, names_out: ?*ErrorNames) !Emitted {
     var out = call;
     if (call.ty.errors() == null) {
         // Only outside loops have all reaching stores assigned their private
@@ -31646,12 +31669,12 @@ fn forwardLocal(s: *Sema, call: Emitted, source: Inst.Index, result: Program.Res
         if (result.errors() != null) return error.TypeMismatch;
         const status = try s.errorStatus(call);
         for (variable.error_type.?.codes.names.keys(), 1..) |name, src| {
-            const dst = try s.returnStatus(name, result);
+            const dst = if (names_out) |codes| try codes.code(s.evaluation.scratch, name) else try s.returnStatus(name, result);
             if (src != dst) out.value = try s.replaceStatus(status, out.value, src, dst);
         }
         return out;
     }
-    const names_out = s.error_names orelse return call;
+    if (names_out == null) return call;
     out.value = try s.translateErrors(call.ty, call.value, call.ty.storage(), .{ .names = names_out });
     return out;
 }
@@ -31801,6 +31824,7 @@ fn returnErrorValue(s: *Sema, i: Inst.Index, result: Program.Result, node: Ast.N
             break :blk Local{ .fallible = try s.savedUnion(i) };
         },
         .decl_literal, .as_node => blk: {
+            if (s.variables.contains(ref)) break :blk Local{ .fallible = try s.savedUnion(i) };
             const dest = if (tag == .decl_literal)
                 p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data.lhs
             else
@@ -31834,7 +31858,7 @@ fn returnErrorValue(s: *Sema, i: Inst.Index, result: Program.Result, node: Ast.N
         const call = value.fallible;
         try checkStoredPayload(result, s.return_enum, call);
         try s.checkPropagation(result, call, node);
-        try s.returnFallibleCall(try s.forwardLocal(call, i, result), result);
+        try s.returnFallibleCall(try s.forwardLocal(call, i, result, s.error_names), result);
         return true;
     }
     if (value == .error_literal) {
@@ -31922,6 +31946,8 @@ fn checkStoredPayload(result: Program.Result, enumeration: ?*const Enum, call: E
     if (result == .error_record) {
         if (result.error_record.wrapper != call.ty.error_record.wrapper or !result.error_record.payload.sameType(call.ty.error_record.payload)) return error.TypeMismatch;
         if (call.recordValue().borrows_local) return error.UnsupportedBody;
+    } else if (result == .error_vector) {
+        if (!std.meta.eql(result.error_vector.payload, call.ty.error_vector.payload)) return error.TypeMismatch;
     } else if (result == .error_scalar) {
         if (!std.meta.eql(result.error_scalar.payload, call.ty.error_scalar.payload)) return error.TypeMismatch;
         if (call.result_ptr != null and result.indirectLayout() == null) return error.UnsupportedExpression;
@@ -32268,16 +32294,21 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                     .dest = result.errors(),
                     .record = result.recordPayload(),
                 });
-                if (returned == .literal or returned == .enum_value) {
-                    try s.bindConst(ref, if (returned == .literal) numberLocal(returned.literal) else .{ .enum_value = returned.enum_value });
+                if (returned != .emitted) {
+                    try s.bindConst(ref, switch (returned) {
+                        .literal => |n| numberLocal(n),
+                        .enum_value => |e| .{ .enum_value = e },
+                        .inline_vector => |v| v,
+                        .vector => |v| try s.constantVector(v),
+                        else => return error.TypeMismatch,
+                    });
                     return s.returnExpr(ref, result, node, depth + 1);
                 }
-                if (returned != .emitted) return error.TypeMismatch;
                 const call = returned.emitted;
                 if (call.ty == .bare_status or call.ty == .bare_error) return s.returnBareCall(call, result, node);
                 if (call.ty.fallible()) {
                     if (std.meta.activeTag(result) != std.meta.activeTag(call.ty)) return error.TypeMismatch;
-                    if (result == .error_record or result == .error_scalar) {
+                    if (result == .error_record or result == .error_vector or result == .error_scalar) {
                         try checkStoredPayload(result, s.return_enum, call);
                     } else if (result == .error_array) {
                         if (!result.error_array.payload.same(call.ty.error_array.payload)) return error.TypeMismatch;
@@ -32524,6 +32555,10 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         }
         _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = s.return_ptr.?, .offset = 0, .value = seq.len } } });
         return s.endReturn(seq.ptr);
+    }
+    if (result == .error_vector) {
+        try s.assignVector(try s.vectorSlots(s.return_ptr.?, result.error_vector.payload), ref, depth + 1);
+        return s.endAggregateReturn(result);
     }
     if (result == .error_wide) {
         const value = try s.wideValue(ref, depth + 1, result.error_wide.payload);
@@ -34003,6 +34038,7 @@ fn inferredCall(s: *Sema, arg: Inst.Ref, depth: u32, codes: *ErrorNames) !?Local
         .error_scalar => |*r| r.errors = set,
         .error_slice => |*r| r.errors = set,
         .error_record => |*r| r.errors = set,
+        .error_vector => |*r| r.errors = set,
         .error_single => |*r| r.errors = set,
         else => return error.UnsupportedSignature,
     }
@@ -35549,7 +35585,7 @@ fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) any
     if (context.names != null and call.ty.fallible()) return .{ .fallible = call };
     if (call.ty == .optional_union or (call.ty == .error_array and call.ty.error_array.optional)) return .{ .optional_union = call };
     if (call.ty == .bare_error or call.ty == .optional_error) return s.decodeErrorWord(call.ty, call.value);
-    if (call.ty == .error_single) return .{ .fallible = call };
+    if (call.ty == .error_single or call.ty == .error_vector) return .{ .fallible = call };
     if ((call.ty == .error_scalar or call.ty == .error_void or call.ty == .error_never) and call.result_ptr == null) return .{ .fallible = call };
     if (call.ty == .wide or call.ty == .extended) return s.wideResult(call);
     if (call.ty == .array) return call.arrayValue(s);
@@ -39359,6 +39395,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         if (expansion.?.inferred_error_set) switch (sig.result) {
             .error_scalar => |*r| r.errors = call_context.dest,
             .error_wide => |*r| r.errors = call_context.dest,
+            .error_vector => |*r| r.errors = call_context.dest,
             .error_single => |*r| r.errors = call_context.dest,
             .error_optional_single => |*r| r.errors = call_context.dest,
             .error_slice => |*r| r.errors = call_context.dest,

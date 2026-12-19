@@ -408,6 +408,15 @@ fn checkedResult(zir: Zir, body: []const Inst.Index, ref: Inst.Ref, set: Inst.Re
     const ty = zir.instructions.get(@backingInt(payload));
     switch (ty.tag) {
         .int_type, .decl_val, .import => if (body.len != 1) return error.UnsupportedSignature,
+        .vector_type => {
+            const bin = zir.extraData(Inst.Bin, ty.data.pl_node.payload_index).data;
+            var prefix = body[0 .. body.len - 1];
+            for ([_]Inst.Ref{ bin.rhs, bin.lhs }) |operand| if (operand.toIndex()) |i| {
+                if (prefix.len == 0 or prefix[prefix.len - 1] != i) return error.UnsupportedSignature;
+                prefix = prefix[0 .. prefix.len - 1];
+            };
+            if (prefix.len != 0) return error.UnsupportedSignature;
+        },
         .extended => if (body.len != 1 or (ty.data.extended.opcode != .this and ty.data.extended.opcode != .tuple_decl)) return error.UnsupportedSignature,
         .array_type => return .{ .error_set = set, .payload = ref, .array_body = body, .optional = false },
         .ptr_type => if (body.len != 1) {

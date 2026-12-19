@@ -3010,6 +3010,7 @@ pub const Result = union(enum) {
     // Expanded directly into the failure arm of an open error union.
     bare_status,
     error_wide: struct { payload: Int, errors: ?ErrorSet },
+    error_vector: struct { payload: Vector, errors: ?ErrorSet },
     error_slice: struct { payload: Slice, errors: ?ErrorSet, optional: bool = false },
     error_record: struct { payload: *const Record, errors: ?ErrorSet, wrapper: enum { plain, optional, optional_union } = .plain },
     error_array: struct { payload: ArrayPayload, errors: ?ErrorSet, optional: bool },
@@ -3138,7 +3139,7 @@ pub const Result = union(enum) {
 
     pub fn hasErrorPayload(r: Result) bool {
         if (r == .error_array) return !r.error_array.optional;
-        return r == .error_scalar or r == .error_wide or r == .error_single or r == .error_optional_single or r == .error_slice or r == .error_record or r == .error_tagged;
+        return r == .error_scalar or r == .error_wide or r == .error_vector or r == .error_single or r == .error_optional_single or r == .error_slice or r == .error_record or r == .error_tagged;
     }
 
     pub fn emptyErrors(r: Result) bool {
@@ -3163,6 +3164,8 @@ pub const Result = union(enum) {
         return switch (r) {
             .array => |a| .{ .elem = .{ .scalar = a.elem }, .len = a.len },
             .error_array => |a| a.payload,
+            // Private vector snapshots contain logical lanes, not ABI padding.
+            .error_vector => |v| .{ .elem = .{ .scalar = v.payload.storageLane() catch unreachable }, .len = v.payload.len },
             else => null,
         };
     }
@@ -3171,6 +3174,7 @@ pub const Result = union(enum) {
         return switch (r) {
             .error_scalar, .optional_union => |ty| ty.errors,
             .error_wide => |ty| ty.errors,
+            .error_vector => |ty| ty.errors,
             .error_single => |ty| ty.errors,
             .error_optional_single => |ty| ty.errors,
             .error_slice => |ty| ty.errors,
@@ -3188,6 +3192,7 @@ pub const Result = union(enum) {
         if (a == .wide) return a.wide == b.wide;
         if (a == .extended) return a.extended == b.extended;
         if (a == .error_wide and a.error_wide.payload != b.error_wide.payload) return false;
+        if (a == .error_vector and !std.meta.eql(a.error_vector.payload, b.error_vector.payload)) return false;
         if (a == .array) return std.meta.eql(a.array, b.array);
         if (a == .error_array and (a.error_array.optional != b.error_array.optional or !a.error_array.payload.same(b.error_array.payload))) return false;
         if (a == .error_record and a.error_record.wrapper != b.error_record.wrapper) return false;
@@ -3230,13 +3235,18 @@ pub const Result = union(enum) {
             .error_single => .{ .size = 8, .alignment = 8 },
             .error_optional_single => |ty| ty.payload.layout(),
             .array => |a| a.layout(),
-            .error_array => |a| a.payload.layout(),
+            .error_array, .error_vector => r.arrayPayload().?.layout(),
             .slice, .optional_slice => |ty| if (ty.passing.isMany()) null else .{ .size = 8, .alignment = 8 }, // length
             .error_slice => |ty| .{ .size = if (ty.payload.passing.isMany()) 8 else 16, .alignment = 8 },
             .error_tagged => |ty| ty.payload.layout,
             .error_scalar => |ty| if (ty.payload.wideOptional()) .{ .size = 16, .alignment = 8 } else if (ty.payload.storage() == .qword) ty.payload.layout() else null,
             else => null,
         };
+    }
+
+    pub fn errorVector(payload: Vector, set: ?ErrorSet) !Result {
+        _ = try payload.storageLane();
+        return .{ .error_vector = .{ .payload = payload, .errors = set } };
     }
 
     pub fn errorScalar(payload: Scalar, set: ?ErrorSet) !Result {
@@ -3246,7 +3256,7 @@ pub const Result = union(enum) {
 
     pub fn storage(r: Result) ir.Width {
         return switch (r) {
-            .never, .plain_void, .bare_status, .error_void, .error_never, .error_wide, .error_single, .error_optional_single, .error_slice, .error_tagged => .byte,
+            .never, .plain_void, .bare_status, .error_void, .error_never, .error_wide, .error_vector, .error_single, .error_optional_single, .error_slice, .error_tagged => .byte,
             .error_record => |rty| if (rty.wrapper == .plain) .byte else .qword,
             .error_array => |a| if (a.optional) .qword else .byte,
             .scalar => |ty| ty.storage(),
@@ -4113,8 +4123,10 @@ pub fn genericSignature(p: *const Program, decl: Decl, buf: []generic.Parameter,
     const body = info.ret_ty_body;
     if (body.len >= 2) {
         const last = body[body.len - 2];
-        if (p.tag(last) == .vector_type or (p.tag(last) == .extended and p.data(last).extended.opcode == .reify_tuple))
-            return try generic.decodeAt(p.zir, func, buf, site);
+        if ((!info.inferred_error_set and p.tag(last) == .vector_type) or (p.tag(last) == .extended and p.data(last).extended.opcode == .reify_tuple)) {
+            const signature = try generic.decodeAt(p.zir, func, buf, site);
+            return signature;
+        }
     }
     // A result peer query depends on parameters even when all their
     // types are fixed. Resolve it after placing the parameters too.
@@ -5915,7 +5927,7 @@ pub const Signature = struct {
                     sig.result = ty;
                     return;
                 }
-            } else if (try p.namedResult(spec.result.ref, spec.wrapper == .optional, resolver, context)) |ty| {
+            } else if (try p.namedResult(spec.result.ref, spec.wrapper, resolver, context)) |ty| {
                 sig.result = ty;
                 return;
             }
@@ -6172,6 +6184,7 @@ pub const Signature = struct {
             .error_single => |*r| r.errors = dest,
             .error_record => |*r| r.errors = dest,
             .error_array => |*r| r.errors = dest,
+            .error_vector => |*r| r.errors = dest,
             .error_tagged => |*r| r.errors = dest,
             .error_void => adjusted.error_void = dest,
             .bare_error => adjusted.bare_error = dest,
@@ -6497,9 +6510,10 @@ fn namedSignatureType(p: *const Program, i: Inst.Index) bool {
 
 fn namedErrorResult(p: *const Program, ref: Inst.Ref, set: ?ErrorSet, resolver: anytype, context: ?Context) !?Result {
     if (try p.taggedResult(ref, resolver)) |tagged| return .{ .error_tagged = .{ .payload = tagged, .errors = set } };
-    const payload = try p.namedResult(ref, false, resolver, context) orelse return null;
+    const payload = try p.namedResult(ref, .fallible, resolver, context) orelse return null;
     return switch (payload) {
         .record => |record| .{ .error_record = .{ .payload = record, .errors = set } },
+        .error_vector => |v| .{ .error_vector = .{ .payload = v.payload, .errors = set } },
         .scalar => |scalar| try Result.errorScalar(scalar, set),
         .wide => |int| if (int.isWordPair()) .{ .error_wide = .{ .payload = int, .errors = set } } else error.UnsupportedSignature,
         else => error.UnsupportedSignature,
@@ -6539,10 +6553,11 @@ fn factoryPointerResult(p: *const Program, decl: Decl, expr: []const Inst.Index,
     return .{ .single = slot };
 }
 
-fn namedResult(p: *const Program, ref: Inst.Ref, optional: bool, resolver: anytype, context: ?Context) !?Result {
+fn namedResult(p: *const Program, ref: Inst.Ref, wrapper: @FieldType(generic.Signature, "wrapper"), resolver: anytype, context: ?Context) !?Result {
+    const optional = wrapper == .optional;
     const i = ref.toIndex() orelse return null;
     if (@TypeOf(resolver) != @TypeOf(null) and generic.captureSlot(p.zir, i) != null) {
-        const captured = try resolver.resolveResult(ref, optional);
+        const captured = try resolver.resolveResult(ref, wrapper);
         return captured;
     }
     if (!p.namedSignatureType(i)) return null;
@@ -6553,7 +6568,7 @@ fn namedResult(p: *const Program, ref: Inst.Ref, optional: bool, resolver: anyty
     }
     if (try p.resultRecord(ref, resolver, context)) |r| return if (optional) .{ .optional_record = r } else .{ .record = r };
     if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
-    const resolved = try resolver.resolveResult(ref, optional);
+    const resolved = try resolver.resolveResult(ref, wrapper);
     return resolved;
 }
 
@@ -6650,7 +6665,7 @@ fn optionalResult(p: *const Program, i: Inst.Index, resolver: anytype, context: 
     if (try p.optionalError(i, resolver)) |ty| return ty;
     if (try p.decodeOptionalPointer(i.toRef(), resolver, null, &.{})) |ty| return ty;
     const child = p.data(i).un_node.operand;
-    if (try p.namedResult(child, true, resolver, context)) |ty| return ty;
+    if (try p.namedResult(child, .optional, resolver, context)) |ty| return ty;
     return .{ .scalar = .{ .optional = (try p.optionalPayload(i.toRef())).? } };
 }
 
@@ -6765,7 +6780,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             if (p.tag(last) == .error_set_decl) return .{ .bare_error = try ErrorSet.literal(p, last) };
             if (@TypeOf(resolver) != @TypeOf(null) and p.tag(last) == .merge_error_sets) {
                 const ref = try generic.Callback.checkType(p.zir, body[0 .. body.len - 1], last.toRef(), &.{});
-                return resolver.resolveResult(ref, false);
+                return resolver.resolveResult(ref, .plain);
             }
             if (p.tag(last) == .ptr_type) if (try pointer.decode(&p.zir, last.toRef())) |ptr| {
                 const named = body.len == 3 and p.tag(body[0]) == .decl_val and ptr.elem == body[0].toRef();
@@ -6786,7 +6801,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                 return resolver.queryResult(decl, last, &.{}, &.{});
             // A known-tag result stays in the expansion. It has no ABI word.
             if (@TypeOf(resolver) != @TypeOf(null) and body.len == 2 and p.tag(last) == .decl_val and try resolver.unionResult(last.toRef())) return .plain_void;
-            if (try p.namedResult(last.toRef(), false, resolver, context)) |ty| return ty;
+            if (try p.namedResult(last.toRef(), .plain, resolver, context)) |ty| return ty;
         }
     }
     const plain = if (info.inferred_error_set) null else try p.privateScalar(result_ref);
@@ -6819,6 +6834,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         }
         if (ty.payload == .void_type) break :blk .{ .error_void = set };
         if (ty.payload == .noreturn_type) break :blk .{ .error_never = set };
+        if (ty.payload.toIndex()) |i| if (p.tag(i) == .vector_type) break :blk try Result.errorVector(try p.literalVector(i), set);
         if (p.typeValue(ty.payload).wordPair()) |int| break :blk .{ .error_wide = .{ .payload = int, .errors = set } };
         if (ty.payload.toIndex()) |i| if (p.tag(i) == .extended and p.data(i).extended.opcode == .tuple_decl) {
             break :blk .{ .error_record = .{ .payload = try p.tupleLayout(i, null, decl.src_node), .errors = set } };
