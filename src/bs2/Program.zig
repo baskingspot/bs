@@ -3452,7 +3452,7 @@ pub const TypeValue = union(enum) {
     // Interpreter words preserve the union tag and identity, including
     // distinct C types with identical storage. Never encode file-local refs.
     pub fn identity(ty: TypeValue) !u64 {
-        if (ty.singleton() == null and !ty.is(.comptime_int_type) and !ty.is(.comptime_float_type) and !ty.is(.type_type) and !ty.is(.void_type) and !ty.extendedFloat()) _ = try ty.scalar();
+        if (ty.singleton() == null and !ty.is(.comptime_int_type) and !ty.is(.comptime_float_type) and !ty.is(.enum_literal_type) and !ty.is(.type_type) and !ty.is(.void_type) and !ty.extendedFloat()) _ = try ty.scalar();
         return switch (ty) {
             .ref => |ref| @backingInt(ref),
             .small => |int| @as(u64, 1 << 32) | @as(u18, @bitCast(@backingInt(int))),

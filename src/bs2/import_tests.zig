@@ -67,6 +67,35 @@ test "local arrays follow imported record aliases across stride edits" {
     try testing.expectEqual(1, s.committed.?.reused);
 }
 
+test "ZON enum literals keep their names through generic calls and edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\fn equal(a: anytype, b: anytype) u8 { return compare(@TypeOf(a, b), a, b); }
+        \\fn compare(comptime T: type, a: T, b: T) u8 { return @intFromBool(a == b); }
+        \\export fn main() u8 { return equal(.foo, @as(@TypeOf(.foo), @import("tag.zon"))); }
+    };
+    const tag: Session.Source = .{ .path = "tag.zon", .bytes = ".foo" };
+    try helpers.checkFiles(&s, &.{ root, tag }, "main", 1);
+    try helpers.checkFiles(&s, &.{ root, .{ .path = "tag.zon", .bytes = ".bar" } }, "main", 0);
+    try helpers.checkFiles(&s, &.{ root, tag }, "main", 1);
+}
+
+test "ZON comptime fields compare converted values against the current defaults" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\export fn main() u8 {
+        \\    const V = struct { comptime x: f32 = 1.5, comptime y: f32 = 2.0 };
+        \\    const v: V = @import("v.zon");
+        \\    return @intFromBool(v.x != v.y);
+        \\}
+    };
+    try helpers.checkFiles(&s, &.{ root, .{ .path = "v.zon", .bytes = ".{ .x = 1.5, .y = 2 }" } }, "main", 1);
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&.{ root, .{ .path = "v.zon", .bytes = ".{ .y = 3 }" } }, "main"));
+    try helpers.checkFiles(&s, &.{ root, .{ .path = "v.zon", .bytes = ".{}" } }, "main", 1);
+}
+
 test "ZON floating fields and lanes round integers beyond the literal carrier" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -81,6 +110,13 @@ test "ZON floating fields and lanes round integers beyond the literal carrier" {
     };
     const nums: Session.Source = .{ .path = "nums.zon", .bytes = ".{ -0x1_00000000_00000001_00000000_00000000_00000001, 36893488147419103231 }" };
     try helpers.checkFiles(&s, &.{ root, nums }, "main", 42);
+
+    // Unlike ZON, an implicit Zig conversion must be exact.
+    const source = "export fn main() u8 { const t: struct { f64, f32 } = .{ 1, 36893488147419103231 }; return @intFromFloat(t[0]); }";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&.{.{ .path = "root.zig", .bytes = source }}, "main"));
+    const span = s.diagnostic.?.span;
+    try testing.expectEqualStrings("36893488147419103231", source[span.start..span.end]);
+    try testing.expectEqualStrings("type 'f32' cannot represent integer value '36893488147419103231'", s.diagnostic.?.reason.lowering);
 }
 
 test "ZON boolean vectors preserve shape and lanes across generic calls" {

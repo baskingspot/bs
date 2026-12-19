@@ -7863,8 +7863,12 @@ fn zonValue(s: *Sema, i: Inst.Index, ty: Inst.Ref) !?Local {
     if (root == .enum_literal) {
         const value: Local = .{ .enum_literal = root.enum_literal.get(z) };
         if (ty == .none or ty == .enum_literal_type) return value;
-        const tag = try s.enumValue(i, try s.enumTarget(ty) orelse return error.TypeMismatch, value);
-        return tag;
+        if (try s.enumTarget(ty)) |e| {
+            const tag = try s.enumValue(i, e, value);
+            return tag;
+        }
+        if (try s.findLocal(try p.typeOperand(ty))) |local| if (local == .type_value and local.type_value.is(.enum_literal_type)) return value;
+        return error.TypeMismatch;
     }
     if (ty == .none) {
         const inferred = try s.zonInferred(z, root, 0);
@@ -8068,8 +8072,14 @@ fn zonRecord(s: *Sema, z: *const Zoir, node: Zoir.Node, ptr: ir.Ref, offset: u32
     const fields = try s.zonFields(z, node);
     for (0..fields.len) |n| {
         const field = try record.initField(fields, n);
-        if (field.fixed) return error.UnsupportedBody;
         const child = node.struct_literal.vals.at(@intCast(n)).get(z);
+        if (field.fixed) {
+            if (field.ty != .scalar) return error.UnsupportedBody;
+            const ty = field.ty.scalar;
+            const input = if (ty == .float) try zonFloatLeaf(child) else try zonConvert(ty, try zonLeaf(child));
+            if (!std.meta.eql(try s.fixedScalar(record, field), try s.coerceScalar(input, ty))) return error.TypeMismatch;
+            continue;
+        }
         const pos = offset + field.offset;
         switch (field.ty) {
             .scalar => |ty| try s.storeZonScalar(ptr, pos, ty, child),
@@ -10139,8 +10149,12 @@ const NamedParams = struct {
 
     fn comptimeRecord(params: *NamedParams, index: usize, obj: RecordValue) !Program.Argument {
         if (obj.writer != null or obj.frozen == null) return error.RuntimeArgument;
+        return params.inlineLocal(index, .{ .record = obj });
+    }
+
+    fn inlineLocal(params: *NamedParams, index: usize, value: Local) !Program.Argument {
         const local = try params.sema.arena.create(Local);
-        local.* = .{ .record = obj };
+        local.* = value;
         params.inline_locals[index] = local;
         return .inline_local;
     }
@@ -15128,7 +15142,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (cast.operand.toIndex()) |op| if (try aggregate.referenceOperands(&p.zir, op)) |items| {
                 if (try types.singlePointer(cast.dest_type, depth)) |one| if (try s.tupleType(one.child)) |fields| {
                     if (one.writable or one.is_volatile or one.alignment != null) return error.TypeMismatch;
-                    return .{ .tuple_ref = try s.initFields(fields, null, .{ .positional = items }, depth + 1) };
+                    return .{ .tuple_ref = try s.initFields(fields, null, .{ .positional = .{ .owner = op, .items = items } }, depth + 1) };
                 };
             };
             // Resolve the destination as storage before asking for a scalar array type.
@@ -21197,7 +21211,7 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
             const query: LayoutQuery = .{ .sema = s, .file = s.file };
             const operands = try s.arena.alloc(Inst.Ref, ptrs.len);
             for (ptrs, operands) |ptr, *operand| operand.* = try stores.take(ptr.toRef());
-            if (try s.tupleType(ty)) |fields| return try s.typedTuple(fields, .{ .positional = operands }, null, 0);
+            if (try s.tupleType(ty)) |fields| return try s.typedTuple(fields, .{ .positional = .{ .owner = i, .items = operands } }, null, 0);
             if (try s.literalVector(ty)) |v| return try s.vectorLiteral(v, operands, 0);
             if (try LiteralView.shape(s, type_ref)) |dims| return try LiteralView.init(s, dims, operands, stores, 0);
             const array = try query.arrayValue(ty, operands);
@@ -21226,7 +21240,7 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
 
 fn emptyAggregate(s: *Sema, ty: Inst.Ref, declared: ?Inst.Ref, depth: u32) !Local {
     const p = &s.file.program;
-    if (try s.tupleType(ty)) |fields| return s.typedTuple(fields, .{ .positional = &.{} }, declared, depth);
+    if (try s.tupleType(ty)) |fields| return s.typedTuple(fields, .{ .named = &.{} }, declared, depth);
     const ref = try s.localTypeOperand(ty);
     if (isPacked(p, ref)) return s.structLiteral(.{ .ty = ref, .fields = &.{} }, declared, null, depth);
     if (try s.literalVector(ref)) |v| {
@@ -21435,7 +21449,7 @@ fn arrayLiteral(s: *Sema, i: Inst.Index, depth: u32, declared: ?Inst.Ref, refere
             }
         };
     }
-    if (try s.tupleType(literal.ty)) |fields| return s.typedTuple(fields, .{ .positional = literal.operands }, declared, depth);
+    if (try s.tupleType(literal.ty)) |fields| return s.typedTuple(fields, .{ .positional = .{ .owner = i, .items = literal.operands } }, declared, depth);
     if (try s.literalVector(literal.ty)) |v| {
         const value = try s.vectorLiteral(v, literal.operands, depth);
         const dest = declared orelse return value;
@@ -34766,6 +34780,11 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             if (local != .optional_literal) return error.TypeMismatch;
             continue;
         }
+        if (index == 0 and local == .enum_literal) {
+            for (args[1..]) |other| if (try s.queryOperand(other) != .enum_literal) return error.TypeMismatch;
+            try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
+            return .{ .type_value = .{ .ref = .enum_literal_type } };
+        }
         if (index == 0) enum_peer = enumOfValue(local);
         if (enum_peer) |ty| {
             if (enumOfValue(local) != ty) return error.TypeMismatch;
@@ -35903,7 +35922,29 @@ fn tupleDefault(s: *Sema, field: TupleField) !Local {
     return .typed(scalar, try s.add(.{ .width = scalar.storage(), .kind = .{ .constant = @intCast(fixed.bits) } }));
 }
 
-const TupleInit = union(enum) { positional: []const Inst.Ref, named: []const aggregate.InitField };
+const TupleInit = union(enum) {
+    positional: struct { owner: Inst.Index, items: []const Inst.Ref },
+    named: []const aggregate.InitField,
+};
+
+// Integer literals carry no source node. Locate the failed conversion by
+// its position in the initializer, even when several slots share a ref.
+fn tupleFloatFailure(s: *Sema, literal: @FieldType(TupleInit, "positional"), n: usize, ty: Program.TypeValue) !void {
+    if (ty != .ref) return;
+    const width = Program.floatWidth(ty.ref) orelse return;
+    const p = &s.file.program;
+    const number = p.integerLiteral(s.arena, literal.items[n]) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return,
+    };
+    if (number != .small) return;
+    const node = expression_site.instruction(p.zir, s.baseline, literal.owner.toRef()) orelse return;
+    var buf: [2]Ast.Node.Index = undefined;
+    const array = p.tree.fullArrayInit(&buf, node) orelse return;
+    if (array.ast.elements.len != literal.items.len) return;
+    const message = try s.arena.print("type 'f{d}' cannot represent integer value '{d}'", .{ @backingInt(width), number.small });
+    s.report(s.file, p.tree.nodeToSpan(array.ast.elements[n]), .{ .lowering = message });
+}
 
 fn initFields(s: *Sema, fields: []const TupleField, anon: ?Program.Anonymous, literal: TupleInit, depth: u32) ![]const Local {
     const values = try s.arena.alloc(Local, fields.len);
@@ -35911,14 +35952,18 @@ fn initFields(s: *Sema, fields: []const TupleField, anon: ?Program.Anonymous, li
     @memset(seen, false);
     // Evaluate in source order, including when the names permute the slots.
     switch (literal) {
-        inline else => |items, kind| {
+        inline else => |input, kind| {
+            const items = if (kind == .positional) input.items else input;
             if (items.len > fields.len) return error.ArrayLengthMismatch;
             for (items, 0..) |item, n| {
                 const i = if (kind == .positional) n else if (anon) |a| try a.index(item.name) else try aggregate.Tuple.memberIndex(fields.len, item.name);
                 if (seen[i]) return error.TypeMismatch;
                 seen[i] = true;
                 const operand = if (kind == .named) item.operand else item;
-                values[i] = try s.tupleOperand(fields[i].ty, operand, depth);
+                values[i] = s.tupleOperand(fields[i].ty, operand, depth) catch |err| {
+                    if (kind == .positional and err == error.TypeMismatch) try s.tupleFloatFailure(input, n, fields[i].ty);
+                    return err;
+                };
                 try s.checkTupleField(fields[i], values[i]);
             }
         },
@@ -36369,6 +36414,7 @@ fn inferArgument(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, depth: u32) anyerro
     const p = &s.file.program;
     if (arg.toIndex()) |i| literal: {
         const array: aggregate.ArrayInit = switch (p.tag(i)) {
+            .decl_literal => if (call) |c| return s.enumArgument(c, arg, depth, null) else break :literal,
             .struct_init => {
                 if (call) |c| if (try s.argumentFields(c, arg)) |fields| return s.anonymousFields(i, fields, depth);
                 break :literal;
@@ -38562,14 +38608,15 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             } else if (try s.reflectionArgument(decl.file, param, arg, depth + 1)) |info| blk: {
                 named.inline_locals[index] = info;
                 break :blk .inline_local;
+            } else if (!param.optional and param.ty == .parameter and instance[param.ty.parameter] == .type_arg and instance[param.ty.parameter].type_arg.is(.enum_literal_type)) blk: {
+                const value = try s.inferArgument(i, arg, depth + 1);
+                if (value != .enum_literal) return error.TypeMismatch;
+                break :blk try named.inlineLocal(index, value);
             } else if (param.is_comptime and !param.optional and param.ty == .parameter and instance[param.ty.parameter] == .inline_enum) blk: {
                 const e = instance[param.ty.parameter].inline_enum;
                 const value = try s.enumValue(i, e, try s.enumArgument(i, arg, depth + 1, e));
                 if (s.knownEnumTag(value) == null) return error.RuntimeArgument;
-                const local = try s.arena.create(Local);
-                local.* = value;
-                named.inline_locals[index] = local;
-                break :blk .inline_local;
+                break :blk try named.inlineLocal(index, value);
             } else if (Program.Signature.namedComptime(callee, param)) blk: {
                 const resolved = try named.namedComptimeType(param.ty.ref);
                 if (resolved == .source_location) {
@@ -38713,6 +38760,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 const direct = if (!param.is_comptime and op.value == null) try s.inferredCall(arg, depth + 1, &captured) else null;
                 const value = if (op.value) |v| v.* else direct orelse try s.inferArgument(i, arg, depth + 1);
                 if (param.ty == .type_of and value != .tuple) return error.TypeMismatch;
+                if (value == .enum_literal) break :blk try named.inlineLocal(index, value);
                 if (value == .source_location) break :blk .{ .source_location = value.source_location };
                 if (value == .float_literal) break :blk .{ .float_literal = @bitCast(value.float_literal) };
                 if (!param.is_comptime) if (value.extendedType()) |ty| {
@@ -43882,6 +43930,7 @@ fn typeId(local: Local) !std.lang.TypeId {
     if (ty.is(.type_type)) return .type;
     if (ty.is(.void_type)) return .void;
     if (ty.is(.null_type)) return .null;
+    if (ty.is(.enum_literal_type)) return .enum_literal;
     if (ty.is(.undefined_type)) return .undefined;
     if (ty.is(.noreturn_type)) return .noreturn;
     if (ty.is(.comptime_int_type)) return .comptime_int;
