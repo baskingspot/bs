@@ -6343,7 +6343,10 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                             try s.bindComptimeType(ref, ty);
                             continue;
                         }
-                        if (value == .type_info) {
+                        if (value == .anonymous) for (value.anonymous.values) |field| {
+                            if (field != .literal_view or !field.literal_view.pointer) return unsupported;
+                        };
+                        if (value == .type_info or value == .anonymous) {
                             try s.locals.put(s.arena, ref, value);
                             continue;
                         }
@@ -11103,6 +11106,25 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
                 if (value != .sequence) return error.TypeMismatch;
                 _ = try s.knownStorage(value.sequence);
                 return value;
+            }
+            // Literal views own no runtime storage. Keep their pointers in
+            // this frame, without interpreting them as integer addresses.
+            if (body.len >= 2 and body[body.len - 2].toRef() == result and p.tag(body[body.len - 2]) == .struct_init_anon) literal: {
+                for (body[0 .. body.len - 2]) |inst| switch (p.tag(inst)) {
+                    .int, .int_big, .ref => {},
+                    else => break :literal,
+                };
+                const root = body[body.len - 2];
+                const fields = try s.readAnonymous(root);
+                for (fields) |field| {
+                    const address = field.operand.toIndex() orelse break :literal;
+                    if (p.tag(address) != .ref) break :literal;
+                    const operand = p.data(address).un_tok.operand;
+                    if (operand == .zero or operand == .one or operand == .negative_one) continue;
+                    const n = operand.toIndex() orelse break :literal;
+                    if (p.tag(n) != .int and p.tag(n) != .int_big) break :literal;
+                }
+                return s.anonymousFields(root, fields, 0);
             }
             // Keep the reflection payload in this analysis. The interpreter
             // has no scalar representation for a type or its metadata.
@@ -16782,6 +16804,11 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                     const binding = try s.globalBinding(ref) orelse return error.UnsupportedExpression;
                     return .{ .pointer = try s.globalPointer(binding) };
                 };
+                if (obj == .tuple) {
+                    const index = try aggregate.Tuple.memberIndex(obj.tuple.values.len, p.zir.nullTerminatedString(field.field_name_start));
+                    const item = &obj.tuple.values[index];
+                    if (item.* == .literal_view and item.literal_view.pointer) return .{ .constant_pointer = item };
+                }
                 if (obj == .anonymous and !obj.anonymous.inferred and obj.anonymous.ty.fields == null) return s.constantFieldAddress(obj, p.zir.nullTerminatedString(field.field_name_start));
                 if (obj == .container_pointer) return .{ .pointer = try s.containerField(obj.container_pointer, p.zir.nullTerminatedString(field.field_name_start)) };
                 if (PackedPointer.constant(obj)) |ptr| return .{ .packed_ptr = try ptr.member(p.zir.nullTerminatedString(field.field_name_start)) };
@@ -17072,7 +17099,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 if (local == .indirect_vector_slot) return .{ .indirect_vector = try local.indirect_vector_slot.snapshot(s) };
                 if (local == .tuple_pointer or local == .empty_tuple_ptr) return local;
                 if (local == .tuple_storage) return local.tuple_storage.snapshot(s);
-                if (local == .tuple or destructurable(local) or local == .packed_words or local == .packed_value or local == .pointer_attrs or local.vectorValue()) return local;
+                if (local == .tuple or local == .anonymous or destructurable(local) or local == .packed_words or local == .packed_value or local == .pointer_attrs or local.vectorValue()) return local;
                 if (local.comptimeValueCell()) return s.loadVariable(ptr);
                 if (local == .comptime_slice) return .{ .sequence = local.comptime_slice.value.* };
                 if (local == .slice_address) return local;
@@ -42638,10 +42665,14 @@ fn inferredTupleFields(s: *Sema, elements: []const Local) !?[]const TupleField {
 }
 
 fn anonymousInit(s: *Sema, i: Inst.Index, depth: u32) !Local {
+    return s.anonymousFields(i, try s.readAnonymous(i), depth);
+}
+
+fn readAnonymous(s: *Sema, i: Inst.Index) ![]const aggregate.InitField {
     const p = &s.file.program;
     const n = p.zir.extraData(Inst.StructInitAnon, p.data(i).pl_node.payload_index).data.fields_len;
     const literal = try aggregate.structInit(&p.zir, i, try s.arena.alloc(aggregate.InitField, n));
-    return s.anonymousFields(i, literal.fields, depth);
+    return literal.fields;
 }
 
 fn anonymousFields(s: *Sema, i: Inst.Index, fields: []const aggregate.InitField, depth: u32) !Local {
@@ -42676,6 +42707,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
             .undefined_value, .undef => {},
             .union_value => |v| element.* = try v.snapshot(s),
             .union_slot, .captured_error => {},
+            .literal_view => |view| if (!view.pointer) return error.UnsupportedExpression,
             .packed_words => if (multiwordType(element.*) == null) return error.UnsupportedExpression,
             .pointer => |ptr| if (ptr.record_writer != null) return error.UnsupportedExpression,
             .incomplete_pointer => |ptr| if (ptr.optional or ptr.base != null) return error.UnsupportedExpression,

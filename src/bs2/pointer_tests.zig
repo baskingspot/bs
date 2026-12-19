@@ -75,6 +75,33 @@ test "comptime casts preserve function identity across declarations" {
     , "start", 3);
 }
 
+test "a comptime tuple field points to the selected literal pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    comptime {
+        \\        const t = .{ &0, &7 };
+        \\        const p = &t.@"1";
+        \\        if (p.*.* != 7) @compileError("wrong field");
+        \\    }
+        \\    return 9;
+        \\}
+    , "start", 9);
+}
+
+test "a comptime anonymous variable reflects its literal pointer fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    comptime var st = .{ .foo = &1, .bar = &2 };
+        \\    _ = &st;
+        \\    return @typeInfo(@TypeOf(st)).@"struct".field_names.len;
+        \\}
+    , "start", 2);
+}
+
 test "row pointer arithmetic uses the byte displacement for known and runtime offsets" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
