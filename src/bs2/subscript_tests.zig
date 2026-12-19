@@ -4920,6 +4920,27 @@ test "array splats resolve a local method's captured record parameter" {
     , "main", 81);
 }
 
+test "returned array fields splat aligned records with nullable links" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Entry = struct {
+        \\    _: void align(64) = {},
+        \\    next: ?*Entry,
+        \\    count: usize,
+        \\};
+        \\const Pool = struct { entries: [3]Entry, len: usize };
+        \\fn make(n: usize) Pool {
+        \\    return .{ .entries = @splat(.{ .next = null, .count = n }), .len = n };
+        \\}
+        \\export fn start() u8 {
+        \\    const p = make(14);
+        \\    if (p.entries[1].next != null) return 1;
+        \\    return @intCast(p.entries[0].count + p.entries[2].count + p.len);
+        \\}
+    , "start", 42);
+}
+
 test "record splats copy empty descriptors without reading undefined slices or packed fields" {
     const head =
         \\const Msg = struct {

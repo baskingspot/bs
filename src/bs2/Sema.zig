@@ -33764,11 +33764,15 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 const info = try PointerLayout.recordMember(s, record, try record.fieldIndex(field.name));
                 const ns: Files.Namespace = .init(s.files.by_path.getIndex(record.file).?, record.inst, record.name);
                 const view = try info.namedArrayField(s, ns, ptr, offset + field.offset, true, .none) orelse return error.UnsupportedBody;
+                const p = &s.file.program;
+                const rhs = init_field.operand.toIndex() orelse return error.UnsupportedBody;
+                if (view.sequence.elem == .record and p.tag(rhs) == .splat and !s.locals.contains(init_field.operand)) {
+                    try s.initSplat(view.sequence, rhs, depth + 1);
+                    continue;
+                }
                 if (view.sequence.elem != .union_storage) return error.UnsupportedBody;
                 const tagged = view.sequence.elem.union_storage.tagged.?;
                 if (tagged.has_slice) return error.UnsupportedBody;
-                const p = &s.file.program;
-                const rhs = init_field.operand.toIndex() orelse return error.UnsupportedBody;
                 if (p.tag(rhs) != .array_init) return error.UnsupportedBody;
                 const literal = try aggregate.arrayInit(&p.zir, rhs);
                 if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .struct_init_field_type) return error.TypeMismatch;
