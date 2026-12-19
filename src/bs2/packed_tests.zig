@@ -8,6 +8,44 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "typed tuple breaks join packed values without losing field names" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Flags = packed struct(u8) { code: u7, high: bool };
+        \\fn get(n: u8) error{Bad}!u8 { if (n == 1) return error.Bad; return n; }
+        \\inline fn read(n: u8) error{Bad}!u8 {
+        \\    const flags: Flags, const extra: bool = blk: {
+        \\        const initial: Flags = .{ .code = 3, .high = false };
+        \\        if (n == 0) break :blk .{ initial, false };
+        \\        const raw = try get(n);
+        \\        var other: Flags = initial;
+        \\        other = @bitCast(raw);
+        \\        break :blk .{ other, true };
+        \\    };
+        \\    return @as(u8, flags.code) + @as(u8, @intFromBool(flags.high)) + @as(u8, @intFromBool(extra));
+        \\}
+        \\fn probe(n: u8) u8 { return (read(n) catch 50) + 1; }
+        \\export fn start() u8 { return probe(0) + probe(1) + probe(165); }
+    , "start", 95);
+}
+
+test "a typed mutable packed copy preserves neighboring bits and leaves the original intact" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Flags = packed struct(u8) { code: u7, high: bool };
+        \\fn change(n: u7) u8 {
+        \\    const initial: Flags = .{ .code = 3, .high = true };
+        \\    var copy: Flags = initial;
+        \\    copy.code = n;
+        \\    if (!copy.high) return 0;
+        \\    return @as(u8, copy.code) + initial.code;
+        \\}
+        \\export fn start() u8 { return change(39); }
+    , "start", 42);
+}
+
 test "a qualified packed bitcast projects nested enum fields from a fallible byte" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

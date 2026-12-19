@@ -2142,6 +2142,12 @@ test "an expanded list method receives a union specialized by its caller's facto
         \\        const Self = @This();
         \\        list: api.List(Value),
     ;
+    const run = machine ++
+        \\        const Value = union(enum) { empty, data: Word };
+        \\        fn wrap(x: anytype) Value { return .{ .data = x }; }
+        \\        pub fn run(self: *Self, x: u64) u64 {
+        \\            if (options.order != native or !options.wide or options.size != 8) @compileError("wrong options");
+    ;
     const list =
         \\pub const Mode = enum { special };
         \\pub fn Make(T: type, comptime mode: ?Mode) type {
@@ -2151,6 +2157,13 @@ test "an expanded list method receives a union specialized by its caller's facto
         \\        items: Slice,
         \\        capacity: usize,
         \\        fn last(self: *Self) *T { return &self.items[self.items.len - 1]; }
+        \\        pub fn pop(self: *Self) ?T {
+        \\            if (self.items.len == 0) return null;
+        \\            const item = self.items[self.items.len - 1];
+        \\            self.items[self.items.len - 1] = undefined;
+        \\            self.items.len -= 1;
+        \\            return item;
+        \\        }
         \\        fn add(self: *Self) error{Full}!*T {
         \\            if (self.items.len == self.capacity) return error.Full;
         \\            self.items.len += 1;
@@ -2182,6 +2195,7 @@ test "an expanded list method receives a union specialized by its caller's facto
         \\            self.items.ptr = first.ptr;
         \\            self.items.len = 1;
         \\            const fresh = allocate(T, self.items.len + 1) catch return 6;
+        \\            words[2] = 0;
         \\            @memcpy(fresh[0..self.items.len], self.items);
         \\            self.items.ptr = fresh.ptr;
         \\            self.capacity = fresh.len;
@@ -2194,6 +2208,10 @@ test "an expanded list method receives a union specialized by its caller's facto
         \\    };
         \\}
     ;
+    const api =
+        \\const lib = @import("lib.zig");
+        \\pub fn List(comptime T: type) type { return lib.Make(T, null); }
+    ;
     var files = [_]Session.Source{
         .{ .path = "root.zig", .bytes =
         \\const lib = @import("machine.zig");
@@ -2201,30 +2219,74 @@ test "an expanded list method receives a union specialized by its caller's facto
         \\fn run(state: *State) u64 { return state.machine.run(4294967338); }
         \\export fn start() u64 { var state: State = undefined; return run(&state); }
         },
-        .{ .path = "machine.zig", .bytes = machine ++
-            \\        const Value = union(enum) { empty, data: Word };
-            \\        fn wrap(x: anytype) Value { return .{ .data = x }; }
-            \\        pub fn run(self: *Self, x: u64) u64 {
-            \\            if (options.order != native or !options.wide or options.size != 8) @compileError("wrong options");
-            \\            return self.list.push(wrap(x));
-            \\        }
-            \\    };
-            \\}
-        },
-        .{ .path = "api.zig", .bytes =
-        \\const lib = @import("lib.zig");
-        \\pub fn List(comptime T: type) type { return lib.Make(T, null); }
-        },
+        .{ .path = "machine.zig", .bytes = run ++ "return self.list.push(wrap(x)); } }; }" },
+        .{ .path = "api.zig", .bytes = api },
         .{ .path = "lib.zig", .bytes = list ++ "switch (item) { .data => |x| return x + @sizeOf(T), else => {} }" ++ append },
         .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
         .{ .path = "std:lang.zig", .bytes = "pub const Endian = enum { big, little };" },
     };
     try tests.checkFiles(&s, &files, "start", 4294967338 + @sizeOf(union(enum) { empty, data: u64 }));
+    files[1].bytes = run ++
+        \\            _ = self.list.push(wrap(x));
+        \\            return self.list.push(self.list.items[self.list.items.len - 1]);
+        \\        }
+        \\    };
+        \\}
+    ;
     files[3].bytes = backing ++ list ++ grow;
     try tests.checkFiles(&s, &files, "start", 4294967338 + @sizeOf(union(enum) { empty, data: u64 }));
+    files[1].bytes = run ++
+        \\            _ = self.list.push(wrap(x));
+        \\            api.exchange(Value, &self.list.items[self.list.items.len - 1], &self.list.items[self.list.items.len - 2]);
+        \\            const first = self.list.pop() orelse return 10;
+        \\            const second = self.list.pop() orelse return 11;
+        \\            if (second.data != x) return 12;
+        \\            return first.data;
+        \\        }
+        \\    };
+        \\}
+    ;
+    files[2].bytes = api ++
+        \\pub fn exchange(comptime T: type, noalias a: *T, noalias b: *T) void {
+        \\    const left: []align(@alignOf(T)) u8 = @ptrCast(a);
+        \\    const right: []align(@alignOf(T)) u8 = @ptrCast(b);
+        \\    for (left, right) |*l, *r| {
+        \\        const saved = l.*;
+        \\        l.* = r.*;
+        \\        r.* = saved;
+        \\    }
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 17);
+    files[1].bytes = run ++
+        \\            _ = self.list.push(wrap(x));
+        \\            const value = self.list.pop() orelse return 10;
+        \\            _ = self.list.pop();
+        \\            if (self.list.pop() != null) return 12;
+        \\            return value.data;
+        \\        }
+        \\    };
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 4294967338);
     // The method borrows the factory's scratch layout. Queuing it would
     // leave the next analysis unit with a dangling receiver type.
     for (s.committed.?.units.values()) |unit| try testing.expect(!std.mem.eql(u8, unit.file, "machine.zig"));
+
+    files[1].bytes = run ++
+        \\            _ = self.list.push(wrap(x));
+        \\            const saved = self.list.items[1];
+        \\            self.list.items[1] = self.list.items[0];
+        \\            self.list.items[0] = saved;
+        \\            const last = self.list.pop() orelse return 10;
+        \\            const first = self.list.pop() orelse return 11;
+        \\            if (last.data != 17) return 13;
+        \\            return first.data;
+        \\        }
+        \\    };
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 4294967338);
 
     // The returned slot can outlive run. Storing a static byte view is fine,
     // but retaining a view of run's stack must fail before emitting code.
@@ -2567,7 +2629,7 @@ test "a nested factory alias sizes optional record elements across a fallible re
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
-test "a factory method returns present and absent record elements from a copied field" {
+test "factory methods read and write present and absent record elements through a type alias" {
     const root =
         \\const lib = @import("lib.zig");
         \\const Item = struct {
@@ -2580,10 +2642,18 @@ test "a factory method returns present and absent record elements from a copied 
         \\    if (n == 0) return error.Bad;
         \\    return .{ .items = .{ .data = .{ null, .{ .bytes = "hello" }, null } }, .tag = n };
         \\}
+        \\fn move(r: *Result) void {
+        \\    r.items.set(.a, r.items.get(.b));
+        \\    r.items.set(.b, null);
+        \\}
         \\export fn start() u8 {
         \\    var r = load(41) catch |err| switch (err) { error.Bad => return 0 };
         \\    r.tag += 1;
         \\    if (r.items.get(.b) == null or r.items.get(.a) != null) return 0;
+        \\    move(&r);
+        \\    if (r.items.get(.b) != null) return 1;
+        \\    const item = r.items.get(.a) orelse return 2;
+        \\    if (item.bytes[1] != 'e') return 3;
         \\    return r.tag;
         \\}
     ;
@@ -2594,6 +2664,7 @@ test "a factory method returns present and absent record elements from a copied 
         \\        const Value = V;
         \\        data: [@typeInfo(K).@"enum".field_names.len]Value,
         \\        pub fn get(self: Self, key: K) Value { return self.data[@backingInt(key)]; }
+        \\        pub fn set(self: *Self, key: K, value: Value) void { self.data[@backingInt(key)] = value; }
         \\    };
         \\}
     ;

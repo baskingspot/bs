@@ -10,6 +10,61 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "local handle and external slice backing have distinct lifetimes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Handle = struct { ptr: *anyopaque };
+        \\const Owner = struct {
+        \\    child: Handle,
+        \\    ready: u8,
+        \\    fn handle(self: *Owner) Handle { return .{ .ptr = self }; }
+        \\};
+        \\const Section = struct { bytes: []const u8 };
+        \\fn load(child: Handle, bytes: []const u8) Section {
+        \\    var owner = Owner{ .child = child, .ready = 1 };
+        \\    const s = inner(owner.handle(), bytes) catch unreachable;
+        \\    return .{ .bytes = s.bytes };
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 23;
+        \\    return load(.{ .ptr = &n }, "*").bytes[0];
+        \\}
+        \\fn inner(h: Handle, bytes: []const u8) error{Bad}!Section {
+        \\    return .{ .bytes = try select(bytes, h) };
+        \\}
+        \\fn select(bytes: []const u8, h: Handle) error{Bad}![]const u8 {
+    ;
+    try tests.checkSource(&s, source ++
+        \\    const owner: *Owner = @ptrCast(@alignCast(h.ptr));
+        \\    if (owner.ready == 0) return error.Bad;
+        \\    return bytes;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "_ = bytes; const p: [*]const u8 = @ptrCast(h.ptr); return p[0..1]; }", "start"));
+    try testing.expectEqual(10, s.diagnostic.?.location.line);
+}
+
+test "local handle and external section bytes beside an inline array" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Handle = struct { ptr: *anyopaque };
+        \\const Table = struct { tag: [2]u8, bytes: []const u8 };
+        \\fn load(bytes: []const u8) []const u8 {
+        \\    var n: u8 = 1;
+        \\    const h = Handle{ .ptr = &n };
+        \\    var t = Table{ .tag = .{ 4, 9 }, .bytes = bytes };
+        \\    return read(h, &t) catch unreachable;
+        \\}
+        \\export fn start() u8 { return load("*")[0]; }
+        \\fn read(h: Handle, t: *Table) error{Bad}![]const u8 {
+        \\    _ = h;
+    ;
+    try tests.checkSource(&s, source ++ "return t.bytes; }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "return &t.tag; }", "start"));
+}
+
 test "pointer identities retain nested qualifiers across type functions" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -315,6 +370,30 @@ test "the address of a mutable pointer stays fixed when the pointee changes" {
         \\}
         \\export fn start() u8 { return @intFromBool(check(&first, &second)); }
     , "start", 1);
+}
+
+test "a byte cursor past a padded header returns writable generic records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Index(comptime I: type) type { return extern struct { entry: I, distance: I }; }
+        \\const Header = struct {
+        \\    bits: u8 align(@alignOf(u32)),
+        \\    fn length(self: Header) usize { return @as(usize, 1) << @as(u6, @intCast(self.bits)); }
+        \\    fn indexes(h: *Header, comptime I: type) []Index(I) {
+        \\        const p: [*]Index(I) = @ptrCast(@alignCast(@as([*]u8, @ptrCast(h)) + @sizeOf(Header)));
+        \\        return p[0..h.length()];
+        \\    }
+        \\};
+        \\export fn start() usize {
+        \\    var words: [5]u32 = @splat(0);
+        \\    const h: *Header = @ptrFromInt(@intFromPtr(&words));
+        \\    h.bits = 2;
+        \\    const items = h.indexes(u16);
+        \\    items[2].distance = 53;
+        \\    return (words[3] >> 16) + items.len + h.bits;
+        \\}
+    , "start", 59);
 }
 
 test "an aligned record pointer advances by whole words after a many pointer cast" {

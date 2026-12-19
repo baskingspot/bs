@@ -9,6 +9,26 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a pointer initializes a borrowed optional payload in place" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Entry = struct { row: ?struct { offset: u8, bytes: []const u8 } };
+        \\fn fill(p: *Entry) void {
+        \\    p.row = .{ .offset = 2, .bytes = "(" };
+        \\}
+        \\fn read(p: *Entry) u8 {
+        \\    const row = p.row orelse return 1;
+        \\    return row.bytes[0] + row.offset;
+        \\}
+        \\export fn start() u8 {
+        \\    var e: Entry = .{ .row = null };
+        \\    fill(&e);
+        \\    return read(&e);
+        \\}
+    , "start", 42);
+}
+
 test "an optional sibling record resolves imported packed fields" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -334,6 +354,132 @@ test "capturing an optional aligned slice field retains alignment and constness"
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "8) " ++ end, "start"));
 }
 
+test "an imported optional payload initializes its record array before setting presence" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const data: Session.Source = .{ .path = "data.zig", .bytes =
+        \\pub const Item = struct { bytes: []const u8 };
+        \\pub const Items = [3]?Item;
+        \\items: Items = @splat(null),
+        \\marker: u8,
+    };
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Data = @import("data.zig");
+        \\const Result = struct { data: ?Data, after: u8 };
+        \\fn make(set: bool, bytes: []const u8) Result {
+        \\    return .{ .data = blk: {
+        \\        if (!set) break :blk null;
+        \\        var items: Data.Items = @splat(null);
+        \\        items[1] = .{ .bytes = bytes };
+        \\        break :blk .{ .items = items, .marker = bytes[1] };
+        \\    }, .after = 2 };
+        \\}
+        \\fn read(r: *const Result) u8 {
+        \\    const data = &(r.data orelse return r.after);
+        \\    return data.marker;
+        \\}
+        \\export fn start() u8 {
+        \\    const empty = make(false, "ab");
+        \\    const full = make(true, "a(");
+        \\    return read(&empty) + read(&full);
+        \\}
+    };
+    try tests.checkFiles(&s, &.{ root, data }, "start", 42);
+    const defaults: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const Data = @import("data.zig");
+        \\export fn start() u8 {
+        \\    const empty = Data{ .marker = 7 };
+        \\    if (empty.items[0] != null or empty.items[2] != null) return 1;
+        \\    var items: Data.Items = @splat(null);
+        \\    items[2] = .{ .bytes = "a#" };
+        \\    const full = Data{ .items = items, .marker = 3 };
+        \\    const item = full.items[2] orelse return 2;
+        \\    return item.bytes[1] + empty.marker;
+        \\}
+    };
+    try tests.checkFiles(&s, &.{ defaults, data }, "start", 42);
+}
+
+test "a qualified optional record array resolves its bound and snapshots indexed writes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const lib: Session.Source = .{ .path = "lib.zig", .bytes =
+        \\const count = 3;
+        \\pub const Item = struct {
+        \\    data: []const u8, flag: bool,
+        \\    pub const Id = enum { a, b, c };
+        \\};
+        \\pub const Items = [count]?Item;
+    };
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const count = 1;
+        \\const Other = struct { const Id = enum { c, a, b }; };
+        \\fn read(bytes: []const u8, i: usize) u8 {
+        \\    var items: lib.Items = @splat(null);
+        \\    const info = @typeInfo(lib.Item.Id).@"enum";
+        \\    inline for (info.field_names, info.field_values) |name, value| {
+        \\        if (@intFromEnum(@field(Other.Id, name)) == i) {
+        \\            items[value] = .{ .data = bytes, .flag = true };
+        \\        }
+        \\    }
+        \\    if (items[0] != null or items[1] != null) return 1;
+        \\    const old = items;
+        \\    items[2] = null;
+        \\    if (items[2] != null) return 2;
+        \\    const item = old[2] orelse return 3;
+        \\    if (!item.flag) return 4;
+        \\    return item.data[1];
+        \\}
+        \\export fn start() u8 { return read("a*", 0); }
+    };
+    try tests.checkFiles(&s, &.{ root, lib }, "start", 42);
+}
+
+test "a local optional record array copies into a field before a runtime overwrite" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { data: []const u8, flag: bool };
+        \\const Items = [3]?Item;
+        \\const Data = struct { items: Items };
+        \\fn read(i: usize) u8 {
+        \\    var items: [3]?Item = @splat(null);
+        \\    items[i] = .{ .data = "a*", .flag = true };
+        \\    const d = Data{ .items = items };
+        \\    items[i] = .{ .data = "bc", .flag = false };
+        \\    if (items[i].?.flag) return 1;
+        \\    const item = d.items[i] orelse return 2;
+        \\    return item.data[1];
+        \\}
+        \\export fn start() u8 { return read(1); }
+    , "start", 42);
+}
+
+test "conditional optional record array writes retain only borrowed storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Item = struct { data: []const u8, flag: bool };
+        \\const Items = [3]?Item;
+        \\const Data = struct { items: Items };
+        \\fn make(i: usize, bytes: []const u8) Data {
+        \\    var items: Items = @splat(null);
+    ;
+    const tail =
+        \\    if (i != 0) items[i] = .{ .data = source, .flag = true };
+        \\    return .{ .items = items };
+        \\}
+        \\export fn start() u8 {
+        \\    const d = make(1, "a*");
+        \\    const item = d.items[1] orelse return 0;
+        \\    return item.data[1];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "const source = bytes;" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var buf: [2]u8 = undefined; buf[1] = bytes[1]; const source = &buf;" ++ tail, "start"));
+}
+
 test "for snapshots an optional record array before the body overwrites its owner" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -397,6 +543,28 @@ test "an optional sibling record includes its presence byte and tail padding" {
         \\    return offset(&buf);
         \\}
     , "start", 12);
+}
+
+test "optional descriptor snapshots copy the table but borrow the caller's bytes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Paths = struct {
+        \\    pair: ?[2][]const u8,
+        \\    fn init(last: []const u8) Paths { return .{ .pair = .{ "a", last } }; }
+        \\};
+        \\fn read(p: *const Paths) []const u8 {
+        \\    if (p.pair) |parts| return parts[1];
+        \\    return "!";
+        \\}
+        \\export fn start() u8 {
+        \\    const empty = Paths{ .pair = null };
+        \\    const paths = Paths.init("*");
+        \\    if (read(&empty)[0] != '!') return 0;
+        \\    return read(&paths)[0];
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
 }
 
 test "temporary records lay out optional arrays of slices beside a slice table" {
@@ -628,6 +796,31 @@ test "a returned optional union pointer keeps its access in a record field" {
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "Value };", "start"));
 }
 
+test "a pointer to an imported record can unwrap an optional tagged union pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "model.zig", .bytes =
+        \\const Value = union(enum) { number: u64, bytes: []const u8, data: *const [16]u8, string: [:0]const u8 };
+        \\pub const Unit = struct { base: ?*const Value };
+        },
+        .{ .path = "root.zig", .bytes =
+        \\const Unit = @import("model.zig").Unit;
+        \\fn read(u: *const Unit) u64 {
+        \\    if (u.base == null) return 7;
+        \\    switch (u.base.?.*) {
+        \\        .number => return 91,
+        \\        else => return 1,
+        \\    }
+        \\}
+        \\export fn start() u64 {
+        \\    const empty = Unit{ .base = null };
+        \\    return read(&empty);
+        \\}
+        },
+    }, "start", 7);
+}
+
 test "a method on an unwrapped pointer field receives the pointee address" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -732,6 +925,27 @@ test "orelse with a fallible optional fallback keeps errors separate from null" 
             \\}
         , "answer", 49);
     }
+}
+
+test "a pointer publishes an optional union with a writable record slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u32 };
+        \\const State = struct { lookup: ?union(enum) { small: u32, items: []Item } };
+        \\const Raw = extern struct { addr: usize, len: usize, tag: usize, present: usize };
+        \\fn fill(p: *State, items: []Item) void {
+        \\    p.lookup = .{ .items = items };
+        \\}
+        \\export fn start() usize {
+        \\    var raw = Raw{ .addr = 0, .len = 0, .tag = 0, .present = 0 };
+        \\    var items: [40]Item = undefined;
+        \\    fill(@ptrCast(&raw), &items);
+        \\    if (raw.addr != @intFromPtr(&items)) return 0;
+        \\    if (raw.tag & 255 != 1 or raw.present & 255 != 1) return 1;
+        \\    return raw.len + 2;
+        \\}
+    , "start", 42);
 }
 
 test "an optional union field snapshots the active payload and checks presence before unwrap" {

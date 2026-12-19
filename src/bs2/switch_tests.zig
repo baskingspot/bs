@@ -199,6 +199,28 @@ test "a tagged switch runs a fallible binding before its labeled break" {
     , "run", 42);
 }
 
+test "a failed try in an inline union switch skips only the chosen tail" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a: u8, b: u8 };
+        \\fn check(x: u8) error{Bad}!void { if (x == 0) return error.Bad; }
+        \\inline fn choose(u: *const U) error{Bad}!u8 {
+        \\    var n: u8 = 1;
+        \\    const v = u.*;
+        \\    switch (v) {
+        \\        inline else => |x, tag| { try check(x); n += if (tag == .a) 3 else 6; },
+        \\    }
+        \\    return n + 1;
+        \\}
+        \\fn run(u: U) u8 { return choose(&u) catch 10; }
+        \\export fn start() u8 {
+        \\    if (run(.{ .a = 0 }) != 10 or run(.{ .b = 0 }) != 10) return 0;
+        \\    return run(.{ .a = 9 }) * 10 - run(.{ .b = 2 });
+        \\}
+    , "start", 42);
+}
+
 test "a failed try in a switch prong exits only the expanded function" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -3439,6 +3461,23 @@ test "bare switch prongs lower control flow and require void on live edges" {
         "for (0..x) |i| { if (i == 0 and x == 1) return 9; }",
     }) |arm| try tests.checkSource(&s, prefix ++ arm ++ suffix, "start", 3);
     try testing.expectError(error.UnsupportedBody, s.compile(prefix ++ "if (x == 1) return 9 else x" ++ suffix, "start"));
+}
+
+test "conditional switch returns skip the inline tail but resume the caller" {
+    try checkLoop(
+        \\inline fn decode(key: u8, stop: bool) u32 {
+        \\    var x: u32 = 1;
+        \\    switch (key) {
+        \\        0 => { if (stop) return 0; x += 3; },
+        \\        1 => return 13,
+        \\        2 => x += 7,
+        \\        else => { x += 9; if (stop) return 257; },
+        \\    }
+        \\    return x * 2;
+        \\}
+        \\export fn probe(n: u8) u32 { return decode(n & 3, n >= 4) + 5; }
+        \\export fn start() u32 { return probe(4); }
+    , &.{ 13, 18, 21, 25, 5, 18, 21, 262 });
 }
 
 test "expanded runtime switch joins fallible writes with each prong's success" {

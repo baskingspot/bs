@@ -380,7 +380,16 @@ pub fn directExit(zir: Zir, body: []const Inst.Index, tag: Inst.Tag) ?Inst.Index
     return last;
 }
 
-pub const Mode = union(enum) { expression, inferred, initializer, return_expression, returns, error_statement, statement, known_statement, loop_statement, dispatch, inline_loop, catch_return, catch_record, catch_label: Inst.Index, catch_loop: struct { exit: ?Inst.Index, step: Inst.Index }, break_value: Inst.Index, break_operand: Inst.Index };
+pub const Loop = struct {
+    exit: ?Inst.Index,
+    step: Inst.Index,
+
+    fn accepts(loop: Loop, dest: Inst.Index, operand: Inst.Ref) bool {
+        return operand == .void_value and (dest == loop.exit or dest == loop.step);
+    }
+};
+
+pub const Mode = union(enum) { expression, inferred, initializer, return_expression, returns, error_statement, statement, known_statement, loop_statement, dispatch, inline_loop, catch_return, catch_record: ?Loop, catch_label: Inst.Index, catch_loop: Loop, break_value: Inst.Index, break_operand: Inst.Index };
 
 /// A switch continue replaces the operand. A break (including AstGen's
 /// implicit prong break) supplies the result instead. Neither may consume
@@ -976,7 +985,8 @@ const Reader = struct {
                 const dest = r.zir.extraData(Inst.Break, end.data.@"break".payload_index).data.block_inst;
                 break :transfer switch (r.mode) {
                     .catch_label => |label| dest == label,
-                    .catch_loop => |loop| end.data.@"break".operand == .void_value and (dest == loop.exit or dest == loop.step),
+                    .catch_loop => |loop| loop.accepts(dest, end.data.@"break".operand),
+                    .catch_record => |loop| if (loop) |l| l.accepts(dest, end.data.@"break".operand) else false,
                     else => false,
                 };
             };

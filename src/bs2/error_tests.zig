@@ -9,6 +9,63 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "record recovery can continue the loop before evaluating the enclosing call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\fn read(i: u8) error{Skip,Stop}!Item {
+        \\    if (i == 1) return error.Skip;
+        \\    if (i == 3) return error.Stop;
+        \\    return .{ .n = i + 1 };
+        \\}
+        \\fn append(dst: *u8, item: Item) void { dst.* = dst.* * 10 + item.n; }
+        \\fn collect(dst: *u8, limit: u8) error{Stop}!void {
+        \\    var i: u8 = 0;
+        \\    while (i < limit) : (i += 1) {
+        \\        append(dst, read(i) catch |err| switch (err) {
+        \\            error.Skip => continue,
+        \\            else => |e| return e,
+        \\        });
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    collect(&n, 5) catch return n + 29;
+        \\    return 0;
+        \\}
+    , "start", 42);
+}
+
+test "scoped errdefer discards a checked optional call only on failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn pop(n: *u8) ?u8 {
+        \\    if (n.* == 0) return null;
+        \\    n.* -= 1;
+        \\    return n.*;
+        \\}
+        \\fn run(n: *u8, fail: bool) error{Bad}!void {
+        \\    if (n.* < 100) {
+        \\        errdefer _ = pop(n).?;
+        \\        if (fail) return error.Bad;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 =
+    ;
+    const tail =
+        \\;
+        \\    run(&n, false) catch return 0;
+        \\    run(&n, true) catch return n;
+        \\    return 0;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "43" ++ tail, "start", 42);
+    try tests.checkSource(&s, source ++ "0" ++ tail, "start", error.ReachedUnreachable);
+}
+
 test "error optional tagged result preserves factory captures, presence and tag" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -5794,6 +5851,52 @@ test "a peer switch returns a sibling union and keeps inferred errors at comptim
         \\}
     ;
     try tests.checkSource(&s, source ++ "export fn start() u8 { return run() + (comptime run()); }", "start", 44);
+}
+
+test "a fallible generic result preserves the record layout and error set" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Header = extern struct { offset: u64, size: u32 };
+        \\fn take(comptime T: type, n: u32) error{Short}!T {
+        \\    if (n == 0) return error.Short;
+        \\    return .{ .offset = 0x100000003, .size = n };
+        \\}
+        \\export fn start() u8 {
+        \\    const h = take(Header, 37) catch return 1;
+        \\    if (h.offset != 0x100000003 or h.size != 37) return 2;
+        \\    if (take(Header, 0)) |_| return 3 else |e| if (e != error.Short) return 4;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "a generic argument takes the integer payload of a captured catch switch" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn length(n: u8) error{Denied,Closed}!u64 {
+        \\    if (n == 0) return error.Closed;
+        \\    return 256 + @as(u64, n);
+        \\}
+        \\fn cast(comptime T: type, x: anytype) ?T {
+        \\    if (@TypeOf(x) != u64) @compileError("wrong payload");
+        \\    return @intCast(x);
+        \\}
+        \\fn read(n: u8) error{Closed,Overflow}!usize {
+        \\    const size = cast(usize, length(n) catch |err| switch (err) {
+        \\        error.Denied => unreachable,
+        \\        else => |e| return e,
+        \\    }) orelse return error.Overflow;
+        \\    return size;
+        \\}
+        \\export fn start() u8 {
+        \\    const size = read(42) catch return 1;
+        \\    if (size != 298) return 2;
+        \\    if (read(0)) |_| return 3 else |e| if (e != error.Closed) return 4;
+        \\    return 42;
+        \\}
+    , "start", 42);
 }
 
 test "a captured void catch can leave a labeled value without running its tail" {

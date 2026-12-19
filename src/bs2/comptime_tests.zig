@@ -757,6 +757,27 @@ test "inline iteration sees computed fields on both sides of a comptime integer"
     , "start", 36);
 }
 
+test "file array initializer shifts a literal by the loop counter before narrowing" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const bits = @min(32, @bitSizeOf(usize) - 4);
+        \\const table = blk: {
+        \\    var a: [bits + 1]u32 = undefined;
+        \\    for (a[0..bits], 0..) |*item, i| {
+        \\        item.* = (1 << i) * 3 / 5;
+        \\    }
+        \\    a[bits] = (1 << bits) - 1;
+        \\    break :blk a;
+        \\};
+        \\fn get(i: usize) u32 { return table[i]; }
+        \\export fn start() u8 {
+        \\    if (get(31) != 1288490188 or get(32) != 4294967295) return 1;
+        \\    return @intCast(get(5));
+        \\}
+    , "start", 19);
+}
+
 test "labeled comptime array survives the interpreter frame" {
     var s = Session.init(gpa);
     defer s.deinit();

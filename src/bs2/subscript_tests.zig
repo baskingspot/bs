@@ -10,6 +10,31 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "rotating a slice of captured unions snapshots each tag and payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn rotate(comptime T: type, start: usize) u8 {
+        \\    const Value = union(enum) { generic: T, reg: u8, wide: u64 };
+        \\    var a: [4]Value = undefined;
+        \\    a[0] = .{ .reg = 3 };
+        \\    a[1] = .{ .generic = 70001 };
+        \\    a[2] = .{ .reg = 29 };
+        \\    a[3] = .{ .wide = 0x100000007 };
+        \\    const items = a[start..4];
+        \\    const n = items.len;
+        \\    const first = items[n - 1];
+        \\    items[n - 1] = items[n - 2];
+        \\    items[n - 2] = items[n - 3];
+        \\    items[n - 3] = first;
+        \\    if (a[0].reg != 3 or a[1].wide != 0x100000007) return 1;
+        \\    if (a[2].generic != 70001 or a[3].reg != 29) return 2;
+        \\    return 0;
+        \\}
+        \\export fn entry() u8 { return rotate(u32, 1); }
+    , "entry", 0);
+}
+
 test "array splat defaults follow edits and leave explicit fields alone in record arguments" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -7,6 +7,46 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an optional capture runs fallible statements before joining its labeled value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = error{ Missing, Bad };
+        \\fn low(n: u8) E!u8 {
+        \\    if (n == 0) return error.Missing;
+        \\    if (n == 1) return error.Bad;
+        \\    return n;
+        \\}
+        \\fn high(n: u8) ?u8 { return if (n == 2) null else n + 2; }
+        \\fn add(lo: u8, hi: u8) E!u8 {
+        \\    if (lo == 3) return error.Bad;
+        \\    return lo + hi;
+        \\}
+        \\fn range(n: u8) E!u8 {
+        \\    var out: u8 = 7;
+        \\    const added = if (low(n)) |lo| yes: {
+        \\        if (high(n)) |hi| {
+        \\            out = try add(lo, hi);
+        \\            break :yes true;
+        \\        }
+        \\        out += 4;
+        \\        break :yes false;
+        \\    } else |err| no: {
+        \\        if (err != error.Missing) return err;
+        \\        break :no false;
+        \\    };
+        \\    return if (added) out else out + 1;
+        \\}
+        \\export fn start() u8 {
+        \\    if ((range(0) catch 100) != 8) return 1;
+        \\    if ((range(1) catch 101) != 101) return 2;
+        \\    if ((range(2) catch 102) != 12) return 3;
+        \\    if ((range(3) catch 103) != 103) return 4;
+        \\    return range(20) catch 104;
+        \\}
+    , "start", 42);
+}
+
 test "a record field guard skips later bindings on null and propagates errors on success" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

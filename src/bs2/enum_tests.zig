@@ -9,6 +9,41 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "inline for preserves field names in a constant slice of strings" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Section = struct { const Id = enum(u8) { a = 2, longer = 4 }; };
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    inline for (@as([]const []const u8, &.{ "longer", "a" })) |name| {
+        \\        const id = @field(Section.Id, name);
+        \\        n = n * 10 + @intFromEnum(id);
+        \\    }
+        \\    return n;
+        \\}
+    , "start", 42);
+}
+
+test "the first matching enum break skips later guards and the error return" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum { none, pair, letter };
+        \\inline fn parse(bytes: []const u8) error{Invalid}!u8 {
+        \\    const kind: Kind = aug: {
+        \\        if (bytes.len == 0) break :aug .none;
+        \\        if (bytes[0] == 'z') break :aug .letter;
+        \\        if (bytes.len == 2) break :aug .pair;
+        \\        return error.Invalid;
+        \\    };
+        \\    return switch (kind) { .none => 1, .letter => 3, .pair => 8 };
+        \\}
+        \\fn probe(bytes: []const u8) u8 { return (parse(bytes) catch 20) + 1; }
+        \\export fn start() u8 { return probe("") + probe("zz") + probe("eh") + probe("X"); }
+    , "start", 36);
+}
+
 test "a comptime callback must return the declared enum, not just its carrier" {
     var s = Session.init(gpa);
     defer s.deinit();

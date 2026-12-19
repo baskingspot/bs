@@ -1530,6 +1530,22 @@ test "metadata projections preserve layout, field order and literal defaults" {
     , "start", 43);
 }
 
+test "typed comptime integer accumulates reflected field sizes in a file block" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const types = @typeInfo(Elem).@"struct".field_types;
+        \\const count: comptime_int = blk: {
+        \\    var largest: comptime_int = 1;
+        \\    for (types) |T| largest = @max(largest, @sizeOf(T));
+        \\    break :blk @max(1, 64 / largest);
+        \\};
+        \\export fn start() u8 { return count; }
+    ;
+    try tests.checkSource(&s, "const Elem = struct { a: u8, b: u64, c: u16 };\n" ++ body, "start", 8);
+    try tests.checkSource(&s, "const Elem = struct { a: u8, b: u32, c: u16 };\n" ++ body, "start", 16);
+}
+
 test "file block projections freeze arrays again after a layout edit" {
     var s = Session.init(gpa);
     defer s.deinit();

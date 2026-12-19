@@ -625,6 +625,35 @@ pub fn recordInputs(f: ir.Function) Inputs {
     return scanInputs(f, .record, null);
 }
 
+// Only an intact by-value input can transfer its proof to a direct call.
+// A projected context, a copy in mutable storage or an indirect dispatch
+// must be charged here. Keep all occurrences, even repeated arguments.
+pub const Handles = struct {
+    pub const Edge = struct { binding: u32, from: u8, to: u8 };
+    safe: Inputs,
+    edges: []const Edge,
+
+    pub const empty: Handles = .{ .safe = .empty, .edges = &.{} };
+
+    pub fn analyze(a: Allocator, f: ir.Function, bindings: anytype, candidates: Inputs) !Handles {
+        var safe = candidates;
+        safe.setIntersection(scanInputs(f, .handle, null));
+        if (safe.count() == 0) return .empty;
+        var edges: std.ArrayList(Edge) = .empty;
+        for (f.values, 0..) |v, i| {
+            if (v.kind != .call or v.kind.call.target != null) continue;
+            const c = v.kind.call;
+            for (f.arguments[c.start..][0..c.len], 0..) |arg, slot| {
+                const k = f.values[arg].kind;
+                if (k != .parameter or !safe.isSet(k.parameter)) continue;
+                const binding = bindingIndex(bindings, @intCast(i)) orelse return .empty;
+                try edges.append(a, .{ .binding = binding, .from = k.parameter, .to = @intCast(slot) });
+            }
+        }
+        return .{ .safe = safe, .edges = edges.items };
+    }
+};
+
 // Only the address is private. Loads and copies read the contents, whose
 // lifetime the caller checked separately. Charge every incoming edge before
 // an address can lose its identity in a merge or loop parameter.
@@ -778,7 +807,7 @@ pub const Expansion = struct {
     }
 };
 
-const Scan = enum { unused, bytes, scalar, record, address, forward };
+const Scan = enum { unused, bytes, scalar, record, handle, address, forward };
 
 fn scanInputs(f: anytype, comptime mode: Scan, bytes: ?*ByteUses) Inputs {
     const expanded = @TypeOf(f) == Expansion;
@@ -805,12 +834,15 @@ fn scanInputs(f: anytype, comptime mode: Scan, bytes: ?*ByteUses) Inputs {
                 continue;
             };
             if (c.target) |target| scan.use(target);
-            for (f.arguments[c.start..][0..c.len]) |arg| scan.use(arg);
+            for (f.arguments[c.start..][0..c.len]) |arg| {
+                if (mode == .handle and c.target == null and f.values[arg].kind == .parameter) continue;
+                scan.use(arg);
+            }
         },
         .load => |l| {
             if (mode == .address) continue;
             if (mode == .scalar and f.values[l.ptr].kind == .parameter) continue;
-            if (mode == .record and (f.values[l.ptr].kind == .parameter or v.width == .byte)) continue;
+            if ((mode == .record or mode == .handle) and (f.values[l.ptr].kind == .parameter or v.width == .byte)) continue;
             if (bytes != null and v.width == .byte) continue;
             scan.use(l.ptr);
         },
@@ -834,13 +866,13 @@ fn scanInputs(f: anytype, comptime mode: Scan, bytes: ?*ByteUses) Inputs {
         // The bound can trap but only the index flows to the result.
         .bounds => |b| scan.use(b.index),
         .shift => |shift| {
-            if (mode != .forward) return .empty;
+            if (mode != .forward and mode != .handle) return .empty;
             scan.use(shift.operand);
             scan.use(shift.count);
         },
         .narrow => |n| scan.use(n.operand),
-        .trace_push, .trace_restore => |ref| if (expanded or mode == .scalar or mode == .address) scan.use(ref) else return .empty,
-        .trace_save => if (!expanded and mode != .scalar and mode != .address) return .empty,
+        .trace_push, .trace_restore => |ref| if (expanded or mode == .scalar or mode == .address or mode == .handle) scan.use(ref) else return .empty,
+        .trace_save => if (!expanded and mode != .scalar and mode != .address and mode != .handle) return .empty,
         .copy, .widen, .widen_signed, .check_exact => |ref| scan.use(ref),
         else => return .empty,
     };
@@ -907,8 +939,8 @@ const InputScan = struct {
     // until its result is used. The index itself is always charged.
     fn derivedInput(s: InputScan, v: ir.Value) ?u8 {
         if (s.mode == .scalar) return null;
-        if (s.mode == .record) {
-            if (v.kind == .binary and v.kind.binary.op == .add) return s.fieldInput(s.values[v.kind.binary.lhs]);
+        if (s.mode == .record or s.mode == .handle) {
+            if (v.kind == .binary and (v.kind.binary.op == .add or (s.mode == .handle and v.kind.binary.op == .bit_and))) return s.fieldInput(s.values[v.kind.binary.lhs]);
             return s.fieldInput(v);
         }
         if (v.kind != .binary) return null;

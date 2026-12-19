@@ -1203,7 +1203,10 @@ test "a factory method's comptime enum follows the captured struct's field order
         \\        n: u8,
         \\        const Elem = switch (@typeInfo(T)) { .@"struct" => T, else => @compileError("expected struct") };
         \\        const Field = Fields(Elem);
-        \\        pub fn set(self: *Self, value: u8) void { self.n = value; }
+        \\        pub fn set(self: *Self, value: u8) void {
+        \\            const field = @as(Field, @fromBackingInt(@intCast(1)));
+        \\            self.n = value + @backingInt(field);
+        \\        }
         \\        fn Child(comptime field: Field) type { return @FieldType(Elem, @tagName(field)); }
         \\        pub fn read(self: Self, comptime field: Field, data: []u32) []Child(field) {
         \\            data[1] = self.n + @backingInt(field);
@@ -1213,9 +1216,9 @@ test "a factory method's comptime enum follows the captured struct's field order
         \\}
         },
     };
-    try tests.checkFiles(&s, &files, "start", 42);
+    try tests.checkFiles(&s, &files, "start", 43);
     files[0].bytes = head ++ "cost: u32, id: u64" ++ tail;
-    try tests.checkFiles(&s, &files, "start", 41);
+    try tests.checkFiles(&s, &files, "start", 42);
 }
 
 test "a nested method captures the parent factory's enum and slice element helper across edits" {
@@ -3566,6 +3569,76 @@ test "a void tag of a union with a comptime integer does not need runtime storag
     , "start", 1);
 }
 
+test "a local union payload holds a pointer back to a sibling union value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pointed(comptime T: type, a: T, b: T) bool {
+        \\    const p = @typeInfo(T).pointer;
+        \\    if (@typeInfo(p.child) != .@"union") return false;
+        \\    return a.* == .b and b.* == .b;
+        \\}
+        \\inline fn pointers(a: anytype, b: anytype) bool {
+        \\    return pointed(@TypeOf(a,b),a,b);
+        \\}
+        \\fn inspect(comptime T: type, a: T, b: T) bool {
+        \\    return a.a.* == .b and pointers(a.a,b.a);
+        \\}
+        \\inline fn pair(a: anytype, b: anytype) bool {
+        \\    return inspect(@TypeOf(a,b),a,b);
+        \\}
+        \\export fn start() u8 {
+        \\    const N = struct {
+        \\        const A = union(enum) { b: B, c: C };
+        \\        const B = struct {};
+        \\        const C = struct { a: *const A };
+        \\    };
+        \\    const leaf = N.A{ .b = .{} };
+        \\    const node = N.A{ .c = .{ .a = &leaf } };
+        \\    return if (node.c.a.* == .b and pair(node.c,node.c)) 42 else 0;
+        \\}
+    , "start", 42);
+}
+
+test "a generic pointer to rows reflects its array child and dereferences without losing shape" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(comptime T: type, ptr: T) u8 {
+        \\    const p = @typeInfo(T).pointer;
+        \\    if (p.size != .one or @typeInfo(p.child).array.len != 2) return 0;
+        \\    const a = ptr.*;
+        \\    return a[1][2];
+        \\}
+        \\fn pair(a: anytype, b: anytype) u8 {
+        \\    const T = @TypeOf(a,b);
+        \\    return read(T,a) + read(T,b);
+        \\}
+        \\export fn start() u8 {
+        \\    const a = [2][3]u8{ .{1,2,3}, .{4,5,10} };
+        \\    const b = [2][3]u8{ .{6,7,8}, .{9,10,32} };
+        \\    return pair(&a,&b);
+        \\}
+    , "start", 42);
+}
+
+test "type of an anytype optional pointer binds the second argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn eql(a: anytype, b: @TypeOf(a)) bool {
+        \\    const x = a orelse return b == null;
+        \\    const y = b orelse return false;
+        \\    return x == y;
+        \\}
+        \\export fn start() u8 {
+        \\    const p: ?*u8 = @ptrFromInt(8);
+        \\    const q: ?*u8 = null;
+        \\    return if (eql(p,p) and eql(q,null) and !eql(q,p)) 42 else 0;
+        \\}
+    , "start", 42);
+}
+
 test "an optional pointer vector keeps null lanes in a reflected array and slice" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -4172,19 +4245,44 @@ test "try inside an aligned many pointer cast returns a borrowed typed slice" {
     , "weak"));
 }
 
-test "a local struct in a factory method captures the method's anytype parameter" {
+test "ordinary and generic method parameters select a captured context or void" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime Context: type, comptime skip: bool) type {
+        \\    return struct {
+        \\        const Selected = if (skip) void else Context;
+        \\        fn run(self: @This(), ctx: Context) u8 { return self.read(if (skip) {} else ctx); }
+        \\        fn read(self: @This(), ctx: Selected) u8 { return self.get(ctx, u8); }
+        \\        fn get(_: @This(), ctx: Selected, comptime I: type) I {
+        \\            if (skip) return 7;
+        \\            return ctx.x;
+        \\        }
+        \\    };
+        \\}
+        \\const C = struct { x: u8 };
+        \\export fn start() u8 {
+        \\    const a: Box(C, false) = .{};
+        \\    const b: Box(C, true) = .{};
+        \\    return a.run(.{ .x = 39 }) + b.run(.{ .x = 8 });
+        \\}
+    , "start", 46);
+}
+
+test "a local struct in a factory method captures its anytype parameter and sibling record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try tests.checkSource(&s,
         \\fn Box(comptime T: type) type {
         \\    return struct {
         \\        val: T,
+        \\        const View = struct { n: T };
         \\        fn read(self: @This(), ctx: anytype) u8 {
         \\            const pair: struct {
         \\                sub_ctx: @TypeOf(ctx),
-        \\                n: u8,
-        \\                fn sum(p: @This()) u8 { return p.sub_ctx.x + p.n; }
-        \\            } = .{ .sub_ctx = ctx, .n = self.val };
+        \\                view: View,
+        \\                fn sum(p: @This()) u8 { return p.sub_ctx.x + p.view.n; }
+        \\            } = .{ .sub_ctx = ctx, .view = View{ .n = self.val } };
         \\            return pair.sum();
         \\        }
         \\    };
@@ -4195,6 +4293,57 @@ test "a local struct in a factory method captures the method's anytype parameter
         \\    return a.read(C{ .x = 36 }) + a.read(struct { pad: u64, x: u8 }{ .pad = 1, .x = 17 });
         \\}
     , "start", 63);
+}
+
+test "a local method iterates reflected field types from its enclosing factory" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const Elem = switch (@typeInfo(T)) { .@"struct" => T, else => @compileError("expected struct") };
+        \\        const types = @typeInfo(Elem).@"struct".field_types;
+        \\        fn read(ctx: anytype) u8 {
+        \\            const pair: struct {
+        \\                sub: @TypeOf(ctx),
+        \\                fn sum(p: @This()) u8 {
+        \\                    var result = p.sub;
+        \\                    inline for (types) |F| result += @sizeOf(F);
+        \\                    return result;
+        \\                }
+        \\            } = .{ .sub = ctx };
+        \\            return pair.sum();
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    return Box(struct { x: u16, y: u64 }).read(@as(u8, 23));
+        \\}
+    , "start", 33);
+}
+
+test "a local wrapper calls an anonymous context method from another file" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\export fn start() u8 {
+        \\    return @import("lib.zig").apply(struct {
+        \\        x: u8,
+        \\        pub fn score(self: @This()) u8 { return self.x + 7; }
+        \\    }{ .x = 36 });
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn apply(ctx: anytype) u8 {
+        \\    const wrap: struct {
+        \\        sub: @TypeOf(ctx),
+        \\        fn read(self: @This()) u8 { return self.sub.score(); }
+        \\    } = .{ .sub = ctx };
+        \\    return wrap.read();
+        \\}
+        },
+    }, "start", 43);
 }
 
 test "generic methods keep captured record parameters including empty contexts" {
@@ -6917,6 +7066,35 @@ test "a factory captures a returned comparator and replays optional comptime edi
     }
 }
 
+test "a generic receiver binds returned methods to its captured key and @This()" {
+    const source =
+        \\fn Context(comptime K: type) type {
+        \\    return struct {
+        \\        pub const hash = makeHash(K, @This());
+        \\        pub const eql = makeEql(K, @This());
+        \\    };
+        \\}
+        \\fn makeHash(comptime K: type, comptime C: type) fn(C, K) u32 {
+        \\    return struct { fn hash(_: C, key: K) u32 { return key + 7; } }.hash;
+        \\}
+        \\fn makeEql(comptime K: type, comptime C: type) fn(C, K, K, usize) bool {
+        \\    return struct { fn eql(_: C, a: K, b: K, i: usize) bool { return a == b and i == 3; } }.eql;
+        \\}
+        \\fn checkedHash(ctx: anytype, key: anytype) u32 { return ctx.hash(key); }
+        \\fn checkedEql(ctx: anytype, a: anytype, b: u16, i: usize) bool { return ctx.eql(a, b, i); }
+        \\export fn start() u8 {
+        \\    const ctx = Context(u16){};
+        \\    if (checkedHash(ctx, @as(u16, 300)) != 307) return 1;
+        \\    if (!checkedEql(ctx, @as(u16, 300), 300, 3)) return 2;
+        \\    if (checkedEql(ctx, @as(u16, 300), 301, 3)) return 3;
+        \\    return 42;
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "returned methods keep factory, file and captured type distinct across replay" {
     const root: Session.Source = .{ .path = "root.zig", .bytes =
         \\const a = @import("a.zig");
@@ -7151,6 +7329,85 @@ test "generic indirect calls propagate open error status without inventing names
     ;
     try tests.checkSource(&s, prefix ++ "try f(x);" ++ suffix, "start", 42);
     try testing.expectError(error.UnsupportedSignature, s.compile(prefix ++ "f(x) catch |err| return err;" ++ suffix, "start"));
+}
+
+test "a generic slice parameter computes its record element from earlier arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn Slot(comptime T: type) type { return extern struct { n: T }; }
+        \\fn write(comptime T: type, slots: []Slot(T)) void { slots[1].n = 301; }
+        \\fn read(comptime T: type, slots: []const Slot(T)) T { return slots[1].n; }
+        \\export fn start() u8 {
+    ;
+    const suffix =
+        \\    write(u16, &slots);
+        \\    return if (read(u16, &slots) == 301) 42 else 0;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "var slots: [2]Slot(u16) = undefined;" ++ suffix, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "var slots: [2]Slot(i16) = undefined;" ++ suffix, "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "const slots: [2]Slot(u16) = undefined;" ++ suffix, "start"));
+}
+
+test "a computed void slice result retains its descriptor" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Element(comptime T: type) type { return T; }
+        \\fn items(comptime T: type, len: usize) []Element(T) {
+        \\    const F = Element(T);
+        \\    if (len == 0) return &[_]F{};
+        \\    const ptr: [*]F = if (@sizeOf(F) == 0) undefined else unreachable;
+        \\    return ptr[0..len];
+        \\}
+        \\export fn start() usize { return items(void, 42).len + items(void, 0).len; }
+    , "start", 42);
+}
+
+test "returned nested view methods keep the producing factory's specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        const View = struct {
+        \\            n: u8,
+        \\            fn read(self: View, comptime bias: u8) u8 { return self.n + bias + @sizeOf(T); }
+        \\        };
+        \\        fn view(n: u8) View { return .{ .n = n }; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = Box(u16).view(10);
+        \\    const b = Box(u64).view(20);
+        \\    return a.read(1) + b.read(1);
+        \\}
+    , "start", 42);
+}
+
+test "factory result pointers retain captured integer and record types" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\fn Pair(comptime K: type, comptime V: type) type {
+        \\    return struct {
+        \\        const Result = struct { key: *K, value: *V };
+        \\        fn get(k: *u64, v: *Item) error{Missing}!Result {
+        \\            return .{ .key = k, .value = v };
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var key: u64 = 1;
+        \\    var item: Item = .{ .n = 2 };
+        \\    const pair = Pair(u64, Item).get(&key, &item) catch return 0;
+        \\    pair.key.* = 301;
+        \\    pair.value.n = 42;
+        \\    return if (key == 301) item.n else 0;
+        \\}
+    , "start", 42);
 }
 
 test "void parameters leave captured record pointers in the first runtime slot" {

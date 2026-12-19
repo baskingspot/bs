@@ -408,7 +408,7 @@ const Snapshot = struct {
         queue.main = try root.program.mainParameter(main.decl);
         const result = if (queue.main) |m| m.result else (try root.program.function(main.decl, &.{})).signature.result;
         switch (result) {
-            .wide, .extended, .record, .tagged, .optional_record, .const_record_ptr, .array, .slice, .optional_slice, .single, .optional_single, .callback, .optional_callback, .descriptor_ptr, .bare_error, .optional_error, .optional_union, .error_wide, .error_vector, .error_single, .error_optional_single, .error_slice, .error_record, .error_array, .error_tagged => return error.UnsupportedEntry,
+            .wide, .extended, .record, .tagged, .optional_tagged, .optional_record, .const_record_ptr, .array, .slice, .optional_slice, .single, .optional_single, .callback, .optional_callback, .descriptor_ptr, .bare_error, .optional_error, .optional_union, .error_wide, .error_vector, .error_single, .error_optional_single, .error_slice, .error_record, .error_array, .error_tagged => return error.UnsupportedEntry,
             .bare_status => unreachable,
             .never, .plain_void => {}, // Only void reaches startup again, with zero.
             .error_void, .error_never => s.startup.result = .error_void,
@@ -722,6 +722,8 @@ const Snapshot = struct {
                 .state = undefined,
             };
             if (reuse) {
+                const handles = &unit.retention.handles;
+                handles.edges = try a.dupe(call_borrow.Handles.Edge, handles.edges);
                 unit.state = .{ .done = try a.dupe(u8, old.?.state.done) };
             } else switch (emission) {
                 .scheduled => {
@@ -793,6 +795,29 @@ const Snapshot = struct {
             index = s.units.getIndex(unit.relocations[0].target) orelse return false;
         }
         return false;
+    }
+
+    // Follow the handle, not every call reachable from the unit. A cycle
+    // is safe only if every use of each participating slot is safe.
+    fn consumesHandles(s: *const Snapshot, scratch: Allocator, first: *const Unit, inputs: call_borrow.Inputs) !bool {
+        if (!inputs.subsetOf(first.retention.handles.safe)) return false;
+        if (inputs.count() == 0 or first.retention.handles.edges.len == 0) return true;
+        var work: std.array_hash_map.Auto(struct { unit: *const Unit, slot: u8 }, void) = .empty;
+        var slots = inputs.iterator(.{});
+        while (slots.next()) |slot| try work.put(scratch, .{ .unit = first, .slot = @intCast(slot) }, {});
+        var i: usize = 0;
+        while (i < work.count()) : (i += 1) {
+            const current = work.keys()[i];
+            for (current.unit.retention.handles.edges) |edge| {
+                if (edge.from != current.slot) continue;
+                const r = current.unit.relocations[edge.binding];
+                if (r.kind != .call) return false;
+                const callee = s.units.getPtr(r.target) orelse return false;
+                if (!callee.retention.handles.safe.isSet(edge.to)) return false;
+                try work.put(scratch, .{ .unit = callee, .slot = edge.to }, {});
+            }
+        }
+        return true;
     }
 
     fn externalResult(s: *const Snapshot, first: TextReloc, args: call_borrow.Words) bool {
@@ -958,7 +983,7 @@ const Snapshot = struct {
                 }
                 if (dep.require_reads) |proof| {
                     const callee = if (r.kind == .call) s.units.getPtr(r.target) else null;
-                    if (callee == null or !proof.slots.subsetOf(callee.?.retention.read_addresses)) {
+                    if (callee == null or !proof.slots.subsetOf(callee.?.retention.read_addresses) or !try s.consumesHandles(scratch, callee.?, proof.handles)) {
                         try session.saveDiagnostic(.at(u.file, .{ .line = u.line + proof.site.line, .column = proof.site.column }, .{ .expression_failure = error.UnsupportedBody }));
                         return error.UnsupportedBody;
                     }
