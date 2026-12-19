@@ -3753,7 +3753,9 @@ fn bindData(s: *Sema, target: names.Path, order: u32) !?Binding {
             const e = s.caller.enclosing.?;
             const p = &s.file.program;
             const decl = p.zir.getDeclaration(index);
-            const local_data = e.source != null and (try p.constantString(decl) != null or try p.constantArray(decl) != null);
+            const value = if (decl.value_body) |body| (try p.result(body)).toIndex() else null;
+            const local_data = e.source != null and (try p.constantString(decl) != null or try p.constantArray(decl) != null or
+                (value != null and p.tag(value.?) == .splat));
             if (!local_data and (e.factory == null or p.arrayBlock(decl) == null)) return null;
             var member: Files.Decl = .init(s.file, decl, try s.symbols.print("{s}:{s}", .{ e.prefix, name }));
             member.enclosing = e;
@@ -3892,7 +3894,8 @@ fn bindLocalStorage(s: *Sema, ordinal: usize, decl: Program.Decl, order: u32) !s
     const scope = try s.localScope(ordinal);
     const symbol = try s.symbols.print("{s}:{s}", .{ scope.prefix, name });
     const owner = s.namespaces.items[ordinal].owner;
-    const bound: Files.Decl = .init(s.file, decl, symbol);
+    var bound: Files.Decl = .init(s.file, decl, symbol);
+    bound.enclosing = scope;
     var walk: ScalarWalk = .{ .local = owner };
     if (try s.packedSingleton(owner, decl, &walk)) |cell| {
         var binding = s.inlineData(.{ .data = cell.image });
@@ -3909,7 +3912,7 @@ fn bindLocalStorage(s: *Sema, ordinal: usize, decl: Program.Decl, order: u32) !s
         const elem = binding.dependency.kind.data.elem;
         switch (elem) {
             .scalar => {},
-            .record => |r| if (r.kind != .tuple) return error.UnsupportedSignature,
+            .record => |r| if (r.kind != .tuple and binding.dependency.kind.data.storage != .evaluated) return error.UnsupportedSignature,
             .slice => |slice| if (decl.kind != .@"const" or slice.child != .nested) return error.UnsupportedSignature,
             else => return error.UnsupportedSignature,
         }
@@ -4332,19 +4335,29 @@ fn blockArray(s: *Sema, bound: Files.Decl, root: Inst.Index) anyerror!Program.Ar
     return array;
 }
 
-fn localArraySource(s: *Sema, query: LayoutQuery, ordinal: usize, decl: Program.Decl) !?Program.Array {
-    const p = &s.file.program;
+fn staticArraySource(s: *Sema, query: LayoutQuery, scope: CallScope, decl: Program.Decl) !?Program.Array {
+    const p = &query.file.program;
     const ty = try p.result(decl.type_body orelse return null);
     const target = ty.toIndex() orelse return null;
     if (p.tag(target) != .array_type and p.tag(target) != .array_type_sentinel) return null;
     const ref = try p.result(decl.value_body orelse return null);
     if (ref.toIndex()) |splat| if (p.tag(splat) == .splat) {
         if (s.evaluation.depth != 0) return error.RuntimeArgument;
+        if (decl.linkage != .normal) return error.UnsupportedDeclaration;
         for (decl.value_body.?) |step| switch (p.tag(step)) {
             .splat_op_result_ty, .int, .as_node, .splat, .break_inline => {},
+            .validate_struct_init_result_ty, .validate_struct_init_ty, .struct_init_field_type, .decl_val, .struct_init => {},
             else => return error.UnsupportedExpression,
         };
         const spec = try query.arraySpec(ty);
+        if (spec.elem == .record and spec.sentinel == null) {
+            const operand = p.storeOperands(splat).rhs;
+            const literal = operand.toIndex() orelse return error.TypeMismatch;
+            if (p.tag(literal) != .struct_init) return error.UnsupportedExpression;
+            const owner = if (query.scalar.?.owner.?.enclosing) |e| e.owner else null;
+            return try constant_data.recordSplat(s.symbols, s.arena, p, spec.elem.record, spec.len, operand, owner);
+        }
+        if (scope != .local) return null;
         if (spec.sentinel != null or spec.elem != .scalar or spec.elem.scalar != .integer) return error.UnsupportedSignature;
         const int = spec.elem.scalar.integer;
         const value = try p.integer(s.splatOperand(p.storeOperands(splat).rhs));
@@ -4354,8 +4367,8 @@ fn localArraySource(s: *Sema, query: LayoutQuery, ordinal: usize, decl: Program.
         for (0..spec.len) |index| constant_data.writeBits(bytes[index * layout.size ..][0..layout.size], @intCast(value & Program.storageWidth(int).mask()));
         return .{ .elem = spec.elem, .storage = .{ .evaluated = bytes }, .sentinel = null };
     };
-    if (p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
-    const source = try s.localMember(ordinal, try p.declName(ref));
+    if (scope != .local or p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
+    const source = try s.localMember(scope.local, try p.declName(ref));
     if (source.kind != .@"const") return error.RuntimeArgument;
     const root = (try p.result(source.value_body orelse return null)).toIndex() orelse return null;
     const literal = try aggregate.arrayInit(&p.zir, root);
@@ -4500,8 +4513,8 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
         array.storage = .{ .evaluated = bytes };
         try s.arrays.put(s.arena, key, array);
         break :blk array;
-    } else if (scope == .local and computed == null and str == null and local_cell == null)
-        try s.localArraySource(query, scope.local, decl)
+    } else if (computed == null and str == null and local_cell == null)
+        try s.staticArraySource(query, scope, decl)
     else
         computed;
     const global = data == null and str == null;
@@ -7115,7 +7128,7 @@ const LayoutQuery = struct {
         const ty = try p.arrayType(operand);
         const len = try q.length(ty.len, 0);
         if (q.scalar) |ctx| if (ctx.owner) |source| {
-            if (source.decl.kind == .@"const" and ty.sentinel == .none) if (source.enclosing) |scope| {
+            if (ty.sentinel == .none) if (source.enclosing) |scope| {
                 if (try p.siblingRecord(scope.owner, ty.elem_type)) |record|
                     return .{ .elem = .{ .record = record }, .len = len, .sentinel = null };
             };

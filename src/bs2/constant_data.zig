@@ -339,6 +339,19 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
     return .initialized(symbol, kind, bytes, layout.alignment, &.{});
 }
 
+pub fn recordSplat(arena: Allocator, scratch: Allocator, p: *const Program, record: *const Program.Record, len: u64, operand: Ref, owner: ?Inst.Index) !Program.Array {
+    const stride = record.layout.size;
+    if (stride == 0 or len == 0) return error.UnsupportedSignature;
+    const bytes = try arena.alloc(u8, (try record.layout.array(len)).size);
+    const row = bytes[0..stride];
+    @memset(row, 0);
+    const fields = try scratch.alloc(aggregate.InitField, record.fields.len);
+    const init = try p.recordFields(.{ .record = record }, operand, fields, owner);
+    try writeRecord(scratch, p, p, row, record, init, null);
+    for (1..len) |i| @memcpy(bytes[i * stride ..][0..stride], row);
+    return .{ .elem = .{ .record = record }, .storage = .{ .evaluated = bytes }, .sentinel = null, .owner = owner };
+}
+
 // A length-only read still checks the initializer, without allocating its storage.
 pub fn validateLiteral(p: *const Program, array: Program.Array) !void {
     if (array.elem != .scalar and array.elem != .row) return error.UnsupportedSignature;

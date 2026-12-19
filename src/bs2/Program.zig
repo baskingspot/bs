@@ -2920,7 +2920,7 @@ pub fn recordFields(p: *const Program, elem: Element, operand: Inst.Ref, fields:
         if (elem == .record and default_owner == elem.record.inst and names.isThis(&p.zir, ref)) return record.fields;
         // AstGen uses the containing struct as the result location of a field default.
         if (ty == default_owner) return record.fields;
-        if (p.tag(ty) == .array_init_elem_type or p.tag(ty) == .struct_init_field_type or p.tag(ty) == .declaration) return record.fields;
+        if (p.tag(ty) == .splat_op_result_ty or p.tag(ty) == .array_init_elem_type or p.tag(ty) == .struct_init_field_type or p.tag(ty) == .declaration) return record.fields;
         if (default_owner) |owner| if (try p.siblingRecord(owner, ref)) |actual| {
             if (elem != .record or !actual.sameType(elem.record)) return error.TypeMismatch;
             return record.fields;

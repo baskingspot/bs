@@ -124,6 +124,30 @@ test "typed constructors initialize independent globals and recheck nested types
     try tests.checkSource(&s, prefix ++ " Item{ .n = 19 }" ++ tail ++ cell, "start", 40);
 }
 
+test "splat rows share a symbol across qualified and lexical access and recover after edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        pub const Row = struct { n: usize, flag: u8 };
+        \\        pub const Other = struct { n: usize, flag: u8 };
+        \\        var rows: [3]Row = @splat(.{ .n =
+    ;
+    const middle = ", .flag = 2 }); fn write() void { rows[1] = ";
+    const tail =
+        \\{ .n = 91, .flag = 15 }; }
+        \\    };
+        \\    S.write();
+        \\    if (S.rows[1].n != 91 or S.rows[2].flag != 2) return 0;
+        \\    return @as(u8, @intCast(S.rows[0].n)) + S.rows[1].flag;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " 9" ++ middle ++ "Row" ++ tail, "start", 24);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " 9" ++ middle ++ "Other" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ " 41" ++ middle ++ "Row" ++ tail, "start", 56);
+}
+
 test "global vector loads snapshot both lanes across stores and initializer edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
