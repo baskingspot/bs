@@ -160,6 +160,13 @@ pub fn checkType(zir: Zir, body: []const Inst.Index, ref: Inst.Ref, outer: []con
     }
     if (body[body.len - 1].toRef() != ref) return error.UnsupportedSignature;
     const last = zir.instructions.get(@backingInt(body[body.len - 1]));
+    if (body.len == 1 and last.tag == .block_comptime) {
+        const b = zir.extraData(Inst.BlockComptime, last.data.pl_node.payload_index);
+        const inner = zir.bodySlice(b.end, b.data.body_len);
+        if (inner.len != 2 or zir.instructions.items(.tag)[@backingInt(inner[0])] != .decl_val or
+            try generic.operand(zir, body[0], inner[1]) != inner[0].toRef()) return error.UnsupportedSignature;
+        return inner[0].toRef();
+    }
     if (last.tag == .error_union_type) {
         const bin = zir.extraData(Inst.Bin, last.data.pl_node.payload_index).data;
         if (bin.rhs.toIndex()) |i| if (zir.instructions.items(.tag)[@backingInt(i)] == .array_type) {

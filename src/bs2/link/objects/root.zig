@@ -234,6 +234,7 @@ const Resolver = struct {
     fn initialData(r: *Resolver, data: []const atom.Data) Error!void {
         try r.data.appendSlice(r.out, data);
         for (data, 0..) |d, index| {
+            for (d.aliases) |alias| try r.define(alias, .{ .data = .{ .index = index, .offset = 0, .weak_order = null } });
             const def = d.public orelse if (std.mem.findScalar(u8, d.name, ':') == null)
                 atom.Data.Export{ .name = d.name, .weak = false, .order = index }
             else
@@ -283,6 +284,8 @@ const Resolver = struct {
         slot.value_ptr.* = r.data.items.len;
         try r.data.append(r.out, .{
             .name = try r.out.print(":{t}:{d}", .{ kind, r.data.items.len }),
+            .public = null,
+            .aliases = &.{},
             .kind = kind,
             .is_tls = false,
             .bytes = if (kind == .bss) &.{} else reader.bytes[s.offset..][0..s.size],

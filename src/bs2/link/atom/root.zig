@@ -57,7 +57,8 @@ pub const Data = struct {
 
     name: []const u8,
     /// A public definition in addition to the literal's private identity.
-    public: ?Export = null,
+    public: ?Export,
+    aliases: []const []const u8,
     bytes: []const u8,
     kind: Kind,
     is_tls: bool,
@@ -66,7 +67,7 @@ pub const Data = struct {
     pointers: []const Pointer,
 
     pub fn initialized(name: []const u8, kind: Kind, bytes: []const u8, alignment: usize, pointers: []const Pointer) Data {
-        return .{ .name = name, .kind = kind, .is_tls = false, .bytes = bytes, .alignment = alignment, .pointers = pointers, .bss_size = 0 };
+        return .{ .name = name, .public = null, .aliases = &.{}, .kind = kind, .is_tls = false, .bytes = bytes, .alignment = alignment, .pointers = pointers, .bss_size = 0 };
     }
 
     pub fn rodata(name: []const u8, bytes: []const u8, alignment: usize) Data {
@@ -74,7 +75,7 @@ pub const Data = struct {
     }
 
     pub fn bss(name: []const u8, bss_size: usize, alignment: usize) Data {
-        return .{ .name = name, .kind = .bss, .is_tls = false, .bytes = &.{}, .alignment = alignment, .pointers = &.{}, .bss_size = bss_size };
+        return .{ .name = name, .public = null, .aliases = &.{}, .kind = .bss, .is_tls = false, .bytes = &.{}, .alignment = alignment, .pointers = &.{}, .bss_size = bss_size };
     }
 
     pub fn size(d: Data) usize {
@@ -87,6 +88,9 @@ pub const Data = struct {
 
     pub fn validate(d: Data) !void {
         if (d.is_tls and d.kind == .rodata) return error.InvalidAtom;
+        for (d.aliases) |alias| {
+            if (!validName(alias) or std.mem.findScalar(u8, alias, ':') != null) return error.InvalidAtom;
+        }
         if (d.public) |def| {
             if (!validName(def.name) or std.mem.findScalar(u8, def.name, ':') != null or
                 std.mem.findScalar(u8, d.name, ':') == null) return error.InvalidAtom;

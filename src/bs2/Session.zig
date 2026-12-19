@@ -173,6 +173,7 @@ const Snapshot = struct {
         checked: usize = 0,
         tables: std.ArrayList(constant_data.GlobalTable) = .empty,
         assembly: module_asm.Symbols = .empty,
+        data_aliases: std.StringHashMapUnmanaged(std.ArrayList([]const u8)) = .empty,
         needs_error_table: bool = false,
         needs_error_names: bool = false,
 
@@ -182,6 +183,12 @@ const Snapshot = struct {
             if (p.exportedData(root.decl)) {
                 if (root.enclosing != null) return error.UnsupportedDeclaration;
                 if (q.work.contains(root.symbol)) return error.DuplicateSymbol;
+                if (root.decl.type_body) |body| if (body.len == 2 and p.tag(body[0]) == .decl_val) {
+                    const a = s.arena.allocator();
+                    var evaluation = Comptime.init(s.arena.child_allocator, q.scratch, a);
+                    var sema = Sema.init(q.scratch, a, &s.files, root, &evaluation);
+                    return s.data.put(a, root.symbol, try sema.enumExport());
+                };
                 // References and unreferenced exports share the defining cell.
                 return constant_data.globals(s.arena.allocator(), q.scratch, &s.files, &s.data, &q.tables, .{
                     .decl = root,
@@ -261,7 +268,18 @@ const Snapshot = struct {
         }
 
         fn follow(q: *Queue, s: *Snapshot, sema: *const Sema, targets: *std.ArrayList(Sema.Target)) !void {
-            for (sema.function_aliases.keys(), sema.function_aliases.values()) |name, target| {
+            for (sema.export_aliases.keys(), sema.export_aliases.values()) |name, target| {
+                if (!target.file.program.isFunctionDecl(target.decl)) {
+                    const a = s.arena.allocator();
+                    if (!s.data.contains(target.symbol)) try constant_data.globals(a, q.scratch, &s.files, &s.data, &q.tables, .{
+                        .decl = target,
+                        .global = try target.file.program.global(target.decl, null, null),
+                    });
+                    const aliases = try q.data_aliases.getOrPut(q.scratch, target.symbol);
+                    if (!aliases.found_existing) aliases.value_ptr.* = .empty;
+                    try aliases.value_ptr.append(a, try a.dupe(u8, name));
+                    continue;
+                }
                 if (q.assembly.contains(name)) return error.DuplicateSymbol;
                 try q.assembly.put(q.scratch, name, .{ .global = true, .function = true, .target = target.symbol });
                 try q.demand(target, 0);
@@ -678,6 +696,8 @@ const Snapshot = struct {
             const name = error_flow.Codes.names_symbol;
             try s.data.put(a, name, .rodata(name, try codes.nameTable(a), 8));
         }
+        var aliases = queue.data_aliases.iterator();
+        while (aliases.next()) |entry| s.data.getPtr(entry.key_ptr.*).?.aliases = entry.value_ptr.items;
         for (queue.assembly.keys(), queue.assembly.values()) |name, symbol| {
             const target = try symbol.resolve(s.units.contains(name) or s.data.contains(name));
             const unit = s.units.getPtr(target) orelse return error.MissingSymbol;

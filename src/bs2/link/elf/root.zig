@@ -174,11 +174,15 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         for (data) |d| {
             if (Kind.of(d) != kind) continue;
             const at = try reserve(&loaded, base, d.alignment, d.size());
-            if (d.symbol().len >= std.math.maxInt(u32) - strings) return error.ImageTooLarge;
-            const slot = try offsets.getOrPut(gpa, d.name);
-            if (slot.found_existing or std.mem.eql(u8, d.name, "_start")) return error.DuplicateSymbol;
-            slot.value_ptr.* = .{ .start = @intCast(at), .size = @intCast(d.size()), .is_tls = d.is_tls };
-            strings += d.symbol().len + 1;
+            for (0..d.aliases.len + 1) |i| {
+                const key = if (i == 0) d.name else d.aliases[i - 1];
+                const symbol = if (i == 0) d.symbol() else key;
+                if (symbol.len >= std.math.maxInt(u32) - strings) return error.ImageTooLarge;
+                const slot = try offsets.getOrPut(gpa, key);
+                if (slot.found_existing or std.mem.eql(u8, key, "_start")) return error.DuplicateSymbol;
+                slot.value_ptr.* = .{ .start = @intCast(at), .size = @intCast(d.size()), .is_tls = d.is_tls };
+                strings += symbol.len + 1;
+            }
         }
         part.end = loaded;
         if (kind != .bss and kind != .tbss) file_end = loaded;
@@ -366,15 +370,17 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     }
     for (data) |d| {
         const at: usize = @intCast(offsets.get(d.name).?.start);
-        try w.writeStruct(Elf.Sym{
-            .name = @intCast(name),
-            .info = .{ .bind = if (d.public != null and d.public.?.weak) .WEAK else .GLOBAL, .type = if (d.is_tls) .TLS else .OBJECT },
-            .other = .{ .visibility = .DEFAULT },
-            .shndx = parts.get(Kind.of(d)).index,
-            .value = if (d.is_tls) at - template else base + at,
-            .size = d.size(),
-        }, .little);
-        name += d.symbol().len + 1;
+        for (0..d.aliases.len + 1) |i| {
+            try w.writeStruct(Elf.Sym{
+                .name = @intCast(name),
+                .info = .{ .bind = if (i == 0 and d.public != null and d.public.?.weak) .WEAK else .GLOBAL, .type = if (d.is_tls) .TLS else .OBJECT },
+                .other = .{ .visibility = .DEFAULT },
+                .shndx = parts.get(Kind.of(d)).index,
+                .value = if (d.is_tls) at - template else base + at,
+                .size = d.size(),
+            }, .little);
+            name += (if (i == 0) d.symbol() else d.aliases[i - 1]).len + 1;
+        }
     }
     try w.writeAll(table_names);
     for (atoms) |atom| {
@@ -389,6 +395,10 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     for (data) |d| {
         try w.writeAll(d.symbol());
         try w.writeByte(0);
+        for (d.aliases) |alias| {
+            try w.writeAll(alias);
+            try w.writeByte(0);
+        }
     }
     try dwarf.write(&w, atoms, cu_name, low, base + end);
     assert(w.end == image.len);

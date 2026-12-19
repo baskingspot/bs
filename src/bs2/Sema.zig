@@ -5,10 +5,12 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const builtin = @import("builtin");
 
 const aggregate = @import("aggregate");
 const assignment_join = @import("assignment_join");
-const SymbolOptions = @import("atom").Data.Export;
+const AtomData = @import("atom").Data;
+const SymbolOptions = AtomData.Export;
 const backend = @import("backend");
 const call_borrow = @import("call_borrow");
 const cleanups = @import("cleanups");
@@ -388,6 +390,7 @@ const Cursor = struct {
     packed_view: ?*const PackedPointer.View = null,
     word_view: ?pointer.Size = null,
     union_type: ?*const UnionType = null,
+    enum_type: ?*const Enum = null,
     passing: pointer.Passing,
     optional: bool,
     array_len: u32 = 0,
@@ -1760,7 +1763,7 @@ exit_defers: []const Inst.Index,
 error_defers: ?[]const Inst.Index = null,
 early_returns: std.ArrayList(struct { split: ir.Ref, yes: ir.Ref }),
 namespaces: std.ArrayList(namespace.Namespace),
-function_aliases: std.array_hash_map.String(Files.Decl),
+export_aliases: std.array_hash_map.String(Files.Decl),
 laying_out: std.ArrayList(Inst.Index),
 packed_statics: std.StringHashMapUnmanaged(*PackedInitialization),
 files: *Files,
@@ -1922,7 +1925,7 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .exit_defers = &.{},
         .early_returns = .empty,
         .namespaces = .empty,
-        .function_aliases = .empty,
+        .export_aliases = .empty,
         .laying_out = .empty,
         .packed_statics = .empty,
         .files = files,
@@ -1991,6 +1994,23 @@ pub fn checkDeclaration(s: *Sema, i: Inst.Index) !void {
     const p = &s.file.program;
     s.baseline = s.caller.decl.src_node;
     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(s.baseline))).?;
+    // Keep aliases on the file check, which runs even on a text cache hit.
+    // Leave mixed blocks to the interpreter so no other effects are lost.
+    const body = s.caller.decl.value_body.?;
+    if (s.caller.enclosing == null and body.len >= 2 and p.tag(body[body.len - 2]) == .@"export") {
+        var buf: [2]Ast.Node.Index = undefined;
+        const block = try comptime_call.decodeDeclaration(p.tree, p.zir, i, &buf);
+        var exports: usize = 0;
+        for (block.body) |inst| if (p.tag(inst) == .@"export") {
+            exports += 1;
+        };
+        if (exports == block.statements.len) {
+            for (block.body) |inst| if (p.tag(inst) == .@"export") {
+                try s.exportLiteral(inst, 0);
+            };
+            return;
+        }
+    }
     _ = try s.checkBlock(s.caller, i, s.baseline, null);
 }
 
@@ -4589,8 +4609,8 @@ fn checkLocal(s: *Sema, owner: Inst.Index) anyerror!void {
                 if (target.decl.linkage == .@"extern" or !(try s.declSignature(target)).c_abi) return error.UnsupportedSignature;
                 const name = p.zir.nullTerminatedString(decl.name);
                 if (std.mem.findScalar(u8, name, ':') != null) return error.UnsupportedName;
-                if (s.function_aliases.contains(name)) return error.DuplicateSymbol;
-                try s.function_aliases.put(s.arena, name, target);
+                if (s.export_aliases.contains(name)) return error.DuplicateSymbol;
+                try s.export_aliases.put(s.arena, name, target);
                 try s.visit(&.{});
                 continue;
             }
@@ -12666,6 +12686,16 @@ const NamedParams = struct {
         return .{ .scalar = if (optional) .{ .optional = .{ .integer = int } } else .{ .integer = int } };
     }
 
+    pub fn externEnumResult(params: *NamedParams, ref: Inst.Ref) !Program.Result {
+        const ty = params.signatureType(ref) catch |err| switch (err) {
+            error.ExpressionTooDeep => return error.UnsupportedSignature,
+            else => return err,
+        };
+        if (ty != .enum_type) return error.UnsupportedSignature;
+        try checkExternEnum(ty.enum_type);
+        return params.enumResult(ty.enum_type, false);
+    }
+
     pub fn enumResult(params: *NamedParams, ty: *const Enum, optional: bool) !Program.Result {
         const tag = try ty.runtimeTag();
         if (optional and Program.storageWidth(tag) == .qword) return error.UnsupportedEnum;
@@ -16512,6 +16542,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
             if (p.tag(i) == .decl_ref) {
                 const name = try p.declName(ref);
                 const found = try s.caller.lookup(name);
+                if (found == .file) if (try s.externalData(found.file, true)) |v| return v;
                 if (found == .file) if (try s.file.recordTypeArgument(name)) |ty| {
                     try s.reads.append(s.arena, .declSource(p, found.file));
                     return .{ .type_address = ty };
@@ -16895,6 +16926,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 if (try s.addressConstant(null, p.zir.getDeclaration(found.sibling))) |value| return value;
             } else if (found == .file) {
                 const decl = p.decls.values()[found.file];
+                if (try s.externalData(found.file, false)) |v| return v;
                 if (p.tree.nodeTag(decl.src_node) == .fn_decl)
                     return .{ .function = .{ .returned = try s.functionArgument(ref, depth) } };
                 if (try s.declaredFunctions(found.file)) |functions| return functions;
@@ -19320,7 +19352,7 @@ fn callbackParams(s: *Sema, proto: *const Program.Signature) !CallbackParams {
         const file = s.files.by_path.get(named.file).?;
         var reached: std.ArrayList(Files.Namespace) = .empty;
         var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null, .call = if (file == s.file) null else &reached };
-        sig.result = try params.resolveResult(named.ref, .plain);
+        sig.result = if (sig.c_abi) try params.externEnumResult(named.ref) else try params.resolveResult(named.ref, .plain);
         if (sig.result != .scalar and (sig.result != .bare_error or named.error_set != null)) return error.UnsupportedSignature;
         result.result_enum = params.result;
         if (named.error_set) |ref| {
@@ -19547,10 +19579,63 @@ fn exportMember(s: *Sema, scope: Program.Enclosing, inst: Inst.Index) !void {
     try s.visit(&.{});
 }
 
+fn checkExternEnum(e: *const Enum) !void {
+    const p = &e.key.file.program;
+    if (p.data(e.key.index).extended.opcode != .enum_decl or p.zir.getEnumDecl(e.key.index).tag_type_body == null or e.tag.bits() == 0 or e.tag.bits() > 64) return error.UnsupportedSignature;
+    try checkExternInt(e.tag);
+}
+
+fn externalData(s: *Sema, index: usize, address: bool) !?Local {
+    const p = &s.file.program;
+    const decl = p.decls.values()[index];
+    if (decl.linkage != .@"extern" or p.isFunctionDecl(decl)) return null;
+    if (decl.lib_name != .empty or decl.is_threadlocal or decl.align_body != null or decl.linksection_body != null or decl.addrspace_body != null) return error.UnsupportedDeclaration;
+    if (s.evaluation.depth != 0) return error.ComptimeExtern;
+    const body = decl.type_body orelse return error.UnsupportedDeclaration;
+    const ty = try p.result(body);
+    if (body.len != 2 or body[0].toRef() != ty) return error.UnsupportedDeclaration;
+    const writable = decl.kind == .@"var";
+    try s.reads.append(s.arena, .declSource(p, index));
+    const ptr = try s.dataAddress(s.inlineData(.{ .extern_address = p.decls.keys()[index] }));
+    if (p.tag(body[0]) != .decl_val) return error.UnsupportedDeclaration;
+    const e = try s.namedEnum(.decl(try p.declName(ty)), false) orelse return error.UnsupportedDeclaration;
+    try checkExternEnum(e);
+    if (address) return .{ .enum_slot = .{ .ty = e, .ptr = ptr, .writable = writable } };
+    const value = try s.loadTag(ptr, 0, e);
+    return value;
+}
+
+pub fn enumExport(s: *Sema) !AtomData {
+    const p = &s.file.program;
+    const decl = s.caller.decl;
+    if (decl.is_threadlocal) return error.UnsupportedDeclaration;
+    const ty = try p.enumDecl(try p.result(decl.type_body.?));
+    const e = try s.fileEnum(s.file, ty.inst, ty.name);
+    try checkExternEnum(e);
+    const number = try enumLiteral(p, e, try p.scalarBody(decl.value_body.?));
+    const layout = (Program.Scalar{ .integer = e.tag }).layout();
+    const bytes = try s.symbols.alloc(u8, layout.size);
+    constant_data.writeBits(bytes, (try s.constant(number, e.tag)).kind.constant);
+    return .initialized(s.caller.symbol, if (decl.kind == .@"var") .data else .rodata, bytes, layout.alignment, &.{});
+}
+
 fn exportLiteral(s: *Sema, inst: Inst.Index, depth: u32) !void {
     const p = &s.file.program;
     const exp = p.zir.extraData(Inst.Export, p.data(inst).pl_node.payload_index).data;
     const ptr = exp.exported.toIndex() orelse return error.UnsupportedDeclaration;
+    if (p.tag(ptr) == .decl_ref) {
+        const found = try s.caller.lookup(try p.declName(exp.exported));
+        if (found != .file) return error.UnsupportedDeclaration;
+        const target = s.file.declaration(found.file);
+        if (target.decl.is_threadlocal) return error.UnsupportedDeclaration;
+        if (target.decl.linkage != .@"export" and (target.decl.linkage != .normal or target.decl.kind != .@"var")) return error.UnsupportedDeclaration;
+        const options = try s.symbolOptions(exp.options, depth, .definition);
+        if (options.weak) return error.UnsupportedLinkage;
+        if (s.export_aliases.contains(options.name)) return error.DuplicateSymbol;
+        try s.export_aliases.put(s.arena, options.name, target);
+        try s.visit(&.{});
+        return;
+    }
     if (p.tag(ptr) != .ref) return error.UnsupportedDeclaration;
     const local = s.locals.get(p.data(ptr).un_tok.operand) orelse return error.UnsupportedDeclaration;
     if (local != .integer or local.integer != .value) return error.UnsupportedDeclaration;
@@ -21239,6 +21324,13 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
             return null;
         }
         if (ptr.passing == .writable or ptr.passing == .read_only) {
+            if (try s.enumTarget(ptr.elem)) |e| {
+                const slot = try s.newCursor(.{ .scalar = .{ .integer = try e.runtimeTag() } }, ptr.passing, false);
+                slot.enum_type = e;
+                try s.storePointer(slot, store.rhs, 0);
+                try s.locals.put(s.arena, store.lhs, .{ .cursor = slot });
+                return null;
+            }
             if (ptr.elem.toIndex()) |child| if (try s.isArrayType(child)) {
                 const query: LayoutQuery = .{ .sema = s, .file = s.file };
                 const array = try query.arraySpec(ptr.elem);
@@ -21345,6 +21437,15 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
 
 fn storePointer(s: *Sema, cursor: *Cursor, rhs: Inst.Ref, depth: u32) !void {
     if (rhs == .undef) return s.poison(cursor.slot, try s.coerce(.{ .literal = if (cursor.passing.isSlice()) 16 else 8 }, usize_type));
+    if (cursor.enum_type) |e| {
+        const ptr = try Local.enumAddress(try s.infer(rhs, depth + 1, null), e, cursor.passing == .writable, .{
+            .elem = cursor.elem,
+            .passing = cursor.passing,
+            .array_len = 0,
+            .tagged_optional = false,
+        });
+        return s.storeCursorAddress(cursor, ptr, s.mayBorrowLocal(ptr));
+    }
     if (cursor.word_view != null) {
         const value = try s.infer(rhs, depth + 1, null);
         if (value != .pointer_word) return error.TypeMismatch;
@@ -21621,6 +21722,7 @@ fn cursorLength(s: *const Sema, slot: ir.Ref) ?Literal {
 
 fn loadCursor(s: *Sema, ref: Inst.Ref, cursor: *const Cursor) !Local {
     const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = cursor.slot, .offset = 0 } } });
+    if (cursor.enum_type) |e| return .{ .enum_slot = .{ .ty = e, .ptr = ptr, .writable = cursor.passing == .writable } };
     if (cursor.optional and cursor.elem == .callback) return .{ .optional_callback = .{ .ptr = ptr, .signature = cursor.elem.callback } };
     if (cursor.packed_view) |view| return .{ .packed_ptr = view.at(ptr) };
     if (cursor.word_view != null or cursor.passing.isSingle() or (cursor.optional and cursor.passing.isMany())) {
@@ -32759,7 +32861,7 @@ fn comptimeElementAddress(s: *Sema, target: Inst.Bin) !?ComptimeAddress {
                 const size = field.ty.scalar.layout().size;
                 if (offset >= size or size > 8 or field.ty.scalar.integer.bits() != size * 8) continue;
                 const data = std.mem.asBytes(&a.state.value.wordPtr(field.offset).bits);
-                const pos = if (@import("builtin").cpu.arch.endian() == .little) offset else 7 - offset;
+                const pos = if (builtin.cpu.arch.endian() == .little) offset else 7 - offset;
                 return .{ .field = .{ .storage = .{ .data = data[pos..][0..1] }, .ty = ty, .runtime_depth = a.state.runtime_depth, .writable = a.writable } };
             }
             // Taking the address is valid even when loading it isn't.
@@ -38707,6 +38809,10 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
     if ((op == .eq or op == .neq) and left == .lane_ptr and right == .lane_ptr) {
         if (!std.meta.eql(left.lane_ptr.slot.ty, right.lane_ptr.slot.ty)) return error.TypeMismatch;
         return s.compare(op, left.lane_ptr.base, right.lane_ptr.base, usize_type);
+    }
+    if ((op == .eq or op == .neq) and left == .enum_slot and right == .enum_slot) {
+        if (left.enum_slot.ty != right.enum_slot.ty) return error.TypeMismatch;
+        return s.compare(op, left.enum_slot.ptr, right.enum_slot.ptr, usize_type);
     }
     if ((op == .eq or op == .neq) and left == .extended_slot and right == .extended_slot) {
         const a = left.extended_slot;

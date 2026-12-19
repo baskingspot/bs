@@ -144,6 +144,7 @@ const Layout = struct {
             const start = std.mem.alignForward(usize, part.size, d.alignment);
             if (start > std.math.maxInt(u32) or d.size() > std.math.maxInt(u32) - start) return error.ImageTooLarge;
             try l.add(gpa, d.name, data_sections.get(d.kind), start, d.size());
+            for (d.aliases) |alias| try l.add(gpa, alias, data_sections.get(d.kind), start, d.size());
             if (d.public) |def| {
                 try l.add(gpa, def.name, data_sections.get(d.kind), start, d.size());
                 if (def.weak) l.symbols.getPtr(def.name).?.entry.info.bind = .WEAK;

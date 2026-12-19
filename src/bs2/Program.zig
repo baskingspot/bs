@@ -7404,7 +7404,12 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         result_ref.toIndex() != null and p.tag(result_ref.toIndex().?) == .decl_val))
     {
         if (result_ref == .void_type) return .plain_void;
-        return switch (try p.externType(result_ref, .value)) {
+        const elem = p.externType(result_ref, .value) catch |err| {
+            if (@TypeOf(resolver) == @TypeOf(null) or err != error.UnsupportedSignature or
+                result_ref.toIndex() == null or p.tag(result_ref.toIndex().?) != .decl_val) return err;
+            return resolver.externEnumResult(result_ref);
+        };
+        return switch (elem) {
             .scalar => |ty| .{ .scalar = ty },
             .record => |r| .{ .record = r },
             else => unreachable,
@@ -7707,7 +7712,8 @@ pub fn resolveCallback(p: *const Program, key: Inst.Index, body: ?[]const Inst.I
 fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype, arena: Allocator, owner: ?Inst.Index, depth: u32) anyerror!*const Signature {
     if (depth >= 64 or proto.noalias_bits != 0) return error.UnsupportedSignature;
     var named_result: ?Signature.Named = null;
-    const result_type = try p.callbackResult(proto.result, resolver, owner, proto.outer, if (proto.c_convention) null else &named_result);
+    const defer_result = !proto.c_convention or (proto.result.toIndex() != null and p.tag(proto.result.toIndex().?) == .decl_val);
+    const result_type = try p.callbackResult(proto.result, resolver, owner, proto.outer, if (defer_result) &named_result else null);
     var sig: Signature = try .init(arena, proto.params.len, result_type, &.{});
     if (named_result) |named| sig.named_result = try Signature.Named.create(arena, named);
     if (proto.c_convention) sig.useCConvention();

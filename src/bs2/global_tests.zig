@@ -75,6 +75,52 @@ test "global pointer assignment takes the optional payload or the fallback" {
     try tests.checkSource(&s, slot ++ "fn get() ?*i32 { return null; }" ++ body, "start", 42);
 }
 
+test "file exports give aliases the same enum storage and C entry" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const provider =
+        \\pub const E = enum(c_int) { a = -13, b = 513 };
+        \\export var cell: E = .b;
+        \\export const fixed: E = .a;
+        \\export fn give() E { return .b; }
+        \\comptime {
+        \\    @export(&cell, .{ .name = "first" });
+        \\    @export(&cell, .{ .name = "second" });
+        \\    @export(&fixed, .{ .name = "other" });
+        \\    @export(&give, .{ .name = "fetch" });
+        \\}
+    ;
+    const caller =
+        \\const E = @import("provider.zig").E;
+        \\extern var first: E;
+        \\extern var second: E;
+        \\extern const other: E;
+        \\extern fn give() E;
+        \\extern fn fetch() E;
+        \\export fn probe() u8 {
+        \\    var p: *const E = &first;
+        \\    if (p != &second or second != .b) return 1;
+        \\    p = &other;
+        \\    if (p == &first or p.* != .a) return 2;
+        \\    var f: *const fn () callconv(.c) E = &give;
+        \\    if (f != &fetch) return 3;
+        \\    f = &fetch;
+        \\    return if (f() == .b) 73 else 4;
+        \\}
+    ;
+    const image = try s.compileFiles(&.{ .{ .path = "root.zig", .bytes = caller }, .{ .path = "provider.zig", .bytes = provider } }, "probe");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 73 });
+    const twin =
+        \\const A = enum(c_int) { a };
+        \\const B = enum(c_int) { a };
+        \\extern var item: B;
+        \\extern fn get() B;
+    ;
+    try testing.expectError(error.TypeMismatch, s.begin(twin ++ "export fn probe() u8 { var p: *const A = &item; p = &item; return @intFromEnum(p.*); }", "probe"));
+    try testing.expectError(error.TypeMismatch, s.begin(twin ++ "export fn probe() u8 { var f: *const fn () callconv(.c) A = &get; f = &get; return @intFromEnum(f()); }", "probe"));
+}
+
 test "namespace exports keep the enum tag, nested declaration and extern reads distinct" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
