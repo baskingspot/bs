@@ -37620,9 +37620,14 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
         if (elem.incomplete != null and ctx.alignment != null and ctx.alignment != alignment) return error.TypeMismatch;
         return .{ .ptr = ctx.ptr, .base = ctx.base, .local = ctx.local };
     }
-    if (obj == .slice_ptr) {
+    if (obj == .slice_ptr or obj == .pointer) {
         if (base != arg or elem != .incomplete or elem.incomplete != null) return error.TypeMismatch;
-        return obj.slice_ptr.erase(s, writable, optional, alignment);
+        const ptr: Many = if (obj == .slice_ptr) obj.slice_ptr else blk: {
+            const one = obj.pointer;
+            if (one.is_volatile) return error.TypeMismatch;
+            break :blk .{ .elem = one.element(), .ptr = one.ptr, .writable = one.writable, .alignment = one.field_alignment, .allow_zero = one.allow_zero, .local_storage = one.local_storage };
+        };
+        return ptr.erase(s, writable, optional, alignment);
     }
     if (obj != .record) return error.TypeMismatch;
     const r = obj.record;

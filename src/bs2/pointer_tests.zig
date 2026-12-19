@@ -1913,6 +1913,22 @@ test "optional opaque context casts check the address and preserve access" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "const r: *R = @ptrCast(@alignCast(ctx)); _ = r; return 8; } export fn start() u8 { return check(null); }", "start"));
 }
 
+test "erasing a scalar pointer argument preserves its address and access" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const pass =
+        \\fn pass(p: *const u32) usize { return address(p); }
+        \\export fn start() usize { return pass(@ptrFromInt(44)); }
+    ;
+    const read = "fn address(p: *const anyopaque) usize { return @intFromPtr(p); }";
+    try tests.checkSource(&s, pass ++ read, "start", 44);
+    try testing.expectError(error.TypeMismatch, s.begin(pass ++ "fn address(p: *anyopaque) usize { return @intFromPtr(p); }", "start"));
+    try tests.checkSource(&s, read ++
+        \\fn pass(p: *allowzero const u32) usize { return address(p); }
+        \\export fn start() usize { return pass(@ptrFromInt(0)); }
+    , "start", error.ReachedUnreachable);
+}
+
 test "opaque context casts check alignment even before a field load" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
