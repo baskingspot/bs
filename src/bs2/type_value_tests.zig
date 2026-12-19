@@ -3402,6 +3402,51 @@ test "qualified union switch labels use the declared enum in expanded calls" {
     , "start", 42);
 }
 
+test "unionInit resolves slice payloads across runtime and comptime calls" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const source =
+        \\const E = enum(u8) { a = 42, b = 19 };
+        \\const U = union(E) {
+        \\    a: []const u16, b: u8,
+        \\    const sample = .{ .val = @unionInit(U, @tagName(E.a), &.{ 1, 513, 3 }) };
+        \\};
+        \\fn read(u: U) u8 {
+        \\    if (u.a.len != 3 or u.a[1] != 513) return 0;
+        \\    return @backingInt(u);
+        \\}
+    ;
+    try tests.checkSource(&session, source ++ "export fn start() u8 { return read(U.sample.val); }", "start", 42);
+    try tests.checkSource(&session, source ++ "export fn start() u8 { return comptime read(U.sample.val); }", "start", 42);
+}
+
+test "unionInit resolves a tag projected from an anonymous constant" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const E = enum(i20) { x, y, z = -5, const expected = .{ .val = @as(E, .z), .int = @as(i20, -5) }; };
+        \\const U = union(E) { x, y: i32, z, const expected = .{ .val = @unionInit(U, @tagName(E.expected.val), {}), .int = E.expected.int }; };
+        \\fn check(u: U) bool { return @backingInt(u) == E.expected.int; }
+        \\export fn start() u8 { return if (check(U.expected.val)) 42 else 0; }
+    , "start", 42);
+}
+
+test "unionInit resolves a comptime tag name independently of its backing integer" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const E = enum(i8) { a = 47, b = -9 };
+        \\const U = union(E) { a: u8, b: u8 };
+        \\fn check(u: U) bool { return @backingInt(u) == -9 and u.b == 23; }
+        \\export fn start() u8 {
+        \\    const u = @unionInit(U, @tagName(E.b), 23);
+        \\    if (!check(u)) return 1;
+        \\    if (@backingInt(@unionInit(U, @tagName(E.a), 11)) != 47) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "typed union payloads require the declared type and preserve field order" {
     var session = Session.init(gpa);
     defer session.deinit();

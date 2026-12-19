@@ -9366,6 +9366,8 @@ fn anonymousField(s: *Sema, bound: Files.ScalarDecl, name: []const u8) !Local {
     for (body[0 .. body.len - 1]) |step| switch (p.tag(step)) {
         .struct_init_anon => if (step != i) return error.UnsupportedExpression,
         .validate_struct_init_result_ty, .struct_init_field_type, .struct_init, .struct_init_empty, .struct_init_empty_result, .decl_literal, .enum_literal => {},
+        .decl_ref, .tag_name, .field_type_ref, .union_init, .float, .float128 => {},
+        .array_init_ref, .array_init_elem_type, .validate_array_init_ref_ty, .validate_ref_ty => {},
         .int_type, .int, .negate, .add, .shl, .as_shift_operand, .typeof_log2_int_type, .as_node, .bitcast => {},
         .decl_val, .type_info, .ref, .field_ptr, .field_ptr_load, .optional_payload_safe => {},
         else => return error.UnsupportedExpression,
@@ -13426,6 +13428,9 @@ fn unionArgumentValue(s: *Sema, operand: Local, fields: *const UnionType, ordina
             leaf.wide.hi = try s.runtimeValue(leaf.wide.hi);
         } else if (leaf.* == .record) {
             leaf.* = try s.recordCopy(leaf.record);
+        } else if (leaf.* == .sequence) {
+            leaf.sequence.ptr = try s.add(.{ .width = .qword, .kind = .{ .copy = leaf.sequence.ptr } });
+            leaf.sequence.len = try s.runtimeValue(leaf.sequence.len);
         } else if (leaf.* != .void_value and leaf.* != .union_slice) {
             const ty, const input = try s.localWord(leaf.*);
             leaf.* = .typed(ty, try s.runtimeValue(input));
@@ -23619,8 +23624,7 @@ fn aggregateInit(s: *Sema, i: Inst.Index, depth: u32, declared: ?Inst.Ref) anyer
     const p = &s.file.program;
     if (p.tag(i) == .union_init) {
         const data = p.zir.extraData(Inst.UnionInit, p.data(i).pl_node.payload_index).data;
-        const name = data.field_name.toIndex() orelse return error.UnsupportedExpression;
-        if (p.tag(name) != .str) return error.UnsupportedExpression;
+        const name = try s.stringArgument(data.field_name, depth + 1);
         const fields = try s.localUnion(data.union_type) orelse return error.TypeMismatch;
         if (declared) |dest| if (try s.localUnion(dest) != fields) return error.TypeMismatch;
         // unionInit applies the field coercion itself. Keep explicit casts.
@@ -23631,7 +23635,7 @@ fn aggregateInit(s: *Sema, i: Inst.Index, depth: u32, declared: ?Inst.Ref) anyer
                 operand = cast.operand;
             };
         };
-        return s.unionInit(fields, &.{.{ .name = p.data(name).str.get(p.zir), .operand = operand, .field_type = .none }}, null, depth);
+        return s.unionInit(fields, &.{.{ .name = name, .operand = operand, .field_type = .none }}, null, depth);
     }
     if (p.tag(i) == .struct_init_empty) return s.emptyAggregate(p.data(i).un_node.operand, declared, depth);
     if (p.tag(i) == .struct_init) return s.structLiteral(try s.readStruct(p, i), declared, null, depth);
@@ -25231,7 +25235,7 @@ fn immutableArray(s: *Sema, array: Program.Array, depth: u32) !Local {
     const stride = elem.layout().size;
     if (elem != .scalar or stride == 0) return s.initArray(array, null, depth);
     // An empty array only needs the already coerced sentinel bits.
-    if (array.len() != 0 and (s.evaluation.depth != 0 or (elem.scalar != .integer and elem.scalar != .boolean))) return s.initArray(array, null, depth);
+    if (array.len() != 0 and elem.scalar != .integer and elem.scalar != .boolean) return s.initArray(array, null, depth);
     const storage = try array.layout();
     const bytes = try s.arena.alloc(u8, @max(1, storage.size));
     @memset(bytes, 0);
@@ -44502,6 +44506,17 @@ fn stringView(s: *Sema, arg: Inst.Ref, depth: u32) !Program.Argument.String {
     const p = &s.file.program;
     const i = arg.toIndex() orelse return error.TypeMismatch;
     if (p.tag(i) == .str) return .whole(p.data(i).str.get(p.zir));
+    if (p.tag(i) == .block_comptime) {
+        if (depth >= 64) return error.ExpressionTooDeep;
+        const block = p.zir.extraData(Inst.BlockComptime, p.data(i).pl_node.payload_index);
+        const body = p.zir.bodySlice(block.end, block.data.body_len);
+        // Resolve a pure tag name here so storageView can prove its bytes are static.
+        for (body[0 .. body.len - 1]) |step| switch (p.tag(step)) {
+            .decl_ref, .decl_val, .ref, .field_ptr, .field_ptr_load, .enum_literal, .tag_name, .dbg_stmt => {},
+            else => return error.UnsupportedExpression,
+        };
+        return s.stringView(try p.result(body), depth + 1);
+    }
     if (p.tag(i) == .decl_val) {
         var binding = try s.bindData(.decl(try p.declName(arg)), s.next_order) orelse return error.TypeMismatch;
         if (binding.dependency.kind != .string or binding.dependency.sequence_form == .array) return error.TypeMismatch;
