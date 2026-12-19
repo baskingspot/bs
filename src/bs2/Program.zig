@@ -7460,6 +7460,10 @@ pub const Signature = struct {
             .elem = .{ .record = record },
             .passing = .forSlice(!slice.writable, false),
         };
+        if (slice.sentinel == null and elem == .type_arg and elem.type_arg == .pointer) return .{
+            .elem = .{ .slice = try .fromInfo(elem.type_arg.pointer) },
+            .passing = .forSlice(!slice.writable, false),
+        };
         if (elem != .type_arg or elem.type_arg != .optional_many) return sig.resolveSlice(slice);
         const ptr = elem.type_arg.optional_many;
         const sentinel = slice.sentinel orelse return .optionalMany(ptr, !slice.writable, null);
@@ -7660,7 +7664,7 @@ pub const Signature = struct {
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
                 const size = p.data(index).ptr_type.size;
                 slice.alignment = try resolver.resultAlignment(decl, index, sig.instance);
-                if (slice.elem == .address or slice.elem == .record or slice.elem == .union_storage) {
+                if (slice.elem == .address or slice.elem == .record or slice.elem == .union_storage or slice.elem == .slice) {
                     if (size != .slice) return error.UnsupportedSignature;
                 } else {
                     if (slice.elem != .scalar or slice.elem.scalar != .integer) return error.UnsupportedSignature;
@@ -9002,6 +9006,10 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             if (!ptr.passing.isSlice() and !ptr.passing.isMany()) return error.UnsupportedSignature;
             if (try p.tableElement(ptr)) |elem|
                 break :blk .{ .error_slice = .{ .payload = .{ .elem = elem, .passing = ptr.passing }, .errors = set } };
+            if (ptr.passing.isSlice()) if (try pointer.decode(&p.zir, ptr.elem)) |child| {
+                const elem = try Element.sliceType(child);
+                break :blk .{ .error_slice = .{ .payload = .{ .elem = elem, .passing = ptr.passing }, .errors = set } };
+            };
             const slice: Result.Slice = if (ptr.elem.toIndex()) |elem| slice: {
                 if (generic.captureSlot(p.zir, elem) != null)
                     break :slice try (context orelse return error.UnsupportedSignature).factory.capturedSlice(p, elem, ty.payload);

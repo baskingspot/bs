@@ -9,6 +9,31 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "fallible generic allocation returns a writable table of sentinel slices" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var storage: [4]usize = undefined;
+        \\fn reserve(comptime T: type, buf: [*]align(8) u8, n: usize) error{Full}![]align(@alignOf(T)) T {
+        \\    if (n > 2) return error.Full;
+        \\    const ptr: [*]align(@alignOf(T)) T = @ptrCast(buf);
+        \\    return ptr[0..n];
+        \\}
+        \\fn fill(name: [:0]const u8, n: usize) error{Full}![]const [:0]const u8 {
+        \\    const rows = try reserve([:0]const u8, @ptrCast(&storage), n);
+        \\    rows[0] = "";
+        \\    rows[1] = name;
+        \\    return rows;
+        \\}
+        \\export fn start() u8 {
+        \\    if (fill("bad", 3)) |_| return 3 else |_| {}
+        \\    const rows = fill("x*", 2) catch return 1;
+        \\    if (rows[0].len != 0 or rows[1].len != 2) return 2;
+        \\    return rows[1][1];
+        \\}
+    , "start", 42);
+}
+
 test "a default failure stores the field's error code without reading a record payload" {
     var s = Session.init(gpa);
     defer s.deinit();

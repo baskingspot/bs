@@ -21164,6 +21164,8 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                         const aligned = try pointer.aligned(&p.zir, ty);
                         if (s.locals.get(try p.typeOperand(aligned.child))) |child| {
                             const elem: ?Program.Element = if (child == .tagged_type) .{ .union_storage = child.tagged_type } else aggregate_elem: {
+                                if (child == .type_value and child.type_value == .pointer and child.type_value.pointer.size == .slice)
+                                    break :aggregate_elem .{ .slice = try .fromInfo(child.type_value.pointer) };
                                 const record = if (child == .namespace_ref) try s.tryImportRecord(child.namespace_ref) else recordIdentity(child);
                                 break :aggregate_elem if (record) |r| .{ .record = r } else null;
                             };
@@ -27910,10 +27912,13 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, source: 
     // A new allocation can arrive as a many pointer or a bounded byte
     // slice. Neither may introduce a borrow from this frame.
     var column = false;
-    if (s.evaluation.depth == 0 and source == .slice_ptr and (target.passing == .many or target.passing == .mutable_many)) {
+    const runtime_many = s.evaluation.depth == 0 and source == .slice_ptr and (target.passing == .many or target.passing == .mutable_many);
+    if (runtime_many) {
         if (source.slice_ptr.column) |attr| column = try s.backedField(attr, elem);
     }
-    if (elem == .slice and !column) return error.UnsupportedExpression;
+    if (elem == .slice and !column) {
+        if (!runtime_many or source.slice_ptr.local_storage or !source.slice_ptr.elem.same(.byte)) return error.UnsupportedExpression;
+    }
     if (elem == .record and elem.record.hasBorrow(.any)) {
         if (s.evaluation.depth != 0) return error.TypeMismatch;
         const allowed = switch (source) {
@@ -32792,15 +32797,22 @@ fn storeDescriptor(s: *Sema, slot: Descriptor, offset: u32, operand: Inst.Ref, d
             if (s.file.program.tag(operand.toIndex() orelse return error.UnsupportedBody) != .param) return error.UnsupportedBody;
             s.retention.stores_descriptor = true;
         } else {
-            // The descriptor may outlive this call, but never its caller.
-            // Require that caller to supply private storage at this ABI slot.
             if (s.evaluation.depth != 0 or s.inline_depth != 0 or s.query_depth != 0 or s.caller.decl.linkage == .@"export") return error.UnsupportedBody;
             const table = slot.table orelse return error.UnsupportedBody;
             const base = std.math.cast(ir.Ref, @backingInt(table)) orelse return error.UnsupportedBody;
-            const kind = s.values.items[base].kind;
-            if (kind != .parameter) return error.UnsupportedBody;
-            if (s.retention.scratch_output) |other| if (other.slot != kind.parameter) return error.UnsupportedBody;
-            s.retention.scratch_output = .{ .slot = kind.parameter, .site = .{ .line = s.debugLine().?, .column = s.location.column } };
+            switch (s.values.items[base].kind) {
+                // A table loaded from a fallible call can publish its children.
+                .load => {
+                    if (slot.local_storage) return error.UnsupportedBody;
+                    s.retention.stores_descriptor = true;
+                },
+                // Require the caller to supply private storage at this ABI slot.
+                .parameter => |index| {
+                    if (s.retention.scratch_output) |other| if (other.slot != index) return error.UnsupportedBody;
+                    s.retention.scratch_output = .{ .slot = index, .site = .{ .line = s.debugLine().?, .column = s.location.column } };
+                },
+                else => return error.UnsupportedBody,
+            }
         }
     }
     try s.writeSliceField(slot.ptr, offset, seq);
