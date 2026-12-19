@@ -188,6 +188,40 @@ test "atomic loads of optional callbacks preserve the checked pointer and null" 
     try testing.expectError(error.TypeMismatch, s.begin(types ++ " align(4)" ++ load ++ "?F, &slot, .seq_cst" ++ end, "start"));
 }
 
+test "atomic stores publish nullable callback addresses with the requested order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const F = *align(1) const fn (usize) callconv(.c) usize;
+        \\const G = *align(1) const fn (u32) callconv(.c) usize;
+        \\var slot: ?F = null;
+        \\fn add(x: usize) callconv(.c) usize { return x + 7; }
+        \\fn publish(address: usize) usize {
+        \\    const ptr: ?F = @ptrFromInt(address);
+        \\    @atomicStore(?F, &slot, ptr, .monotonic);
+        \\    if (ptr) |f| return f(4);
+        \\    return 5;
+        \\}
+        \\export fn start() usize {
+    ;
+    try tests.checkSource(&s, prefix ++
+        \\    if (publish(@intFromPtr(&add)) != 11) return 1;
+        \\    const f = @atomicLoad(?F, &slot, .acquire).?;
+        \\    if (publish(0) != 5 or @atomicLoad(?F, &slot, .unordered) != null) return 2;
+        \\    @atomicStore(?F, &slot, &add, .release);
+        \\    if (slot.? != f) return 3;
+        \\    @atomicStore(?F, &slot, null, .seq_cst);
+        \\    if (slot != null) return 4;
+        \\    @atomicStore(?F, &slot, f, .unordered);
+        \\    return slot.?(36);
+        \\}
+    , "start", 43);
+    inline for (.{ "?F, &slot, null, .acquire", "?F, &slot, null, .acq_rel", "?G, &slot, null, .release", "usize, &slot, 0, .monotonic" }) |args| {
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "@atomicStore(" ++ args ++ "); return 0; }", "start"));
+    }
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const wrong: ?G = null; @atomicStore(?F, &slot, wrong, .release); return 0; }", "start"));
+}
+
 test "atomic order restrictions and pointer identity" {
     var s = Session.init(gpa);
     defer s.deinit();

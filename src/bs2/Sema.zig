@@ -15864,6 +15864,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 },
                 else => {},
             };
+            if (try s.optionalCallbackValue(cast.dest_type, cast.operand, depth)) |value| return value;
             if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .ptr_type) if (try p.callbackType(dest, null)) |sig| return .{ .function_pointer = .{
                 .signature = sig,
                 .ptr = try s.callbackArgument(cast.operand, sig, depth),
@@ -18036,6 +18037,33 @@ fn callbackConstant(s: *Sema, arg: Inst.Ref, depth: u32) !?FunctionPointer {
     try s.reads.append(s.arena, .declSource(p, found.file));
     try s.reads.append(s.arena, .declSource(p, p.decls.getIndex(try p.declName(cast.dest_type)).?));
     return .{ .signature = sig, .ptr = try s.addressFromInt(op, sig.codeAlignmentBytes(), depth, false) };
+}
+
+fn optionalCallbackValue(s: *Sema, ty: Inst.Ref, arg: Inst.Ref, depth: u32) !?Local {
+    const p = &s.file.program;
+    const alias = try p.optionalCallbackAlias(ty) orelse return null;
+    try s.reads.append(s.arena, .declSource(p, alias.index));
+    return .{ .optional_callback = .{
+        .signature = alias.signature,
+        .ptr = try s.optionalCallbackArgument(arg, alias.signature, depth),
+    } };
+}
+
+fn optionalCallbackArgument(s: *Sema, arg: Inst.Ref, expected: *const Program.Signature, depth: u32) !ir.Ref {
+    if (arg == .null_value) return s.coerce(.{ .literal = 0 }, usize_type);
+    if (try s.findLocal(arg)) |local| {
+        if (local == .optional_callback) {
+            const fp = local.optional_callback;
+            if (fp.signature != expected) {
+                const params = try s.callbackParams(expected);
+                if (expected.codeAlignmentBytes() > fp.signature.codeAlignmentBytes() or !try params.matches(s, try s.callbackParams(fp.signature), false)) return error.TypeMismatch;
+            }
+            return fp.ptr;
+        }
+    } else if (arg.toIndex()) |i| {
+        if (s.file.program.tag(i) == .ptr_from_int) return s.addressFromInt(i, expected.codeAlignmentBytes(), depth, true);
+    }
+    return s.callbackArgument(arg, expected, depth);
 }
 
 fn callbackArgument(s: *Sema, arg: Inst.Ref, expected: *const Program.Signature, depth: u32) !ir.Ref {
@@ -22271,6 +22299,7 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
             const value = try s.optionalNever(rhs, 0);
             return value;
         }
+        if (try s.optionalCallbackValue(ty, rhs, 0)) |value| return value;
         if (try s.optionalAggregateType(child)) |binding| return s.optionalAggregateValue(binding, rhs, stores);
         if (try s.localUnion(child)) |u| if (u.kind == .@"extern") {
             if (rhs == .null_value) return .{ .optional_union_slot = try s.unionSlot(u, try s.coerce(.{ .literal = 0 }, usize_type)) };
@@ -26686,6 +26715,15 @@ fn floatRmw(s: *Sema, ptr: @FieldType(Local, "scalar_ptr"), operand: Inst.Ref, o
     } } }) };
 }
 
+fn atomicStore(s: *Sema, ptr: ir.Ref, width: ir.Width, value: ir.Ref, order: std.lang.AtomicOrder) !Local {
+    _ = try s.add(.{ .width = width, .kind = .{ .atomic_store = .{
+        .ptr = ptr,
+        .value = value,
+        .seq_cst = order == .seq_cst,
+    } } });
+    return .void_value;
+}
+
 fn lowerAtomic(s: *Sema, comptime Args: type, inst: Inst.Index, depth: u32) !Local {
     const p = &s.file.program;
     const data = p.data(inst).pl_node;
@@ -26698,7 +26736,14 @@ fn lowerAtomic(s: *Sema, comptime Args: type, inst: Inst.Index, depth: u32) !Loc
         else => unreachable,
     };
     if (invalid) |message| return s.invalidOrder(data.src_node, 1, message);
-    if (Args == Inst.AtomicLoad) if (try p.optionalCallbackAlias(args.elem_type)) |alias| {
+    // AstGen carries the store's element type on the value coercion.
+    const store = if (Args == Inst.AtomicStore) blk: {
+        const i = args.operand.toIndex() orelse break :blk null;
+        if (p.tag(i) != .as_node) break :blk null;
+        break :blk p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+    } else null;
+    const elem = if (Args == Inst.AtomicLoad) args.elem_type else if (store) |cast| cast.dest_type else .none;
+    if (elem != .none) if (try p.optionalCallbackAlias(elem)) |alias| {
         const binding = try s.globalBinding(args.ptr) orelse return error.TypeMismatch;
         const g = binding.dependency.kind.global;
         if (g.storage != .direct or g.ty != .callback) return error.TypeMismatch;
@@ -26710,6 +26755,11 @@ fn lowerAtomic(s: *Sema, comptime Args: type, inst: Inst.Index, depth: u32) !Loc
             if (!try expected.matches(s, try s.callbackParams(g.ty.callback), true)) return error.TypeMismatch;
         }
         try s.reads.append(s.arena, .declSource(p, alias.index));
+        if (Args == Inst.AtomicStore) {
+            if (g.read_only) return error.TypeMismatch;
+            const value = try s.optionalCallbackArgument(store.?.operand, alias.signature, depth);
+            return s.atomicStore(ptr, .qword, value, order);
+        }
         return .{ .optional_callback = .{
             .signature = alias.signature,
             .ptr = try s.add(.{ .width = .qword, .kind = .{ .atomic_load = ptr } }),
@@ -26732,14 +26782,7 @@ fn lowerAtomic(s: *Sema, comptime Args: type, inst: Inst.Index, depth: u32) !Loc
         return cell.result(try s.add(.{ .width = width, .kind = .{ .atomic_load = ptr.ptr } }));
     }
     const value = try cell.operand(s, args.operand, depth);
-    if (Args == Inst.AtomicStore) {
-        _ = try s.add(.{ .width = width, .kind = .{ .atomic_store = .{
-            .ptr = ptr.ptr,
-            .value = value,
-            .seq_cst = order == .seq_cst,
-        } } });
-        return .void_value;
-    }
+    if (Args == Inst.AtomicStore) return s.atomicStore(ptr.ptr, width, value, order);
     if (cell.enumeration != null and op != .Xchg) return error.TypeMismatch;
     return cell.result(try s.add(.{ .width = width, .kind = .{ .atomic_rmw = .{
         .ptr = ptr.ptr,
@@ -29597,7 +29640,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         }
         if (ty == .scalar) return s.storeScalar(ptr, 0, ty.scalar, store.rhs, 0);
         if (ty == .callback) {
-            const value = if (store.rhs == .null_value) try s.coerce(.{ .literal = 0 }, usize_type) else try s.callbackArgument(store.rhs, ty.callback, 0);
+            const value = try s.optionalCallbackArgument(store.rhs, ty.callback, 0);
             _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = 0, .value = value } } });
             return;
         }
@@ -34437,7 +34480,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
     }
     if (result == .callback) return s.endReturn(try s.callbackArgument(ref, result.callback, depth));
     if (result == .optional_callback) {
-        const ptr = if (ref == .null_value) try s.coerce(.{ .literal = 0 }, usize_type) else try s.callbackArgument(ref, result.optional_callback, depth);
+        const ptr = try s.optionalCallbackArgument(ref, result.optional_callback, depth);
         return s.endReturn(ptr);
     }
     if (result == .optional_single or result == .error_optional_single) {
