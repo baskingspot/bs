@@ -7,6 +7,63 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "scalar pointer prongs borrow the operand or a constant inline item" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(n: usize) usize {
+        \\    var x = n;
+        \\    switch (x) {
+        \\        10 => |*p| {
+        \\            if (@TypeOf(p) != *usize) return 0;
+        \\            p.* = 42;
+        \\        },
+        \\        inline 73 => |*p| {
+        \\            if (@TypeOf(p) != *const usize) return 0;
+        \\            x = 3;
+        \\            return p.*;
+        \\        },
+        \\        else => {},
+        \\    }
+        \\    return x;
+        \\}
+        \\export fn answer() usize {
+        \\    if (pick(19) != 19 or pick(73) != 73) return 0;
+        \\    return pick(10);
+        \\}
+    , "answer", 42);
+}
+
+test "inline error fallback specializes each remaining name" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn pick(n: u8) u8 {
+        \\    const E = error{ Z, A, Q };
+        \\    var x = E.A;
+        \\    if (n == 1) x = error.Z;
+        \\    if (n == 2) x = error.Q;
+        \\    switch (x) {
+        \\        error.A => {},
+        \\        inline else => |v| comptime if (v == error.A) @compileError("excluded"),
+        \\    }
+        \\    switch (x) {
+        \\        error.A => {},
+        \\        inline else => |v| return if (v == error.Z) 73 else 19,
+        \\    }
+        \\    return 42;
+        \\}
+        \\export fn answer() u8 {
+        \\    if (pick(1) != 73 or pick(2) != 19) return 0;
+        \\    return pick(0);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "answer", 42);
+    var bad = source.*;
+    bad[std.mem.find(u8, source, "A) @compileError").?] = 'Q';
+    try testing.expectError(error.ComptimeError, s.compile(&bad, "answer"));
+}
+
 test "slice destinations coerce each switch arm before joining its pointer and length" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

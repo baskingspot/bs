@@ -5684,7 +5684,13 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     continue;
                 }
                 const sel = try s.typeSwitch(block) orelse {
-                    if (p.tag(block) == .switch_block_ref) return unsupported;
+                    if (p.tag(block) == .switch_block_ref) {
+                        const ptr = s.locals.get(dispatch.main_operand) orelse return unsupported;
+                        if (ptr != .pointer) return unsupported;
+                        const key, const sw = try s.typedSwitch(block, depth, .returns, try s.loadPointer(ptr.pointer));
+                        if (try s.statementSwitch(block, stmt, key, sw, result, depth)) return true;
+                        continue;
+                    }
                     if (s.loop_continue != null or s.inline_loop != null) {
                         const key, const sw = try s.decodeSwitch(block, depth, if (s.inline_loop != null) .inline_loop else .loop_statement);
                         if (try s.statementSwitch(block, stmt, key, sw, result, depth)) return true;
@@ -48403,7 +48409,7 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
         }
         return selected;
     };
-    if (by_ref) return error.UnsupportedExpression;
+    if (by_ref) return null;
     const bound = try s.findLocal(block.main_operand);
     if (bound) |local| {
         if (local == .enum_value) if (Program.generic.captureSlot(p.zir, operand)) |slot| {
@@ -48804,6 +48810,13 @@ fn bindSwitchCapture(s: *Sema, key: Operand, sw: switch_cases.Switch, arm: switc
     if (arm.capture_item) |item| if (key == .value) {
         value = .typed(key.value.ty, try s.add(try s.constant(item.first, key.value.ty)));
     };
+    if (arm.storage_capture == .by_val) return s.locals.put(s.arena, capture.ref, .{ .integer = value });
+    if (arm.storage_capture == .by_ref) {
+        // Only ordinary captures alias the operand. An inline capture
+        // points to the label even after the operand changes.
+        const ptr = if (arm.capture_item != null) try s.stackInteger(value.value, false) else s.locals.get(sw.operand).?.pointer;
+        return s.locals.put(s.arena, capture.ref, .{ .pointer = ptr });
+    }
     if (s.locals.getPtr(capture.ref)) |bound| switch (bound.*) {
         .wide, .wide_int, .spill, .packed_words => return,
         inline .record, .pointer, .scalar_ptr => |*v| {

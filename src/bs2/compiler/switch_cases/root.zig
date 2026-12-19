@@ -88,6 +88,8 @@ pub const Arm = struct {
     terminal_statements: bool,
     forwarded_error: ?[]const u8,
     error_capture: ?*const ErrorCapture = null,
+    /// A switch on storage may mix pointer and value prongs.
+    storage_capture: Inst.SwitchBlock.ProngInfo.Capture = .none,
     /// A single label or an inline specialization makes a capture known.
     capture_item: ?*const Range = null,
 
@@ -378,7 +380,8 @@ pub const Transition = union(enum) {
 pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, labels: anytype, mode: Mode) !Switch {
     const named = @TypeOf(labels) != @TypeOf(null) and @TypeOf(labels).named;
     const tag = zir.instructions.items(.tag)[@backingInt(i)];
-    if (tag != .switch_block and !(named and tag == .switch_block_err_union)) return error.UnsupportedExpression;
+    const by_ref = tag == .switch_block_ref and !named and mode == .returns;
+    if (tag != .switch_block and !by_ref and !(named and tag == .switch_block_err_union)) return error.UnsupportedExpression;
     const block = zir.getSwitchBlock(i);
     if (block.has_continue != (mode == .dispatch)) return error.UnsupportedExpression;
     const open_tags = if (block.has_under) blk: {
@@ -404,11 +407,11 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
     const errors = named and !value_operand and mode != .dispatch;
     const residual = if (block.else_case) |fallback| errors and fallback.capture == .by_val and labels.count() != null else false;
     const other: ?Arm = if (block.else_case) |fallback| blk: {
-        const bind = by_value or recovery;
-        if (!residual and fallback.capture != .none and !(bind and fallback.capture == .by_val)) return error.UnsupportedExpression;
+        if (fallback.capture == .by_ref and !by_ref) return error.UnsupportedExpression;
+        if (fallback.capture == .by_val and !residual and !by_value and !recovery) return error.UnsupportedExpression;
         if (fallback.is_inline and !residual and !recovery and !inline_else) return error.UnsupportedExpression;
         if (fallback.has_tag_capture) return error.UnsupportedExpression;
-        captured = fallback.capture == .by_val;
+        captured = fallback.capture != .none;
         if (residual) break :blk try reader.arm(fallback.body, .@"else", true);
         if (!named and (mode == .expression or mode == .inferred)) if (errorFallback(zir, block)) |ret| break :blk .init(fallback.body, ret.toRef(), .@"else");
         if (mode == .loop_statement) if (directExit(zir, fallback.body, .@"break")) |exit| {
@@ -416,7 +419,9 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
             if (zir.extraData(Inst.Break, br.payload_index).data.block_inst != i)
                 break :blk .init(fallback.body, exit.toRef(), .@"else");
         };
-        break :blk try reader.arm(fallback.body, .@"else", false);
+        var arm = try reader.arm(fallback.body, .@"else", false);
+        if (by_ref) arm.storage_capture = fallback.capture;
+        break :blk arm;
     } else null;
     // An explicit unnamed tag occupies a slot without covering a named tag.
     const capacity = if (open_tags) |tags| @min(max_items, count + tags.len) else if (named and residual) @max(count, labels.count().?) else count;
@@ -431,9 +436,10 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
     while (it.next()) |c| {
         const info = c.prong_info;
         const capture = errors and info.capture == .by_val;
-        if (info.capture != .none and !capture and !(by_value and info.capture == .by_val)) return error.UnsupportedExpression;
+        if (info.capture == .by_ref and !by_ref) return error.UnsupportedExpression;
+        if (info.capture == .by_val and !capture and !by_value) return error.UnsupportedExpression;
         if (info.has_tag_capture or (info.is_inline and !capture and !recovery and !specialize)) return error.UnsupportedExpression;
-        captured = captured or info.capture == .by_val;
+        captured = captured or info.capture != .none;
         const raw = reader.take(info.body_len);
         var items = ranges[used..][0 .. c.item_infos.len + c.range_infos.len];
         var has_under = false;
@@ -494,6 +500,7 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
             n_cases += try reader.errorCases(arena, storage[n_cases..], arm, labels.errorNames(), items, info.is_inline);
         } else {
             storage[n_cases] = .{ .ranges = items, .arm = arm };
+            if (by_ref) storage[n_cases].arm.storage_capture = info.capture;
             if (value_operand and info.capture == .by_val and c.item_infos.len == 1 and c.range_infos.len == 0)
                 storage[n_cases].arm.capture_item = &items[0];
             n_cases += 1;
@@ -643,19 +650,23 @@ fn expandInline(arena: Allocator, cases: []const Case, infos: []const Inst.Switc
             while (true) : (value += 1) {
                 items[used] = .{ .first = value, .last = value };
                 result[n] = .{ .ranges = items[used..][0..1], .arm = case.arm };
-                if (info.capture == .by_val) result[n].arm.capture_item = &items[used];
+                if (info.capture != .none) result[n].arm.capture_item = &items[used];
                 n += 1;
                 used += 1;
                 if (value == range.last) break;
             }
         }
     }
-    for (missing, 0..) |*item, index| {
-        result[n] = .{ .ranges = missing[index..][0..1], .arm = other.? };
-        result[n].arm.capture_item = item;
-        n += 1;
-    }
+    if (missing.len != 0) n += specializeElse(result[n..], missing, other.?);
     return result[0..n];
+}
+
+fn specializeElse(out: []Case, missing: []const Range, arm: Arm) usize {
+    for (missing, 0..) |*item, index| {
+        out[index] = .{ .ranges = missing[index..][0..1], .arm = arm };
+        out[index].arm.capture_item = item;
+    }
+    return missing.len;
 }
 
 // Keep wide endpoints as ZIR references: even one unsigned endpoint can
@@ -766,7 +777,8 @@ const Reader = struct {
         if (operand != .void_value) {
             const i = operand.toIndex() orelse return error.UnsupportedBody;
             const tags = r.zir.instructions.items(.tag);
-            if (r.mode != .statement and r.mode != .error_statement and !(r.mode == .returns and tags[@backingInt(r.target)] == .switch_block)) return error.UnsupportedBody;
+            const tag = tags[@backingInt(r.target)];
+            if (r.mode != .statement and r.mode != .error_statement and !(r.mode == .returns and (tag == .switch_block or tag == .switch_block_ref))) return error.UnsupportedBody;
             switch (tags[@backingInt(i)]) {
                 .block, .block_comptime, .switch_block, .loop, .@"try", .call, .field_call, .builtin_call => {},
                 else => return error.UnsupportedBody,
