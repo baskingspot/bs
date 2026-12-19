@@ -15912,7 +15912,24 @@ const NamedParams = struct {
 
     pub fn declaredRecord(params: *NamedParams, child: Program.StructFields.Declaration) !*const Program.Record {
         const s = params.sema;
+        if (child.schema().captures.len != 0) if (params.enclosing) |scope| if (RecordAttributes.elementOwner(scope, child)) |outer| {
+            const p = &child.file.program;
+            const name = namespace.declaringName(&p.zir, p.zir.typeDecls(outer.owner), child.inst) orelse return error.UnsupportedCapture;
+            var element: NamedParams = .{ .sema = s, .file = child.file, .enclosing = null, .call = params.call };
+            return outer.childRecord(s.symbols, p, child.inst, p.zir.nullTerminatedString(name), &element);
+        };
         return s.resolveValueRecord(.init(s.files.by_path.getIndex(child.file.path).?, child.inst, null));
+    }
+
+    pub fn factoryAlias(params: *NamedParams, outer: *const Program.Factory, name: []const u8) !Program.TypeValue {
+        const s = params.sema;
+        const p = &params.file.program;
+        const member = try names.findMember(&p.zir, outer.scope, p.zir.typeDecls(outer.owner), name) orelse return error.MissingMember;
+        var walk: ScalarWalk = .specialization(params.file, outer);
+        const value = try s.scalarBindingValue(.{ .file = params.file, .decl = p.zir.getDeclaration(member), .index = null, .owner = outer.owner }, &walk, 0, false);
+        try s.visit(walk.reached.items);
+        if (value != .type_value) return error.TypeMismatch;
+        return value.type_value;
     }
 
     pub fn enumResult(params: *NamedParams, ty: *const Enum, optional: bool) !Program.Result {
@@ -63580,18 +63597,20 @@ const RecordAttributes = struct {
     }
 
     // A nested schema's slots belong to the factory that declared it, not
-    // the one iterating its fields. Resolve only the requested field.
-    fn capturedType(a: RecordAttributes, s: *Sema) !?Local {
-        const scope = s.caller.enclosing orelse return null;
-        // A nested receiver can project a column of its parent's schema.
+    // the one iterating its fields or returning a whole element.
+    fn elementOwner(scope: Program.Enclosing, owner: Program.StructFields.Declaration) ?*const Program.Factory {
         const factory = (scope.factory_parent orelse &scope).factory orelse return null;
         const field_scope = factory.field_scope orelse return null;
-        const outer = field_scope.owner orelse return null;
+        for (factory.args) |arg| {
+            if (arg == .inline_struct and arg.inline_struct == .declared and std.meta.eql(arg.inline_struct.declared, owner)) return field_scope.owner;
+        }
+        return null;
+    }
+
+    fn capturedType(a: RecordAttributes, s: *Sema) !?Local {
+        const outer = elementOwner(s.caller.enclosing orelse return null, a.owner) orelse return null;
         const file = a.owner.file;
         const p = &file.program;
-        for (factory.args) |arg| {
-            if (arg == .inline_struct and arg.inline_struct == .declared and std.meta.eql(arg.inline_struct.declared, a.owner)) break;
-        } else return null;
         const body = a.field().type_body;
         if (body.len != 2 or try p.result(body) != body[0].toRef()) return null;
         const slot = Program.generic.captureSlot(p.zir, body[0]) orelse return null;
@@ -63603,12 +63622,8 @@ const RecordAttributes = struct {
                 else => error.UnsupportedCapture,
             },
             .decl_val => |name| {
-                const member = try names.findMember(&p.zir, outer.scope, p.zir.typeDecls(outer.owner), p.zir.nullTerminatedString(name)) orelse return error.MissingMember;
-                var walk: ScalarWalk = .specialization(file, outer);
-                const value = try s.scalarBindingValue(.{ .file = file, .decl = p.zir.getDeclaration(member), .index = null, .owner = outer.owner }, &walk, 0, false);
-                try s.visit(walk.reached.items);
-                if (value != .type_value) return error.TypeMismatch;
-                return .{ .type_value = value.type_value };
+                var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
+                return .{ .type_value = try params.factoryAlias(outer, p.zir.nullTerminatedString(name)) };
             },
             else => return null,
         }

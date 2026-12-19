@@ -1163,6 +1163,55 @@ test "a sibling table alias follows the returned factory's field namespace" {
     try tests.checkFiles(&s, &files, "start", 24);
 }
 
+test "a nested view returns its outer factory's record with specialized fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const tables = @import("tables.zig");
+        \\const Map = struct {
+        \\    const Table = tables.Table([]const u8, []const u8, false);
+        \\    table: Table,
+        \\};
+        \\export fn start() u8 {
+        \\    const map = Map{ .table = .{ .entries = .{ .len = 2 } } };
+        \\    return map.table.read();
+        \\}
+        },
+        .{ .path = "tables.zig", .bytes =
+        \\const storage = @import("storage.zig");
+        \\pub fn Table(comptime K: type, comptime V: type, comptime store_hash: bool) type {
+        \\    return struct {
+        \\        const Hash = if (store_hash) u32 else void;
+        \\        const Data = struct { hash: Hash, key: K, value: V };
+        \\        const Items = storage.List(Data);
+        \\        entries: Items,
+        \\        pub fn read(self: @This()) u8 {
+        \\            const item = self.entries.get();
+        \\            if (item.value.len != 3 or item.key.len != 2) return 0;
+        \\            return item.key[1];
+        \\        }
+        \\    };
+        \\}
+        },
+        .{ .path = "storage.zig", .bytes =
+        \\pub fn List(comptime T: type) type {
+        \\    return struct {
+        \\        len: usize,
+        \\        const View = struct {
+        \\            len: usize,
+        \\            fn get(self: View) T {
+        \\                return .{ .hash = {}, .key = "x*"[0..self.len], .value = "xyz" };
+        \\            }
+        \\        };
+        \\        fn view(self: @This()) View { return .{ .len = self.len }; }
+        \\        pub fn get(self: @This()) T { return self.view().get(); }
+        \\    };
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "sibling table methods follow the returned declaration and its captures across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

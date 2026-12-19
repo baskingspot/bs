@@ -5440,7 +5440,7 @@ pub const Factory = struct {
         return record;
     }
 
-    fn childRecord(f: *const Factory, arena: Allocator, p: *const Program, inst: Inst.Index, name: []const u8, resolver: anytype) !*const Record {
+    pub fn childRecord(f: *const Factory, arena: Allocator, p: *const Program, inst: Inst.Index, name: []const u8, resolver: anytype) !*const Record {
         // The child has its own capture indices, but nested slots refer to this specialization.
         const child = try arena.create(Factory);
         child.* = .init(f.origin, inst, &.{}, &.{});
@@ -5530,11 +5530,17 @@ pub const Factory = struct {
             if ((ptr.passing != .read_only and ptr.passing != .writable) or !try f.recursiveCall(p, body[0..3], ptr.elem)) return error.UnsupportedSignature;
             return .{ .record_pointer = .{ .target = null, .writable = ptr.passing == .writable, .optional = true } };
         }
-        if (@TypeOf(resolver) != @TypeOf(null) and f.origin == .local and body.len == 2 and field.ty == body[0].toRef()) {
+        if (@TypeOf(resolver) != @TypeOf(null) and body.len == 2 and field.ty == body[0].toRef()) {
             if (generic.captureSlot(p.zir, body[0])) |slot| {
                 const item = namespace.captures(&p.zir, f.owner)[slot].unwrap();
-                if (item == .decl_val) if (try resolver.localSibling(arena, p.zir.nullTerminatedString(item.decl_val))) |record|
-                    return .{ .record = record };
+                if (item == .decl_val) {
+                    const name = p.zir.nullTerminatedString(item.decl_val);
+                    if (f.origin == .local) if (try resolver.localSibling(arena, name)) |record| return .{ .record = record };
+                    if (f.parent) |parent| {
+                        const ty = try resolver.factoryAlias(parent, name);
+                        return if (ty.is(.void_type)) .void_value else .{ .scalar = try ty.scalar() };
+                    }
+                }
             }
         }
         if (try f.memberSlice(p, body)) |slice| return .{ .slice = .{ .elem = slice.elem, .writable = slice.passing == .mutable_slice } };
