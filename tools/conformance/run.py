@@ -526,6 +526,7 @@ class ServerSession:
         self.proc = subprocess.Popen(
             exec_argv(bin_path, "--listen=-"),
             cwd=workdir,
+            bufsize=0,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -540,7 +541,6 @@ class ServerSession:
 
     def send(self, tag, body=b""):
         self.proc.stdin.write(tag.to_bytes(4, "little") + len(body).to_bytes(4, "little") + body)
-        self.proc.stdin.flush()
 
     def _read(self, n, deadline):
         import select
@@ -564,6 +564,24 @@ class ServerSession:
         hdr = self._read(8, deadline)
         tag = int.from_bytes(hdr[:4], "little")
         return tag, self._read(int.from_bytes(hdr[4:], "little"), deadline)
+
+    def test_names(self, deadline):
+        self.send(CLIENT_QUERY_TEST_METADATA)
+        tag, body = self.receive(deadline)
+        strings_len = int.from_bytes(body[:4], "little")
+        n = int.from_bytes(body[4:8], "little")
+        if tag != SERVER_TEST_METADATA or len(body) != 8 + 8 * n + strings_len:
+            raise ValueError("invalid test metadata frame")
+        strings = body[8 + 8 * n :]
+        if not strings.startswith(b"\0") or not strings.endswith(b"\0"):
+            raise ValueError("invalid test string table")
+        names = []
+        for i in range(8, 8 + 4 * n, 4):
+            off = int.from_bytes(body[i : i + 4], "little")
+            if not 0 < off < strings_len or strings[off - 1] != 0:
+                raise ValueError("invalid test name offset")
+            names.append(strings[off : strings.index(b"\0", off)].decode("utf-8", "replace"))
+        return names
 
     def close(self):
         try:
@@ -601,20 +619,12 @@ def query_test_names(bin_path, args, workdir):
         tag, _ = s.receive(deadline)
         if tag != SERVER_ZIG_VERSION:
             raise EOFError
-        s.send(CLIENT_QUERY_TEST_METADATA)
-        tag, body = s.receive(deadline)
-        if tag != SERVER_TEST_METADATA:
-            raise EOFError
-        strings_len = int.from_bytes(body[0:4], "little")
-        n = int.from_bytes(body[4:8], "little")
-        if len(body) != 8 + 8 * n + strings_len:
-            return None, "invalid test metadata length\n" + s.kill()
+        names = s.test_names(deadline)
         if err := s.finish():
             return None, err
-        offs = [int.from_bytes(body[8 + 4 * i : 12 + 4 * i], "little") for i in range(n)]
-        strings = body[8 + 8 * n : 8 + 8 * n + strings_len]
-        names = [strings[o : strings.index(b"\0", o)].decode("utf-8", "replace") for o in offs]
         return names, None
+    except ValueError as e:
+        return None, f"{e}\n" + s.kill()
     except (EOFError, TimeoutError, OSError):
         return None, s.kill()
 
@@ -660,6 +670,7 @@ def run_server(bin_path, names, start, skip, by_index, args, workdir):
     while start < len(names):
         s = ServerSession(bin_path, workdir)
         current = None
+        pending = None
         try:
             tag, _ = s.receive(time.monotonic() + args.run_timeout)
             if tag != SERVER_ZIG_VERSION:
@@ -667,26 +678,39 @@ def run_server(bin_path, names, start, skip, by_index, args, workdir):
             for i in range(start, len(names)):
                 if names[i] in skip:
                     continue
-                current = i
                 index = i.to_bytes(4, "little")
                 s.send(CLIENT_RUN_TEST, index)
                 deadline = time.monotonic() + args.run_timeout
                 if s.receive(deadline) != (SERVER_TEST_STARTED, b""):
                     return "incomplete", f"expected test_started for {names[i]}\n" + s.kill()
+                current = i
+                if pending is not None:
+                    by_index[pending[0]] = pending[1]
                 tag, body = s.receive(deadline)
                 if tag != SERVER_TEST_RESULTS or len(body) != 12 or body[:4] != index:
                     return "incomplete", f"invalid test_results for {names[i]}\n" + s.kill()
                 flags = int.from_bytes(body[4:], "little")
-                st = ("pass", "fail", "skip", "fail")[flags & 3]
+                if flags & 3 == 3:
+                    raise ValueError(f"invalid test status for {names[i]}")
+                st = ("pass", "fail", "skip")[flags & 3]
                 # Bit 2 marks fuzz tests. Logged errors and leaks invalidate even a skip.
                 if flags >> 33:
                     st = "leak"
                 elif flags >> 3:
                     st = "fail"
-                by_index[i] = [st, None]
+                pending = i, [st, None]
+                current = None
+            # A test can print a result and exit(0). The exit command has no
+            # reply, so require a round trip after the last result first.
+            if s.test_names(time.monotonic() + args.run_timeout) != names:
+                raise ValueError("test metadata changed during run")
             if err := s.finish():
                 return "incomplete", err
+            if pending is not None:
+                by_index[pending[0]] = pending[1]
             break
+        except ValueError as e:
+            return "incomplete", f"{e}\n" + s.kill()
         except (EOFError, TimeoutError, OSError) as e:
             timed = isinstance(e, TimeoutError)
             serr = s.kill()
