@@ -308,6 +308,43 @@ test "pointer array peers weaken access without copying pointees or sharing slot
     , "main"));
 }
 
+test "generic array peers pass addresses by value and preserve pointee access" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn same(a: anytype, b: @TypeOf(a)) bool { return a == b; }
+        \\fn read(comptime T: type, a: T, b: T) u8 {
+        \\    const info = @typeInfo(@TypeOf(a)).array;
+        \\    if (info.child != *const u8 or info.len != 2) return 0;
+        \\    if (!same(a[0], b[0]) or same(a[0], b[1])) return 1;
+    ;
+    const suffix =
+        \\    return a[0].* * 2 + b[1].*;
+        \\}
+        \\fn pair(a: anytype, b: anytype) u8 { return read(@TypeOf(a, b), a, b); }
+        \\export fn start() u8 {
+        \\    var x: u8 = 9;
+        \\    var y: u8 = 24;
+        \\    var a = [_]*u8{ &x, &y };
+        \\    _ = &a;
+        \\    const b = [_]*const u8{ &x, &y };
+        \\    return pair(a, b);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ suffix, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "a[0].* = 2;" ++ suffix, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn set(a: anytype, b: @TypeOf(a)) void { b.* = a.*; }
+        \\export fn start() u8 {
+        \\    var x: u8 = 3;
+        \\    const a = [_]*u8{&x};
+        \\    const b = [_]*const u8{&x};
+        \\    set(a[0], b[0]);
+        \\    return x;
+        \\}
+    , "start"));
+}
+
 test "indexed pointer branches keep the selected address and the weaker permission" {
     var s = Session.init(gpa);
     defer s.deinit();

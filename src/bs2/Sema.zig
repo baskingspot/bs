@@ -1079,6 +1079,7 @@ const Local = union(enum) {
     optional_pointer_type: pointer.Reflection,
     pointer_info: pointer.Reflection,
     array_info: Program.ArrayType,
+    address_array_info: Program.TypeValue.AddressArray,
     record_array_info: @FieldType(Program.TypeValue, "record_array"),
     optional_info: Program.TypeValue,
     sentinel_ptr: bool,
@@ -2874,7 +2875,7 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
     // The enclosing specialization outlives this nested evaluation.
     if (local == .wide_int or local == .spill or local == .extended_float or local == .vector_arg) return local;
     if (local == .void_value or local == .null_value or local == .undefined_value or local == .optional_noreturn or local == .function or local == .options or local == .optional_bytes or local == .optional_literal or local == .float_literal or local == .target_cpu or local == .source_location) return local;
-    if (local == .pointer_info or local == .array_info or local == .optional_info or local == .pointer_attrs or local == .pointer_size or local == .pointer_alignment or local == .sentinel_ptr) return local;
+    if (local == .pointer_info or local == .array_info or local == .address_array_info or local == .optional_info or local == .pointer_attrs or local == .pointer_size or local == .pointer_alignment or local == .sentinel_ptr) return local;
     if (local == .type_value or local == .enum_type or local == .union_type or local == .enum_literal or local == .info_type or local == .type_info or local == .numeric_info or local == .vector_info or local == .signedness or (local == .integer and local.integer == .literal)) return local;
     if (local == .tuple) {
         const values = try s.arena.dupe(Local, local.tuple.values);
@@ -10393,6 +10394,13 @@ const NamedParams = struct {
         local.* = value;
         params.inline_locals[index] = local;
         return .inline_local;
+    }
+
+    fn addressArray(params: *NamedParams, index: usize, arg: Inst.Ref, value: Local, borrows: *LocalArguments) !Program.Argument {
+        const s = params.sema;
+        const snapshot = if (value.sequence.writer == .none) value else try s.arrayCopy(value.sequence);
+        s.includeSequence(borrows, arg, snapshot.sequence);
+        return params.inlineLocal(index, snapshot);
     }
 
     fn functionRecordArgument(params: *NamedParams, param: Program.generic.Parameter, arg: Inst.Ref) !?*const Local {
@@ -21065,6 +21073,10 @@ fn checkArrayValue(s: *Sema, ty: Inst.Ref, input: Local) !Local {
         try s.storeVector(seq, value);
         return .{ .sequence = seq };
     }
+    return s.coerceArrayValue(value, spec);
+}
+
+fn coerceArrayValue(s: *Sema, value: Local, spec: LayoutQuery.ArraySpec) !Local {
     if (!value.arrayValue()) return error.TypeMismatch;
     var seq = value.sequence;
     if (spec.len != try seq.fixedLen(s)) return error.ArrayLengthMismatch;
@@ -40157,6 +40169,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     if (value.arrayValue() and seq.elem == .record) {
                         break :blk try named.inlineLocal(index, try s.recordArrayArgument(value));
                     }
+                    if (value.arrayValue() and seq.elem == .address) {
+                        break :blk try named.addressArray(index, arg, value, &frame.local);
+                    }
                     if (!seq.array and !seq.array_ptr and seq.elem == .scalar and seq.elem.scalar == .optional_context) {
                         s.includeSequence(&frame.local, arg, seq);
                         break :blk try named.inlineLocal(index, value);
@@ -40252,6 +40267,14 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 continue;
             }
             if (instance[index] == .inline_tuple or instance[index] == .inline_mask or instance[index] == .inline_vector or instance[index] == .inline_optional) continue;
+            if (param.ty == .parameter and instance[param.ty.parameter] == .type_arg and instance[param.ty.parameter].type_arg == .address_array) {
+                if (param.is_comptime or param.optional or op.value != null) return error.UnsupportedSignature;
+                const a = instance[param.ty.parameter].type_arg.address_array;
+                const value = try s.coerceArrayValue(try s.inferArgument(i, arg, depth + 1), .{ .len = a.len, .elem = .{ .address = a.elem }, .sentinel = null });
+                instance[index] = try named.addressArray(index, arg, value, &frame.local);
+                inline_only = true;
+                continue;
+            }
             if (param.ty == .parameter and instance[param.ty.parameter] == .inline_callback_type) {
                 if (param.is_comptime or param.optional) return error.UnsupportedSignature;
                 sig.callbacks.set(index);
@@ -42663,6 +42686,7 @@ fn infoPayload(s: *Sema, binding: Local) !Local {
     return switch (binding.type_value) {
         .vector => |v| .{ .vector_info = v },
         .array => |a| .{ .array_info = a },
+        .address_array => |a| .{ .address_array_info = a },
         .record_array => |a| .{ .record_array_info = a },
         .optional_comptime_int => .{ .optional_info = .{ .ref = .comptime_int_type } },
         .optional_wide => |wide| .{ .optional_info = wide.child() },
@@ -42937,7 +42961,7 @@ fn infoOwner(s: *Sema, ref: Inst.Ref) !?Local {
     if (p.tag(ptr) != .ref) return null;
     const value = try s.findLocal(p.data(ptr).un_tok.operand) orelse return null;
     return switch (value) {
-        .numeric_info, .vector_info, .array_info, .record_array_info, .pair_array_type, .record_array_type, .pointer_info, .function_pointer_type, .record_pointer_type, .optional_info, .struct_info, .enum_info, .opaque_info, .union_info, .error_set_info, .error_union_info, .function_info => value,
+        .numeric_info, .vector_info, .array_info, .address_array_info, .record_array_info, .pair_array_type, .record_array_type, .pointer_info, .function_pointer_type, .record_pointer_type, .optional_info, .struct_info, .enum_info, .opaque_info, .union_info, .error_set_info, .error_union_info, .function_info => value,
         else => null,
     };
 }
@@ -43270,6 +43294,22 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             if (std.mem.eql(u8, name, "sentinel_ptr")) return .{ .sentinel_ptr = a.sentinel != null };
             if (!std.mem.eql(u8, name, "child")) return error.UnsupportedExpression;
             return .{ .type_value = try scalarTypeValue(a.ty.elem) };
+        }
+        if (info == .address_array_info) {
+            const a = info.address_array_info;
+            if (std.mem.eql(u8, name, "len")) return .{ .integer = .{ .literal = a.len } };
+            if (std.mem.eql(u8, name, "sentinel_ptr")) return .{ .sentinel_ptr = false };
+            if (!std.mem.eql(u8, name, "child")) return error.UnsupportedExpression;
+            const mode = a.elem.passing;
+            if (mode.isMany()) return .{ .type_value = .{ .pointer = try .fromPassing(a.elem.child.?, mode, null) } };
+            return .{ .type_value = .{ .single_pointer = .{
+                .child = if (a.elem.child) |int| .{ .scalar = .{ .integer = int } } else .{ .incomplete = null },
+                .writable = mode.writableSingle(),
+                .is_volatile = mode.isVolatile(),
+                .allow_zero = mode.allowZero(),
+                .optional = false,
+                .alignment = null,
+            } } };
         }
         if (info == .record_array_info) {
             const a = info.record_array_info;
@@ -45266,7 +45306,7 @@ fn typeId(local: Local) !std.lang.TypeId {
         else => return error.TypeMismatch,
     };
     if (ty == .vector) return .vector;
-    if (ty == .array or ty == .record_array) return .array;
+    if (ty == .array or ty == .address_array or ty == .record_array) return .array;
     if (ty == .optional_comptime_int or ty == .optional or ty == .optional_wide) return .optional;
     if (ty == .single_pointer) return if (ty.single_pointer.optional) .optional else .pointer;
     if (ty == .pointer or ty == .array_pointer) return .pointer;

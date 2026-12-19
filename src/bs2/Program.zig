@@ -5919,6 +5919,11 @@ pub const Signature = struct {
             if (sig.boundType(p, param.ty)) |ty| if (ty.indirectInt()) |int| break :blk sig.indirectInteger(index, int);
             if (param.ty == .type_of) {
                 const source = sig.instance[param.ty.type_of];
+                if (source == .inferred_single and !param.optional) {
+                    sig.passing[index] = sig.passing[param.ty.type_of];
+                    sig.alignments[index] = sig.alignments[param.ty.type_of];
+                    break :blk sig.scalars[param.ty.type_of];
+                }
                 if (source == .inferred_vector) break :blk try sig.vectorParameter(index, param.ty.type_of, source.inferred_vector);
             }
             if (sig.constantFloatType(p, param.ty)) |ref| {
