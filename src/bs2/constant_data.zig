@@ -1029,7 +1029,7 @@ fn writeTagged(p: *const Program, bytes: []u8, tagged: *const Program.Record.Tag
 fn writeField(global: ?GlobalWriter, p: *const Program, dest: []u8, field: Program.Record.Field, ref: Ref, default: ?*const Program.Record) !void {
     const ty = field.ty.scalar;
     if (global) |w| if (w.sema) |s| if (ref.toIndex()) |i| switch (p.tag(i)) {
-        .decl_val, .field_ptr_load, .call, .field_call => {
+        .decl_val, .field_ptr_load, .call, .field_call, .block => {
             const bits = try s.globalScalarBits(w.decl, default orelse w.scope, field, i, default != null);
             return writeBits(dest[0..ty.layout().size], bits);
         },

@@ -134,6 +134,30 @@ test "lazy replay stops at the changed importer and keeps only eager exports" {
     }
 }
 
+test "conditional scalar defaults select one arm and respect explicit fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const R = struct { frames: usize = if (enabled) 7 else 0 };
+        \\var global: R = .{};
+        \\export fn start() u8 {
+        \\    const a = R{};
+        \\    const b = R{ .frames = 3 };
+        \\    if (global.frames != a.frames) return 1;
+        \\    return @intCast(a.frames * 10 + b.frames);
+        \\}
+    ;
+    try tests.checkSource(&s, "const enabled = true;" ++ body, "start", 73);
+    try tests.checkSource(&s, "const enabled = false;" ++ body, "start", 3);
+    try testing.expectError(error.OutOfRange, s.compile(
+        \\const R = struct { frames: u8 = if (true) 256 else 0 };
+        \\export fn start() u8 {
+        \\    const r = R{ .frames = 3 };
+        \\    return r.frames;
+        \\}
+    , "start"));
+}
+
 test "record defaults follow enum and null aliases through failed edits" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

@@ -10823,6 +10823,12 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
         },
         .as_node => {
             const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+            // AstGen uses the enclosing struct as a placeholder for the field
+            // type in each arm. The default's caller coerces the selected value.
+            if (walk.default_record) |record| {
+                if (cast.dest_type == record.inst.toRef() and std.mem.eql(u8, record.file, file.path))
+                    return s.scalarExpr(file, cast.operand, walk, depth + 1, baseline);
+            }
             if (p.floatOperandType(cast.dest_type) != cast.dest_type) {
                 const value = try s.scalarExpr(file, cast.operand, walk, depth + 1, baseline);
                 return s.coerceScalar(value, try p.scalarCastType(cast.dest_type));
