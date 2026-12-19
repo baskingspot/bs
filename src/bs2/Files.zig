@@ -390,7 +390,7 @@ pub const Decl = struct {
             .inferred_single => |ptr| try writeType(&name.writer, ptr.typeValue()),
             .inferred_packed_pointer => |ptr| try name.writer.print("B{d}:{d}:{d}:{d}:{d};", .{ @backingInt(ptr.carrier), @intFromBool(ptr.in_host), ptr.offset, @backingInt(ptr.child), if (ptr.alignment) |a| a.toByteUnits() else 0 }),
         };
-        d.symbol = name.written();
+        d.symbol = try name.toOwnedSlice();
         d.instance = args;
     }
 
