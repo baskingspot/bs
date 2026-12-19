@@ -625,6 +625,8 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
             if (f.type_body.len < 3) return error.UnsupportedSignature;
             const elem = f.type_body[f.type_body.len - 3];
             if (ptr.elem != elem.toRef()) return error.UnsupportedSignature;
+            if (namespace.structIndex(&p.zir, ptr.elem)) |child|
+                return .{ .record_pointer = .{ .target = null, .writable = ptr.passing == .writable, .local_child = child } };
             if (@TypeOf(resolver) != @TypeOf(null) and p.tag(elem) == .optional_type) {
                 const child = try resolver.siblingStruct(container, p.data(elem).un_node.operand) orelse return error.UnsupportedSignature;
                 return .{ .record_pointer = .{ .target = null, .writable = ptr.passing == .writable, .optional_child = child } };
@@ -7323,6 +7325,7 @@ fn resultRecord(p: *const Program, ref: Inst.Ref, resolver: anytype, context: ?C
     const i = ref.toIndex() orelse return null;
     switch (p.tag(i)) {
         .extended => {
+            if (p.data(i).extended.opcode == .struct_decl) return p.recordType(i);
             if (p.data(i).extended.opcode != .this) return null;
             if (context) |c| return c.factory.selfType(c.arena, p, ref, resolver);
             if (@TypeOf(resolver) != @TypeOf(null)) return resolver.selfType(ref, false);
@@ -7406,7 +7409,7 @@ fn namedResult(p: *const Program, ref: Inst.Ref, wrapper: @FieldType(generic.Sig
         const captured = try resolver.resolveResult(ref, wrapper);
         return captured;
     }
-    if (!p.namedSignatureType(i)) return null;
+    if (!p.namedSignatureType(i) and namespace.structIndex(&p.zir, ref) == null) return null;
     if (@TypeOf(resolver) != @TypeOf(null) and context != null and p.tag(i) == .decl_val) {
         if (try resolver.memberInteger(context.?.factory, ref)) |int| {
             return .{ .scalar = if (optional) .{ .optional = .{ .integer = int } } else .{ .integer = int } };
@@ -8455,6 +8458,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             if (ref == .bool_type or floatWidth(ref) != null) break :blk .{ .scalar = try singleChild(ref, passing) };
             if (@TypeOf(resolver) == @TypeOf(null) or ref.toIndex() == null) break :blk try p.pointerElement(ref);
             const i = ref.toIndex().?;
+            if (namespace.structIndex(&p.zir, ref) != null) break :blk try resolver.resolve(&sig, index, ref, &passing);
             if (p.tag(i) == .call or p.tag(i) == .field_call) {
                 if (!try generic.Callback.factoryPointer(&p.zir, param_body[0 .. param_body.len - 1], try p.result(param_body))) return error.UnsupportedSignature;
                 break :blk try resolver.factoryPointee(i);

@@ -74,6 +74,16 @@ test "factory methods specialize on signed comptime_int arguments" {
     try tests.checkSource(&s, head ++ "7" ++ tail, "answer", 44);
 }
 
+test "comptime integer arguments keep their optional and error union wrappers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn maybe(comptime x: ?comptime_int) comptime_int { return x orelse 7; }
+        \\fn checked(comptime x: error{}!comptime_int) comptime_int { return x catch unreachable; }
+        \\export fn start() u8 { return maybe(null) + maybe(39) + checked(-4); }
+    , "start", 42);
+}
+
 test "recursive calls through an expanded tuple retain the caller-local specialization" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

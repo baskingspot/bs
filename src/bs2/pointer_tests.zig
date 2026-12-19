@@ -6547,6 +6547,43 @@ test "callback signature changes invalidate callers even when the ABI width stay
     try testing.expectError(error.ArgumentOutOfRange, s.begin(head ++ "u8) u8) u8 { return cb(256); }\n" ++ caller, "start"));
 }
 
+test "erasing function addresses preserves the selected code symbol" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn file() void {}
+        \\const Outer = struct { fn file() void {} };
+        \\fn address(ptr: *const anyopaque) usize { return @intFromPtr(ptr); }
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        fn a(_: ?struct { x: u8 }) void {}
+        \\        fn b(_: error{}!struct { x: u8 }) void {}
+        \\        fn packedPtr(_: *packed struct { x: u8 }) void {}
+        \\        fn nested(_: *struct { x: *packed struct { x: u8 } }) void {}
+        \\    };
+        \\    const a: *const anyopaque = &S.a;
+        \\    const b: *const anyopaque = &S.b;
+        \\    const c: *const anyopaque = &file;
+        \\    const fp: *const fn () void = &file;
+        \\    const alias: *const anyopaque = fp;
+        \\    const other: *const anyopaque = &Outer.file;
+        \\    if (a == b or c == a) return 1;
+        \\    if (@intFromPtr(a) != @intFromPtr(&S.a)) return 2;
+        \\    if (c != alias or c == other) return 3;
+        \\    if (address(&S.packedPtr) == address(&S.nested)) return 4;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(
+        \\fn file() void {}
+        \\export fn start() usize {
+        \\    const ptr: *anyopaque = &file;
+        \\    return @intFromPtr(ptr);
+        \\}
+    , "start"));
+}
+
 test "taking a function address demands its body and rebinds by name after edits" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

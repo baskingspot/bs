@@ -12672,6 +12672,11 @@ const NamedParams = struct {
     pub fn signatureType(params: *NamedParams, ref: Inst.Ref) !NamedType {
         const p = &params.file.program;
         const s = params.sema;
+        if (namespace.structIndex(&p.zir, ref)) |i| {
+            if (!isPacked(p, ref)) return .{ .record = try p.recordType(i) orelse return error.UnsupportedSignature };
+            var walk: ScalarWalk = .{};
+            return .{ .packed_type = try s.packedType(.{ .file = params.file, .ref = ref }, &walk) };
+        }
         if (ref.toIndex()) |i| if (p.tag(i) == .extended and p.data(i).extended.opcode == .union_decl) {
             if (params.call == null or params.file != s.file or isPacked(p, ref)) return error.UnsupportedSignature;
             return .{ .union_type = try s.localUnionDecl(i) };
@@ -20630,18 +20635,33 @@ fn functionBinding(s: *Sema, ref: Inst.Ref, expected: ?*const Program.Signature)
         const binding = try s.bindFunctionAddress(.decl(method.name), .{ .local = try s.localOrdinal(method.owner) }, .{ .check = sig });
         return binding;
     };
-    // @intFromPtr also accepts data addresses. Leave those to pointerValue.
+    // Address-only uses also accept data. Resolve a namespace member only
+    // when it names code, leaving field storage to the data pointer path.
     if (expected == null) {
-        if (p.tag(ref.toIndex() orelse return null) != .decl_ref) return null;
-        const decl = p.decls.get(try p.declName(ref)) orelse return null;
-        if (p.tree.nodeTag(decl.src_node) != .fn_decl and decl.linkage != .@"extern") return null;
-        if (s.evaluation.depth != 0) return error.RuntimeArgument;
+        const i = ref.toIndex() orelse return null;
+        if (p.tag(i) == .field_ptr) {
+            const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+            if (s.namespaceOwner(field.lhs)) |owner| {
+                const name = p.zir.nullTerminatedString(field.field_name_start);
+                const ordinal = try s.localOrdinal(owner);
+                if (!p.isFunctionDecl(try s.localMember(ordinal, name))) return null;
+                if (s.evaluation.depth != 0) return error.RuntimeArgument;
+                const binding = try s.bindFunctionAddress(.decl(name), .{ .local = ordinal }, .address);
+                return binding;
+            }
+        } else if (p.tag(i) != .decl_ref) return null;
     }
     var fields: [names.max_fields][]const u8 = undefined;
     var target = names.readLexical(&p.zir, ref, null, &fields) catch |err| switch (err) {
         error.ExpectedName => return null,
         else => return err,
     };
+    if (expected == null) {
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        const found = try s.importedDecl(target, &reached) orelse return null;
+        if (found.field != null or !found.file.program.isFunctionDecl(found.decl)) return null;
+        if (s.evaluation.depth != 0) return error.RuntimeArgument;
+    }
     target.fields = try s.arena.dupe([]const u8, target.fields);
     const binding = try s.bindFunctionAddress(target, .lexical, if (expected) |sig| .{ .check = sig } else .address);
     return binding;
@@ -21833,9 +21853,22 @@ fn opaqueTarget(s: *Sema, ref: Inst.Ref, depth: u32) !?struct { ty: Program.Resu
     return .{ .optional = optional, .ty = .{ .child = .{ .incomplete = identity }, .passing = .forSingle(one.writable, false), .alignment = one.alignment, .nested = false } };
 }
 
+fn erasedFunction(s: *Sema, ref: Inst.Ref, alignment: ?std.mem.Alignment) !?ir.Ref {
+    if (s.locals.get(ref)) |value| if (value == .function_pointer) {
+        if (alignment) |a| if (a.toByteUnits() > value.function_pointer.signature.codeAlignmentBytes()) return error.TypeMismatch;
+        return value.function_pointer.ptr;
+    };
+    const binding = try s.functionBinding(ref, null) orelse return null;
+    if (alignment) |a| if (a.toByteUnits() > binding.dependency.kind.call.codeAlignmentBytes()) return error.TypeMismatch;
+    const ptr = try s.dataAddress(binding);
+    return ptr;
+}
+
 fn opaqueValue(s: *Sema, ty: Program.Result.OptionalSingle, ref: Inst.Ref, depth: u32) anyerror!Local {
     const p = &s.file.program;
     const i = ref.toIndex() orelse return error.TypeMismatch;
+    if (ty.child.incomplete == null and !ty.writable()) if (try s.erasedFunction(ref, ty.alignment)) |ptr|
+        return .{ .incomplete_pointer = .{ .ptr = ptr, .identity = null, .writable = false, .local = false, .alignment = ty.alignment } };
     if (p.tag(i) == .ptr_from_int) {
         const ptr = try s.addressFromInt(i, alignmentBytes(ty.child, ty.alignment), depth, false);
         return (FieldAddress{ .elem = ty.child, .ptr = ptr, .writable = ty.writable(), .alignment = ty.alignment, .local = s.mayBorrowLocal(ptr) }).value();
@@ -44924,6 +44957,9 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
         try checkAlignment(elem, ptr.alignment, alignment);
         return .{ .ptr = ptr.ptr, .base = ptr.writer, .local = ptr.local or ptr.borrows_local };
     }
+    if (elem == .incomplete and elem.incomplete == null and !writable) {
+        if (try s.erasedFunction(arg, alignment)) |ptr| return .{ .ptr = ptr };
+    }
     if (elem == .incomplete and p.tag(address) == .decl_ref) {
         const binding = try s.globalBinding(arg) orelse return error.TypeMismatch;
         const g = binding.dependency.kind.global;
@@ -46661,6 +46697,15 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             } else if (sig.isVoid(param.ty)) blk: {
                 if (try s.infer(arg, depth + 1, null) != .void_value) return error.TypeMismatch;
                 break :blk .void_value;
+            } else if (param.is_comptime and param.ty == .ref and callee.typeValue(param.ty.ref) == .optional_comptime_int)
+                try named.inlineLocal(index, .{ .optional_literal = try s.optionalLiteral(arg, depth + 1) })
+            else if (param.is_comptime and param.ty == .ref and param.ty.ref.toIndex() != null and callee.tag(param.ty.ref.toIndex().?) == .error_union_type) blk: {
+                const bin = callee.storeOperands(param.ty.ref.toIndex().?);
+                if (bin.rhs != .comptime_int_type) return error.UnsupportedSignature;
+                _ = try callee.errorSet(bin.lhs, null);
+                const payload = try s.arena.create(Local);
+                payload.* = numberLocal(try s.comptimeInteger(try s.inferArgument(i, arg, depth + 1)));
+                break :blk try named.inlineLocal(index, .{ .union_success = payload });
             } else if (param.ty == .parameter and instance[param.ty.parameter] == .type_arg and instance[param.ty.parameter].type_arg == .optional_wide) blk: {
                 const child = instance[param.ty.parameter].type_arg.optional_wide.child();
                 if (!param.is_comptime) {

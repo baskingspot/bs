@@ -228,8 +228,14 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
                     if (bin.lhs != .anyerror_type or payload != .parameter) return error.UnsupportedSignature;
                     break :blk .{ .anyerror_payload = payload.parameter };
                 }
+                if (inst.tag == .param_comptime and body.len == 3 and tags[@backingInt(body[0])] == .error_set_decl and
+                    tags[@backingInt(body[1])] == .error_union_type and try operand(zir, param, body[2]) == body[1].toRef())
+                {
+                    const bin = zir.extraData(Inst.Bin, zir.instructions.items(.data)[@backingInt(body[1])].pl_node.payload_index).data;
+                    if (bin.lhs == body[0].toRef() and bin.rhs == .comptime_int_type) break :blk .{ .ref = body[1].toRef() };
+                }
                 if (body.len == 2 and (captureSlot(zir, body[0]) != null or
-                    (inst.tag == .param and tags[@backingInt(body[0])] == .optional_type)) and
+                    (tags[@backingInt(body[0])] == .optional_type and (inst.tag == .param or zir.instructions.items(.data)[@backingInt(body[0])].un_node.operand == .comptime_int_type))) and
                     try operand(zir, param, body[1]) == body[0].toRef()) break :blk .{ .ref = body[0].toRef() };
                 if (inst.tag == .param_comptime and body.len >= 3 and tags[@backingInt(body[body.len - 2])] == .optional_type) {
                     const wrapper = body[body.len - 2];
