@@ -40,6 +40,27 @@ test "type-producing calls lend comptime integer slices to expanded helpers" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "items: []const comptime_int" ++ body ++ end, "start"));
 }
 
+test "for reads signed comptime integers through a shared slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const E = enum(i8) { a = -2, b = -1, c = 4 };
+        \\fn change(items: []comptime_int) void {
+        \\    for (items, 0..) |n, i| {
+        \\        items[i] = n * 3;
+        \\    }
+        \\}
+        \\fn Select(comptime T: type) type {
+        \\    var values = @typeInfo(T).@"enum".field_values[0..3].*;
+        \\    change(&values);
+        \\    if (values[0] != -6 or values[1] != -3 or values[2] != 12) @compileError("bad capture");
+        \\    return u32;
+        \\}
+        \\export fn start() usize { return @sizeOf(Select(E)); }
+    ;
+    try tests.checkSource(&s, source, "start", 4);
+}
+
 test "array layout observes the executed field stores at the query across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

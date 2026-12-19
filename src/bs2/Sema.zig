@@ -34463,7 +34463,9 @@ const ForInputs = struct {
                     item.value = .{ .tuple_storage = slots };
                 },
                 .comptime_array => |a| {
-                    if (!elem.by_ref or base != elem.iterable) return error.UnsupportedBody;
+                    if (!elem.by_ref) {
+                        if (a.slots != .numbers or !a.slice) return error.UnsupportedBody;
+                    } else if (base != elem.iterable) return error.UnsupportedBody;
                     f.unroll = true;
                     item.len = try s.coerce(.{ .literal = a.len() }, usize_type);
                     item.value = .{ .array = a };
@@ -34559,7 +34561,10 @@ const ForInputs = struct {
                     (try slots.project(s, @intCast(position.literal))).value()
                 else
                     try slots.read(s, @intCast(position.literal)),
-                .array => |a| .{ .comptime_element = .{ .array = a, .index = @intCast(position.literal) } },
+                .array => |a| if (item.borrow == .none)
+                    numberLocal(a.slots.numbers[@intCast(position.literal)])
+                else
+                    .{ .comptime_element = .{ .array = a, .index = @intCast(position.literal) } },
             };
             try s.bindConst(item.capture, local);
         }
