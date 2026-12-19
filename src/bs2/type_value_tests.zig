@@ -185,6 +185,85 @@ test "a namespace constant retains its declared type when undefined" {
     , "start", 42);
 }
 
+test "an undefined nested self local uses the constructor result layout" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Part = struct {
+        \\    pub const Name = struct {
+        \\        bytes: [4]u8,
+        \\        pub fn fromSlice(text: []const u8) Name {
+        \\            var result: Name = undefined;
+        \\            @memcpy(result.bytes[0..text.len], text);
+        \\            return result;
+        \\        }
+        \\    };
+        \\};
+        \\export fn start() u8 {
+        \\    const a = Part.Name.fromSlice("abc*");
+        \\    return a.bytes[3];
+        \\}
+    , "start", 42);
+}
+
+test "a qualified annotation supplies the nested type for a fallible constructor" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Part = struct {
+        \\    n: u8,
+        \\    pub const Name = struct {
+        \\        index: u8,
+        \\        pub fn fromSlice(text: []const u8) error{Empty}!Name {
+        \\            if (text.len == 0) return error.Empty;
+        \\            return .{ .index = text[0] };
+        \\        }
+        \\    };
+        \\};
+        \\fn resolve(text: []const u8) error{Empty}!u8 {
+        \\    const name: Part.Name = try .fromSlice(text);
+        \\    return name.index;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = resolve("*") catch return 1;
+        \\    _ = resolve("") catch return a;
+        \\    return 0;
+        \\}
+    , "start", 42);
+}
+
+test "anonymous array records retain a qualified reflected union tag" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const api =
+        \\pub const Address = union(enum) {
+        \\    v4: u8, v6: u16,
+        \\    pub const Family = @typeInfo(Address).@"union".tag_type.?;
+        \\};
+        \\pub const Kind = enum(u8) { a = 1, b =
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const Address = api.Address;
+        \\export fn start() u8 {
+        \\    const rows: [2]struct { af: Address.Family, k: api.Kind } = .{
+        \\        .{ .af = .v6, .k = .a }, .{ .af = .v4, .k = .b },
+        \\    };
+        \\    var sum: u8 = 0;
+        \\    for (rows) |row| {
+        \\        if (row.af == .v4) sum += @intFromEnum(row.k);
+        \\    }
+        \\    return sum;
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = api ++ "28 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 28);
+    files[1].bytes = api ++ "42 };";
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "a borrowed builtin target selects the architecture in the callee" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -288,6 +367,37 @@ test "target type functions select the nominal pointee across edits" {
     try tests.checkFiles(&s, &files, "start", 42);
     files[0].bytes = prefix ++ "@import(\"b.zig\")" ++ suffix;
     try tests.checkFiles(&s, &files, "start", 17);
+}
+
+test "an imported file struct folds only the selected return stores into comptime fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const Self = @This();
+        \\pub fn from(comptime T: type) Self {
+        \\    return switch (T) {
+        \\        f32 => .{ .bits = 23, .min = -10 },
+        \\        f64 => .{ .min = -22, .bits = 52 },
+        \\        else => @compileError("unexpected type"),
+        \\    };
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Info = @import("Info.zig");
+        \\fn add(x: u8, comptime n: u8) u8 { return x + n; }
+        \\export fn start() u8 {
+        \\    const a = Info.from(f32);
+        \\    const b = Info.from(f64);
+        \\    if (a.min != -10 or b.min != -22) return 0;
+        \\    return add(4, a.bits + 3) + add(7, b.bits + 3);
+        \\}
+        },
+        .{ .path = "Info.zig", .bytes = "bits: comptime_int, min: comptime_int,\n" ++ body },
+    };
+    try tests.checkFiles(&s, &files, "start", 92);
+    files[1].bytes = "bits: comptime_int, min: type,\n" ++ body;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
 test "type info switches reflect the bound record's declaring file across layout edits" {
@@ -784,6 +894,26 @@ test "record array children compare unequal to primitive types in either order" 
         \\    return child([1]A{.{ .n = 1 }}) + choose(Named) + choose(u8);
         \\}
     , "start", 42);
+}
+
+test "a typed namespace function alias checks the imported result across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const Config = struct { pub const run: fn () api.Mode = api.read; };
+        \\export fn start() u8 { return @backingInt(Config.run()); }
+        },
+        .{ .path = "api.zig", .bytes = undefined },
+    };
+    const modes = "pub const Mode = enum(u8) { on = 37 }; pub const Other = enum(u8) { on = 37 };";
+    files[1].bytes = modes ++ "pub fn read() Mode { return .on; }";
+    try tests.checkFiles(&s, &files, "start", 37);
+    files[1].bytes = modes ++ "pub fn read() Other { return .on; }";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[1].bytes = "pub const Mode = enum(u8) { on = 12 }; pub fn read() Mode { return .on; }";
+    try tests.checkFiles(&s, &files, "start", 12);
 }
 
 test "a typed function alias checks the prototype and calls the original declaration" {
@@ -1816,6 +1946,26 @@ test "void guards follow re-exported namespaces through edits" {
     };
     try tests.checkFiles(&s, &files, "start", 42);
     files[2].bytes = "pub const Mode = void;";
+    try tests.checkFiles(&s, &files, "start", 11);
+}
+
+test "noreturn guards follow imported nominal types through edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const api = @import("api.zig");
+        \\export fn start() u8 {
+        \\    if (api.Native == noreturn) return 11;
+        \\    if (noreturn != api.Native) return 42;
+        \\    return 0;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = "pub const Native = if (true) R else noreturn; const R = struct { pub const active = true; };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "pub const Native = noreturn;";
     try tests.checkFiles(&s, &files, "start", 11);
 }
 
@@ -2903,6 +3053,22 @@ test "@This() preserves the active payload and widens before evaluating a shared
     , "start", 33);
 }
 
+test "union captures keep their field after early and default traps leave the join" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\export fn start() u16 {
+        \\    const U = union(enum) { first, small: u8, large: u16, last };
+        \\    var u: U = undefined;
+        \\    u = .{ .small = 17 };
+        \\    const a = switch (u) { .first, .last => unreachable, .small, .large => |x| x };
+        \\    u = .{ .large = 513 };
+        \\    const b = switch (u) { .first, .last => unreachable, .small, .large => |x| x };
+        \\    return a + b;
+        \\}
+    , "start", 530);
+}
+
 test "local enum and packed struct signatures use the enclosing declaration" {
     var session = Session.init(gpa);
     defer session.deinit();
@@ -3215,6 +3381,94 @@ test "local union method captures survive replay after ZIR relocation" {
     try testing.expectEqual(2, session.committed.?.reused);
 }
 
+test "a pointer payload follows a word-sized union tag" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const Entry = struct { n: u8 };
+        \\var entry: Entry = .{ .n = 97 };
+        \\const Choice = union(enum(u64)) { small: *Entry, large: u64 };
+        \\export fn start() u8 {
+        \\    var v: Choice = undefined;
+        \\    v = .{ .small = &entry };
+        \\    const p = v.small;
+        \\    p.n += 2;
+        \\    return entry.n;
+        \\}
+    , "start", 99);
+}
+
+test "ordinary union optional pointers preserve null and nominal identity across calls" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head =
+        \\const Node = struct { n: usize };
+        \\const Other = struct { n: usize };
+        \\const Root = struct {
+        \\    const Outer = struct { const U = union { node: ?*Node, id: usize }; };
+        \\    fn read(u: Outer.U) usize { return @intFromPtr(u.node); }
+        \\};
+        \\var node: Node = undefined;
+        \\fn addr(p: ?*Node) usize { return Root.read(.{ .node = p }); }
+        \\export fn start() usize {
+    ;
+    try tests.checkSource(&session, head ++
+        \\    if (addr(&node) != @intFromPtr(&node)) return 1;
+        \\    return addr(null);
+        \\}
+    , "start", 0);
+    try testing.expectError(error.TypeMismatch, session.begin(head ++ "var o: Other = undefined; return Root.read(.{ .node = &o }); }", "start"));
+    try testing.expectError(error.UnsupportedUnionType, session.begin(head ++ "var n: Node = undefined; return Root.read(.{ .node = &n }); }", "start"));
+}
+
+test "union literals borrow the declared record pointer across calls and edits" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head =
+        \\const Entry = struct { n: u8 };
+        \\const Other = struct { n: u8 };
+        \\var entry: Entry = .{ .n = 97 };
+        \\var other: Other = .{ .n = 11 };
+        \\const Root = struct {
+        \\    const Nested = struct { const Choice = union { small:
+    ;
+    const body =
+        \\ Entry, large: u64 }; };
+        \\    fn bump(value: Nested.Choice) void {
+        \\        const p = value.small;
+        \\        p.n += 2;
+        \\    }
+        \\};
+        \\export fn start() u8 {
+    ;
+    const use = "Root.bump(.{ .small = &entry }); return entry.n; }";
+    const valid = head ++ "*" ++ body;
+    try tests.checkSource(&session, valid ++ use, "start", 99);
+    try testing.expectError(error.TypeMismatch, session.begin(head ++ "*const" ++ body ++ use, "start"));
+    try testing.expectError(error.TypeMismatch, session.begin(valid ++ "Root.bump(.{ .small = &other }); return other.n; }", "start"));
+    try tests.checkSource(&session, valid ++ "var e: Entry = .{ .n = 23 }; Root.bump(.{ .small = &e }); return e.n; }", "start", 25);
+    try tests.checkSource(&session, valid ++ use, "start", 99);
+}
+
+test "a qualified union parameter resolves in the method's enclosing record" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head =
+        \\const Other = union { small: u8, large: u64 };
+        \\const Root = struct {
+        \\    const Nested = struct {
+        \\        const Choice = union { small: u8, large: u64 };
+        \\    };
+        \\    fn read(value: Nested.Choice) u8 { return value.small; }
+        \\};
+        \\export fn start() u8 { return Root.read(
+    ;
+    const tail = "{ .small = 97 }); }";
+    try tests.checkSource(&session, head ++ "." ++ tail, "start", 97);
+    try testing.expectError(error.TypeMismatch, session.begin(head ++ "Other" ++ tail, "start"));
+    try tests.checkSource(&session, head ++ "." ++ tail, "start", 97);
+}
+
 test "ordinary union assignment replaces the active field and preserves earlier reads" {
     var session = Session.init(gpa);
     defer session.deinit();
@@ -3257,6 +3511,58 @@ test "switch on a dereferenced union uses the pointee's nominal tag" {
     try tests.checkFiles(&session, &files, "start", 55);
     files[1].bytes = head ++ "Other" ++ tail;
     try testing.expectError(error.TypeMismatch, session.beginFiles(&files, "start"));
+}
+
+test "tagged union replacement agrees through the pointer and caller but not a snapshot" {
+    const head =
+        \\const State = struct { n: u32 };
+        \\const U = union(enum) {
+        \\    old: u8, state: State,
+        \\    fn replace(p: *U, n: u32) u32 {
+        \\        p.* = .{ .state = .{ .n = n } };
+        \\        switch (p.*) {
+        \\            .old => return 1,
+        \\            .state => |v| return v.n,
+        \\        }
+        \\    }
+        \\};
+        \\export fn start() u32 {
+        \\    var u = U{ .old = 7 };
+        \\    const saved = u;
+    ;
+    const tail =
+        \\    if (u != .state) return 2;
+        \\    return observed + u.state.n + saved.old;
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "const observed = u.replace(17);" ++ tail, "start", 41);
+    try tests.checkSource(&s, head ++ "const observed = U.replace(&u, 29);" ++ tail, "start", 65);
+    try tests.checkSource(&s, head ++ "_ = u.replace(17); return saved.old + u.old; }", "start", error.ReachedUnreachable);
+    try tests.checkSource(&s, head ++
+        \\    for (0..2) |_| {
+        \\        if (u == .state) return u.state.n + saved.old;
+        \\        if (u.replace(31) != 31) return 1;
+        \\    }
+        \\    return 2;
+        \\}
+    , "start", 38);
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\const State = struct { bytes: []const u8 };
+        \\const U = union(enum) {
+        \\    old: u8, state: State,
+        \\    fn replace(p: *U, n: u8) void {
+        \\        var data = [_]u8{n};
+        \\        p.* = .{ .state = .{ .bytes = &data } };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var u = U{ .old = 7 };
+        \\    u.replace(17);
+        \\    return u.state.bytes[0];
+        \\}
+    , "start"));
 }
 
 test "ordinary union snapshots keep the old tag and pointer replacement changes the live one" {
@@ -3699,6 +4005,29 @@ test "copying a projected union keeps the payload's local slice borrow" {
     , "bad"));
 }
 
+test "a union method snapshots its value receiver before evaluating later arguments" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head =
+        \\const Other = union(enum) { a: u32, b: u32 };
+        \\const U = union(enum) {
+        \\    a: u32, b: u32,
+        \\    fn read(self:
+    ;
+    const tail =
+        \\, add: u32) u32 { return self.a + add; }
+        \\};
+        \\export fn start() u32 {
+        \\    var u: U = undefined;
+        \\    u = U{ .a = 32 };
+        \\    const y = u.read(blk: { u = U{ .b = 7 }; break :blk 3; });
+        \\    return y + u.b;
+        \\}
+    ;
+    try tests.checkSource(&session, head ++ " U" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, session.compile(head ++ " Other" ++ tail, "start"));
+}
+
 test "runtime record union arguments preserve the defining declaration and active payload" {
     var session = Session.init(gpa);
     defer session.deinit();
@@ -3729,6 +4058,208 @@ test "runtime record union arguments preserve the defining declaration and activ
     try testing.expectError(error.TypeMismatch, session.beginFiles(&files, "start"));
 }
 
+test "a nested method returns its sibling union with an enclosing record payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Outer = struct {
+        \\    const Item = struct {
+        \\        n: u8,
+        \\        const Result = union(enum) { empty, item: Item };
+        \\        fn get(n: u8) Result {
+        \\            if (n == 0) return .
+    ;
+    const tail =
+        \\;
+        \\            return .{ .item = .{ .n = n } };
+        \\        }
+        \\    };
+        \\    fn read(n: u8) u8 {
+        \\        switch (Item.get(n)) {
+        \\            .item => |v| return v.n,
+        \\            .empty => return 3,
+        \\        }
+        \\    }
+        \\};
+        \\export fn start() u8 { return Outer.read(39) + Outer.read(0); }
+    ;
+    try tests.checkSource(&s, head ++ "empty" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "item" ++ tail, "start"));
+}
+
+test "a sibling union's record can borrow input bytes but not the callee's stack" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Outer = struct {
+        \\    const Item = struct {
+        \\        text: ?[]const u8,
+        \\        const Result = union(enum) { item: Item, empty };
+        \\        fn get(text: []const u8) Result {
+        \\            if (text.len == 0) return .empty;
+    ;
+    const tail =
+        \\        }
+        \\    };
+        \\    fn read(text: []const u8) u8 {
+        \\        switch (Item.get(text)) {
+        \\            .item => |v| return v.text.?[0],
+        \\            .empty => return 0,
+        \\        }
+        \\    }
+        \\};
+        \\export fn start() u8 { return Outer.read("*"); }
+    ;
+    try tests.checkSource(&s, head ++ "return .{ .item = .{ .text = text } };" ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile(head ++
+        \\var buf: [1]u8 = .{text[0]};
+        \\return .{ .item = .{ .text = &buf } };
+    ++ tail, "start"));
+}
+
+test "a tagged result forwards nested record calls without publishing local slices" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const api: Session.Source = .{ .path = "payload.zig", .bytes =
+        \\pub const Inner = struct { bytes: []const u8 };
+        \\pub const Payload = struct { inner: Inner };
+        \\pub fn make(text: []const u8) Payload { return .{ .inner = .{ .bytes = text } }; }
+    };
+    const head =
+        \\const api = @import("payload.zig");
+        \\const U = union(enum) { data: api.Payload, empty };
+        \\fn wrap(text: []const u8) U { return .{ .data = api.make(text) }; }
+        \\fn read(u: U) u8 { switch (u) { .data => |v| return v.inner.bytes[0], .empty => return 0 } }
+    ;
+    const tail = "export fn start() u8 { return read(send()); }";
+    const local = "var buf = [_]u8{42}; ";
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = head ++ "fn send() U { return wrap(\"*\"); }" ++ tail }, api }, "start", 42);
+    inline for (.{
+        "fn send() U { " ++ local ++ "return .{ .data = api.make(&buf) }; }",
+        "fn send() U { " ++ local ++ "return wrap(&buf); }",
+        "fn send() U { " ++ local ++ "const u = wrap(&buf); return u; }",
+    }) |body| try testing.expectError(error.UnsupportedBody, s.compileFiles(&.{ .{ .path = "root.zig", .bytes = head ++ body ++ tail }, api }, "start"));
+    inline for (.{ "v", "*v" }) |capture| {
+        const prefix = head ++ "fn escape(u: U) []const u8 { switch (u) { .data => |" ++ capture ++ "| return pass(v.inner.bytes), .empty => return \"\" } }";
+        const result = "fn pass(text: []const u8) []const u8 { return text; } export fn start() u8 { return escape(wrap(\"*\"))[0]; }";
+        try testing.expectError(error.UnsupportedBody, s.compileFiles(&.{ .{ .path = "root.zig", .bytes = prefix ++ result }, api }, "start"));
+        const store = head ++ "fn save(u: U, out: *api.Payload) void { switch (u) { .data => |" ++ capture ++ "| out.* = api.make(v.inner.bytes), .empty => {} } }" ++
+            "export fn start() u8 { var out = api.make(\"a\"); save(wrap(\"*\"), &out); return out.inner.bytes[0]; }";
+        try testing.expectError(error.UnsupportedBody, s.compileFiles(&.{ .{ .path = "root.zig", .bytes = store }, api }, "start"));
+    }
+}
+
+test "a sibling union's anonymous payload keeps the declared error set" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Failure = error{NoData, Bad};
+        \\const Cursor = struct {
+        \\    const Result = union(enum) { frame: usize, end, failure: struct { address: usize, err: Failure } };
+        \\    fn next(x: usize) Result {
+        \\        if (x == 0) return .end;
+        \\        return .{ .failure = .{ .address = x, .err =
+    ;
+    const tail =
+        \\        } };
+        \\    }
+        \\};
+        \\fn check(x: usize) usize {
+        \\    switch (Cursor.next(x)) {
+        \\        .frame => |n| return n,
+        \\        .end => return 0,
+        \\        .failure => |v| return switch (v.err) { error.NoData => 1, error.Bad => v.address },
+        \\    }
+        \\}
+        \\export fn start() usize { return check(42) + check(0); }
+    ;
+    try tests.checkSource(&s, head ++ "error.Bad" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "error.NoData" ++ tail, "start", 1);
+    inline for (.{ "null", "error.Other" }) |invalid| {
+        try testing.expectError(error.TypeMismatch, s.compile(head ++ invalid ++ tail, "start"));
+    }
+}
+
+test "an inline tagged constructor keeps its temporary borrow in the caller" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const api =
+        \\pub const Inner = struct { bytes: []const u8 };
+        \\pub const Payload = struct { inner: Inner };
+        \\pub fn make(text: []const u8) Payload {
+    ;
+    const head =
+        \\const api = @import("payload.zig");
+        \\const U = union(enum) {
+        \\    data: api.Payload, other: *const u8, empty,
+        \\    inline fn send(x: u8) U {
+        \\        var buf = [_]u8{x};
+        \\        return .{ .data = api.make(&buf) };
+        \\    }
+        \\};
+    ;
+    const local = "var u: U = .send(42); _ = &u; ";
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = head ++ "export fn start() u8 { " ++ local ++ "return u.data.inner.bytes[0]; }" },
+        .{ .path = "payload.zig", .bytes = api ++
+            \\    if (text[0] == 42) return .{ .inner = .{ .bytes = "*" } };
+            \\    return .{ .inner = .{ .bytes = "?" } };
+            \\}
+        },
+    }, "start", 42);
+    const borrowed: Session.Source = .{ .path = "payload.zig", .bytes = api ++ "return .{ .inner = .{ .bytes = text } }; }" };
+    inline for (.{ "return U.send(42);", "const u = U.send(42); return u;" }) |body| {
+        const src = head ++ "fn escape() U { " ++ body ++ " } export fn start() u8 { return escape().data.inner.bytes[0]; }";
+        try testing.expectError(error.UnsupportedBody, s.compileFiles(&.{ .{ .path = "root.zig", .bytes = src }, borrowed }, "start"));
+    }
+    const src = head ++ "fn escape() []const u8 { " ++ local ++ "switch (u) { .data => |v| return v.inner.bytes, else => return \"\" } } export fn start() u8 { return escape()[0]; }";
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&.{ .{ .path = "root.zig", .bytes = src }, borrowed }, "start"));
+}
+
+test "a tagged result preserves the selected pointer's pointee and ABI" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const source =
+        \\const Types = struct { const Item = struct { value: u32 }; };
+        \\const Ptr = if (Types.Item == noreturn) noreturn else *const Types.Item;
+        \\const U = union(enum) { empty, item: Ptr };
+        \\fn wrap(x: *const Types.Item) U { return .{ .item = x }; }
+        \\export fn start() u32 {
+        \\    const x = Types.Item{ .value = 42 };
+        \\    const u = wrap(&x);
+        \\    if (@sizeOf(U) != 16 or @alignOf(U) != 8) return 1;
+        \\    return switch (u) { .item => |p| p.value, .empty => 0 };
+        \\}
+    ;
+    try tests.checkSource(&session, source, "start", 42);
+}
+
+test "tagged pointer payloads preserve access and cannot escape the caller" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head = "const U = union(enum) { ptr: *u32, empty };";
+    const wrap = "fn wrap(x: *u32) U { return .{ .ptr = x }; }";
+    const body =
+        \\export fn start() u32 {
+        \\    var x: u32 = 39;
+        \\    const u = wrap(&x);
+        \\    const p = u.ptr;
+        \\    p.* += 3;
+        \\    return x;
+        \\}
+    ;
+    try tests.checkSource(&session, head ++ wrap ++ body, "start", 42);
+    try testing.expectError(error.TypeMismatch, session.begin("const U = union(enum) { ptr: *const u32, empty };" ++ wrap ++ body, "start"));
+    inline for (.{ "const", "volatile", "allowzero", "align(1)" }) |qualifier| {
+        try testing.expectError(error.TypeMismatch, session.begin(head ++ "fn wrap(x: *" ++ qualifier ++ " u32) U { return .{ .ptr = x }; }" ++ body, "start"));
+    }
+    const leak =
+        \\fn leak() U { var x: u32 = 39; return wrap(&x); }
+        \\export fn start() u32 { const u = leak(); return u.ptr.*; }
+    ;
+    try testing.expectError(error.UnsupportedBody, session.begin(head ++ wrap ++ leak, "start"));
+}
+
 test "noreturn keeps its tag without payload storage in a fallible union result" {
     var session = Session.init(gpa);
     defer session.deinit();
@@ -3752,6 +4283,457 @@ test "noreturn keeps its tag without payload storage in a fallible union result"
     try testing.expectEqual(0, session.committed.?.reused);
     try tests.checkSource(&session, wide, "start", 40);
     try testing.expectEqual(2, session.committed.?.reused);
+}
+
+test "nested union parameters resolve qualified record aliases in the declaring file" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const root =
+        \\const api = @import("api.zig");
+        \\fn read(choice: api.Options.Choice) u8 {
+        \\    return switch (choice) { .none => 7, .item => |item| item.n };
+        \\}
+        \\export fn start() u8 {
+        \\    return read(.none) + read(api.Options.Choice{ .item = .{ .n = 35 } });
+        \\}
+    ;
+    const api =
+        \\const types = @import("types.zig");
+        \\const Item = types.Data.Item;
+        \\pub const Options = struct {
+        \\    choice: Choice = .none,
+        \\    pub const Choice = union(enum) { none, item: Item };
+        \\};
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = api },
+        .{ .path = "other.zig", .bytes = api },
+        .{ .path = "types.zig", .bytes = "pub const Data = struct { pub const Item = struct { n: u8 }; };" },
+    };
+    try tests.checkFiles(&session, &files, "start", 42);
+    files[0].bytes =
+        \\const api = @import("api.zig");
+        \\fn read(choice: api.Options.Choice) u8 {
+        \\    return switch (choice) { .none => 7, .item => |item| item.n };
+        \\}
+        \\export fn start() u8 {
+        \\    var options: api.Options = .{};
+        \\    const a = read(options.choice);
+        \\    options.choice = .{ .item = .{ .n = 35 } };
+        \\    const saved = options.choice;
+        \\    options.choice = .none;
+        \\    return a + read(saved);
+        \\}
+    ;
+    try tests.checkFiles(&session, &files, "start", 42);
+    files[0].bytes =
+        \\const api = @import("api.zig");
+        \\fn read(choice: api.Options.Choice, first: bool) u8 {
+        \\    again: switch (choice) {
+        \\        .none => continue :again if (first) .{ .item = .{ .n = 34 } } else .{ .item = .{ .n = 1 } },
+        \\        .item => |item| {
+        \\            if (item.n == 8) continue :again .{ .item = .{ .n = 7 } };
+        \\            const n = item.n;
+        \\            return n;
+        \\        },
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var options: api.Options = .{};
+        \\    const a = read(options.choice, true);
+        \\    const b = read(options.choice, false);
+        \\    options.choice = .{ .item = .{ .n = 8 } };
+        \\    return a + b + read(options.choice, true);
+        \\}
+    ;
+    try tests.checkFiles(&session, &files, "start", 42);
+    files[0].bytes =
+        \\const api = @import("api.zig");
+        \\const other = @import("other.zig");
+        \\fn read(choice: api.Options.Choice) u8 { return choice.item.n; }
+        \\export fn start() u8 { return read(other.Options.Choice{ .item = .{ .n = 35 } }); }
+    ;
+    try testing.expectError(error.TypeMismatch, session.beginFiles(&files, "start"));
+}
+
+test "imported union type arguments use the declaring file for payload layouts" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\fn width(comptime T: type) u8 { return @sizeOf(T); }
+        \\export fn start() u8 { return width(api.Choice); }
+        },
+        .{ .path = "api.zig", .bytes =
+        \\const Self = @This();
+        \\const Item = @import("data.zig").Item;
+        \\n: u8,
+        \\pub const Choice = union(enum) { item: Item, self: Self };
+        },
+        .{ .path = "data.zig", .bytes = "pub const Item = struct { n: u32 };" },
+    };
+    try tests.checkFiles(&session, &files, "start", 8);
+    files[2].bytes = "pub const Item = struct { n: u64 };";
+    try tests.checkFiles(&session, &files, "start", 16);
+}
+
+test "a qualified union payload keeps its nominal identity across imports" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const inner =
+        \\pub const Inner = union(enum) { small: u8, big: u32 };
+        \\pub fn make(x: u8) Inner { return .{ .small = x }; }
+    ;
+    const root =
+        \\const api = @import("outer.zig");
+        \\fn read(choice: api.Choice) u8 { return switch (choice) { .item => |i| i.small, .self => |s| s.n }; }
+        \\export fn start() u8 {
+        \\    const v = inner.make(35);
+        \\    return read(.{ .item = v }) + read(.{ .self = .{ .n = 7 } });
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "const inner = @import(\"inner.zig\");\n" ++ root },
+        .{ .path = "outer.zig", .bytes =
+        \\const Self = @This();
+        \\const Item = @import("inner.zig").Inner;
+        \\n: u8,
+        \\pub const Choice = union(enum) { item: Item, self: Self };
+        },
+        .{ .path = "inner.zig", .bytes = inner },
+        .{ .path = "other.zig", .bytes = inner },
+    };
+    try tests.checkFiles(&session, &files, "start", 42);
+    files[0].bytes = "const inner = @import(\"other.zig\");\n" ++ root;
+    try testing.expectError(error.TypeMismatch, session.beginFiles(&files, "start"));
+    files[0].bytes =
+        \\const api = @import("outer.zig");
+        \\const inner = @import("inner.zig");
+        \\export fn start() u8 {
+        \\    var results: [3]api.Choice = undefined;
+        \\    const v = inner.make(35);
+        \\    results[1] = .{ .item = v };
+        \\    results[2] = .{ .self = .{ .n = 7 } };
+        \\    return results[1].item.small + results[2].self.n;
+        \\}
+    ;
+    try tests.checkFiles(&session, &files, "start", 42);
+    files[0].bytes =
+        \\const Inner = @import("inner.zig").Inner;
+        \\export fn start() u8 {
+        \\    var results: [3]Inner = undefined;
+        \\    results[1] = .{ .small = 42 };
+        \\    return results[1].small;
+        \\}
+    ;
+    try tests.checkFiles(&session, &files, "start", 42);
+    files[0].bytes =
+        \\const Inner = @import("inner.zig").Inner;
+        \\export fn start() u8 {
+        \\    const value: Inner = .{ .small = 42 };
+        \\    return value.small;
+        \\}
+    ;
+    try tests.checkFiles(&session, &files, "start", 42);
+}
+
+test "an imported union method borrows only its declared receiver" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Choice = @import("choice.zig").Choice;
+        \\export fn start() u8 {
+        \\    const v: Choice = .{ .small = 39 };
+        \\    return v.read(3);
+        \\}
+        },
+        .{ .path = "choice.zig", .bytes =
+        \\pub const Choice = union(enum) {
+        \\    small: u8,
+        \\    big: u32,
+        \\    pub fn read(self: *const Choice, extra: u8) u8 {
+        \\        return self.small + extra;
+        \\    }
+        \\};
+        },
+    };
+    try tests.checkFiles(&session, &files, "start", 42);
+    files[1].bytes =
+        \\const Other = union(enum) { small: u8, big: u32 };
+        \\pub const Choice = union(enum) {
+        \\    small: u8,
+        \\    big: u32,
+        \\    pub fn read(self: *const Other, extra: u8) u8 {
+        \\        return self.small + extra;
+        \\    }
+        \\};
+    ;
+    try testing.expectError(error.TypeMismatch, session.beginFiles(&files, "start"));
+}
+
+test "a method result resolves sibling error sets in its imported container" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Choice = @import("choice.zig").Choice;
+        \\export fn start() u8 {
+        \\    const v: Choice = .{ .small = 39 };
+        \\    const n = v.read(false) catch return 0;
+        \\    return v.read(true) catch |err| switch (err) {
+        \\        error.Empty => n + 3,
+        \\        error.Other => 1,
+        \\    };
+        \\}
+        },
+        .{ .path = "choice.zig", .bytes =
+        \\pub const Choice = union(enum) {
+        \\    small: u8,
+        \\    big: u32,
+        \\    const More = error{Other};
+        \\    const Failure = error{Empty} || More;
+        \\    pub fn read(self: *const Choice, fail: bool) Failure!u8 {
+        \\        if (fail) return error.Empty;
+        \\        return self.small;
+        \\    }
+        \\};
+        },
+    };
+    try tests.checkFiles(&session, &files, "start", 42);
+}
+
+test "a method parameter resolves a sibling record in its imported container" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Choice = @import("choice.zig").Choice;
+        \\export fn start() u8 {
+        \\    const v: Choice = .{ .small = 39 };
+        \\    return v.read(.{ .extra = 3 }) catch 0;
+        \\}
+        },
+        .{ .path = "choice.zig", .bytes =
+        \\pub const Choice = union(enum) {
+        \\    small: u8,
+        \\    big: u32,
+        \\    pub const Options = struct { extra: u8 };
+        \\    const Failure = error{Empty};
+        \\    pub fn read(self: *const Choice, options: Options) Failure!u8 {
+        \\        if (options.extra == 0) return error.Empty;
+        \\        return self.small + options.extra;
+        \\    }
+        \\};
+        },
+    };
+    try tests.checkFiles(&session, &files, "start", 42);
+}
+
+test "a sibling parameter layout resolves qualified and optional enum fields" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Choice = @import("choice.zig").Choice;
+        \\export fn start() u8 {
+        \\    const v: Choice = .{ .small = 39 };
+        \\    return v.read(.{ .only = false, .mode = .dgram }) catch 0;
+        \\}
+        },
+        .{ .path = "choice.zig", .bytes =
+        \\const Socket = struct { pub const Mode = enum { stream, dgram }; };
+        \\const Protocol = enum { udp, tcp };
+        \\pub const Choice = union(enum) {
+        \\    small: u8,
+        \\    big: u32,
+        \\    pub const Options = struct {
+        \\        only: ?bool = null,
+        \\        allow: bool = false,
+        \\        mode: Socket.Mode,
+        \\        protocol: ?Protocol = null,
+        \\    };
+        \\    const Failure = error{Empty};
+        \\    pub fn read(self: *const Choice, options: Options) Failure!u8 {
+        \\        if (options.mode != .dgram) return error.Empty;
+        \\        return self.small + 3;
+        \\    }
+        \\};
+        },
+    };
+    try tests.checkFiles(&session, &files, "start", 42);
+}
+
+test "a fallible record return preserves inline union storage and undefined elements" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head =
+        \\const Item = @import("item.zig").Item;
+        \\const Table = struct { rows: [3]Item, n: usize, buf: [19]u8 };
+        \\fn make() !Table {
+    ;
+    const tail =
+        \\    t.buf[18] = 13;
+        \\    return t;
+        \\}
+        \\fn read() usize {
+        \\    const t = make() catch unreachable;
+    ;
+    const empty = head ++ "var t: Table = .{ .rows = undefined, .buf = undefined, .n = 2 };" ++ tail;
+    const filled = head ++ "var t = Table{ .rows = .{ .{ .n = 4 }, .{ .n = 71 }, .{ .n = 6 } }, .buf = undefined, .n = 2 };" ++ tail;
+    const run = "export fn start() usize { return read(); }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = empty ++ "return t.buf[18] + t.n; }" ++ run },
+        .{ .path = "item.zig", .bytes = "pub const Item = union(enum) { n: u32, big: u64 };" },
+    };
+    try tests.checkFiles(&session, &files, "start", 15);
+    files[0].bytes = empty ++ "return t.rows[1].n + t.n; } export fn start() usize { return comptime read(); }";
+    try testing.expectError(error.Uninitialized, session.beginFiles(&files, "start"));
+    files[0].bytes = filled ++ "return t.rows[1].n + t.buf[18] + t.n; }" ++ run;
+    try tests.checkFiles(&session, &files, "start", 86);
+}
+
+test "a fallible inferred constructor writes the selected union element only on success" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head =
+        \\const Item = @import("item.zig").Item;
+        \\const Table = struct { rows: [3]Item, n: usize };
+        \\fn put(t: *
+    ;
+    const body =
+        \\Table, n: u32) !void { t.rows[t.n] = try .resolve(n); }
+        \\export fn start() u32 {
+        \\    var t: Table = .{ .rows = undefined, .n = 0 };
+        \\    put(&t, 8) catch return 1;
+        \\    put(&t, 0) catch {};
+        \\    t.n =
+    ;
+    const tail =
+        \\    put(&t, 34) catch return 2;
+        \\    return t.rows[0].n + t.rows[2].n;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ body ++ "2;" ++ tail },
+        .{ .path = "item.zig", .bytes =
+        \\pub const Item = union(enum) {
+        \\    n: u32, big: u64,
+        \\    pub fn resolve(n: u32) !Item {
+        \\        if (n == 0) return error.Bad;
+        \\        return .{ .n = n };
+        \\    }
+        \\};
+        },
+    };
+    try tests.checkFiles(&session, &files, "start", 42);
+    files[0].bytes = head ++ body ++ "3;" ++ tail;
+    try tests.checkFiles(&session, &files, "start", error.OutOfBounds);
+    files[0].bytes = head ++ "const " ++ body ++ "2;" ++ tail;
+    try testing.expectError(error.TypeMismatch, session.beginFiles(&files, "start"));
+}
+
+test "a returned slice of inline union elements borrows the table" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const table =
+        \\const Inner = @import("inner.zig").Inner;
+        \\const Table = struct {
+        \\    rows: [3]Inner,
+        \\    n: usize,
+        \\    fn items(t: *const Table) []const Inner { return t.rows[0..t.n]; }
+        \\};
+        \\
+    ;
+    const init = "const t = Table{ .rows = .{ .{ .small = 5 }, .{ .small = 37 }, .{ .small = 6 } }, .n = 2 };";
+    const read =
+        \\fn read(t: *const Table) u8 {
+        \\    var sum: u8 = 0;
+        \\    for (t.items()) |*item| {
+        \\        const v = item.*;
+        \\        sum += v.small;
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn start() u8 {
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = table ++ read ++ init ++ "return read(&t); }" },
+        .{ .path = "inner.zig", .bytes = "pub const Inner = union(enum) { small: u8, big: u32 };" },
+    };
+    try tests.checkFiles(&session, &files, "start", 42);
+    files[0].bytes = table ++ "fn escape() []const Inner {" ++ init ++ "return t.items(); } export fn start() usize { return escape().len; }";
+    try testing.expectError(error.UnsupportedBody, session.beginFiles(&files, "start"));
+    const local =
+        \\    var rows: [3]Inner = undefined;
+        \\    rows[1] = .{ .small = 11 };
+        \\    const local = rows[1..n];
+        \\
+    ;
+    const join =
+        \\    const chosen = if (first) local else t.items();
+        \\    var sum: u8 = 0;
+        \\    for (chosen) |*item| {
+        \\        const v = item.*;
+        \\        sum += v.small;
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn start() u8 {
+    ;
+    files[0].bytes = table ++ "fn read(t: *const Table, first: bool, n: usize) u8 {" ++ local ++ join ++ init ++ "return read(&t, true, 2) + read(&t, false, 2); }";
+    try tests.checkFiles(&session, &files, "start", 53);
+    files[0].bytes = table ++ "fn escape(t: *const Table, first: bool, n: usize) []const Inner {" ++ local ++
+        "const chosen = if (first) t.items() else local; return chosen; } export fn start() usize {" ++ init ++ "return escape(&t, false, 2).len; }";
+    try testing.expectError(error.UnsupportedBody, session.beginFiles(&files, "start"));
+}
+
+test "a captured union parameter and a slice of that union share the same declared payloads" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const outer =
+        \\const Self = @This();
+        \\const Item = @import("inner.zig").Inner;
+        \\n: u8,
+        \\pub const Choice = union(enum) { item: Item, self: Self };
+    ;
+    const head =
+        \\const api = @import("outer.zig");
+        \\const inner = @import("inner.zig");
+        \\fn Queue(T: type) type {
+        \\    return struct {
+        \\        n: u8,
+        \\        fn putOne(q: *@This(), item: T) void { q.put(&.{item}); }
+        \\        fn put(q: *@This(), items: []const T) void { q.n = items[0].item.small; }
+        \\    };
+        \\}
+        \\fn lookup(q: *Queue(api.Choice)) void {
+        \\    const v = inner.make(35);
+        \\    q.putOne(.{ .item = v });
+        \\    var results: [3]
+    ;
+    const tail =
+        \\.Choice = undefined;
+        \\    results[1] = .{ .item = v };
+        \\    q.put(results[1..2]);
+        \\}
+        \\const Table = struct { cb: *const fn (*Queue(api.Choice)) void };
+        \\export fn start() u8 { const table = Table{ .cb = lookup }; _ = table; return 37; }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "api" ++ tail },
+        .{ .path = "outer.zig", .bytes = outer },
+        .{ .path = "other.zig", .bytes = outer },
+        .{ .path = "inner.zig", .bytes =
+        \\pub const Inner = union(enum) { small: u8, big: u32 };
+        \\pub fn make(x: u8) Inner { return .{ .small = x }; }
+        },
+    };
+    try tests.checkFiles(&session, &files, "start", 37);
+    files[0].bytes = head ++ "@import(\"other.zig\")" ++ tail;
+    try testing.expectError(error.TypeMismatch, session.beginFiles(&files, "start"));
 }
 
 test "qualified tagged union parameters follow the defining file across redirects" {
@@ -3996,6 +4978,40 @@ test "constant union projections check every initializer and keep the selected v
     try testing.expectError(error.InactiveUnionField, session.compile(prefix ++ "(result catch unreachable).first.n; }", "start"));
 }
 
+test "a union pointee switch reads a pointer and borrows the active record in place" {
+    const head =
+        \\const Payload = struct {
+        \\    n: usize,
+        \\    fn bump(p: *Payload) void { p.n += 3; }
+        \\};
+        \\const U = union(enum) {
+        \\    ref: *const Payload,
+        \\    state: if (true) Payload else noreturn,
+        \\    empty,
+        \\    fn step(u: *
+    ;
+    const body =
+        \\U) usize {
+        \\        switch (u.*) {
+        \\            .ref => |p| return p.n,
+        \\            .state => |*p| { p.bump(); return p.n; },
+        \\            .empty => return 0,
+        \\        }
+        \\    }
+        \\};
+        \\export fn start() usize {
+        \\    var item = Payload{ .n = 13 };
+        \\    var a = U{ .ref = &item };
+        \\    var b = U{ .state = .{ .n = 23 } };
+        \\    return a.step() + b.step() + b.state.n;
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ body, "start", 65);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ body, "start"));
+}
+
 test "union element pointer captures respect constness and local lifetimes" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -4059,6 +5075,49 @@ test "union element captures snapshot nested payloads before replacement" {
         \\}
         \\export fn start() u8 { return pick(0) + pick(1); }
     , "start", 42);
+}
+
+test "typed union locals resolve shorthand calls and own their mutable results" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head = "const V = union(enum) { n: u8, other: u16 }; const U = union(enum) { n: u8, other: u16, ";
+    const body = "fn init(x: u8) U { return .{ .n = x }; } }; export fn start() u8 { ";
+    const wrong = "fn init(x: u8) V { return .{ .n = x }; } }; export fn start() u8 { ";
+    const immutable = "const x: U = .init(42); return x.n; }";
+    const mutable = "var x: U = .init(42); x.n += 1; return x.n; }";
+    inline for (.{ "", "inline " }) |prefix| {
+        try tests.checkSource(&session, head ++ prefix ++ body ++ immutable, "start", 42);
+        try tests.checkSource(&session, head ++ prefix ++ body ++ mutable, "start", 43);
+    }
+    try tests.checkSource(&session, head ++ body ++ "const old = U.init(42); var x: U = old; x.n += 1; return old.n; }", "start", 42);
+    try testing.expectError(error.TypeMismatch, session.begin(head ++ wrong ++ immutable, "start"));
+    try testing.expectError(error.TypeMismatch, session.begin(head ++ wrong ++ mutable, "start"));
+}
+
+test "immutable and mutable tagged call results preserve pointer payloads across edits" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const fields = "const U = union(enum) { n: u8, other: *const ";
+    const init = ", inline fn init(x: ?*const ";
+    const body =
+        \\) U {
+        \\        if (x) |ptr| return .{ .other = ptr };
+        \\        return .{ .n = 42 };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+    ;
+    const head = fields ++ "u8" ++ init ++ "u8" ++ body;
+    const wide = fields ++ "u16" ++ init ++ "u16" ++ body;
+    try tests.checkSource(&session, head ++ "const x: U = .init(null); return x.n; }", "start", 42);
+    try tests.checkSource(&session, head ++ "var x: U = .init(null); x.n += 1; return x.n; }", "start", 43);
+    inline for (.{ "const x: U = .init(&a); ", "var x: U = .init(&a); _ = &x; " }) |binding| {
+        try tests.checkSource(&session, head ++ "const a: u8 = 12; " ++ binding ++ "return x.other.*; }", "start", 12);
+        try tests.checkSource(&session, wide ++ "const a: u16 = 513; " ++ binding ++ "return @intCast(x.other.* >> 8); }", "start", 2);
+        try testing.expectError(error.TypeMismatch, session.begin(head ++ "const a: u8 = 12; " ++ binding ++ "const p = x.other; p.* = 17; return p.*; }", "start"));
+    }
+    try tests.checkSource(&session, head ++ "var x: U = .init(null); _ = &x; return x.other.*; }", "start", error.ReachedUnreachable);
+    try tests.checkSource(&session, head ++ "const a: u8 = 37; var x: U = .init(&a); const old = x; x = .{ .n = 5 }; return old.other.* + x.n; }", "start", 42);
 }
 
 test "whole tagged union assignment replaces both tag and payload" {
@@ -4159,6 +5218,33 @@ test "conditional union payload selects only the live type after predicate edits
     if (tests.native) try tests.execute(after, .{ .exited = 42 });
 }
 
+test "a method observes computed constants inside sibling namespaces across edits" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head =
+        \\const Header = struct {
+        \\    const Data = packed struct(u13) {
+        \\        n: Len,
+        \\        const Len = enum(u13) {
+        \\            _,
+        \\            const
+    ;
+    const tail =
+        \\: u13 = limit() - 29;
+        \\        };
+        \\    };
+        \\    fn offset(n: u13) u13 { return Data.Len.start_at + n; }
+        \\};
+        \\export fn start() u16 { return Header.offset(11); }
+    ;
+    const valid = head ++ " start_at" ++ tail;
+    const limit = "fn limit() u13 { return 231; }\n";
+    try tests.checkSource(&session, limit ++ valid, "start", 213);
+    try tests.checkSource(&session, "fn limit() u13 { return 93; }\n" ++ valid, "start", 75);
+    try testing.expectError(error.MissingMember, session.begin(limit ++ head ++ " elsewhere" ++ tail, "start"));
+    try tests.checkSource(&session, limit ++ valid, "start", 213);
+}
+
 test "target-selected enum predicates use the declaration's sibling type across edits" {
     var session = Session.init(gpa);
     defer session.deinit();
@@ -4248,6 +5334,55 @@ test "a returned union reserves storage for the selected pointer alias" {
     try tests.checkSource(&session, head ++ "Native" ++ tail, "start", 58);
     try testing.expectError(error.MissingMember, session.compile(head ++ "Missing" ++ tail, "start"));
     try tests.checkSource(&session, head ++ "Native" ++ tail, "start", 58);
+}
+
+test "a sibling enum selected by the target controls a union payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const builtin = @import("builtin");
+        \\const U = union(enum) {
+        \\    value: if (mode != .ideal) Word else u8,
+        \\    end,
+        \\    const Word = u16;
+        \\    const Mode = enum(u8) { ideal = 7, unsafe = 20 };
+        \\    const mode: Mode = switch (builtin.target.cpu.arch) {
+    ;
+    const tail =
+        \\        else => .unsafe,
+        \\    };
+        \\};
+        \\export fn start() u16 {
+        \\    const u: U = .{ .value = 300 };
+        \\    return u.value;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ ".aarch64 => .ideal," ++ tail, "start", 300);
+    try testing.expectError(error.OutOfRange, s.begin(head ++ ".x86_64 => .ideal," ++ tail, "start"));
+    try testing.expectError(error.MissingMember, s.begin(head ++ ".x86_64 => .missing," ++ tail, "start"));
+}
+
+test "a mutable union adopts a fresh initializer result of its own type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Other = union(enum) { n: u8, end };
+        \\const U = union(enum) {
+        \\    n: u8,
+        \\    end,
+        \\    inline fn init(n: u8)
+    ;
+    const tail =
+        \\ { return .{ .n = n }; }
+        \\};
+        \\export fn start() u8 {
+        \\    var u: U = .init(37);
+        \\    u.n += 5;
+        \\    return u.n;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " U" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " Other" ++ tail, "start"));
 }
 
 test "bare tags initialize single-valued union payloads" {

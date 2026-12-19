@@ -8,6 +8,105 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+const list =
+    \\const Node = struct { next: ?*Node, id: u8 };
+    \\const State = struct { head: ?*Node };
+    \\const Pool = struct { state: State };
+    \\var pool: Pool = .{ .state = .{ .head = null } };
+    \\var node: Node = .{ .next = null, .id = 39 };
+;
+
+test "nullable list exchange returns the old head and clears the cell" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, list ++
+        \\fn take(p: *Pool) ?*Node {
+        \\    return @atomicRmw(?*Node, &p.state.head, .Xchg, null, .acquire);
+        \\}
+        \\fn run(p: *Pool, n: *Node) u8 {
+        \\    if (@atomicRmw(?*Node, &p.state.head, .Xchg, n, .release) != null) return 3;
+        \\    const old = take(p) orelse return 1;
+        \\    if (take(p) != null) return 2;
+        \\    return old.id;
+        \\}
+        \\export fn start() u8 { return run(&pool, &node); }
+    , "start", 39);
+}
+
+test "nullable list retries capture the previous head" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, list ++
+        \\fn push(p: *Pool, first: *Node, last: *Node) void {
+        \\    while (@cmpxchgWeak(?*Node, &p.state.head, last.next, first, .release, .monotonic)) |old| {
+        \\        last.next = old;
+        \\    }
+        \\}
+        \\var tail: Node = .{ .next = &node, .id = 7 };
+        \\var head: Node = .{ .next = &tail, .id = 3 };
+        \\export fn start() u8 {
+        \\    push(&pool, &head, &tail);
+        \\    if (tail.next != null) return 1;
+        \\    push(&pool, &node, &node);
+        \\    return pool.state.head.?.id + node.next.?.id;
+        \\}
+    , "start", 42);
+}
+
+test "nullable list exchange checks cell identity, access and replacement lifetime" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const end = " return 0; } export fn start() u8 { return run(&pool); }";
+    const run = list ++ "fn run(p: *Pool) u8 { ";
+    try testing.expectError(error.TypeMismatch, s.begin(run ++ "_ = @atomicRmw(?*State, &p.state.head, .Xchg, null, .acquire);" ++ end, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(list ++ "fn run(p: *const Pool) u8 { _ = @atomicRmw(?*Node, &p.state.head, .Xchg, null, .acquire);" ++ end, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(run ++
+        \\var local: Node = .{ .next = null, .id = 1 };
+        \\_ = @atomicRmw(?*Node, &p.state.head, .Xchg, &local, .release);
+    ++ end, "start"));
+}
+
+test "compare exchange retries with the observed value and breaks after a branch hint" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn advance(p: *u32) u32 {
+        \\    var prev: u32 = 0;
+        \\    var next: u32 = undefined;
+        \\    while (true) {
+        \\        next = prev + 1;
+        \\        prev = @cmpxchgWeak(u32, p, prev, next, .monotonic, .monotonic) orelse {
+        \\            @branchHint(.likely);
+        \\            break;
+        \\        };
+        \\    }
+        \\    return prev + next;
+        \\}
+        \\export fn start() u32 {
+        \\    var n: u32 = 17;
+        \\    const sum = advance(&n);
+        \\    return sum + n;
+        \\}
+    , "start", 53);
+}
+
+test "an initially undefined integer needs a definition at every loop exit" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "fn read(n: u32) u32 { var x: u32 = undefined; while (true) {";
+    const body =
+        \\        if (n == 0) break;
+        \\        x = n + 3;
+        \\        if (n != 0) break;
+        \\    }
+        \\    return x;
+        \\}
+        \\export fn start() u32 { return read(0) + read(17); }
+    ;
+    try tests.checkSource(&s, prefix ++ "x = 7;" ++ body, "start", 27);
+    try testing.expectError(error.Uninitialized, s.begin(prefix ++ body, "start"));
+}
+
 test "cmpxchg distinguishes present zero from success and commits discarded exchanges" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -21,6 +120,31 @@ test "cmpxchg distinguishes present zero from success and commits discarded exch
         \\    return @intCast(x);
         \\}
     , "start", 42);
+}
+
+test "an orelse block can break a retry loop before the exchange result is assigned" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\export fn start() u32 {
+        \\    var x: u32 = 7;
+        \\    var attempts: u32 = 0;
+        \\    var prev: u32 =
+    ;
+    const tail =
+        \\;
+        \\    while (true) {
+        \\        attempts += 1;
+        \\        prev = @cmpxchgStrong(u32, &x, prev, 13, .monotonic, .monotonic) orelse {
+        \\            @branchHint(.likely);
+        \\            break;
+        \\        };
+        \\    }
+        \\    return attempts * 100 + prev + x;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "5" ++ tail, "start", 220);
+    try tests.checkSource(&s, source ++ "7" ++ tail, "start", 120);
 }
 
 test "packed exchanges return the old record on mismatch and null on success" {
@@ -63,6 +187,108 @@ test "packed exchanges return the old record on mismatch and null on success" {
     try tests.checkFiles(&s, &files, "start", 14);
 }
 
+test "nullable pointer exchanges distinguish failure with null from success" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const Node = struct { next: ?*Node, id: u8 };
+        \\const Pool = struct { head: @import("cell.zig").Cell(?*Node) };
+        \\var pool: Pool = .{ .head = .init(null) };
+        \\var first: Node = .{ .next = null, .id = 61 };
+        \\fn publish(t: *Pool, node: *Node) u8 {
+        \\    const fail = t.head.exchange(node, null, true) orelse return 1;
+        \\    if (fail != null) return 2;
+        \\    if (t.head.exchange(null, node, false) != null) return 3;
+        \\    const old = t.head.exchange(null, null, true) orelse return 4;
+        \\    return old.?.id;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "export fn start() u8 { return publish(&pool, &first); }" },
+        .{ .path = "cell.zig", .bytes =
+        \\pub fn Cell(comptime T: type) type {
+        \\    return extern struct {
+        \\        raw: T,
+        \\        const Self = @This();
+        \\        pub fn init(value: T) Self { return .{ .raw = value }; }
+        \\        pub inline fn exchange(c: *Self, old: T, new: T, comptime weak: bool) ?T {
+        \\            if (weak) return @cmpxchgWeak(T, &c.raw, old, new, .release, .monotonic);
+        \\            return @cmpxchgStrong(T, &c.raw, old, new, .release, .monotonic);
+        \\        }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 61);
+    files[0].bytes = root ++
+        \\fn read(t: *Pool) ?*Node {
+        \\    var local: Node = .{ .next = null, .id = 8 };
+        \\    return t.head.exchange(&local, null, false) orelse null;
+        \\}
+        \\export fn start() u8 { return if (read(&pool) == null) 19 else 0; }
+    ;
+    try tests.checkFiles(&s, &files, "start", 19);
+    // The same signature can return the expected pointer instead.
+    const cell = files[1].bytes;
+    const end = std.mem.find(u8, cell, "return @cmpxchgStrong").?;
+    const edited = try std.mem.joinZ(gpa, "", &.{ cell[0..end], "return old; } }; }" });
+    defer gpa.free(edited);
+    files[1].bytes = edited;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    files[1].bytes = cell;
+    files[0].bytes = root ++
+        \\export fn start() u8 {
+        \\    var local: Node = .{ .next = null, .id = 8 };
+        \\    _ = pool.head.exchange(null, &local, false);
+        \\    return 0;
+        \\}
+    ;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+}
+
+test "a local nullable pointer exchange carries the old cell's borrow through retries" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const node = "const Node = struct { next: ?*Node, id: u8 };";
+    try tests.checkSource(&s, node ++
+        \\export fn start() u8 {
+        \\    var prior: Node = .{ .next = null, .id = 19 };
+        \\    var cell: ?*Node = &prior;
+        \\    var node: Node = .{ .next = cell, .id = 42 };
+        \\    var head: ?*Node = &node;
+        \\    while (true) {
+        \\        node.next = head;
+        \\        head = @cmpxchgWeak(?*Node, &cell, head, &node, .release, .monotonic) orelse break;
+        \\    }
+        \\    return cell.?.id * 2 + node.next.?.id;
+        \\}
+    , "start", 103);
+    const get = node ++
+        \\fn get(p: *Node) ?*Node {
+        \\    var local: Node = .{ .next = null, .id = 42 };
+    ;
+    const use =
+        \\}
+        \\export fn start() u8 {
+        \\    var prior: Node = .{ .next = null, .id = 19 };
+        \\    return get(&prior).?.id;
+        \\}
+    ;
+    try tests.checkSource(&s, get ++
+        \\    var cell: ?*Node = p;
+        \\    return @cmpxchgStrong(?*Node, &cell, null, &local, .release, .monotonic) orelse null;
+    ++ use, "start", 19);
+    try testing.expectError(error.UnsupportedBody, s.begin(get ++
+        \\    var cell: ?*Node = &local;
+        \\    return @cmpxchgStrong(?*Node, &cell, null, p, .release, .monotonic) orelse null;
+    ++ use, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(get ++
+        \\    var cell: ?*Node = p;
+        \\    _ = @cmpxchgStrong(?*Node, &cell, p, &local, .release, .monotonic);
+        \\    return cell;
+    ++ use, "start"));
+}
+
 test "cmpxchg compares addresses and writes back the replacement pointer" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -78,6 +304,29 @@ test "cmpxchg compares addresses and writes back the replacement pointer" {
         \\    return b;
         \\}
     , "start", 35);
+}
+
+test "cmpxchg on a local namespace static distinguishes false, null and true" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const State = struct { var held: bool = false; };
+        \\    const before = @cmpxchgWeak(bool, &State.held, true, false, .seq_cst, .seq_cst) orelse return 1;
+        \\    if (before or State.held) return 2;
+        \\    if (@cmpxchgStrong(bool, &State.held, false, true, .seq_cst, .seq_cst) != null) return 3;
+        \\    const after = @cmpxchgWeak(bool, &State.held, false, false, .seq_cst, .seq_cst) orelse return 4;
+        \\    if (!after or !State.held) return 5;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn start() u8 {
+        \\    const State = struct { var held: bool = false; };
+        \\    _ = @cmpxchgStrong(u8, &State.held, 0, 1, .seq_cst, .seq_cst);
+        \\    return 0;
+        \\}
+    , "start"));
 }
 
 test "discarded cmpxchg observes the current global initializer" {
@@ -165,6 +414,71 @@ test "atomic packed locals exchange the whole backing integer" {
     , "start", 42);
 }
 
+test "atomic enum fields use their storage width and preserve neighboring bytes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Flag = enum { enabled, disabled };
+        \\const State = struct { left: u8, flag: Flag, right: u8 };
+        \\export fn start() u8 {
+        \\    var s = State{ .left = 11, .flag = .enabled, .right = 30 };
+        \\    const n = disable(&s);
+        \\    return n + disable(&s);
+        \\}
+    ;
+    const disable =
+        \\fn disable(s: *State) u8 {
+        \\    if (@atomicLoad(Flag, &s.flag, .monotonic) == .disabled) return 1;
+        \\    @atomicStore(Flag, &s.flag, .disabled, .monotonic);
+        \\    return s.left + s.right;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ disable, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++
+        \\const Other = enum { enabled, disabled };
+        \\fn disable(s: *State) u8 { _ = @atomicLoad(Other, &s.flag, .monotonic); return 0; }
+    , "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++
+        \\fn disable(s: *const State) u8 { @atomicStore(Flag, &s.flag, .disabled, .monotonic); return 0; }
+    , "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const Flag = enum(u16) { enabled, disabled };
+        \\const State = struct { left: u8, flag: Flag align(1), right: u8 };
+        \\export fn start() u8 {
+        \\    var s = State{ .left = 11, .flag = .enabled, .right = 30 };
+        \\    return disable(&s);
+        \\}
+    ++ disable, "start"));
+}
+
+test "atomic enum fields through file pointers alias the caller's storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const State = @This();
+        \\pad: i96, left: u8, flag: Flag, right: u8,
+        \\export fn start() u8 {
+        \\    var p = State{ .pad = 29, .left = 11, .flag = .enabled, .right = 53 };
+        \\    if (read(&p)) return 1;
+        \\    disable(&p);
+        \\    if (!read(&p) or p.flag != .disabled or p.left != 11 or p.right != 53 or p.pad != 29) return 2;
+        \\    return 42;
+        \\}
+        \\fn read(p: *const State) bool { return @atomicLoad(Flag, &p.flag, .monotonic) == .disabled; }
+        \\const Flag = enum { enabled, disabled };
+    ;
+    try tests.checkSource(&s, head ++
+        \\fn disable(p: *State) void { @atomicStore(Flag, &p.flag, .disabled, .monotonic); }
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++
+        \\fn disable(p: *const State) void { @atomicStore(Flag, &p.flag, .disabled, .monotonic); }
+    , "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++
+        \\const Other = enum { enabled, disabled };
+        \\fn disable(p: *State) void { @atomicStore(Other, &p.flag, .disabled, .monotonic); }
+    , "start"));
+}
+
 test "atomic enum exchanges share storage with ordinary accesses and preserve the tag" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -190,6 +504,125 @@ test "atomic enum exchanges share storage with ordinary accesses and preserve th
         "var x = E.a; _ = @cmpxchgStrong(E, &x, .a, @as(F, .b), .seq_cst, .seq_cst);",
         "var x align(1) = E.a; @atomicStore(E, &x, .b, .release);",
     }) |bad| try testing.expectError(error.TypeMismatch, s.begin(prefix ++ bad ++ " return 0; }", "start"));
+}
+
+test "inferred pointer tuple breaks keep atomic loads behind guards" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const boundary = 16;
+        \\var slot: ?[*]align(boundary) u8 = null;
+        \\fn read(enabled: bool) usize {
+        \\    const a, const b = blk: {
+        \\        if (!enabled) break :blk .{ null, null };
+        \\        const old = @atomicLoad(@TypeOf(slot), &slot, .unordered);
+        \\        if (old == null) break :blk .{ null, null };
+        \\        const next: ?[*]align(boundary) u8 = @ptrFromInt(switch (@import("builtin").target.stackGrowth()) {
+        \\            .down => @intFromPtr(old) - 16,
+        \\            .up => @intFromPtr(old) + 16,
+        \\        });
+        \\        break :blk .{ old, next };
+        \\    };
+        \\    return @intFromPtr(a) + @intFromPtr(b);
+        \\}
+        \\export fn start() usize {
+        \\    if (read(true) != 0) return 1;
+        \\    const next: [*]align(16) u8 = @ptrFromInt(48);
+        \\    _ = @cmpxchgStrong(@TypeOf(slot), &slot, null, next, .monotonic, .monotonic);
+        \\    if (read(false) != 0) return 2;
+        \\    return read(true);
+        \\}
+    , "start", 80);
+}
+
+test "escaping call results recheck the current slice producer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const caller =
+        \\var storage = [_]u8{ 12, 42, 7, 9 };
+        \\var slot: ?[*]u8 = null;
+        \\fn view(ptr: [*]u8) ?[*]u8 { return ptr; }
+        \\fn acquire() ?[*]u8 {
+        \\    var local = [_]u8{ 5, 6, 7, 8 };
+        \\    const bytes = provide(&local) catch return null;
+        \\    const ptr = view(bytes.ptr).?;
+        \\    _ = @cmpxchgStrong(@TypeOf(slot), &slot, null, ptr, .monotonic, .monotonic);
+        \\    return ptr;
+        \\}
+        \\export fn start() u8 {
+        \\    const ptr = acquire().?;
+        \\    if (ptr != slot.?) return 1;
+        \\    return ptr[1];
+        \\}
+        \\fn provide(arg: [*]u8) error{Failed}![]u8 {
+    ;
+    try tests.checkSource(&s, caller ++ "_ = arg; return storage[0..]; }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(caller ++ "return arg[0..4]; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(caller ++ "return arg[1..4]; }", "start"));
+    try tests.checkSource(&s, caller ++ "_ = arg; return storage[0..3]; }", "start", 42);
+    try testing.expectEqual(3, s.committed.?.reused);
+}
+
+test "escaping call results need a nonfixed mapping through every syscall wrapper" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn invoke(number: usize, hint: usize, flags: usize) usize {
+        \\    return asm volatile ("syscall"
+        \\        : [out] "={rax}" (-> u64),
+        \\        : [nr] "{rax}" (number), [addr] "{rdi}" (hint), [len] "{rsi}" (@as(usize, 4096)),
+        \\          [prot] "{rdx}" (@as(usize, 3)), [flags] "{r10}" (flags),
+        \\          [fd] "{r8}" (@as(usize, 0)), [off] "{r9}" (@as(usize, 0)),
+        \\        : .{ .rcx = true, .r11 = true, .memory = true });
+        \\}
+        \\fn provide(hint: [*]u8) error{Failed}![]u8 {
+        \\    const addr = raw(@intFromPtr(hint));
+        \\    if (addr > 0xfffffffffffff000) return error.Failed;
+        \\    return @as([*]u8, @ptrFromInt(addr))[0..4096];
+        \\}
+        \\fn acquire() ?[*]u8 {
+        \\    var local: [4]u8 = undefined;
+        \\    const bytes = provide(&local) catch return null;
+        \\    return bytes.ptr;
+        \\}
+        \\export fn start() usize { return @intFromPtr(acquire()); }
+        \\fn raw(hint: usize) usize { return invoke(
+    ;
+    // Compile only. Do not issue the altered system calls.
+    const image = try s.compile(source ++ "9, hint, 34); }", "start");
+    defer gpa.free(image);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "9, hint, 50); }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "9, hint, 0x100022); }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "12, hint, 34); }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "9, hint, hint); }", "start"));
+    const recovered = try s.compile(source ++ "9, hint, 0x22); }", "start");
+    defer gpa.free(recovered);
+    try testing.expectEqual(4, s.committed.?.reused);
+}
+
+test "atomic aligned optional globals retain their pointer type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\var slot: ?[*]align(boundary) u8 = null;
+        \\export fn start() usize {
+        \\    const old = @atomicLoad(@TypeOf(slot), &slot, .unordered);
+        \\    const next: [*]align(16) u8 = @ptrFromInt(48);
+        \\    _ = @cmpxchgStrong(@TypeOf(slot), &slot, old, next, .monotonic, .monotonic);
+        \\    return @intFromPtr(@atomicLoad(@TypeOf(slot), &slot, .unordered));
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "\nconst boundary = 16;", "start", 48);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "\nconst boundary = 32;", "start"));
+    try tests.checkSource(&s, source ++ "\nconst boundary = 8;", "start", 48);
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\var slot: ?[*]u8 = null;
+        \\export fn start() usize {
+        \\    var bytes: [4]u8 = undefined;
+        \\    _ = @cmpxchgStrong(@TypeOf(slot), &slot, null, &bytes, .monotonic, .monotonic);
+        \\    return 0;
+        \\}
+    , "start"));
 }
 
 test "atomic loads of optional callbacks preserve the checked pointer and null" {

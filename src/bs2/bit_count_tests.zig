@@ -10,6 +10,31 @@ const execute = @import("tests.zig").execute;
 const native = @import("tests.zig").native;
 const simulationHeap = @import("tests.zig").simulationHeap;
 
+test "root masks track edits to the counted integer and the shifted call" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const body =
+        \\const mask: usize = pattern() << @ctz(marker);
+        \\const offset = @ctz(marker);
+        \\const leading = @clz(offset);
+        \\const ones = @popCount(@as(i9, -4));
+        \\export fn start() usize {
+        \\    if (ones != 7) return 1;
+        \\    return mask + leading;
+        \\}
+    ;
+    const a = "const marker: usize = 0x580;\n";
+    const b = "const marker: usize = 0x28;\n";
+    const first = "fn pattern() comptime_int { return 0x35; }\n";
+    const second = "fn pattern() comptime_int { return 0x13; }\n";
+    try checkSource(&s, a ++ first ++ body, "start", 0x1a80 + 4);
+    try checkSource(&s, b ++ first ++ body, "start", 0x1a8 + 5);
+    try checkSource(&s, b ++ second ++ body, "start", 0x98 + 5);
+    try checkSource(&s, a ++ first ++ body, "start", 0x1a80 + 4);
+}
+
 test "multiword counts agree with scanning individual bits in constants and parameters" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);

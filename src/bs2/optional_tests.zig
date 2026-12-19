@@ -184,6 +184,478 @@ test "optional union array elements retain tags and enum payloads" {
     try tests.checkSource(&s, head ++ "return @intCast(xs[i].?.n); } export fn start() u8 { return read(1); }", "start", error.ReachedUnreachable);
 }
 
+test "a method on an unwrapped pointer field receives the pointee address" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\var saved: usize = 0;
+        \\const Pool = extern struct {
+        \\    next: ?*Pool,
+        \\    fn addr(p: *Pool) usize {
+    ;
+    const tail =
+        \\        return @intFromPtr(p); }
+        \\};
+        \\const Thread = struct { first: ?*Pool, _: void align(8) = {} };
+        \\fn get(t: *Thread) usize { return t.first.?.addr(); }
+        \\export fn start() u8 {
+        \\    var data: usize = 0;
+        \\    var address: usize = @intFromPtr(&data);
+        \\    const t: *Thread = @ptrFromInt(@intFromPtr(&address));
+        \\    if (get(t) != @intFromPtr(&data)) return 1;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = @intFromPtr(p);" ++ tail, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "p.next = p;" ++ tail, "start"));
+}
+
+test "optional field points to a namespace-qualified packed record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pool = struct {
+        \\    const Entry = packed struct(usize) {
+        \\        flags: u2, high: u62,
+        \\        fn next(self: Entry) ?*Entry {
+        \\            if (self.high != 19) unreachable;
+        \\            return @ptrFromInt(0);
+        \\        }
+        \\    };
+        \\};
+        \\const Thread = struct { free: ?*Pool.Entry, _: void align(8) = {} };
+        \\fn pop(t: *Thread) ?*Pool.Entry {
+        \\    if (t.free) |ent| {
+        \\        t.free = ent.next();
+        \\        return ent;
+        \\    }
+        \\    return null;
+        \\}
+        \\export fn start() u8 {
+        \\    var data: usize = 77;
+        \\    var address: usize = @intFromPtr(&data);
+        \\    const t: *Thread = @ptrFromInt(@intFromPtr(&address));
+        \\    if (@intFromPtr(pop(t)) != @intFromPtr(&data)) return 1;
+        \\    if (pop(t) != null) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "a record constant distinguishes a null byte slice from an empty one beside an optional payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ ".unknown", ".{ .location = null, .name = \"\" }" }, .{ 37, 81 }) |arg, expected| {
+        try tests.checkSource(&s,
+            \\const Location = struct { file: []const u8 };
+            \\const Symbol = struct {
+            \\    name: ?[]const u8,
+            \\    location: ?Location,
+            \\    const unknown: Symbol = .{ .location = null, .name = null };
+            \\};
+            \\fn inspect(symbol: Symbol) u8 {
+            \\    if (symbol.name) |text| return if (text.len == 0) 81 else 2;
+            \\    return 37;
+            \\}
+            \\export fn start() u8 { return inspect(
+        ++ arg ++ "); }", "start", expected);
+    }
+}
+
+test "optional location in a value parameter supports pointer and value captures" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Location = struct { column: u64, file: []const u8 };
+        \\const Symbol = struct { location: ?Location };
+        \\fn make(skip: bool) Symbol {
+        \\    return .{ .location = if (skip) null else .{ .column = 19, .file = "ab" } };
+        \\}
+        \\export fn start() u8 { return inspect(make(true)) + inspect(make(false)); }
+        \\fn inspect(symbol: Symbol) u8 {
+        \\    if (symbol.location) |*sl| {
+    ;
+    try tests.checkSource(&s, source ++
+        \\        if (sl.column != 19) return 1;
+        \\    } else return 7;
+        \\    if (symbol.location) |sl| return sl.file[1];
+        \\    return 2;
+        \\}
+    , "start", 105);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "sl.column = 3; } return 0; }", "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin(source ++
+        \\        var bytes = [_]u8{ 1, 2 };
+        \\        const other = Symbol{ .location = .{ .column = sl.column, .file = &bytes } };
+        \\        return other.location.?.file[0];
+        \\    }
+        \\    return 0;
+        \\}
+    , "start"));
+}
+
+test "optional slice payload forwarding charges the caller that supplied the bytes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const types =
+        \\const Location = struct { file: []const u8 };
+        \\const Symbol = struct { location: ?Location };
+        \\const Output = struct { file: []const u8, n: u8 };
+        \\fn make(bytes: []const u8) Symbol {
+        \\    return .{ .location = if (bytes.len == 0) null else .{ .file = bytes } };
+        \\}
+    ;
+    const forward = types ++
+        \\export fn start() u8 {
+        \\    var out = Output{ .file = "z", .n = 0 };
+        \\    lend(&out);
+        \\    return out.n;
+        \\}
+        \\fn lend(out: *Output) void {
+        \\    var bytes = [_]u8{ 3, 42 };
+        \\    relay(out, make(&bytes));
+        \\}
+        \\fn relay(out: *Output, symbol: Symbol) void {
+        \\    bridge(out, symbol);
+        \\}
+        \\fn bridge(out: *anyopaque, symbol: Symbol) void {
+        \\    if (symbol.location) |sl| consume(out, sl);
+        \\}
+        \\fn consume(out: *anyopaque, sl: Location) void {
+        \\    const dest: *Output = @ptrCast(@alignCast(out));
+    ;
+    try tests.checkSource(&s, forward ++ "dest.n = sl.file[1]; }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(forward ++ "dest.file = sl.file; }", "start"));
+    try tests.checkSource(&s, forward ++ "dest.n = sl.file[0]; }", "start", 3);
+    try testing.expectError(error.UnsupportedBody, s.begin(types ++
+        \\fn leak() Symbol {
+        \\    var bytes = [_]u8{ 1, 2 };
+        \\    return make(&bytes);
+        \\}
+        \\export fn start() u8 { _ = leak(); return 0; }
+    , "start"));
+}
+
+test "optional while returns the last pointer or continues the outer loop" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Node = struct { next: ?*Node = null, value: u8 };
+        \\var last = Node{ .value = 7 };
+        \\var first = Node{ .value = 2, .next = &last };
+        \\fn sum(head: ?*Node) u8 {
+        \\    var total: u8 = 0;
+        \\    for ([_]?*Node{ head, null, head }, 0..) |start_node, i| {
+        \\        var it = start_node;
+        \\        const end: *End = while (it) |node| {
+        \\            it = node.next;
+        \\            if (it == null) break node;
+        \\        } else { continue; };
+        \\        total += end.value + @as(u8, @intCast(i));
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 { return sum(&first); }
+        \\
+    ;
+    try tests.checkSource(&s, source ++ "const End = Node;", "start", 16);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "const End = struct { value: u8 };", "start"));
+}
+
+test "optional pointer field slots update the parent without publishing local storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Node = struct { value: u8 };
+        \\const Heads = struct { left: ?*Node, right: ?*Node };
+        \\const Box = struct { state: Heads };
+        \\var a = Node{ .value = 3 };
+        \\var b = Node{ .value = 7 };
+        \\export fn start() u8 {
+        \\    var box = Box{ .state = .{ .left = &a, .right = &b } };
+        \\    const total = edit(&box);
+        \\    if (box.state.left != null) return 1;
+        \\    if (box.state.right) |right| return total + right.value;
+        \\    return 2;
+        \\}
+        \\fn edit(box: *Box) u8 {
+        \\    var total: u8 = 0;
+        \\    const first = box.state.left;
+        \\    for ([_]*?*Node{ &box.state.left, &box.state.right }, 0..) |slot, i| {
+        \\        const current = slot.*;
+        \\        if (current) |node| total += node.value;
+        \\        if (i == 0) { slot.* = null; continue; }
+        \\
+    ;
+    try tests.checkSource(&s, source ++ "slot.* = first; } return total; }", "start", 13);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "_ = first; var local = Node{ .value = 9 }; slot.* = &local; } return total; }", "start"));
+
+    const check =
+        \\const Node = struct { value: u8 };
+        \\const Heads = struct { ptr: ?*Node };
+        \\export fn start() u8 {
+        \\    var heads = Heads{ .ptr = null };
+        \\    clear(&heads);
+        \\    return 0;
+        \\}
+        \\
+    ;
+    const clear = "Heads) void { for ([_]*?*Node{ &h.ptr }) |slot| slot.* = null; }";
+    try tests.checkSource(&s, check ++ "fn clear(h: *" ++ clear, "start", 0);
+    try testing.expectError(error.TypeMismatch, s.begin(check ++ "fn clear(h: *const " ++ clear, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(check ++ "const Other = struct { value: u8 }; fn clear(h: *Heads) void { for ([_]*?*Other{ &h.ptr }) |slot| slot.* = null; }", "start"));
+}
+
+test "coercing a captured record pointer checks access and identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Node = struct { next: ?*Node = null, n: u8 };
+        \\const Other = struct { next: ?*Other = null, n: u8 };
+        \\var a = Node{ .n = 13 };
+        \\export fn start() u8 { return read(&a); }
+        \\
+    ;
+    const body = " { if (head) |p| { const v = @as(*Node, p); v.n += 2; return v.n; } return 0; }";
+    try tests.checkSource(&s, source ++ "fn read(head: ?*Node) u8" ++ body, "start", 15);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "fn read(head: ?*const Node) u8" ++ body, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "fn read(head: ?*Node) u8 { if (head) |p| return @as(*Other, p).n; return 0; }", "start"));
+}
+
+test "projected links publish external pointers but reject escaping locals" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Node = struct { next: ?*Node = null, value: u8 };
+        \\var a = Node{ .value = 5 };
+        \\var b = Node{ .value = 17 };
+        \\fn link(head: *Node, tail: ?*Node) void {
+        \\    const first: *Node, const next: ?*Node = pair: { break :pair .{ head, tail }; };
+        \\    first.next = next;
+        \\}
+        \\
+    ;
+    try tests.checkSource(&s, source ++
+        \\export fn start() u8 {
+        \\    link(&a, &b);
+        \\    const n = a.next.?.value;
+        \\    link(&a, null);
+        \\    return if (a.next == null) n else 0;
+        \\}
+    , "start", 17);
+    try tests.checkSource(&s, source ++
+        \\fn move(head: ?*Node, other: *Node) void {
+        \\    const saved = other.next;
+        \\    other.next = null;
+        \\    if (head) |p| p.next = saved;
+        \\}
+        \\export fn start() u8 {
+        \\    link(&a, &b);
+        \\    move(&a, &a);
+        \\    return a.next.?.value;
+        \\}
+    , "start", 17);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++
+        \\export fn start() u8 {
+        \\    var tmp = Node{ .value = 3 };
+        \\    link(&a, &tmp);
+        \\    return 0;
+        \\}
+    , "start"));
+}
+
+test "deferred clears through optional captures update the original link" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Node = struct { next: ?*Node = null, value: u8 };
+        \\var tail = Node{ .value = 13 };
+        \\var node = Node{ .next = &tail, .value = 17 };
+        \\export fn start() u8 { return clear(&node) + clear(&node); }
+        \\
+    ;
+    try tests.checkSource(&s, source ++
+        \\fn clear(head: ?*Node) u8 {
+        \\    defer if (head) |p| { p.next = null; };
+        \\    const p = head orelse return 0;
+        \\    const next = p.next orelse return 1;
+        \\    return next.value;
+        \\}
+    , "start", 14);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++
+        \\fn clear(head: ?*const Node) u8 {
+        \\    if (head) |p| { p.next = null; }
+        \\    return 0;
+        \\}
+    , "start"));
+}
+
+test "atomic load of an embedded optional link preserves the pointee type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Node = struct { next: ?*Node = null, value: u8 };
+        \\const Box = struct { pad: usize, state: State };
+        \\var node = Node{ .value = 43 };
+        \\fn first(b: *const Box) ?*Node { return @atomicLoad(?*Node, &b.state.head, .acquire); }
+        \\export fn start() u8 {
+        \\    const b = Box{ .pad = 0, .state = .{ .spare = null, .head = &node } };
+        \\    const p = first(&b) orelse return 1;
+        \\    return p.value;
+        \\}
+        \\
+    ;
+    try tests.checkSource(&s, source ++ "const State = struct { spare: ?*Node, head: ?*Node };", "start", 43);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "const State = struct { spare: ?*Node, head: ?*const Node };", "start"));
+}
+
+test "optional record pointer arrays preserve links and pointee access" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Node = struct { next: ?*Node = null, value: u8 };
+        \\var a = Node{ .value = 3 };
+        \\var b = Node{ .value = 7 };
+        \\fn sum(heads: Heads) u8 {
+        \\    var total: u8 = 0;
+        \\    for ([_]?*Node{ heads.left, null, heads.right }) |first| {
+        \\        var it = first;
+        \\        while (it) |node| {
+        \\            it = node.next;
+        \\            total += node.value;
+        \\        }
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 { return sum(.{ .left = &a, .right = &b }); }
+        \\
+    ;
+    try tests.checkSource(&s, source ++ "const Heads = struct { left: ?*Node, right: ?*Node };", "start", 10);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "const Heads = struct { left: ?*Node, right: ?*const Node };", "start"));
+}
+
+test "optional pointers to named arrays compare the element and computed bound" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Word = c_ulong;
+        \\const N = 65;
+        \\const Mask = [(N - 1 + 7) / @bitSizeOf(Word)]Word;
+        \\fn read(p: ?*const Mask) u8 { return @intFromBool(p == null); }
+        \\fn pass(p: ?*Other) u8 { return read(p); }
+        \\export fn start() u8 { return pass(null); }
+        \\
+    ;
+    try tests.checkSource(&s, source ++ "const Other = [1]c_ulong;", "start", 1);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "const Other = [2]c_ulong;", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "const Other = [1]c_long;", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "const Other = struct { w: c_ulong };", "start"));
+}
+
+test "named array addresses keep their bound through ordinary and optional parameters" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mask = [2]u8;
+        \\fn set(p: *Mask) void { p[1] = 40; }
+        \\fn read(p: ?*const Mask) u8 { return if (p) |m| m[1] + m[0] else 0; }
+        \\export fn start() u8 {
+        \\    var mask = [2]u8{ 2, 3 };
+        \\    set(&mask);
+        \\    return read(&mask);
+        \\}
+    , "start", 42);
+}
+
+test "optional record pointer contextualizes a literal address" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Info = extern struct { data: [*]u8, flags: i32, size: usize };
+        \\fn read(p: ?*const Info) usize {
+        \\    const info = p orelse return 3;
+        \\    return info.size;
+        \\}
+        \\fn mutate(p: ?*Info) usize { return (p orelse return 0).size; }
+        \\const Other = extern struct { data: [*]u8, flags: i32, size: usize };
+        \\var buf: [39]u8 = undefined;
+        \\export fn start() usize {
+    ;
+    const fields = "{ .data = &buf, .flags = 0, .size = 39 }";
+    try tests.checkSource(&s, head ++ "return read(&." ++ fields ++ ") + read(null); }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "return mutate(&." ++ fields ++ "); }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "return read(&Other" ++ fields ++ "); }", "start"));
+}
+
+test "optional file records snapshot borrowed slices" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const net: Session.Source = .{ .path = "net.zig", .bytes = "pub const Name = @import(\"Name.zig\");" };
+    const name: Session.Source = .{ .path = "Name.zig", .bytes = "bytes: []const u8," };
+    const prefix = "const Name = @import(\"net.zig\").Name;\n";
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = prefix ++
+            \\fn pick(bytes: []const u8) u8 {
+            \\    var name: ?Name = null;
+            \\    if (name == null) {
+            \\        name = .{ .bytes = bytes };
+            \\    }
+            \\    const old = name;
+            \\    name = null;
+            \\    if (name != null) unreachable;
+            \\    if (old) |n| return n.bytes[1] + @as(u8, @intCast(n.bytes.len));
+            \\    return 0;
+            \\}
+            \\export fn start() u8 { return pick("a(b"); }
+        },
+        net,
+        name,
+    }, "start", 43);
+}
+
+test "optional file records keep distinct descriptors across loop iterations" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const View = struct { bytes: []const u8 };
+        \\fn read(bytes: []const u8) u8 {
+        \\    var current: ?View = null;
+        \\    var saved: ?View = null;
+        \\    var i: usize = 0;
+        \\    while (i < bytes.len) : (i += 1) {
+        \\        saved = current;
+        \\        current = .{ .bytes = bytes[i..] };
+        \\    }
+        \\    return saved.?.bytes[0] - current.?.bytes[0];
+        \\}
+        \\export fn start() u8 { return read("aza"); }
+    , "start", 25);
+}
+
+test "optional file records preserve slice lifetime and alignment checks" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\const View = struct { bytes: []const u8 };
+        \\fn leak() []const u8 {
+        \\    var bytes = [_]u8{ 4, 5 };
+        \\    var v: ?View = null;
+        \\    v = .{ .bytes = &bytes };
+        \\    return v.?.bytes;
+        \\}
+        \\export fn start() u8 { return leak()[0]; }
+    , "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const View = struct { bytes: []align(8) const u8 };
+        \\fn read(bytes: []const u8) u8 {
+        \\    var v: ?View = null;
+        \\    v = .{ .bytes = bytes };
+        \\    return v.?.bytes[0];
+        \\}
+        \\export fn start() u8 { return read("abc"); }
+    , "start"));
+}
+
 test "switch null peers distinguish present false in either order" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -282,6 +754,273 @@ test "forwarding an optional pointer through anytype retains its type and borrow
         \\    return x + y + forward(.{a}) + forward(.{b});
         \\}
     , "start", 42);
+}
+
+test "orelse break joins an absent record with the final wide payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Stamp = struct { n: u64 };
+        \\fn get(n: u64) ?Stamp {
+        \\    if (n == 0) return null;
+        \\    return .{ .n = n };
+        \\}
+        \\fn read(n: u64) u64 {
+        \\    const x: ?u64 = ns: {
+        \\        const d = get(n) orelse break :ns null;
+        \\        break :ns d.n - 1;
+        \\    };
+        \\    return x orelse 7;
+        \\}
+        \\export fn start() u32 {
+        \\    if (read(0) != 7) return 1;
+        \\    if (read(1) != 0) return 2;
+        \\    if (read(0x800000000000002b) != 0x800000000000002a) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "guarded breaks skip optional initializers and their dependent calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Stamp = struct {
+        \\    n: i64,
+        \\    fn elapsed(d: Stamp, calls: *u8) i64 {
+        \\        calls.* += 1;
+        \\        return d.n;
+        \\    }
+        \\};
+        \\fn stamp(n: i64) ?Stamp {
+        \\    if (n == 0) return null;
+        \\    return .{ .n = n };
+        \\}
+        \\fn wait(ready: bool, n: i64, calls: *u8) i32 {
+        \\    const deadline = stamp(n);
+        \\    while (calls.* < 10) {
+        \\        const ms: i32 = t: {
+        \\            if (ready) { break :t 0; }
+        \\            const d = deadline orelse break :t -1;
+        \\            const duration = d.elapsed(calls);
+        \\            break :t @min(@max(0, duration), 2147483647);
+        \\        };
+        \\        return ms;
+        \\    }
+        \\    return -2;
+        \\}
+        \\export fn start() u8 {
+        \\    var calls: u8 = 0;
+        \\    if (wait(true, 0, &calls) != 0 or wait(true, 9, &calls) != 0) return 1;
+        \\    if (wait(false, 0, &calls) != -1 or calls != 0) return 2;
+        \\    return 42;
+        \\}
+        \\export fn bounds() u8 {
+        \\    var calls: u8 = 0;
+        \\    if (wait(false, -3, &calls) != 0 or wait(false, 11, &calls) != 11) return 3;
+        \\    if (wait(false, 2147483648, &calls) != 2147483647 or calls != 3) return 4;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    try tests.checkSource(&s, source, "bounds", 42);
+}
+
+test "guarded breaks select a wide optional field in source order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Options = struct { first: ?usize, context: ?*const u8 };
+        \\fn read(o: Options) usize { return o.first orelse 11; }
+        \\fn select(o: Options, fallback: usize) usize {
+        \\    return read(.{
+        \\        .first = a: {
+        \\            if (o.first) |a| break :a a;
+        \\            if (o.context != null) break :a
+    ;
+    const suffix =
+        \\;
+        \\            break :a fallback;
+        \\        },
+        \\        .context = o.context,
+        \\    });
+        \\}
+        \\export fn start() u8 {
+        \\    const b: u8 = 9;
+        \\    if (select(.{ .first = 0, .context = &b }, 17) != 0) return 1;
+        \\    if (select(.{ .first = null, .context = &b }, 17) != 11) return 2;
+        \\    if (select(.{ .first = null, .context = null }, 17) != 17) return 3;
+        \\    if (select(.{ .first = 0x100000001, .context = null }, 17) != 0x100000001) return 4;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ " null" ++ suffix, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ " true" ++ suffix, "start"));
+}
+
+test "optional pointer captures resolve fields of a same-file record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Action = extern struct { pad: usize, flags: u32 };
+        \\fn inspect(noalias act: ?*const Action) u32 {
+        \\    if (act) |new| return new.flags;
+        \\    return 2;
+        \\}
+        \\export fn start() u32 {
+        \\    const a = Action{ .pad = 82, .flags = 5 };
+        \\    const b = Action{ .pad = 39, .flags = 8 };
+        \\    return inspect(&a) + inspect(&b) + inspect(null);
+        \\}
+    , "start", 15);
+}
+
+test "unwrapped record pointer arguments retain identity and write access" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const R = struct { x: u8 };
+        \\const Other = struct { x: u8 };
+        \\fn write(p: *R) void { p.x += 5; }
+    ;
+    const suffix =
+        \\) void { write(p.?); }
+        \\export fn start() u8 { var r = R{ .x = 37 }; forward(&r); return r.x; }
+    ;
+    try tests.checkSource(&s, prefix ++ "fn forward(p: ?*R" ++ suffix, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "fn forward(p: ?*const R" ++ suffix, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "fn forward(p: ?*Other) void { write(p.?); } export fn start() u8 { forward(null); return 0; }", "start"));
+}
+
+test "captured optional pointers update only the mutable pointee on the present edge" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const R = struct { guard: u16, count: u8 };
+        \\fn bump(maybe: ?*
+    ;
+    const suffix =
+        \\R) void { if (maybe) |r| r.count += 7; }
+        \\export fn start() u8 {
+        \\    var r = R{ .guard = 751, .count = 14 };
+        \\    bump(null);
+        \\    if (r.count != 14) return 1;
+        \\    bump(&r);
+        \\    if (r.guard != 751) return 2;
+        \\    return r.count;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ suffix, "start", 21);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const " ++ suffix, "start"));
+}
+
+test "integer addresses stored in optional pointers must stay external across loop back edges" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\var bytes = [_]u8{ 17, 42 };
+        \\fn base() usize { return @intFromPtr(&bytes); }
+        \\fn find() ?[*]u8 {
+        \\    var result: ?[*]u8 = null;
+        \\    var i: usize = 0;
+    ;
+    const suffix =
+        \\    }
+        \\    return result;
+        \\}
+        \\export fn start() u8 { return find().?[0]; }
+    ;
+    const loop =
+        \\    var addr = base();
+        \\    while (i < 2) : (i += 1) {
+        \\        result = @ptrFromInt(addr);
+    ;
+    try tests.checkSource(&s, prefix ++ loop ++ "addr +%= 1;" ++ suffix, "start", 42);
+    // The first store is external. Only the repeat brings the local address
+    // back to the cast, after the compiler has already lowered that store.
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "var a: u8 = 53;" ++ loop ++ "addr = @intFromPtr(&a);" ++ suffix, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++
+        \\    var a = [_]u8{ 18, 53 };
+        \\    while (i < 2) : (i += 1) {
+        \\        result = @ptrFromInt(@intFromPtr(&a) +% i);
+    ++ suffix, "start"));
+}
+
+test "qualified optional pointer field snapshots the address and borrows the pointee" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const api = @import("api.zig");
+        \\const data = @import("data.zig");
+        \\fn read(options: api.Options) u8 {
+        \\    if (options.item) |item| return item.n;
+        \\    return 7;
+        \\}
+        \\fn run(item: *data.Item) u8 {
+        \\    var options: api.Options = .{};
+        \\    const a = read(options);
+        \\    options.item = item;
+        \\    const b = read(options);
+        \\    const saved = options.item;
+        \\    options.item = null;
+        \\    item.n = 25;
+        \\    if (saved) |ptr| return a + b + ptr.n + read(options);
+        \\    return 0;
+        \\}
+        \\export fn start() u8 {
+        \\    var item: data.Item = .{ .n = 3 };
+        \\    return run(&item);
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes =
+        \\const data = @import("data.zig");
+        \\pub const Options = struct { item: ?*const data.Item = null };
+        },
+        .{ .path = "data.zig", .bytes = "pub const Item = struct { n: u8 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    const image = try s.compileFiles(&files, "start");
+    defer s.gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+    files[0].bytes =
+        \\const api = @import("api.zig");
+        \\const data = @import("data.zig");
+        \\fn leak(item: *data.Item) ?*const data.Item {
+        \\    var options: api.Options = .{};
+        \\    options.item = item;
+        \\    return options.item;
+        \\}
+        \\export fn start() u8 {
+        \\    var item: data.Item = .{ .n = 3 };
+        \\    return @intFromBool(leak(&item) == null);
+        \\}
+    ;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+}
+
+test "forwarding an optional record call preserves null and the caller's result slot" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct { a: u8, b: u8 };
+        \\fn make(n: u8, calls: *u8) ?Pair {
+        \\    calls.* += 1;
+        \\    if (n == 0) return null;
+        \\    return .{ .a = n, .b = n + 2 };
+        \\}
+        \\fn forward(n: u8, calls: *u8) ?Pair { return make(n, calls); }
+        \\fn check(n: u8, calls: *u8) u8 {
+        \\    const p = forward(n, calls) orelse return 7;
+        \\    return p.a * 10 + p.b;
+        \\}
+        \\export fn start() u8 {
+        \\    var calls: u8 = 0;
+        \\    if (check(3, &calls) != 35 or check(0, &calls) != 7 or calls != 2) return 1;
+        \\    return check(5, &calls);
+        \\}
+    , "start", 57);
 }
 
 test "optional many pointers require and retain the zero sentinel" {
@@ -834,6 +1573,134 @@ test "conditional optional field resolves the payload in the declaring file" {
     try tests.checkFiles(&s, &files, "start", 2);
     files[0].bytes = source ++ "false); return p.after; }";
     try tests.checkFiles(&s, &files, "start", 1);
+}
+
+test "return initializer forwards imported optional record fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Result = @import("result.zig");
+        \\const File = @import("file.zig");
+        \\const Pipes = struct { input: ?File, output: ?File };
+        \\fn make(set: bool) Pipes {
+        \\    return .{ .input = if (set) .{ .handle = 42 } else null, .output = null };
+        \\}
+        \\fn forward(set: bool) Result {
+        \\    const pipes = make(set);
+        \\    return .{ .first = pipes.output, .second = pipes.input };
+        \\}
+        \\export fn start() u8 {
+        \\    const r = forward(true);
+        \\    if (r.first != null or forward(false).second != null) return 1;
+        \\    if (r.second) |file| return file.handle;
+        \\    return 2;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "result.zig", .bytes = "const File = @import(\"file.zig\"); first: ?File, second: ?File," },
+        .{ .path = "file.zig", .bytes = "handle: u8," },
+        .{ .path = "other.zig", .bytes = "handle: u8," },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "const File = @import(\"other.zig\"); first: ?File, second: ?File,";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
+test "incomplete pointer captures an optional record before clearing it" {
+    const source =
+        \\const Child = @import("child.zig");
+        \\fn take(child: *Child) i32 {
+        \\    if (child.input) |file| {
+        \\        child.input = null;
+        \\        return file.handle;
+        \\    }
+        \\    return 7;
+        \\}
+        \\const Ops = struct { f: *const fn (*Child) i32 };
+        \\export fn start() u8 { const o = Ops{ .f = take }; _ = o; return 0; }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "child.zig", .bytes = "const File = @import(\"file.zig\"); pad: i96, input: ?File," },
+        .{ .path = "file.zig", .bytes = "handle: i32, flags: Flags, const Flags = struct { nonblocking: bool };" },
+    };
+    try s.beginFiles(&files, "start");
+    const File = struct { handle: i32, flags: struct { nonblocking: bool } };
+    const Child = struct { pad: i96, input: ?File };
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "root.zig:take", &mem);
+    const ptr = try mem.alloc(@sizeOf(Child), @alignOf(Child));
+    const input = ptr + @offsetOf(Child, "input");
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [64]u64 = undefined;
+    try mem.store(input + @sizeOf(File), 1, 0);
+    try testing.expectEqual(7, try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 32 }, &mem));
+    try mem.store(input + @offsetOf(File, "handle"), 4, 1234);
+    try mem.store(input + @offsetOf(File, "flags"), 1, 1);
+    try mem.store(input + @sizeOf(File), 1, 1);
+    try testing.expectEqual(1234, try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 32 }, &mem));
+    try testing.expectEqual(0, try mem.load(input + @sizeOf(File), 1));
+    s.cancel();
+
+    files[2].bytes = "handle: i32, data: []const u8,";
+    try testing.expectError(error.UnsupportedSignature, s.beginFiles(&files, "start"));
+}
+
+test "nested optional storage snapshots a dereferenced record through an incomplete pointer" {
+    const source =
+        \\const Child = @import("child.zig");
+        \\const Usage = @import("usage.zig");
+        \\fn save(child: *Child, p: *Usage) void {
+        \\    child.stats.usage = p.*;
+        \\}
+        \\const Ops = struct { f: *const fn (*Child, *Usage) void };
+        \\export fn start() u8 { const o = Ops{ .f = save }; _ = o; return 0; }
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "child.zig", .bytes =
+        \\const Usage = @import("usage.zig");
+        \\pad: i96, stats: Stats,
+        \\const Stats = struct {
+        \\    guard: u64, usage: @TypeOf(initial) = initial,
+        \\    const initial = @as(?Usage, null);
+        \\};
+        },
+        .{ .path = "usage.zig", .bytes = "first: u64, last: u32," },
+    };
+    try s.beginFiles(&files, "start");
+    const Usage = struct { first: u64, last: u32 };
+    const Stats = struct { guard: u64, usage: ?Usage };
+    const Child = struct { pad: i96, stats: Stats };
+    var cells: [128]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "root.zig:save", &mem);
+    const ptr = try mem.alloc(@sizeOf(Child), @alignOf(Child));
+    const stats = ptr + @offsetOf(Child, "stats");
+    const dest = stats + @offsetOf(Stats, "usage");
+    const src = try mem.alloc(@sizeOf(Usage), @alignOf(Usage));
+    try mem.store(stats + @offsetOf(Stats, "guard"), 8, 91);
+    try mem.store(dest + @sizeOf(Usage), 1, 0);
+    try mem.store(src + @offsetOf(Usage, "first"), 8, 123);
+    try mem.store(src + @offsetOf(Usage, "last"), 4, 456);
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    _ = try graph.execute(&.{ ptr, src }, &frames, &scratch, .{ .blocks = 32 }, &mem);
+    try mem.store(src + @offsetOf(Usage, "first"), 8, 789);
+    try testing.expectEqual(91, try mem.load(stats + @offsetOf(Stats, "guard"), 8));
+    try testing.expectEqual(1, try mem.load(dest + @sizeOf(Usage), 1));
+    try testing.expectEqual(123, try mem.load(dest + @offsetOf(Usage, "first"), 8));
+    try testing.expectEqual(456, try mem.load(dest + @offsetOf(Usage, "last"), 4));
+    s.cancel();
+
+    files[2].bytes = "data: []const u8,";
+    try testing.expectError(error.UnsupportedSignature, s.beginFiles(&files, "start"));
 }
 
 test "nested optional record field owns its payload" {
@@ -1780,6 +2647,65 @@ test "optional casts preserve the address and distinguish typed null from litera
     , "start", 1);
 }
 
+test "an optional record pointer borrows the projected field at its original address" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const types =
+        \\const R = extern struct { n: u32 };
+        \\const U = extern union { r: R, word: u32 };
+    ;
+    const address = "fn addr(p: ?*R) usize { return @intFromPtr(p); }";
+    const start =
+        \\export fn start() u8 {
+        \\    var u: U = undefined;
+        \\    u.word = 42;
+        \\    return @intFromBool(addr(&u.r) == @intFromPtr(&u));
+        \\}
+    ;
+    try tests.checkSource(&s, types ++ address ++ start, "start", 1);
+    try testing.expectError(error.TypeMismatch, s.begin(types ++ address ++
+        \\export fn start() usize { const u: U = .{ .word = 42 }; return addr(&u.r); }
+    , "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(types ++
+        \\const S = extern struct { n: u32 };
+        \\fn addr(p: ?*S) usize { return @intFromPtr(p); }
+    ++ start, "start"));
+}
+
+test "a record address joined with null keeps its pointee and local lifetime" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u8 };
+        \\fn present(p: ?*R) bool { return p != null; }
+        \\fn check(on: bool) u8 {
+        \\    var r = R{ .n = 2 };
+        \\    const p = if (on) &r else null;
+        \\    if (present(p) != on) return 0;
+        \\    r.n = 41;
+        \\    if (p) |ptr| return ptr.n;
+        \\    return 2;
+        \\}
+        \\export fn start() u8 { return check(true) + check(false); }
+    , "start", 43);
+
+    const head =
+        \\const R = struct { n: u32 };
+        \\fn read(p: ?*R) u8 { return @intFromBool(p != null); }
+    ;
+    const start = "export fn start() u8 { var r: R = undefined; return check(true, &r); }";
+    try testing.expectError(error.TypeMismatch, s.begin(head ++
+        \\fn check(on: bool, r: *const R) u8 { const p = if (on) r else null; return read(p); }
+    ++ start, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++
+        \\fn check(on: bool, r: *align(1) R) u8 { const p = if (on) r else null; return read(p); }
+    ++ start, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++
+        \\fn leak(on: bool) ?*R { var r: R = undefined; const p = if (on) &r else null; return p; }
+        \\export fn start() u8 { return read(leak(true)); }
+    , "start"));
+}
+
 test "optional pointer coercion rejects incompatible children, lost const and escaping storage" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -2370,11 +3296,12 @@ test "optional nested records keep both slices and discard only the payload" {
         \\fn read(bytes: []const u8) u8 {
         \\    var v: View(u8) = .init(bytes);
         \\    _ = v.take() orelse return 3;
-        \\    const pair = v.take() orelse return 7;
-        \\    return pair.tail[0] - pair.head[1];
+        \\    var pair = v.take() orelse return 7;
+        \\    pair = v.take() orelse return 11;
+        \\    return pair.tail[0] - pair.head[2];
         \\}
     ;
-    try tests.checkSource(&s, prefix ++ "export fn start() u8 { return read(\"\") + read(\"a\") + read(\"abz\"); }", "start", 34);
+    try tests.checkSource(&s, prefix ++ "export fn start() u8 { return read(\"\") + read(\"a\") + read(\"ab\") + read(\"abcz\"); }", "start", 44);
     try testing.expectError(error.UnsupportedBody, s.begin(prefix ++
         \\fn leak() ?[]const u8 {
         \\    const bytes = [_]u8{ 2, 8 };
@@ -3240,6 +4167,34 @@ test "optional comparisons reject incompatible peers and ordering" {
         try testing.expectError(error.TypeMismatch, s.begin(prefix ++ expr ++ suffix, "start"));
     }
     try testing.expectError(error.OutOfRange, s.begin(prefix ++ "x == 2147483648" ++ suffix, "start"));
+}
+
+test "catch over orelse skips the fallible slice lookup when present" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn lookup(n: u8) error{Missing}![]const u8 {
+        \\    if (n == 0) unreachable;
+        \\    if (n == 1) return "ab";
+        \\    return error.Missing;
+        \\}
+        \\fn fallback(n: u8) []const u8 { if (n != 2) unreachable; return "xyz"; }
+        \\fn choose(name: ?[]const u8, n: u8) u8 {
+        \\    const text = name orelse lookup(n) catch fallback(n);
+        \\    if (text[n] != "tbz"[n]) unreachable;
+        \\    return @intCast(text.len);
+        \\}
+        \\export fn start() u8 { return 100 * choose("t", 0) + 10 * choose(null, 1) + choose(null, 2); }
+    ;
+    try tests.checkSource(&s, source, "start", 123);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn lookup() error{Missing}![]const u8 { return error.Missing; }
+        \\fn choose(name: ?[]const u16) u8 {
+        \\    const text = name orelse lookup() catch "?";
+        \\    return @intCast(text.len);
+        \\}
+        \\export fn start() u8 { return choose(null); }
+    , "start"));
 }
 
 test "nested orelse and catch stay lazy across payload and error edits" {

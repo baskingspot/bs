@@ -13,6 +13,7 @@ const x86 = @import("x86_64");
 pub const Code = struct {
     bytes: []const u8,
     rows: []const Row,
+    undefined_rip: ?usize = null,
     /// Patch sites for direct calls, RIP-relative data and TLS offsets in definition order.
     rel32: []const usize,
 };
@@ -136,7 +137,7 @@ const Frame = struct {
                         // A later call in the loop precedes even the guard on re-entry.
                         if (i == start and f.args_intact) for (f.values[i..input.blocks[loop.back].end]) |body| {
                             if (body.kind == .call or body.kind == .divmod or body.kind == .extended_binary or body.kind == .extended_unary or body.kind == .extended_mul_add or body.kind == .extended_cast or body.kind == .extended_widen or body.kind == .extended_narrow or body.kind == .word_math or body.kind == .mul_add or body.kind == .syscall or body.kind == .poison or body.kind == .copy_bytes or body.kind == .binary_dwords or
-                                body.kind == .cast_vector or body.kind == .float_chunk or
+                                body.kind == .cast_vector or body.kind == .float_chunk or body.kind == .register_stores or
                                 (body.kind == .float_unary and body.kind.float_unary.op.libcall(body.width) != null) or
                                 (body.kind == .float_binary and body.kind.float_binary.op.libcall(body.width) != null))
                             {
@@ -158,6 +159,7 @@ const Frame = struct {
                         f.size = @intCast(bottom);
                         try f.reserve(@intCast(i));
                     },
+                    .thread_pointer => {},
                     .data, .tls_address => f.relocations += 1,
                     .load => |l| try f.use(l.ptr, false),
                     .atomic_load => |ptr| try f.use(ptr, false),
@@ -203,6 +205,10 @@ const Frame = struct {
                     .bounds => |b| {
                         try f.use(b.index, false);
                         try f.reserve(b.len);
+                    },
+                    .register_stores => |stores| {
+                        try f.reserve(stores.ptr);
+                        f.args_intact = false;
                     },
                     .client_request => |request| {
                         try f.use(request.default, false);
@@ -326,6 +332,11 @@ const Emitter = struct {
     fn put(e: *Emitter, inst: x86.Instruction) !void {
         try e.bytes.ensureUnusedCapacity(e.arena, 15);
         e.bytes.items.len += try x86.encode(e.bytes.unusedCapacitySlice(), inst);
+    }
+
+    fn explicit(e: *Emitter, op: ir.Naked.Op) !void {
+        try e.bytes.ensureUnusedCapacity(e.arena, 15);
+        e.bytes.items.len += try x86.naked.encode(e.bytes.unusedCapacitySlice()[0..15], op);
     }
 
     fn memory(e: *Emitter, inst: x86.memory.Instruction) !void {
@@ -1396,6 +1407,21 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
         .values = input.values,
         .slots = try arena.alloc(i32, input.values.len),
     } };
+    if (input.naked) |ops| {
+        const offsets = try arena.alloc(usize, ops.len);
+        var undefined_rip: ?usize = null;
+        for (ops, offsets) |inst, *offset| {
+            offset.* = e.bytes.items.len;
+            if (inst.op == .undefined_rip and undefined_rip == null) undefined_rip = offset.*;
+            try e.explicit(inst.op);
+            // The declaration owns offset zero, even without a prologue.
+            if (offset.* != 0) try e.record(offset.*, inst.line);
+        }
+        for (ops, 0..) |inst, i| if (inst.op == .jz) try e.bind(offsets[i + 1], offsets[inst.op.jz]);
+        // Falling off a naked function is implicitly unreachable in Zig.
+        try e.put(.ud2);
+        return .{ .bytes = e.bytes.items, .rows = e.rows.items, .rel32 = &.{}, .undefined_rip = undefined_rip };
+    }
     try e.frame.plan(input);
     const rel32 = try arena.alloc(usize, e.frame.relocations);
     try e.put(.push_rbp);
@@ -1519,6 +1545,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.memory(.{ .lea_rax_rbp = slot + 8 + slack });
                     if (slack != 0) try e.put(.{ .and_rax = -@as(i32, @intCast(a.alignment)) });
                 },
+                .thread_pointer => try e.memory(.load_rax_fs_zero),
                 .data, .tls_address => {
                     if (v.kind == .tls_address) {
                         try e.memory(.load_rax_fs_zero);
@@ -1762,6 +1789,11 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.put(.{ .jcc_rel32 = .{ .condition = if (b.inclusive) .below_equal else .below, .displacement = 2 } });
                     try e.put(.ud2);
                 },
+                .register_stores => |stores| {
+                    // Load the input directly: the template can observe RAX before clobbering it.
+                    try e.explicit(.{ .loadq = .{ .reg = stores.base, .address = .{ .base = 5, .displacement = e.frame.slots[stores.ptr] } } });
+                    for (stores.ops) |inst| try e.explicit(inst.op);
+                },
                 .client_request => |request| {
                     try e.load(request.default);
                     try e.put(.{ .mov_arg_rax = 2 });
@@ -1774,11 +1806,17 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     const operands = input.arguments[args.start..][0..args.len];
                     // Linux uses R10 for arg4: syscall overwrites SysV's RCX.
                     // Load the number last since each transfer uses RAX.
-                    for (operands[1..], 0..) |ref, arg| {
+                    const registers = if (args.pair != null) operands else operands[1..];
+                    for (registers, 0..) |ref, arg| {
                         try e.load(ref);
                         try e.put(if (arg == 3) .mov_r10_rax else .{ .mov_arg_rax = @intCast(arg) });
                     }
-                    try e.load(operands[0]);
+                    if (args.pair) |numbers| {
+                        try e.put(.{ .mov_eax = numbers[0] });
+                        try e.put(.syscall);
+                        try e.put(.{ .mov_eax = numbers[1] });
+                        try e.put(.xor_rdi_rdi);
+                    } else try e.load(operands[0]);
                     try e.put(.syscall);
                 },
                 inline .divmod, .word_math, .extended_binary, .extended_unary, .extended_mul_add, .extended_cast, .extended_widen, .extended_narrow => |payload, tag| {
@@ -2059,7 +2097,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.load(ref);
                     try e.store(dst);
                 }
-                patches[index] = try e.jump(j.target, index + 1);
+                patches[if (j.len == 0) j.target else index] = try e.jump(j.target, index + 1);
             },
             .enter, .repeat => |t| {
                 try e.loopTransfer(input.blocks[t.target - 1].end, input.arguments[t.start..][0..t.len]);

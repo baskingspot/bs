@@ -478,6 +478,22 @@ test "inferred wide locals snapshot both words before conditional updates" {
     , "start", 0);
 }
 
+test "truncate takes the low bits of a comptime integer larger than two words" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const n = 0x1234_abcdef0123456789_10203040506071ff;
+        \\    const low: u64 = @truncate(n);
+        \\    const signed: i9 = @truncate(n);
+        \\    const pair: u128 = @truncate(n);
+        \\    if (low != 0x10203040506071ff or signed != -1) return 1;
+        \\    if (pair != 0xabcdef0123456789_10203040506071ff) return 2;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
 test "truncate widens padded integers of the same signedness" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1274,6 +1290,21 @@ fn checkSigned(comptime T: type) !void {
             try testing.expectEqual(expected, run(x, y));
         };
     }
+}
+
+test "inline comptime shift counts fit the Debug compiler stack" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn a() comptime_int { return 2; }
+        \\inline fn b() comptime_int { return 1 << (a() - 1); }
+        \\inline fn c() comptime_int { return 1 << (b() + 0); }
+        \\inline fn d() comptime_int { return 1 << (c() - 2); }
+        \\inline fn e() comptime_int { return 1 << (d() - 1); }
+        \\inline fn f() comptime_int { return 1 << (e() - 5); }
+        \\inline fn g() comptime_int { return 1 << (f() - 1); }
+        \\export fn answer() u16 { return g(); }
+    , "answer", 128);
 }
 
 test "nested counts drive signed shifts, saturation and division before widening" {

@@ -14,6 +14,7 @@ const Atom = @import("atom").Atom;
 const Data = @import("atom").Data;
 const TextReloc = @import("atom").TextReloc;
 const Dwarf = @import("dwarf").Dwarf;
+const Frames = @import("dwarf").Frames;
 
 const tls_start = @import("tls_start.zig");
 
@@ -60,6 +61,7 @@ pub const Startup = struct {
 const names = "\x00_start\x00.text\x00.symtab\x00.strtab\x00.debug_abbrev\x00.debug_info\x00.debug_line\x00";
 const data_names = names ++ ".rodata\x00.data\x00.bss\x00";
 const all_names = data_names ++ ".tdata\x00.tbss\x00";
+const frame_names = all_names ++ ".eh_frame\x00.eh_frame_hdr\x00";
 const Kind = enum {
     rodata,
     data,
@@ -121,14 +123,16 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     // PT_TLS needs congruent file and virtual addresses even above 4 MiB.
     const base: u32 = @intCast(@max(0x400000, tls_align));
     const writable = rw.alignment != 0 or bss.alignment != 0 or tls;
+    const frames = Frames.count(atoms);
     var phnum: u16 = 2;
+    if (frames != 0) phnum += 1;
     if (ro.alignment != 0) phnum += 1;
     if (writable) phnum += 1;
     if (tls) phnum += 1;
     const text = @sizeOf(Elf.Ehdr) + @as(usize, phnum) * @sizeOf(Elf.Phdr);
     const prefix: usize = if (tls) tls_start.len else 0;
     const first = text + prefix + start.len;
-    const table_names: []const u8 = if (tls) all_names else if (data.len == 0) names else data_names;
+    const table_names: []const u8 = if (frames != 0) frame_names else if (tls) all_names else if (data.len == 0) names else data_names;
     // Bound the whole loaded range so every difference fits a signed rel32.
     const Location = struct { start: i32, size: u32, is_tls: bool = false };
     var offsets: std.StringHashMapUnmanaged(Location) = .empty;
@@ -144,7 +148,7 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         end = try atom.place(base + end, base + std.math.maxInt(i32)) - base;
         const aliases = atom.aliases orelse &.{};
         for (0..aliases.len + 1) |i| {
-            const name = if (i == 0) atom.name else aliases[i - 1];
+            const name = if (i == 0) atom.name else aliases[i - 1].name;
             if (name.len >= std.math.maxInt(u32) - strings) return error.ImageTooLarge;
             const slot = try offsets.getOrPut(gpa, name);
             if (slot.found_existing or std.mem.eql(u8, name, "_start")) return error.DuplicateSymbol;
@@ -158,7 +162,14 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     }
     var sections: u16 = 7;
     var loaded = end;
-    var file_end = end;
+    const frame = if (frames == 0) end else try reserve(&loaded, base, 8, Frames.cie.len + frames * Frames.stride + 4);
+    const header = loaded;
+    if (frames != 0) {
+        sections += 2;
+        _ = try reserve(&loaded, base, 4, 12 + frames * 8);
+    }
+    const rx_end = loaded;
+    var file_end = rx_end;
     var writable_at: usize = 0;
     var template: usize = 0;
     for (kinds) |kind| {
@@ -227,8 +238,8 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         .offset = 0,
         .vaddr = base,
         .paddr = base,
-        .filesz = end,
-        .memsz = end,
+        .filesz = rx_end,
+        .memsz = rx_end,
         .@"align" = 4096,
     }, .little);
     if (ro.index != 0) try w.writeStruct(Elf.Phdr{
@@ -264,6 +275,16 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         .memsz = memsz,
         .@"align" = tls_align,
     }, .little);
+    if (frames != 0) try w.writeStruct(Elf.Phdr{
+        .type = std.elf.PT.GNU_EH_FRAME,
+        .flags = .{ .R = true },
+        .offset = header,
+        .vaddr = base + header,
+        .paddr = base + header,
+        .filesz = rx_end - header,
+        .memsz = rx_end - header,
+        .@"align" = 4,
+    }, .little);
     try w.writeStruct(std.mem.zeroInit(Elf.Phdr, .{
         .type = std.elf.PT.GNU_STACK,
         .flags = std.elf.PF{ .R = true, .W = true },
@@ -296,6 +317,26 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
                 .abs64 => std.mem.writeInt(i64, field[0..8], address, .little),
             }
         }
+    }
+    if (frames != 0) {
+        try w.splatByteAll(0, frame - w.end);
+        try w.writeAll(Frames.cie);
+        var index = Writer.fixed(image[header..rx_end]);
+        // Version 1, PC-relative frame pointer, u32 count, data-relative pairs.
+        try index.writeAll("\x01\x1b\x03\x3b");
+        try index.writeInt(i32, -@as(i32, @intCast(header + 4 - frame)), .little);
+        try index.writeInt(u32, @intCast(frames), .little);
+        for (atoms) |atom| {
+            if (atom.undefined_rip == null) continue;
+            const pc = offsets.get(atom.name).?.start;
+            try index.writeInt(i32, pc - @as(i32, @intCast(header)), .little);
+            try index.writeInt(i32, -@as(i32, @intCast(header - w.end)), .little);
+            try Frames.write(&w, w.end - frame, pc - @as(i32, @intCast(w.end + Frames.pc_offset)), atom);
+        }
+        try w.writeInt(u32, 0, .little);
+        assert(w.end == header);
+        assert(index.end == rx_end - header);
+        w.end = rx_end;
     }
     for ([_]Kind{ .rodata, .data, .tdata }) |kind| for (data) |d| {
         if (Kind.of(d) != kind) continue;
@@ -341,6 +382,19 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     try w.writeStruct(section(".debug_abbrev", abbrev, info), .little);
     try w.writeStruct(section(".debug_info", info, line), .little);
     try w.writeStruct(section(".debug_line", line, image.len), .little);
+    if (frames != 0) {
+        var eh = section(".eh_frame", frame, header);
+        eh.type = std.elf.SHT.X86_64_UNWIND;
+        eh.flags.shf = .{ .ALLOC = true };
+        eh.addr = base + frame;
+        eh.addralign = 8;
+        try w.writeStruct(eh, .little);
+        var hdr = section(".eh_frame_hdr", header, rx_end);
+        hdr.flags.shf = .{ .ALLOC = true };
+        hdr.addr = base + header;
+        hdr.addralign = 4;
+        try w.writeStruct(hdr, .little);
+    }
     inline for (kinds) |kind| {
         const part = parts.get(kind);
         if (part.index != 0) {
@@ -364,8 +418,10 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         try w.writeStruct(symbol, .little);
         name += atom.name.len + 1;
         for (atom.aliases orelse &.{}) |alias| {
-            try w.writeStruct(function(name, base + pc, atom.code.len), .little);
-            name += alias.len + 1;
+            var exported = function(name, base + pc, atom.code.len);
+            if (alias.weak) exported.info.bind = .WEAK;
+            try w.writeStruct(exported, .little);
+            name += alias.name.len + 1;
         }
     }
     for (data) |d| {
@@ -388,7 +444,7 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         try w.writeAll(atom.name);
         try w.writeByte(0);
         for (atom.aliases orelse &.{}) |alias| {
-            try w.writeAll(alias);
+            try w.writeAll(alias.name);
             try w.writeByte(0);
         }
     }
@@ -407,7 +463,7 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
 
 fn section(comptime name: []const u8, offset: usize, end: usize) Elf.Shdr {
     return std.mem.zeroInit(Elf.Shdr, .{
-        .name = comptime std.mem.find(u8, all_names, name).?,
+        .name = comptime std.mem.find(u8, frame_names, name).?,
         .type = .PROGBITS,
         .offset = offset,
         .size = end - offset,

@@ -166,7 +166,7 @@ pub const Info = struct {
     pub fn init(child: Int, size: Size, attrs: Attributes, sentinel: ?u64) !Info {
         if (size == .one or attrs.is_volatile) return error.UnsupportedSignature;
         if (sentinel != null and (size == .c or (size == .slice and attrs.allow_zero))) return error.UnsupportedSignature;
-        if (child.bits() != 8 and child.bits() != 16 and child.bits() != 32 and child.bits() != 64) return error.UnsupportedSignature;
+        if (child.bits() == 0 or child.bits() > 64) return error.UnsupportedSignature;
         var resolved = attrs;
         resolved.allow_zero = attrs.allow_zero or size == .c;
         return .{ .child = child, .size = size, .attrs = resolved, .sentinel = sentinel };
@@ -185,7 +185,8 @@ pub const Info = struct {
     }
 
     pub fn alignment(info: Info) usize {
-        return if (info.attrs.alignment) |a| a.toByteUnits() else info.child.bits() / 8;
+        if (info.attrs.alignment) |a| return a.toByteUnits();
+        return std.math.ceilPowerOfTwoAssert(usize, (info.child.bits() + 7) / 8);
     }
 };
 
@@ -337,11 +338,20 @@ test "integer pointer passing preserves Zig type information and word count" {
     }
 }
 
-test "ordinary pointers exclude other passing modes, sizes and padded integers" {
+test "ordinary pointers exclude other passing modes, sizes and non-scalar integers" {
     const child = try Int.init(.signed, 16);
     for ([_]Passing{ .value, .minimal, .many_string, .slice_string, .const_array, .mutable_array, .array_value, .read_only, .writable }) |mode| {
         try testing.expectError(error.UnsupportedSignature, Info.fromPassing(child, mode, null));
     }
     try testing.expectError(error.UnsupportedSignature, Info.init(child, .one, .{ .is_const = true, .is_volatile = false, .allow_zero = false }, null));
-    try testing.expectError(error.UnsupportedSignature, Info.init(try Int.init(.unsigned, 24), .slice, .{ .is_const = false, .is_volatile = false, .allow_zero = false }, null));
+    for ([_]u16{ 0, 65 }) |bits| try testing.expectError(error.UnsupportedSignature, Info.fromPassing(try Int.init(.unsigned, bits), .mutable_slice, null));
+}
+
+test "integer pointers use the padded storage alignment without widening their child" {
+    inline for (.{ u1, i9, u24, i33, u63 }) |T| {
+        const child = try Int.init(@typeInfo(T).int.signedness, @bitSizeOf(T));
+        const info = try Info.fromPassing(child, .mutable_slice, null);
+        try testing.expectEqual(@alignOf(T), info.alignment());
+        try testing.expectEqual(child, info.child);
+    }
 }

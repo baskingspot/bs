@@ -32,6 +32,8 @@ linux_range: std.SemanticVersion.Range,
 active_selector: ?*Selector,
 cpu: *const std.Target.Cpu,
 is_test: bool,
+output_mode: std.lang.OutputMode,
+reads_output_mode: bool = false,
 observed: usize,
 owners: std.StringHashMapUnmanaged(usize),
 parsed: usize,
@@ -114,6 +116,7 @@ pub const empty: Files = .{
     .active_selector = null,
     .cpu = &backend.baseline,
     .is_test = false,
+    .output_mode = .Exe,
     .observed = 0,
     .owners = .empty,
     .parsed = 0,
@@ -257,7 +260,16 @@ pub const Decl = struct {
             }),
             .void_value => try name.writer.writeByte('z'),
             .singleton => |kind| try name.writer.writeByte(if (kind == .null) 'n' else 'u'),
+            .many_payload => |ptr| switch (ptr) {
+                .literal => |str| try name.writer.print("?s{x}:", .{str}),
+                .address => |addr| try name.writer.print("?p{x}:", .{addr}),
+            },
             .null_enum => try name.writer.writeByte('N'),
+            .inline_struct => |fields| {
+                if (fields != .declared) return error.UnsupportedSignature;
+                const dcl = fields.declared;
+                try name.writer.print("D{d}:{s}:{d};", .{ dcl.file.path.len, dcl.file.path, @backingInt(dcl.inst) });
+            },
             .inline_union => |u| try name.writer.print("U{d}:{s}:{d};", .{ u.file.path.len, u.file.path, @backingInt(u.index) }),
             .union_arg => |u| {
                 try name.writer.print("J{d}:{s}", .{ u.member.len, u.member });
@@ -271,7 +283,7 @@ pub const Decl = struct {
                     },
                 }
             },
-            .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector => unreachable,
+            .inline_tuple, .inline_local, .inline_enum, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector => unreachable,
             .enum_arg => |member| try name.writer.print("e{d}:{s}", .{ member.len, member }),
             .function => |key| {
                 if (key.view) |view| {
@@ -329,6 +341,13 @@ pub const Decl = struct {
             },
             .string => |str| try name.writer.print("s{d}:{d}:{x}:", .{ str.start, str.len, str.base }),
             .record_slice => |r| try name.writer.print("R{d}:{s}{d}:{s}{d}:", .{ r.ty.symbol.len, r.ty.symbol, r.symbol.len, r.symbol, r.len }),
+            .tuple_layout => |tuple| {
+                try name.writer.print("T{d}:{d};", .{ tuple.layout.size, tuple.layout.alignment });
+                if (tuple.pointers) |fields| for (fields) |field| {
+                    const r = field.record;
+                    try name.writer.print("*{d}:{d}:{s}{d}:{s}", .{ @intFromBool(field.writable), r.file.len, r.file, r.name.len, r.name });
+                };
+            },
             .vector_array_arg => |a| {
                 try writeType(&name.writer, .{ .vector_array = a.ty });
                 try name.writer.print("={x}:", .{a.bytes});
@@ -412,6 +431,10 @@ pub const Decl = struct {
                 if (ptr.sentinel) |bits| try writer.print(":{d}", .{bits});
             },
             .optional => |payload| try writeScalar(writer, .{ .optional = payload }),
+            .optional_many => |ptr| {
+                try writer.writeByte('O');
+                try writeType(writer, .{ .pointer = ptr });
+            },
             .optional_wide => |wide| {
                 try writer.writeByte('O');
                 try writeType(writer, wide.child());
@@ -485,7 +508,7 @@ pub const ScalarDecl = struct {
 const Function = struct {
     file: *const File,
     index: usize,
-    member: ?struct { owner: Inst.Index, index: Inst.Index, nested: ?[]const u8 },
+    member: ?struct { owner: Inst.Index, parent: ?Inst.Index = null, index: Inst.Index, nested: ?[]const u8 },
     factory_method: ?struct { factory: Program.Factory, name: []const u8 } = null,
     receiver: ?Receiver = null,
 };
@@ -507,10 +530,14 @@ pub const Namespace = struct {
     }
 };
 
-pub fn platformComparison(files: *const Files, p: *const Program, i: Inst.Index, aliases: ?*std.ArrayList(usize)) ?backend.Comparison {
+pub fn platform(files: *Files) backend.Platform {
+    return .{ .abi = files.abi, .is_test = files.is_test, .output_mode = files.output_mode, .reads_output_mode = &files.reads_output_mode };
+}
+
+pub fn platformComparison(files: *Files, p: *const Program, i: Inst.Index, aliases: ?*std.ArrayList(usize)) ?backend.Comparison {
     var query = backend.query(&p.zir, i) orelse return null;
     query.subject = p.unalias(query.subject, aliases) catch return null;
-    const comparison = query.bind(&p.zir, files.abi, files.is_test) orelse return null;
+    const comparison = query.bind(&p.zir, files.platform()) orelse return null;
     if (!p.builtinNamespace(comparison.namespace)) return null;
     return comparison;
 }
@@ -542,6 +569,14 @@ fn predicateType(files: *Files, p: *const Program, ref: Inst.Ref, budget: *Selec
     if (@backingInt(ty.ref) > @backingInt(Inst.Ref.enum_literal_type) and namespace.containerIndex(&ty.file.program.zir, ty.ref) == null)
         return error.UnsupportedExpression;
     return ty;
+}
+
+pub fn predicate(files: *Files, scratch: Allocator, p: *const Program, operand: Inst.Ref, reached: *std.ArrayList(Namespace)) !bool {
+    var budget: Selector = .{ .scratch = scratch, .reached = reached };
+    return files.condition(p, operand, &budget) catch |err| switch (err) {
+        error.UnsupportedSignature => error.UnsupportedExpression,
+        else => err,
+    };
 }
 
 fn condition(files: *Files, p: *const Program, operand: Inst.Ref, selector: *Selector) anyerror!bool {
@@ -643,7 +678,8 @@ fn condition(files: *Files, p: *const Program, operand: Inst.Ref, selector: *Sel
 // version argument. Bind the actual declaration and follow the early break.
 fn versionPredicate(files: *Files, p: *const Program, i: Inst.Index, budget: *Selector) !bool {
     const call = try names.setCall(&p.zir, i);
-    _ = try p.versionArgument(i, call.argument);
+    const argument = try files.selectedBody(budget.scratch, p, call.argument, budget.reached);
+    _ = try p.versionArgument(i, argument);
     var fields: [names.max_fields][]const u8 = undefined;
     const path = try names.read(&p.zir, call.callee, call.field, &fields);
     const file = files.by_path.get(p.file_path).?;
@@ -657,7 +693,10 @@ fn versionPredicate(files: *Files, p: *const Program, i: Inst.Index, budget: *Se
 }
 
 fn selectedArm(files: *Files, p: *const Program, i: Inst.Index, budget: *Selector) anyerror![]const Inst.Index {
-    if (p.tag(i) == .switch_block) return p.targetArm(files.abi, i);
+    if (p.tag(i) == .switch_block) {
+        if (try p.targetEnumArm(budget.scratch, files.platform(), i)) |arm| return arm;
+        return p.targetArm(files.platform(), i);
+    }
     const branch = try p.conditional(i);
     try p.checkSelector(p.blockBody(i), branch.condition.toIndex() orelse i);
     const arm = if (try files.condition(p, branch.condition, budget)) branch.yes else branch.no;
@@ -769,9 +808,18 @@ const AliasValue = struct {
 fn aliasValue(files: *Files, scratch: Allocator, p: *const Program, decl: Program.Decl, typed: bool, reached: *std.ArrayList(Namespace)) !AliasValue {
     const init = decl.value_body orelse return error.ExpectedNamespace;
     const body = if (typed) try files.typeBody(scratch, p, init, reached) else try files.selectedBody(scratch, p, init, reached);
+    if (body.len == 4 and p.tag(body[2]) == .call) target: {
+        const top = p.decls.get(p.zir.nullTerminatedString(decl.name)) orelse break :target;
+        if (top.src_node != decl.src_node) break :target;
+        if (try p.targetTypeCall(files.platform(), body)) |selected| return .{
+            .body = selected.body,
+            .steps = selected.body[0..@intFromBool(selected.ref != .void_type)],
+            .ref = selected.ref,
+        };
+    }
     const raw = try p.result(body);
     const steps = body[0 .. body.len - 1];
-    if (p.targetTypeBody(files.abi, steps, raw)) |arm| {
+    if (p.targetTypeBody(files.platform(), steps, raw)) |arm| {
         const path = arm.body[0 .. arm.body.len - 2];
         try checkAlias(p, path, arm.ref);
         return .{ .body = arm.body, .steps = path, .ref = arm.ref };
@@ -890,7 +938,7 @@ pub fn memberType(files: *Files, scratch: Allocator, caller: *const File, enclos
                 if (decl.type_body != null and !try explicitType(p, decl)) return error.ExpectedNamespace;
                 const value = try files.aliasValue(scratch, p, decl, decl.type_body != null, reached);
                 const ty = value.ref;
-                if (!try p.membershipType(value.body, ty)) {
+                if (!(ty == .void_type and value.steps.len == 0) and !try p.membershipType(value.body, ty)) {
                     try checkAlias(p, value.steps, ty);
                     const alias = try names.read(&p.zir, ty, null, fields[0..rest]);
                     start = alias.start;
@@ -984,6 +1032,30 @@ pub fn bindScoped(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
                 if (kind == .projection and decl.type_body != null and rest + 1 == fields.len)
                     return .{ .file = file, .decl = decl, .index = null, .owner = ns.owner, .field = fields[rest] };
                 if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.ExpectedNamespace;
+                if ((kind == .projection or kind == .scalar) and rest < fields.len and namespace.container(&p.zir, decl) != null) {
+                    const last = fields.len - 1;
+                    const parent = try files.memberType(scratch, file, ns, .init(start, fields[rest..last]), reached, origin);
+                    const owner = &parent.file.program;
+                    const container = namespace.containerIndex(&owner.zir, parent.ref) orelse return error.ExpectedNamespace;
+                    origin.* = origins[last];
+                    const index = try names.findMember(&owner.zir, .file, owner.zir.typeDecls(container), fields[last]) orelse return error.MissingMember;
+                    const found = owner.zir.getDeclaration(index);
+                    if (parent.file != caller and !found.is_pub) return error.PrivateFunction;
+                    try owner.checkDecl(found);
+                    return .{ .file = parent.file, .decl = found, .index = null, .owner = container };
+                }
+                // Inside Outer, Inner.f and Outer.Inner.f must reach the same
+                // namespaces and use the same method symbol on replay.
+                if (kind == .call and ns.scope == .file and rest < fields.len and namespace.container(&p.zir, decl) != null) {
+                    const outer = namespace.declaringName(&p.zir, p.zir.typeDecls(.main_struct_inst), ns.owner) orelse return error.ExpectedNamespace;
+                    if (rest == 0) return error.NameTooDeep;
+                    rest -= 1;
+                    fields[rest] = name;
+                    origins[rest] = origin.*;
+                    start = .{ .decl = p.zir.nullTerminatedString(outer) };
+                    scope = null;
+                    continue;
+                }
                 const body = decl.value_body orelse return error.ExpectedNamespace;
                 const ref = try p.result(body);
                 try checkAlias(p, body[0 .. body.len - 1], ref);
@@ -1118,6 +1190,7 @@ pub fn bindScoped(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
                         };
                         if (kind == .call) return .{ .file = file, .index = index, .member = .{
                             .owner = i,
+                            .parent = if (parent == .main_struct_inst) null else parent,
                             .index = member,
                             .nested = if (rest == first) null else try std.mem.join(scratch, ":", fields[first..rest]),
                         } };
@@ -1137,7 +1210,7 @@ pub fn bindScoped(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
                     }
                     // Replace the member with its imported path, retaining
                     // the selectors that follow it in the original query.
-                    if (kind == .projection and nested.len > 2) {
+                    if (nested.len > 2 or (nested.len == 2 and p.tag(nested[0]) == .import)) {
                         const value = try p.result(nested);
                         try checkAlias(p, nested[0 .. nested.len - 1], value);
                         const alias = try names.read(&p.zir, value, null, fields[0 .. rest + 1]);

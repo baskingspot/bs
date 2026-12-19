@@ -306,6 +306,50 @@ test "captured pointer types keep explicit alignment through a const borrow" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "8" ++ tail, "start"));
 }
 
+test "method parameter follows the imported field width across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const types = @import("types.zig");
+        \\export fn start() u32 {
+        \\    var a: struct {
+        \\        n: u32,
+        \\        fn add(self: *@This(), x: @FieldType(types.Cell, "n")) void { self.n += x +% 1; }
+        \\    } = .{ .n = 42 };
+        \\    a.add(255);
+        \\    return a.n / 2;
+        \\}
+    };
+    var files = [_]Session.Source{ root, .{ .path = "types.zig", .bytes = "pub const Cell = extern struct { n: u8 };" } };
+    try tests.checkFiles(&s, &files, "start", 21);
+    files[1].bytes = "pub const Cell = extern struct { n: u16 };";
+    try tests.checkFiles(&s, &files, "start", 149);
+}
+
+test "anonymous storage methods keep distinct receivers across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\export fn start() u32 {
+        \\    var a: struct {
+        \\        n: u32,
+        \\        fn add(self: *@This()) void { self.n += 2; }
+        \\    } = .{ .n = 10 };
+        \\    const b: struct {
+        \\        n: u32,
+        \\        fn add(self: *const @This()) u32 { return self.n +
+    ;
+    const tail =
+        \\; }
+        \\    } = .{ .n = 21 };
+        \\    a.add();
+        \\    return a.n + b.add();
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " 9" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ " 5" ++ tail, "start", 38);
+}
+
 test "nested array defaults resolve a later sibling on repeated calls" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -626,6 +670,23 @@ test "record declaration literals replay their own members and static results" {
     try testing.expectEqual(2, s.committed.?.reused);
 }
 
+test "an early return leaves the field type for a record declaration literal" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "const Value = struct { n: u8, const default: Value = .{ .n = ";
+    const tail =
+        \\ }; };
+        \\const Result = struct { value: Value };
+        \\fn read(fail: bool) error{Bad}!Result {
+        \\    return .{ .value = if (fail) return error.Bad else .default };
+        \\}
+        \\fn get(fail: bool) u8 { return (read(fail) catch return 2).value.n; }
+        \\export fn start() u8 { return get(false) + get(true); }
+    ;
+    try tests.checkSource(&s, head ++ "40" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "17" ++ tail, "start", 19);
+}
+
 test "file record literal invalidates a caller even when the layout stays the same" {
     const prefix = "const S = struct { x: u8, const item: *const @This() = &.{ .x = ";
     const suffix =
@@ -637,6 +698,63 @@ test "file record literal invalidates a caller even when the layout stays the sa
     try tests.checkSource(&s, prefix ++ "21" ++ suffix, "start", 21);
     try tests.checkSource(&s, prefix ++ "38" ++ suffix, "start", 38);
     try testing.expectEqual(0, s.committed.?.reused);
+}
+
+test "nested record constants bind the self type and observe the outer declaration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Op = struct {
+        \\    const Index = enum(u32) { none = 21, other = 7, _ };
+        \\    const List = struct {
+        \\        head: Index,
+        \\        tail: Index,
+        \\        const empty:
+    ;
+    const tail =
+        \\ };
+        \\    };
+        \\};
+        \\const Batch = struct { list: Op.List };
+        \\fn init() Batch { return .{ .list = .empty }; }
+        \\export fn start() u32 {
+        \\    const b = init();
+        \\    return @backingInt(b.list.head) + @backingInt(b.list.tail);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "List = .{ .head = .none, .tail = .none" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "List = .{ .head = .none, .tail = .other" ++ tail, "start", 28);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Batch = .{ .head = .none, .tail = .other" ++ tail, "start"));
+}
+
+test "nested declaration literals fold qualified calls in the defining file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const lib =
+        \\const helpers = @import("helpers.zig");
+        \\const State = struct { bytes: [9]u8, offset: usize };
+        \\pub const R = struct {
+        \\    state: State,
+        \\    pub const empty: R = .{ .state = .{ .bytes = undefined, .offset = helpers.math.limit(usize) } };
+        \\};
+    ;
+    const root =
+        \\const R = @import("lib.zig").R;
+        \\const Worker = struct { r: R, id: u8 };
+        \\export fn start() usize {
+        \\    const w: Worker = .{ .r = .empty, .id = 7 };
+        \\    return w.r.state.offset + w.id;
+        \\}
+    ;
+    const helper = "pub const math = struct { pub fn limit(comptime T: type) T { return ";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = lib },
+        .{ .path = "helpers.zig", .bytes = helper ++ "50; } };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 57);
+    files[2].bytes = helper ++ "35; } };";
+    try tests.checkFiles(&s, &files, "start", 42);
 }
 
 test "imported record declaration literals recheck value, visibility and nominal type" {

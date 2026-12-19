@@ -9,6 +9,84 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const helpers = @import("tests.zig");
 
+test "integer casts to optional imported record pointers check alignment and retain borrows" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const lib: Session.Source = .{ .path = "def.zig", .bytes =
+        \\pub const Entry = extern struct { code: u16, value: u32 };
+    };
+    const head = "const lib = @import(\"def.zig\");";
+    const read = head ++
+        \\fn read(addr: usize) u8 {
+        \\    const entry: ?*lib.Entry = @ptrFromInt(addr);
+        \\    const p = entry orelse return 7;
+        \\    return @intCast(p.value - p.code);
+        \\}
+        \\export fn start() u8 {
+        \\    const a = [_]u32{ 11, 46 };
+    ;
+    var root: Session.Source = .{ .path = "root.zig", .bytes = read ++ "return read(@intFromPtr(&a)) + read(0); }" };
+    try helpers.checkFiles(&s, &.{ root, lib }, "start", 42);
+    root.bytes = read ++ "return read(@intFromPtr(&a) + 2); }";
+    try helpers.checkFiles(&s, &.{ root, lib }, "start", error.ReachedUnreachable);
+
+    const find = head ++
+        \\export fn start() u8 { return @intCast(find().?.value); }
+        \\fn find() ?*lib.Entry {
+        \\    var a = [_]u32{ 18, 53 };
+    ;
+    root.bytes = find ++ "return @ptrFromInt(@intFromPtr(&a)); }";
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&.{ root, lib }, "start"));
+    root.bytes = find ++
+        \\    var result: ?*lib.Entry = null;
+        \\    var addr: usize = 0;
+        \\    var i: usize = 0;
+        \\    while (i < 2) : (i += 1) {
+        \\        result = @ptrFromInt(addr);
+        \\        addr = @intFromPtr(&a);
+        \\    }
+        \\    return result;
+        \\}
+    ;
+    try testing.expectError(error.UnsupportedBody, s.compileFiles(&.{ root, lib }, "start"));
+}
+
+test "optional many pointers retain imported record stride and identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const lib: Session.Source = .{ .path = "lib.zig", .bytes =
+        \\pub const Entry = extern struct { id: u32, code: u8 };
+        \\pub const Other = extern struct { id: u32, code: u8 };
+    };
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Entry = lib.Entry;
+        \\fn read(addr: usize) u8 {
+        \\    var items: ?[*]lib.Entry = null;
+        \\    items = @ptrFromInt(addr);
+        \\    const ptr = items orelse return 7;
+        \\    return ptr[0].code * 10 + ptr[1].code;
+        \\}
+        \\export fn start() u8 {
+        \\    var a: [2]Entry = undefined;
+        \\    a[0].code = 3;
+        \\    a[1].code = 5;
+        \\    return read(@intFromPtr(&a)) + read(0);
+        \\}
+    };
+    try helpers.checkFiles(&s, &.{ root, lib }, "start", 42);
+    const wrong: Session.Source = .{ .path = root.path, .bytes =
+        \\const lib = @import("lib.zig");
+        \\const Other = lib.Other;
+        \\export fn start() u8 {
+        \\    var a: [2]Other = undefined;
+        \\    const items: ?[*]lib.Entry = &a;
+        \\    return items.?[1].code;
+        \\}
+    };
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&.{ wrong, lib }, "start"));
+}
+
 test "nested function calls distinguish owners and recheck visibility across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -1445,16 +1523,30 @@ test "backend guards read the builtin namespace through aliases, never its spell
     try testing.expectEqualSlices(u8, initial, restored);
 }
 
-test "builtin.is_test follows the request even for a shared helper in unchanged source" {
+test "builtin output and test modes follow the request in unchanged source" {
     const source =
         \\const platform = @import("builtin");
-        \\fn mode() u8 { return if (platform.is_test) 1 else 0; }
+        \\const output = platform.output_mode;
+        \\fn object() u8 { return 2; }
+        \\fn library() u8 { return 3; }
+        \\fn mode() u8 {
+        \\    if (output == .Exe and platform.link_mode == .static) return if (platform.is_test) 1 else 0;
+        \\    return switch (output) { .Obj => object(), .Lib => library(), .Exe => 4 };
+        \\}
         \\export fn answer() u8 { return mode(); }
         \\test "selected" { if (mode() != 1) return error.Bad; }
     ;
     var s = Session.init(gpa);
     defer s.deinit();
     try helpers.checkSource(&s, source, "answer", 0);
+    for ([_]bool{ false, true }) |library| {
+        _ = if (library) try s.requestLibrary("root.zig") else try s.request("root.zig", null);
+        try testing.expectEqual(null, try s.supply(source));
+        try s.generate();
+        gpa.free(try s.finish());
+        try testing.expectEqual(!library, s.committed.?.units.contains("root.zig:object"));
+        try testing.expectEqual(library, s.committed.?.units.contains("root.zig:library"));
+    }
     _ = try s.requestTests("root.zig", &.{"selected"});
     try testing.expectEqual(null, try s.supply(source));
     try s.generate();
@@ -1462,6 +1554,8 @@ test "builtin.is_test follows the request even for a shared helper in unchanged 
     defer gpa.free(image);
     if (helpers.native) try helpers.executeOutput(image, .{ .exited = 0 }, "\x00");
     try helpers.checkSource(&s, source, "answer", 0);
+    try testing.expectError(error.InvalidBackendMember, s.begin("export fn answer() u8 { return if (@import(\"builtin\").output_mode == .Test) 1 else 0; }", "answer"));
+    try testing.expectError(error.MissingMember, s.begin("const platform = struct {}; export fn answer() u8 { return if (platform.output_mode == .Exe) 1 else 0; }", "answer"));
 }
 
 test "single_threaded follows the builtin import through aliases, not its name" {
@@ -1479,6 +1573,22 @@ test "single_threaded follows the builtin import through aliases, not its name" 
     try helpers.checkSource(&s, real, "answer", 42);
     try helpers.checkSource(&s, shadow, "answer", 17);
     try helpers.checkSource(&s, real, "answer", 42);
+}
+
+test "Debug keeps frame pointers for unsafe stack unwinding" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const builtin = @import("builtin");
+        \\fn allowed(allow_unsafe: bool) bool {
+        \\    return allow_unsafe and !builtin.omit_frame_pointer;
+        \\}
+        \\export fn answer() u8 {
+        \\    if (allowed(false)) return 1;
+        \\    return if (allowed(true)) 42 else 2;
+        \\}
+    ;
+    try helpers.checkSource(&s, source, "answer", 42);
 }
 
 test "platform guards follow a redirected import even when a user namespace has the same field" {

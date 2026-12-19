@@ -101,7 +101,12 @@ pub fn structFields(zir: *const Zir, i: Inst.Index, scratch: []Field, captures: 
     return scratch[0..decl.field_names.len];
 }
 
-pub const InitField = struct { name: []const u8, operand: Inst.Ref, field_type: Inst.Ref };
+pub const InitField = struct {
+    name: []const u8,
+    operand: Inst.Ref,
+    /// AstGen supplies either struct_init_field_type or struct_init_field_ptr.
+    result_location: Inst.Ref,
+};
 pub const StructInit = struct { ty: Inst.Ref, fields: []const InitField };
 pub const ArrayInit = struct { ty: Inst.Ref, operands: []const Inst.Ref };
 
@@ -314,7 +319,7 @@ pub const Stores = struct {
         const out = scratch[0..ptrs.len];
         for (ptrs, out) |ptr, *field| {
             const info = zir.extraData(Inst.Field, zir.instructions.items(.data)[@backingInt(ptr)].pl_node.payload_index).data;
-            field.* = .{ .name = zir.nullTerminatedString(info.field_name_start), .operand = try s.take(ptr.toRef()), .field_type = .none };
+            field.* = .{ .name = zir.nullTerminatedString(info.field_name_start), .operand = try s.take(ptr.toRef()), .result_location = ptr.toRef() };
         }
         return out;
     }
@@ -343,7 +348,7 @@ pub fn structInitOrRef(zir: *const Zir, i: Inst.Index, scratch: []InitField) !St
                 if (type_inst.tag != .struct_init_field_type) return error.UnsupportedExpression;
                 const info = zir.extraData(Inst.FieldType, type_inst.data.pl_node.payload_index).data;
                 ty = info.container_type;
-                field.* = .{ .name = zir.nullTerminatedString(info.name_start), .operand = item.data.init, .field_type = item.data.field_type.toRef() };
+                field.* = .{ .name = zir.nullTerminatedString(info.name_start), .operand = item.data.init, .result_location = item.data.field_type.toRef() };
             }
             return .{ .ty = ty, .fields = out };
         },
@@ -355,7 +360,7 @@ pub fn structInitOrRef(zir: *const Zir, i: Inst.Index, scratch: []InitField) !St
             for (out) |*field| {
                 const item = zir.extraData(Inst.StructInitAnon.Item, cursor);
                 cursor = item.end;
-                field.* = .{ .name = zir.nullTerminatedString(item.data.field_name), .operand = item.data.init, .field_type = .none };
+                field.* = .{ .name = zir.nullTerminatedString(item.data.field_name), .operand = item.data.init, .result_location = .none };
             }
             return .{ .ty = .none, .fields = out };
         },

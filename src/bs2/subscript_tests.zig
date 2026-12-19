@@ -30,6 +30,67 @@ test "nested record arrays copy rows at runtime and comptime across layout edits
     try tests.checkSource(&s, prefix ++ "u8" ++ body, "start", 84);
 }
 
+test "an undefined imported array alias supplies mutable storage to an optional output pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const Mask = @import("defs.zig").Mask;
+        \\fn fill(out: ?*Mask) void { if (out) |m| { m[1] = 42; } }
+        \\fn read(in: ?*const Mask) u8 { return if (in) |m| m[1] else 0; }
+        \\export fn start() u8 {
+        \\    var saved: Mask = undefined;
+        \\    fill(&saved);
+        \\    return read(&saved);
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "defs.zig", .bytes = "const N = 16; pub const Mask = [N / @bitSizeOf(u8)]u8;" },
+    }, "start", 42);
+}
+
+test "index and mask from a function's inline struct result update the selected word" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Word = u8;
+        \\fn index(i: usize) struct { word: usize, mask: Word } {
+        \\    return .{ .word = i, .mask = 32 };
+        \\}
+        \\fn set(p: *[2]u8, i: usize) void {
+        \\    const bit = index(i);
+        \\    (p.*)[bit.word] |= bit.mask;
+        \\}
+        \\export fn start() u8 {
+        \\    var words = [2]u8{ 1, 10 };
+        \\    set(&words, 1);
+        \\    return words[1];
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn first() struct { x: u8 } { return .{ .x = 42 }; }
+        \\fn second() struct { x: u8 } { return first(); }
+        \\export fn start() u8 { return second().x; }
+    , "start"));
+}
+
+test "indexed array pointer arguments distinguish whole rows from scalar elements" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn one(single: *[1]u8) void { single[0] = 5; }
+        \\fn write(i: usize) u8 {
+        \\    var rows: [2][3]u8 = undefined;
+        \\    fill(&rows[i]);
+        \\    one(&rows[0][2]);
+        \\    return rows[0][2] + rows[1][2];
+        \\}
+        \\export fn start() u8 { return write(1); }
+    ;
+    try tests.checkSource(&s, source ++ "fn fill(row: *[3]u8) void { row[2] = 37; }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "fn fill(row: *[2]u8) void { row[1] = 37; }", "start"));
+}
+
 test "an indexed borrow passes a whole row or one scalar without repeating the index" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -210,6 +271,223 @@ test "a tuple exposes an empty union field type without requiring its layout" {
     , "probe", 42);
 }
 
+test "zipped arrays snapshot nested tagged union fields and retain nominal identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const api =
+        \\pub const Item = struct { handle: u32 };
+        \\pub const Options = struct {
+        \\    pub const Choice = union(enum) { keep, item: Item, ignore, pipe, close };
+        \\    a: Choice, b: Choice, c: Choice,
+        \\};
+    ;
+    const root =
+        \\const lib = @import("options.zig");
+        \\fn sum(o: lib.Options) u32 {
+        \\    var n: u32 = 0;
+        \\    const choices: [3]Choice = [_]lib.Options.Choice{ o.a, o.b, o.c };
+        \\    for (choices, [_]u32{ 2, 3, 5 }, [_]u32{ 7, 11, 13 }) |choice, a, b| switch (choice) {
+        \\        .keep => {},
+        \\        .item => |i| n += i.handle * a,
+        \\        .ignore => n += b,
+        \\        .pipe => n += a,
+        \\        .close => n += a * b,
+        \\    };
+        \\    return n;
+        \\}
+        \\export fn start() u32 {
+        \\    const x = sum(.{ .a = .keep, .b = .{ .item = .{ .handle = 17 } }, .c = .ignore });
+        \\    const y = sum(.{ .a = .pipe, .b = .close, .c = .{ .item = .{ .handle = 19 } } });
+        \\    return x * 1000 + y;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "const Choice = lib.Options.Choice;" },
+        .{ .path = "options.zig", .bytes = api },
+        .{ .path = "other.zig", .bytes = api },
+    };
+    try tests.checkFiles(&s, &files, "start", 64130);
+    files[0].bytes = root ++ "const Choice = union(enum) { keep, item: lib.Item, ignore, pipe, close };";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    // Identical sources give the two declarations the same ZIR index.
+    files[0].bytes = root ++ "const Choice = @import(\"other.zig\").Options.Choice;";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
+test "qualified untagged union arrays keep a safety tag per element" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Operation = union(enum) {
+        \\    action: u8,
+        \\    pub const Storage = union {
+        \\        unused: List.DoubleNode,
+        \\        pending: Pending,
+        \\        pub const Pending = struct { x: usize };
+        \\    };
+        \\    pub const List = struct {
+        \\        pub const DoubleNode = struct { prev: u32, next: u32 };
+        \\    };
+        \\};
+        \\export fn start() u8 {
+        \\    var storage: [2]Operation.Storage = undefined;
+        \\    storage[0] = .{ .unused = .{ .prev = 20, .next = 5 } };
+        \\    storage[1] = .{ .pending = .{ .x = 22 } };
+    ;
+    try tests.checkSource(&s, head ++ "return @intCast(storage[0].unused.prev + storage[1].pending.x); }", "start", 42);
+    try tests.checkSource(&s, head ++ "return @intCast(storage[0].pending.x); }", "start", error.ReachedUnreachable);
+    try tests.checkSource(&s, head ++ "storage[0] = .{ .pending = .{ .x = 13 } }; return @intCast(storage[0].pending.x + storage[1].pending.x); }", "start", 35);
+}
+
+test "a nested union payload resolves sibling node fields without overwriting its operation" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Op = union(enum) {
+        \\    action: u32,
+        \\    skip,
+        \\    const List = struct { const Node = struct { next: u32 }; };
+        \\    const Storage = union {
+        \\        free: List.Node,
+        \\        submission: Submission,
+        \\        const Submission = struct { node: List.Node, op: Op };
+        \\    };
+        \\};
+        \\export fn start() u32 {
+        \\    var items: [2]Op.Storage = undefined;
+    ;
+    const submit = head ++ "items[1] = .{ .submission = .{ .node = .{ .next = 10 }, .op = .{ .action = 11 } } };";
+    const read = "return items[1].submission.node.next + items[1].submission.op.action; }";
+    try tests.checkSource(&s, submit ++ read, "start", 21);
+    try tests.checkSource(&s, submit ++ "items[1].submission.node.next = 42;" ++ read, "start", 53);
+    try tests.checkSource(&s, head ++ "items[1] = .{ .free = .{ .next = 10 } }; items[1].submission.node.next = 42; return 0; }", "start", error.ReachedUnreachable);
+}
+
+test "expanded operation stores keep both tags and reject borrowed descriptors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const List = struct { const Element = struct { i: u32 }; };
+        \\const Payload = struct { value: u32, bytes: []List.Element };
+        \\const Op = union(enum) {
+        \\    skip, action: Payload,
+        \\    const Storage = union {
+        \\        free: Node, submission: Submission,
+        \\        const Submission = struct { node: Node, op: Op };
+        \\    };
+        \\};
+        \\const Node = struct { next: u32 };
+        \\const Batch = struct {
+        \\    storage: []Op.Storage,
+        \\    userdata: ?*anyopaque,
+        \\    fn init(items: []Op.Storage) Batch {
+        \\        for (items) |*item| item.* = .{ .free = .{ .next = 9 } };
+        \\        return .{ .storage = items, .userdata = null };
+        \\    }
+        \\    fn add(b: *Batch, op: Op) void {
+        \\        const item = &b.storage[0];
+        \\        const node = item.free;
+        \\        item.* = .{ .submission = .{ .node = .{ .next = node.next }, .op = op } };
+        \\    }
+        \\};
+        \\export fn start() u32 {
+        \\    var items: [1]Op.Storage = undefined;
+        \\    var b = Batch.init(&items);
+    ;
+    const add = "b.add(.{ .action = .{ .value = 33, .bytes = &.{} } });";
+    const tail = "return items[0].submission.node.next + items[0].submission.op.action.value; }";
+    try tests.checkSource(&s, head ++ add ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ add ++ add ++ tail, "start", error.ReachedUnreachable);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var messages: [1]List.Element = undefined; b.add(.{ .action = .{ .value = 33, .bytes = &messages } });" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "b.add(.{ .action = .{ .value = 18, .bytes = &.{} } });" ++ tail, "start", 27);
+}
+
+test "mutable ordinary union slices check the declaration, writer and active member" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Op = struct { const Storage = union { free: Node, wide: u64 }; };
+        \\const Other = union { free: Node, wide: u64 };
+        \\const Node = struct { prev: usize, next: usize };
+        \\fn fill(items: []Op.Storage) void {
+        \\    for (items, 0..) |*item, i| item.* = .{ .free = .{ .prev = i, .next = i + 40 } };
+        \\    items[items.len - 1].free.prev =
+    ;
+    const body = "; } export fn start() usize { ";
+    const tail = " = undefined; fill(&items); return items[0].free.next + items[1].free.prev; }";
+    const array = "var items: [2]Op.Storage";
+    try tests.checkSource(&s, head ++ "2" ++ body ++ array ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "7" ++ body ++ array ++ tail, "start", 47);
+    try tests.checkSource(&s, head ++ "7" ++ body ++ array ++ " = undefined; fill(&items); return items[1].wide; }", "start", error.ReachedUnreachable);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "7" ++ body ++ "const items: [2]Op.Storage" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "7" ++ body ++ "var items: [2]Other" ++ tail, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\const Node = struct { bytes: []const u8 };
+        \\const U = union { free: Node, wide: u64 };
+        \\fn fill(items: []U) void {
+        \\    var local: [1]u8 = undefined;
+        \\    local[0] = 42;
+        \\    for (items) |*item| item.* = .{ .free = .{ .bytes = &local } };
+        \\}
+        \\export fn start() u8 {
+        \\    var items: [2]U = undefined;
+        \\    fill(&items);
+        \\    return items[0].free.bytes[0];
+        \\}
+    , "start"));
+}
+
+test "a returned union slice aliases its input but cannot outlive the backing array" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Op = struct { const Storage = union { free: Node, wide: u64 }; };
+        \\const Node = struct { prev: usize, next: usize };
+        \\const Batch = struct {
+        \\    storage: []Op.Storage,
+        \\    fn init(items: []Op.Storage) Batch {
+        \\        for (items, 0..) |*item, i| item.* = .{ .free = .{ .prev = i, .next = i + 40 } };
+        \\        return .{ .storage = items };
+        \\    }
+        \\};
+    ;
+    const start = head ++ "export fn start() usize { var items: [2]Op.Storage = undefined; const b = Batch.init(&items); ";
+    const read = "return b.storage[0].free.next + b.storage.len; }";
+    try tests.checkSource(&s, start ++ read, "start", 42);
+    try tests.checkSource(&s, start ++ "items[0].free.next = 33; " ++ read, "start", 35);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++
+        \\fn escape() Batch { var items: [2]Op.Storage = undefined; return Batch.init(&items); }
+        \\export fn start() usize { const b = escape();
+    ++ read, "start"));
+}
+
+test "undefined extern union arrays address distinct padded elements" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Header = extern struct { kind: u16, value: u16 };
+        \\const U = extern union { header: Header, bytes: [5]u8 };
+        \\fn fill(h: *Header, n: u16) void { h.* = .{ .kind = n, .value = n + 1 }; }
+        \\fn read(u: *const U) u16 { return u.header.value; }
+        \\export fn main() u16 {
+        \\    var items: [2]U = undefined;
+        \\    fill(&items[0].header, 12);
+        \\    fill(&items[1].header, 31);
+        \\    return read(&items[0]) * 3 + read(&items[1]);
+        \\}
+    , "main", 71);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const U = extern union { word: u32 };
+        \\const V = extern union { word: u32 };
+        \\fn fill(v: *V) void { v.word = 42; }
+        \\export fn main() u32 {
+        \\    var items: [2]U = undefined;
+        \\    fill(&items[1]);
+        \\    return items[1].word;
+        \\}
+    , "main"));
+}
+
 test "borrowed record slice fields keep their declaring type and access across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -257,19 +535,59 @@ test "borrowed record slice fields keep their declaring type and access across e
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
 }
 
+test "passing a qualified record slice field preserves identity and access across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const api =
+        \\const Item = struct { pad: u64, n: u32 };
+        \\const Group = struct {
+        \\    pub const Entry = Item;
+        \\    pub const Other = struct { pad: u64, n: u32 };
+        \\};
+        \\const Raw = struct { items: []Item };
+        \\fn update(items: []Item) void { items[items.len - 1].n += 7; }
+        \\fn run(raw: *const anyopaque) void {
+        \\    const v: *const View = @ptrCast(@alignCast(raw));
+        \\    update(v.items);
+        \\}
+        \\pub fn check() u8 {
+        \\    var data: [2]Item = undefined;
+        \\    data[0].n = 5;
+        \\    data[1].n = 25;
+        \\    const raw = Raw{ .items = &data };
+        \\    run(&raw);
+        \\    return @intCast(data[0].n * 2 + data[1].n);
+        \\}
+        \\const View = struct { items: []
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "export fn start() u8 { return @import(\"api.zig\").check(); }" },
+        .{ .path = "api.zig", .bytes = api ++ "Group.Entry };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = api ++ "Group.Other };";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[1].bytes = api ++ "const Group.Entry };";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[1].bytes = api ++ "align(1) Group.Entry };";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[1].bytes = api ++ "align(8) Group.Entry };";
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "indexed union slice field uses the descriptor length and the whole union stride" {
     var s = Session.init(gpa);
     defer s.deinit();
     const source =
         \\const Raw = struct { items: []u64 };
         \\const View = @import("view.zig").View;
-        \\fn run(raw: *const anyopaque, i: usize) u32 {
+        \\fn run(raw: *const anyopaque, i: usize) usize {
         \\    const v: *const View = @ptrCast(@alignCast(raw));
         \\    const p = &v.items[i].small;
         \\    p.* += 3;
-        \\    return p.*;
+        \\    return p.* + v.items.len;
         \\}
-        \\export fn start() u32 {
+        \\export fn start() usize {
         \\    var data = [_]u64{ 10, 39 };
         \\    const raw = Raw{ .items = &data };
         \\    return run(&raw,
@@ -281,9 +599,201 @@ test "indexed union slice field uses the descriptor length and the whole union s
         \\pub const View = struct { items: []Group.Slot };
         },
     };
-    try tests.checkFiles(&s, &files, "start", 42);
+    try tests.checkFiles(&s, &files, "start", 44);
     files[0].bytes = source ++ "2); }";
     try tests.checkFiles(&s, &files, "start", error.OutOfBounds);
+}
+
+test "zipped pointer captures update the selected extern union array range" {
+    const source =
+        \\const Cell = extern union { word: u32, bytes: [12]u8 };
+        \\fn fill(end: usize) u8 {
+        \\    var cells: [4]Cell = undefined;
+        \\    const view = (&cells)[1..end];
+        \\    const values = [_]u32{ 23, 19 };
+        \\    for (view, values) |*cell, value| cell.word = value;
+        \\    return @intCast(cells[1].word + cells[2].word);
+        \\}
+        \\export fn start() u8 { return fill(
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, source ++ "3); }", "start", 42);
+    try tests.checkSource(&s, source ++ "5); }", "start", error.OutOfBounds);
+    try tests.checkSource(&s, source ++ "0); }", "start", error.OutOfBounds);
+}
+
+test "nested enum store checks the union slot once and keeps its active tag" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Raw = struct { items: []u64 };
+        \\const View = struct { items: []Slot };
+        \\const Index = enum(u32) { done = 42, _ };
+        \\const Node = struct { code: u32, tail: Index };
+        \\const Slot = union { wide: u64, entry: Entry };
+        \\const Entry = struct { node: Node };
+        \\var calls: u32 = 0;
+        \\fn idx(i: usize) usize { calls += 1; return i; }
+        \\fn run(raw: *const anyopaque, i: usize) void {
+        \\    const v: *const View = @ptrCast(@alignCast(raw));
+        \\    v.items[idx(i)].entry.node.tail = .done;
+        \\}
+        \\export fn start() u32 {
+        \\    var data = [_]u64{ 10, 1, 39,
+    ;
+    const call = " }; const raw = Raw{ .items = data[0..2] }; run(&raw, ";
+    const tail =
+        \\    );
+        \\    if (calls != 1 or data[0] != 10 or data[3] != 1) return 0;
+        \\    return if (data[2] == 0x2a00000027) 42 else 0;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "1" ++ call ++ "1" ++ tail, "start", 42);
+    try tests.checkSource(&s, source ++ "1" ++ call ++ "2" ++ tail, "start", error.OutOfBounds);
+    try tests.checkSource(&s, source ++ "0" ++ call ++ "1" ++ tail, "start", error.ReachedUnreachable);
+}
+
+test "direct and saved union elements accept a record containing a computed tagged result" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const api =
+        \\const Shape = union(enum) { off, on: u32 };
+        \\pub const Operation = struct {
+        \\    pub const Result = result: {
+        \\        const info = @typeInfo(Shape).@"union";
+        \\        break :result @Union(.auto, info.tag_type.?, info.field_names, info.field_types, &@splat(.{}));
+        \\    };
+        \\    pub const Slot = union {
+        \\        wide: u64, entry: Entry,
+        \\        pub const Entry = struct { result: Result };
+        \\    };
+        \\};
+        \\pub fn compute() error{Canceled}!Operation.Result { return .{ .on = 42 }; }
+        \\pub const View = struct { items: []
+    ;
+    const head =
+        \\const api = @import("api.zig");
+        \\const Raw = struct { items: []u64 };
+        \\fn run(raw: *const anyopaque, i: usize) void {
+        \\    const v: *const api.View = @ptrCast(@alignCast(raw));
+        \\    const result = api.compute() catch unreachable;
+    ;
+    const tail =
+        \\ = .{ .entry = .{ .result = result } };
+        \\}
+        \\export fn start() u32 {
+        \\    var data = [_]u64{ 10, 0, 17, 0 };
+        \\    const raw = Raw{ .items = data[0..2] };
+        \\    run(&raw, 1);
+        \\    if (data[0] != 10 or data[2] != 0x10000002a or data[3] != 1) return 0;
+        \\    return 42;
+        \\}
+    ;
+    inline for (.{ "const slot = &v.items[i]; slot.*", "v.items[i]" }) |dest| {
+        var files = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = head ++ dest ++ tail },
+            .{ .path = "api.zig", .bytes = api ++ "Operation.Slot };" },
+        };
+        try tests.checkFiles(&s, &files, "start", 42);
+        files[1].bytes = api ++ "const Operation.Slot };";
+        try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    }
+}
+
+test "an optional sibling result keeps the computed union after reusing its slot" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Shape = union(enum) { off, on: u32 };
+        \\const Operation = struct {
+        \\    pub const Result = result: {
+        \\        const info = @typeInfo(Shape).@"union";
+        \\        break :result @Union(.auto, info.tag_type.?, info.field_names, info.field_types, &@splat(.{}));
+        \\    };
+        \\    pub const Slot = union {
+        \\        wide: Wide, entry: Entry,
+        \\        pub const Wide = struct { n: u64 };
+        \\        pub const Entry = struct { result: Result };
+        \\    };
+        \\};
+        \\const View = struct {
+        \\    items: []Operation.Slot,
+        \\    const Item = struct { index: u32, result: Operation.Result };
+        \\    fn take(v: *View) ?Item {
+        \\        const entry = v.items[0].entry;
+        \\        v.items[0] = .{ .wide = .{ .n = 7 } };
+        \\        return .{ .index = 2, .result = entry.result };
+        \\    }
+        \\};
+        \\export fn start() u32 {
+        \\    var slots: [1]Operation.Slot = undefined;
+        \\    slots[0] = .{ .entry = .{ .result = .{
+    ;
+    const tail =
+        \\    } } };
+        \\    var v = View{ .items = &slots };
+        \\    const item = v.take().?;
+        \\    const result = item.result;
+        \\    return item.index + result.on;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ ".on = 40" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ ".off = {}" ++ tail, "start", error.ReachedUnreachable);
+    try tests.checkSource(&s, head ++ ".on = 17" ++ tail, "start", 19);
+}
+
+test "a saved union element copies a result-location local on break and exhaustion" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "api.zig", .bytes =
+        \\const Input = union(enum) {
+        \\    number: A, pair: B,
+        \\    const A = struct { pub const Output = u32; };
+        \\    const B = struct { const E = error{Closed, Full}; pub const Output = struct { ?E, usize }; };
+        \\};
+        \\pub const Op = struct {
+        \\    pub const Out = map: {
+        \\        const info = @typeInfo(Input).@"union";
+        \\        var types: [info.field_names.len]type = undefined;
+        \\        for (info.field_types, &types) |F, *ty| ty.* = F.Output;
+        \\        break :map @Union(.auto, info.tag_type.?, info.field_names, &types, &@splat(.{}));
+        \\    };
+        \\    pub const Slot = union { wide: u64, entry: Entry, pub const Entry = struct { result: Out }; };
+        \\};
+        \\pub const View = struct { items: []Op.Slot };
+        },
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const Raw = struct { items: []u64 };
+        \\fn fill(raw: *const anyopaque, n: usize, stop: usize) void {
+        \\    const v: *const api.View = @ptrCast(@alignCast(raw));
+        \\    const slot = &v.items[1];
+        \\    const result: api.Op.Out = .{ .pair = for (0..n) |i| {
+        \\        if (i == stop) break .{ error.Full, i };
+        \\    } else .{ null, n } };
+        \\    slot.* = .{ .entry = .{ .result = result } };
+        \\}
+        \\fn read(raw: *const anyopaque) usize {
+        \\    const v: *const api.View = @ptrCast(@alignCast(raw));
+        \\    const r = v.items[1].entry.result;
+        \\    if (r.pair.@"0" == null) return r.pair.@"1";
+        \\    if (r.pair.@"0".? != error.Full) return 0;
+        \\    return r.pair.@"1" + 40;
+        \\}
+        \\export fn start() usize {
+        \\    var data = [_]u64{ 10, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        \\    const raw = Raw{ .items = data[0..2] };
+        \\    fill(&raw, 3, 2);
+        \\    if (read(&raw) != 42) return 1;
+        \\    fill(&raw, 1, 2);
+        \\    if (read(&raw) != 1 or data[0] != 10) return 2;
+        \\    return 42;
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
 }
 
 test "saved union element pointers retain bounds and access across edits" {
@@ -319,20 +829,68 @@ test "saved union element pointers retain bounds and access across edits" {
     try tests.checkFiles(&s, &files, "start", 42);
     files[0].bytes = edit ++ "2); }";
     try tests.checkFiles(&s, &files, "start", error.OutOfBounds);
+    const capture = source ++ "const items = v.items; for (items[1..2]) |*cell| cell.wide = 42;" ++ tail ++ "1); }";
+    files[0].bytes = capture;
+    try tests.checkFiles(&s, &files, "start", 42);
     files[1].bytes = api ++ "const Group.Slot };";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
     files[0].bytes = source ++ tail ++ "1); }";
     try tests.checkFiles(&s, &files, "start", 39);
     files[0].bytes = edit ++ "1); }";
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
-test "a saved union element cannot return a borrow of local storage" {
+test "replacing an incoming union copies nested data but cannot publish a local slice" {
     var s = Session.init(gpa);
     defer s.deinit();
     const head =
-        \\const U = union(enum) { small: u32, wide: u64 };
-        \\fn pick(i: usize)
+        \\const Input = struct { n: u8, data: []const u8 };
+        \\const Out = struct {
+        \\    copy: Input,
+        \\    text: []const u8,
+        \\    fn init(p: *const Input) Out {
+        \\        return .{ .copy = p.*, .text = text };
+        \\    }
+        \\};
+        \\const U = union(enum) { first: *const Input, done: Out, num: usize };
+        \\fn advance(u: *U) void {
+        \\    switch (u.*) {
+        \\        .first => |p|
     ;
+    const tail =
+        \\        .done => |*o| {
+        \\            const n = o.copy.n + o.copy.data[0] + o.text[0];
+        \\            u.* = .{ .num = n };
+        \\        },
+        \\        .num => unreachable,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var input = Input{ .n = 3, .data = "!" };
+        \\    var u = U{ .first = &input };
+        \\    advance(&u);
+        \\    input.n = 99;
+        \\    advance(&u);
+        \\    return @intCast(u.num);
+        \\}
+    ;
+    const good = head ++ " u.* = .{ .done = .init(p) }," ++ tail;
+    const bad = head ++
+        \\{
+        \\    var tmp = [_]u8{ p.n, 2 };
+        \\    const local = Input{ .n = p.n, .data = tmp[0..] };
+        \\    u.* = .{ .done = .init(&local) };
+        \\},
+    ++ tail;
+    const first = "const text = \"A\";";
+    try tests.checkSource(&s, first ++ good, "start", 101);
+    try testing.expectError(error.UnsupportedBody, s.begin(first ++ bad, "start"));
+    try tests.checkSource(&s, "const text = \"J\";" ++ good, "start", 110);
+}
+
+test "a saved union element cannot return a borrow of local storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
     const body =
         \\    var items: [2]U = undefined;
         \\    items[i] = U{ .small = 39 };
@@ -340,8 +898,11 @@ test "a saved union element cannot return a borrow of local storage" {
         \\    const p = &slot.small;
         \\    p.* += 3;
     ;
-    try tests.checkSource(&s, head ++ " u32 {" ++ body ++ "return p.*; } export fn start() u32 { return pick(1); }", "start", 42);
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ " *u32 {" ++ body ++ "return p; } export fn start() u32 { return pick(1).*; }", "start"));
+    inline for (.{ "union(enum)", "union" }) |kind| {
+        const head = "const U = " ++ kind ++ " { small: u32, wide: u64 }; fn pick(i: usize)";
+        try tests.checkSource(&s, head ++ " u32 {" ++ body ++ "return p.*; } export fn start() u32 { return pick(1); }", "start", 42);
+        try testing.expectError(error.UnsupportedBody, s.begin(head ++ " *u32 {" ++ body ++ "return p; } export fn start() u32 { return pick(1).*; }", "start"));
+    }
 }
 
 test "nested union slice field follows enclosing payload declarations across edits" {
@@ -435,6 +996,424 @@ test "inferred arrays of record slices keep separate lengths and access" {
     , "main"));
 }
 
+test "a borrowed field's union alias follows its declaring file across edits" {
+    const api =
+        \\pub const Box = struct { pub const U = union(enum) { a: u8, b: u8 }; };
+        \\const U = union(enum) { a: u8, b: u8 };
+        \\pub const Item = extern struct { ptr: *const Alias };
+        \\const Alias =
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const U = api.Box.U;
+        \\const Ops = struct { f: *const fn ([]api.Item) u8 = sum };
+        \\fn get(p: *const U) u8 { return p.a; }
+        \\fn sum(rs: []api.Item) u8 {
+        \\    var result: u8 = 0;
+        \\    for (rs) |*r| result += get(r.ptr);
+        \\    return result;
+        \\}
+        \\export fn main() u8 { const ops = Ops{}; _ = ops; return 0; }
+        },
+        .{ .path = "api.zig", .bytes = api ++ " Box.U;" },
+    };
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "main", 0);
+    files[1].bytes = api ++ " U;";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "main"));
+}
+
+test "paired loop captures forward a union pointer field and a writable union element" {
+    const head =
+        \\const U = union(enum) { a: u8, b: u8 };
+        \\const R = extern struct { ptr: *const U };
+        \\const Out = extern union { n: u8, long: u32 };
+        \\const Other = extern union { n: u8, long: u32 };
+        \\fn get(p:
+    ;
+    const tail =
+        \\) void { o.n = p.a + 1; }
+        \\fn sum(rs: []R) u8 {
+        \\    var buf: [2]Out = undefined;
+        \\    var result: u8 = 0;
+        \\    for (rs, buf[0..rs.len]) |*r, *out| {
+        \\        get(r.ptr, out);
+        \\        result = result * 2 + out.n;
+        \\    }
+        \\    return result;
+        \\}
+        \\export fn main() u8 {
+        \\    var a: U = .{ .a = 3 };
+        \\    var b: U = .{ .a = 11 };
+        \\    var rs = [2]R{ .{ .ptr = &a }, .{ .ptr = &b } };
+        \\    return sum(&rs);
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ " *const U, o: *Out" ++ tail, "main", 20);
+    inline for (.{ " *U, o: *Out", " *align(16) const U, o: *Out", " *const U, o: *align(16) Out", " *const U, o: *Other" }) |params| {
+        try testing.expectError(error.TypeMismatch, s.begin(head ++ params ++ tail, "main"));
+    }
+}
+
+test "casting address words cannot manufacture a slice of borrowed union pointers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const U = union(enum) { a: u8, b: u8 };
+        \\const R = extern struct { ptr: *const U };
+        \\fn read(rs: []R) usize { return rs.len; }
+        \\export fn main() usize {
+        \\    var a: U = .{ .a = 3 };
+        \\    var rs = [_]usize{ @intFromPtr(&a) };
+        \\    return read(@ptrCast(&rs));
+        \\}
+    , "main"));
+}
+
+test "array element initialization writes an empty slice default and rechecks its initializer on replay" {
+    const root =
+        \\const Item = @import("item.zig");
+        \\export fn start() u8 {
+        \\    var items: [2]Item = undefined;
+        \\    for (0..2) |i| items[i] = .{ .n = 7 };
+        \\    items[1] = .{ .n = 8, .bytes = "#" };
+        \\    if (@intFromPtr(items[0].bytes.ptr) == 0) return 0;
+        \\    return items[0].n + @as(u8, @intCast(items[0].bytes.len)) + items[1].bytes[0];
+        \\}
+    ;
+    const head = "n: u8, bytes: []const u8 = ";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "item.zig", .bytes = head ++ "&.{}," },
+    };
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = head ++ "&.{9},";
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    files[1].bytes = head ++ "&.{},";
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
+test "borrowed slice projections read the live descriptor even with a default" {
+    const head =
+        \\const U = union(enum) { a: u8, b: u8 };
+        \\const R = struct { a: *const U, extra: []const u8 = &.{} };
+        \\fn sum(rs: []R) u8 {
+        \\    var result: u8 = 0;
+        \\    for (rs) |*r| {
+    ;
+    const tail =
+        \\        const p: [*]u8 = @constCast(r.extra.ptr);
+        \\        result = result * 2 + p[r.extra.len - 1];
+        \\    }
+        \\    return result;
+        \\}
+        \\export fn main() u8 {
+        \\    var a: U = .{ .a = 3 };
+        \\    var rs = [2]R{
+        \\        .{ .a = &a, .extra = "a\x0b" },
+        \\        .{ .a = &a, .extra = "\x13" },
+        \\    };
+        \\    return sum(&rs);
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ tail, "main", 41);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "var buf = [_]u8{result}; r.extra.ptr = &buf;" ++ tail, "main"));
+}
+
+test "borrowed loop captures forward pointer fields but not the caller's slots" {
+    const head =
+        \\const R = struct { a: ?*const u8, n: u8 };
+        \\fn get(x: ?*const u8) u8 { return x.?.*; }
+        \\fn save(r: *R, x: *const u8) void { r.a = x; }
+        \\fn sum(rs: []R) u8 {
+        \\    var result: u8 = 0;
+        \\    for (rs) |*r| {
+    ;
+    const tail =
+        \\        result = result * 2 + get(r.a) + r.n;
+        \\    }
+        \\    return result;
+        \\}
+        \\export fn main() u8 {
+        \\    const a: u8 = 3;
+        \\    const b: u8 = 7;
+        \\    var rs = [_]R{ .{ .a = &a, .n = 1 }, .{ .a = &b, .n = 2 } };
+        \\    return sum(&rs);
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ tail, "main", 17);
+    const local = head ++ "const tmp: u8 = r.n; ";
+    try testing.expectError(error.TypeMismatch, s.begin(local ++ "r.a = &tmp;" ++ tail, "main"));
+    try testing.expectError(error.UnsupportedBody, s.begin(local ++ "r.* = .{ .a = &tmp, .n = 1 };" ++ tail, "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(local ++ "save(r, &tmp);" ++ tail, "main"));
+}
+
+test "borrowed loop captures update scalar fields without exposing descriptor slots" {
+    const head =
+        \\const Item = struct { link: ?*const u8, count: usize, bytes: []const u8 };
+        \\fn update(items: []
+    ;
+    const loop =
+        \\Item, sizes: []const u32) void {
+        \\    for (items, sizes) |*item, size| {
+    ;
+    const tail =
+        \\    }
+        \\}
+        \\export fn start() usize {
+        \\    const n: u8 = 7;
+        \\    var items = [_]Item{
+        \\        .{ .link = &n, .count = 1, .bytes = "a" },
+        \\        .{ .link = &n, .count = 2, .bytes = "bc" },
+        \\    };
+        \\    var sizes = [_]u32{ 13, 29 };
+        \\    update(&items, &sizes);
+        \\    return items[0].count * 3 + items[1].count;
+        \\}
+    ;
+    const store = "item.count = size;";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ loop ++ store ++ tail, "start", 68);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ loop ++ store ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ loop ++ "_ = size; item.bytes = \"x\";" ++ tail, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ loop ++ "var tmp = [_]u32{size}; item.count = @intFromPtr(tmp[0..].ptr);" ++ tail, "start"));
+}
+
+test "record replacement can keep a caller view beside a stack pointer" {
+    const out =
+        \\const Out = struct { data: []u8, control: []u8 };
+    ;
+    const head = out ++
+        \\const Header = extern struct { scratch: ?*anyopaque, control: ?*anyopaque, len: usize };
+        \\fn replace(out: *Out, bytes: []u8, use: bool) void {
+        \\    var tmp = [_]u8{ 3, 4 };
+        \\    var h = Header{ .scratch = tmp[0..].ptr, .control = out.control.ptr, .len = 2 };
+        \\    if (!use) h.control = null;
+        \\    inspect(&h);
+        \\    out.* = .{ .data = bytes[1..], .control = if (h.
+    ;
+    const caller =
+        \\export fn start() u8 {
+        \\    var a = [_]u8{ 6, 7, 8, 9 };
+        \\    var b = [_]u8{ 10, 11, 12, 13, 14 };
+        \\    var out = Out{ .data = &a, .control = &b };
+        \\    replace(&out, &a, false);
+        \\    if (out.data.len != 3 or out.data[0] != 7 or out.control.len != 5 or out.control[4] != 14) return 0;
+        \\    replace(&out, &a, true);
+        \\    if (out.control.len != 2) return 0;
+        \\    return out.control[1];
+        \\}
+    ;
+    const tail =
+        \\) |ptr| @as([*]u8, @ptrCast(ptr))[0..h.len] else out.control };
+        \\}
+    ++ caller ++
+        \\fn inspect(h: *Header) void {
+    ;
+    const read = "_ = h; }";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "control" ++ tail ++ read, "start", 11);
+    const shuffle = "const bytes: [*]u8 = @ptrCast(h); @memcpy(bytes[8..16], bytes[0..8]); }";
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "control" ++ tail ++ shuffle, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "control" ++ tail ++ "h.* = .{ .scratch = null, .control = h.scratch, .len = 2 }; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "scratch" ++ tail ++ read, "start"));
+
+    const slices = out ++ caller ++
+        \\fn replace(out: *Out, bytes: []u8, use: bool) void {
+        \\    var tmp = [_]u8{ 3, 4 };
+        \\    const pair = Out{ .data = &tmp, .control = out.control };
+        \\    out.* = .{ .data = bytes[1..], .control = if (use) pair.
+    ;
+    const fallback = "[0..2] else out.control }; }";
+    try tests.checkSource(&s, slices ++ "control" ++ fallback, "start", 11);
+    try testing.expectError(error.UnsupportedBody, s.begin(slices ++ "data" ++ fallback, "start"));
+}
+
+test "error propagation preserves an independent caller pointer in a mixed record" {
+    const head =
+        \\const Out = struct { bytes: []u8 };
+        \\const Header = extern struct { scratch: ?*anyopaque, data: ?*anyopaque };
+        \\fn check(fail: bool) error{Stop}!void {
+        \\    if (fail) return error.Stop;
+        \\}
+        \\fn replace(out: *Out, fail: bool) error{Stop}!void {
+        \\    var tmp = [_]u8{ 3, 4 };
+        \\    var h = Header{ .scratch = tmp[0..].ptr, .data = out.bytes.ptr };
+        \\    try check(fail);
+        \\    inspect(&h);
+        \\    out.* = .{ .bytes = if (h.
+    ;
+    const tail =
+        \\) |p| @as([*]u8, @ptrCast(p))[0..2] else out.bytes };
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [_]u8{ 6, 17, 8 };
+        \\    var out = Out{ .bytes = &a };
+        \\    replace(&out, true) catch {};
+        \\    if (out.bytes.len != 3) return 1;
+        \\    replace(&out, false) catch return 2;
+        \\    if (out.bytes.len != 2) return 3;
+        \\    return out.bytes[1];
+        \\}
+        \\fn inspect(h: *Header) void {
+    ;
+    const read = "_ = h; }";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "data" ++ tail ++ read, "start", 17);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "scratch" ++ tail ++ read, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "data" ++ tail ++ "h.data = h.scratch; }", "start"));
+    const pos = comptime std.mem.find(u8, tail, "[*]u8").? + 3;
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "data" ++ tail[0..pos] ++ "align(8) " ++ tail[pos..] ++ read, "start"));
+}
+
+test "a local record sequence requires a non-retaining consumer on every loop iteration" {
+    const head =
+        \\const Sink = struct { saved: []u8 };
+        \\const Header = struct { context: *anyopaque, bytes: []u8 };
+        \\export fn start() u8 {
+        \\    var original = [_]u8{ 3, 5 };
+        \\    var sink = Sink{ .saved = &original };
+        \\    return run(&sink);
+        \\}
+        \\fn run(sink: *Sink) u8 {
+        \\    var bytes = [_]u8{ 13, 27 };
+        \\    var headers = [_]Header{.{ .context = sink, .bytes = &bytes }};
+        \\    var i: usize = 0;
+        \\    while (i < 2) : (i += 1) consume(headers[0..].ptr, i);
+        \\    return bytes[0] + bytes[1];
+        \\}
+        \\fn consume(h: [*]Header, i: usize) void { leaf(h, i); }
+        \\fn leaf(h: [*]Header, i: usize) void {
+    ;
+    const read = head ++ "h[0].bytes[i] += 1; }";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, read, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++
+        \\    const out: *Sink = @ptrCast(@alignCast(h[0].context));
+        \\    if (i == 1) out.saved = h[0].bytes;
+        \\}
+    , "start"));
+    try testing.expectEqual(12, s.diagnostic.?.location.line);
+    try testing.expectError(error.UnsupportedExpression, s.begin(head ++ "const out: *Sink = @ptrCast(h[0].context); out.saved[i] = 5; }", "start"));
+    try tests.checkSource(&s, read, "start", 42);
+}
+
+test "whole record loop stores keep stack borrows inside their array" {
+    const source =
+        \\const Slot = struct { value: ?*const u8, id: u8 };
+        \\fn run(n: usize) u8 {
+        \\    var data = [_]u8{ 5, 9 };
+        \\    var slots = [_]Slot{ .{ .value = null, .id = 0 }, .{ .value = null, .id = 0 } };
+        \\    for (data[0..n], slots[0..n]) |*p, *slot| {
+        \\        slot.* = .{ .value = p, .id = p.* + 2 };
+        \\    }
+        \\    data[0] = 11;
+        \\    var total: u8 = 0;
+        \\    for (slots[0..n]) |*slot| total = total * 2 + slot.value.?.* + slot.id;
+        \\    return total;
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, source ++ "export fn main() u8 { return run(2); }", "main", 56);
+    try tests.checkSource(&s, source ++ "export fn main() u8 { return run(1); }", "main", 18);
+    try tests.checkSource(&s, source ++ "export fn main() u8 { return run(0); }", "main", 0);
+    const unsafe =
+        \\const Slot = struct { value: ?*const u8, id: u8 };
+        \\fn leak(out: []Slot, choose_local: bool) void {
+        \\    var local = [_]Slot{.{ .value = null, .id = 0 }};
+        \\    var data: u8 = 5;
+        \\    const slots: []Slot = if (choose_local) local[0..] else out;
+        \\    for (slots) |*slot| slot.* = .{ .value = &data, .id = data };
+        \\}
+        \\export fn main() u8 {
+        \\    var out = [_]Slot{.{ .value = null, .id = 0 }};
+        \\    leak(&out, true);
+        \\    return out[0].id;
+        \\}
+    ;
+    try testing.expectError(error.UnsupportedBody, s.begin(unsafe, "main"));
+}
+
+test "indexed record initializers keep borrowed union addresses in the local array" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "inner.zig", .bytes = "pub const Inner = union(enum) { small: u8, big: u32 };" },
+        .{ .path = "root.zig", .bytes =
+        \\const Inner = @import("inner.zig").Inner;
+        \\const Message = struct { address: *const Inner, n: usize };
+        \\fn read(n: usize) usize {
+        \\    var rows: [2]Inner = undefined;
+        \\    rows[0] = .{ .small = 11 };
+        \\    rows[1] = .{ .small = 7 };
+        \\    var messages: [2]Message = undefined;
+        \\    var i: usize = 0;
+        \\    for (rows[0..n]) |*item| {
+        \\        messages[i] = .{ .address = item, .n = i + 5 };
+        \\        i += 1;
+        \\    }
+        \\    return messages[1].n;
+        \\}
+        \\export fn start() usize { return read(2); }
+        },
+    }, "start", 6);
+}
+
+test "indexed record initializers keep many pointer borrows through element copies" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "const Message = struct { data: [*]const u8, n: usize };";
+    const body =
+        \\    var bytes = [_]u8{11, 7};
+        \\    const data = bytes[0..n];
+        \\    var messages: [2]Message = undefined;
+        \\    var i: usize = 0;
+        \\    while (i < n) : (i += 1) {
+        \\        messages[i] = .{ .data = data.ptr, .n = i + 1 };
+        \\    }
+        \\    const copy = messages[index];
+    ;
+    const read = head ++ "fn read(n: usize, index: usize) usize {" ++ body ++
+        \\    messages[index].n = 99;
+        \\    bytes[1] = 13;
+        \\    return copy.n + copy.data[1];
+        \\}
+    ;
+    try tests.checkSource(&s, read ++ "export fn start() usize { return read(2, 1); }", "start", 15);
+    try tests.checkSource(&s, read ++ "export fn start() usize { return read(2, 0); }", "start", 14);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "fn leak(n: usize, index: usize) [*]const u8 {" ++ body ++
+        \\    return copy.data;
+        \\}
+        \\export fn start() u8 { return leak(2, 0)[0]; }
+    , "start"));
+
+    const put = head ++
+        \\const Ops = struct { put: *const fn ([]Message, usize, []const u8) void = put };
+        \\export fn start() u8 { const ops = Ops{}; _ = ops; return 0; }
+        \\fn put(out: []Message, i: usize, bytes: []const u8) void {
+    ;
+    const store = "out[i] = .{ .data = view.ptr, .n = view.len }; }";
+    try s.begin(put ++ "const view = bytes;" ++ store, "start");
+    try testing.expect(s.state.building.units.get("root.zig:put").?.retention.stores_descriptor);
+    s.cancel();
+    try testing.expectError(error.UnsupportedBody, s.begin(put ++ "var tmp = [_]u8{ 5, 9 }; const view = tmp[0..bytes.len];" ++ store, "start"));
+}
+
 test "whole record element stores publish incoming slices but reject stack views" {
     const head =
         \\const Entry = struct { name: []const u8, inode: u64 };
@@ -465,7 +1444,12 @@ test "whole record element stores publish incoming slices but reject stack views
     const local = "var tmp = [_]u8{ bytes[0], bytes[1], bytes[2] }; const view: []const u8 = tmp[1..]; ";
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ local ++ "out[i] = .{ .name = view, .inode = 73 }; }", "start"));
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ local ++ relay, "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "out[i].name = bytes; }", "start"));
+    const field = "out[i].name = bytes; }";
+    try s.begin(head ++ field, "start");
+    try testing.expect(s.state.building.units.get("root.zig:put").?.retention.stores_descriptor);
+    s.cancel();
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ local ++ "out[i].name = view; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ local ++ "save(out, i, view); } fn save(out: []Entry, i: usize, bytes: []const u8) void {" ++ field, "start"));
 }
 
 test "guarded slice break leaves the loop and skips the labeled fallback" {
@@ -557,6 +1541,79 @@ test "local extern array preserves many pointer fields and ABI stride" {
         \\    return 0;
         \\}
     , "start"));
+}
+
+test "extern headers keep named many pointers one word wide and preserve their borrow" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const header =
+        \\const Address = extern struct { family: u16 };
+        \\const Entry = extern struct { base: [*]const u8, len: usize };
+        \\const Header = extern struct {
+        \\    name: ?*Address, namelen: u32, iov: [*]Entry, iovlen: usize,
+        \\    control: ?*anyopaque, controllen: usize, flags: u32,
+        \\};
+    ;
+    const body =
+        \\, control: []u8) u8 {
+        \\    var msg: Header = .{
+        \\        .name = null, .namelen = 0, .iov = dest.ptr, .iovlen = dest.len,
+        \\        .control = control.ptr, .controllen = @intCast(control.len), .flags = 2,
+        \\    };
+        \\    if (@intFromPtr(&msg.flags) - @intFromPtr(&msg) != 48) return 2;
+        \\    msg.flags += 1;
+        \\    if (msg.iovlen != 2 or msg.controllen != 5) return 1;
+        \\    return @intCast(msg.iov[1].len + msg.flags);
+        \\}
+        \\export fn start() u8 {
+        \\    var v: [2]Entry = undefined;
+        \\    v[1].len = 39;
+        \\    var buf: [5]u8 = undefined;
+        \\    return read(&v, &buf);
+        \\}
+    ;
+    try tests.checkSource(&s, header ++ "fn read(dest: []Entry" ++ body, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(header ++ "fn read(dest: []const Entry" ++ body, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(header ++
+        \\fn leak() Header {
+        \\    var v: [2]Entry = undefined;
+        \\    return .{ .name = null, .namelen = 0, .iov = &v, .iovlen = 2, .control = null, .controllen = 0, .flags = 1 };
+        \\}
+        \\export fn start() u8 { const h = leak(); return @intCast(h.flags); }
+    , "start"));
+}
+
+test "extern header borrows a union field and a single record as a one-element array" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const os = @import("os.zig");
+        \\const Storage = extern union { any: os.Address, bytes: [16]u8 };
+        \\export fn start() u8 {
+        \\    var storage: Storage = undefined;
+        \\    var entry: os.Entry = .{ .size = 16 };
+        \\    const msg: os.Header = .{ .name = &storage.any, .iov =
+    ;
+    const tail =
+        \\    };
+        \\    const addr = msg.name.?;
+        \\    addr.family = 26;
+        \\    return @intCast(storage.any.family + msg.iov[0].size);
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ " (&entry)[0..1]" ++ tail },
+        .{ .path = "os.zig", .bytes =
+        \\pub const Address = extern struct { family: u16 };
+        \\pub const Entry = extern struct { size: usize };
+        \\pub const Header = extern struct { name: ?*Address, iov: [*]Entry };
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = head ++ " (&entry)[0..2]" ++ tail;
+    try testing.expectError(error.IndexOutOfBounds, s.beginFiles(&files, "start"));
+    files[0].bytes = head ++ " entry[0..1]" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
 test "empty ranges on undefined many pointers need no address" {
@@ -1384,6 +2441,28 @@ test "nested slice arrays load each descriptor at runtime and comptime" {
     , "main"));
 }
 
+test "constant integer rows preserve both sides of an edited boundary" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "const table: [2][3]u64 = .{ .{ 0xfedcba9876543210, 2, ";
+    const suffix =
+        \\, 13, 31 } };
+        \\fn get(i: usize) [3]u64 { return table[i]; }
+        \\export fn start() u8 {
+        \\    const a = get(0);
+        \\    const b = get(1);
+        \\    if (a[0] != 0xfedcba9876543210 or a[1] != 2 or a[2] != 0x8000000000000001) return 1;
+        \\    if (b[0] != 0x1234567890abcdef or b[1] != 13 or b[2] != 31) return 2;
+        \\    return 0;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "0x8000000000000001 }, [3]u64{ 0x1234567890abcdef" ++ suffix, "start", 0);
+    try tests.checkSource(&s, prefix ++ "0x8000000000000002 }, [3]u64{ 0x1234567890abcdef" ++ suffix, "start", 1);
+    try tests.checkSource(&s, prefix ++ "0x8000000000000001 }, [3]u64{ 0x1234567890abcdee" ++ suffix, "start", 2);
+    try testing.expectError(error.ArrayLengthMismatch, s.begin(prefix ++ "}, .{ 1" ++ suffix, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "3 }, [3]i64{ 1" ++ suffix, "start"));
+}
+
 test "nested slice arrays in constant storage relocate strings after edits" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -1485,6 +2564,44 @@ test "record swaps through overlapping views preserve equal-key order" {
         \\    return 0;
         \\}
     , "main", 0);
+}
+
+test "a for pointer capture can clear lengths without replacing the borrowed slices" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn clear(rows: [][]const u8) usize {
+        \\    for (rows) |*row| row.len = 0;
+        \\    return rows[0].len + rows[1].len;
+        \\}
+        \\export fn start() usize {
+        \\    var rows = [_][]const u8{ "xy", "hello", "abc", "q" };
+        \\    const saved = rows[1];
+        \\    const sum = clear(rows[1..3]);
+        \\    return sum + rows[0].len * 10 + rows[3].len + saved.len;
+        \\}
+    , "start", 26);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn clear(rows: []const []const u8) void {
+        \\    for (rows) |*row| row.len = 0;
+        \\}
+        \\export fn start() usize {
+        \\    const rows = [_][]const u8{ "xy", "hello" };
+        \\    clear(&rows);
+        \\    return rows[0].len;
+        \\}
+    , "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn publish(rows: [][]const u8) void {
+        \\    var local = [_]u8{ 1, 2, 3 };
+        \\    for (rows) |*row| row.* = &local;
+        \\}
+        \\export fn start() usize {
+        \\    var rows = [_][]const u8{ "xy", "hello" };
+        \\    publish(&rows);
+        \\    return rows[0].len;
+        \\}
+    , "start"));
 }
 
 test "dynamic slice selection and swaps preserve the captured descriptor" {
@@ -1615,6 +2732,46 @@ test "aligned byte views cover one descriptor and modify its original slot" {
     , .{ .exited = 116 });
 }
 
+test "scoped defer stores the saved descriptor at the exit index on success and error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(fail: bool) error{Full}!void {
+        \\    if (fail) return error.Full;
+        \\}
+        \\fn edit(rows: [][]const u8, fail: bool) error{Full}!void {
+        \\    var i: usize = 0;
+        \\    {
+        \\        const saved = rows[i];
+        \\        defer rows[i] = saved;
+        \\        defer rows[3] = rows[0];
+        \\        rows[i] = saved[1..];
+        \\        i += 1;
+        \\        try check(fail);
+        \\        i += 1;
+        \\    }
+        \\    if (rows[2].len != 3) unreachable;
+        \\}
+        \\fn probe(fail: bool) u8 {
+        \\    var rows = [_][]const u8{ "abc", "x", "yz", "q" };
+        \\    const failed = if (edit(&rows, fail)) |_| false else |_| true;
+        \\    if (failed != fail or rows[3].len != 2 or rows[3][0] != 'b') return 0;
+        \\    if (rows[0].len != 2 or rows[0][0] != 'b') return 0;
+        \\    if (fail) return if (rows[1].len == 3 and rows[1][0] == 'a' and rows[2][0] == 'y') 20 else 0;
+        \\    if (rows[2][0] != 'a' or rows[1][0] != 'x') return 0;
+        \\    return 22;
+        \\}
+        \\export fn start() u8 { return probe(false) + probe(true); }
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn leak(rows: [][]const u8) void {
+        \\    var tmp = [_]u8{1};
+        \\    { defer rows[0] = &tmp; }
+        \\}
+        \\export fn start() usize { var rows = [_][]const u8{"q"}; leak(&rows); return rows[0].len; }
+    , "start"));
+}
+
 test "descriptor pointers cannot widen access or publish foreign storage" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -1686,6 +2843,75 @@ test "a conditional descriptor can return to its own table only" {
         \\    return dst[0].len;
         \\}
     , "main"));
+}
+
+test "a direct leaf can gather caller slices only into private scratch" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const R = struct { saved: []u8, address: usize, ptr: [*]const u8 };
+        \\fn gather(r: *R, out: [][]u8, parts: []const []u8) void {
+        \\    for (parts, 0..) |buf, i| out[i] = buf;
+        \\    out[parts.len] = r.saved[1..];
+    ;
+    const caller =
+        \\fn run(r: *R) void {
+        \\    var bytes = [_]u8{9};
+        \\    var data = [_][]u8{&bytes};
+        \\    var tmp: [2][]u8 = undefined;
+        \\    gather(r, &tmp, &data);
+        \\    tmp[1][0] += tmp[0][0];
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes = [_]u8{ 7, 33 };
+        \\    var r = R{ .saved = &bytes, .address = 0, .ptr = "a" };
+        \\    run(&r);
+        \\    return bytes[1];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "}" ++ caller, "start", 42);
+    inline for (.{
+        "r.saved = parts[0]; }",
+        "r.* = .{ .saved = parts[0], .address = 0, .ptr = parts[0].ptr }; }",
+        "r.ptr = parts[0].ptr; }",
+        "r.address = @intFromPtr(parts[0].ptr); }",
+        "save(r, parts[0]); } fn save(r: *R, p: []u8) void { r.saved = p; }",
+        "var bytes = [_]u8{1}; out[0] = &bytes; }",
+    }) |edit| try testing.expectError(error.UnsupportedBody, s.begin(head ++ edit ++ caller, "start"));
+}
+
+test "scratch output obligations follow body edits, aliases and loop back edges" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const setter = "fn put(out: [][]u8, i: usize, x: []u8) void { out[i] = x; }";
+    const caller =
+        \\fn relay(out: [][]u8) void {
+        \\    var tmp: [1][]u8 = undefined;
+        \\    var bytes = [_]u8{9};
+    ;
+    const tail = "} export fn start() u8 { var a: [1][]u8 = undefined; relay(&a); return 7; }";
+    const borrowed = caller ++ "put(&tmp, 0, &bytes); put(out, 0, &bytes);" ++ tail;
+    try tests.checkSource(&s, "fn put(out: [][]u8, i: usize, x: []u8) void { _ = out; _ = i; _ = x; }" ++ borrowed, "start", 7);
+    try testing.expectError(error.UnsupportedBody, s.begin(setter ++ borrowed, "start"));
+    const copy = "const view = tmp[0..]; @memcpy(view, out); @memcpy(out, &tmp);";
+    const put = "put(&tmp, 0, &bytes);";
+    try testing.expectError(error.UnsupportedBody, s.begin(setter ++ caller ++ copy ++ put ++ tail, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(setter ++ caller ++ put ++ copy ++ tail, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(setter ++
+        \\const Ops = struct { put: *const fn ([][]u8, usize, []u8) void = put };
+        \\export fn start() u8 { const ops = Ops{}; _ = ops; return 0; }
+    , "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(setter ++
+        \\export fn start() u8 {
+        \\    var tmp: [2][]u8 = undefined;
+        \\    for (0..2) |i| {
+        \\        var bytes = [_]u8{9};
+        \\        put(&tmp, i, &bytes);
+        \\    }
+        \\    tmp[1][0] = 77;
+        \\    return tmp[0][0];
+        \\}
+    , "start"));
 }
 
 test "nested slice calls preserve independent access to slots and bytes" {
@@ -2307,6 +3533,60 @@ test "destructure preserves ignored effects, projection indices and selected exi
         \\    return select(false) * 100 + select(true);
         \\}
     , "main", 9678);
+}
+
+test "orelse destructures an optional tuple only on the live edge" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const pair =
+        \\var calls: u8 = 0;
+        \\fn pair(n: u8) ?struct { u8, u8 } {
+        \\    calls += 1;
+        \\    if (n == 0) return null;
+        \\    return .{ n, 3 };
+        \\}
+    ;
+    try tests.checkSource(&s, pair ++
+        \\fn read(n: u8) u8 {
+        \\    const a, const b = pair(n) orelse return 5;
+        \\    return a - b;
+        \\}
+        \\export fn start() u8 { return read(38) + read(0) + calls; }
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(pair ++
+        \\export fn start() u8 { const a, _, _ = pair(1) orelse return 0; return a; }
+    , "start"));
+}
+
+test "generic optional tuples preserve both slice bounds and element widths" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const split =
+        \\fn split(comptime T: type, data: []const T, at: usize) ?struct { []const T, []const T } {
+        \\    if (at >= data.len) return null;
+        \\    return .{ data[0..at], data[at + 1 ..] };
+        \\}
+    ;
+    try tests.checkSource(&s, split ++
+        \\fn read(at: usize) usize {
+        \\    const data = [_]u16{ 300, 12, 7, 501 };
+        \\    const a, const b = split(u16, &data, at) orelse return 9;
+        \\    return a[0] + b[1] + a.len * 10 + b.len;
+        \\}
+        \\fn first(bytes: []const u8) u8 { return bytes[0]; }
+        \\export fn start() usize {
+        \\    const x, const y = split(u8, "a:b", 1) orelse return 0;
+        \\    return read(1) + read(4) + first(x) + first(y);
+        \\}
+    , "start", 1017);
+    try testing.expectError(error.UnsupportedBody, s.compile(split ++
+        \\fn escape() []const u8 {
+        \\    var data = [_]u8{ 1, 2, 3 };
+        \\    const a, _ = split(u8, &data, 1) orelse return "";
+        \\    return a;
+        \\}
+        \\export fn start() usize { return escape().len; }
+    , "start"));
 }
 
 test "destructure validates arity before discards, destination types and comptime inputs" {
@@ -3519,6 +4799,27 @@ test "fixed array arguments from checked views, contextual literals and forwarde
     , "main", 115);
 }
 
+test "fixed array pointer parameters resolve integer aliases in the callee" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const api = @import("api.zig");
+        \\export fn start() u32 {
+        \\    var a = [_]i32{ -11, 70000 };
+        \\    api.edit(&a);
+        \\    return @intCast(a[1]);
+        \\}
+    ;
+    const edit = "pub fn edit(p: *[2]Word) void { p[1] += p[0]; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = "const Word = i32; " ++ edit },
+    };
+    try tests.checkFiles(&s, &files, "start", 69989);
+    files[1].bytes = "const Word = u32; " ++ edit;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "fixed array call replay checks length, element and passing mode" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -4125,6 +5426,27 @@ test "array snapshots, live pointers and addressable zero-based counters" {
         \\    return sum;
         \\}
     , "main", 75 + 12);
+}
+
+test "inline loops capture comptime integer values and sliced rows in order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn term(comptime n: comptime_int) u8 { return 10 + n; }
+        \\export fn main() u8 {
+        \\    var sum: u8 = 0;
+        \\    inline for ([_]comptime_int{ 3, -2, 7 }) |x| sum = sum * 2 + term(x);
+        \\    return sum;
+        \\}
+    , "main", 85);
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    const a = [3][2]comptime_int{ .{ 1, 2 }, .{ 3, 5 }, .{ 7, 11 } };
+        \\    var sum: u8 = 0;
+        \\    inline for (a[1..]) |row| sum = sum * 2 + row[1];
+        \\    return sum;
+        \\}
+    , "main", 21);
 }
 
 test "inline tuple pointer captures project each field in declaration order" {

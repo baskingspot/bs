@@ -8,6 +8,47 @@ const testing = std.testing;
 
 const ir = @import("ir");
 
+// A constant descriptor in a fresh literal cannot publish a caller address.
+// Check both words and exclude aliases, overlapping stores and back edges.
+pub fn constantDescriptor(values: []const ir.Value, blocks: []const ir.Block, ptr: ir.Ref, offset: u32) bool {
+    if (blocks.len != 0 and blocks[blocks.len - 1].end > ptr) return false;
+    const base = values[ptr].kind;
+    if (base != .alloc or offset > base.alloc.size or base.alloc.size - offset < 16) return false;
+    var address = false;
+    var length = false;
+    for (values[ptr + 1 ..]) |v| switch (v.kind) {
+        .constant => {},
+        .store => |st| {
+            if (st.ptr != ptr or values[st.value].kind != .constant) return false;
+            if (st.offset >= offset + 16 or st.offset +| (@backingInt(v.width) / 8) <= offset) continue;
+            if (v.width != .qword) return false;
+            if (st.offset == offset) address = true else if (st.offset == offset + 8) length = true else return false;
+        },
+        else => return false,
+    };
+    return address and length;
+}
+
+test "a literal descriptor needs both constant words and an unaliased allocation" {
+    var values = [_]ir.Value{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 24, .alignment = 8 } } },
+        .{ .width = .qword, .kind = .{ .constant = 16 } },
+        .{ .width = .qword, .kind = .{ .constant = 0 } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 8, .value = 2 } } },
+        .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 16, .value = 3 } } },
+        .{ .width = .qword, .kind = .{ .copy = 1 } },
+    };
+    try testing.expect(constantDescriptor(values[0..6], &.{}, 1, 8));
+    try testing.expect(!constantDescriptor(values[0..5], &.{}, 1, 8));
+    try testing.expect(!constantDescriptor(&values, &.{}, 1, 8));
+    values[5].kind.store.value = 0;
+    try testing.expect(!constantDescriptor(values[0..6], &.{}, 1, 8));
+    values[5].kind.store.value = 3;
+    values[4].kind.store.offset = 4;
+    try testing.expect(!constantDescriptor(values[0..6], &.{}, 1, 8));
+}
+
 // Ordinary tables use their 32-bit IR base. The caller proves the two
 // parameter families separately from those bases.
 pub const Table = enum(u64) { parameters = 1 << 32, shared = (1 << 32) + 1, _ };
@@ -67,11 +108,593 @@ pub const LocalArguments = struct {
     }
 };
 
+pub const Inputs = std.bit_set.Static(ir.max_arguments);
+
+// Integer casts lose provenance, but a leaf with only stack writes and a
+// narrow result has nowhere to publish a pointer. For calls, distinguish a
+// closed frame lending its own storage from a helper linking those inputs.
+pub const Writes = enum { unknown, private, frame, inputs, reader, forwarding };
+
+pub fn classifyWrites(f: ir.Function, pointer_result: bool) Writes {
+    var calls = false;
+    var frame = true;
+    var inputs = true;
+    var forwards = false;
+    var direct = true;
+    var through_input = false;
+    for (f.values) |v| switch (v.kind) {
+        .constant, .loop_param, .merge, .binary, .bounds, .shift, .widen, .narrow, .copy => {},
+        // A failure records the site's PC, never the status operand.
+        .trace_push => {},
+        .parameter, .load => frame = false,
+        .alloc => inputs = false,
+        .store => |st| {
+            const ptr = f.values[st.ptr].kind;
+            if (ptr != .parameter) direct = false;
+            const base = if (ptr == .binary and ptr.binary.pointer_check == .offset) ptr.binary.lhs else st.ptr;
+            switch (f.values[base].kind) {
+                .alloc => {},
+                .parameter => through_input = true,
+                else => return .unknown,
+            }
+        },
+        .call => |call| {
+            if (call.target != null or call.variadic or call.abi.extended_result != null) return .unknown;
+            calls = true;
+            // A helper forwarding a pointer needs a separate proof.
+            for (f.arguments[call.start..][0..call.len]) |arg| if (f.values[arg].width == .qword) {
+                forwards = true;
+                break;
+            };
+        },
+        else => return .unknown,
+    };
+    // A word can carry an address back to the caller. Keep it guarded
+    // unless the entire caller frame and the forwarded calls are closed.
+    if (direct and inputs and forwards and f.result == .qword) return .forwarding;
+    if (through_input) return if (inputs and !forwards) .inputs else .unknown;
+    // A returned pointer inherits the inputs' lifetime at the call site.
+    // Without a stack slot or a call there is no new storage to escape.
+    if (pointer_result and inputs and !calls) return .private;
+    if (f.result == .qword) return if (inputs and !calls) .reader else .unknown;
+    if (!calls) return .private;
+    return if (frame) .frame else .unknown;
+}
+
+// Only preserve facts needed to distinguish a new Linux mapping from an
+// arbitrary word. Parameter slots refer to the immediately enclosing call.
+const Word = enum(u8) { unknown = ir.max_arguments, nonfixed, mmap, _ };
+const map_fixed = 0x10 | 0x100000; // Linux x86_64 MAP_FIXED and MAP_FIXED_NOREPLACE.
+pub const Words = [7]Word;
+pub const unknown: Words = @splat(.unknown);
+
+pub fn words(values: []const ir.Value, args: []const ir.Ref) Words {
+    var out = unknown;
+    for (args[0..@min(args.len, out.len)], 0..) |arg, i| {
+        const v = values[arg];
+        const source = if (v.kind == .widen) values[v.kind.widen] else v;
+        if (source.width != .qword and source.width != .dword) continue;
+        out[i] = switch (source.kind) {
+            .parameter => |slot| if (slot < out.len) @fromBackingInt(slot) else .unknown,
+            .constant => |n| if (n == @backingInt(std.os.linux.syscalls.X64.mmap)) .mmap else if (n & map_fixed == 0) .nonfixed else .unknown,
+            else => .unknown,
+        };
+    }
+    return out;
+}
+
+pub const Origin = union(enum) {
+    unknown,
+    static,
+    call: struct { binding: u32, args: Words },
+    syscall: Words,
+
+    pub fn resolve(args: Words, inputs: Words) Words {
+        var out = args;
+        for (&out) |*w| if (@backingInt(w.*) < inputs.len) {
+            w.* = inputs[@backingInt(w.*)];
+        };
+        return out;
+    }
+
+    pub fn mapping(args: Words) bool {
+        // x86_64 Linux mmap(addr, len, prot, flags, fd, offset). MAP_FIXED
+        // can replace an existing mapping instead of treating addr as a hint.
+        return args[0] == .mmap and (args[4] == .nonfixed or args[4] == .mmap);
+    }
+};
+
+pub fn addressBase(values: []const ir.Value, ref: ir.Ref) ir.Ref {
+    const v = values[ref];
+    if (v.kind == .binary and v.kind.binary.op == .add) {
+        const rhs = values[v.kind.binary.rhs].kind;
+        if (rhs == .constant and rhs.constant == 0) return v.kind.binary.lhs;
+    }
+    return ref;
+}
+
+pub fn bindingIndex(bindings: anytype, ref: ir.Ref) ?u32 {
+    for (bindings, 0..) |*b, i| if (b.call_ref == ref) return @intCast(i);
+    return null;
+}
+
+// A fallible slice writes its address to the hidden output on success.
+// Reject multiple writers and calls that could initialize it themselves.
+pub fn resultOrigin(f: ir.Function, output: ?ir.Ref, bindings: anytype) Origin {
+    var source: ?ir.Ref = null;
+    if (output) |ptr| {
+        for (f.arguments) |arg| if (arg == ptr) return .unknown;
+        for (f.values) |v| if (v.kind == .store) {
+            const st = v.kind.store;
+            if (st.ptr != ptr or st.offset >= 8) continue;
+            if (source != null or st.offset != 0 or v.width != .qword) return .unknown;
+            source = st.value;
+        };
+    } else for (f.blocks) |block| {
+        if (block.exit != .ret) continue;
+        if (source != null) return .unknown;
+        source = block.exit.ret;
+    }
+    const ref = addressBase(f.values, source orelse return .unknown);
+    if (f.values[ref].width != .qword) return .unknown;
+    return switch (f.values[ref].kind) {
+        .data => .static,
+        .call => |c| if (c.target == null and c.abi.extended_result == null) .{ .call = .{
+            .binding = bindingIndex(bindings, ref) orelse return .unknown,
+            .args = words(f.values, f.arguments[c.start..][0..c.len]),
+        } } else .unknown,
+        .syscall => |c| if (c.len == 7) .{ .syscall = words(f.values, f.arguments[c.start..][0..c.len]) } else .unknown,
+        else => .unknown,
+    };
+}
+
+// Instead of proving that a destination is unused, close over every word
+// that could carry an address from this frame. Only incoming parameters
+// and constants predate it. In particular a loop phi, a second alias, and
+// a dynamically computed length all need their own proof.
+pub const Sources = struct {
+    bytes: Inputs,
+    records: Inputs,
+    unused: Inputs,
+    // A graph without descriptor stores suffices if these destinations
+    // are unused. Null requires the source proof even on such a graph.
+    fallback: ?Inputs,
+
+    pub const empty: Sources = .{ .bytes = .empty, .records = .empty, .unused = .empty, .fallback = .empty };
+
+    pub fn collect(values: []const ir.Value, args: []const ir.Ref, read_only: Inputs, snapshots: Inputs, destinations: Inputs) ?Sources {
+        var result: Sources = .empty;
+        for (args, 0..) |ref, slot| {
+            const kind = values[ref].kind;
+            if (kind == .parameter) continue;
+            if (destinations.isSet(slot)) return null;
+            if (kind == .constant) continue;
+            if (read_only.isSet(slot)) {
+                result.bytes.set(slot);
+            } else if (kind == .alloc and snapshots.isSet(slot)) {
+                result.records.set(slot);
+            } else result.unused.set(slot);
+        }
+        return if (result.bytes.count() != 0 or result.records.count() != 0) result else null;
+    }
+};
+
+test "each alias and back edge word needs a proof, even next to incoming destinations" {
+    const values = [_]ir.Value{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .constant = 2 } },
+        .{ .width = .qword, .kind = .{ .alloc = .{ .size = 2, .alignment = 1 } } },
+        .{ .width = .qword, .kind = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 2 } } },
+    };
+    var destinations: Inputs = .empty;
+    destinations.set(0);
+    var bytes: Inputs = .empty;
+    bytes.set(1);
+    bytes.set(3);
+    const proof = Sources.collect(&values, &.{ 0, 2, 1, 2, 3, 2 }, bytes, .empty, destinations).?;
+    try testing.expectEqual(bytes, proof.bytes);
+    try testing.expectEqual(2, proof.unused.count());
+    try testing.expect(proof.unused.isSet(4) and proof.unused.isSet(5));
+    try testing.expect(Sources.collect(&values, &.{ 3, 2, 1 }, bytes, .empty, destinations) == null);
+}
+
+// Check the prefix through the last integer-to-pointer store, including
+// every back edge that can feed it. Stack addresses may only name memory
+// operands, never values. Exclude incoming words too: a caller can pass a
+// borrow through an integer. Check transfers rather than chasing cyclic phis.
+pub fn privateStack(f: ir.Function, store: usize) bool {
+    if (store >= f.blocks.len) return false;
+    var last = store;
+    for (f.blocks[store..], store..) |block, i| {
+        if (block.exit == .repeat and block.exit.repeat.target <= last) last = i;
+    }
+    for (f.blocks[0 .. last + 1]) |block| switch (block.exit) {
+        .enter, .repeat => |edge| {
+            for (f.arguments[edge.start..][0..edge.len]) |ref| if (addressSource(f, ref)) return false;
+        },
+        .jump => |edge| {
+            if (edge.len != 1 or addressSource(f, edge.value)) return false;
+        },
+        .branch => |br| if (addressSource(f, br.lhs) or addressSource(f, br.rhs)) return false,
+        .ret, .trap => {},
+    };
+    for (f.values[0..f.blocks[last].end]) |v| switch (v.kind) {
+        .parameter, .constant, .alloc, .loop_param, .merge => {},
+        .load => |l| if (f.values[l.ptr].kind == .parameter) return false,
+        .store => |st| if (f.values[st.ptr].kind != .alloc or addressSource(f, st.value)) return false,
+        .binary => |b| if (addressSource(f, b.lhs) or addressSource(f, b.rhs)) return false,
+        .widen => |ref| if (addressSource(f, ref)) return false,
+        .call => |call| {
+            if (call.target != null or call.abi.extended_result != null) return false;
+            for (f.arguments[call.start..][0..call.len]) |ref| if (f.values[ref].kind != .constant) return false;
+        },
+        else => return false,
+    };
+    return true;
+}
+
+fn addressSource(f: ir.Function, ref: ir.Ref) bool {
+    return f.values[ref].kind == .alloc or f.values[ref].kind == .parameter;
+}
+
+// A mixed record may hold both stack and caller pointers. Check every
+// use of its allocation, including writes on back edges. A direct call
+// also needs the resolved callee's retention check on each revision.
+pub fn externalField(f: ir.Function, base: ir.Ref, offset: u32, bindings: anytype, site: anytype) bool {
+    if (f.values[base].kind != .alloc) return false;
+    var found = false;
+    var binding: usize = 0;
+    for (f.values, 0..) |v, i| switch (v.kind) {
+        .data, .tls_address => binding += 1,
+        .call => |c| {
+            const index = binding;
+            if (c.target == null) binding += 1;
+            if (i < base) continue;
+            if (c.target == base or (c.abi.extended_result != null and c.abi.extended_result.?.ptr == base)) return false;
+            const args = f.arguments[c.start..][0..c.len];
+            if (std.mem.findScalar(ir.Ref, args, base) == null) continue;
+            if (c.target != null or index >= bindings.len) return false;
+            const dep = &bindings[index].dependency;
+            if (dep.kind != .call or dep.function_address or dep.kind.call.c_abi) return false;
+            // A non-retaining body can still copy the sibling pointer over
+            // this word as bytes. Require proof for every occurrence.
+            if (site) |location| {
+                dep.check_retention = location;
+                for (args, 0..) |arg, slot| if (arg == base) {
+                    dep.require_unused.set(slot);
+                };
+            }
+        },
+        else => if (i > base) switch (v.kind) {
+            .constant, .alloc, .loop_param, .merge, .load, .overflow, .return_address, .thread_pointer => {},
+            .store => |st| {
+                if (st.value == base) return false;
+                if (st.ptr != base or st.offset >= offset + 8 or st.offset + @backingInt(v.width) / 8 <= offset) continue;
+                if (!st.nonlocal_pointer or st.offset != offset or v.width != .qword) return false;
+                found = true;
+            },
+            .binary => |b| if (b.lhs == base or b.rhs == base) return false,
+            .shift => |b| if (b.operand == base or b.count == base) return false,
+            .bounds => |b| if (b.index == base or b.len == base) return false,
+            inline .narrow, .narrow_signed, .unary => |n| if (n.operand == base) return false,
+            .copy, .widen, .widen_signed, .nonnegative, .check_exact, .check_overflow => |ref| if (ref == base) return false,
+            // A failed try records the return site in the separate error trace.
+            .trace_push => |status| if (status == base) return false,
+            .copy_bytes => |c| if (c.src == base or c.dst == base) return false,
+            else => return false,
+        },
+    };
+    for (f.blocks) |block| switch (block.exit) {
+        .enter, .repeat => |t| if (std.mem.findScalar(ir.Ref, f.arguments[t.start..][0..t.len], base) != null) return false,
+        .jump => |j| if (j.len == 1) {
+            if (j.value == base) return false;
+        } else if (std.mem.findScalar(ir.Ref, f.arguments[j.value..][0..j.len], base) != null) return false,
+        .ret => |ref| if (ref == base) return false,
+        .branch, .trap => {},
+    };
+    return found;
+}
+
+// Each bit certifies that the address itself is never used except to load
+// bytes or as an input of the sole direct call. Keep every occurrence of a
+// forwarded input: a wrapper can pass the same slice to two different slots.
+pub const ByteUses = struct {
+    safe: Inputs,
+    len: u8,
+    from: [ir.max_arguments]u8,
+
+    pub const empty: ByteUses = .{ .safe = .empty, .len = 0, .from = undefined };
+
+    pub fn forwarded(uses: *const ByteUses, sources: Inputs) ?Inputs {
+        if (!sources.subsetOf(uses.safe)) return null;
+        var next: Inputs = .empty;
+        for (uses.from[0..uses.len], 0..) |slot, i| {
+            if (sources.isSet(slot)) next.set(i);
+        }
+        return next;
+    }
+};
+
+// Parameters are the leading definitions, numbered by ABI slot. A null
+// or alignment check can trap but cannot pass the address on.
+pub fn unusedInputs(f: ir.Function) Inputs {
+    return scanInputs(f, .unused, null);
+}
+
+// A by-value scalar record can supply a word across a back edge only
+// when its address never leaves direct loads, including after the call.
+pub fn scalarInputs(f: ir.Function) Inputs {
+    return scanInputs(f, .scalar, null);
+}
+
+pub fn recordInputs(f: ir.Function) Inputs {
+    return scanInputs(f, .record, null);
+}
+
+pub fn byteUses(f: ir.Function) ByteUses {
+    var uses: ByteUses = .empty;
+    uses.safe = scanInputs(f, .bytes, &uses);
+    return uses;
+}
+
+// Expansion has no parameter definitions or final ret. Match actual caller
+// refs (including aliases) in just the new values and exits. Argument ranges
+// still index the caller's full argument list.
+pub const Expansion = struct {
+    values: []const ir.Value,
+    blocks: []const ir.Block,
+    arguments: []const ir.Ref,
+    inputs: []const ir.Ref,
+    required: Inputs,
+    result: ?ir.Ref,
+
+    pub fn unused(f: Expansion) bool {
+        return f.required.subsetOf(scanInputs(f, .unused, null));
+    }
+};
+
+const Scan = enum { unused, bytes, scalar, record };
+
+fn scanInputs(f: anytype, comptime mode: Scan, bytes: ?*ByteUses) Inputs {
+    const expanded = @TypeOf(f) == Expansion;
+    var scan = if (expanded)
+        ExpandedScan{ .inputs = f.inputs, .unused = f.required }
+    else
+        InputScan{ .values = f.values, .mode = mode };
+    if (expanded) if (f.result) |ref| scan.use(ref);
+    for (f.values) |v| switch (v.kind) {
+        .parameter => |slot| if (expanded) return .empty else scan.unused.set(slot),
+        .constant, .alloc, .data, .merge, .loop_param => {},
+        .call => |c| {
+            if (expanded and c.target != null) return .empty;
+            if (c.abi.extended_result) |result| scan.use(result.ptr);
+            if (!expanded) if (bytes) |uses| {
+                if (c.target != null or c.variadic or c.len == 0 or uses.len != 0) return .empty;
+                for (f.arguments[c.start..][0..c.len], 0..) |arg, i| {
+                    const value = f.values[arg].kind;
+                    if (value != .parameter) return .empty;
+                    uses.from[i] = value.parameter;
+                }
+                uses.len = c.len;
+                continue;
+            };
+            if (c.target) |target| scan.use(target);
+            for (f.arguments[c.start..][0..c.len]) |arg| scan.use(arg);
+        },
+        .load => |l| {
+            if (mode == .scalar and f.values[l.ptr].kind == .parameter) continue;
+            if (mode == .record and (f.values[l.ptr].kind == .parameter or v.width == .byte)) continue;
+            if (bytes != null and v.width == .byte) continue;
+            scan.use(l.ptr);
+        },
+        .store => |s| {
+            scan.use(s.ptr);
+            scan.use(s.value);
+        },
+        .copy_bytes => |c| {
+            scan.use(c.src);
+            scan.use(c.dst);
+        },
+        .binary => |b| {
+            if (expanded or scan.derivedInput(v) == null) scan.use(b.lhs);
+            scan.use(b.rhs);
+        },
+        // The bound can trap but only the index flows to the result.
+        .bounds => |b| scan.use(b.index),
+        .narrow => |n| scan.use(n.operand),
+        .trace_push, .trace_restore => |ref| if (expanded or mode == .scalar) scan.use(ref) else return .empty,
+        .trace_save => if (!expanded and mode != .scalar) return .empty,
+        .copy, .widen, .widen_signed, .check_exact => |ref| scan.use(ref),
+        else => return .empty,
+    };
+    for (f.blocks) |b| switch (b.exit) {
+        .trap => {},
+        .enter, .repeat => |t| {
+            if (mode == .record) return .empty;
+            // Charge every incoming address before it can lose its identity
+            // in a loop parameter, including each early continue.
+            for (f.arguments[t.start..][0..t.len]) |arg| scan.use(arg);
+        },
+        .jump => |j| {
+            // Optional captures carry the pointer through a dead merge.
+            // Charge all merged values at their uses instead.
+            if (mode == .record) continue;
+            if (j.len == 1) scan.use(j.value) else for (f.arguments[j.value..][0..j.len]) |arg| scan.use(arg);
+        },
+        .ret => |ref| scan.use(ref),
+        .branch => |br| {
+            if (mode == .record) continue;
+            if (!expanded) {
+                const yes = f.blocks[br.yes];
+                if (yes.exit == .trap and yes.end == b.end) continue;
+            }
+            scan.use(br.lhs);
+            scan.use(br.rhs);
+        },
+    };
+    return scan.unused;
+}
+
+const ExpandedScan = struct {
+    inputs: []const ir.Ref,
+    unused: Inputs,
+
+    fn use(s: *ExpandedScan, ref: ir.Ref) void {
+        var slots = s.unused.iterator(.{});
+        while (slots.next()) |slot| if (s.inputs[slot] == ref) s.unused.unset(slot);
+    }
+};
+
+const InputScan = struct {
+    values: []const ir.Value,
+    mode: Scan,
+    unused: Inputs = .empty,
+
+    // Treat every field word as an address, even the length.
+    fn fieldInput(s: InputScan, v: ir.Value) ?u8 {
+        if (v.kind != .load) return null;
+        const ptr = s.values[v.kind.load.ptr].kind;
+        return if (ptr == .parameter) ptr.parameter else null;
+    }
+
+    // Delay charging a mask (alignment check) or an offset (byte load)
+    // until its result is used. The index itself is always charged.
+    fn derivedInput(s: InputScan, v: ir.Value) ?u8 {
+        if (s.mode == .scalar) return null;
+        if (s.mode == .record) {
+            if (v.kind == .binary and v.kind.binary.op == .add) return s.fieldInput(s.values[v.kind.binary.lhs]);
+            return s.fieldInput(v);
+        }
+        if (v.kind != .binary) return null;
+        const b = v.kind.binary;
+        if (b.op != (if (s.mode == .bytes) ir.Op.add else ir.Op.bit_and)) return null;
+        if (s.values[b.rhs].kind != .constant and !(s.mode == .bytes and b.pointer_check == .offset)) return null;
+        const lhs = s.values[b.lhs].kind;
+        return if (lhs == .parameter) lhs.parameter else null;
+    }
+
+    fn use(s: *InputScan, ref: ir.Ref) void {
+        const v = s.values[ref];
+        if (s.mode == .record and v.kind == .merge) s.unused = .empty;
+        if (v.kind == .parameter) s.unused.unset(v.kind.parameter);
+        if (s.derivedInput(v)) |slot| s.unused.unset(slot);
+    }
+};
+
+test "expanded words keep caller refs across aliases, transfers and a bare result" {
+    var body: Expansion = .{
+        .inputs = &.{ 21, 15, 21, 34 },
+        .required = .empty,
+        .values = &.{},
+        .arguments = &.{ 34, 15, 9 },
+        .blocks = &.{.{ .end = 40, .exit = .{ .jump = .{ .target = 5, .value = 1, .len = 2 } } }},
+        .result = 21,
+    };
+    for (0..4) |slot| {
+        body.required = .empty;
+        body.required.set(slot);
+        try testing.expectEqual(slot == 3, body.unused());
+    }
+    body.required.set(2);
+    try testing.expect(!body.unused());
+    body.result = null;
+    try testing.expect(body.unused());
+}
+
+test "a checked address is still used if its bits reach a call" {
+    const values = [_]ir.Value{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .constant = 7 } },
+        .{ .width = .qword, .kind = .{ .binary = .{ .op = .bit_and, .lhs = 0, .rhs = 2 } } },
+        .{ .width = .qword, .kind = .{ .constant = 0 } },
+        .{ .width = .qword, .kind = .{ .call = .{ .target = 1, .start = 0, .len = 1 } } },
+    };
+    for ([_]ir.Ref{ 0, 2, 3 }) |arg| {
+        const unused = unusedInputs(.{
+            .values = &values,
+            .arguments = &.{arg},
+            .blocks = &.{
+                .{ .end = 5, .exit = .{ .branch = .{ .op = .neq, .signed = false, .lhs = 3, .rhs = 4, .yes = 1, .no = 2 } } },
+                .{ .end = 5, .exit = .trap },
+                .{ .end = 6, .exit = .{ .ret = 5 } },
+            },
+            .result = .qword,
+        });
+        try testing.expectEqual(arg == 2, unused.isSet(0));
+        try testing.expect(!unused.isSet(1));
+    }
+}
+
+test "a byte load consumes the address but storing its offset publishes it" {
+    var values = [_]ir.Value{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .constant = 3 } },
+        .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 1, .rhs = 2 } } },
+        .{ .width = .byte, .kind = .{ .load = .{ .ptr = 3, .offset = 0 } } },
+        undefined,
+    };
+    for ([_]ir.Ref{ 1, 3, 4 }) |value| {
+        values[5] = .{ .width = values[value].width, .kind = .{ .store = .{ .ptr = 0, .value = value, .offset = 0 } } };
+        const f: ir.Function = .{ .values = &values, .arguments = &.{}, .blocks = &.{.{ .end = values.len, .exit = .{ .ret = 4 } }}, .result = .byte };
+        try testing.expectEqual(value == 4, byteUses(f).safe.isSet(1));
+        try testing.expect(!unusedInputs(f).isSet(1));
+    }
+}
+
+test "a checked byte offset may feed a load but neither loop edge may carry the address" {
+    const values = [_]ir.Value{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .constant = 0 } },
+        .{ .width = .qword, .kind = .{ .constant = 2 } },
+        .{ .width = .qword, .kind = .{ .loop_param = .{ .entry = 0, .guard = 1, .back = 2 } } },
+        .{ .width = .qword, .kind = .{ .bounds = .{ .index = 4, .len = 1 } } },
+        .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 0, .rhs = 5, .pointer_check = .offset } } },
+        .{ .width = .byte, .kind = .{ .load = .{ .ptr = 6, .offset = 0 } } },
+    };
+    for ([_]ir.Ref{ 0, 1, 2 }) |entry| for ([_]ir.Ref{ 0, 1, 3, 6 }) |back| {
+        const f: ir.Function = .{
+            .values = &values,
+            .arguments = &.{ entry, back },
+            .blocks = &.{
+                .{ .end = 4, .exit = .{ .enter = .carry(1, 0, 1) } },
+                .{ .end = 5, .exit = .{ .branch = .{ .op = .lt, .lhs = 4, .rhs = 3, .signed = false, .yes = 2, .no = 3 } } },
+                .{ .end = 8, .exit = .{ .repeat = .carry(1, 1, 1) } },
+                .{ .end = 8, .exit = .{ .ret = 2 } },
+            },
+            .result = .qword,
+        };
+        try f.validate();
+        try testing.expectEqual(entry != 0 and back != 0 and back != 6, byteUses(f).safe.isSet(0));
+        try testing.expectEqual(entry != 1 and back != 1, unusedInputs(f).isSet(1));
+    };
+}
+
+test "unused leaf inputs exclude each store operand and the return independently" {
+    var values: [ir.max_arguments + 1]ir.Value = undefined;
+    for (values[0..ir.max_arguments], 0..) |*v, i| v.* = .{ .width = .qword, .kind = .{ .parameter = @intCast(i) } };
+    const slots = [_]ir.Ref{ 0, 2, ir.max_arguments - 1 };
+    for (slots) |ptr| for (slots) |value| for (slots) |ret| {
+        values[ir.max_arguments] = .{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .value = value, .offset = 0 } } };
+        const unused = unusedInputs(.{
+            .values = &values,
+            .arguments = &.{},
+            .blocks = &.{.{ .end = values.len, .exit = .{ .ret = ret } }},
+            .result = .qword,
+        });
+        for (0..ir.max_arguments) |i| try testing.expectEqual(i != ptr and i != value and i != ret, unused.isSet(i));
+    };
+}
+
 pub const Plan = struct {
+    require_unused: Inputs,
     mark: std.bit_set.Static(ir.max_arguments),
     local: bool,
     owns_context: bool,
     check_table: bool,
+    check_context: bool,
 };
 
 /// At most ir.max_arguments records. Query types lazily: calls without
@@ -84,16 +707,31 @@ pub fn plan(records: anytype, local: LocalArguments, result: anytype) !Plan {
         address = address or arg.local_address;
     }
     var p: Plan = .{
+        .require_unused = .empty,
         .mark = .empty,
         .local = sources != 0 or local.table,
         .owns_context = false,
         .check_table = local.writable_table and sources != 0,
+        .check_context = false,
     };
     if (p.local) for (records, 0..) |arg, i| {
         // A lone erased context cannot introduce a new borrow of itself.
         const other = local.table or sources > @intFromBool(arg.local);
         if (arg.ty) |ty| {
-            if (ty.hasBorrow(.writable_context) and (other or ty.hasBorrow(.slice))) return error.UnsupportedBody;
+            if (ty.hasBorrow(.writable_context) and (other or ty.hasBorrow(.slice))) {
+                // A borrowed receiver cannot absorb a local lifetime. Mark
+                // its binding to require a non-retaining call graph. Erased
+                // arguments and snapshots still need an unused input.
+                if (arg.value_slot) |slot| {
+                    p.require_unused.set(slot);
+                } else if (arg.local_sequence or (arg.base != null and arg.owned and arg.local)) {
+                    // The sequence or binding already borrows locally, but
+                    // its context can outlive it. Check the resolved callees.
+                    p.check_context = true;
+                } else if (arg.base != null and !arg.owned and !arg.local_address and !arg.local) {
+                    p.mark.set(i);
+                } else return error.UnsupportedBody;
+            }
             // Owning the receiver does not imply owning the backing table.
             // Even one argument can supply both the table and local bytes.
             if (sources != 0 and ty.hasBorrow(.writable_table) and !arg.owns_table and
@@ -101,13 +739,21 @@ pub fn plan(records: anytype, local: LocalArguments, result: anytype) !Plan {
             // The children may outlive the temporary table. Even a read-only
             // table field can retain the table itself.
             // A caller-owned integer field can save either address.
-            if (arg.writable and ((sources != 0 and ty.hasBorrow(.descriptor)) or
-                (local.table and ty.hasBorrow(.table)) or
-                (!arg.owned and ty.hasBorrow(.address_word))))
+            const stores = ty.mayStoreDescriptor(arg.writable);
+            if ((sources != 0 and stores) or
+                (local.table and ty.hasBorrow(.table) and (arg.writable or stores)) or
+                (arg.writable and !arg.owned and ty.hasBorrow(.address_word)))
             {
                 p.mark.set(i);
             }
-        } else if (arg.writable and other) return error.UnsupportedBody;
+        } else if (arg.writable and other) {
+            // No binding to mark. Only the resolved body's unused slot
+            // proves this address cannot receive the other local source.
+            p.require_unused.set(arg.value_slot orelse return error.UnsupportedBody);
+        } else if (other) {
+            // An unresolved const pointer can still contain a mutable slice.
+            p.mark.set(i);
+        }
     };
     if (address and result != null and result.?.hasBorrow(.context)) {
         p.local = true;
@@ -268,6 +914,10 @@ const Shape = enum {
         return self == .table;
     }
 
+    pub fn mayStoreDescriptor(self: Shape, writable: bool) bool {
+        return writable and self.hasBorrow(.descriptor);
+    }
+
     pub fn hasBorrow(self: Shape, access: enum { descriptor, address_word, slice, context, writable_context, table, writable_table }) bool {
         return switch (access) {
             .address_word => self == .address_word,
@@ -282,11 +932,13 @@ const Shape = enum {
 
 const Argument = struct {
     ty: ?Shape,
+    value_slot: ?u8 = null,
     writable: bool = false,
     base: ?usize = null,
     owned: bool = false,
     owns_table: bool = false,
     local: bool = false,
+    local_sequence: bool = false,
     local_address: bool = false,
 };
 
@@ -296,14 +948,23 @@ fn transfer(expected: *Plan, records: []const Argument, source: ?usize, kind: en
     expected.local = true;
     for (records, 0..) |dest, i| {
         if (dest.ty == null) {
-            if (dest.writable and source != i) return error.UnsupportedBody;
+            if (dest.writable and source != i) expected.require_unused.set(dest.value_slot orelse return error.UnsupportedBody);
+            if (!dest.writable and source != i) expected.mark.set(i);
             continue;
         }
         switch (dest.ty.?) {
             .scalar, .const_handle, .tagged_slice => {},
             .address_word => if (dest.writable and !dest.owned) expected.mark.set(i),
-            .handle => if (source != i) return error.UnsupportedBody,
-            .handle_with_slice => return error.UnsupportedBody,
+            .handle, .handle_with_slice => if (source != i or dest.ty == .handle_with_slice) {
+                if (dest.value_slot) |slot| {
+                    expected.require_unused.set(slot);
+                } else if (dest.local_sequence or (dest.local and dest.base != null and dest.owned)) {
+                    expected.check_context = true;
+                } else {
+                    if (dest.base == null or dest.owned or dest.local_address or dest.local) return error.UnsupportedBody;
+                    expected.mark.set(i);
+                }
+            },
             .descriptor, .table, .table_with_slice => {
                 if (kind == .data and !dest.owns_table and (dest.ty == .table_with_slice or (dest.ty == .table and source != i))) expected.check_table = true;
                 if (dest.writable and (kind == .data or dest.ty != .descriptor)) expected.mark.set(i);
@@ -315,7 +976,7 @@ fn transfer(expected: *Plan, records: []const Argument, source: ?usize, kind: en
 // Try each possible transfer separately, without counting local sources.
 // The table itself fits an erased target but not an integer slice field.
 fn model(records: []const Argument, sequences: []const Sequence, result: ?Shape) !Plan {
-    var expected: Plan = .{ .mark = .empty, .local = false, .owns_context = false, .check_table = false };
+    var expected: Plan = .{ .require_unused = .empty, .mark = .empty, .local = false, .owns_context = false, .check_table = false, .check_context = false };
     for (sequences) |seq| switch (seq) {
         .external => {},
         .writable_table => {
@@ -384,6 +1045,16 @@ test "call effects match every possible source to destination transfer" {
     for (shapes) |ty| for (flags) |writable| for (flags) |local| {
         var a: Argument = .{ .ty = ty, .writable = writable, .local = local };
         for (inputs) |seq| try check(&.{a}, seq, null);
+        if (!local and ty != null) {
+            var sequence = a;
+            sequence.local_sequence = true;
+            try check(&.{sequence}, &.{.projection}, null);
+        }
+        if ((!writable and ty != null) or (writable and ty == null)) {
+            var value = a;
+            value.value_slot = 3;
+            for (inputs) |seq| try check(&.{ value, .{ .ty = .handle, .value_slot = 5 } }, seq, null);
+        }
         if (ty != null) a.base = 0;
         for (flags) |address| for (flags) |owned| for (flags) |owns_table| {
             var single = a;

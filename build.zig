@@ -201,6 +201,7 @@ pub fn build(b: *std.Build) void {
     ir.addImport("memory", memory);
     bs2.addImport("memory", memory);
     bs2.addImport("ir", ir);
+    bs2.import_table.get("syscall_asm").?.addImport("ir", ir);
     const assignment_join = domains.add("compiler/assignment_join");
     assignment_join.addImport("ir", ir);
     bs2.addImport("assignment_join", assignment_join);
@@ -217,6 +218,7 @@ pub fn build(b: *std.Build) void {
     bs2.addImport("parallel_copies", copies);
     bs2.addImport("sysv_amd64", domains.add("codegen/sysv_amd64"));
     bs2.addImport("x86_64", domains.add("codegen/x86_64"));
+    bs2.import_table.get("x86_64").?.addImport("ir", ir);
     bs2.addImport("scheduler", domains.add("session/scheduler"));
 
     // Only test-bs2 batches tests. Keep the encoders cheap to rebuild and
@@ -236,6 +238,7 @@ pub fn build(b: *std.Build) void {
     const syntax = domains.group("syntax_tests");
     syntax.addImport(frontend.name, frontend.module);
     syntax.addImport("names", names);
+    syntax.addImport("ir", ir);
     unit_step.dependOn(bs2_step);
     const coverage = domains.add("tooling/coverage");
     coverage.addImport("session", bs2);
@@ -308,7 +311,25 @@ pub fn build(b: *std.Build) void {
             \\    seen[b.len - 1] = b[0];
             \\    return a.len < b.len;
             \\}
+            \\const Letters = struct {
+            \\    items: []u8,
+            \\    pub fn lessThan(ctx: Letters, a: usize, b: usize) bool {
+            \\        return ctx.items[a] < ctx.items[b];
+            \\    }
+            \\    pub fn swap(ctx: Letters, a: usize, b: usize) void {
+            \\        std.mem.swap(u8, &ctx.items[a], &ctx.items[b]);
+            \\    }
+            \\};
+            \\fn checkRange() bool {
+            \\    var items = "~qwertyuiopasdfghjklzxcvbnm!".*;
+            \\    std.sort.pdqContext(1, 27, Letters{ .items = &items });
+            \\    for ("~abcdefghijklmnopqrstuvwxyz!", 0..) |c, i| {
+            \\        if (items[i] != c) return false;
+            \\    }
+            \\    return true;
+            \\}
             \\pub fn main(init: std.process.Init.Minimal) u8 {
+            \\    if (!comptime checkRange()) return 64;
             \\    if (first("................") != 16) return 8;
             \\    if (first("...............x") != 15) return 9;
             \\    if (first("...x.......x....") != 3) return 10;

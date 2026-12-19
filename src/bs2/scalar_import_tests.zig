@@ -6,6 +6,32 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "projected optional integer keeps its type through orelse return" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\export fn start() u64 {
+        \\    const n = @import("api.zig").options.size orelse return 7;
+        \\    return n;
+        \\}
+    ;
+    const api =
+        \\const Options = struct { size: ?u64 = 1 << 18, other: []const u8 = "" };
+        \\pub const options: Options =
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = api ++ ".{};" },
+    };
+    try tests.checkFiles(&s, &files, "start", 262144);
+    files[1].bytes = api ++ ".{ .size = null };";
+    try tests.checkFiles(&s, &files, "start", 7);
+    files[1].bytes = api ++ ".{ .size = 0 };";
+    try tests.checkFiles(&s, &files, "start", 0);
+    files[1].bytes = api ++ ".{ .size = -1 };";
+    try testing.expectError(error.OutOfRange, s.beginFiles(&files, "start"));
+}
+
 test "a root constant reads a table's outer length and validates rows on replay" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -22,6 +48,35 @@ test "a root constant reads a table's outer length and validates rows on replay"
     try tests.checkSource(&s, head ++ "4" ++ rows ++ ", .{ 7, 8 } };", "start", 4);
 }
 
+test "an optional function constant selects the fallback when the root has no override" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\export fn start() u8 {
+        \\    const get = @import("api.zig").Options.get orelse return 42;
+        \\    return get();
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes =
+        \\const root = @import("root");
+        \\const Result = u8;
+        \\pub const Options = struct {
+        \\    pub const get: ?fn () Result = if (@hasDecl(root, "custom")) root.custom else null;
+        \\};
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = root ++ "pub const unrelated = 1;";
+    try tests.checkFiles(&s, &files, "start", 42);
+    try testing.expectEqual(1, s.committed.?.reused);
+    files[0].bytes = root ++ "pub fn custom() u8 { return 17; }";
+    try tests.checkFiles(&s, &files, "start", 17);
+    files[0].bytes = root ++ "pub fn custom() u16 { return 17; }";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "a method follows a sibling namespace alias through re-exports and edits" {
     const head =
         \\const api = @import("api.zig");
@@ -29,20 +84,58 @@ test "a method follows a sibling namespace alias through re-exports and edits" {
         \\    const platform = api.
     ;
     const tail =
-        \\    fn read() u8 { return platform.tls.prepare(platform.tls.size); }
+        \\    fn read() u8 { return platform.finish(platform.tls.prepare(platform.tls.size)); }
         \\};
         \\export fn start() u8 { return Impl.read(); }
     ;
+    const left = "pub const tls = struct { pub const size = 40; pub fn prepare(n: u8) u8 { return n + 1; } }; ";
+    const finish = "fn finish(n: u8) u8 { return n + 1; }";
     var files = [_]Session.Source{
         .{ .path = "root.zig", .bytes = head ++ "left;" ++ tail },
         .{ .path = "api.zig", .bytes = "pub const left = @import(\"left.zig\"); pub const right = @import(\"right.zig\");" },
-        .{ .path = "left.zig", .bytes = "pub const tls = struct { pub const size = 41; pub fn prepare(n: u8) u8 { return n + 1; } };" },
-        .{ .path = "right.zig", .bytes = "pub const tls = struct { pub const size = 15; pub fn prepare(n: u8) u8 { return n + 2; } };" },
+        .{ .path = "left.zig", .bytes = left ++ "pub " ++ finish },
+        .{ .path = "right.zig", .bytes = "pub const tls = struct { pub const size = 12; pub fn prepare(n: u8) u8 { return n + 2; } }; pub fn finish(n: u8) u8 { return n + 3; }" },
     };
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try tests.checkFiles(&s, &files, "start", 42);
     files[0].bytes = head ++ "right;" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 17);
+    files[2].bytes = left ++ finish;
+    files[0].bytes = head ++ "left;" ++ tail;
+    try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
+}
+
+test "a selected record constant supplies a callback receiver without a local copy" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const api =
+        \\const Service = @import("Service.zig");
+        \\pub const Options = struct {
+        \\    pub const service: Service = if (@hasDecl(@import("root"), "custom")) @import("root").custom else Service.make();
+        \\};
+    ;
+    const service =
+        \\const Self = @This();
+        \\pub const Table = struct { apply: *const fn (u8) u8 };
+        \\table: *const Table,
+        \\arg: u8,
+        \\fn add(n: u8) u8 { return n + 5; }
+        \\pub fn make() Self { return .{ .table = &.{ .apply = add }, .arg = 37 }; }
+    ;
+    const root =
+        \\const api = @import("api.zig");
+        \\export fn start() u8 { return api.Options.service.table.apply(api.Options.service.arg); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = api },
+        .{ .path = "Service.zig", .bytes = service },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    var edited: [service.len:0]u8 = undefined;
+    _ = std.mem.replace(u8, service, "arg = 37", "arg = 12", &edited);
+    files[2].bytes = &edited;
     try tests.checkFiles(&s, &files, "start", 17);
 }
 
@@ -392,6 +485,107 @@ test "inline iteration projects default and overridden slices of comptime record
     try tests.checkFiles(&s, &files, "start", 21);
     files[0].bytes = root ++ "pub const custom: lib.Settings = .{ .levels = &.{} };";
     try tests.checkFiles(&s, &files, "start", 11);
+}
+
+test "sibling and qualified calls share the nested method's namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Outer = struct {
+        \\    fn read() u8 { return Inner.get(); }
+        \\    const Inner = struct {
+    ;
+    const tail =
+        \\    };
+        \\};
+        \\export fn start() u8 { return Outer.read() + Outer.Inner.get(); }
+    ;
+    try tests.checkSource(&s, head ++ "fn get() u8 { return 21; }" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "fn get() u8 { return 18; }" ++ tail, "start", 36);
+    try testing.expectError(error.UnknownFunction, s.compile(head ++ tail ++ "fn get() u8 { return 9; }", "start"));
+}
+
+test "a nested method follows edits to an imported namespace alias in its parent" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const lib = @import("lib.zig");
+        \\const Pool = struct {
+        \\    const api = lib.
+    ;
+    const tail =
+        \\;
+        \\    const Header = struct {
+        \\        fn read(x: u8) u8 { return api.add(x); }
+        \\    };
+        \\};
+        \\export fn start() u8 { return Pool.Header.read(35); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "A" ++ tail },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const A = struct { pub fn add(x: u8) u8 { return x + 7; } };
+        \\pub const B = struct { pub fn add(x: u8) u8 { return x + 2; } };
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = head ++ "B" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 37);
+}
+
+test "nested enum namespace calls distinguish types from tag receivers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Clock = enum {
+        \\    tick,
+        \\    const alias: Clock = .tick;
+        \\    fn now(_: Clock, x: u32) u32 { return x + 3; }
+        \\    const Stamp = struct {
+        \\        n: u32,
+        \\        fn now(x: u32) Clock.Stamp { return .{ .n = x + 17 }; }
+        \\    };
+        \\};
+        \\export fn start() u32 {
+        \\    const stamp = Clock.Stamp.now(11);
+        \\    return stamp.n + Clock.alias.now(11);
+        \\}
+    , "start", 42);
+}
+
+test "optional results and value receivers distinguish sibling Stamp methods across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Clock = enum {
+        \\    tick,
+        \\    const Stamp = struct {
+        \\        n: u32,
+        \\        fn fromNow(x: u32) Clock.Stamp { return .{ .n = x + 3 }; }
+        \\        fn read(self: Clock.Stamp) u32 { return self.n + 17; }
+        \\    };
+        \\};
+        \\const Timer = enum {
+        \\    tick,
+        \\    const Stamp = struct {
+        \\        n: u32,
+        \\        fn fromNow(x: u32) Timer.Stamp { return .{ .n = x + 29 }; }
+        \\        fn read(self: Timer.Stamp) u32 { return self.n +
+    ;
+    const tail =
+        \\; }
+        \\    };
+        \\};
+        \\fn stamp(x: u32) ?Clock.Stamp { return .fromNow(x); }
+        \\fn other(x: u32) ?Timer.Stamp { return .fromNow(x); }
+        \\export fn start() u32 {
+        \\    const a = stamp(5) orelse return 0;
+        \\    const b = other(8) orelse return 1;
+        \\    return a.read() * 1000 + b.read();
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " 53" ++ tail, "start", 25090);
+    try tests.checkSource(&s, head ++ " 61" ++ tail, "start", 25098);
 }
 
 test "a quoted method and a nested method have distinct symbols" {
@@ -919,6 +1113,105 @@ test "lazy builtin conditions replay in the declaring namespace" {
     }
 }
 
+test "a target type helper selects an imported namespace or void across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const std = @import("std");
+        \\const b = @import("builtin");
+        \\const os = b.os.tag;
+        \\const arch = b.cpu.arch;
+        \\const Selected = choose(arch, os);
+        \\fn choose(a: std.Target.Cpu.Arch, o: std.Target.Os.Tag) type {
+        \\    return switch (std.Target.ObjectFormat.default(o, a)) {
+        \\        .elf => switch (o) { .linux =>
+    ;
+    const tail =
+        \\        , else => void },
+        \\        else => void,
+        \\    };
+        \\}
+        \\const U = union(enum) { value: if (Selected != void and Selected.yes) u64 else u8, none };
+        \\fn get() U { return .{ .value = 42 }; }
+        \\export fn start() u8 { const val = get(); return @intCast(val.value + @sizeOf(@TypeOf(val.value))); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ " @import(\"leaf.zig\")" ++ tail },
+        .{ .path = "leaf.zig", .bytes = "pub const yes = true;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 50);
+    files[0].bytes = head ++ " void" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 43);
+}
+
+test "a sibling enum constant selects the union payload in either operand order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const U = union(enum) { value: if (";
+    const tail =
+        \\) u64 else u8, none,
+        \\    const Mode = enum { ideal, unsafe };
+        \\    const mode: Mode = switch (@import("builtin").target.cpu.arch) { .x86_64 => .unsafe, else => .ideal };
+        \\};
+        \\fn get() U { return .{ .value = 42 }; }
+        \\export fn start() u8 { const val = get(); return @intCast(val.value + @sizeOf(@TypeOf(val.value))); }
+    ;
+    try tests.checkSource(&s, head ++ "mode != .ideal" ++ tail, "start", 50);
+    try tests.checkSource(&s, head ++ ".ideal == mode" ++ tail, "start", 43);
+    try testing.expectError(error.MissingMember, s.begin(head ++ "mode != .invalid" ++ tail, "start"));
+}
+
+test "selected qualified payloads use the same type for access, return and layout" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const api = struct { pub const Context = struct { n: ";
+    const body =
+        \\ }; };
+        \\const U = union(enum) {
+        \\    ctx: if (mode != .ideal)
+    ;
+    const tail =
+        \\ else noreturn,
+        \\    val: u8,
+        \\    const Mode = enum { ideal, unsafe };
+        \\    const mode: Mode = switch (@import("builtin").target.cpu.arch) { .x86_64 => .unsafe, else => .ideal };
+        \\};
+        \\fn get() U { return .{ .ctx = .{ .n = 42 } }; }
+        \\export fn start() u8 { const v = get(); return @intCast(v.ctx.n + @sizeOf(U) + @alignOf(U)); }
+    ;
+    try tests.checkSource(&s, head ++ "u64" ++ body ++ "api.Context" ++ tail, "start", 66);
+    try tests.checkSource(&s, head ++ "u16" ++ body ++ "api.Context" ++ tail, "start", 48);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "u16" ++ body ++ "@as(u8, 42)" ++ tail, "start"));
+}
+
+test "a target-selected slice validates all members before folding a search" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const std = @import("std");
+        \\const b = @import("builtin");
+        \\const found: bool = out: {
+        \\    const items: []const std.Target.Cpu.Arch = switch (b.target.os.tag) {
+        \\        .linux => &.{
+    ;
+    const tail =
+        \\        },
+        \\        else => &.{ .x86_64, .arm },
+        \\    };
+        \\    for (items) |item| {
+        \\        if (b.target.cpu.arch == item) break :out true;
+        \\    }
+        \\    break :out false;
+        \\};
+        \\const U = union(enum) { value: if (found) u64 else u8, none };
+        \\fn get() U { return .{ .value = 42 }; }
+        \\export fn start() u8 { const val = get(); return @intCast(val.value + @sizeOf(@TypeOf(val.value))); }
+    ;
+    try tests.checkSource(&s, head ++ ".aarch64, .x86_64" ++ tail, "start", 50);
+    try tests.checkSource(&s, head ++ ".aarch64, .x86" ++ tail, "start", 43);
+    try testing.expectError(error.InvalidBackendMember, s.begin(head ++ ".x86_64, .invalid" ++ tail, "start"));
+}
+
 test "imported target switches replay only the selected scalar" {
     const root: Session.Source = .{ .path = "root.zig", .bytes =
         \\const flags = @import("std").flags;
@@ -1013,6 +1306,40 @@ test "a selector replays its predicate namespace after the selected import suspe
     try testing.expectEqual(1, s.committed.?.reused);
 }
 
+test "optional many pointers follow target-selected integer aliases across edits" {
+    const prefix =
+        \\const lib = @import("width.zig");
+        \\export fn start() u8 {
+        \\    var a = [_]
+    ;
+    const suffix =
+        \\{ 17, 1025 };
+        \\    const items: ?[*]lib.Index = &a;
+        \\    const ptr = items orelse return 1;
+        \\    return @intCast(ptr[0] + ptr[1] - 1000);
+        \\}
+    ;
+    const select =
+        \\const arch = @import("builtin").cpu.arch;
+        \\pub const Index = switch (arch) { .alpha, .s390x => u16, else =>
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = prefix ++ "u32" ++ suffix },
+        .{ .path = "width.zig", .bytes = select ++ " u32 };" },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = select ++ " i32 };";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[1].bytes = select ++ " enum(u32) { a, b } };";
+    try testing.expectError(error.UnsupportedSignature, s.compileFiles(&files, "start"));
+    files[1].bytes = select ++ " u64 };";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[0].bytes = prefix ++ "u64" ++ suffix;
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "target-selected namespace aliases replay equal-width integer types" {
     const prefix =
         \\const b = @import("builtin");
@@ -1041,6 +1368,19 @@ test "target-selected namespace aliases replay equal-width integer types" {
         try tests.checkFiles(&s, &files, "start", expected);
     }
     try testing.expectEqual(s.committed.?.units.count(), s.committed.?.reused);
+}
+
+test "namespace selectors short-circuit chained boolean operands" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const a = false;
+        \\const b = true;
+        \\const X = if (a or a or a) struct { const bit = 1; } else struct { const bit = 4; };
+        \\const Y = if (b and a and @compileError("dead")) struct { const bit = 2; } else struct { const bit = 8; };
+        \\const Z = if (a or b or @compileError("dead")) struct { const bit = 16; } else struct { const bit = 32; };
+        \\export fn start() u32 { return X.bit | Y.bit | Z.bit; }
+    , "start", 28);
 }
 
 test "a local conditional namespace rebinds fields and calls across edits" {
@@ -1452,10 +1792,12 @@ test "unsupported scalar declarations point to the rejected part across moves an
         try tests.checkFiles(&s, &.{ root, call }, "main", 43);
         const minimum: Session.Source = .{ .path = "lib.zig", .bytes = prefix ++ "const n: u8 = @min(45, 44);" };
         try tests.checkFiles(&s, &.{ root, minimum }, "main", 44);
+        const sum: Session.Source = .{ .path = "lib.zig", .bytes = prefix ++ "const n: u8 = get(41) + 1; fn get(x: u8) u8 { return x; }" };
+        try tests.checkFiles(&s, &.{ root, sum }, "main", 42);
         try tests.checkFiles(&s, &.{ root, good }, "main", 42);
         inline for (.{
             .{ "const n: ?[3][]const u8 = undefined;", "?[3][]const u8", 10 },
-            .{ "const n: u8 = get(41) + 1; fn get(x: u8) u8 { return x; }", "get(41)", 18 },
+            .{ "const n: u8 = get(41) +% 1; fn get(x: u8) u8 { return x; }", "get(41)", 18 },
             .{ "const n = switch (@min(1, 2)) {\n 0 => 1,\n else => 2,\n};", "switch", 11 },
         }) |case| {
             const source = prefix ++ case[0];

@@ -78,6 +78,191 @@ test "extern fields retain a captured singleton enum's storage and identity" {
     try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "Other.only" ++ suffix, "start"));
 }
 
+test "an atomic exchange in a nested enum resolves its own name in the parent" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Footer = struct {
+        \\    const Modify = enum(u16) {
+        \\        none = 5, _,
+        \\        fn encode(m: Modify, ptr: *Modify) Modify {
+        \\            const low: u16 = @truncate(@intFromPtr(ptr));
+        \\            return @fromBackingInt(@backingInt(m) ^ low);
+        \\        }
+        \\        fn reset(m: *Modify) void {
+        \\            _ = @atomicRmw(Modify, m, .Xchg, .encode(.none, m), .monotonic);
+        \\        }
+        \\    };
+        \\    fn read() u16 {
+        \\        var m: Modify = .none;
+        \\        m.reset();
+        \\        return @backingInt(m.encode(&m));
+        \\    }
+        \\};
+        \\export fn start() u16 { return Footer.read(); }
+    , "start", 5);
+}
+
+test "a switch arm converts the backing integer in the enum field's context" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Count = enum(usize) { unknown = 99, _ };
+        \\const Trace = struct { skipped: Count };
+        \\fn build(n: usize) Trace {
+        \\    return .{ .skipped = switch (n) {
+        \\        else => @fromBackingInt(@intCast(n -| 1)),
+        \\        0, 100 => .unknown,
+        \\    } };
+        \\}
+        \\export fn start() usize {
+        \\    return @backingInt(build(3).skipped) + @backingInt(build(0).skipped);
+        \\}
+    , "start", 101);
+}
+
+test "enum methods receive the old exchange value and the current atomic load" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Cell = struct {
+        \\    state: State,
+        \\    const State = enum(u16) {
+        \\        a = 33, b = 89, _,
+        \\        fn identity(m: State, _: *State) State { return m; }
+        \\    };
+        \\    fn change(c: *Cell) State {
+        \\        return @atomicRmw(State, &c.state, .Xchg, .b, .monotonic).identity(&c.state);
+        \\    }
+        \\};
+        \\var cell: Cell = .{ .state = .a };
+        \\fn read(initial: ?*Cell) Cell.State {
+        \\    var c = initial.?;
+        \\    _ = &c;
+        \\    return @atomicLoad(
+    ;
+    const tail =
+        \\    ).identity(&c.state);
+        \\}
+        \\export fn start() u8 {
+        \\    if (cell.change() != .a) return 1;
+        \\    if (read(&cell) != .b) return 2;
+        \\    return 3;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "Cell.State, &c.state, .unordered" ++ tail, "start", 3);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Cell.State, &c.state, .release" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "u16, &c.state, .unordered" ++ tail, "start"));
+}
+
+test "imported backing constants track private sibling tags" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "const Kind = enum(u4) { a = 1, b = 5, _, ";
+    const suffix =
+        \\    pub const extra: Kind = @fromBackingInt(@intCast(@backingInt(base) + 3));
+        \\};
+        \\pub const bit = @backingInt(Kind.b);
+        \\pub const extra = @backingInt(Kind.extra);
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 { return (@as(u8, 1) << @intCast(lib.bit)) + lib.extra; }
+        },
+        .{ .path = "lib.zig", .bytes = prefix ++ "const base: Kind = @fromBackingInt(@intCast(7));" ++ suffix },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = prefix ++ "const base: Kind = .a;" ++ suffix;
+    try tests.checkFiles(&s, &files, "start", 36);
+    files[1].bytes = prefix ++ "const base: u4 = 7;" ++ suffix;
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
+test "qualified enum pointer parameters exchange tags without losing identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const io = @import("io.zig");
+        \\fn set(event: *io.Event) u32 {
+        \\    return @intFromEnum(@atomicRmw(io.Event, event, .Xchg, .is_set, .release));
+        \\}
+        \\export fn start() u32 {
+        \\    var event: io.
+    ;
+    const tail =
+        \\ = .waiting;
+        \\    const old = set(&event);
+        \\    return old * 10 + @intFromEnum(event);
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "Event" ++ tail },
+        .{ .path = "io.zig", .bytes = "pub const Event = enum(u32) { unset, waiting, is_set }; pub const Other = enum(u32) { unset, waiting, is_set };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 12);
+    files[0].bytes = head ++ "Other" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
+test "an enum field lends its own storage and keeps the receiver's constness" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const io = @import("io.zig");
+        \\const Group = struct { state: usize, event: io.Event };
+        \\fn set(event: *io.Event) u32 {
+        \\    return @intFromEnum(@atomicRmw(io.Event, event, .Xchg, .is_set, .release));
+        \\}
+        \\fn finish(wg: *
+    ;
+    const body =
+        \\Group) u32 { return set(&wg.event); }
+        \\export fn start() u32 {
+        \\    var group = Group{ .state = 3, .event = .waiting };
+        \\    const old = finish(&group);
+        \\    return old * 10 + @intFromEnum(group.event);
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = prefix ++ body },
+        .{ .path = "io.zig", .bytes = "pub const Event = enum(u32) { unset, waiting, is_set };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 12);
+    files[0].bytes = prefix ++ "const " ++ body;
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
+test "qualified enum constants keep their declared types across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const E = @import("flags.zig").Selected;
+        \\fn take(n: u32) u8 { return @intCast(n); }
+        \\export fn start() u8 { return
+    ;
+    const flags =
+        \\const Word = u8;
+        \\pub const Selected = if (false) void else enum(u8) {
+        \\    one = 1, two = 2, _,
+        \\    pub const code = seed + 3;
+        \\    pub const other: Word = 7;
+        \\    pub const alias: Selected = .two;
+        \\    const seed =
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = prefix ++ " take(E.code) + E.other + @backingInt(E.alias); }" },
+        .{ .path = "flags.zig", .bytes = flags ++ "9; };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 21);
+    files[1].bytes = flags ++ "30; };";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = prefix ++ " E.seed; }";
+    try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
+    files[0].bytes = prefix ++ " @backingInt(E.code); }";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "optional enum parameters preserve imported identity, null and all tag bits" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -630,6 +815,36 @@ test "version-selected defaults distinguish false from null and follow imported 
     // At the inclusive maximum the query becomes null, so use the fallback.
     s.linux_range.max = .{ .major = 6, .minor = 6, .patch = 0 };
     try tests.checkFiles(&s, &files, "start", 42);
+
+    // A guard can ignore the version, but the selected argument must still
+    // be valid. The incomplete literal on the dead edge is never demanded.
+    const select =
+        \\const b = @import("builtin");
+        \\const policy = @import("policy.zig");
+        \\const enabled = policy.allow(if (b.abi.isAndroid()) .{ .major = 34 } else
+    ;
+    const tail =
+        \\);
+        \\const api = if (enabled) @import("api.zig") else @compileError("dead");
+        \\export fn start() u8 { return api.read(); }
+    ;
+    files[1].bytes = "pub fn read() u8 { return 42; }";
+    files[0].bytes = select ++ ".{ .major = 2, .minor = 27, .patch = 0 }" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = select ++ ".{ .major = 2, .minor = 27 }" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+
+    // Read the predicate as a scalar rather than selecting a namespace.
+    files[0].bytes =
+        \\const b = @import("builtin");
+        \\const policy = @import("policy.zig");
+        \\const flags = b.os.tag != .linux or
+        \\    (!b.abi.isAndroid() and policy.allow(.{ .major = 2, .minor = 32, .patch = 0 }));
+        \\export fn start() u8 { return if (flags) 42 else 7; }
+    ;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[2].bytes = "const answer = false;" ++ policy;
+    try tests.checkFiles(&s, &files, "start", 7);
 }
 
 test "file singleton keeps the signed tag of a target-selected enum" {
@@ -1107,6 +1322,27 @@ test "foreign pointer fields resolve computed sibling tags in the declaring name
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
 }
 
+test "nested enum method casts use the lexical enum and check the backing width" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Op = struct {
+        \\    const Index = enum(u8) {
+        \\        none = 255, _,
+        \\        fn from(i: usize) Index {
+        \\            const oi: Index = @fromBackingInt(@intCast(i));
+        \\            return oi;
+        \\        }
+        \\    };
+        \\};
+        \\export fn start() u8 { return @backingInt(Op.Index.from(
+    ;
+    const tail = ")); }";
+    try tests.checkSource(&s, head ++ "42" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "256" ++ tail, "start", error.OutOfRange);
+    try tests.checkSource(&s, head ++ "255" ++ tail, "start", 255);
+}
+
 test "nested enum method signatures follow the declaring namespace across alias edits" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -1118,6 +1354,7 @@ test "nested enum method signatures follow the declaring namespace across alias 
         \\        pub fn via(i: Alias) u8 { return @backingInt(i); }
         \\    };
         \\    const Other = enum(u8) { none = 255, _ };
+        \\    pub fn number(i: Index) u8 { return @backingInt(i); }
         \\    const Alias =
     ;
     var files = [_]Session.Source{
@@ -1127,6 +1364,7 @@ test "nested enum method signatures follow the declaring namespace across alias 
         \\const Actual = @import("api.zig").Group.Index;
         \\export fn start() u8 {
         \\    const i: Actual = @fromBackingInt(21);
+        \\    if (@import("api.zig").Group.number(i) != 21) return 0;
         \\    return i.number() + i.via();
         \\}
         },
@@ -1273,6 +1511,37 @@ test "generic optional enum returns keep the reification site" {
     const end = " = pick(A, true).?; return @backingInt(value); }";
     try tests.checkSource(&s, source ++ "A" ++ end, "start", 42);
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "B" ++ end, "start"));
+}
+
+test "methods on enum fields borrow the returned pointer's slot and access" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Item = struct {
+        \\    id: usize,
+        \\    op: Op,
+        \\    const Op = enum(u16) {
+        \\        clear = 3, set = 17, _,
+        \\        fn reset(self: *Op) void {
+        \\            if (@intFromPtr(self) != @intFromPtr(&cell) + 8) unreachable;
+        \\            self.* = .clear;
+        \\        }
+        \\    };
+        \\    fn get() *Item { return &cell; }
+        \\};
+        \\var cell: Item = undefined;
+        \\export fn start() u16 {
+        \\    const p:
+    ;
+    const tail =
+        \\ = .get();
+        \\    p.op.reset();
+        \\    return @intFromEnum(cell.op);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " *Item" ++ tail, "start", 3);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " *const Item" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ " *Item" ++ tail, "start", 3);
 }
 
 test "nested enum methods borrow the caller's tag at runtime and comptime" {
@@ -1656,6 +1925,54 @@ test "integer switch rechecks translated enumerators used only as labels" {
     }, "main"));
 }
 
+test "inferred endian members resolve in their defining file across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "const target_info = @import(\"builtin\"); pub const Endian = enum { big, little, pub const host = ";
+    const query = "target_info.target.cpu.arch.endian(); };";
+    const root =
+        \\fn read(comptime order: Order) u8 { return if (order == .little) 42 else 7; }
+        \\export fn start() u8 { return read(.host); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "const Order = @import(\"std\").lang.Endian;" },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes = prefix ++ query },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = root ++ "const Order = enum { big, little, const host = @import(\"builtin\").cpu.arch.endian(); };";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[0].bytes = root ++ "const Order = @import(\"std\").lang.Endian;";
+    files[2].bytes = prefix ++ "17; };";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[2].bytes = prefix ++ "Endian.big; };";
+    try tests.checkFiles(&s, &files, "start", 7);
+    files[2].bytes = prefix ++ "Other.big; }; const Other = enum { big, little };";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[2].bytes = prefix ++ ".big; };";
+    try tests.checkFiles(&s, &files, "start", 7);
+    files[2].bytes = prefix ++ query;
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
+test "target stack growth follows builtin aliases in comparisons and switches" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const direction = platform.target.stackGrowth();
+        \\export fn start() u8 {
+        \\    if (direction == .up) return 1;
+        \\    if (switch (comptime platform.target.stackGrowth()) { .up => true, .down => false }) return 3;
+        \\    return switch (direction) { .up => 2, .down => 42 };
+        \\}
+    ;
+    const builtin = "const platform = @import(\"builtin\");";
+    try tests.checkSource(&s, builtin ++ body, "start", 42);
+    const other = "const platform = struct { const target = struct {}; };";
+    try testing.expectError(error.UnknownFunction, s.begin(other ++ body, "start"));
+    try tests.checkSource(&s, builtin ++ body, "start", 42);
+}
+
 test "target byte order arguments retain std.lang.Endian identity" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -1706,6 +2023,22 @@ test "integer type queries follow enum aliases and capture comptime integer swit
     try tests.checkFiles(&s, &files, "widths", 83);
 }
 
+test "methods replay selected sibling enum constants in their declaring scope" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "const Config = struct { const Mode = enum(u8) { ";
+    const select = " }; const mode: Mode = switch (@import(\"builtin\").target.cpu.arch) { .x86_64 => ";
+    const tail =
+        \\, else => @compileError("inactive") };
+        \\    fn read() u8 { return @backingInt(mode); }
+        \\};
+        \\export fn start() u8 { return Config.read(); }
+    ;
+    try tests.checkSource(&s, head ++ "cold, warm, hot" ++ select ++ ".hot" ++ tail, "start", 2);
+    try tests.checkSource(&s, head ++ "cold, warm, hot" ++ select ++ ".warm" ++ tail, "start", 1);
+    try tests.checkSource(&s, head ++ "warm, hot, cold" ++ select ++ ".warm" ++ tail, "start", 0);
+}
+
 test "imported enum constants replay both the selected member and its definition" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -1717,9 +2050,13 @@ test "imported enum constants replay both the selected member and its definition
     const reordered = "const Mode = enum(u8) { hot, cold, warm }; ";
     const cold = "pub const mode: Mode = .cold;";
     const hot = "pub const mode: Mode = .hot;";
+    const selected = "pub const mode: Mode = switch (@import(\"builtin\").cpu.arch) { .x86, .x86_64 => ";
+    const inactive = ", else => @compileError(\"inactive\") };";
     for ([_]struct { [:0]const u8, u8, usize }{
         .{ first ++ hot, 2, 0 },
         .{ "const unused = 1; " ++ first ++ hot, 2, 1 },
+        .{ first ++ selected ++ ".hot" ++ inactive, 2, 1 },
+        .{ first ++ selected ++ ".warm" ++ inactive, 1, 0 },
         .{ reordered ++ hot, 0, 0 },
         .{ reordered ++ cold, 1, 0 },
         .{ reordered ++ cold, 1, 1 },
@@ -1735,6 +2072,8 @@ test "imported enum constants replay both the selected member and its definition
         }, "start", edit[1]);
         try testing.expectEqual(edit[2], s.committed.?.reused);
     }
+    try testing.expectError(error.MissingMember, s.begin(first ++ selected ++ ".missing" ++ inactive ++
+        "export fn start() u8 { return @backingInt(mode); }", "start"));
 }
 
 test "private calls resolve aliases in the declaring file and recheck imported enum tags" {
@@ -2302,6 +2641,72 @@ test "record copies preserve a returned union with an opaque record alternative"
     try tests.checkSource(&s, "const Long = struct { bytes: [4]u8, port: u32 };" ++ body, "start", 536);
 }
 
+test "a forwarded union materializes its nested record with the imported field's identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const types =
+        \\const File = @import("file.zig");
+        \\const Op = union(enum) {
+        \\    read: Read, stop,
+        \\    pub const Read = struct { file: File };
+        \\};
+        \\const Box = struct { op: Op };
+    ;
+    const active = "export fn start() u8 { return pass(.{ .op = .{ .read = .{ .file = .{ .handle = 37 } } } }); }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = types ++
+            \\fn read(op: Op) u8 {
+            \\    switch (op) {
+            \\        .read => |o| return o.file.handle,
+            \\        .stop => return 2,
+            \\    }
+            \\}
+            \\fn pass(b: Box) u8 { return read(b.op); }
+        ++ active },
+        .{ .path = "file.zig", .bytes = "handle: u8," },
+        .{ .path = "other.zig", .bytes = "handle: u8," },
+    };
+    try tests.checkFiles(&s, &files, "start", 37);
+    files[0].bytes = types ++
+        \\fn pass(b: Box) u8 { return b.op.read.file.handle; }
+        \\export fn start() u8 { return pass(.{ .op = .stop }); }
+    ;
+    try tests.checkFiles(&s, &files, "start", error.ReachedUnreachable);
+    files[0].bytes = types ++
+        \\const Other = @import("other.zig");
+        \\fn get(file: Other) u8 { return file.handle; }
+        \\fn pass(b: Box) u8 { return get(b.op.read.file); }
+    ++ active;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
+test "a copied slice with an unevaluated default retains its actual storage lifetime" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const types =
+        \\const File = @import("file.zig");
+        \\const Read = struct { file: File, header: []const u8 = &.{} };
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = types ++
+            \\fn read(r: Read) u8 { const copy = r; return copy.file.handle + copy.header[0]; }
+            \\export fn start() u8 { return read(.{ .file = .{ .handle = 35 }, .header = "A" }); }
+        },
+        .{ .path = "file.zig", .bytes = "handle: u8," },
+    };
+    try tests.checkFiles(&s, &files, "start", 100);
+    files[0].bytes = types ++
+        \\fn read(r: Read) []const u8 { const copy = r; return copy.header; }
+        \\fn leak() []const u8 {
+        \\    var local = [_]u8{65};
+        \\    _ = &local;
+        \\    return read(.{ .file = .{ .handle = 35 }, .header = &local });
+        \\}
+        \\export fn start() u8 { return leak()[0]; }
+    ;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+}
+
 test "sibling union storage follows imported fields of an inline record payload" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -2328,6 +2733,36 @@ test "sibling union storage follows imported fields of an inline record payload"
     try testing.expectEqual(1, s.committed.?.reused);
     try tests.checkFiles(&s, &files, "start", 104);
     try testing.expectEqual(2, s.committed.?.reused);
+}
+
+test "pointer fields require the captured union declaration even after alias edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const Inner = @import("inner.zig").Inner;
+        \\const Message = struct { address: *const Target, n: u8 };
+        \\fn read(n: usize) u8 {
+        \\    var rows: [2]Inner = undefined;
+        \\    rows[0] = .{ .small = 11 };
+        \\    rows[1] = .{ .small = 7 };
+        \\    var sum: u8 = 0;
+        \\    for (rows[0..n]) |*item| {
+        \\        const v = item.*;
+        \\        const m: Message = .{ .address = item, .n = v.small };
+        \\        sum += m.n;
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn start() u8 { return read(2); }
+        \\
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "const Target = Inner;" },
+        .{ .path = "inner.zig", .bytes = "pub const Inner = union(enum) { small: u8, big: u32 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 18);
+    files[0].bytes = root ++ "const Target = union(enum) { small: u8, big: u32 };";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
 test "imported sibling union layout accepts record aliases and slice variants" {

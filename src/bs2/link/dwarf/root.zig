@@ -9,6 +9,38 @@ const testing = std.testing;
 const Atom = @import("atom").Atom;
 const import_path = @import("import_path");
 
+/// x86_64 .eh_frame for naked functions that explicitly end the caller chain.
+/// One shared CIE, then fixed-size FDEs in text order. The initial location
+/// is PC-relative, either bound by the executable or relocated by the linker.
+pub const Frames = struct {
+    pub const cie = "\x14\x00\x00\x00\x00\x00\x00\x00" ++
+        "\x01zR\x00\x01\x78\x10\x01\x1b" ++ // code scale 1, data scale -8, RIP, pcrel sdata4
+        "\x0c\x07\x08\x90\x01\x00\x00"; // CFA = RSP + 8, RIP at CFA - 8
+    pub const stride = 24;
+    pub const pc_offset = 8;
+
+    pub fn count(atoms: []const Atom) usize {
+        var n: usize = 0;
+        for (atoms) |a| n += @intFromBool(a.undefined_rip != null);
+        return n;
+    }
+
+    pub fn write(w: *Writer, offset: usize, delta: i32, a: Atom) !void {
+        try w.writeInt(u32, stride - 4, .little);
+        try w.writeInt(u32, @intCast(offset + 4), .little); // distance back to CIE
+        try w.writeInt(i32, delta, .little);
+        try w.writeInt(u32, @intCast(a.code.len), .little);
+        try w.writeByte(0); // no augmentation data
+        if (a.undefined_rip.? == 0) {
+            try w.splatByteAll(0, 5); // DW_CFA_nop, no location change at entry
+        } else {
+            try w.writeByte(0x04); // DW_CFA_advance_loc4
+            try w.writeInt(u32, @intCast(a.undefined_rip.?), .little);
+        }
+        try w.writeAll("\x07\x10"); // DW_CFA_undefined RIP
+    }
+};
+
 pub const Dwarf = struct {
     files: Files,
     header_size: u32,

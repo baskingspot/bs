@@ -99,19 +99,22 @@ const Unit = struct {
     // Only @src bakes the declaration's absolute position into the code.
     observed_column: ?u32,
     rows: []const Atom.Row,
+    undefined_rip: ?usize,
     // One runtime binding per relocation, followed by query-only dependencies.
     dependencies: []const Sema.Dependency,
     relocations: []TextReloc,
-    aliases: std.ArrayList([]const u8) = .empty,
+    aliases: std.ArrayList(Atom.Alias) = .empty,
     retention: Sema.Retention,
     evaluated: bool,
     reads_error_codes: bool,
+    reads_output_mode: bool,
     state: Scheduler.State,
     may_io: bool = true,
 
     fn saveCode(u: *Unit, arena: Allocator, code: x86.Code) !void {
         u.state = .{ .done = try arena.dupe(u8, code.bytes) };
         u.rows = try arena.dupe(Atom.Row, code.rows);
+        u.undefined_rip = code.undefined_rip;
         for (u.relocations, code.rel32) |*r, offset| r.offset = offset;
     }
 
@@ -185,6 +188,7 @@ const Snapshot = struct {
         tables: std.ArrayList(constant_data.GlobalTable) = .empty,
         assembly: module_asm.Symbols = .empty,
         data_aliases: std.StringHashMapUnmanaged(std.ArrayList([]const u8)) = .empty,
+        weak_exports: std.array_hash_map.String([]const u8) = .empty,
         needs_error_table: bool = false,
         needs_error_names: bool = false,
 
@@ -439,9 +443,12 @@ const Snapshot = struct {
             // Advance only after success so a missing file retries this check.
             while (queue.checked < queue.checks.items.len) : (queue.checked += 1) {
                 const check = queue.checks.items[queue.checked];
-                var caller: Files.Decl = .init(check.file, check.file.program.zir.getDeclaration(check.index), "");
+                // Local method ordinals restart at zero in every comptime block.
+                const symbol = try scratch.print(":check:{d}:{s}:{d}", .{ check.file.path.len, check.file.path, @backingInt(check.index) });
+                var caller: Files.Decl = .init(check.file, check.file.program.zir.getDeclaration(check.index), symbol);
                 caller.enclosing = check.enclosing;
                 var evaluation = Comptime.init(session.gpa, scratch, a);
+                evaluation.function_exports = .empty;
                 var sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
                 sema.checkDeclaration(check.index) catch |err| {
                     if (err == error.MissingFile) return s.files.missing.?;
@@ -450,6 +457,16 @@ const Snapshot = struct {
                 };
                 for (evaluation.templates.items) |template| {
                     try module_asm.parse(queue.scratch, &queue.assembly, try queue.scratch.dupe(u8, template));
+                }
+                for (evaluation.function_exports.?.items) |exp| {
+                    if (exp.weak) {
+                        if (s.output == .object or s.output == .library) return error.UnsupportedLinkage;
+                        _ = try queue.weak_exports.getOrPutValue(queue.scratch, exp.name, exp.target);
+                        continue;
+                    }
+                    const slot = try queue.assembly.getOrPut(queue.scratch, exp.name);
+                    if (slot.found_existing) return error.DuplicateSymbol;
+                    slot.value_ptr.* = .{ .global = true, .function = true, .target = exp.target };
                 }
                 try queue.follow(s, &sema, &targets);
             }
@@ -474,6 +491,7 @@ const Snapshot = struct {
                 continue;
             }
             const i = queue.next(s.units.count()) orelse break;
+            s.files.reads_output_mode = false;
             const key = queue.work.keys()[i];
             const work = queue.work.values()[i];
             const quota = if (work == .function) work.function.quota else 0;
@@ -492,6 +510,7 @@ const Snapshot = struct {
                 break :blk prev.units.getPtr(key);
             } else null;
             const valid = old != null and old.?.instance_quota == quota and session.committed.?.files.sameTarget(&s.files) and
+                (!old.?.reads_output_mode or session.committed.?.files.output_mode == s.files.output_mode) and
                 (old.?.observed_column == null or std.mem.eql(u8, session.committed.?.files.root_module, s.files.root_module)) and
                 std.mem.eql(u8, old.?.file, file.path) and old.?.valid(source, decl) and
                 (!old.?.reads_error_codes or session.committed.?.files.codes.sameMapping(try s.files.errorCodes(a)));
@@ -688,6 +707,7 @@ const Snapshot = struct {
                 .line = decl.src_line + 1,
                 .observed_column = if (reuse) old.?.observed_column else if (sema.observed_position) decl.src_column else null,
                 .rows = if (reuse) try a.dupe(Atom.Row, old.?.rows) else &.{},
+                .undefined_rip = if (reuse) old.?.undefined_rip else null,
                 .reads = reads,
                 .scalars = scalars,
                 .imports = imports,
@@ -696,6 +716,7 @@ const Snapshot = struct {
                 .retention = if (reuse) old.?.retention else sema.retention,
                 .evaluated = sema.evaluations.items.len != 0,
                 .reads_error_codes = if (reuse) old.?.reads_error_codes else evaluation.reads_error_codes,
+                .reads_output_mode = s.files.reads_output_mode or (reuse and old.?.reads_output_mode),
                 .state = undefined,
             };
             if (reuse) {
@@ -730,7 +751,13 @@ const Snapshot = struct {
         for (queue.assembly.keys(), queue.assembly.values()) |name, symbol| {
             const target = try symbol.resolve(s.units.contains(name) or s.data.contains(name));
             const unit = s.units.getPtr(target) orelse return error.MissingSymbol;
-            try unit.aliases.append(a, try a.dupe(u8, name));
+            try unit.aliases.append(a, .{ .name = try a.dupe(u8, name), .weak = false });
+        }
+        for (queue.weak_exports.keys(), queue.weak_exports.values()) |name, target| {
+            if (s.units.contains(name) or queue.assembly.contains(name)) continue;
+            if (s.data.contains(name)) return error.DuplicateSymbol;
+            const unit = s.units.getPtr(target) orelse return error.MissingSymbol;
+            try unit.aliases.append(a, .{ .name = name, .weak = true });
         }
         try s.checkRetention(session, scratch);
         if (queue.selection != null) {
@@ -740,17 +767,114 @@ const Snapshot = struct {
         return null;
     }
 
+    // Resolve each forwarding step against this revision, not the callee
+    // seen when the caller was compiled. A chain longer than the unit count
+    // repeats a body; leave cycles to the conservative retention check.
+    fn consumesBytes(s: *const Snapshot, first: usize, inputs: call_borrow.Inputs) bool {
+        var sources = inputs;
+        var index = first;
+        for (0..s.units.count()) |_| {
+            const unit = &s.units.values()[index];
+            sources = unit.retention.byte_uses.forwarded(sources) orelse return false;
+            if (sources.count() == 0) return true;
+            if (unit.relocations.len != 1 or unit.relocations[0].kind != .call) return false;
+            index = s.units.getIndex(unit.relocations[0].target) orelse return false;
+        }
+        return false;
+    }
+
+    fn externalResult(s: *const Snapshot, first: TextReloc, args: call_borrow.Words) bool {
+        var edge = first;
+        var inputs = call_borrow.Origin.resolve(args, call_borrow.unknown);
+        for (0..s.units.count()) |_| {
+            if (edge.kind != .call) return false;
+            const unit = s.units.getPtr(edge.target) orelse return false;
+            switch (unit.retention.origin) {
+                .unknown => return false,
+                .static => return true,
+                .call => |call| {
+                    edge = unit.relocations[call.binding];
+                    inputs = call_borrow.Origin.resolve(call.args, inputs);
+                },
+                .syscall => |words| return call_borrow.Origin.mapping(call_borrow.Origin.resolve(words, inputs)),
+            }
+        }
+        return false;
+    }
+
+    fn rejectOutput(session: *Session, callee: *const Unit) !void {
+        const site = callee.retention.scratch_output.?.site;
+        try session.saveDiagnostic(.at(callee.file, .{ .line = callee.line + site.line, .column = site.column }, .{ .expression_failure = error.UnsupportedBody }));
+        return error.UnsupportedBody;
+    }
+
+    // A private output is a promise by every direct caller. An exported
+    // alias or an address-taken function has callers we cannot check.
+    fn checkOutputs(s: *const Snapshot, session: *Session) !void {
+        for (s.units.values()) |*u| {
+            if (u.retention.scratch_output != null and u.aliases.items.len != 0) return rejectOutput(session, u);
+            for (u.bindings(), u.relocations) |*dep, r| {
+                if (!r.targetsCode()) continue;
+                const callee = s.units.getPtr(r.target) orelse continue;
+                const output = callee.retention.scratch_output orelse continue;
+                if (r.kind != .call or dep.scratch_input != output.slot) return rejectOutput(session, callee);
+            }
+        }
+        for (s.data.values()) |data| for (data.pointers) |ptr| {
+            if (ptr.encoding != .callback64) continue;
+            const callee = s.units.getPtr(ptr.target) orelse continue;
+            if (callee.retention.scratch_output != null) return rejectOutput(session, callee);
+        };
+    }
+
+    // A returned address stays in this narrow-result frame: every call
+    // gets only stack allocations, and only those arguments can be written.
+    // A helper may pass loaded words to methods that cannot write at all.
+    fn closedFrame(s: *const Snapshot, u: *const Unit) bool {
+        if (!u.retention.stack_arguments) return false;
+        for (u.bindings(), u.relocations) |*dep, r| {
+            if (!dep.local_records or r.kind != .call) return false;
+            const helper = s.units.getPtr(r.target) orelse return false;
+            if (helper.retention.writes != .forwarding) return false;
+            for (helper.relocations) |method| {
+                if (method.kind != .call) return false;
+                const leaf = s.units.getPtr(method.target) orelse return false;
+                if (leaf.retention.writes != .reader) return false;
+            }
+        }
+        return true;
+    }
+
     // Recheck the resolved graph, including reused callers. A body edit
     // can turn a consumer into a setter without changing its signature.
     fn checkRetention(s: *const Snapshot, session: *Session, scratch: Allocator) !void {
         const units = s.units.values();
+        // Even without a known descriptor store, a used opaque input can
+        // expose an untracked destination. Require the current direct body.
+        var guarded = false;
+        var expanded_calls = false;
+        var outputs = false;
         for (units) |*u| {
-            if (u.retention.stores_descriptor) break;
-        } else return;
-        guarded: for (units) |*u| {
-            if (u.retention.check_indirect != null or u.retention.check_expanded != null) break;
-            for (u.bindings()) |*dep| if (dep.check_retention != null) break :guarded;
-        } else return;
+            if (u.retention.scratch_output != null) outputs = true;
+            if (u.retention.check_indirect != null or u.retention.check_expanded != null) guarded = true;
+            for (u.bindings(), u.relocations) |*dep, r| {
+                if (dep.expanded_borrow != null) expanded_calls = true;
+                if (dep.require_external) |proof| if (!s.externalResult(r, proof.args)) {
+                    try session.saveDiagnostic(.at(u.file, .{ .line = u.line + proof.site.line, .column = proof.site.column }, .{ .expression_failure = error.UnsupportedBody }));
+                    return error.UnsupportedBody;
+                };
+                const site = dep.check_retention orelse continue;
+                guarded = true;
+                if (!dep.require_view and dep.require_unused.count() == 0) continue;
+                if (r.kind == .call) if (s.units.getPtr(r.target)) |callee| {
+                    if ((!dep.require_view or callee.retention.returns_view) and dep.require_unused.subsetOf(callee.retention.unused_inputs)) continue;
+                };
+                try session.saveDiagnostic(.at(u.file, .{ .line = u.line + site.line, .column = site.column }, .{ .expression_failure = error.UnsupportedBody }));
+                return error.UnsupportedBody;
+            }
+        }
+        if (outputs) try s.checkOutputs(session);
+        if (!guarded) return;
 
         // Route indirect calls through one extra node. Taking an address
         // makes a target possible, but does not itself call that function.
@@ -759,33 +883,73 @@ const Snapshot = struct {
         for (units, 0..) |*u, i| {
             if (u.retention.stores_descriptor) graph.publish(i);
             if (u.retention.calls_indirect) try graph.call(scratch, i, indirect);
-            for (u.relocations) |r| {
+            for (u.bindings(), u.relocations) |*dep, r| {
                 if (!r.targetsCode()) continue;
-                const callee = s.units.getIndex(r.target) orelse continue;
-                try graph.call(scratch, if (r.kind == .call) i else indirect, callee);
+                const caller = if (r.kind == .call) i else indirect;
+                // An unresolved body can retain its inputs even when no
+                // lowered body in the snapshot stores a descriptor.
+                const callee = s.units.getIndex(r.target) orelse {
+                    graph.publish(caller);
+                    continue;
+                };
+                // A helper linking only this frame's records cannot publish
+                // them. Recheck its writes even when the caller was reused.
+                if (dep.local_records and u.retention.writes == .frame and units[callee].retention.writes == .inputs) continue;
+                try graph.call(scratch, caller, callee);
             }
         }
         for (s.data.values()) |data| for (data.pointers) |ptr| {
             if (ptr.encoding != .callback64) continue;
-            const callee = s.units.getIndex(ptr.target) orelse continue;
+            const callee = s.units.getIndex(ptr.target) orelse {
+                graph.publish(indirect);
+                continue;
+            };
             try graph.call(scratch, indirect, callee);
         };
         graph.propagate();
 
         for (units, 0..) |*u, i| {
-            if (!graph.retains(i)) continue;
             const site: Location = blk: {
-                if (u.retention.check_expanded) |site| break :blk site;
+                if (u.retention.check_expanded) |site| if (graph.retains(i)) break :blk site;
                 if (u.retention.check_indirect) |site| if (graph.retains(indirect)) break :blk site;
+                const closed = s.closedFrame(u);
                 for (u.bindings(), u.relocations) |*dep, r| {
                     const site = dep.check_retention orelse continue;
-                    if (graph.retains(s.units.getIndex(r.target).?)) break :blk site;
+                    const target = s.units.getIndex(r.target) orelse break :blk site;
+                    // An opaque write need not be a typed descriptor store.
+                    // Check even graphs without publishers on every replay.
+                    const proof = dep.sources;
+                    const unused = units[target].retention.unused_inputs;
+                    const private = dep.local_records and u.retention.writes == .frame and units[target].retention.writes == .inputs;
+                    if (private or closed or !graph.retains(target)) if (proof.fallback) |slots| {
+                        if (slots.subsetOf(unused)) continue;
+                    };
+                    if (r.kind != .call or !proof.unused.subsetOf(unused)) break :blk site;
+                    if (!proof.records.subsetOf(units[target].retention.record_inputs)) break :blk site;
+                    if (proof.bytes.count() != 0) {
+                        if (s.consumesBytes(target, proof.bytes)) continue;
+                    } else if (proof.records.count() != 0) continue;
+                    break :blk site;
                 }
                 continue;
             };
             try session.saveDiagnostic(.at(u.file, .{ .line = u.line + site.line, .column = site.column }, .{ .expression_failure = error.UnsupportedBody }));
             return error.UnsupportedBody;
         }
+        // An erased destination requires a closed proof. Seeing no typed
+        // stores among address-taken functions does not prove a callback
+        // cannot retain a local descriptor through opaque storage.
+        if (!expanded_calls) return;
+        graph.publish(indirect);
+        graph.propagate();
+        for (units) |*u| for (u.bindings(), u.relocations) |*dep, r| {
+            const site = dep.expanded_borrow orelse continue;
+            if (r.kind == .call) if (s.units.getIndex(r.target)) |target| {
+                if (!graph.retains(target)) continue;
+            };
+            try session.saveDiagnostic(.at(u.file, .{ .line = u.line + site.line, .column = site.column }, .{ .expression_failure = error.UnsupportedBody }));
+            return error.UnsupportedBody;
+        };
     }
 };
 
@@ -939,6 +1103,11 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
     const files = &d.snapshot.files;
     const previous = if (s.committed) |*prev| &prev.files else &Files.empty;
     if (files.observed == 0) {
+        files.output_mode = switch (d.snapshot.output) {
+            .object => .Obj,
+            .library => .Lib,
+            .implicit, .explicit => .Exe,
+        };
         if (files.modules.count() != 0) {
             files.root_module = try arena.dupe(u8, files.modules.keys()[0]);
         } else if (files.is_test) files.root_module = "test";
@@ -1051,10 +1220,13 @@ fn copyInput(arena: Allocator, input: ir.Function) !ir.Function {
     const values = try arena.dupe(ir.Value, input.values);
     for (values) |*v| if (v.kind == .call) {
         v.kind.call.abi = try v.kind.call.abi.save(arena);
+    } else if (v.kind == .register_stores) {
+        v.kind.register_stores.ops = try arena.dupe(ir.Naked, v.kind.register_stores.ops);
     };
     return .{
         .trace = input.trace,
         .values = values,
+        .naked = if (input.naked) |ops| try arena.dupe(ir.Naked, ops) else null,
         .arguments = try arena.dupe(ir.Ref, input.arguments),
         .blocks = try arena.dupe(ir.Block, input.blocks),
         .result = input.result,
@@ -1148,6 +1320,7 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
             .aliases = u.aliases.items,
             .line = u.line,
             .rows = u.rows,
+            .undefined_rip = u.undefined_rip,
             .code = u.state.done,
         };
     }

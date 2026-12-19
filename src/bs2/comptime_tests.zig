@@ -72,11 +72,13 @@ test "type-producing calls lend comptime integer slices to expanded helpers" {
         \\}
         \\fn Select(comptime T: type) type {
         \\    var values = @typeInfo(T).@"enum".field_values[0..3].*;
+        \\    const before = values;
         \\    swap(
     ;
     const end =
         \\values[1..]);
         \\    if (values[0] != 9 or values[1] != 3 or values[2] != -2) @compileError("wrong swap");
+        \\    if (before[1] != -2 or before[2] != 3) @compileError("aliased copy");
         \\    return u32;
         \\}
         \\export fn start() usize { return @sizeOf(Select(E)); }
@@ -282,6 +284,44 @@ test "comptime call takes the destination type of a union field" {
         \\    return u.x;
         \\}
     , "start", 31);
+}
+
+test "a local record lends indexed comptime elements across method calls" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const E = enum(i8) { a = 9, b = -2, c = 3 };
+        \\fn exchange(comptime T: type, a: *T, b: *T) void {
+        \\    const tmp = a.*;
+        \\    a.* = b.*;
+        \\    b.* = tmp;
+        \\}
+        \\fn pass(ctx: anytype) void {
+        \\    var i: usize = 1;
+        \\    while (i < 3) : (i += 1) ctx.step(i);
+        \\}
+        \\fn run(comptime T: type, items: []T) void {
+        \\    const C = struct {
+        \\        data: []
+    ;
+    const tail =
+        \\T,
+        \\        pub fn step(self: @This(), i: usize) void {
+        \\            if (self.data[i] < self.data[i - 1]) exchange(T, &self.data[i], &self.data[i - 1]);
+        \\        }
+        \\    };
+        \\    pass(C{ .data = items });
+        \\}
+        \\fn Select(comptime T: type) type {
+        \\    var values = @typeInfo(T).@"enum".field_values[0..3].*;
+        \\    run(comptime_int, &values);
+        \\    if (values[0] != -2 or values[1] != 3 or values[2] != 9) @compileError("wrong order");
+        \\    return u32;
+        \\}
+        \\export fn start() usize { return @sizeOf(Select(E)); }
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 4);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ tail, "start"));
 }
 
 test "array layout observes the executed field stores at the query across edits" {
@@ -2151,6 +2191,51 @@ test "statement blocks run on the temporary graph in functions and tests" {
     if (tests.native) try tests.executeOutput(suite, .{ .exited = 0 }, "\x00");
 }
 
+test "nested comptime loops push independent ranges and charge both back edges" {
+    const source =
+        \\const Range = struct { a: usize, b: usize, leftmost: bool };
+        \\fn reduce(a: usize, b: usize) usize {
+        \\    var stack: [@bitSizeOf(usize)]Range = undefined;
+        \\    var range = Range{ .a = a, .b = b, .leftmost = true };
+        \\    var top: usize = 0;
+        \\    var total: usize = 0;
+        \\    while (true) {
+        \\        while (true) {
+        \\            const len = range.b - range.a;
+        \\            if (len <= 1) {
+        \\                if (range.leftmost) total += 1;
+        \\                total = total *% 10 +% range.a;
+        \\                break;
+        \\            }
+        \\            const mid = range.a + len / 2;
+        \\            stack[top] = .{ .a = mid, .b = range.b, .leftmost = false };
+        \\            top += 1;
+        \\            range.b = mid;
+        \\        }
+        \\        if (top == 0) break;
+        \\        top -= 1;
+        \\        range = stack[top];
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() usize {
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    // A single leading 1 followed by each leaf of [2, 7) in order.
+    const check = "comptime { if (reduce(2, ";
+    const end = ") != 123456) unreachable; } return 0; }";
+    try s.begin(source ++ check ++ "7" ++ end, "start");
+    s.cancel();
+    try testing.expectError(error.ReachedUnreachable, s.begin(source ++ check ++ "6" ++ end, "start"));
+    // One call, 500 pushes and 500 pops. Neither break repeats a loop.
+    const large = "return comptime reduce(2, 503); }";
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(source ++ large, "start"));
+    try testing.expectEqual(1000, s.diagnostic.?.reason.branch_quota);
+    try s.begin(source ++ "@setEvalBranchQuota(1001);" ++ large, "start");
+    s.cancel();
+}
+
 test "comptime record assignment reads the old fields before replacing the value" {
     const prefix =
         \\fn check(ok: bool) void {
@@ -2335,7 +2420,7 @@ test "a folded return iterates reflected names in declaration order" {
     try tests.checkSource(&s, source, "start", 354);
 }
 
-test "quota operands fold calls inside comptime blocks only" {
+test "quota operands fold calls inside comptime blocks but not runtime functions" {
     var s = Session.init(gpa);
     defer s.deinit();
     const entry = "fn budget(n: u32) u32 { return n + 10; } export fn start() u8 { ";
@@ -2344,6 +2429,28 @@ test "quota operands fold calls inside comptime blocks only" {
     try tests.checkSource(&s, prefix ++ "500" ++ suffix, "start", 17);
     try testing.expectError(error.BranchQuotaExceeded, s.begin(prefix ++ "400" ++ suffix, "start"));
     try testing.expectError(error.RuntimeArgument, s.begin(entry ++ "@setEvalBranchQuota(2 * budget(500)); return 17; }", "start"));
+}
+
+test "type factories evaluate quota calls before spending the budget on inline loops" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\var runtime: usize = 2;
+        \\fn budget(n: usize) usize { return n * 600; }
+        \\fn Factory(comptime T: type) type {
+        \\    const len = @sizeOf(T);
+        \\    @setEvalBranchQuota(budget(
+    ;
+    const tail =
+        \\) + 1);
+        \\    inline for (0..1001) |_| {}
+        \\    return struct { pub const count = 2; };
+        \\}
+        \\export fn start() usize { return Factory(u16).count; }
+    ;
+    try tests.checkSource(&s, head ++ "len" ++ tail, "start", 2);
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(head ++ "len - 1" ++ tail, "start"));
+    try testing.expectError(error.RuntimeArgument, s.begin(head ++ "len + runtime" ++ tail, "start"));
 }
 
 test "generic format calls compute the branch quota from the specialized slice" {

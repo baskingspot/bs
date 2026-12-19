@@ -7,6 +7,35 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a record field guard skips later bindings on null and propagates errors on success" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Part = struct {
+        \\    n: u8,
+        \\    pub const none: Part = .{ .n = 19 };
+        \\};
+        \\const Result = struct { first: u8, part: Part };
+        \\fn get(text: []const u8) error{Empty}!Part {
+        \\    if (text.len == 0) return error.Empty;
+        \\    return .{ .n = text[0] };
+        \\}
+        \\fn resolve(input: ?[]const u8) error{Empty}!Result {
+        \\    return .{ .first = 5, .part = b: {
+        \\        const text = input orelse break :b .none;
+        \\        const sub = text[1..];
+        \\        break :b try get(sub);
+        \\    } };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = resolve(null) catch return 1;
+        \\    const b = resolve("a!") catch return 2;
+        \\    _ = resolve("x") catch return a.part.n + b.part.n + b.first;
+        \\    return 0;
+        \\}
+    , "start", 57);
+}
+
 test "a returning initializer runs the selected stores and defers without binding a value" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -92,6 +121,113 @@ test "nested catch breaks carry payload writes and skip both tails after cleanup
     , "start", 49);
 }
 
+test "selected conditional block unwinds returns and breaks at different scopes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum { ok, fail, other };
+        \\fn mark(log: *u32, n: u32) void { log.* = log.* * 10 + n; }
+        \\fn pick(log: *u32, code: E) error{Busy}!u8 {
+        \\    defer mark(log, 5);
+        \\    errdefer mark(log, 4);
+        \\    const result: E = if (false) @compileError("unused") else blk: {
+        \\        defer mark(log, 2);
+        \\        errdefer mark(log, 1);
+        \\        const err = code;
+        \\        if (err == .ok) return 7;
+        \\        if (err == .fail) return error.Busy;
+        \\        break :blk err;
+        \\    };
+        \\    mark(log, 3);
+        \\    return if (result == .other) 8 else 0;
+        \\}
+        \\export fn start() u8 {
+        \\    var log: u32 = 0;
+        \\    const a = pick(&log, .ok) catch return 1;
+        \\    if (a != 7 or log != 25) return 2;
+        \\    log = 0;
+        \\    const b = pick(&log, .fail) catch 9;
+        \\    if (b != 9 or log != 1245) return 3;
+        \\    log = 0;
+        \\    const c = pick(&log, .other) catch return 4;
+        \\    if (c != 8 or log != 235) return 5;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "conditional value break propagates only the selected call before label cleanup" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Item = struct { n: u8 };
+        \\fn mark(log: *u32, digit: u32) void { log.* = log.* * 10 + digit; }
+        \\fn make(log: *u32, n: u8, fail: bool) error{Busy}!Item {
+        \\    mark(log, n);
+        \\    if (fail) return error.Busy;
+        \\    return .{ .n = n };
+        \\}
+        \\fn pick(log: *u32, first: ?u8, fail: bool) error{Busy}!u8 {
+        \\    defer mark(log, 6);
+        \\    errdefer mark(log, 5);
+        \\    const item = selected: {
+        \\        defer mark(log, 3);
+        \\        errdefer mark(log, 4);
+        \\        if (first) |n| break :selected try make(log, n, fail);
+        \\        break :selected try make(log, 2, fail);
+        \\    };
+        \\    mark(log, 7);
+        \\    return item.n;
+        \\}
+        \\export fn start() u8 {
+        \\    var log: u32 = 0;
+        \\    const a = pick(&log, 1, false) catch return 1;
+        \\    if (a != 1 or log != 1376) return 2;
+        \\    log = 0;
+        \\    const b = pick(&log, null, false) catch return 3;
+        \\    if (b != 2 or log != 2376) return 4;
+        \\    log = 0;
+        \\    const c = pick(&log, 1, true) catch 9;
+        \\    if (c != 9 or log != 14356) return 5;
+        \\    log = 0;
+        \\    const d = pick(&log, null, true) catch 9;
+        \\    if (d != 9 or log != 24356) return 6;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    const image = try s.compile(source, "start");
+    defer s.gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "runtime record initializer selects a literal or propagates a fallible constructor" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct {
+        \\    n: u8,
+        \\    fn make(count: *u8, fail: bool) error{Busy}!Item {
+        \\        count.* += 1;
+        \\        if (fail) return error.Busy;
+        \\        return .{ .n = 23 };
+        \\    }
+        \\};
+        \\fn pick(skip: bool, fail: bool, count: *u8) error{Busy}!u8 {
+        \\    const item: Item = if (skip) .{ .n = 7 } else try .make(count, fail);
+        \\    count.* += 4;
+        \\    return item.n;
+        \\}
+        \\export fn start() u8 {
+        \\    var count: u8 = 0;
+        \\    const a = pick(true, true, &count) catch return 0;
+        \\    const b = pick(false, false, &count) catch return 1;
+        \\    const c = pick(false, true, &count) catch 2;
+        \\    return a + b + c + count;
+        \\}
+    , "start", 42);
+}
+
 test "optional imported record pointer keeps the selected local address" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -134,6 +270,38 @@ test "optional imported record pointer keeps the selected local address" {
         \\export fn start() u8 { return @intFromBool(pick(true)); }
     ;
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
+test "a labeled assignment runs only the selected calls in order around a local" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn push(p: *u8, x: u8) void { p.* = p.* * 10 + x; }
+        \\fn read(p: *u8) u8 { return p.*; }
+        \\fn run(b: bool, enabled: bool) u8 {
+        \\    var n: u8 = 0;
+        \\    var x: u8 = 9;
+        \\    if (enabled) {
+        \\        x = out: {
+        \\            if (b) {
+        \\                push(&n, 3);
+        \\                break :out read(&n);
+        \\            } else {
+        \\                push(&n, 1);
+        \\                const marker = read(&n);
+        \\                push(&n, 7);
+        \\                break :out read(&n) - marker;
+        \\            }
+        \\        };
+        \\        x += 2;
+        \\    }
+        \\    return n + x;
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(true, true) != 8 or run(false, false) != 9) return 1;
+        \\    return run(false, true);
+        \\}
+    , "start", 35);
 }
 
 test "both arms break to the same label and evaluate their locals once" {
@@ -686,6 +854,30 @@ test "a branch can initialize loop scratch and run an inner loop before breaking
     , "main", 43);
 }
 
+test "loop scratch survives only when every break defines it" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\export fn main() u32 {
+        \\    var x: u32 = undefined;
+        \\    var n: u32 = 0;
+        \\    while (true) {
+        \\        n += 1;
+        \\        if (n ==
+    ;
+    const tail =
+        \\) { x = 100 + n; break; }
+        \\        x = 10 * n;
+        \\        if (n == 3) break;
+        \\    }
+        \\    return x;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ " 2" ++ tail, "main", 102);
+    try tests.checkSource(&s, source ++ " 4" ++ tail, "main", 30);
+    try testing.expectError(error.Uninitialized, s.compile(source ++ " 2) break; x = n; if (n == 3) break; } return x; }", "main"));
+}
+
 test "a skipped store or zero-trip loop cannot define a local" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -715,6 +907,391 @@ test "indexed for carries only conditional updates through skipped iterations" {
     , "main");
     defer testing.allocator.free(image);
     if (tests.native) try tests.execute(image, .{ .exited = 6 });
+}
+
+test "nested switch transfers step only the named loop and distinguish exhaustion" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn score(stop: u8) u8 {
+        \\    var count: u8 = 0;
+        \\    var i: u8 = 0;
+        \\    send: while (i < 3) : (i += 1) {
+        \\        var j: u8 = 0;
+        \\        while (j < 2) : (j += 1) {
+        \\            for (0..2) |k| {
+        \\                count += 1;
+        \\                switch (k) {
+        \\                    0 => if (i == stop) break :send,
+        \\                    1 => continue :send,
+        \\                    else => continue,
+        \\                }
+        \\            }
+        \\        }
+        \\    } else count += 10;
+        \\    return count + i;
+        \\}
+        \\export fn start() u8 { return score(1) + score(4); }
+    ;
+    const image = try s.compile(source, "start");
+    defer testing.allocator.free(image);
+    try tests.checkImage(&.{.{ .path = "root.zig", .bytes = source }}, "start", 23, image);
+    if (tests.native) try tests.execute(image, .{ .exited = 23 });
+}
+
+test "guarded outer continue and break unwind all three iterations in reverse order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn mark(log: *u32, n: u32) void { log.* = log.* * 10 + n; }
+        \\fn score(stop: u8) u32 {
+        \\    var log: u32 = 0;
+        \\    var i: u8 = 0;
+        \\    send: while (i < 3) : (i += 1) {
+        \\        defer mark(&log, 1);
+        \\        var j: u8 = 0;
+        \\        while (j < 2) : (j += 1) {
+        \\            defer mark(&log, 2);
+        \\            for (0..2) |k| {
+        \\                defer mark(&log, 3);
+        \\                if (i == stop) break :send;
+        \\                if (k == 0) continue :send;
+        \\                mark(&log, 9);
+        \\            }
+        \\        }
+        \\    } else mark(&log, 4);
+        \\    return log + i;
+        \\}
+        \\export fn start() u32 { return score(1); }
+    , "start", 321322);
+}
+
+test "a loop initializes nested fields directly in a qualified union payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Clock = enum {
+        \\    real, awake,
+        \\    const Stamp = struct { raw: Raw, clock: Clock };
+        \\};
+        \\const Raw = struct { n: u8 };
+        \\const Timeout = union(enum) { none, deadline: Clock.Stamp };
+        \\fn score(limit: u8) u8 {
+        \\    var i: u8 = 0;
+        \\    var total: u8 = 0;
+        \\    while (i < limit) : (i += 1) {
+        \\        const timeout: Timeout = .{ .deadline = .{ .raw = .{ .n = i + 3 }, .clock = .awake } };
+        \\        total += timeout.deadline.raw.n;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 { return score(4); }
+    , "start", 18);
+}
+
+test "inferred block destructure snapshots distinct types before cleanup" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(n: u8) u8 {
+        \\    var x: u8 = n;
+        \\    const a, const b = pair: {
+        \\        defer x += 3;
+        \\        const y = x + 1;
+        \\        break :pair .{ y, x > 7 };
+        \\    };
+        \\    if (b) return a + x;
+        \\    return a;
+        \\}
+        \\export fn start() u8 { return choose(7) + choose(11); }
+    , "start", 34);
+}
+
+test "destructure keeps block locals through the stores and cleanup" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var saved: u8 = 0;
+        \\fn save(x: u8) void { saved = x; }
+        \\fn choose(n: u8) u8 {
+        \\    var total: u8 = 1;
+        \\    const a: u8, const b: u8 = pair: {
+        \\        var best: u8 = n;
+        \\        defer save(best);
+        \\        if (best < 10) best += 3;
+        \\        total += 4;
+        \\        break :pair .{ best, total };
+        \\    };
+        \\    return a + b + total + saved;
+        \\}
+        \\export fn start() u8 { return choose(6); }
+    , "start", 28);
+}
+
+test "optional capture breaks to a pointer before a mutating fallback" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = struct { next: ?*Node = null, n: u8 };
+        \\var a = Node{ .n = 3 };
+        \\var b = Node{ .n = 17 };
+        \\fn choose(head: ?*Node, other: ?*Node) u8 {
+        \\    var n: u8 = 1;
+        \\    const selected: *Node = get: {
+        \\        if (head) |p| { break :get p; } else { @branchHint(.cold); }
+        \\        n += 5;
+        \\        break :get other.?;
+        \\    };
+        \\    selected.n += n;
+        \\    return selected.n;
+        \\}
+        \\export fn start() u8 { return choose(&a, &b) + choose(null, &b); }
+    , "start", 27);
+}
+
+test "only label breaks reach the continuation after a terminating switch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn run(x: ?u8) u8 {
+        \\    var n: u8 = 1;
+        \\    while (n < 10) {
+        \\        done: {
+        \\            const v = x orelse break :done;
+        \\            n += 3;
+        \\            switch (v) {
+        \\                0 => return n,
+        \\                else => continue,
+        \\            }
+        \\        }
+        \\        return n + 20;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return run(null) + run(0) + run(1); }
+    , "start", 35);
+}
+
+test "nested else break carries writes and skips both tails after cleanup" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(outer: bool, ok: bool) u8 {
+        \\    var n: u8 = 1;
+        \\    done: {
+        \\        defer n += 2;
+        \\        if (outer) {
+        \\            if (ok) n += 4 else {
+        \\                defer n += 8;
+        \\                n += 16;
+        \\                break :done;
+        \\            }
+        \\            n += 32;
+        \\        }
+        \\        n += 64;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return choose(false, true) + choose(true, false) + choose(true, true); }
+    , "start", 197);
+}
+
+test "typed pointer destructures preserve selected aliases and access" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Node = struct { next: ?*Node = null, value: u8 };
+        \\var a = Node{ .value = 5 };
+        \\var b = Node{ .value = 11 };
+        \\fn bump(p: *Node) void { p.value += 1; }
+        \\fn choose(head: ?*Node, other: *Node, swap: bool) u8 {
+        \\    const first: *Node, const last: *const Node = pair: {
+        \\        if (swap) break :pair .{ other, head.? };
+        \\        break :pair .{ head.?, other };
+        \\    };
+    ;
+    const end = "} export fn start() u8 { return choose(&a, &b, true) + choose(&a, &b, false); }";
+    try tests.checkSource(&s, source ++ "first.value += 1; return last.value;" ++ end, "start", 17);
+    try tests.checkSource(&s, source ++ "bump(first); return last.value;" ++ end, "start", 17);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "bump(last); return first.value;" ++ end, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "last.value += 1; return first.value;" ++ end, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "first = other; return last.value;" ++ end, "start"));
+}
+
+test "guarded continue leaves the labeled scope and runs its cleanup before the step" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var calls: u8 = 0;
+        \\fn cleanup() void { calls += 1; }
+        \\fn sum(a: ?u8) u8 {
+        \\    var total: u8 = 0;
+        \\    var i: u8 = 0;
+        \\    retry: while (i < 3) : (i += 1) {
+        \\        add: {
+        \\            const x = a orelse break :add;
+        \\            defer cleanup();
+        \\            if (i == 1) continue :retry;
+        \\            total += x;
+        \\        }
+        \\        total += 1;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 { return sum(7) + sum(null) + calls; }
+    , "start", 22);
+}
+
+test "optional fallback exits only the labeled scope and preserves earlier writes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn sum(a: ?u8, b: ?u8) u8 {
+        \\    var total: u8 = 0;
+        \\    var i: u8 = 0;
+        \\    while (i < 2) : (i += 1) {
+        \\        add: {
+        \\            const x = a orelse break :add;
+        \\            total += x;
+        \\            const y = b orelse break :add;
+        \\            total += y;
+        \\        }
+        \\        total += 1;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 { return sum(null, 20) + sum(3, null) + sum(5, 11); }
+    , "start", 44);
+}
+
+test "loop destructures join optional fallback and guarded break but not a return" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = struct { next: ?*Node = null, value: u8 };
+        \\var node = Node{ .value = 13 };
+        \\fn choose(head: ?*Node, n: u8) u8 {
+        \\    var cur = head;
+        \\    var total: u8 = 0;
+        \\    while (true) {
+        \\        const ptr: ?*Node, const count: u8 = pair: {
+        \\            const p = cur orelse break :pair .{ null, 3 };
+        \\            const limit = p.value;
+        \\            if (limit > n) break :pair .{ p, limit };
+        \\            return n;
+        \\        };
+        \\        total += count;
+        \\        const found = ptr orelse return total;
+        \\        cur = found.next;
+        \\    }
+        \\}
+        \\export fn start() u8 { return choose(&node, 1) + choose(&node, 31); }
+    , "start", 47);
+}
+
+test "a loop initializer breaks with a slice from a fresh mutable iterator" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const It = struct {
+        \\    bytes: []const u8,
+        \\    fn first(it: *It) []const u8 {
+        \\        const old = it.bytes;
+        \\        it.bytes = old[1..];
+        \\        return old;
+        \\    }
+        \\};
+        \\fn count(input: []const u8) usize {
+        \\    var n: usize = 0;
+        \\    var i: usize = 0;
+        \\    while (i < 2) : (i += 1) {
+        \\        const line = line: {
+        \\            var split = It{ .bytes = input[i..] };
+        \\            break :line split.first();
+        \\        };
+        \\        n += line.len;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() usize { return count("abcd"); }
+    , "start", 7);
+}
+
+test "a labeled block break rejoins the loop body before its step" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn sum(limit: u8) u8 {
+        \\    var total: u8 = 0;
+        \\    var i: u8 = 0;
+        \\    while (i < limit) : (i += 1) {
+        \\        skip: {
+        \\            if (i == 1) break :skip;
+        \\            total += 10;
+        \\        }
+        \\        total += 1;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 { return sum(3); }
+    , "start", 23);
+}
+
+test "loop destructures join typed block exits before the next iteration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn sum(limit: u8) u8 {
+        \\    var total: u8 = 0;
+        \\    var i: u8 = 0;
+        \\    while (i < limit) : (i += 1) {
+        \\        const a: u8, const b: u8 = pair: {
+        \\            if (i == 1) break :pair .{ 7, 8 };
+        \\            break :pair .{ i, 2 };
+        \\        };
+        \\        total += a + b;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 { return sum(3); }
+    , "start", 21);
+}
+
+test "loop destructures bind call results and skip discarded projections" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pair(i: u8) struct { u8, u8 } { return .{ i, i + 3 }; }
+        \\fn sum(limit: u8) u8 {
+        \\    var total: u8 = 0;
+        \\    var i: u8 = 1;
+        \\    while (i <= limit) : (i += 1) {
+        \\        const a, const b = pair(i);
+        \\        const c, _ = pair(b);
+        \\        total += a + b + c;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 { return sum(4); }
+    , "start", 54);
+}
+
+test "a typed struct constant is initialized on each loop iteration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Point = struct { x: u8, y: u8 };
+        \\fn sum(limit: u8) u8 {
+        \\    var total: u8 = 0;
+        \\    var i: u8 = 1;
+        \\    while (i <= limit) : (i += 1) {
+        \\        const point: Point = .{ .x = i, .y = i + 1 };
+        \\        total += point.x + point.y;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 { return sum(4); }
+    , "start", 24);
 }
 
 test "while joins feed subsequent assignments and return guards without evaluating skipped divisions" {

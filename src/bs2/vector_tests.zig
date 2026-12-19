@@ -176,6 +176,119 @@ test "signed vector narrowing selects full masks at runtime and comptime" {
     try testing.expectEqual(42, try graph.execute(&.{}, &frames, &scratch, .{ .blocks = 128 }, &mem));
 }
 
+test "vector array results preserve lane order and padding across comptime copies" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn rows(x: u16) [2]@Vector(3, u16) {
+        \\    return .{ .{ x, 3, 5 }, .{ 7, 11, x + 1 } };
+        \\}
+        \\fn copy(x: [2]@Vector(3, u16)) [2]@Vector(3, u16) { return x; }
+        \\export fn start() u8 {
+        \\    var r = rows(13);
+        \\    const a = copy(r);
+        \\    r[0] = .{ 29, 31, 37 };
+        \\    const b = comptime copy(rows(17));
+        \\    if (@intFromPtr(a[0..]) % 16 != 0 or @intFromPtr(b[0..]) % 16 != 0) return 1;
+        \\    if (@intFromPtr(a[1..]) - @intFromPtr(a[0..]) != 16) return 2;
+        \\    if (a[0][0] != 13 or a[0][1] != 3 or a[0][2] != 5) return 3;
+        \\    if (a[1][0] != 7 or a[1][1] != 11 or a[1][2] != 14) return 4;
+        \\    return @intCast(b[0][0] + b[1][2] * 2 + r[0][2]);
+        \\}
+    , "start", 90);
+}
+
+test "vector array results specialize both dimensions" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn repeat(comptime n: usize, comptime m: usize, x: u32) [n]@Vector(m, u32) {
+        \\    return @splat(@splat(x));
+        \\}
+        \\export fn start() u8 {
+        \\    const a = repeat(3, 5, 17);
+        \\    const b = comptime repeat(2, 3, 11);
+        \\    return @intCast(a[2][4] + b[1][2] + a.len * 10 + b.len);
+        \\}
+    , "start", 60);
+}
+
+test "editing a vector array result alias resizes the caller's slot" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const V = @Vector(3, u16);
+        \\fn rows() Rows { return @splat(@splat(5)); }
+        \\export fn start() u8 { const r = rows(); return @intCast(r[1][1] + r.len); }
+    ;
+    try tests.checkSource(&s, "const Rows = [2]V;\n" ++ body, "start", 7);
+    try tests.checkSource(&s, "const Rows = [4]V;\n" ++ body, "start", 9);
+}
+
+test "a local uses sibling array and vector aliases from its factory" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime n: comptime_int) type {
+        \\    return struct {
+        \\        const Lane = @Vector(2 * n, u16);
+        \\        const Rows = [2]Lane;
+        \\        fn read(x: u16) u8 {
+        \\            var rows: Rows = undefined;
+        \\            rows[1] = @splat(x);
+        \\            return @intCast(rows[1][3]);
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Table(2).read(37); }
+    , "start", 37);
+}
+
+test "factory array parameters preserve vector rows, constness and alignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn Table(comptime n: comptime_int) type {
+        \\    return struct {
+        \\        const Lane = @Vector(2 * n, u16);
+        \\        const Rows = [2]Lane;
+        \\        fn write(comptime k: usize, dst: *Rows, src: Rows) void { dst[k] = src[0]; }
+        \\        fn read(src: *align(1) const Rows) u8 {
+    ;
+    const suffix =
+        \\        }
+        \\        fn run() u8 {
+        \\            var out: Rows = undefined;
+        \\            const rows: Rows = .{ .{ 3, 5, 11, 17 }, .{ 19, 23, 29, 31 } };
+        \\            write(1, out[0..], rows);
+        \\            return read(&out);
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Table(2).run(); }
+    ;
+    try tests.checkSource(&s, prefix ++ "return @intCast(src[1][2]);" ++ suffix, "start", 11);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "src[0] = src[1]; return 0;" ++ suffix, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "return natural(src); } fn natural(src: *const Rows) u8 { return @intCast(src[1][2]);" ++ suffix, "start"));
+}
+
+test "compound assignment evaluates vector row and lane destinations once" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn index(count: *u8) usize { count.* += 1; return 1; }
+        \\export fn start() u8 {
+        \\    const V = @Vector(4, u8);
+        \\    var rows: [2]V = .{ .{ 2, 3, 5, 7 }, .{ 11, 13, 251, 19 } };
+        \\    var count: u8 = 0;
+        \\    rows[index(&count)][2] +%= 8;
+        \\    rows[index(&count)] +%= rows[0];
+        \\    rows[1] ^= .{ 1, 2, 3, 4 };
+        \\    return count * 32 + rows[1][2] + rows[1][0];
+        \\}
+    , "start", 87);
+}
+
 test "wide vector lane borrows stay live while loaded words are snapshots" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1677,6 +1790,23 @@ test "generic native vectors follow erased and two-word inputs" {
     , "main", 42);
 }
 
+test "shuffle reads an array literal selected by a comptime switch" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn permute(comptime width: usize, x: @Vector(4, u32)) u8 {
+        \\    const order = switch (width) {
+        \\        4 => [_]i32{ 2, 0, 3, 1 },
+        \\        else => @compileError("bad width"),
+        \\    };
+        \\    const y = @shuffle(u32, x, undefined, order);
+        \\    if (y[0] != 19 or y[1] != 5 or y[2] != 71 or y[3] != 42) return 1;
+        \\    return @intCast(y[3]);
+        \\}
+        \\export fn main() u8 { return permute(4, .{ 5, 42, 19, 71 }); }
+    , "main", 42);
+}
+
 test "shuffle uses each operand's own bounds and preserves undefined mask positions" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -2894,6 +3024,21 @@ test "array coercions own their lanes across vector stores" {
         \\    return @intCast(b[16]);
         \\}
         \\export fn main() u8 { return probe(-2147483648); }
+    , "main", 42);
+}
+
+test "vector shifts infer splat counts from the left lane width" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn probe(x: @Vector(4, u32), n: u5) u8 {
+        \\    const a = x << @splat(n);
+        \\    const b = x >> @splat(1 +% n);
+        \\    if (a[0] != 0x80000000 or a[1] != 0 or a[2] != 0x80000000 or a[3] != 0) return 1;
+        \\    if (b[0] != 1 or b[1] != 8 or b[2] != 37 or b[3] != 42) return 2;
+        \\    return @intCast(b[3]);
+        \\}
+        \\export fn main() u8 { return probe(.{ 1, 8, 37, 42 }, 31); }
     , "main", 42);
 }
 

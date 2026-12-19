@@ -64,7 +64,7 @@ pub fn compareFresh(allocator: Allocator, source: [:0]const u8, entry: []const u
     try testing.expectEqualSlices(u8, image, actual);
 }
 
-pub const Outcome = error{ Overflow, OutOfRange, OutOfBounds, ReachedUnreachable, UnexpectedRemainder, DivisionByZero }!u64;
+pub const Outcome = error{ Overflow, OutOfRange, OutOfBounds, ReachedUnreachable, UnexpectedRemainder, DivisionByZero, Uninitialized }!u64;
 
 pub fn checkSource(s: *Session, source: [:0]const u8, entry: []const u8, expected: Outcome) !void {
     try checkFiles(s, &.{.{ .path = "root.zig", .bytes = source }}, entry, expected);
@@ -217,7 +217,7 @@ fn checkTargetImage(target: ?*const Session, files: []const Session.Source, entr
     }
     try fresh.beginFiles(files, entry);
     var frames: [8]ir.Frame = undefined;
-    var scratch: [256]u64 = undefined;
+    var scratch: [512]u64 = undefined;
     // Replay retains every call's storage, including batched multiword operands.
     var cells: [4096]memory.Cell = undefined;
     var mem = memory.Memory.init(&cells);
@@ -1185,6 +1185,31 @@ test "unused declarations still undergo lowering and cannot hide required roots"
     try testing.expectError(error.OutOfRange, s.begin("export fn main() u8 { const S = struct { fn f() align(3) u8 { return 1; } }; return S.f(); }", "main"));
     _ = try s.requestMain("root.zig");
     try testing.expectError(error.OutOfRange, s.supply("pub fn main() align(0) u8 { return 1; }"));
+}
+
+test "a C callback occupies one integer slot and preserves its own calling convention" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\fn apply(f: *const fn (usize) callconv(.c) u8, a: usize, b: u32, c: usize, d: ?*i32, e: usize, g: ?*i32) callconv(.c) u8 {
+        \\    if (d != null or g == null) return 1;
+        \\    return f(a + b + c + e) + @as(u8, @intCast(g.?.*));
+        \\}
+        \\export fn start() u8 {
+        \\    var id: i32 = 7;
+        \\    return @as(*const fn (*const fn (usize) callconv(.c) u8, usize, u32, usize, ?*i32, usize, ?*i32) callconv(.c) u8, &apply)(add, 1, 3, 9, null, 17, &id);
+        \\}
+    ;
+    const image = try s.compile(body ++ "fn add(n: usize) callconv(.c) u8 { return @intCast(n + 5); }", "start");
+    defer testing.allocator.free(image);
+    if (native) try execute(image, .{ .exited = 42 });
+    try testing.expectError(error.TypeMismatch, s.begin(body ++ "fn add(n: usize) u8 { return @intCast(n + 5); }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(body ++ "fn add(n: u32) callconv(.c) u8 { return @intCast(n + 5); }", "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin(
+        \\fn apply(f: *const fn () u8) callconv(.c) u8 { return f(); }
+        \\fn add() u8 { return 1; }
+        \\export fn start() u8 { return apply(add); }
+    , "start"));
 }
 
 test "extern declarations enforce the supported C signature before linking" {
@@ -3209,6 +3234,81 @@ test "a while saves the enclosing block result before cleanup and skips the fall
     try testing.expectEqual(70, try replay.execute(&.{ 0, 0 }, &.{done}, &scratch, 64));
 }
 
+test "a for initializes a tuple field in order before leaving the selected iteration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const R = struct { before: usize, pair: struct { usize, usize }, after: usize };
+        \\fn mark(p: *usize, digit: usize) usize {
+        \\    p.* = p.* * 10 + digit;
+        \\    return p.*;
+        \\}
+        \\fn pick(n: usize, stop: usize) usize {
+        \\    var x: usize = 0;
+        \\    const r: R = .{
+        \\        .before = mark(&x, 1),
+        \\        .pair = for (0..n) |i| {
+        \\            defer _ = mark(&x, 2);
+        \\            if (i < stop) continue;
+        \\            if (i == 1) break .{ mark(&x, 3), mark(&x, 4) };
+        \\            break
+    ;
+    const tail =
+        \\        } else .{ mark(&x, 7), mark(&x, 8) },
+        \\        .after = mark(&x, 9),
+        \\    };
+        \\    return r.before + r.pair.@"0" + r.pair.@"1" + r.after;
+        \\}
+        \\export fn start() u8 {
+        \\    if (pick(0, 0) != 1 + 17 + 178 + 1789) return 1;
+        \\    if (pick(1, 1) != 1 + 127 + 1278 + 12789) return 2;
+        \\    if (pick(3, 0) != 1 + 15 + 156 + 15629) return 3;
+        \\    if (pick(3, 1) != 1 + 123 + 1234 + 123429) return 4;
+        \\    return 42;
+        \\}
+    ;
+    try checkSource(&s, head ++ " .{ mark(&x, 5), mark(&x, 6) };" ++ tail, "start", 42);
+    try testing.expectError(error.ArrayLengthMismatch, s.begin(head ++ " .{ 5 };" ++ tail, "start"));
+    try testing.expectError(error.UnsupportedExpression, s.begin(head ++ " .{ true, 6 };" ++ tail, "start"));
+}
+
+test "breaking past a for field keeps assignments but skips exhaustion and the rest of the label" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\const R = struct { pair: struct { usize, usize }, last: usize };
+        \\fn step(i: usize, stop: usize) error{Wait, Full}!void {
+        \\    if (i == stop) return error.Wait;
+        \\    if (i == 7) return error.Full;
+        \\}
+        \\fn mark(p: *usize) usize { p.* += 10; return 9; }
+        \\fn pick(n: usize, stop: usize) usize {
+        \\    var x: usize = 4;
+        \\    var calls: usize = 0;
+        \\    done: {
+        \\        const r: R = .{ .pair = for (0..n) |i| {
+        \\            step(i, stop) catch |err| switch (err) {
+        \\                error.Wait => {
+        \\                    if (i != 0) break .{ 3, i };
+        \\                    x += 17;
+        \\                    break :done;
+        \\                },
+        \\                else => break .{ 5, i },
+        \\            };
+        \\            x += 1;
+        \\        } else .{ mark(&calls), n }, .last = mark(&calls) };
+        \\        x += r.pair.@"0" * 100 + r.pair.@"1";
+        \\    }
+        \\    return x + 21 + calls * 1000;
+        \\}
+        \\export fn start() usize {
+        \\    if (pick(0, 0) != 20925) return 1;
+        \\    if (pick(3, 1) != 10327) return 2;
+        \\    return pick(3, 0);
+        \\}
+    , "start", 42);
+}
+
 test "for values save either break operand before cleanup and call else only on exhaustion" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -4208,6 +4308,56 @@ test "inner terminal transfers can supply the outer loop's only update" {
     , "answer"));
 }
 
+test "exhaustive loop branches return or continue without reaching the tail" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn compare(xs: []const u8, ys: []const u8, calls: *u8) u8 {
+        \\    for (xs, 0..) |x, i| {
+        \\        calls.* += 1;
+        \\        if (i >= ys.len) {
+        \\            return 3;
+        \\        } else if (x == ys[i]) {
+        \\            continue;
+        \\        } else if (x < ys[i]) {
+        \\            return 5;
+        \\        } else {
+        \\            return 7;
+        \\        }
+        \\        return 99;
+        \\    }
+        \\    return 11;
+        \\}
+        \\export fn start() u8 {
+        \\    var calls: u8 = 0;
+        \\    if (compare("", "x", &calls) != 11 or compare("ab", "ab", &calls) != 11) return 1;
+        \\    if (compare("abc", "a", &calls) != 3 or compare("abc", "abd", &calls) != 5) return 2;
+        \\    if (compare("ab", "aa", &calls) != 7) return 3;
+        \\    return calls;
+        \\}
+    , "start", 9);
+}
+
+test "named continue in a conditional carries writes through the loop step" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn run(stop: u8) u8 {
+        \\    var i: u8 = 0;
+        \\    var n: u8 = 0;
+        \\    retry: while (i < 4) : (i += 1) {
+        \\        if (i < stop) {
+        \\            n += 3;
+        \\            continue :retry;
+        \\        }
+        \\        n += 1;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return run(2) * 10 + run(0); }
+    , "start", 84);
+}
+
 test "while steps run in order on fallthrough and continue but not break" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -4235,6 +4385,31 @@ test "while steps run in order on fallthrough and continue but not break" {
     for ([_]u64{ 0, 12, 15, 29, 29 }, 0..) |expected, n| {
         try testing.expectEqual(expected, try replay.execute(&.{n}, &.{}, &scratch, 64));
     }
+}
+
+test "while step calls run on continue and fallthrough but not break" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\const Cursor = struct {
+        \\    i: u8,
+        \\    fn advance(self: *Cursor) void { self.i += 1; }
+        \\};
+        \\fn run(limit: u8) u8 {
+        \\    var c = Cursor{ .i = 0 };
+        \\    var n: u8 = 0;
+        \\    while (c.i < limit) : (c.advance()) {
+        \\        n += 1;
+        \\        if (n == 2) continue;
+        \\        if (n == 4) break;
+        \\    }
+        \\    return c.i * 10 + n;
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(0) != 0 or run(2) != 22) return 1;
+        \\    return run(7);
+        \\}
+    , "start", 34);
 }
 
 test "while control transfers the current locals and runs only the selected calls" {

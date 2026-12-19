@@ -51,7 +51,8 @@ test "factory slice fields accept reflected array elements from another file" {
 test "factory pointer arrays keep nested record types through collisions and zero-bit keys" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    const source =
+    const prefix =
+        \\var saved: usize = 0;
         \\fn List(comptime K: type, comptime bits: comptime_int, comptime V: type) type {
         \\    const Index = @Int(.unsigned, bits);
         \\    return struct {
@@ -67,6 +68,8 @@ test "factory pointer arrays keep nested record types through collisions and zer
         \\            const i = Self.index(it.key);
         \\            it.next = self.heads[i];
         \\            self.heads[i] = it;
+    ;
+    const suffix =
         \\        }
         \\        fn find(self: *Self, k: K) ?*Item {
         \\            var current = self.heads[Self.index(k)];
@@ -94,8 +97,11 @@ test "factory pointer arrays keep nested record types through collisions and zer
         \\}
         \\export fn answer() u8 { return run(
     ;
-    try tests.checkSource(&s, source ++ "u3, 2, 3); }", "answer", 42);
-    try tests.checkSource(&s, source ++ "u0, 0, 1); }", "answer", 42);
+    const collisions = suffix ++ "u3, 2, 3); }";
+    try tests.checkSource(&s, prefix ++ collisions, "answer", 42);
+    // An edit to push alone can turn a link within the frame into an escape.
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "saved = @intFromPtr(it);" ++ collisions, "answer"));
+    try tests.checkSource(&s, prefix ++ suffix ++ "u0, 0, 1); }", "answer", 42);
 }
 
 test "factory methods specialize on signed comptime_int arguments" {
@@ -591,6 +597,60 @@ test "a sibling factory result carries the address of the caller's field" {
     try tests.checkSource(&s, valid, "start", 19);
 }
 
+test "factory methods distinguish captured comptime integers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Offset(comptime base: usize, comptime delta: comptime_int) type {
+        \\    return struct {
+        \\        fn value() u8 { return base + delta; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    return Offset(10, 2).value() + Offset(10,
+    ;
+    try tests.checkSource(&s, source ++ "3).value(); }", "start", 25);
+    try tests.checkSource(&s, source ++ "7).value(); }", "start", 29);
+}
+
+test "a factory method returns its sibling array alias at the specialized length" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Table(comptime n: comptime_int) type {
+        \\    return struct {
+        \\        const Row = [2 * n]u8;
+        \\        fn make() Row { return @splat(7); }
+        \\    };
+        \\}
+        \\export fn start() u8 { const row = Table(
+    ;
+    const end = ").make(); return @intCast(row[5] + row.len); }";
+    try tests.checkSource(&s, source ++ "3" ++ end, "start", 13);
+    try tests.checkSource(&s, source ++ "5" ++ end, "start", 17);
+    try testing.expectError(error.IndexOutOfBounds, s.begin(source ++ "2" ++ end, "start"));
+}
+
+test "optional typeof a many pointer preserves alignment and stride" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn advance(ptr: anytype, n: usize) ?@TypeOf(ptr) {
+        \\    if (n == 0) return null;
+        \\    return @alignCast(ptr + n);
+        \\}
+        \\export fn start() usize {
+        \\    const ptr: [*]align(8) const u16 = @ptrFromInt(32);
+        \\    if (advance(ptr, 0) != null) return 1;
+        \\    const next: [*]align(8) const u16 = advance(ptr,
+    ;
+    const end = ").?; return @intFromPtr(next); }";
+    try tests.checkSource(&s, source ++ "4" ++ end, "start", 40);
+    const image = try s.compile(source ++ "3" ++ end, "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .signal = .ILL });
+}
+
 test "an anytype borrow divides the caller's wide integer in place" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1014,6 +1074,373 @@ test "comptime unions preserve the declared type, active field and payload" {
     , "start"));
 }
 
+test "a selected record keeps its declaration when passed as a type argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Flavor = enum { first, second };
+        \\const flavor: Flavor = switch (@import("builtin").cpu.arch) { .x86_64 => .second, else => .first };
+        \\const Header = switch (flavor) {
+        \\    .first => extern struct { n: u8 },
+        \\    .second => extern struct { a: usize, b: usize },
+        \\};
+        \\inline fn view(comptime T: type, ptr: [*]u8) *T { return @ptrCast(@alignCast(ptr)); }
+        \\fn prepare(area: []u8) void {
+        \\    const p = view(Header, area.ptr + 8);
+        \\    p.b = 29;
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes: [24]u8 align(8) = @splat(0);
+        \\    prepare(&bytes);
+        \\    return bytes[16];
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 29);
+}
+
+test "generic result switches follow the callee's type aliases and only demand the selected arm" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const Api = @import("api.zig").Api;
+        \\const A = struct {};
+        \\const B = struct {};
+        \\const Impl = A;
+        \\const Word = u8;
+        \\export fn start() u8 { return @intCast(Api.pick(@as(u16, 298)) - 256); }
+    ;
+    const head =
+        \\pub const Api = struct {
+        \\    const A = struct {};
+        \\    const B = struct {};
+        \\    const Word = u16;
+        \\    const Impl =
+    ;
+    const body =
+        \\;
+        \\    pub fn pick(x: anytype) switch (Impl) {
+        \\        A => @compileError("wrong type"),
+        \\        B => Word,
+    ;
+    const tail =
+        \\        else => @compileError("wrong fallback"),
+        \\    } { return x; }
+        \\};
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = head ++ "B" ++ body ++ tail },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = head ++ "A" ++ body ++ tail;
+    try testing.expectError(error.ComptimeError, s.beginFiles(&files, "start"));
+    files[1].bytes = head ++ "B" ++ body ++ "Impl => u8," ++ tail;
+    try testing.expectError(error.DuplicateSwitchValue, s.beginFiles(&files, "start"));
+}
+
+test "ptrFromInt uses the captured layout of each local @This()" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn spawn(arg: anytype) u8 {
+        \\    const Args = @TypeOf(arg);
+        \\    const Instance = struct {
+        \\        args: Args,
+        \\        extra: u8,
+        \\        fn entry(raw: usize) callconv(.c) u8 {
+        \\            const self = @as(*@This(), @ptrFromInt(raw));
+        \\            return @intCast(self.args + self.extra);
+        \\        }
+        \\    };
+        \\    const instance = Instance{ .args = arg, .extra = 3 };
+        \\    return Instance.entry(@intFromPtr(&instance));
+        \\}
+        \\export fn start() u8 {
+        \\    return spawn(@as(u16, 17)) + spawn(@as(u32, 31));
+        \\}
+    , "start", 54);
+}
+
+test "local entry points retain tuple offsets across inline expansions" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pool = struct {
+        \\    const Header = struct { value: u32 };
+        \\    inline fn spawn(args: anytype, bytes: []u8) u8 {
+        \\        const Args = @TypeOf(args);
+        \\        const Instance = struct {
+        \\            args: Args,
+        \\            header: Header,
+        \\            fn entry(raw: usize) callconv(.c) u8 {
+        \\                const self = @as(*@This(), @ptrFromInt(raw));
+        \\                return read(&self.header.value);
+        \\            }
+        \\        };
+        \\        const p: *Instance = @ptrCast(@alignCast(&bytes[0]));
+        \\        return Instance.entry(@intFromPtr(p));
+        \\    }
+        \\};
+        \\fn read(p: *u32) u8 { return @intCast(p.*); }
+        \\fn run(a: u64, b: u16) u8 {
+        \\    var bytes: [16]u8 align(8) = @splat(0);
+        \\    bytes[0] = 13;
+        \\    bytes[8] = 29;
+        \\    return Pool.spawn(.{a}, &bytes) + Pool.spawn(.{b}, &bytes);
+        \\}
+        \\export fn start() u8 { return run(5, 7); }
+    , "start", 42);
+}
+
+test "generic many pointer casts preserve the result record and require its alignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Pair = extern struct { a: usize, b: usize };
+        \\inline fn view(comptime T: type, ptr: [*]u8) *T {
+        \\    return @ptrCast(
+    ;
+    const tail =
+        \\);
+        \\}
+        \\fn prepare(area: []u8) void {
+        \\    const p = view(Pair, area.ptr + 8);
+        \\    p.a = 13;
+        \\    p.b = 29;
+        \\    const first = view(usize, area.ptr);
+        \\    first.* = difference(p);
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes: [24]u8 align(8) = @splat(0);
+        \\    prepare(&bytes);
+        \\    return bytes[0] + bytes[8] + bytes[16];
+        \\}
+    ;
+    const read = "fn difference(p: *Pair) usize { return p.b - p.a; }";
+    const aligned = head ++ "@alignCast(ptr)" ++ tail;
+    try tests.checkSource(&s, aligned ++ read, "start", 58);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "ptr" ++ tail ++ read, "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(aligned ++
+        \\const Other = extern struct { a: usize, b: usize };
+        \\fn difference(p: *Other) usize { return p.b - p.a; }
+    , "start"));
+}
+
+test "comptime alignment takes a file or nested record's own type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const E = enum(u6) {
+        \\    weak = 0, half = 1, full = 2, big = 3, _,
+        \\    pub inline fn of(comptime T: type) E { return comptime fromBytes(@alignOf(T)); }
+        \\    fn fromBytes(n: usize) E { return @fromBackingInt(@intCast(@ctz(n))); }
+        \\};
+        \\fn take(comptime a: ?E) usize { return @backingInt(a.?); }
+        \\const Job = struct {
+        \\    bytes: []align(8) u8,
+        \\    fn read() usize { return take(.of(Job)); }
+        \\};
+        \\const Outer = struct {
+        \\    const Item = struct {
+        \\        n: u32,
+        \\        fn read() usize { return take(.of(Item)); }
+        \\    };
+        \\};
+        \\export fn start() usize { return Job.read() * 10 + Outer.Item.read(); }
+    ;
+    try tests.checkSource(&s, source, "start", 32);
+}
+
+test "optional dependent sentinel distinguishes absence from a null pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn classify(comptime T: type, comptime end: ?T) u8 {
+        \\    if (end) |value| {
+        \\        if (value == null) return 7;
+        \\        return value.?[0];
+        \\    }
+        \\    return 2;
+        \\}
+        \\fn forward(comptime T: type, comptime end: T) u8 {
+        \\    return classify(T, end);
+        \\}
+        \\export fn start() u8 {
+        \\    if (classify(?[*:0]const u8, null) != 2) return 1;
+        \\    if (forward(?[*:0]const u8, null) != 7) return 3;
+        \\    if (classify(?[*:0]const u8, "a") != 'a') return 4;
+        \\    return forward(?[*:0]const u8, "*");
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    const image = try s.compile(source, "start");
+    defer s.gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "computed slice result keeps a present null sentinel through the type helper" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Payload(comptime T: type, comptime end: ?T) type {
+        \\    if (end) |z| {
+        \\        return [:z]align(@alignOf(T)) const T;
+        \\    } else {
+        \\        return []align(@alignOf(T)) const T;
+        \\    }
+        \\}
+        \\fn make(comptime T: type, comptime end: ?T) error{Bad}!Payload(T, end) {
+        \\    return &.{"abc"};
+        \\}
+        \\fn forward(comptime T: type, comptime end: T) error{Bad}![:end]const T {
+        \\    return make(T, end);
+        \\}
+        \\export fn start() u8 {
+        \\    const a = forward(?[*:0]const u8, null) catch return 1;
+        \\    if (a[a.len] != null) return 2;
+        \\    const b = make(?[*:0]const u8, null) catch return 3;
+        \\    if (b.len != 1 or b[0].?[1] != 'b') return 4;
+        \\    const c = forward(?[*:0]const u8, @ptrFromInt(4096)) catch return 5;
+        \\    if (@intFromPtr(c[c.len].?) != 4096) return 6;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    const image = try s.compile(source, "start");
+    defer s.gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "null terminated many pointer keeps optional entries and the inner byte sentinel" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn fill(comptime T: type, comptime end: T, bytes: [*]align(8) u8, n: usize) error{Bad}![:end]T {
+        \\    const ptr: [*]align(@alignOf(T)) T = @ptrCast(bytes);
+        \\    const table = ptr[0..n + 1];
+        \\    table[n] = end;
+        \\    return table[0..n :end];
+        \\}
+        \\fn first(p: [*:0]const u8) u8 { return p[0] + p[1]; }
+        \\fn read(argv: [*:null]const ?[*:0]const u8) u8 {
+        \\    if (argv[1] != null or argv[3] != null) return 2;
+        \\    return first(argv[0].?) + first(argv[2].?);
+        \\}
+        \\fn forward(argv: [*:null]?[*:0]const u8) u8 {
+        \\    const result = read(argv);
+        \\    argv[1] = "a";
+        \\    return result;
+        \\}
+        \\export fn start() u8 {
+        \\    var buf: [32]u8 align(8) = undefined;
+        \\    const a = fill(
+    ;
+    const tail =
+        \\, &buf, 3) catch return 1;
+        \\    a[0] = "!";
+        \\    a[1] = null;
+        \\    a[2] = "\t";
+        \\    const result = forward(a.ptr);
+        \\    if (a[1].?[0] != 'a') return 3;
+        \\    return result;
+        \\}
+    ;
+    const source = head ++ "?[*:0]const u8, null" ++ tail;
+    try tests.checkSource(&s, source, "start", 42);
+    const image = try s.compile(source, "start");
+    defer s.gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "?[*]const u8, null" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "?[*:0]const u8, @ptrFromInt(4096)" ++ tail, "start"));
+}
+
+test "aligned pointer tables check the stored address before granting the sentinel" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn fill(comptime T: type, comptime end: T, bytes: [*]align(8) u8, n: usize) error{Bad}![:end]T {
+        \\    const ptr: [*]align(@alignOf(T)) T = @ptrCast(bytes);
+        \\    const table = ptr[0..n + 1];
+        \\    table[n] =
+    ;
+    const tail =
+        \\    return table[0..n :end];
+        \\}
+        \\export fn start() u8 {
+        \\    var buf: [24]u8 align(8) = undefined;
+        \\    const a = fill(?[*:0]const u8, null, &buf, 2) catch return 1;
+        \\    if (a[a.len] != null) return 2;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " end;" ++ tail, "start", 42);
+    if (tests.native) {
+        const image = try s.compile(head ++ " \"wrong\";" ++ tail, "start");
+        defer s.gpa.free(image);
+        try tests.execute(image, .{ .signal = .ILL });
+    }
+}
+
+test "fallible generic slice keeps its null pointer sentinel" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const make =
+        \\fn make(comptime T: type, comptime end: T, fail: bool) error{Bad}![:end]const T {
+        \\    if (fail) return error.Bad;
+        \\    return &.{"abc"};
+        \\}
+    ;
+    const source = make ++
+        \\export fn start() u8 {
+        \\    const a = make(?[*:0]const u8, null, false) catch return 1;
+        \\    if (a.len != 1 or a[0].?[2] != 'c') return 4;
+        \\    if (a[a.len] != null) return 2;
+        \\    _ = make(?[*:0]const u8, null, true) catch return 42;
+        \\    return 3;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    const image = try s.compile(source, "start");
+    defer s.gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+    try testing.expectError(error.TypeMismatch, s.compile(make ++
+        \\export fn start() u8 {
+        \\    _ = make(?[*:0]u8, null, false) catch return 1;
+        \\    return 0;
+        \\}
+    , "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(
+        \\fn make(comptime T: type, comptime U: type, comptime end: U) error{Bad}![:end]T {
+        \\    return error.Bad;
+        \\}
+        \\export fn start() u8 {
+        \\    _ = make(?[*:0]const u8, ?[*]const u8, null) catch return 1;
+        \\    return 0;
+        \\}
+    , "start"));
+}
+
+test "a dependent null sentinel preserves the optional many pointer type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn classify(comptime T: type, comptime end: T) u8 {
+        \\    if (end != null) return 1;
+        \\    if (@TypeOf(end) != T) return 3;
+        \\    if (T == ?[*:0]const u8) return 40;
+        \\    return 2;
+        \\}
+        \\fn forward(comptime T: type, comptime end: T) u8 {
+        \\    return classify(?[*:0]const u8, end);
+        \\}
+        \\export fn start() u8 { return forward(?[*:0]u8, null) +
+        \\
+    ;
+    try tests.checkSource(&s, head ++ "classify(?[*:1]const u8, null); }", "start", 42);
+    try tests.checkSource(&s, head ++ "classify(?[*:0]u8, null); }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "forward(?[*:1]const u8, null); }", "start"));
+}
+
 test "file records with comptime fields fold the selected return initializer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1158,6 +1585,29 @@ test "qualified array parameter bounds follow edits in the declaring namespace" 
     var clean = Session.init(testing.allocator);
     defer clean.deinit();
     try testing.expectError(error.TypeMismatch, clean.beginFiles(&files, "start"));
+}
+
+test "an unqualified array parameter bound follows the callee's imported constant" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const api = @import("api.zig");
+        \\const n = 7;
+        \\export fn start() u8 { return api.take([_]u8
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "{ 9, 42 }); }" },
+        .{ .path = "api.zig", .bytes =
+        \\const n = @import("bounds.zig").size;
+        \\pub fn take(a: [n]u8) u8 { return a[a.len - 1]; }
+        },
+        .{ .path = "bounds.zig", .bytes = "pub const size: usize = 2;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[2].bytes = "pub const size: usize = 3;";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[0].bytes = root ++ "{ 9, 42, 13 }); }";
+    try tests.checkFiles(&s, &files, "start", 13);
 }
 
 test "named comptime record arguments select contextual literals across edits" {
@@ -1983,6 +2433,31 @@ test "factory pointer results distinguish the slot from its pointee" {
     try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
     files[0].bytes = head ++ "fn slot() **Lib.Box(i32)" ++ store;
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    const clear =
+        \\Lib.Box(u32) { return @ptrCast(&raw); }
+        \\export fn start() usize {
+        \\    raw = @intFromPtr(&item);
+        \\    const ptr = slot().*;
+        \\    slot().* = undefined;
+        \\    ptr.value += 1;
+        \\    if (item != 43) return 0;
+        \\    return @intFromPtr(&raw);
+        \\}
+    ;
+    files[0].bytes = head ++ "fn slot() *const *" ++ clear;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[0].bytes = head ++ "fn slot() **" ++ clear;
+    try s.beginFiles(&files, "start");
+    var cells: [128]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "start", &mem);
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    const slot = try graph.execute(&.{}, &frames, &scratch, .{ .blocks = 32 }, &mem);
+    try testing.expect(slot != 0);
+    for (0..8) |i| try testing.expectError(error.Uninitialized, mem.load(slot + i, 1));
+    try s.generate();
+    testing.allocator.free(try s.finish());
     files[0].bytes = head ++
         \\fn one() *Lib.Box(u32) { return @ptrCast(&item); }
         \\export fn start() u32 { const ptr = one(); return ptr.value; }
@@ -2823,6 +3298,7 @@ test "imported factory literals retain captures, nested defaults and nominal typ
 
 test "try inside an aligned many pointer cast returns a borrowed typed slice" {
     const source =
+        \\const Entry = extern struct { n: u32, flags: u16 };
         \\const A = enum(u6) {
         \\    word = 2, _,
         \\    fn toByteUnits(a: A) usize { return @as(usize, 1) << @backingInt(a); }
@@ -2838,6 +3314,12 @@ test "try inside an aligned many pointer cast returns a borrowed typed slice" {
         \\    const ptr: [*]align(a.toByteUnits()) T = @ptrCast(try bytes(buf, @sizeOf(T), a, n));
         \\    return ptr[0..n];
         \\}
+        \\export fn records() u32 {
+        \\    var data = [_]u32{11, 3, 29, 5};
+        \\    const entries = view(&data, Entry, .word, 2) catch return 1;
+        \\    entries[1].n += 2;
+        \\    return entries[0].n + data[2];
+        \\}
         \\export fn start() u8 {
         \\    var data = [_]u32{0x0017000b, 29, 37};
         \\    const result = view(&data, u16, .word, 2) catch return 1;
@@ -2852,6 +3334,17 @@ test "try inside an aligned many pointer cast returns a borrowed typed slice" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     try tests.checkSource(&s, source, "start", 42);
+    try tests.checkSource(&s, source, "records", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++
+        \\fn cast(comptime T: type, p: [*]align(2) u8) u32 {
+        \\    const entries: [*]align(4) T = @ptrCast(p);
+        \\    return entries[0].n;
+        \\}
+        \\export fn weak() u32 {
+        \\    var data: [8]u8 align(2) = @splat(0);
+        \\    return cast(Entry, &data);
+        \\}
+    , "weak"));
 }
 
 test "generic method takes its file record by value through a This alias" {
@@ -3679,6 +4172,26 @@ test "factory methods forward captured and inferred result types across helper e
     }
 }
 
+test "computed record parameters keep the factory specialization of the result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Box(comptime T: type) type { return struct { value: T, tag: u8 }; }
+        \\fn make(comptime T: type, x: T) Box(T) { return .{ .value = x, .tag = 2 }; }
+        \\fn read(comptime T: type, extra: u8, box: Box(T), tail: u8) u8 {
+        \\    return @as(u8, @intCast(box.value)) + box.tag + extra + tail;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = make(u64, 5);
+        \\    const b = Box(u32){ .value = 13, .tag = 2 };
+        \\    return read(Input, 1, a, 3) + read(u32, 7, b, 9);
+        \\}
+        \\const Input =
+    ;
+    try tests.checkSource(&s, source ++ " u64;", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ " i64;", "start"));
+}
+
 test "type functions in generic results preserve slices and follow helper edits" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -3944,6 +4457,72 @@ test "factory slice elements keep their stride and child type across edits" {
     try tests.checkSource(&s, source ++ "0]; return 4; }", "start", 'a');
     try tests.checkSource(&s, source ++ "1]; return 4; }", "start", 'b');
     try testing.expectEqual(4, s.committed.?.reused);
+}
+
+test "factory slice aliases retain record identity and access" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Item = struct { value: u32 };
+        \\const Other = struct { value: u32 };
+        \\fn List(comptime T: type) type {
+        \\    return struct {
+        \\        const Slice = []
+    ;
+    const middle =
+        \\T;
+        \\        items: Slice,
+        \\        fn init(buffer: Slice) @This() { return .{ .items = buffer }; }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var buf: [2]Item = undefined;
+        \\    const list = List(
+    ;
+    const suffix =
+        \\).init(&buf);
+        \\    list.items[1].value = 73;
+        \\    return @intCast(buf[1].value);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ middle ++ "Item" ++ suffix, "start", 73);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const " ++ middle ++ "Item" ++ suffix, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ middle ++ "Other" ++ suffix, "start"));
+}
+
+test "forwarded factory pointees bind the defining namespace and null capture" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const Item = struct { value: u32, name: ?[]const u8 };
+        \\fn List(comptime T: type) type { return lib.Make(T, null); }
+        \\export fn start() u8 {
+        \\    var buf: [2]Item = undefined;
+        \\    var list = List(Item).init(&buf);
+        \\    set(&list);
+        \\    return @intCast(buf[1].value);
+        \\}
+        \\fn set(list: *List(
+    ;
+    const end = ")) void { list.items[1].value = 51; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "Item" ++ end },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Item = struct { value: u32, name: ?[]const u8 };
+        \\const Mode = enum { special };
+        \\pub fn Make(comptime T: type, comptime mode: ?Mode) type {
+        \\    return struct {
+        \\        const Slice = if (mode) |_| []const T else []T;
+        \\        items: Slice,
+        \\        pub fn init(buffer: Slice) @This() { return .{ .items = buffer }; }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 51);
+    files[0].bytes = root ++ "lib.Item" ++ end;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
 test "factory slice parameters preserve element stride and access per specialization" {
@@ -4225,6 +4804,110 @@ test "captured slices retain the array declaration and nominal child across edit
     try tests.checkSource(&s, valid ++ "red); return if (H == Pool.Handle(&Pool.blue)) 17 else 29; }", "start", 29);
 }
 
+test "anytype record slices borrow the elements and reflect the declared view" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Cell = extern struct { n: u32, extra: u16 };
+        \\fn bump(items: anytype) void { items[1].n += 3; }
+        \\fn read(items: anytype) usize {
+        \\    const info = @typeInfo(@TypeOf(items)).pointer;
+        \\    if (info.size != .slice) return 0;
+        \\    if (!info.attrs.@"const") return 1;
+        \\    return items[1].n + items.len + @alignOf(info.child);
+        \\}
+        \\export fn start() usize {
+        \\    var cells: [3]Cell = undefined;
+        \\    const slice: []Cell = &cells;
+        \\    slice[1].n = 36;
+        \\    const view: []const Cell = slice;
+    ;
+    try tests.checkSource(&s, source ++ "bump(slice); return read(view); }", "start", 46);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "bump(view); return read(view); }", "start"));
+}
+
+test "anytype incoming record slices preserve borrowed byte fields and child layout" {
+    const source =
+        \\const Location = struct { file: []const u8 };
+        \\const Symbol = struct { name: ?[]const u8, location: ?Location };
+        \\fn measure(items: anytype) usize {
+        \\    const info = @typeInfo(@TypeOf(items)).pointer;
+        \\    const T = info.child;
+        \\    const bytes: []u8 = @ptrCast(items);
+        \\    @memset(bytes, undefined);
+        \\    if (bytes.len != items.len * @sizeOf(T)) return 0;
+        \\    return bytes.len + @alignOf(info.child);
+        \\}
+        \\fn lend(items: []Symbol) usize { return measure(items); }
+        \\export fn start() usize {
+        \\    var a: [2]Symbol = undefined;
+        \\    const items: []Symbol = &a;
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const Location = struct { file: []const u8 };
+    const Symbol = struct { name: ?[]const u8, location: ?Location };
+    try tests.checkSource(&s, source ++ "return lend(items); }", "start", @sizeOf([2]Symbol) + @alignOf(Symbol));
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "return measure(items); }", "start"));
+}
+
+test "a generic incoming record slice cannot retain a second argument's local bytes" {
+    const source =
+        \\const Item = struct { bytes: []const u8 };
+        \\export fn start() usize {
+        \\    var items = [_]Item{.{ .bytes = "x" }};
+        \\    return lend(&items);
+        \\}
+        \\fn lend(items: []Item) usize {
+        \\    var a = [_]u8{ 9, 8 };
+        \\    return use(items, &a);
+        \\}
+        \\fn use(items: anytype, bytes: []const u8) usize {
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source ++ "return items[0].bytes.len + bytes.len; }", "start", 3);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "items[0].bytes = bytes; return items[0].bytes.len; }", "start"));
+}
+
+test "computed record slice result keeps alignment, constness and the caller's borrow" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const helper =
+        \\const Cell = extern struct { n: u32, extra: u16 };
+        \\fn View(comptime P: type) type {
+        \\    const info = @typeInfo(P).pointer;
+        \\    return @Pointer(.slice, info.attrs, info.child, null);
+        \\}
+        \\fn view(items: anytype) View(@TypeOf(items)) {
+        \\    if (@typeInfo(@TypeOf(items)).pointer.sentinel_ptr == null) return items;
+        \\    return items.ptr[0 .. items.len + 1];
+        \\}
+    ;
+    const caller = helper ++
+        \\export fn start() usize {
+        \\    var cells: [3]Cell align(8) = undefined;
+        \\    const slice: []align(8) Cell = &cells;
+        \\    const ro: []align(8) const Cell = slice;
+        \\    const dst = view(slice);
+        \\    dst[1].n = 39;
+        \\    const src = view(ro);
+        \\    const info = @typeInfo(@TypeOf(src)).pointer;
+        \\    if (info.attrs.@"align" != 8) return 1;
+    ;
+    try tests.checkSource(&s, caller ++ "return src[1].n + src.len; }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(caller ++ "src[1].n += 1; return src.len; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(helper ++
+        \\fn escape() *u32 {
+        \\    var cells: [3]Cell = undefined;
+        \\    const slice: []Cell = &cells;
+        \\    const v = view(slice);
+        \\    return &v[0].n;
+        \\}
+        \\export fn start() usize { return escape().*; }
+    , "start"));
+}
+
 test "anytype slice results preserve mutability and stride on replay" {
     const caller =
         \\fn pass(xs: anytype) @TypeOf(xs) { return part(xs); }
@@ -4367,6 +5050,66 @@ test "inline tuples keep the external record pointer through forwarding" {
         \\    return run(&state);
         \\}
     , "start", 42);
+}
+
+test "a forwarded record with an imported enum keeps its generic identity across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Kind = @import("kind.zig").Kind;
+        \\const Other = struct { bytes: []const u8, kind: Kind };
+        \\const View = struct {
+        \\    bytes: []const u8, kind: Kind,
+        \\    fn size(self:
+    ;
+    const tail =
+        \\    ) usize { return self.bytes.len + @backingInt(self.kind); }
+        \\};
+        \\fn read(v: anytype) usize { return v.size(); }
+        \\fn forward(args: anytype) usize { return read(args[0]); }
+        \\fn run(v: View) usize { return forward(.{v}); }
+        \\export fn start() usize { return run(.{ .bytes = "abc", .kind = .item }); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ " View" ++ tail },
+        .{ .path = "kind.zig", .bytes = "pub const Kind = enum(u8) { item = 39, _ };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "pub const Kind = enum(u16) { item = 513, _ };";
+    try tests.checkFiles(&s, &files, "start", 516);
+    files[0].bytes = head ++ " Other" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
+test "inline tuples snapshot slice records without exporting their storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const view = "const View = struct { bytes: []const u8, n: u8 };";
+    try tests.checkSource(&s, view ++
+        \\fn read(args: anytype) u8 { return args[0].bytes[1] + args[0].n; }
+        \\fn forward(args: anytype) u8 { return read(args); }
+        \\fn run(v: View) u8 {
+        \\    var copy = v;
+        \\    const args = .{copy};
+        \\    copy.n = 20;
+        \\    return forward(args);
+        \\}
+        \\export fn start() u8 { return run(.{ .bytes = "a!", .n = 9 }); }
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(view ++
+        \\fn leak(v: View) *const u8 { const args = .{v}; return &args[0].n; }
+        \\export fn start() u8 { return leak(.{ .bytes = "a!", .n = 9 }).*; }
+    , "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(view ++
+        \\fn read(args: anytype) []const u8 { return args[0].bytes[1..]; }
+        \\fn forward(v: View) []const u8 { return read(.{v}); }
+        \\fn leak() []const u8 {
+        \\    var buf = [_]u8{ 1, 2 };
+        \\    _ = &buf;
+        \\    return forward(.{ .bytes = &buf, .n = 9 });
+        \\}
+        \\export fn start() usize { return leak().len; }
+    , "start"));
 }
 
 test "inline tuples reject pointers projected from local records" {
@@ -4955,6 +5698,48 @@ test "local comparator captures a slice type and a void context type" {
         \\    return check([]const u8, words[0..2], {}, shorter);
         \\}
     , "start", 42);
+}
+
+test "direct anonymous comparators keep source sites and captured arguments distinct" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const source =
+        \\fn check(comptime T: type, ctx: anytype, comptime less: fn(@TypeOf(ctx), T, T) bool) u8 {
+        \\    return if (less(ctx, 2, 5)) 1 else 0;
+        \\}
+        \\fn run(comptime T: type, comptime mask: T) u8 {
+        \\    const a = check(T, {}, struct {
+        \\        fn cmp(_: void, x: T, y: T) bool { return (x ^ mask) < (y ^ mask); }
+        \\    }.cmp);
+        \\    const b = check(T, {}, struct {
+        \\        fn cmp(_: void, x: T, y: T) bool { return x > y; }
+        \\    }.cmp);
+        \\    return a * 2 + b;
+        \\}
+        \\export fn start() u8 { return run(u8, 0) * 10 + run(u8,
+    ;
+    const end = ") + run(comptime_int, 0) * 50; }";
+    try tests.checkSource(&s, source ++ "4" ++ end, "start", 120);
+    try tests.checkSource(&s, "const moved = 1;\n" ++ source ++ "4" ++ end, "start", 120);
+    try tests.checkSource(&s, source ++ "0" ++ end, "start", 122);
+}
+
+test "direct comparator arguments check the specialized prototype before use" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn check(comptime T: type, ctx: anytype, comptime less: fn(@TypeOf(ctx), T, T) bool) u8 {
+        \\    return if (less(ctx, 2, 5)) 42 else 1;
+        \\}
+        \\export fn start() u8 { return check(comptime_int, @as(u8, 1), struct { fn cmp(
+    ;
+    const end = " }.cmp); }";
+    try tests.checkSource(&s, head ++ "_: u8, a: comptime_int, b: comptime_int) bool { return a < b; }" ++ end, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "_: void, a: comptime_int, b: comptime_int) bool { return a < b; }" ++ end, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "_: u8, a: comptime_int, b: u8) bool { return a < b; }" ++ end, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "_: u8, a: comptime_int, b: comptime_int) u8 { return a + b; }" ++ end, "start"));
 }
 
 test "local comparators keep lexical owners and captured arguments across edits" {
@@ -5546,6 +6331,28 @@ test "comptime byte slices specialize by content across named edits and replay" 
         defer gpa.free(fresh);
         try testing.expectEqualSlices(u8, fresh, image);
     }
+}
+
+test "contextual byte literals specialize by ordered content like strings" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Options = struct { a: u8, b: u8 };
+        \\fn read(comptime cs: []const u8) u8 { return cs[0] * 10 + cs[1]; }
+        \\inline fn call(comptime opt: Options) u8 { return read(&.{ opt.a, opt.b }); }
+        \\export fn start() u8 {
+        \\    if (call(.{ .a = 2, .b = 7 }) != 27) return 1;
+        \\    if (call(.{ .a = 7, .b = 2 }) != 72) return 2;
+        \\    return read("\x02\x07");
+        \\}
+    , "start", 27);
+    // start and two read instances: the string reuses the first literal.
+    try testing.expectEqual(3, s.committed.?.units.count());
+    try testing.expectError(error.RuntimeArgument, s.compile(
+        \\fn read(comptime cs: []const u8) u8 { return cs[0]; }
+        \\fn call(v: u8) u8 { return read(&.{v}); }
+        \\export fn start() u8 { return call(3); }
+    , "start"));
 }
 
 test "tuple argument evaluates the selected arm once between its neighbors" {
@@ -6305,6 +7112,32 @@ test "inline calls rejoin the caller and follow body and convention edits" {
         .{ "inline fn f(x: u8) u8 { return x + 3; }\n" ++ calls, 16, 2, 1 },
         .{ body ++ calls, 25, 3, 1 },
     });
+}
+
+test "@call checks the pointee and mutability of saved record pointers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const State = struct { n: u8 };
+        \\const Other = struct { n: u8 };
+        \\fn worker(t: *State) void { t.n += 7; }
+        \\fn dispatch(comptime f: anytype, args: anytype) void { @call(.auto, f, args); }
+        \\fn run(t: *
+    ;
+    const body =
+        \\) void { dispatch(worker, .{t}); }
+        \\export fn start() u8 {
+        \\    var state:
+    ;
+    const tail =
+        \\ = .{ .n = 35 };
+        \\    run(&state);
+        \\    return state.n;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "State" ++ body ++ "State" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const State" ++ body ++ "State" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ body ++ "Other" ++ tail, "start"));
 }
 
 test "@call consumes saved tuple fields once in order across direct and indirect calls" {
@@ -7288,6 +8121,25 @@ test "reified integer parameters preserve sign and low bits across call storage 
     , "start", 0);
 }
 
+test "array results divide the inferred integer width" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn bytes(x: anytype) [@typeInfo(@TypeOf(x)).int.bits / 3]u8 {
+        \\    return @splat(9);
+        \\}
+        \\export fn start() usize {
+        \\    const a = bytes(@as(u8, 1));
+        \\    const b = bytes(@as(u16, 2));
+        \\    return a.len * 10 + b.len;
+        \\}
+    , "start", 25);
+    try testing.expectError(error.UnsupportedSignature, s.begin(
+        \\fn bad(x: anytype) [@typeInfo(@TypeOf(x)).int.bits / 0]u8 { return @splat(0); }
+        \\export fn start() usize { return bad(@as(u8, 1)).len; }
+    , "start"));
+}
+
 test "inline bitcast stores both words into an unaligned byte array" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -7638,6 +8490,30 @@ test "parameter peers and known equal-width peers resolve in query order" {
         4,
         0,
     }});
+}
+
+test "a type switch passes the selected namespace address through comptime anytype" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\const A = struct { const T = u64; fn get() u8 { return 3; } };
+        \\const B = struct { const T = u128; fn get() u8 { return 7; } };
+        \\fn read(comptime T: type, comptime ns: anytype) u8 {
+        \\    if (T != ns.T) @compileError("wrong namespace");
+        \\    return ns.get();
+        \\}
+        \\fn pick(comptime T: type) u8 {
+        \\    const p = switch (T) {
+        \\        u64 => if (@import("builtin").mode == .small) &B else &A,
+        \\        u128 => &B,
+        \\        else => unreachable,
+        \\    };
+        \\    return read(T, p);
+        \\}
+        \\export fn start() u8 { return 10 * pick(u64) + pick(u128); }
+    , "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 37 });
 }
 
 test "switch on peer type selects a primitive label or captures the actual type" {

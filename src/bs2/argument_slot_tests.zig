@@ -85,6 +85,7 @@ test "zero-bit parameters keep their types but only the byte and signed word cro
         \\const Z = struct { marker: void };
         \\const E = enum { only };
         \\fn pick(a: u8, b: void, c: u0, d: i16, e: [0]u8, z: Z, f: [2]void, g: E) !void {
+        \\    b;
         \\    const v = b;
         \\    const vv: void = if (a == 2) v else {};
         \\    if (c != 0 or e.len != 0 or f.len != 2 or g != .only or z.marker != {}) unreachable;
@@ -120,6 +121,11 @@ test "zero-bit parameters keep their types but only the byte and signed word cro
     const image = try s.finish();
     defer testing.allocator.free(image);
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
+
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn pick(c: u0) u8 { c; return 42; }
+        \\export fn start() u8 { return pick(0); }
+    , "start"));
 }
 
 test "erased arguments run between live reads and only the selected void arm runs" {

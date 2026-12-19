@@ -154,6 +154,56 @@ test "narrowing a runtime quad rounds once at the destination precision" {
     , "start", 42);
 }
 
+test "type switch returns a runtime element of the selected array literal" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(comptime T: type, i: usize) T {
+        \\    return switch (T) {
+        \\        f32 => ([4]f32{ 2.5, 1e2, 7, 0 })[i & 3],
+        \\        f64 => ([2]f64{ 1e22, 0.125 })[i & 1],
+        \\        else => unreachable,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (pick(f32, 4) != 2.5 or pick(f32, 1) != 100 or pick(f32, 7) != 0) return 1;
+        \\    if (pick(f64, 2) != 1e22 or pick(f64, 3) != 0.125) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "inline returns in either assigning arm skip the suffix without losing the other arm's float" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn convert(comptime T: type, x: u8, seen: *u8) ?T {
+        \\    var value: T = 0;
+        \\    if (x <= 10) {
+        \\        if (x == 8) return 3;
+        \\        value = @floatFromInt(x);
+        \\        value *= 2;
+        \\    } else {
+        \\        if (x == 11) return null;
+        \\        if (x == 12) return 0;
+        \\        value = @floatFromInt(x + 1);
+        \\    }
+        \\    seen.* += 1;
+        \\    return value;
+        \\}
+        \\fn probe(comptime T: type, x: u8, seen: *u8) T {
+        \\    return convert(T, x, seen) orelse 42;
+        \\}
+        \\fn check(comptime T: type) u8 {
+        \\    var seen: u8 = 7;
+        \\    if (probe(T, 8, &seen) != 3 or probe(T, 11, &seen) != 42 or probe(T, 12, &seen) != 0 or seen != 7) return 1;
+        \\    if (probe(T, 10, &seen) != 20 or probe(T, 14, &seen) != 15) return 2;
+        \\    return seen;
+        \\}
+        \\export fn start() u8 { return check(f32) * 10 + check(f64); }
+    , "start", 99);
+}
+
 test "computed extended result preserves bits beyond f64 in folded and runtime calls" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

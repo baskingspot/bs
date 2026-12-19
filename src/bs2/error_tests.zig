@@ -72,6 +72,162 @@ test "try takes an underaligned payload address and propagates failure" {
     , "start"));
 }
 
+test "a guarded record break shares its fallback with a recovered error" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Socket = struct { n: u8 };
+        \\const E = error{ Unsupported, Other };
+        \\fn bind(mode: u8) E!Socket {
+        \\    if (mode == 1) return error.Unsupported;
+        \\    if (mode == 2) return error.Other;
+        \\    return .{ .n = mode };
+        \\}
+        \\fn pick(first: bool, mode: u8) E!u8 {
+        \\    var used = first;
+        \\    const socket = result: {
+        \\        if (used) attempt: {
+        \\            const socket = bind(mode) catch |err| switch (err) {
+        \\                error.Unsupported => break :attempt,
+        \\                else => |e| return e,
+        \\            };
+        \\            break :result socket;
+        \\        }
+        \\        used = false;
+        \\        const socket = try bind(7);
+        \\        break :result socket;
+        \\    };
+        \\    return if (used) socket.n + 10 else socket.n;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = pick(true, 3) catch return 0;
+        \\    const b = pick(true, 1) catch return 0;
+        \\    const c = pick(false, 2) catch return 0;
+        \\    const d = pick(true, 2) catch |err| return if (err == error.Other) a + b + c else 0;
+        \\    return d;
+        \\}
+    , "start", 27);
+}
+
+test "conditional try joins a labeled array block with a literal" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const os = @import("os.zig");
+        \\var seen: i32 = 0;
+        \\fn pair(fail: bool) error{Closed}![2]os.Fd {
+        \\    if (fail) return error.Closed;
+        \\    return .{ -11, 53 };
+        \\}
+        \\fn cleanup() void { seen += 7; }
+        \\fn read(open: bool, fail: bool) error{Closed}!i32 {
+        \\    errdefer if (fail) { cleanup(); };
+        \\    const fds: [2]os.Fd = if (open) pipe: {
+        \\        const p = try pair(fail);
+        \\        seen += p[1];
+        \\        break :pipe p;
+        \\    } else .{ -1, -2 };
+        \\    return fds[0] + fds[1];
+        \\}
+        \\export fn start() u8 {
+        \\    if ((read(false, true) catch return 1) != -3 or seen != 0) return 2;
+        \\    if ((read(true, false) catch return 3) != 42 or seen != 53) return 4;
+        \\    _ = read(true, true) catch return if (seen == 60) 42 else 5;
+        \\    return 6;
+        \\}
+    ;
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "os.zig", .bytes = "pub const Fd = i32;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
+test "conditional try joins an array payload with undefined" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const os = @import("os.zig");
+        \\fn pair(fail: bool) error{Closed}![2]os.Fd {
+        \\    if (fail) return error.Closed;
+        \\    return .{ -11, 53 };
+        \\}
+        \\var closed: i32 = 0;
+        \\fn close(fds: [2]os.Fd) void { closed = fds[1] - fds[0]; }
+        \\fn read(open: bool, fail: bool, abort: bool) error{Closed}!i32 {
+        \\    const fds = if (open) try pair(fail) else undefined;
+        \\    errdefer if (open) { close(fds); };
+        \\    if (abort) return error.Closed;
+        \\    if (!open) return 7;
+        \\    return fds[0] + fds[1];
+        \\}
+        \\export fn start() u8 {
+        \\    if ((read(false, true, false) catch return 1) != 7) return 2;
+        \\    if ((read(true, false, false) catch return 3) != 42) return 4;
+        \\    _ = read(true, true, false) catch {};
+        \\    _ = read(false, false, true) catch {};
+        \\    if (closed != 0) return 5;
+        \\    _ = read(true, false, true) catch return if (closed == 64) 42 else 6;
+        \\    return 7;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "os.zig", .bytes = "pub const Fd = i32;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "pub const Fd = i16;";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "pub const Fd = enum(i16) { closed = -11, open = 53 };";
+    try testing.expectError(error.UnsupportedSignature, s.beginFiles(&files, "start"));
+}
+
+test "try into a bare error remaps failures and unwinds before returning" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\var trace: u16 = 0;
+        \\fn mark(n: u16) void { trace = trace * 10 + n; }
+        \\fn read(n: u8) error{Lost, Busy}![]const u8 {
+        \\    if (n == 0) return error.Busy;
+        \\    if (n == 1) return error.Lost;
+        \\    return "4";
+        \\}
+    ;
+    const body =
+        \\{
+        \\    defer mark(1);
+        \\    {
+        \\        errdefer mark(2);
+        \\        defer mark(3);
+        \\        const data = try read(n);
+        \\        mark(data[0] - '0');
+        \\    }
+        \\    return error.Abort;
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(0) != error.Busy or trace != 321) return 1;
+        \\    trace = 0;
+        \\    if (run(1) != error.Lost or trace != 321) return 2;
+        \\    trace = 0;
+        \\    if (run(2) != error.Abort or trace != 431) return 3;
+        \\    return 42;
+        \\}
+    ;
+    const source = head ++ "fn run(n: u8) error{Lost, Abort, Busy}" ++ body;
+    try tests.checkSource(&s, source, "start", 42);
+    const image = try s.compile(source, "start");
+    defer gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+    try testing.expectError(error.TypeMismatch, s.compile(head ++
+        \\fn run(n: u8) error{Abort, Busy} {
+        \\    _ = try read(n);
+        \\    return error.Abort;
+        \\}
+        \\export fn start() u8 { return @intFromBool(run(0) == error.Busy); }
+    , "start"));
+}
+
 test "inline error set merges preserve both sides of a fallible result" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -2358,6 +2514,136 @@ test "error switch statements bind the call payload only on success" {
     , "start", 42);
 }
 
+test "slice arguments evaluate a catch switch once and preserve access" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn peek(buf: []u8, n: u8) error{ End, Failed }![]u8 {
+        \\    buf[0] += 1;
+        \\    if (n == 1) return error.End;
+        \\    if (n == 2) return error.Failed;
+        \\    return buf[1..];
+        \\}
+        \\fn take(bytes: []u8) u8 {
+        \\    bytes[0] += 3;
+        \\    return @intCast(bytes.len);
+        \\}
+        \\fn read(buf: []u8, n: u8) error{Failed}!u8 {
+        \\    return take(peek(buf, n) catch |err| switch (err) {
+        \\        error.End => return 7,
+        \\        error.Failed => |e| return e,
+        \\    });
+        \\}
+        \\export fn start() u8 {
+        \\    var buf = [_]u8{ 0, 6, 0 };
+        \\    const a = read(&buf, 0) catch return 1;
+        \\    const b = read(&buf, 1) catch return 2;
+        \\    const c = read(&buf, 2) catch 21;
+        \\    return a + b + c + buf[0] + buf[1];
+        \\}
+    , "start", 42);
+    inline for (.{ "[]u8", "[]align(8) const u8" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.begin("fn take(bytes: " ++ ty ++ ") u8 { return bytes[0]; }" ++
+            \\fn peek(bytes: []const u8) error{End}![]const u8 { return bytes; }
+            \\export fn start() u8 {
+            \\    return take(peek("abc") catch |err| switch (err) { error.End => return 0 });
+            \\}
+        , "start"));
+    }
+}
+
+test "loop catch bindings transfer through nested handlers before using the payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(n: u8) error{ Long, End, Failed }![]const u8 {
+        \\    if (n == 0) return error.Long;
+        \\    if (n == 2) return error.End;
+        \\    if (n == 3) return error.Failed;
+        \\    return "abc";
+        \\}
+        \\fn skip(n: u8) error{ End, Failed }!u8 {
+        \\    if (n == 1) return error.End;
+        \\    if (n == 2) return error.Failed;
+        \\    return 17;
+        \\}
+        \\fn count(start_at: u8, mode: u8) error{Failed}!u8 {
+        \\    var n = start_at;
+        \\    var score: u8 = 0;
+        \\    while (true) {
+        \\        const line = read(n) catch |err| switch (err) {
+        \\            error.Long => {
+        \\                score += 7;
+        \\                _ = skip(mode) catch |e| switch (e) {
+        \\                    error.End => break,
+        \\                    error.Failed => |f| return f,
+        \\                };
+        \\                n += 1;
+        \\                continue;
+        \\            },
+        \\            error.End => break,
+        \\            error.Failed => |e| return e,
+        \\        };
+        \\        score += @intCast(line.len);
+        \\        n += 1;
+        \\    }
+        \\    return score;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = count(0, 0) catch return 1;
+        \\    const b = count(0, 1) catch return 2;
+        \\    const c = count(0, 2) catch 20;
+        \\    const d = count(3, 0) catch 40;
+        \\    return a + b + c + d;
+        \\}
+    , "start", 77);
+}
+
+test "captured error switch arms clean up only the selected loop transfer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn add(ptr: *u32, x: u32) void { ptr.* += x; }
+        \\fn read(n: u8) error{ Stop, Retry, Skip }!void {
+        \\    if (n == 1) return error.Retry;
+        \\    if (n == 2) return error.Stop;
+        \\    if (n == 3) return error.Skip;
+        \\}
+        \\fn probe(input: u8) u32 {
+        \\    var n = input;
+        \\    var score: u32 = 0;
+        \\    while (true) {
+        \\        defer add(&score, 1);
+        \\        if (read(n)) |_| {
+        \\            score += 10;
+        \\        } else |err| switch (err) {
+        \\            error.Retry => |e| {
+        \\                defer add(&score, 3);
+        \\                if (e != error.Retry) return 99;
+        \\                n = 0;
+        \\                continue;
+        \\            },
+        \\            error.Stop => |e| {
+        \\                defer add(&score, 5);
+        \\                if (e != error.Stop) return 98;
+        \\                break;
+        \\            },
+        \\            else => |e| if (e == error.Skip) { score += 20; },
+        \\        }
+        \\        score += 2;
+        \\        break;
+        \\    }
+        \\    return score;
+        \\}
+        \\export fn start() u32 {
+        \\    if (probe(0) != 13) return 1;
+        \\    if (probe(1) != 17) return 2;
+        \\    if (probe(2) != 6) return 3;
+        \\    return probe(3);
+        \\}
+    , "start", 23);
+}
+
 test "inline merged error union tracks the qualified alias and both failure edges" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -2386,6 +2672,35 @@ test "inline merged error union tracks the qualified alias and both failure edge
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
 }
 
+test "file container method resolves a sibling merged error set" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Cancelable = error{Canceled};
+        \\const Timeout = union(enum) { none, pub const Error = error{
+    ;
+    const body =
+        \\}; };
+        \\const Gate = struct {
+        \\    const WaitError = Cancelable || Timeout.Error;
+        \\    fn waitTimed(ok: bool) WaitError!void { if (!ok) return error.Canceled; }
+        \\    fn wait(ok: bool) Cancelable!void {
+        \\        waitTimed(ok) catch |err| switch (err) {
+        \\            error.Timeout => unreachable,
+        \\            error.Canceled => |e| return e,
+        \\        };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    Gate.wait(true) catch return 1;
+        \\    Gate.wait(false) catch return 42;
+        \\    return 2;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "Timeout" ++ body, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ body, "start"));
+}
+
 test "void success and exhaustive failure arms of a merged error set" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -2406,6 +2721,66 @@ test "void success and exhaustive failure arms of a merged error set" {
     , "start", 42);
     try testing.expectError(error.TypeMismatch, s.begin("fn f() error{X}!u8 { return 1; } export fn start() u8 { if (f()) {} else |_| {} return 0; }", "start"));
     try testing.expectError(error.TypeMismatch, s.begin("const E = error{A,B}; fn f() error{A}!void { return error.A; } export fn start() u8 { if (f()) {} else |e| switch (e) { E.A => {}, } return 0; }", "start"));
+}
+
+test "a captured error must still fit the handler's merged parameter after an import edit" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const sets = @import("sets.zig");
+        \\const Both = sets.First || sets.Second;
+        \\fn fail() error{Blue}!void { return error.Blue; }
+        \\fn handle(e: Both) u8 { return if (e == error.Red) 1 else 42; }
+        \\export fn start() u8 { fail() catch |e| return handle(e); return 2; }
+    ;
+    const first = "pub const First = error{Red,Other};";
+    const valid = first ++ "pub const Second = error{Other,Blue};";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "sets.zig", .bytes = valid },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = first ++ "pub const Second = error{Other,Green};";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[1].bytes = valid;
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
+test "unbraced switch arms capture the error and unwind only the scopes they leave" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\var events: u32 = 0;
+        \\fn mark(n: u32) void { events = events * 10 + n; }
+        \\const Choice = union(enum) { skip, recover: u8, stop: u8 };
+        \\const E = error{Red, Blue};
+        \\fn attempt(x: u8) E!void {
+        \\    mark(1);
+        \\    defer mark(3);
+        \\    errdefer mark(2);
+        \\    if (x == 1) return error.Red;
+        \\    if (x == 2) return error.Blue;
+        \\}
+        \\fn handle(e: E) void {
+        \\    defer mark(6);
+        \\    if (e == error.Red) mark(4) else mark(5);
+        \\}
+        \\fn work(c: Choice) E!void {
+        \\    defer mark(9);
+        \\    errdefer mark(8);
+        \\    switch (c) {
+        \\        .skip => {},
+        \\        .recover => |x| attempt(x) catch |e| handle(e),
+        \\        .stop => |x| attempt(x) catch |e| return e,
+        \\    }
+        \\    mark(7);
+        \\}
+        \\export fn start() u8 { work(
+    ;
+    inline for (.{ ".skip", ".{ .recover = 0 }", ".{ .recover = 1 }", ".{ .recover = 2 }", ".{ .stop = 0 }" }, .{ "79", "1379", "1234679", "1235679", "1379" }) |path, trace| {
+        try tests.checkSource(&s, source ++ path ++ ") catch return 1; if (events != " ++ trace ++ ") return 2; return 42; }", "start", 42);
+    }
+    try tests.checkSource(&s, source ++ ".{ .stop = 2 }) catch |e| { if (e != error.Blue or events != 12389) return 3; return 42; }; return 4; }", "start", 42);
 }
 
 test "a catch exit runs the error cleanup only on failure and skips its continuation" {
@@ -2627,6 +3002,146 @@ test "unbraced if guards a catch switch and forwards distinct errors" {
         \\    return 42;
         \\}
     , "start", 42);
+}
+
+test "catch switch binds the selected call's record and checks only its errors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const File = struct { handle: u8 };
+        \\const windows = false;
+        \\fn open(n: u8) error{Missing,Denied,Canceled,Other}!File {
+        \\    if (n == 0) return error.Missing;
+        \\    if (n == 1) return error.Denied;
+        \\    if (n == 2) return error.Canceled;
+        \\    if (n == 3) return error.Other;
+        \\    return .{ .handle = n };
+        \\}
+        \\fn lookup(n: u8) error{Unknown,Canceled,Failed}!u8 {
+        \\    const file = (if (windows) @compileError("wrong arm") else open(n)) catch |err| switch (err) {
+        \\        error.Missing, error.
+    ;
+    const tail =
+        \\ => return error.Unknown,
+        \\        error.Canceled => |e| return e,
+        \\        else => { return error.Failed; },
+        \\    };
+        \\    return file.handle;
+        \\}
+        \\fn read(n: u8) u8 {
+        \\    return lookup(n) catch |err| switch (err) {
+        \\        error.Unknown => 1, error.Canceled => 4, error.Failed => 8,
+        \\    };
+        \\}
+        \\export fn start() u8 { return read(0) + read(1) + read(2) + read(3) + read(28); }
+    ;
+    try tests.checkSource(&s, head ++ "Denied" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "NotThere" ++ tail, "start"));
+}
+
+test "a known successful pointer binding skips catch labels but keeps the call and its alias" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Info = struct { value: u8 };
+        \\var info: Info = .{ .value = 40 };
+        \\inline fn get() !*Info {
+    ;
+    const tail =
+        \\    info.value += 1;
+        \\    return &info;
+        \\}
+        \\export fn start() u8 {
+        \\    const di = get() catch |err| switch (err) {
+        \\        error.UnsupportedTarget => return 0,
+        \\    };
+        \\    di.value += 1;
+        \\    return info.value;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "if (Info == void) return error.UnsupportedTarget;" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "if (info.value == 0) return error.Other;" ++ tail, "start"));
+}
+
+test "forwarding a catch switch pointer preserves its alias, identity and mutability" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Info = struct { value: u8 };
+        \\const Other = struct { value: u8 };
+        \\var info: Info = .{ .value = 40 };
+        \\fn get(fail: bool) error{Missing}!*
+    ;
+    const middle =
+        \\ { if (fail) return error.Missing; return &info; }
+        \\fn bump(p: *
+    ;
+    const tail =
+        \\) void { p.value += 1; }
+        \\fn run(fail: bool) void {
+        \\    const ptr = get(fail) catch |err| switch (err) { error.Missing => return };
+        \\    bump(ptr);
+        \\}
+        \\export fn start() u8 { run(false); run(true); return info.value; }
+    ;
+    try tests.checkSource(&s, head ++ "Info" ++ middle ++ "Info" ++ tail, "start", 41);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const Info" ++ middle ++ "Info" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Info" ++ middle ++ "Other" ++ tail, "start"));
+}
+
+test "catch switch on a selected saved result does not repeat its call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn once(n: *u8) error{Bad}!u8 {
+        \\    n.* += 1;
+        \\    return n.*;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 20;
+        \\    const saved = once(&n);
+        \\    const x = (if (true) saved else @compileError("dead")) catch |e| switch (e) { error.Bad => return 0 };
+        \\    return n + x;
+        \\}
+    , "start", 42);
+}
+
+test "returning a void catch switch runs defers on success and both error exits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const T = struct {
+        \\    code: u8,
+        \\    fn attempt(t: *T) error{Bad,Retry}!void {
+        \\        if (t.code == 1) return error.Bad;
+        \\        if (t.code == 2) return error.Retry;
+        \\    }
+        \\};
+        \\fn lookup(t: *T, cause: ?error{Bad,Retry}) error{Failed,Retry}!void {
+        \\    defer t.code += 1;
+        \\    return t.attempt() catch |e| switch (e) {
+        \\        error.Bad => switch (cause.?) {
+        \\            error.Retry => |r| return r,
+        \\            else => return error.Failed,
+        \\        },
+        \\        error.Retry => |err| return err,
+        \\    };
+        \\}
+        \\fn read(n: u8) u8 {
+        \\    var t = T{ .code = n };
+        \\    lookup(&t, error.Bad) catch |err| switch (err) {
+        \\        error.Failed => return t.code + 8,
+        \\        error.Retry => return t.code + 27,
+        \\    };
+        \\    return t.code + 1;
+        \\}
+        \\export fn start() u8 {
+        \\    if (read(0) != 2) return 0;
+        \\    if (read(1) != 10) return 1;
+        \\    return read(2);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 30);
 }
 
 test "catch switch returns only the captured errors and resumes on handled errors and success" {
@@ -2975,6 +3490,91 @@ test "a fallback joins scalar writes and a new error name before a mutable orels
     , "start", 0);
 }
 
+test "a final noreturn call leaves the earlier defer switch arm live" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const State = enum { running, completed, detached };
+        \\var calls: u8 = 0;
+        \\fn stop() noreturn { unreachable; }
+        \\fn swap(state: State) State { calls += 1; return state; }
+        \\fn run(state: State) u8 {
+        \\    defer switch (swap(state)) {
+        \\        .running => {},
+        \\        .completed => unreachable,
+        \\        .detached => stop(),
+        \\    };
+        \\    return calls;
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(.running) != 0) return 9;
+        \\    return calls;
+        \\}
+    , "start", 1);
+}
+
+test "defer switch evaluates its operand once in cleanup order on both exits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const State = enum { running, completed, detached };
+        \\var trace: u8 = 0;
+        \\fn mark(n: u8) void { trace = trace * 4 + n; }
+        \\fn swap(state: State) State { mark(2); return state; }
+        \\fn check(fail: bool) error{Closed}!void {
+        \\    mark(1);
+        \\    if (fail) return error.Closed;
+        \\}
+        \\fn run(state: State, fail: bool) error{Closed}!void {
+        \\    defer mark(1);
+        \\    defer switch (swap(state)) {
+        \\        .running => {},
+    ;
+    const tail =
+        \\        .detached => mark(3),
+        \\    };
+        \\    errdefer mark(3);
+        \\    return check(fail);
+        \\}
+        \\export fn start() u8 {
+        \\    run(.detached, false) catch return 1;
+        \\    if (trace != 109) return 2;
+        \\    trace = 0;
+        \\    run(.running, true) catch return trace;
+        \\    return 3;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ ".completed => unreachable," ++ tail, "start", 121);
+    try testing.expectError(error.MissingSwitchCase, s.begin(head ++ tail, "start"));
+}
+
+test "errdefer if evaluates the guard on failure in cleanup order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var trace: u8 = 0;
+        \\fn mark(n: u8) void { trace = trace * 4 + n; }
+        \\fn active(enabled: bool) bool { mark(2); return enabled; }
+        \\fn check(fail: bool) error{Closed}!void { if (fail) return error.Closed; }
+        \\fn run(enabled: bool, fail: bool) error{Closed}!void {
+        \\    defer mark(1);
+        \\    errdefer if (active(enabled)) { mark(3); };
+        \\    defer mark(1);
+        \\    try check(fail);
+        \\}
+        \\export fn start() u8 {
+        \\    run(true, false) catch return 1;
+        \\    if (trace != 5) return 2;
+        \\    trace = 0;
+        \\    run(false, true) catch {};
+        \\    if (trace != 25) return 3;
+        \\    trace = 0;
+        \\    run(true, true) catch {};
+        \\    return trace;
+        \\}
+    , "start", 109);
+}
+
 test "return orelse unwinds only the selected path and forwards captured errors" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -3218,6 +3818,38 @@ test "loop subtraction keeps the previous value when a captured catch returns" {
     , "start", 42);
 }
 
+test "a captured catch in a nested loop assignment returns the count before the failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Failure = error{Closed, Full};
+        \\fn send(n: usize, stop: usize) Failure!usize {
+        \\    if (n == stop) return error.Full;
+        \\    if (n > stop) return error.Closed;
+        \\    return 7;
+        \\}
+        \\fn batch(stop: usize) struct { ?Failure, usize } {
+        \\    var i: usize = 0;
+        \\    while (i != 21) {
+        \\        if (true) {
+        \\            i += send(i, stop) catch |err| return .{ err, i };
+        \\            continue;
+        \\        }
+        \\        i += 1;
+        \\    }
+        \\    return .{ null, i };
+        \\}
+        \\export fn start() u8 {
+        \\    const a, const x = batch(14);
+        \\    const b, const y = batch(5);
+        \\    const c, const z = batch(21);
+        \\    if (a.? != error.Full or b.? != error.Closed or c != null) return 1;
+        \\    if (x != 14 or y != 7 or z != 21) return 2;
+        \\    return @intCast(x + y + z);
+        \\}
+    , "start", 42);
+}
+
 test "short reads replace the slice descriptor and accumulate only successful calls" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -3260,6 +3892,65 @@ test "short reads replace the slice descriptor and accumulate only successful ca
     , "start");
     defer gpa.free(image);
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "void error while polls on continue, skips the handler on break and handles exhaustion once" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn next(n: *u8, fail: u8) error{Done}!void {
+        \\    n.* += 1;
+        \\    if (n.* == fail) return error.Done;
+        \\}
+        \\fn wait(n: *u8, fail: u8) error{Done}!void {
+        \\    while (next(n, fail)) {
+        \\        switch (n.*) { 1 => continue, 2 => break, else => unreachable }
+        \\    } else |err| switch (err) {
+        \\        error.Done => { n.* += 10; return error.Done; },
+        \\    }
+        \\    n.* += 20;
+        \\}
+        \\fn check(fail: u8) u8 {
+        \\    var n: u8 = 0;
+        \\    wait(&n, fail) catch return n + 100;
+        \\    return n;
+        \\}
+        \\fn arm(fail: u8) u8 {
+        \\    var n: u8 = 0;
+        \\    switch (fail) {
+        \\        0 => {},
+        \\        else => while (next(&n, fail)) {
+        \\            switch (n) { 1 => continue, 2 => break, else => unreachable }
+        \\        } else |err| switch (err) {
+        \\            error.Done => { n += 10; },
+        \\        },
+        \\    }
+        \\    return n + 20;
+        \\}
+        \\export fn start() u8 {
+        \\    if (check(1) != 111 or check(2) != 112 or check(3) != 22) return 1;
+        \\    return 42;
+        \\}
+        \\export fn nested() u8 {
+        \\    if (arm(0) != 20 or arm(1) != 31 or arm(2) != 32 or arm(3) != 22) return 2;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    try tests.checkSource(&s, source, "nested", 42);
+}
+
+test "error while cannot implicitly discard a nonvoid payload on repeat" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn next() error{Done}!u8 { return 1; }
+        \\var x: u8 = 2;
+        \\export fn start() u8 {
+        \\    while (next()) { if (x == 2) break; } else |_| {}
+        \\    return 0;
+        \\}
+    , "start"));
 }
 
 test "terminal error while switch runs prong effects and forwards grouped errors by name" {
@@ -4473,6 +5164,343 @@ test "a peer switch returns a sibling union and keeps inferred errors at comptim
     try tests.checkSource(&s, source ++ "export fn start() u8 { return run() + (comptime run()); }", "start", 44);
 }
 
+test "a captured void catch can leave a labeled value without running its tail" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var trace: u32 = 0;
+        \\fn read(n: u8) error{Canceled, WouldBlock, Other}!void {
+        \\    trace = trace * 10 + 1;
+        \\    if (n == 1) return error.Canceled;
+        \\    if (n == 2) return error.WouldBlock;
+        \\    if (n == 3) return error.Other;
+        \\}
+        \\const Output = struct { value: u8 };
+        \\fn probe(n: u8) error{Canceled}!Output {
+        \\    const value = o: {
+        \\        defer trace = trace * 10 + 2;
+        \\        read(n) catch |err| switch (err) {
+        \\            error.Canceled => |e| return e,
+        \\            error.WouldBlock => unreachable,
+        \\            else => |e| {
+        \\                trace = trace * 10 + @intFromBool(e == error.Other);
+        \\                break :o @as(u8, 37);
+        \\            },
+        \\        };
+        \\        trace = trace * 10 + 4;
+        \\        break :o @as(u8, 11);
+        \\    };
+        \\    return .{ .value = value };
+        \\}
+        \\export fn start() u8 {
+        \\    trace = 0;
+        \\    const ok = probe(0) catch return 1;
+        \\    if (ok.value != 11 or trace != 142) return 2;
+        \\    trace = 0;
+        \\    if (probe(1)) |_| return 3 else |e| {
+        \\        if (e != error.Canceled or trace != 12) return 4;
+        \\    }
+        \\    trace = 0;
+        \\    const other = probe(3) catch return 5;
+        \\    if (other.value != 37 or trace != 112) return 6;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "a captured void catch returns or fills a labeled field in a returned aggregate" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Failure = error{Other};
+        \\const Pair = struct { a: ?Failure, b: u32 };
+        \\const Output = struct { pair: Pair };
+        \\fn read(n: u8) error{ Canceled, Impossible, Other }!void {
+        \\    if (n == 1) return error.Canceled;
+        \\    if (n == 2) return error.Other;
+        \\}
+        \\fn probe(n: u8) error{Canceled}!Output {
+        \\    return .{ .pair = o: {
+        \\        read(n) catch |err| switch (err) {
+        \\            error.Canceled => |e| return e,
+        \\            error.Impossible => unreachable,
+        \\            else => |e| break :o .{ .a = e, .b = 0 },
+        \\        };
+        \\        break :o .{ .a = null, .b = 1 };
+        \\    } };
+        \\}
+        \\export fn start() u8 {
+        \\    const ok = probe(0) catch return 1;
+        \\    if (ok.pair.a != null or ok.pair.b != 1) return 2;
+        \\    const recovered = probe(2) catch return 3;
+        \\    if (recovered.pair.a.? != error.Other or recovered.pair.b != 0) return 4;
+        \\    if (probe(1)) |_| return 5 else |err| if (err != error.Canceled) return 6;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "optional error switch narrows the captured else and only runs the selected labeled exit" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Failure = error{Closed, Full};
+        \\const Pair = struct { err: ?Failure, count: usize };
+        \\const Output = struct { pair: Pair };
+        \\var calls: u8 = 0;
+        \\fn mark() void { calls += 1; }
+        \\fn send(n: u8) struct { ?(Failure || error{Canceled, WouldBlock}), usize } {
+        \\    if (n == 1) return .{ error.Canceled, 0 };
+        \\    if (n == 2) return .{ error.Canceled, 5 };
+        \\    if (n == 3) return .{ error.Full, 7 };
+        \\    if (n == 4) return .{ error.Closed, 9 };
+        \\    return .{ null, 21 };
+        \\}
+        \\fn probe(n: u8) error{Canceled}!Output {
+        \\    return .{ .pair = o: {
+        \\        const send_err, const sent = send(n);
+        \\        if (send_err) |err| switch (err) {
+        \\            error.Canceled => |e| if (sent == 0) {
+        \\                return e;
+        \\            } else {
+        \\                mark();
+        \\                break :o .{ .err = null, .count = sent };
+        \\            },
+        \\            error.WouldBlock => unreachable,
+        \\            else => |e| break :o .{ .err = e, .count = sent },
+        \\        };
+        \\        break :o .{ .err = null, .count = sent };
+        \\    } };
+        \\}
+        \\export fn start() u8 {
+        \\    const ok = probe(0) catch return 1;
+        \\    if (ok.pair.err != null or ok.pair.count != 21) return 2;
+        \\    const a = probe(3) catch return 3;
+        \\    if (a.pair.err.? != error.Full or a.pair.count != 7) return 4;
+        \\    const b = probe(4) catch return 5;
+        \\    if (b.pair.err.? != error.Closed or b.pair.count != 9) return 6;
+        \\    if (probe(1)) |_| return 7 else |e| if (e != error.Canceled) return 8;
+        \\    if (calls != 0) return 9;
+        \\    const partial = probe(2) catch return 10;
+        \\    if (partial.pair.err != null or partial.pair.count != 5) return 11;
+        \\    if (calls != 1) return 12;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "a projected fallible record preserves the active tag and remaps residual errors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const net = struct { const Stream = struct { pub const Read = struct { a: usize, b: usize, truncated: bool }; }; };
+        \\const Input = union(enum) {
+        \\    number: A, read: B,
+        \\    const A = struct { pub const Output = u32; };
+        \\    const B = struct { const E = error{Full, Closed}; pub const Output = E!net.Stream.Read; };
+        \\};
+        \\const Out = map: {
+        \\    const info = @typeInfo(Input).@"union";
+        \\    var types: [info.field_names.len]type = undefined;
+        \\    for (info.field_types, &types) |F, *ty| ty.* = F.Output;
+        \\    break :map @Union(.auto, info.tag_type.?, info.field_names, &types, &@splat(.{}));
+        \\};
+        \\fn fetch(n: u8) error{Canceled, Closed, Full}!net.Stream.Read {
+        \\    if (n == 1) return error.Canceled;
+        \\    if (n == 2) return error.Closed;
+        \\    if (n == 3) return error.Full;
+        \\    return .{ .a = 35, .b = 7, .truncated = true };
+        \\}
+        \\fn make(n: u8) error{Canceled}!Out {
+        \\    if (n == 4) return .{ .number = 8 };
+        \\    return .{ .read = fetch(n) catch |err| switch (err) {
+        \\        error.Canceled => |e| return e,
+        \\        else => |e| e,
+        \\    } };
+        \\}
+        \\export fn start() u8 {
+        \\    const ok = make(
+    ;
+    const tail =
+        \\    ) catch return 1;
+        \\    const saved = ok.read;
+        \\    const v = saved catch return 2;
+        \\    if (!v.truncated or v.a != 35 or v.b != 7) return 3;
+        \\    if (make(1)) |_| return 4 else |e| if (e != error.Canceled) return 5;
+        \\    const a = make(2) catch return 6;
+        \\    const b = make(3) catch return 7;
+        \\    const x = a.read;
+        \\    const y = b.read;
+        \\    if (x) |_| return 8 else |e| if (e != error.Closed) return 9;
+        \\    if (y) |_| return 10 else |e| if (e != error.Full) return 11;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "0" ++ tail, "start", 42);
+    try tests.checkSource(&s, prefix ++ "4" ++ tail, "start", error.ReachedUnreachable);
+}
+
+test "a reified union result stores the error and count of a projected tuple" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Input = union(enum) {
+        \\    number: A, pair: B,
+        \\    const A = struct { pub const Output = u32; };
+        \\    const B = struct { const E = error{Closed, Full}; pub const Output = struct { ?E, usize }; };
+        \\};
+        \\const Out = map: {
+        \\    const info = @typeInfo(Input).@"union";
+        \\    var types: [info.field_names.len]type = undefined;
+        \\    for (info.field_types, &types) |F, *ty| ty.* = F.Output;
+        \\    break :map @Union(.auto, info.tag_type.?, info.field_names, &types, &@splat(.{}));
+        \\};
+        \\fn make(failed: bool) !Out {
+        \\    if (failed) return .{ .pair = .{ error.Full, 7 } };
+        \\    return .{ .pair = .{ null, 35 } };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = make(true) catch return 1;
+        \\    const b = make(false) catch return 2;
+        \\    if (a.pair.@"0".? != error.Full) return 3;
+        \\    if (b.pair.@"0" != null) return 4;
+        \\    return @intCast(a.pair.@"1" + b.pair.@"1");
+        \\}
+    , "start", 42);
+}
+
+const tuple_result =
+    \\const Input = union(enum) {
+    \\    number: A, pair: B,
+    \\    const A = struct { pub const Output = u32; };
+    \\    const B = struct { const E = error{Closed, Full}; pub const Output = struct { ?E, usize }; };
+    \\    const Out = map: {
+    \\        const info = @typeInfo(Input).@"union";
+    \\        var types: [info.field_names.len]type = undefined;
+    \\        for (info.field_types, &types) |F, *ty| ty.* = F.Output;
+    \\        break :map @Union(.auto, info.tag_type.?, info.field_names, &types, &@splat(.{}));
+    \\    };
+    \\};
+;
+
+test "a catch arm can finish a reified union tuple without evaluating the for fallback" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, tuple_result ++
+        \\fn step(i: usize, stop: usize) error{Closed, Full}!void {
+        \\    if (i == stop) return error.Full;
+        \\    if (i == 1) return error.Closed;
+        \\}
+        \\fn pick(n: usize, stop: usize) usize {
+        \\    const r: Input.Out = .{ .pair = for (0..n) |i| {
+        \\        step(i, stop) catch |err| switch (err) {
+        \\            error.Closed => return 77,
+        \\            else => |e| break .{ e, i },
+        \\        };
+        \\    } else .{ null, n } };
+        \\    if (r.pair.@"0" == null) return r.pair.@"1";
+        \\    if (r.pair.@"0".? != error.Full) return 0;
+        \\    return r.pair.@"1" + 100;
+        \\}
+        \\export fn start() u8 {
+        \\    if (pick(3, 1) != 101 or pick(1, 5) != 1) return 1;
+        \\    if (pick(3, 2) != 77 or pick(0, 0) != 0) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "a labeled tuple field distinguishes payload breaks, outer breaks and returns" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source = tuple_result ++
+        \\const Status = error{ Canceled, Wait, Full };
+        \\fn send(code: usize, n: usize) struct { ?Status, usize } {
+        \\    if (code == 1) return .{ error.Wait, n };
+        \\    if (code == 2) return .{ error.Canceled, n };
+        \\    if (code == 3) return .{ error.Full, n };
+        \\    return .{ null, n };
+        \\}
+        \\fn run(code: usize, n: usize) error{Canceled}!void {
+        \\    done: {
+        \\        const r: Input.Out = .{ .pair = pair: {
+        \\            const status, const sent = send(code, n);
+        \\            if (status) |err| switch (err) {
+        \\                error.Canceled => |e| if (sent == 0) return e else break :pair .{ null, sent },
+        \\                error.Wait => {
+        \\                    if (sent != 0) break :pair .{ null, sent };
+        \\                    count += 17;
+        \\                    break :done;
+        \\                },
+        \\                else => |e| break :pair .{ e, sent },
+        \\            };
+        \\            break :pair .{ null, sent };
+        \\        } };
+        \\        if (r.pair.@"0" != null) count += 1000;
+        \\        count += r.pair.@"1" + 100;
+        \\    }
+        \\    count += 25;
+        \\}
+        \\var count: usize = 0;
+        \\export fn start() usize {
+        \\    run(
+    ;
+    const tail = ") catch return 818; return count; }";
+    try tests.checkSource(&s, source ++ "0, 7" ++ tail, "start", 132);
+    try tests.checkSource(&s, source ++ "1, 0" ++ tail, "start", 42);
+    try tests.checkSource(&s, source ++ "1, 3" ++ tail, "start", 128);
+    try tests.checkSource(&s, source ++ "2, 0" ++ tail, "start", 818);
+    try tests.checkSource(&s, source ++ "2, 5" ++ tail, "start", 130);
+    try tests.checkSource(&s, source ++ "3, 9" ++ tail, "start", 1134);
+}
+
+test "a method tuple result resolves an optional error set in its enclosing type" {
+    const head = "const Port = struct { const SendError = error{";
+    const tail =
+        \\};
+        \\    const Failure = SendError || error{Closed};
+        \\    fn send(n: u8) struct { ?Failure, usize } {
+        \\        if (n == 1) return .{ error.Full, 7 };
+        \\        return .{ null, 35 };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    const e, const a = Port.send(1);
+        \\    const f, const b = Port.send(2);
+        \\    if (e.? != error.Full) return 1;
+        \\    if (f != null) return 2;
+        \\    return @intCast(a + b);
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "Full" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "Other, Full" ++ tail, "start", 42);
+}
+
+test "destructuring an anonymous tuple result preserves merged errors and null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const net = struct { const Socket = struct { const SendError = error{Closed, Full}; }; };
+        \\fn send(n: u8) struct { ?(net.Socket.SendError || error{WouldBlock}), usize } {
+        \\    if (n == 1) return .{ error.WouldBlock, 7 };
+        \\    if (n == 2) return .{ error.Full, 14 };
+        \\    return .{ null, 21 };
+        \\}
+        \\export fn start() u8 {
+        \\    const e, const a = send(1);
+        \\    const f, const b = send(2);
+        \\    const g, const c = send(3);
+        \\    if (e.? != error.WouldBlock) return 1;
+        \\    if (f.? != error.Full) return 2;
+        \\    if (g != null) return 3;
+        \\    return @intCast(a + b + c);
+        \\}
+    , "start", 42);
+}
+
 test "fallible tagged returns separate status from the active field" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -4568,7 +5596,9 @@ test "fallible record results resolve integer field aliases in their defining fi
     files[2].bytes = "pub const Time = struct { ns: i96 };";
     try tests.checkFiles(&s, &files, "start", 1);
     files[0].bytes = "const file = @import(\"file.zig\"); export fn start() u64 { const st = file.stat() catch return 1; _ = st.time; return 0; }";
-    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    try tests.checkFiles(&s, &files, "start", 1);
+    files[2].bytes = "pub const Time = struct { bytes: []const u8 };";
+    try testing.expectError(error.UnsupportedSignature, s.beginFiles(&files, "start"));
 }
 
 test "declared union results preserve imported enum payloads across edits" {
@@ -4841,6 +5871,51 @@ test "fields of catch results evaluate the receiver once and keep the selected s
         \\}
     ;
     try tests.checkSource(&s, source, "main", 42);
+}
+
+test "generic fallible views preserve byte and record alignment" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Entry = extern struct { n: u32 };
+        \\fn view(comptime T: type, items: []T, comptime a: usize) error{Empty}![]align(if (a == 0) @alignOf(T) else a) T {
+        \\    if (items.len == 0) return error.Empty;
+        \\    return @alignCast(items);
+        \\}
+        \\fn read(bytes: []align(8) u8) u32 { return bytes[0]; }
+        \\fn get(items: []Entry) u32 { return items[0].n; }
+        \\export fn start() u32 {
+        \\    var bytes: [1]u8 align(8) = .{13};
+        \\    var items = [_]Entry{.{ .n = 29 }};
+    ;
+    const bytes = "const b = view(u8, &bytes, 8) catch return 1;";
+    const items = "const v = view(Entry, &items, 4) catch return 2;";
+    const tail = "return read(b) + get(v); }";
+    try tests.checkSource(&s, head ++ bytes ++ items ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const b = view(u8, &bytes, 1) catch return 1;" ++ items ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ bytes ++ "const v = view(Entry, &items, 1) catch return 2;" ++ tail, "start"));
+}
+
+test "generic fallible record slices preserve stride and caller storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Entry = extern struct { n: u32, flags: u16 };
+        \\fn view(comptime T: type, items: []T) error{Empty}![]T {
+        \\    if (items.len == 0) return error.Empty;
+        \\    return items[1..];
+        \\}
+        \\fn update(items: []Entry) u32 {
+        \\    const tail = view(Entry, items) catch return 3;
+        \\    tail[0].n = 29;
+        \\    return items[0].n + items[1].n;
+        \\}
+        \\export fn start() u32 {
+        \\    var items = [_]Entry{ .{ .n = 10, .flags = 1 }, .{ .n = 17, .flags = 2 } };
+        \\    return update(&items) + update(items[2..]);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
 }
 
 test "generic fallible slices preserve caller storage and replay private error sets" {
@@ -5936,6 +7011,48 @@ test "bare imported errors remap into wider void and payload unions" {
     files[1].bytes = "pub const Failure = error{Zed, Busy, Other};";
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "main"));
     try testing.expectEqualStrings("'error.Other' not a member of destination error set", s.diagnostic.?.reason.lowering);
+}
+
+test "nested try uses the callee's sibling error set" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Reader = struct {
+        \\    pub const Failure = error{Closed};
+        \\    fn read(ok: bool) Failure!u8 { return if (ok) 39 else error.Closed; }
+        \\};
+        \\const Outer = struct {
+        \\    const Failure = error{Other};
+        \\    fn get(ok: bool) Reader.Failure!u8 { return 1 + try Reader.read(ok); }
+        \\};
+        \\export fn start() u8 { return (Outer.get(true) catch 0) + (Outer.get(false) catch 2); }
+    , "start", 42);
+}
+
+test "methods resolve private sibling error sets in the declaring container" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const api = @import("api.zig");
+        \\fn read() error{A,B}!u8 { return api.Reader.read(); }
+        \\export fn start() u8 { return read() catch |err| switch (err) {
+        \\    error.A => 1, error.B => 42,
+        \\}; }
+    ;
+    const reader =
+        \\pub const Reader = struct {
+        \\    const Failure = Local || error{A};
+        \\    pub fn read() Failure!u8 { return error.B; }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = reader ++ "const Local = error{B}; };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = reader ++ "const Local = error{B,C}; };";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[1].bytes = reader ++ "const Local = error{A}; };";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
 }
 
 test "imported error sets replay the whole merge by name" {

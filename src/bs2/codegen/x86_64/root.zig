@@ -5,9 +5,11 @@ const std = @import("std");
 const testing = std.testing;
 
 pub const memory = @import("memory.zig");
+pub const naked = @import("naked.zig");
 
 test {
     _ = memory;
+    _ = naked;
 }
 
 pub const Condition = enum { eq, ne, below, above, below_equal, above_equal, less, greater, less_equal, greater_equal };
@@ -231,6 +233,7 @@ pub const Instruction = union(enum) {
     or_rax_rcx,
     xor_rax_rcx,
     xor_rdx_rdx,
+    xor_rdi_rdi,
     mul_rcx,
     div_rcx,
     movsx_rcx_cl,
@@ -523,6 +526,7 @@ pub fn encode(out: []u8, inst: Instruction) error{ NoSpace, ImmediateOutOfRange 
         .or_rax_rcx => put(out, "\x48\x09\xc8"),
         .xor_rax_rcx => put(out, "\x48\x31\xc8"),
         .xor_rdx_rdx => put(out, "\x48\x31\xd2"),
+        .xor_rdi_rdi => put(out, "\x48\x31\xff"),
         .mul_rcx => put(out, "\x48\xf7\xe1"),
         .div_rcx => put(out, "\x48\xf7\xf1"),
         .movsx_rcx_cl => put(out, "\x48\x0f\xbe\xc9"),
@@ -798,6 +802,7 @@ test "GNU as --64 encodings and exact buffer bounds" {
         .{ .or_rax_rcx, "\x48\x09\xc8" },
         .{ .xor_rax_rcx, "\x48\x31\xc8" },
         .{ .xor_rdx_rdx, "\x48\x31\xd2" },
+        .{ .xor_rdi_rdi, "\x48\x31\xff" },
         .{ .mul_rcx, "\x48\xf7\xe1" },
         .{ .div_rcx, "\x48\xf7\xf1" },
         .{ .test_rcx_rcx, "\x48\x85\xc9" },

@@ -111,6 +111,255 @@ test "comptime packed array stores preserve adjacent elements" {
     , "start", 14);
 }
 
+test "typed block resolves a packed constructor in its declaring namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Box = struct {
+        \\    const Bits = packed struct(usize) {
+        \\        low: bool, rest: u63,
+        \\        fn fromInt(n: usize) Bits { return @bitCast(n); }
+        \\        fn toInt(x: Bits) usize { return @bitCast(x); }
+        \\    };
+        \\};
+        \\fn run(n: usize) u8 {
+        \\    const x: Box.Bits = get: {
+        \\        const v = n + 2;
+        \\        break :get .fromInt(v);
+        \\    };
+        \\    return @intCast(x.toInt());
+        \\}
+        \\export fn start() u8 { return run(31); }
+    , "start", 33);
+}
+
+test "a saved packed field address retains its qualified atomic type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Bucket = struct {
+        \\    entry: usize,
+        \\    fill: Fill,
+        \\    const Fill = packed struct(u32) { at: u31, full: bool };
+        \\    const Other = packed struct(u32) { at: u31, full: bool };
+        \\    fn read(b: *Bucket) u32 {
+        \\        const fill = &b.fill;
+        \\        const prev = @atomicLoad(Bucket.
+    ;
+    const suffix =
+        \\, fill, .monotonic);
+        \\        return prev.at;
+        \\    }
+        \\};
+        \\export fn start() u32 {
+        \\    var words = [_]usize{ 7, 0x8000002b };
+        \\    const b: *Bucket = @ptrFromInt(@intFromPtr(&words));
+        \\    return b.read();
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "Fill" ++ suffix, "start", 43);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "Other" ++ suffix, "start"));
+}
+
+test "nested packed method accepts an optional pointer to itself" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const List = struct {
+        \\    const Entry = packed struct(usize) {
+        \\        bits: usize,
+        \\        fn get(p: ?*Entry) Entry { return .{ .bits = @intFromPtr(p) }; }
+        \\    };
+        \\};
+        \\export fn start() usize { const e = List.Entry.get(null); return e.bits; }
+    , "start", 0);
+}
+
+test "packed field store through a destructured recursive pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = struct {
+        \\    next: ?*Node = null, flags: Flags,
+        \\    const Flags = packed struct(usize) {
+        \\        low: bool, rest: u63,
+        \\        fn fromBits(n: usize) Flags { return @bitCast(n); }
+        \\        fn bits(x: Flags) usize { return @bitCast(x); }
+        \\    };
+        \\};
+        \\fn set(a: *Node, b: *Node, n: usize) void {
+        \\    const first: *Node, const last: *Node = pair: { break :pair .{ a, b }; };
+        \\    first.flags = .fromBits(n);
+        \\    last.flags = .fromBits(n + 1);
+        \\}
+        \\export fn start() u8 {
+        \\    var a = Node{ .flags = .{ .low = false, .rest = 0 } };
+        \\    var b = a;
+        \\    set(&a, &b, 23);
+        \\    return @intCast(a.flags.bits() * 2 + b.flags.bits());
+        \\}
+    , "start", 70);
+}
+
+test "atomic load of a nested packed field on a recursive record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Node = struct {
+        \\    next: ?*Node = null, flags: Flags,
+        \\    const Flags = packed struct(usize) {
+        \\        low: bool, rest: u63,
+        \\        fn bits(f: Flags) usize { return @bitCast(f); }
+        \\    };
+        \\    fn read(n: *const Node) usize {
+        \\        const f = @atomicLoad(Flags, &n.flags, .monotonic);
+        \\        return f.bits();
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    const n = Node{ .flags = .{ .low = true, .rest = 21 } };
+        \\    return @intCast(n.read());
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 43);
+}
+
+const atomic_flags =
+    \\const Node = struct {
+    \\    flags: Flags,
+    \\    const Flags = packed struct(usize) {
+    \\        busy: bool, _: @Int(.unsigned, @bitSizeOf(usize) - 1) = 0,
+    \\        fn fromInt(n: usize) Flags { return @bitCast(n); }
+    \\        fn value(f: Flags) usize {
+    \\            var copy = f;
+    \\            copy.busy = false;
+    \\            return @bitCast(copy);
+    \\        }
+    \\    };
+    \\
+;
+
+test "atomic OR uses nested packed defaults and returns the previous flags" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, atomic_flags ++
+        \\    fn claim(n: *Node) usize {
+        \\        const old = @atomicRmw(Flags, &n.flags, .Or, .{ .busy = true }, .acquire);
+        \\        if (old.busy) return 1;
+        \\        return old.value();
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var n = Node{ .flags = .fromInt(42) };
+        \\    const first = n.claim();
+        \\    return @intCast(first + n.claim());
+        \\}
+    , "start", 43);
+}
+
+test "nested packed atomic load receiver and store constructor" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, atomic_flags ++
+        \\    fn reset(n: *Node, next: usize) usize {
+        \\        const old = @atomicLoad(Flags, &n.flags, .unordered).value();
+        \\        @atomicStore(Flags, &n.flags, .fromInt(next), .release);
+        \\        return old;
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var n = Node{ .flags = .fromInt(43) };
+        \\    const old = n.reset(16);
+        \\    return @intCast(old + @as(usize, @bitCast(n.flags)));
+        \\}
+    , "start", 58);
+}
+
+test "an inferred packed field pointer keeps the original offset and access across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const Node = struct {";
+    const methods =
+        \\    const Flags = packed struct(u32) { count: u31, busy: bool };
+        \\    fn get() *
+    ;
+    const body =
+        \\ Node { return @ptrCast(&words[0]); }
+        \\};
+        \\var words: [2]u32 = .{ 19, 37 };
+        \\export fn start() u32 {
+        \\    const n = Node.get();
+        \\    const flags = &n.flags;
+        \\    const old = @atomicLoad(Node.Flags, flags, .monotonic);
+        \\    _ = @atomicRmw(Node.Flags, flags, .Or, .{ .count = 2, .busy = true }, .acq_rel);
+        \\    return @as(u32, old.count) + words[1];
+        \\}
+    ;
+    const before = head ++ "prefix: u32, flags: Flags," ++ methods;
+    try tests.checkSource(&s, before ++ body, "start", 0x8000004c);
+    try testing.expectError(error.TypeMismatch, s.begin(before ++ "const" ++ body, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "prefix: u32, flags: Flags align(1)," ++ methods ++ body, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "prefix: u32, flags: Other, const Other = packed struct(u32) { count: u31, busy: bool };" ++ methods ++ body, "start"));
+    try tests.checkSource(&s, head ++ "flags: Flags, prefix: u32," ++ methods ++ body, "start", 56);
+}
+
+test "a packed field supplies the constructor namespace through a pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Box = struct {
+        \\    pad: u8,
+        \\    flags: Flags,
+        \\    const Flags = packed struct(u8) {
+        \\        bits: u8,
+        \\        fn init(x: u8) Flags { return @bitCast(x); }
+        \\        fn value(self: Flags) u8 { return @bitCast(self); }
+        \\    };
+        \\};
+        \\
+    ;
+    const body =
+        \\, x: u8) u8 {
+        \\    if (arg) |box| {
+        \\        box.flags = .init(x);
+        \\        return box.flags.value() + box.pad;
+        \\    }
+        \\    return 0;
+        \\}
+        \\export fn start() u8 {
+        \\    var box = Box{ .pad = 5, .flags = .{ .bits = 1 } };
+        \\    return set(&box, 37);
+        \\}
+        \\
+    ;
+    try tests.checkSource(&s, source ++ "fn set(arg: ?*Box" ++ body, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "fn set(arg: ?*const Box" ++ body, "start"));
+}
+
+test "nested packed self name in a comptime check and method signature" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Box = struct {
+        \\    const Flags = packed struct(u8) {
+        \\        low: bool, rest: u7 = 0,
+        \\        fn bits(f: Flags) u8 { return @bitCast(f); }
+        \\        comptime {
+        \\            if (Flags{ .low = true } != @as(Flags, @bitCast(expected))) @compileError("wrong bits");
+        \\        }
+        \\    };
+        \\    fn read() u8 {
+        \\        const f = Flags{ .low = false, .rest = 21 };
+        \\        return f.bits();
+        \\    }
+        \\};
+        \\export fn start() u8 { return Box.read(); }
+        \\
+    ;
+    try tests.checkSource(&s, source ++ "const expected: u8 = 1;", "start", 42);
+    try testing.expectError(error.ComptimeError, s.begin(source ++ "const expected: u8 = 2;", "start"));
+}
+
 test "packed Self returns a nested union between nonzero neighbors" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -130,6 +379,79 @@ test "packed Self returns a nested union between nonzero neighbors" {
         \\    return @bitCast(request);
         \\}
     , "probe", 0x91a2b3c7fffffff5);
+}
+
+test "packed parameter supplies the bit cast destination" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Flags = packed struct(u8) { low: u3, high: u5 };
+        \\fn read(f: Flags) u8 { return f.high; }
+        \\fn pass(n: u16) u8 {
+        \\    const bits: u8 = @intCast(n);
+        \\    return read(@bitCast(bits));
+        \\}
+        \\export fn start() u8 { return pass(
+    ;
+    try tests.checkSource(&s, prefix ++ "253); }", "start", 31);
+    try tests.checkSource(&s, prefix ++ "256); }", "start", error.OutOfRange);
+    try testing.expectError(error.InvalidBitCast, s.begin(prefix ++ "1) + read(@bitCast(@as(u16, 1))); }", "start"));
+}
+
+test "a typed packed constant passed by value tracks its inputs and imported defaults" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const api = @import("api.zig");
+        \\fn bits(f: api.Flags) u8 { return @bitCast(f); }
+        \\fn adjust(n: u8) u8 { return n + 1; }
+        \\export fn start() u8 { return adjust(bits(Config.flags)); }
+        \\const Config = struct {
+        \\    const flags: api.Flags = .{ .low = low };
+    ;
+    const api = "pub const Flags = packed struct(u8) { low: u3, high: u5 = default_high, ";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "const low = 3; };" },
+        .{ .path = "api.zig", .bytes = api ++ "const default_high = 5; };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 44);
+    files[1].bytes = api ++ "const default_high = 7; };";
+    try tests.checkFiles(&s, &files, "start", 60);
+    try testing.expectEqual(1, s.committed.?.reused);
+    files[0].bytes = root ++ "const low = 1; };";
+    try tests.checkFiles(&s, &files, "start", 58);
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
+test "optional many pointers index packed fields without erasing the declaration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const lib: Session.Source = .{ .path = "bits.zig", .bytes =
+        \\pub const Item = packed struct(u16) { code: u15, flag: bool };
+        \\pub const Other = packed struct(u16) { code: u15, flag: bool };
+    };
+    const prefix =
+        \\const lib = @import("bits.zig");
+        \\fn read(addr: usize, i: usize) u8 {
+        \\    const items: ?[*]lib.Item = @ptrFromInt(addr);
+        \\    const view: ?[*]const lib.
+    ;
+    const suffix =
+        \\ = items;
+        \\    const p = view orelse return 7;
+        \\    const second = p[i];
+        \\    if (!p[0].flag or second.flag) return 1;
+        \\    return @intCast(p[0].code * 2 + second.code);
+        \\}
+        \\export fn start() u8 {
+        \\    const a = [_]u16{ 0x8003, 29 };
+        \\    return read(@intFromPtr(&a), 1) + read(0, 1);
+        \\}
+    ;
+    var root: Session.Source = .{ .path = "root.zig", .bytes = prefix ++ "Item" ++ suffix };
+    try tests.checkFiles(&s, &.{ root, lib }, "start", 42);
+    root.bytes = prefix ++ "Other" ++ suffix;
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&.{ root, lib }, "start"));
 }
 
 test "packed union defaults query the enclosing layout and overlay nested fields" {
@@ -314,6 +636,29 @@ test "annotated packed constants pass by value across initializer edits" {
     try tests.checkFiles(&s, &files, "start", 6);
 }
 
+test "packed integer widths resolve sibling types and preserve the backing width" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Token = packed struct(u32) {
+        \\    live: bool,
+        \\    index: @Int(.unsigned,
+    ;
+    const tail =
+        \\ - @bitSizeOf(Generation)),
+        \\    generation: Generation,
+        \\    const Generation = @Int(.signed, 32 - @bitSizeOf(Slot));
+        \\    const Slot = u11;
+        \\};
+        \\export fn start() u32 {
+        \\    const t: Token = .{ .live = true, .index = 37, .generation = -1 };
+        \\    return @bitCast(t);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "31" ++ tail, "start", 0xfffff84b);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "30" ++ tail, "start"));
+}
+
 test "selected result locations initialize packed locals across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -443,6 +788,67 @@ test "packed enum fields supply the backing type and check the selected tag" {
     try tests.checkSource(&s, head ++ "2); }", "start", error.ReachedUnreachable);
     try tests.checkSource(&s, head ++ "9); }", "start", error.OutOfRange);
     try tests.checkSource(&s, head ++ "1); }", "start", 0x89);
+}
+
+test "a packed enum field supplies the namespace for a constructor call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Id = enum(u6) {
+        \\    zero = 0, _,
+        \\    fn from(n: u6) Id { return @fromBackingInt(n); }
+        \\};
+        \\const Status = packed struct(u8) { tag: u2, id: Id };
+        \\fn read(s: Status) u8 { return @bitCast(s); }
+        \\export fn start() u8 { return read(.{ .tag = 1, .id = .from(11) }); }
+    ;
+    try tests.checkSource(&s, source, "start", 45);
+}
+
+test "a nested enum constructor returns its own type in a packed field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Thread = struct {
+        \\    const Packed = enum(u6) {
+        \\        zero = 0, _,
+        \\        fn pack(n: u6) Packed { return @fromBackingInt(n); }
+        \\    };
+        \\};
+        \\const Status = packed struct(u8) { tag: u2, id: Thread.Packed };
+        \\fn read(s: Status) u8 { return @bitCast(s); }
+        \\export fn start() u8 { return read(.{ .tag = 2, .id = .pack(13) }); }
+    , "start", 54);
+}
+
+test "both conditional arms inherit a packed field's enum" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Id = enum(u6) { none = 0, all = 63 };
+        \\const Status = packed struct(u8) { tag: u2, id: Id };
+        \\fn read(s: Status) u8 { return @bitCast(s); }
+        \\fn choose(b: bool) u8 { return read(.{ .tag = 2, .id = if (b) .all else .none }); }
+        \\export fn start() u8 { return choose(true) - choose(false); }
+    , "start", 252);
+}
+
+test "a mutable packed initializer gives both branches the destination field's enum" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum(u2) { write = 1, both = 2 };
+        \\const Flags = packed struct(u16) { low: u3 = 5, mode: Mode, create: bool, rest: u10 = 0 };
+        \\fn choose(read: bool) u16 {
+        \\    var flags: Flags = .{ .mode = if (read) .both else .write, .create = true };
+        \\    flags.rest = 257;
+        \\    return @bitCast(flags);
+        \\}
+        \\export fn start() u8 {
+        \\    if (choose(true) != 0x4075 or choose(false) != 0x406d) return 0;
+        \\    return 1;
+        \\}
+    , "start", 1);
 }
 
 test "a packed root literal initializes an independent mutable copy" {
@@ -1130,6 +1536,36 @@ test "unnamed packed receivers keep distinct methods and bit offsets across edit
     try tests.checkSource(&s, head ++ "hi: u5, lo: u3," ++ tail, "probe", 22);
 }
 
+test "a packed enum method receives the projected tag and can repack it in a nested type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Worker = struct {
+        \\    const Code = enum(u62) {
+        \\        zero = 0, _,
+        \\        const Pair = packed struct(usize) { low: u2, high: Code };
+        \\        fn expand(self: Code) usize {
+        \\            const value: Pair = .{ .low = 0, .high = self };
+        \\            return @bitCast(value);
+        \\        }
+        \\        fn mutate(self: *Code) void { self.* = .zero; }
+        \\    };
+        \\};
+        \\const State = packed struct(usize) { flags: u2, code: Worker.Code };
+        \\fn read(before: *const State) usize {
+    ;
+    const tail =
+        \\}
+        \\fn change(word: usize) usize {
+        \\    var before: State = @bitCast(word);
+        \\    return read(&before);
+        \\}
+        \\export fn start() usize { return change(0x8123456789abcdef); }
+    ;
+    try tests.checkSource(&s, head ++ "return before.code.expand();" ++ tail, "start", 0x8123456789abcdec);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "before.code.mutate(); return 0;" ++ tail, "start"));
+}
+
 test "generic packed construction and by-value methods use logical bit order" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1284,6 +1720,45 @@ test "void initializers run once in source order without occupying bits or bytes
         \\    return count + v.n;
         \\}
     , "start", 176);
+}
+
+test "void field initializer falls through untaken comptime breaks" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const T = struct { handle: void, n: u8 };
+        \\var calls: u8 = 0;
+        \\fn touch() void { calls += 1; }
+        \\fn run(comptime selected: bool) u8 {
+        \\    const v: T = .{
+        \\        .handle = handle: {
+        \\            if (selected) break :handle touch();
+        \\            if (false) break :handle undefined;
+        \\        },
+        \\        .n = 20,
+        \\    };
+        \\    return v.n + calls;
+        \\}
+        \\export fn start() u8 { return run(false) + run(true); }
+    , "start", 41);
+}
+
+test "a conditional void alias checks only the selected initializer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const needed = false;
+        \\const Flag = if (needed) struct {} else void;
+        \\const Thread = struct { flag: Flag, id: u8 };
+        \\export fn start() u8 {
+        \\    const t: Thread = .{ .flag = initial, .id = 51 };
+        \\    return t.id;
+        \\}
+    ;
+    inline for (.{ "Flag", "void" }) |ty| {
+        try tests.checkSource(&s, prefix ++ "const initial: " ++ ty ++ " = if (needed) .init(false);", "start", 51);
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const initial: " ++ ty ++ " = 1;", "start"));
+    }
 }
 
 test "void fields retain their type and require an initializer or default" {
@@ -1608,6 +2083,35 @@ test "a packed scalar constant replays its default in the defining file" {
     try tests.checkFiles(&s, &files, "start", 22);
 }
 
+test "an imported packed field keeps its nominal type when passed from a borrowed record" {
+    const root =
+        \\const io = @import("io.zig");
+        \\const Flags = @import("net.zig").Flags;
+        \\fn bits(flags: Flags) u8 { return @as(u8, @intFromBool(flags.low)) * 10 + @intFromBool(flags.high); }
+        \\fn read(packet: *const io.Packet) u8 { return bits(packet.flags); }
+        \\const Ops = struct { read: *const fn (*const io.Packet) u8 };
+        \\export fn start() u8 { const ops = Ops{ .read = read }; _ = ops; return 0; }
+    ;
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "io.zig", .bytes = "const net = @import(\"net.zig\"); pub const Packet = struct { prefix: u16, flags: net.Flags };" },
+        .{ .path = "net.zig", .bytes = "pub const Flags = packed struct(u8) { low: bool, middle: bool, high: bool, _: u5 = 0 };" },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.beginFiles(&files, "start");
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "root.zig:read", &mem);
+    const packet = try mem.alloc(4, 2);
+    try mem.store(packet + 2, 1, 0b001);
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [64]u64 = undefined;
+    try testing.expectEqual(10, try graph.execute(&.{packet}, &frames, &scratch, .{ .blocks = 16 }, &mem));
+    try mem.store(packet + 2, 1, 0b100);
+    try testing.expectEqual(1, try graph.execute(&.{packet}, &frames, &scratch, .{ .blocks = 16 }, &mem));
+}
+
 test "packed widths count logical bits, independent of ABI padding" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -1624,6 +2128,41 @@ test "packed widths count logical bits, independent of ABI padding" {
     const query = "const F = packed struct { mode: Mode, active: bool }; export fn start() usize { return @bitSizeOf(F); }";
     try tests.checkSource(&s, query ++ "const Mode = enum(u2) { a, b };", "start", 3);
     try tests.checkSource(&s, query ++ "const Mode = enum(u5) { a, b };", "start", 6);
+}
+
+test "an enum method bitcasts into a sibling packed struct" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Id = enum(u61) {
+        \\    zero = 0, _,
+        \\    const Split = packed struct(usize) { low: u3, high: Id };
+        \\    fn from(n: usize) Id {
+        \\        const split: Split = @bitCast(n);
+        \\        return split.high;
+        \\    }
+        \\};
+        \\export fn start() usize { return @intFromEnum(Id.from(0x8000_0000_0000_002f)); }
+    , "start", 0x1000_0000_0000_0005);
+}
+
+test "a packed field resolves its enclosing enum in a nested namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Thread = struct {
+        \\    const Id = enum(u62) {
+        \\        zero = 0, _,
+        \\        const Split = packed struct(usize) { low: u2, high: Id };
+        \\        fn from(n: usize) Id {
+        \\            const split: Split = @bitCast(n);
+        \\            if (split.low != 3) return .zero;
+        \\            return split.high;
+        \\        }
+        \\    };
+        \\};
+        \\export fn start() usize { return @intFromEnum(Thread.Id.from(0xffff_ffff_ffff_ffff)); }
+    , "start", 0x3fff_ffff_ffff_ffff);
 }
 
 test "reject invalid defaults, fields, enum types and bit widths" {

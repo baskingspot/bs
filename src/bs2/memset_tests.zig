@@ -23,6 +23,74 @@ test "assigning undefined poisons the entire array until each element is written
     try testing.expectError(error.Uninitialized, s.begin(prefix ++ "return @intCast(a[2] + 1); } export fn start() u8 { return comptime run(); }", "start"));
 }
 
+test "an undefined recursive pointer field can be assigned before use" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Node = struct { next: ?*Node, id: u8 };
+        \\fn run() u8 {
+        \\    var node: Node = .{ .next = undefined, .id = 42 };
+    ;
+    const tail =
+        \\    if (node.next != null) return 1;
+        \\    return node.id;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "node.next = null;" ++ tail ++ "export fn start() u8 { return run(); }", "start", 42);
+    try testing.expectError(error.Uninitialized, s.begin(head ++ "_ = &node;" ++ tail ++ "export fn start() u8 { return comptime run(); }", "start"));
+}
+
+test "recursive pointer fields snapshot a reassigned optional and retain its borrow" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const types =
+        \\const Node = struct { next: ?*Node, id: u8 };
+        \\const Other = struct { next: ?*Other, id: u8 };
+    ;
+    const body =
+        \\    var n: Node = .{ .next = undefined, .id = 51 };
+        \\    var head: ?*Node = null;
+        \\    n.next = head;
+        \\    if (n.next != null) unreachable;
+        \\    var prev: Node = .{ .next = null, .id = 12 };
+        \\    head = &prev;
+        \\    n.next = head;
+        \\    head = null;
+    ;
+    try tests.checkSource(&s, types ++ "export fn start() u8 {" ++ body ++ "return n.id + n.next.?.id; }", "start", 63);
+    try testing.expectError(error.UnsupportedBody, s.begin(types ++ "fn escape() ?*Node {" ++ body ++
+        \\    return n.next;
+        \\}
+        \\export fn start() u8 { return if (escape() == null) 0 else 1; }
+    , "start"));
+    inline for (.{ "?*Other", "?*const Node" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.begin(types ++ "export fn start() u8 { var head: " ++ ty ++ " = null;" ++
+            \\    var n: Node = .{ .next = undefined, .id = 51 };
+            \\    n.next = head;
+            \\    head = null;
+            \\    return n.id;
+            \\}
+        , "start"));
+    }
+}
+
+test "undefined optional fields poison only their own storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Node = struct { waiter: ?noreturn, n: u8, other: ?u32 };
+        \\fn run() u8 {
+        \\    var v: Node = .{ .n = 42, .waiter = undefined, .other = undefined };
+    ;
+    const tail =
+        \\    if (v.other != null) return 1;
+        \\    return v.n;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "v.other = null;" ++ tail ++ "export fn start() u8 { return run(); }", "start", 42);
+    try testing.expectError(error.Uninitialized, s.begin(head ++ "_ = &v;" ++ tail ++ "export fn start() u8 { return comptime run(); }", "start"));
+}
+
 test "undefined scalar initializers poison only their aggregate member" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -67,6 +135,48 @@ test "discarding a record through its receiver invalidates exactly that record" 
         \\fn discard(p: *const Item) void { p.* = undefined; }
         \\export fn start() u8 { const x = Item{ .value = 7 }; discard(&x); return 0; }
     , "start"));
+}
+
+test "undefined through an imported record pointer poisons its padded extent" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ "*const Item", "*Item" }, .{ false, true }) |ptr, writable| {
+        const root = std.fmt.comptimePrint(
+            \\const Item = @import("Item.zig");
+            \\const Ops = struct {{ f: *const fn ({0s}) void }};
+            \\export fn start() u8 {{ const o = Ops{{ .f = discard }}; _ = o; return 0; }}
+            \\fn discard(p: {0s}) void {{ p.* = undefined; }}
+        , .{ptr});
+        const files = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "Item.zig", .bytes = "bytes: []align(16) u8, flag: ?void," },
+        };
+        if (writable) try s.beginFiles(&files, "start") else try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    }
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const index = s.state.building.units.getIndex("root.zig:discard").?;
+    const job = while (try s.next(arena.allocator())) |job| {
+        if (job.ticket.index == index) break job;
+    } else return error.TestUnexpectedResult;
+    const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+    var bytes: [40]u8 align(8) = @splat(0x35);
+    var cells: [bytes.len]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const base = try mem.alloc(bytes.len, 8);
+    for (bytes, 0..) |byte, i| try mem.store(base + i, 1, byte);
+    _ = try job.input.executeMemory(&.{base + 8}, &.{}, scratch, 16, &mem, &.{});
+    if (tests.native) {
+        const page = try mapLeaf(job);
+        defer std.posix.munmap(page);
+        const discard: *const fn ([*]u8) callconv(.c) void = @ptrCast(page.ptr);
+        discard(bytes[8..].ptr);
+    }
+    for (cells, bytes, 0..) |cell, byte, i| {
+        const inside = i >= 8 and i < 32;
+        try testing.expectEqual(@as(?u8, if (inside) null else 0x35), cell.value);
+        if (tests.native) try testing.expectEqual(@as(u8, if (inside) 0xaa else 0x35), byte);
+    }
 }
 
 test "undefined element stores preserve the old value and poison only the checked element" {

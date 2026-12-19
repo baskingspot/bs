@@ -34,6 +34,185 @@ test "local function exports alias the C entry even after an unrelated edit" {
     , "probe"));
 }
 
+test "naked assembly starts at byte zero and falls through to a trap" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\const Tag = enum(u32) { answer = 0x12345678 };
+        \\export fn leaf() callconv(.naked) noreturn {
+        \\    asm volatile ("movl %[n], %%eax" : : [n] "i" (@backingInt(Tag.answer)));
+        \\    asm volatile ("retq");
+        \\}
+    ));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    try job.input.validate();
+    try testing.expectError(error.UnsupportedExecution, job.input.execute(&.{}, &.{}, &.{}, 1));
+    const result = try job.run();
+    try testing.expectEqualSlices(u8, "\xb8\x78\x56\x34\x12\xc3\x0f\x0b", result.code.bytes);
+    try testing.expect(try s.accept(result));
+    testing.allocator.free(try s.finish());
+}
+
+test "an alias and its inferred pointer preserve the naked function address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn leaf() callconv(.naked) void { asm volatile ("retq"); }
+        \\const alias = leaf;
+        \\export fn start() u8 {
+        \\    const ptr = &alias;
+        \\    if (@intFromPtr(ptr) != @intFromPtr(&leaf)) return 1;
+        \\    if (@intFromPtr(&alias) != @intFromPtr(&leaf)) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "a cast callee uses the C prototype and the imported naked function address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const leaf: Session.Source = .{ .path = "leaf.zig", .bytes =
+        \\pub fn leaf() callconv(.naked) u64 {
+        \\    asm volatile ("movl %[n], %%eax" : : [n] "i" (42));
+        \\    asm volatile ("retq");
+        \\}
+    };
+    const head =
+        \\const ns = @import("leaf.zig");
+        \\const Id = i32;
+        \\export fn start() u8 { return @intCast(@as(*const fn (?*Id) callconv(.c) usize,
+    ;
+    const image = try s.compileFiles(&.{ .{ .path = "root.zig", .bytes = head ++ "@ptrCast(&ns.leaf))(null)); }" }, leaf }, "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+    inline for (.{ "@ptrCast(&ns.leaf))(true)); }", "&ns.leaf)(null)); }" }) |tail| {
+        try testing.expectError(error.TypeMismatch, s.beginFiles(&.{ .{ .path = "root.zig", .bytes = head ++ tail }, leaf }, "start"));
+    }
+}
+
+test "naked branches select register and stack arguments without a prologue" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn leaf() callconv(.naked) u64 {
+        \\    asm volatile (
+        \\        \\ movq %%rdi, %%r11 // first argument
+        \\        \\ movq 8(%%rsp), %%r10
+        \\        \\ testq %%r11, %%r11
+        \\        \\ jz 2f
+        \\        \\ andq $-16, %%r10
+        \\        \\ subq $6, %%r10
+        \\        \\ movq %%r10, -8(%%rsp)
+        \\        \\ movq -8(%%rsp), %%rax
+        \\        \\ retq
+        \\        \\2:
+        \\        \\ movl $17, %%eax; retq
+        \\    );
+        \\}
+        \\fn invoke(n: usize) usize {
+        \\    return @as(*const fn (usize, usize, usize, usize, usize, usize, usize) callconv(.c) usize, @ptrCast(&leaf))(n, 2, 3, 4, 5, 6, 57);
+        \\}
+        \\export fn start() u8 {
+        \\    if (invoke(0) != 17) return 1;
+        \\    return @intCast(invoke(1));
+        \\}
+    , "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "a naked indirect call preserves the caller's return address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn dispatch() callconv(.naked) u64 {
+        \\    asm volatile ("movq %%rdi, %%r11; xorl %%edi, %%edi; subq $8, %%rsp; callq *%%r11; popq %%r10; retq");
+        \\}
+        \\fn add(n: usize) callconv(.c) usize { return n + 42; }
+        \\export fn start() u8 {
+        \\    return @intCast(@as(*const fn (*const fn (usize) callconv(.c) usize) callconv(.c) usize, @ptrCast(&dispatch))(add));
+        \\}
+    , "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "a compile-time assembly guard ends unwinding at the selected instruction boundary" {
+    const Elf = std.elf.Elf64;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const builtin = @import("builtin");
+        \\export fn leaf() callconv(.naked) void {
+        \\    if (builtin.unwind_tables == .none) asm volatile (".invalid");
+        \\    asm volatile ("movl %%r9d, %%eax");
+        \\    if (builtin.unwind_tables != .none or !builtin.strip_debug_info) asm volatile (".cfi_undefined %%rip");
+        \\    asm volatile ("retq");
+        \\}
+        \\export fn start() u8 { return 0; }
+    ;
+    for ([_]?[]const u8{ null, "start" }) |entry| {
+        _ = try s.request("root.zig", entry);
+        try testing.expectEqual(null, try s.supply(source));
+        try s.generate();
+        const image = try s.finish();
+        defer testing.allocator.free(image);
+        const h = std.mem.bytesAsValue(Elf.Ehdr, image[0..@sizeOf(Elf.Ehdr)]);
+        const sections = std.mem.bytesAsSlice(Elf.Shdr, image[h.shoff..][0 .. @as(usize, h.shnum) * h.shentsize]);
+        const frame = for (sections) |section| {
+            if (section.type == std.elf.SHT.X86_64_UNWIND) break section;
+        } else return error.MissingFrame;
+        const bytes = image[frame.offset..][0..frame.size];
+        // Three bytes of movl, then retq and the implicit trap. No code for CFI.
+        try testing.expect(std.mem.find(u8, image, "\x44\x89\xc8\xc3\x0f\x0b") != null);
+        const fde = bytes[4 + std.mem.readInt(u32, bytes[0..4], .little) ..];
+        try testing.expectEqual(6, std.mem.readInt(u32, fde[12..16], .little));
+        try testing.expectEqualSlices(u8, "\x04\x03\x00\x00\x00\x07\x10", fde[17..24]);
+        if (entry == null) {
+            for (sections) |section| {
+                if (section.type != .RELA or sections[section.info].offset != frame.offset) continue;
+                const rel = std.mem.bytesAsValue(Elf.Rela, image[section.offset..][0..@sizeOf(Elf.Rela)]);
+                try testing.expectEqual(@backingInt(std.elf.R_X86_64.PC32), rel.info.type);
+                try testing.expectEqual(32, rel.offset);
+                break;
+            } else return error.MissingRelocation;
+        } else {
+            const ph = std.mem.bytesAsSlice(Elf.Phdr, image[h.phoff..][0 .. @as(usize, h.phnum) * h.phentsize]);
+            for (ph) |segment| {
+                if (segment.type != std.elf.PT.GNU_EH_FRAME) continue;
+                const hdr = image[segment.offset..][0..segment.filesz];
+                try testing.expectEqual(1, std.mem.readInt(u32, hdr[8..12], .little));
+                const pc = @as(i64, @intCast(segment.offset)) + std.mem.readInt(i32, hdr[12..16], .little);
+                try testing.expectEqualSlices(u8, "\x44\x89\xc8", image[@intCast(pc)..][0..3]);
+                try testing.expectEqual(@as(i64, @intCast(frame.offset + 24)), @as(i64, @intCast(segment.offset)) + std.mem.readInt(i32, hdr[16..20], .little));
+                break;
+            } else return error.MissingHeader;
+        }
+    }
+}
+
+test "naked functions reject Zig calls, returns and register constraints" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const leaf = "fn leaf() callconv(.naked) void { asm volatile (\"retq\"); }";
+    inline for (.{ "leaf();", "const ptr = &leaf; ptr();" }) |call| {
+        _ = try s.request("root.zig", null);
+        try testing.expectError(error.UnsupportedCallConv, s.supply(leaf ++ "export fn invoke() void { " ++ call ++ " }"));
+    }
+    const prefix = "export fn leaf() callconv(.naked) void { ";
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.UnsupportedBody, s.supply(prefix ++ "return; }"));
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.UnsupportedAssembly, s.supply(prefix ++ "asm volatile (\"movl %[n], %%eax\" : : [n] \"r\" (42)); }"));
+    inline for (.{ "movq %%eax, %%r11", "movq (%%rax), (%%rdx)", "movq 8(%%rsp,%%rcx), %%rax", "movq %%r16, %%rax", "andq $2147483648, %%r8", "subq $-, %%r9", "jz 2f; 3:", "jz 1b", "callq %%rax", "retq\\x00ud2", "movl %%rax, %%edi", ".cfi_undefined %%rsp", ".cfi_undefined %%rip, %%rax" }) |bad| {
+        _ = try s.request("root.zig", null);
+        try testing.expectError(error.UnsupportedAssembly, s.supply(prefix ++ "asm volatile (\"" ++ bad ++ "\"); }"));
+    }
+}
+
 test "register outputs preserve packed fields, union views and snapshots" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -89,6 +268,53 @@ test "packed register moves require matching widths and output declarations" {
     try testing.expectError(error.UnsupportedAssembly, s.begin(prefix ++ "\"mov %[x], %[out]\" : [out] \"=r\" (-> S) : [x] \"r\" (@as(u32, 1))" ++ end, "probe"));
 }
 
+test "one qword FS self load returns the running thread pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "movq %%gs:0, %[ret]", "movq %%fs:8, %[ret]", "movl %%fs:0, %[ret]", "movq %%fs:0, %[ret]\n\\\\ nop" }) |bad| {
+        try testing.expectError(error.UnsupportedAssembly, s.begin("export fn read() usize { return asm (\n\\\\ " ++ bad ++ "\n: [ret] \"=r\" (-> usize)); }", "read"));
+    }
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\export fn read() usize {
+        \\    return asm (
+        \\        \\ movq %%fs:0, %[ret]
+        \\        : [ret] "=r" (-> usize),
+        \\    );
+        \\}
+    ));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const page = try mapLeaf((try s.next(arena.allocator())).?);
+    defer std.posix.munmap(page);
+    const read: *const fn () callconv(.c) usize = @ptrCast(page.ptr);
+    try testing.expectEqual(std.os.linux.tls.getThreadPointer(), read());
+}
+
+test "statement switch selects the architecture before the assembly template" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const target = @import("builtin").target;
+        \\export fn answer() u8 {
+        \\    var x: u32 = 11;
+        \\    switch (target.cpu.arch) {
+        \\        .arm, .thumb => asm volatile ("unsupported"),
+        \\        .x86_64 => asm volatile (switch (target.abi) {
+        \\            .gnu, .gnux32 => "unsupported",
+        \\            else => "addl %[delta], %[total]",
+        \\        } : [total] "+r" (x) : [delta] "r" (@as(u32, 29)) : .{ .flags = true }),
+        \\        else => @compileError("unexpected target"),
+        \\    }
+        \\    return @intCast(x + 2);
+        \\}
+    ;
+    s.abi = .musl;
+    try tests.checkSource(&s, source, "answer", 42);
+    s.abi = .gnu;
+    try testing.expectError(error.UnsupportedAssembly, s.begin(source, "answer"));
+}
+
 test "read-write addl updates the destination modulo 32 bits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -140,6 +366,128 @@ test "selected module assembly binds an extern to the current export across edit
         \\export fn other() u8 { return 9; }
         \\comptime { asm (".globl answer; .type answer,@function; .set answer,other"); }
     , "answer"));
+}
+
+test "selected comptime exports demand one local body and rebind its ELF names" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\comptime {
+        \\    const Fns = struct {
+        \\        fn run() callconv(.c) u32 { return 42; }
+        \\        fn bad() callconv(.c) u32 { @compileError("inactive"); }
+        \\    };
+        \\    if (@import("builtin").output_mode == .Obj) {
+        \\        @export(&Fns.run, .{ .name = "original" });
+        \\        @export(&Fns.run, .{ .name = "alternate", .linkage = .strong });
+        \\    } else {
+        \\        @export(&Fns.bad, .{ .name = "original" });
+        \\    }
+        \\}
+    ;
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(source));
+    try s.generate();
+    const obj = try s.finish();
+    defer testing.allocator.free(obj);
+    try checkAlias(obj);
+    try testing.expectEqual(1, s.committed.?.units.count());
+    _ = try s.requestLibrary("root.zig");
+    try testing.expectError(error.ComptimeError, s.supply(source));
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.DuplicateSymbol, s.supply(source ++ "export fn alternate() u32 { return 8; }"));
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.UnsupportedLinkage, s.supply(
+        \\fn run() callconv(.c) u32 { return 42; }
+        \\comptime { @export(&run, .{ .name = "alternate", .linkage = .weak }); }
+    ));
+}
+
+test "local export parameters follow sibling aliases and the current switch arm" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\comptime {
+        \\    const Fns = struct {
+        \\        const Index = Selected;
+        \\        const Selected = switch (@import("builtin").output_mode) {
+        \\            .Obj => extern struct { module: u64, offset: u64 },
+        \\            else => extern struct { module: u64 },
+        \\        };
+        \\        fn read(p: *const Index) callconv(.c) u64 { return p.offset; }
+        \\    };
+        \\    @export(&Fns.read, .{ .name = "read_offset" });
+        \\}
+    ;
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(source));
+    try s.generate();
+    testing.allocator.free(try s.finish());
+    _ = try s.requestLibrary("root.zig");
+    try testing.expectError(error.MissingMember, s.supply(source));
+}
+
+test "identical local method names in separate comptime blocks keep distinct bodies" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\extern fn left() u32;
+        \\extern fn right() u32;
+        \\export fn answer() u32 { return left() - right(); }
+        \\comptime {
+        \\    const Fns = struct { fn run() callconv(.c) u32 { return 67; } };
+        \\    @export(&Fns.run, .{ .name = "left" });
+        \\}
+        \\comptime {
+        \\    const Fns = struct { fn run() callconv(.c) u32 { return
+    ;
+    const suffix = "; } }; @export(&Fns.run, .{ .name = \"right\" }); }";
+    inline for (.{ " 25", " 16" }, .{ 42, 51 }) |value, status| {
+        const image = try s.compile(prefix ++ value ++ suffix, "answer");
+        defer testing.allocator.free(image);
+        if (tests.native) try tests.execute(image, .{ .exited = status });
+    }
+}
+
+test "weak function exports yield to live strong definitions without replacing the local body" {
+    const gpa = testing.allocator;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.request("provider.zig", null);
+    try testing.expectEqual(null, try s.supply("export fn hook() u8 { return 29; }"));
+    try s.generate();
+    const obj = try s.finish();
+    defer gpa.free(obj);
+    const lib = try Session.writeArchive(gpa, obj, &.{});
+    defer gpa.free(lib);
+    const source =
+        \\fn fallback() callconv(.c) u8 { return 13; }
+        \\comptime { @export(&fallback, .{ .name = "hook", .linkage = .weak }); }
+        \\extern fn hook() u8;
+        \\export fn answer() u8 { return hook() + fallback(); }
+    ;
+    const strong =
+        \\fn replace() callconv(.c) u8 { return 29; }
+        \\comptime { @export(&replace, .{ .name = "hook" }); }
+    ;
+    const second =
+        \\fn other() callconv(.c) u8 { return 7; }
+        \\comptime { @export(&other, .{ .name = "hook", .linkage = .weak }); }
+    ;
+    inline for (.{ source ++ strong, strong ++ source, source ++ second, source }, .{ 42, 42, 26, 26 }) |src, status| {
+        const image = try s.compile(src, "answer");
+        defer gpa.free(image);
+        if (tests.native) try tests.execute(image, .{ .exited = status });
+    }
+    try s.begin(source, "answer");
+    const linked = try s.finishWithInputs(&.{.{ .name = "strong.o", .bytes = obj }}, &.{});
+    defer gpa.free(linked);
+    if (tests.native) try tests.execute(linked, .{ .exited = 42 });
+    try s.begin(source, "answer");
+    const dormant = try s.finishWithInputs(&.{}, &.{.{ .name = "strong.a", .bytes = lib }});
+    defer gpa.free(dormant);
+    if (tests.native) try tests.execute(dormant, .{ .exited = 26 });
+    try testing.expectError(error.DuplicateSymbol, s.begin(source ++ strong ++ "comptime { @export(&fallback, .{ .name = \"hook\" }); }", "answer"));
 }
 
 test "object and archive preserve both global names for one function with a relocation" {
@@ -267,6 +615,98 @@ test "Valgrind request follows the builtin binding and rejects an edited templat
         const start = std.mem.find(u8, source, token).?;
         @memcpy(edited[start..][0..token.len], replacement);
         try testing.expectError(error.UnsupportedAssembly, s.begin(&edited, "answer"));
+    }
+}
+
+test "volatile register stores use the nested array address and preserve a live input" {
+    const bank: Session.Source = .{ .path = "bank.zig", .bytes =
+        \\pub fn Bank(comptime K: type, comptime V: type) type {
+        \\    return struct {
+        \\        const Info = Index(K);
+        \\        data: [Info.count]V,
+        \\    };
+        \\}
+        \\fn Index(comptime T: type) type {
+        \\    return struct { pub const count = @typeInfo(T).@"enum".field_names.len; };
+        \\}
+    };
+    const source =
+        \\const lib = @import("bank.zig");
+        \\const Key = enum { a, b, c };
+        \\const Context = struct { prefix: u64, regs: lib.Bank(Key, u64) };
+        \\export fn capture(live: u64) u64 {
+        \\    var ctx: Context = undefined;
+        \\    ctx.prefix = 17;
+        \\    asm volatile (
+        \\        \\ movq %%rdi, 0x08(%%rdi)
+        \\        \\ leaq (%%rip), %%rax
+        \\        \\ movq %%rax, (%%rdi)
+        \\        \\ movq %%rsp, 16(%%rdi)
+        \\        : : [p] "{rdi}" (&ctx.regs.data) : .{ .memory = true, .rax = true });
+        \\    if (ctx.regs.data[1] != @intFromPtr(&ctx.regs.data) or ctx.regs.data[2] == 0) return 0;
+        \\    return ctx.regs.data[0] +% ctx.prefix +% live;
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqualStrings(bank.path, (try s.supply(source)).?);
+    try testing.expectEqual(null, try s.supply(bank.bytes));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    try job.input.validate();
+    const page = try mapLeaf(job);
+    defer std.posix.munmap(page);
+    const pc = std.mem.find(u8, page, "\x48\x8d\x05\x00\x00\x00\x00\x48\x89\x07") orelse return error.MissingPc;
+    const run: *const fn (u64) callconv(.c) u64 = @ptrCast(page.ptr);
+    try testing.expectEqual(@intFromPtr(&page[pc + 7]) + 42, run(25));
+    s.cancel();
+    for ([_][]const u8{ "{rdi}", "rax =", "memory", "16(", "%%rip" }, [_][]const u8{ "{rsi}", "rcx =", "flags ", "17(", "%%rbp" }) |token, replacement| {
+        var edited = source.*;
+        const start = std.mem.find(u8, source, token).?;
+        @memcpy(edited[start..][0..token.len], replacement);
+        _ = try s.request("root.zig", null);
+        try testing.expectEqualStrings(bank.path, (try s.supply(&edited)).?);
+        try testing.expectError(error.UnsupportedAssembly, s.supply(bank.bytes));
+    }
+}
+
+test "paired syscalls bind reversed inputs and cannot spill between instructions" {
+    const source =
+        \\export fn invoke(a: usize, b: usize) void {
+        \\    asm volatile (
+        \\        \\ movl $39, %%eax # getpid
+        \\        \\ syscall
+        \\        \\ movl $0x6e, %%eax # getppid
+        \\        \\ xor %%rdi, %%rdi
+        \\        \\ syscall
+        \\        : : [left] "{rsi}" (a), [right] "{rdi}" (b));
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(source));
+    try testing.expect(s.mayPerformIo());
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const job = (try s.next(arena.allocator())).?;
+    const f = job.input;
+    try f.validate();
+    try testing.expectEqual(2, f.arguments.len);
+    try testing.expectEqual(1, f.values[f.arguments[0]].kind.parameter);
+    try testing.expectEqual(0, f.values[f.arguments[1]].kind.parameter);
+    const code = (try job.run()).code;
+    const sequence = "\xb8\x27\x00\x00\x00\x0f\x05\xb8\x6e\x00\x00\x00\x48\x31\xff\x0f\x05";
+    try testing.expectEqual(1, std.mem.count(u8, code.bytes, sequence));
+    s.cancel();
+    for ([_][]const u8{ "{rdi}", "xor", "0x6e", "usize" }, [_][]const u8{ "{rsi}", "add", "0x6g", "u32  " }) |token, replacement| {
+        var edited = source.*;
+        const start = std.mem.find(u8, source, token).?;
+        @memcpy(edited[start..][0..token.len], replacement);
+        _ = try s.request("root.zig", null);
+        try testing.expectError(error.UnsupportedAssembly, s.supply(&edited));
     }
 }
 

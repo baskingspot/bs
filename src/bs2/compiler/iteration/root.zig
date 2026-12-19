@@ -278,15 +278,19 @@ pub const Branch = struct {
 
     /// Consume only projections of this poll. The remaining arms start
     /// at the continue block and the exhaustion expression respectively.
-    pub fn whileCaptures(b: *Branch, tree: Ast, zir: Zir, loop: Ast.full.While) !?ErrorLoop {
+    pub fn whileCaptures(b: *Branch, tree: Ast, zir: Zir, loop: Ast.full.While, checks: []const Inst.Index) !?ErrorLoop {
         const z: Reader = .{ .zir = zir };
-        const name = loop.payload_token orelse return if (loop.error_token == null) null else error.UnsupportedBody;
+        const check_void = loop.payload_token == null and loop.error_token != null;
+        if (checks.len != @intFromBool(check_void)) return error.UnsupportedBody;
+        if (loop.payload_token == null and !check_void) return null;
         const check = b.condition.toIndex() orelse return error.UnsupportedBody;
         const fallible = loop.error_token != null;
         const expected: Inst.Tag = if (fallible) .is_non_err else .is_non_null;
         if (z.tag(check) != expected) return error.UnsupportedBody;
         const source = z.data(check).un_node.operand;
-        const payload = try z.projection(&b.yes, source, if (fallible) .err_union_payload_unsafe else .optional_payload_unsafe, tree.tokenSlice(name));
+        // AstGen puts the implicit void check before repeat, outside the success arm.
+        if (check_void and (z.tag(checks[0]) != .ensure_err_union_payload_void or z.data(checks[0]).un_node.operand != source)) return error.UnsupportedBody;
+        const payload: Inst.Ref = if (loop.payload_token) |name| try z.projection(&b.yes, source, if (fallible) .err_union_payload_unsafe else .optional_payload_unsafe, tree.tokenSlice(name)) else .none;
         const err = loop.error_token orelse return null;
         const code = try z.projection(&b.no, source, .err_union_code, tree.tokenSlice(err));
         return .{ .call = source.toIndex() orelse return error.UnsupportedBody, .payload = payload, .code = code };
@@ -339,6 +343,11 @@ pub fn scopeStatement(tree: Ast, node: Node, remaining: []const Node) bool {
     if (remaining.len == 0 or remaining[0] != node) return false;
     var buf: [2]Node = undefined;
     return tree.blockStatements(&buf, node) != null and !tree.isTokenPrecededByTags(tree.nodeMainToken(node), &.{ .identifier, .colon });
+}
+
+pub fn destructureBlock(tree: Ast, node: Node, remaining: []const Node) bool {
+    if (remaining.len == 0 or tree.nodeTag(remaining[0]) != .assign_destructure) return false;
+    return node == ungroup(tree, tree.assignDestructure(remaining[0]).ast.value_expr);
 }
 
 pub fn discardRhs(tree: Ast, stmt: Node) ?Node {
@@ -394,7 +403,21 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
                 continue;
             },
             .block => {
-                if (scope == .runtime_body and scopeStatement(tree, z.data(inst).pl_node.src_node.toAbsolute(scope.runtime_body), statements[n..])) n += 1;
+                if (scope != .runtime_body) continue;
+                const node = z.data(inst).pl_node.src_node.toAbsolute(scope.runtime_body);
+                if (destructureBlock(tree, node, statements[n..])) {
+                    // The block writes the destinations directly. Sema matches
+                    // each binding against the stores on every exit.
+                    const ds = tree.assignDestructure(statements[n]);
+                    if (ds.comptime_token != null) return error.UnsupportedBody;
+                    for (ds.ast.variables) |variable| {
+                        const decl = tree.fullVarDecl(variable) orelse return error.UnsupportedBody;
+                        if (decl.ast.type_node == .none or decl.comptime_token != null or tree.tokenTag(decl.ast.mut_token) != .keyword_const) return error.UnsupportedBody;
+                        if (body.len - pos <= 2 or z.tag(body[pos + 1]) != .make_ptr_const or z.tag(body[pos + 2]) != .dbg_var_ptr) return error.UnsupportedBody;
+                        pos += 2;
+                    }
+                    n += 1;
+                } else if (scopeStatement(tree, node, statements[n..])) n += 1;
                 continue;
             },
             .compile_error => {
@@ -436,13 +459,29 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
             .validate_ptr_array_init, .validate_ptr_struct_init => {
                 if (scope != .runtime_body or n == statements.len) return error.UnsupportedBody;
                 if (Stores.isComponent(z.tag(Stores.destination(&zir, inst).toIndex().?))) continue;
-                if (tag == .validate_ptr_array_init and tree.nodeTag(statements[n]) == .simple_var_decl) {
+                if (tree.nodeTag(statements[n]) == .simple_var_decl) {
                     const local = tree.simpleVarDecl(statements[n]);
                     if (local.comptime_token != null or tree.tokenTag(local.ast.mut_token) != .keyword_const) return error.UnsupportedBody;
                     if (pos + 2 >= body.len or z.tag(body[pos + 1]) != .make_ptr_const or z.tag(body[pos + 2]) != .dbg_var_ptr or
                         z.data(body[pos + 2]).str_op.operand != body[pos + 1].toRef()) return error.UnsupportedBody;
                     pos += 2;
                 } else if (tree.nodeTag(statements[n]) != .assign) return error.UnsupportedBody;
+                n += 1;
+                continue;
+            },
+            .validate_destructure => {
+                if (scope != .runtime_body or n == statements.len or tree.nodeTag(statements[n]) != .assign_destructure) return error.UnsupportedBody;
+                const check = zir.extraData(Inst.ValidateDestructure, z.data(inst).pl_node.payload_index).data;
+                const ds = tree.assignDestructure(statements[n]);
+                if (check.destructure_node.toAbsolute(scope.runtime_body) != statements[n] or check.expect_len != ds.ast.variables.len or ds.comptime_token != null) return error.UnsupportedBody;
+                // Each inferred declaration has a projection/store pair and a
+                // resolve/debug pair. Sema checks their operands together.
+                for (ds.ast.variables) |node| {
+                    if (tree.nodeTag(node) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "_")) continue;
+                    const decl = tree.fullVarDecl(node) orelse return error.UnsupportedBody;
+                    if (decl.ast.type_node != .none or decl.comptime_token != null or body.len - pos <= 4) return error.UnsupportedBody;
+                    pos += 4;
+                }
                 n += 1;
                 continue;
             },
@@ -455,6 +494,7 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
             return error.UnsupportedBody;
         }
         const stmt = ungroup(tree, statements[n]);
+        var block_buf: [2]Node = undefined;
         if (tag == .store_to_inferred_ptr) {
             if (scope == .step or tree.nodeTag(stmt) != .simple_var_decl or pos + 2 >= body.len) return error.UnsupportedBody;
             const ptr = z.bin(inst).lhs.toIndex() orelse return error.UnsupportedBody;
@@ -505,6 +545,9 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
             const baseline = if (scope == .runtime_body) scope.runtime_body else scope.inline_body;
             if (z.data(inner).pl_node.src_node.toAbsolute(baseline) != stmt) return error.UnsupportedBody;
             counter = false;
+        } else if (scope == .runtime_body and tag == .ensure_result_used and tree.blockStatements(&block_buf, stmt) != null) {
+            const inner = z.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
+            if (z.tag(inner) != .block or z.data(inner).pl_node.src_node.toAbsolute(scope.runtime_body) != stmt) return error.UnsupportedBody;
         } else if (scope == .runtime_body and tag == .ensure_result_used and tree.nodeTag(stmt) == .@"comptime") {
             const inner = z.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedBody;
             if (z.tag(inner) != .block_comptime or z.data(inner).pl_node.src_node.toAbsolute(scope.runtime_body) != stmt) return error.UnsupportedBody;
@@ -552,6 +595,11 @@ pub fn fallbackTag(tree: Ast, node: Node) ?Ast.Node.Tag {
     return tree.nodeTag(action);
 }
 
+pub fn continuesOuter(tree: Ast, other: Node) bool {
+    const action = singleAction(tree, other) orelse return false;
+    return tree.nodeTag(action) == .@"continue" and loopControl(tree, action);
+}
+
 pub fn guardedExit(tree: Ast, node: Node) bool {
     if (tree.nodeTag(node) != .if_simple) return false;
     const action = singleAction(tree, tree.ifSimple(node).ast.then_expr) orelse return false;
@@ -575,7 +623,12 @@ pub fn simpleIf(tree: Ast, node: Node, loop_body: bool) bool {
     return switch (tree.nodeTag(action)) {
         .@"return", .unreachable_literal => true,
         .@"break", .@"continue" => loop_body and loopControl(tree, action),
-        .assign => !std.mem.eql(u8, tree.tokenSlice(tree.firstToken(action)), "_"),
+        .assign => blk: {
+            // A result pointer can split this assignment into field stores.
+            var buf: [2]Node = undefined;
+            if (tree.fullStructInit(&buf, tree.nodeData(action).node_and_node[1]) != null) break :blk false;
+            break :blk !std.mem.eql(u8, tree.tokenSlice(tree.firstToken(action)), "_");
+        },
         else => assignment(tree, action),
     };
 }
@@ -584,9 +637,9 @@ fn matches(tree: Ast, node: Node, tag: Inst.Tag, loop_body: bool) bool {
     switch (tag) {
         .call, .field_call => {
             var buf: [1]Node = undefined;
-            return loop_body and tree.fullCall(&buf, node) != null;
+            return tree.fullCall(&buf, node) != null;
         },
-        .builtin_call => return loop_body and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@call"),
+        .builtin_call => return std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@call"),
         .store_node => return assignment(tree, node),
         .ensure_result_non_error => return loop_body and tree.nodeTag(node) == .assign,
         .ensure_result_used => return if (loop_body) tree.nodeTag(node) == .@"try" or tree.nodeTag(node) == .@"catch" or tree.fullIf(node) != null else simpleIf(tree, node, false),
@@ -700,6 +753,7 @@ test "while projections must share the condition operand even for discarded capt
     for ([_][:0]const u8{
         "fn run(x: ?u8) u8 { return while (x) |_| { break 1; } else 2; }",
         "fn run(x: anyerror!u8) u8 { return while (x) |v| { break v; } else |_| 2; }",
+        "fn run(x: anyerror!void) u8 { return while (x) { break 1; } else |_| 2; }",
     }) |source| {
         var f = try Fixture.init(source);
         defer f.deinit();
@@ -707,22 +761,23 @@ test "while projections must share the condition operand even for discarded capt
         const node = std.mem.findScalar(Ast.Node.Tag, f.tree.nodes.items(.tag), .@"while").?;
         const loop = f.tree.whileFull(@fromBackingInt(@intCast(node)));
         const index = std.mem.findScalar(Inst.Tag, f.zir.instructions.items(.tag), .loop).?;
-        const block = z.block(@fromBackingInt(@intCast(index)))[0];
-        const raw = try Branch.read(f.zir, block);
+        const body = z.block(@fromBackingInt(@intCast(index)));
+        const checks = body[1 .. body.len - 1];
+        const raw = try Branch.read(f.zir, body[0]);
         var branch = raw;
-        const poll = try branch.whileCaptures(f.tree, f.zir, loop);
+        const poll = try branch.whileCaptures(f.tree, f.zir, loop, checks);
         try testing.expectEqual(loop.error_token != null, poll != null);
         try testing.expectEqual(.block, z.tag(branch.yes[0]));
         try testing.expectEqual(.@"break", z.tag(branch.no[branch.no.len - 1]));
         // A projection from another operand must never trigger a second poll.
-        const projections = [_]Inst.Index{ raw.yes[0], raw.no[0] };
+        const projections = [_]Inst.Index{ if (checks.len == 0) raw.yes[0] else checks[0], raw.no[0] };
         for (projections[0..if (poll != null) @as(usize, 2) else 1]) |inst| {
             const operand = &f.zir.instructions.items(.data)[@backingInt(inst)].un_node.operand;
             const original = operand.*;
             defer operand.* = original;
             operand.* = .zero;
             branch = raw;
-            try testing.expectError(error.UnsupportedBody, branch.whileCaptures(f.tree, f.zir, loop));
+            try testing.expectError(error.UnsupportedBody, branch.whileCaptures(f.tree, f.zir, loop, checks));
         }
     }
 }

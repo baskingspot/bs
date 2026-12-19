@@ -116,10 +116,11 @@ fn validName(name: []const u8) bool {
 pub const Atom = struct {
     pub const Row = struct { offset: usize, line_delta: u32 };
     pub const Location = struct { offset: usize, file: []const u8, line: u32 };
+    pub const Alias = struct { name: []const u8, weak: bool };
 
     name: []const u8,
     /// Additional global names for exactly this function's span.
-    aliases: ?[]const []const u8 = null,
+    aliases: ?[]const Alias = null,
     /// Optional byte alignment requested by the declaration or input section.
     alignment: ?u32 = null,
     code: []const u8,
@@ -132,6 +133,8 @@ pub const Atom = struct {
     weak: ?enum { selected, shadowed } = null,
     /// Changes after the entry row, relative to the atom's start and line.
     rows: ?[]const Row = null,
+    /// First code offset at which the caller's return address is undefined.
+    undefined_rip: ?usize = null,
     /// Object spans may include local functions from other files. Their
     /// changes use absolute source locations instead of declaration deltas.
     locations: ?[]const Location = null,
@@ -147,8 +150,9 @@ pub const Atom = struct {
     pub fn validate(a: Atom) !void {
         if (a.alignment) |alignment| if (alignment == 0 or !std.math.isPowerOfTwo(alignment)) return error.InvalidAtom;
         if (a.line == 0 or a.code.len == 0 or !validName(a.name)) return error.InvalidAtom;
+        if (a.undefined_rip) |offset| if (offset >= a.code.len) return error.InvalidAtom;
         for (a.aliases orelse &.{}) |alias| {
-            if (a.weak != null or !validName(alias) or std.mem.findScalar(u8, alias, ':') != null) return error.InvalidAtom;
+            if (a.weak != null or !validName(alias.name) or std.mem.findScalar(u8, alias.name, ':') != null) return error.InvalidAtom;
         }
         var prev: usize = 0;
         for (a.rows orelse &.{}) |row| {

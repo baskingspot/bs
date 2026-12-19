@@ -53,7 +53,7 @@ pub const Result = union(enum) {
     reflected_pointer: pointer.Reflection,
     field_names: Program.StructFields,
     aggregate: Aggregate,
-    array: struct { lane: Int, bytes: []const ?u8 },
+    array: struct { elem: Program.Element, bytes: []const ?u8 },
     extern_union: struct { owner: Inst.Index, bytes: []const u8 },
     vector: Vector,
     record: *RecordOutput,
@@ -80,8 +80,9 @@ gpa: Allocator,
 scratch: Allocator,
 symbols: Allocator,
 queries: std.ArrayList(Files.Decl),
-// Only publish selected templates after the entire declaration succeeds.
+// Publish selected definitions only after the entire file check succeeds.
 templates: std.ArrayList([]const u8),
+function_exports: ?std.ArrayList(struct { name: []const u8, target: []const u8, weak: bool }) = null,
 checked_namespaces: std.StringHashMapUnmanaged(void),
 // Comptime wrappers and the enclosing lowering compare enum types by pointer.
 reified_enums: Enum.Reification.Map,
@@ -209,9 +210,30 @@ const FrozenStorage = struct {
         return base;
     }
 };
+/// Keep the snapshot symbol on the query for escaping tables and exports.
+pub fn demand(ctx: *Comptime, decl: *Files.Decl, owner: *const Program) !void {
+    // Captured factory caches belong to this graph, not the queued unit.
+    if (decl.enclosing) |e| if (e.factory != null and e.factory.?.scope == .checked) return error.UnsupportedSignature;
+    if (decl.enclosing) |*e| e.prefix = try ctx.symbols.dupe(u8, e.prefix);
+    decl.symbol = try ctx.symbols.dupe(u8, decl.symbol);
+    decl.instance = try Program.Argument.cloneForQuery(ctx.symbols, decl.instance, owner);
+    try ctx.queries.append(ctx.scratch, decl.*);
+}
 
 pub const RecordOutput = struct {
-    pub const Word = struct { offset: u32, width: ir.Width, bits: u64, bytes: ?[]const u8, global: ?*const Sema.Binding = null, interior: ?u32 = null };
+    pub const Word = struct {
+        offset: u32,
+        width: ir.Width,
+        bits: u64,
+        bytes: ?[]const u8,
+        global: ?*const Sema.Binding = null,
+        interior: ?u32 = null,
+        poison: bool,
+
+        pub fn scalar(offset: u32, width: ir.Width, bits: u64) Word {
+            return .{ .offset = offset, .width = width, .bits = bits, .bytes = null, .poison = false };
+        }
+    };
 
     ty: *const Program.Record,
     words: std.ArrayList(Word),
@@ -228,19 +250,32 @@ pub const RecordOutput = struct {
 
     // Extract initialized words only, never padding or virtual addresses.
     fn read(out: *RecordOutput, arena: Allocator, parent: *Sema, graph: *const Graph, address: u64) !void {
-        const mem = &graph.mem;
         var storage: FrozenStorage = .{};
         var remaining: usize = max_values;
-        for (out.ty.fields) |field| {
+        try out.readFields(arena, parent, graph, address, out.ty, 0, &storage, &remaining);
+        if (storage.bytes.items.len != 0) out.storage = .{
+            .bytes = try arena.dupe(u8, storage.bytes.items),
+            .alignment = storage.alignment,
+            .slots = try arena.dupe(constant_data.Table.Slot, storage.slots.items),
+        };
+    }
+
+    fn readFields(out: *RecordOutput, arena: Allocator, parent: *Sema, graph: *const Graph, address: u64, record: *const Program.Record, start: u32, storage: *FrozenStorage, remaining: *usize) !void {
+        const mem = &graph.mem;
+        for (record.fields) |field| {
             if (field.fixed or field.ty == .void_value) continue;
             var ty = field.ty;
-            var base = field.offset;
+            var base = start + field.offset;
+            if (ty == .record) {
+                try out.readFields(arena, parent, graph, address, ty.record, base, storage, remaining);
+                continue;
+            }
             if (ty == .tagged) {
                 const tagged = ty.tagged;
                 const tag = if (tagged.tag_offset) |pos| blk: {
                     const index = try mem.load(address + base + pos, 1);
                     if (index >= tagged.variants.len) return error.OutOfRange;
-                    try out.words.append(arena, .{ .offset = base + pos, .width = .byte, .bits = index, .bytes = null });
+                    try out.words.append(arena, .scalar(base + pos, .byte, index));
                     break :blk index;
                 } else 0;
                 ty = try tagged.payload(tag);
@@ -249,15 +284,23 @@ pub const RecordOutput = struct {
             }
             if (ty == .callback) return error.UnsupportedBody;
             if (ty == .record_pointer or ty == .context or ty == .optional_context or ty == .single or ty == .optional_single or ty == .optional_many or ty == .many) {
-                const ptr = try mem.load(address + base, 8);
+                const ptr = mem.load(address + base, 8) catch |err| {
+                    if (err != error.Uninitialized or (ty != .context and ty != .optional_context)) return err;
+                    // Copy an undefined context without interpreting it as a pointer.
+                    var bytes: [8]?u8 = undefined;
+                    try mem.snapshot(address + base, &bytes);
+                    for (bytes) |byte| if (byte != null) return err;
+                    try out.words.append(arena, .{ .offset = base, .width = .qword, .bits = 0, .bytes = null, .poison = true });
+                    continue;
+                };
                 if (FrozenStorage.zeroAddress(ty, ptr)) {
-                    try out.words.append(arena, .{ .offset = base, .width = .qword, .bits = ptr, .bytes = null });
+                    try out.words.append(arena, .scalar(base, .qword, ptr));
                     continue;
                 }
                 if (graph.seals.types.contains(ptr)) {
                     if (!graph.outputs.returned or parent.evaluation.depth != 1) return error.UnsupportedBody;
                     const offset = try storage.add(graph, parent, ptr, ty);
-                    try out.words.append(arena, .{ .offset = base, .width = .qword, .bits = 0, .bytes = null, .interior = offset });
+                    try out.words.append(arena, .{ .offset = base, .width = .qword, .bits = 0, .bytes = null, .interior = offset, .poison = false });
                     continue;
                 }
                 const nullable = ty == .optional_context or ty == .optional_single or ty == .optional_many or (ty == .record_pointer and ty.record_pointer.optional) or (ty == .many and ty.many.passing.acceptsZero());
@@ -267,7 +310,7 @@ pub const RecordOutput = struct {
                     try graph.freezeTable(parent, ptr)
                 else
                     try graph.freezeGlobal(parent, ptr);
-                try out.words.append(arena, .{ .offset = base, .width = .qword, .bits = 0, .bytes = null, .global = global });
+                try out.words.append(arena, .{ .offset = base, .width = .qword, .bits = 0, .bytes = null, .global = global, .poison = false });
                 continue;
             }
             if (ty == .optional) {
@@ -275,19 +318,19 @@ pub const RecordOutput = struct {
                 const payload = ty.optional.scalar();
                 const size = payload.layout().size;
                 const present = try mem.load(address + base + size, 1);
-                try out.words.append(arena, .{ .offset = base + size, .width = .byte, .bits = present, .bytes = null });
+                try out.words.append(arena, .scalar(base + size, .byte, present));
                 if (present == 0 or size == 0) continue;
                 ty = .{ .scalar = payload };
             }
             if (ty == .slice) {
                 if (ty.slice.writable or ty.slice.optional or !ty.slice.elem.same(.byte)) return error.UnsupportedBody;
                 const len = try mem.load(address + base + 8, 8);
-                if (len > remaining) return error.NoSpaceLeft;
-                remaining -= len;
+                if (len > remaining.*) return error.NoSpaceLeft;
+                remaining.* -= len;
                 const ptr = try mem.load(address + base, 8);
                 const bytes = try readBytes(arena, mem, ptr, len);
-                try out.words.append(arena, .{ .offset = base, .width = .qword, .bits = 0, .bytes = bytes });
-                try out.words.append(arena, .{ .offset = base + 8, .width = .qword, .bits = len, .bytes = null });
+                try out.words.append(arena, .{ .offset = base, .width = .qword, .bits = 0, .bytes = bytes, .poison = false });
+                try out.words.append(arena, .scalar(base + 8, .qword, len));
                 continue;
             }
             const width = if (ty == .array) (try ty.array.scalar()).storage() else try ty.storage();
@@ -296,14 +339,9 @@ pub const RecordOutput = struct {
             const size = @backingInt(width) / 8;
             for (0..count) |j| {
                 const offset = base + @as(u32, @intCast(j)) * size;
-                try out.words.append(arena, .{ .offset = offset, .width = width, .bits = try mem.load(address + offset, size), .bytes = null });
+                try out.words.append(arena, .scalar(offset, width, try mem.load(address + offset, size)));
             }
         }
-        if (storage.bytes.items.len != 0) out.storage = .{
-            .bytes = try arena.dupe(u8, storage.bytes.items),
-            .alignment = storage.alignment,
-            .slots = try arena.dupe(constant_data.Table.Slot, storage.slots.items),
-        };
     }
 };
 
@@ -325,16 +363,16 @@ pub const Outputs = struct {
         optional_bytes: ir.Ref,
         record: *const Program.Record,
         aggregate: struct { shape: Aggregate, refs: []const ?ir.Ref },
-        array: struct { lane: Int, size: usize },
+        array: struct { elem: Program.Element, size: usize },
         extern_union: struct { owner: Inst.Index, size: usize },
     } = undefined,
     receiver: ?struct { ptr: ir.Ref, state: *RecordOutput } = null,
 
-    pub fn setArray(out: *Outputs, elem: Program.Scalar, len: usize) !void {
-        if (elem != .integer) return error.UnsupportedExpression;
+    pub fn setArray(out: *Outputs, elem: Program.Element, len: usize) !void {
+        if (elem != .vector and (elem != .scalar or elem.scalar != .integer)) return error.UnsupportedExpression;
         const size = (try elem.layout().array(len)).size;
         if (size == 0 or size > max_values) return error.NoSpaceLeft;
-        out.result = .{ .array = .{ .lane = elem.integer, .size = size } };
+        out.result = .{ .array = .{ .elem = elem, .size = size } };
     }
 };
 
@@ -354,9 +392,9 @@ fn chargeLowering(ctx: *Comptime) !void {
     ctx.remaining -= 1;
 }
 
-// A wrapper can need a layout before its final return exists. Only a closed
-// prefix has a unique execution up to the query. Never inspect open loop IR.
-pub fn dimension(ctx: *Comptime, s: *Sema, result: ir.Ref) anyerror!u64 {
+// Layout queries and loops over comptime-only storage can need a word
+// before the wrapper returns. Only a closed prefix has a unique execution.
+pub fn prefixWord(ctx: *Comptime, s: *Sema, result: ir.Ref) anyerror!u64 {
     for (s.blocks.items) |block| switch (block.exit) {
         .branch => |b| if (b.no == 0) return error.RuntimeArgument,
         .jump => |j| if (j.target == 0) return error.RuntimeArgument,
@@ -377,7 +415,7 @@ pub fn dimension(ctx: *Comptime, s: *Sema, result: ir.Ref) anyerror!u64 {
     const blocks = try a.alloc(ir.Block, s.blocks.items.len + 1);
     @memcpy(blocks[0..s.blocks.items.len], s.blocks.items);
     blocks[blocks.len - 1] = .{ .end = @intCast(values.len), .exit = .{ .ret = result } };
-    const body: ir.Function = .{ .values = values, .arguments = s.arguments.items, .blocks = blocks, .result = .qword };
+    const body: ir.Function = .{ .values = values, .arguments = s.arguments.items, .blocks = blocks, .result = values[result].width };
     // Calls may fill the wrapper's factory caches, so lower in its arena.
     // Only execution storage is temporary. The full run owns the visits,
     // queued queries and branch charges; both runs spend lowering fuel.
@@ -557,7 +595,7 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
         .array => |arr| blk: {
             const bytes = try parent.symbols.alloc(?u8, arr.size);
             try graph.mem.snapshot(bits, bytes);
-            break :blk .{ .array = .{ .lane = arr.lane, .bytes = bytes } };
+            break :blk .{ .array = .{ .elem = arr.elem, .bytes = bytes } };
         },
         .extern_union => |u| .{ .extern_union = .{ .owner = u.owner, .bytes = try readBytes(parent.symbols, &graph.mem, bits, u.size) } },
         .aggregate => |out| blk: {
@@ -625,6 +663,8 @@ const Graph = struct {
     arena: Allocator,
     file_initializer: ?struct { path: []const u8, root: Inst.Index },
     outputs: Outputs = .{ .returned = false },
+    guarded: bool = false,
+    stores_descriptor: bool = false,
     decls: std.array_hash_map.String(Files.Decl) = .empty,
     instances: std.array_hash_map.Custom(Key, ir.Program.Definition, Context, true) = .empty,
     failures: std.AutoHashMapUnmanaged(*const ir.Block, Sema.DeferredError) = .empty,
@@ -719,19 +759,15 @@ const Graph = struct {
             }
             return err;
         };
+        g.guarded = g.guarded or sema.retention.check_expanded != null;
+        g.stores_descriptor = g.stores_descriptor or sema.retention.stores_descriptor;
+        if (g.guarded and g.stores_descriptor) return error.UnsupportedBody;
         try sema.orderedTargets(&g.targets);
         for (g.targets.items) |target| try g.reached.appendSlice(a, target);
         // @TypeOf and table slots demand bodies without executing a call.
-        // Keep the snapshot symbol on the query for escaping tables too.
         for (sema.queries.items) |*binding| {
             if (binding.dependency.kind != .call or binding.decl.decl.linkage == .@"extern") continue;
-            const decl = &binding.decl;
-            // Captured factory caches belong to this graph, not the queued unit.
-            if (decl.enclosing) |e| if (e.factory != null and e.factory.?.scope == .checked) return error.UnsupportedSignature;
-            if (decl.enclosing) |*e| e.prefix = try ctx.symbols.dupe(u8, e.prefix);
-            decl.symbol = try ctx.symbols.dupe(u8, decl.symbol);
-            decl.instance = try Program.Argument.cloneForQuery(ctx.symbols, decl.instance, &owner.file.program);
-            try ctx.queries.append(ctx.scratch, decl.*);
+            try ctx.demand(&binding.decl, &owner.file.program);
         }
         return g.bind(&sema, body);
     }

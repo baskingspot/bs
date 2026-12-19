@@ -10,10 +10,11 @@ const testing = std.testing;
 
 const atom = @import("atom");
 const Dwarf = @import("dwarf").Dwarf;
+const Frames = @import("dwarf").Frames;
 
 const names = "\x00.text\x00.rodata\x00.rela.text\x00.symtab\x00.strtab\x00.note.GNU-stack\x00" ++
     ".data\x00.bss\x00.debug_abbrev\x00.debug_info\x00.debug_line\x00.rela.debug_info\x00.rela.debug_line\x00" ++
-    ".rela.rodata\x00.rela.data\x00";
+    ".rela.rodata\x00.rela.data\x00.eh_frame\x00.rela.eh_frame\x00";
 const text = 1;
 const rodata = 2;
 const rela = 3;
@@ -27,6 +28,8 @@ const info = 10;
 const line = 11;
 const rela_info = 12;
 const rela_line = 13;
+const frame = 14;
+const rela_frame = 15;
 
 const data_sections = std.enums.EnumArray(atom.Data.Kind, u16).init(.{ .rodata = rodata, .data = rw, .bss = bss });
 const initialized = [_]atom.Data.Kind{ .rodata, .data };
@@ -62,7 +65,7 @@ fn local(name: []const u8) bool {
 const Layout = struct {
     symbols: std.array_hash_map.String(Symbol) = .empty,
     dwarf: Dwarf = .empty,
-    sections: [rela_line + 1 + initialized.len]Elf.Shdr = @splat(std.mem.zeroes(Elf.Shdr)),
+    sections: [rela_frame + 1 + initialized.len]Elf.Shdr = @splat(std.mem.zeroes(Elf.Shdr)),
     shnum: u16 = bss + 1,
     size: usize = 0,
     strings: usize = names.len,
@@ -129,7 +132,10 @@ const Layout = struct {
             if (a.alignment) |alignment| code_alignment = @max(code_alignment, alignment);
             code = try a.place(code, std.math.maxInt(u32));
             try l.add(gpa, a.name, text, code, a.code.len);
-            for (a.aliases orelse &.{}) |alias| try l.add(gpa, alias, text, code, a.code.len);
+            for (a.aliases orelse &.{}) |alias| {
+                if (alias.weak) return error.UnsupportedRelocation;
+                try l.add(gpa, alias.name, text, code, a.code.len);
+            }
             try l.dwarf.addFiles(gpa, a);
             code += a.code.len;
             refs += a.calls.len; // Each field occupies four disjoint bytes.
@@ -182,6 +188,8 @@ const Layout = struct {
         }
 
         const sh = &l.sections;
+        const frames = Frames.count(atoms);
+        if (frames != 0) l.shnum = rela_frame + 1;
         var next = l.shnum;
         for (initialized) |kind| {
             if (parts.get(kind).pointers != 0) l.shnum += 1;
@@ -218,6 +226,12 @@ const Layout = struct {
         try l.place(line, ".debug_line", 1, l.dwarf.line_size);
         try l.placeRela(rela_info, ".rela.debug_info", info, 4);
         try l.placeRela(rela_line, ".rela.debug_line", line, 1);
+        if (frames != 0) {
+            try l.place(frame, ".eh_frame", 8, Frames.cie.len + frames * Frames.stride);
+            sh[frame].type = std.elf.SHT.X86_64_UNWIND;
+            sh[frame].flags.shf = .{ .ALLOC = true };
+            try l.placeRela(rela_frame, ".rela.eh_frame", frame, frames);
+        }
     }
 
     fn fill(l: *const Layout, image: []u8, atoms: []const atom.Atom, data: []const atom.Data) !void {
@@ -299,6 +313,21 @@ const Layout = struct {
         try w.writeStruct(debugReloc(stmt + 4, text, 0), .little);
         try w.writeStruct(debugReloc(stmt + 12, text, @intCast(sh[text].size)), .little);
         try w.writeStruct(debugReloc(l.dwarf.setAddress(), text, 0), .little);
+        if (sh.len > frame and sh[frame].type == std.elf.SHT.X86_64_UNWIND) {
+            try w.writeAll(Frames.cie);
+            var rel = Writer.fixed(image[sh[rela_frame].offset..]);
+            for (atoms) |a| {
+                if (a.undefined_rip == null) continue;
+                const offset = w.end - sh[frame].offset;
+                try Frames.write(&w, offset, 0, a);
+                try rel.writeStruct(Elf.Rela{
+                    .offset = offset + Frames.pc_offset,
+                    .info = .{ .type = @backingInt(std.elf.R_X86_64.PC32), .sym = comptime std.mem.findScalar(u16, &targets, text).? + 1 },
+                    .addend = @intCast(l.symbols.get(a.name).?.entry.value),
+                }, .little);
+            }
+            w.end += rel.end;
+        }
         assert(w.end == image.len);
     }
 };

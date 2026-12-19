@@ -100,6 +100,23 @@ test "layout query evaluates ordinary union field alignment" {
     , "start", 8);
 }
 
+test "a sibling layout query follows edits to its nested union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Outer = struct {
+        \\    const Inner = struct { n: usize, u: U, const U = union { small: u8, big:
+    ;
+    const suffix =
+        \\ }; };
+        \\    fn size() usize { return @sizeOf(Inner); }
+        \\};
+        \\export fn start() usize { return Outer.size(); }
+    ;
+    try tests.checkSource(&s, prefix ++ " usize" ++ suffix, "start", 24);
+    try tests.checkSource(&s, prefix ++ " u8" ++ suffix, "start", 16);
+}
+
 test "array fields follow sibling scalar aliases across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -203,6 +220,27 @@ test "extern union callback sentinels occupy the pointer word and follow edits" 
     try tests.checkSource(&s, aligned ++ "Handler = @ptrFromInt(8)" ++ suffix, "start", 89);
 }
 
+test "a typed enum selected by the target chooses the record layout" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const arch = @import("builtin").cpu.arch;
+        \\const Flavor = enum { small, large };
+        \\const flavor: Flavor = switch (arch) { .x86_64 =>
+    ;
+    const tail =
+        \\, else => @compileError("wrong target") };
+        \\const Header = switch (flavor) {
+        \\    .small => extern struct { a: u8 },
+        \\    .large => extern struct { a: usize, b: usize },
+        \\};
+        \\export fn start() usize { return @sizeOf(Header); }
+    ;
+    try tests.checkSource(&s, head ++ ".large" ++ tail, "start", 16);
+    try tests.checkSource(&s, head ++ ".small" ++ tail, "start", 1);
+    try testing.expectError(error.MissingMember, s.compile(head ++ ".absent" ++ tail, "start"));
+}
+
 test "extern pointer offsets follow qualified lengths and enum backing types" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -226,6 +264,158 @@ test "extern pointer offsets follow qualified lengths and enum backing types" {
     files[1].bytes = "const Word = u64; const Kind = enum(Word) { a, _ }; pub const Header = extern struct { kind: Kind, tail: u32 };";
     try tests.checkFiles(&s, &files, "start", 8);
     files[1].bytes = "const Kind = enum(u3) { a, _ }; pub const Header = extern struct { kind: Kind, tail: u32 };";
+    try testing.expectError(error.UnsupportedUnionType, s.beginFiles(&files, "start"));
+}
+
+test "explicit callback casts in extern initializers preserve addresses and alignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "const Hooks = struct { const Entry = *";
+    const body =
+        \\const fn () callconv(.c) void; };
+        \\const Dest = extern struct { pad: usize, entry: Hooks.Entry };
+        \\fn stub() align(1) callconv(.naked) noreturn { asm volatile ("retq"); }
+        \\export fn start() usize {
+        \\    const ptr = &stub;
+        \\    var dest: Dest = undefined;
+        \\    dest = .{ .entry = @ptrCast(ptr), .pad = 71 };
+        \\    if (@intFromPtr(dest.entry) != @intFromPtr(ptr)) return 1;
+        \\    return dest.pad;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ body, "start", 71);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "align(16) " ++ body, "start"));
+}
+
+test "extern initialization copies optional union callbacks and checks the alias prototype" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Hooks = @import("hooks.zig");
+        \\const Source = struct {
+        \\    const Fn = *align(1) const fn (u32) callconv(.c) void;
+        \\    flags: usize,
+        \\    slot: extern union { handler: ?Fn, bits: usize },
+        \\};
+        \\const Dest = extern struct { pad: usize, handler: Hooks.Handler, flags: usize };
+        \\fn copy(src: *const Source) usize {
+        \\    var dest: Dest = undefined;
+        \\    dest = .{ .pad = 71, .handler = src.slot.handler, .flags = src.flags };
+        \\    return @intFromPtr(dest.handler) + dest.flags;
+        \\}
+        \\export fn start() usize {
+        \\    const a = Source{ .flags = 4, .slot = .{ .handler = @ptrFromInt(37) } };
+        \\    const b = Source{ .flags = 9, .slot = .{ .handler = null } };
+        \\    if (copy(&b) != 9) return 1;
+        \\    return copy(&a);
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "hooks.zig", .bytes = "pub const Handler = ?*align(1) const fn (u32) callconv(.c) void;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 41);
+    files[1].bytes = "pub const Handler = ?*align(1) const fn (u64) callconv(.c) void;";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
+test "array field assignment through an optional pointer checks the alias element type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Words = @import("types.zig").Words;
+        \\const Source = extern struct { flags: usize, mask: [2]u32 };
+        \\const Dest = extern struct { pad: usize, mask: Words, tail: usize };
+        \\fn copy(dst: ?*Dest, x: u32) void {
+        \\    var src: Source = undefined;
+        \\    src = .{ .flags = 7, .mask = .{ x, 41 } };
+        \\    if (dst) |out| out.mask = src.mask;
+        \\}
+        \\export fn start() usize {
+        \\    var dest = Dest{ .pad = 17, .mask = .{ 0, 0 }, .tail = 53 };
+        \\    copy(&dest, 37);
+        \\    copy(null, 5);
+        \\    if (dest.mask[0] != 37 or dest.mask[1] != 41 or dest.pad != 17) return 1;
+        \\    return dest.tail;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "types.zig", .bytes = "pub const Words = [2]u32;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 53);
+    files[1].bytes = "pub const Words = [2]i32;";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
+test "assignment through an optional pointer checks the union callback alias" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Hooks = @import("hooks.zig");
+        \\const Source = extern struct { flags: usize, handler: Hooks.Handler };
+        \\const Dest = extern struct {
+        \\    const Fn = *align(1) const fn (u32) callconv(.c) void;
+        \\    pad: usize,
+        \\    slot: extern union { handler: ?Fn, bits: usize },
+        \\    tail: usize,
+        \\};
+        \\fn copy(dst: ?*Dest, bits: usize) void {
+        \\    var src: Source = undefined;
+        \\    src = .{ .flags = 7, .handler = @ptrFromInt(bits) };
+        \\    if (dst) |out| out.slot.handler = src.handler;
+        \\}
+        \\export fn start() usize {
+        \\    var dest = Dest{ .pad = 17, .slot = .{ .handler = null }, .tail = 53 };
+        \\    copy(&dest, 37);
+        \\    copy(null, 9);
+        \\    if (dest.slot.bits != 37) return 1;
+        \\    copy(&dest, 0);
+        \\    if (dest.slot.bits != 0 or dest.pad != 17) return 2;
+        \\    return dest.tail;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "hooks.zig", .bytes = "pub const Handler = ?*align(1) const fn (u32) callconv(.c) void;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 53);
+    files[1].bytes = "pub const Handler = ?*align(1) const fn (u64) callconv(.c) void;";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
+test "extern field aliases keep callback slots word-sized and resolve the array in its own scope" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const Hooks = @import("hooks.zig");
+        \\const Word = u8;
+        \\const Action = extern struct {
+        \\    handler: Hooks.Handler,
+        \\    flags: c_ulong,
+        \\    restore: Hooks.Restore,
+        \\    mask: Hooks.Mask,
+        \\};
+        \\export fn start() usize {
+        \\    var a: Action = undefined;
+        \\    a.flags = 3;
+        \\    return @sizeOf(Action) + @sizeOf(@TypeOf(a.mask)) + a.flags;
+        \\}
+    ;
+    const hooks =
+        \\pub const Handler = ?*align(1) const fn (u32) callconv(.c) void;
+        \\pub const Restore = *const fn () callconv(.c) void;
+        \\pub const Mask = [2]Word;
+        \\const Word =
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "hooks.zig", .bytes = hooks ++ "c_ulong;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 59);
+    files[1].bytes = hooks ++ "u16;";
+    try tests.checkFiles(&s, &files, "start", 39);
+    files[1].bytes = hooks ++ "u3;";
     try testing.expectError(error.UnsupportedUnionType, s.beginFiles(&files, "start"));
 }
 
@@ -394,6 +584,16 @@ test "field layout follows the type of a selected typed null" {
     try tests.checkFiles(&s, &files, "start", 48 * 10000 + 8 * 100 + 40);
     files[2].bytes = "pub const Usage = extern struct { pages: u16 };";
     try tests.checkFiles(&s, &files, "start", 6 * 10000 + 2 * 100 + 4);
+    files[0].bytes =
+        \\const Stats = @import("stats.zig").Stats;
+        \\fn make(flag: bool) Stats { return .{ .flag = flag }; }
+        \\export fn start() u8 {
+        \\    const stats = make(true);
+        \\    if (stats.usage != null or !stats.flag) return 1;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 42);
 }
 
 test "error union layout includes each nested error code" {
@@ -547,6 +747,41 @@ test "local array and slice fields follow the captured record across edits" {
     ;
     try tests.checkSource(&s, head ++ "u8" ++ tail, "start", 31);
     try tests.checkSource(&s, head ++ "u32" ++ tail, "start", 39);
+}
+
+test "anonymous local storage follows imported value, pointer and slice fields across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const types =
+        \\pub const Cell = extern struct { n: u32, value: u16 };
+        \\pub const Batch = struct { value: u32 };
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const types = @import("types.zig");
+        \\const Config = types.Config;
+        \\fn run(config: Config, b: *types.Batch) usize {
+        \\    var buffer: [3]types.Cell = undefined;
+        \\    var storage: struct {
+        \\        config: Config,
+        \\        batch: *types.Batch,
+        \\        slice: []types.Cell,
+        \\        len: u32,
+        \\    } = .{ .config = config, .batch = b, .slice = &buffer, .len = 0 };
+        \\    storage.len = storage.config.value;
+        \\    storage.slice[1].n = 20;
+        \\    return @sizeOf(@TypeOf(storage)) + buffer[1].n + storage.len + storage.slice.len;
+        \\}
+        \\export fn start() usize {
+        \\    var b = types.Batch{ .value = 4 };
+        \\    return run(.{ .value = 19 }, &b);
+        \\}
+        },
+        .{ .path = "types.zig", .bytes = types ++ "pub const Config = struct { value: u32 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 74);
+    files[1].bytes = types ++ "pub const Config = struct { value: u32, extra: u64 = 0 };";
+    try tests.checkFiles(&s, &files, "start", 90);
 }
 
 test "layout-only records resolve sibling types and selected storage before assigning offsets" {
@@ -776,6 +1011,21 @@ test "extern union storage follows qualified record payloads across edits" {
     try tests.checkFiles(&s, &files, "start", 20407);
     files[1].bytes = "pub const Header = extern struct { pub const Body = struct { tag: u32 }; };";
     try testing.expectError(error.UnsupportedUnionType, s.compileFiles(&files, "start"));
+}
+
+test "record byte array field snapshots integer arrays at their full width" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\export fn start() u8 {
+        \\    var words = [_]u16{ 0x1203, 4, 5, 6, 7, 8, 9, 0x150a };
+        \\    const packet = Packet{ .bytes = @bitCast(words) };
+        \\    words[0] = 0;
+        \\    return packet.bytes[0] + packet.bytes[1] + packet.bytes[15];
+        \\}
+    ;
+    try tests.checkSource(&s, "const Packet = struct { bytes: [16]u8 };\n" ++ body, "start", 42);
+    try testing.expectError(error.InvalidBitCast, s.begin("const Packet = struct { bytes: [17]u8 };\n" ++ body, "start"));
 }
 
 test "inline extern union bitcast copies the sentinel and preserves adjacent fields" {
@@ -1361,6 +1611,29 @@ test "imported union takes size and alignment from different sibling records" {
     try tests.checkFiles(&s, &files, "start", @sizeOf(V) * 100 + @alignOf(V));
 }
 
+test "imported untagged union layout follows sibling payload edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const api =
+        \\pub const Op = union(enum) {
+        \\    read, write,
+        \\    pub const Storage = union {
+        \\        small: u16, large: Large,
+        \\        pub const Large = struct { word:
+    ;
+    const root =
+        \\const api = @import("api.zig");
+        \\export fn start() usize { return @sizeOf([2]api.Op.Storage) * 100 + @alignOf(api.Op.Storage); }
+    ;
+    inline for (.{ u64, u8, u32 }) |Word| {
+        const U = union { small: u16, large: struct { word: Word } };
+        try tests.checkFiles(&s, &.{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "api.zig", .bytes = api ++ @typeName(Word) ++ " }; }; };" },
+        }, "start", @sizeOf([2]U) * 100 + @alignOf(U));
+    }
+}
+
 test "captured unions keep their stride in records with empty union arrays" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1551,6 +1824,176 @@ test "comptime size assertions follow factory field layout edits" {
     try tests.checkFiles(&s, &files, "start", 8);
 }
 
+test "layout factories resolve nested list elements in the returned namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const list =
+        \\pub const Mode = enum { special };
+        \\pub fn Make(comptime T: type, comptime mode: ?Mode) type {
+        \\    if (mode) |_| @compileError("inactive");
+        \\    return struct {
+        \\        const Slice = if (mode) |_| []const T else []T;
+        \\        items: Slice,
+        \\        capacity: usize,
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const State = struct { vm: lib.Machine(.{ .wide = true }) };
+        \\export fn start() usize { return @sizeOf(State); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const Options = struct { wide: bool };
+        \\pub fn Machine(comptime opts: Options) type {
+        \\    const Word = if (opts.wide) u64 else u32;
+        \\    return struct {
+        \\        const Value = union(enum) { word: Word, pair: struct { x: Word, y: Word } };
+        \\        stack: api.List(Value) = .empty,
+        \\        pub fn size(self: *@This()) usize { return self.stack.size(); }
+        \\    };
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\const lib = @import("list.zig");
+        \\pub fn List(comptime T: type) type { return lib.Make(T, null); }
+        },
+        .{ .path = "list.zig", .bytes = list ++ " }; }" },
+    };
+    try tests.checkFiles(&s, &files, "start", 24);
+    files[3].bytes = list ++ " guard: bool, }; }";
+    try tests.checkFiles(&s, &files, "start", 32);
+    files[0].bytes =
+        \\const lib = @import("lib.zig");
+        \\const State = struct { vm: lib.Machine(.{ .wide = true }), marker: usize };
+        \\fn make() State { return .{ .vm = .{}, .marker = 42 }; }
+        \\export fn start() usize { return make().marker; }
+    ;
+    try testing.expectError(error.MissingMember, s.beginFiles(&files, "start"));
+    const init = " const Self = @This(); pub const empty: Self = .{ .items = &.{}, .capacity = 0 }; }; }";
+    files[3].bytes = list ++ init;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[3].bytes = list ++ " guard: bool," ++ init;
+    try testing.expectError(error.MissingMember, s.beginFiles(&files, "start"));
+
+    files[3].bytes = list ++
+        \\        const Self = @This();
+        \\        pub const empty: Self = .{ .items = &.{}, .capacity = 0 };
+        \\        pub fn size(self: *Self) usize { return bytes(self.items.ptr[0..self.capacity]); }
+        \\    };
+        \\}
+        \\fn bytes(view: anytype) usize { return @sizeOf(@typeInfo(@TypeOf(view)).pointer.child); }
+    ;
+    const head = "const lib = @import(\"lib.zig\"); const State = struct { vm: lib.Machine(.{ .wide = ";
+    const tail =
+        \\ }) };
+        \\fn run(state: *State) usize { return state.vm.size(); }
+        \\export fn start() usize { var state: State = .{ .vm = .{} }; return run(&state); }
+    ;
+    files[0].bytes = head ++ "true" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 24);
+    files[0].bytes = head ++ "false" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 12);
+}
+
+test "methods on an options factory field share the projected storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const State = struct { vm: lib.Machine(.{ .wide = true }) };
+        \\fn run(state: *State) u8 {
+        \\    state.vm.set(43);
+        \\    return state.vm.read();
+        \\}
+        \\export fn start() u8 { var state: State = undefined; return run(&state); }
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\const Options = struct { wide: bool };
+        \\pub fn Machine(comptime opts: Options) type {
+        \\    const Word = if (opts.wide) u64 else u32;
+        \\    return struct {
+        \\        const Self = @This();
+        \\        n: Word,
+        \\        pub fn set(self: *Self, value: u8) void { self.n = value; }
+        \\        pub fn read(self: *Self) u8 { return @intCast(self.n); }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 43);
+}
+
+test "layout option defaults follow architecture aliases and check the endian declaration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const lib =
+        \\const cpu_arch = @import("builtin").cpu.arch;
+        \\const native = cpu_arch.endian();
+        \\const Options = struct { order: Order = native, active: bool = false };
+        \\pub fn Wrap(comptime opt: Options) type {
+        \\    if (opt.active and opt.order == .little) return struct { n: u32 };
+        \\    return struct { n: u8 };
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const State = struct { a: lib.Wrap(.{ .active = true }) };
+        \\export fn start() usize { return @sizeOf(State); }
+        },
+        .{ .path = "lib.zig", .bytes = lib ++ "const Order = @import(\"std\").lang.Endian;" },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes = "pub const Endian = enum { big, little };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 4);
+    files[1].bytes = lib ++ "const Order = enum { big, little };";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
+test "layout factories bind named options and recompute defaults in the defining file" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const A = struct { a: lib.Wrap(.{ .large = true }) };
+        \\const B = struct { b: lib.Wrap(.{ .width = 2, .large = true }) };
+        \\export fn start() usize { return @sizeOf(A) * 10 + @sizeOf(B); }
+    ;
+    const head = "const Options = struct { width: u8 = ";
+    const tail =
+        \\, large: bool = false };
+        \\pub fn Wrap(comptime opt: Options) type {
+        \\    const T = switch (opt.width) { 8 => u64, 2 => u16, else => @compileError("bad size") };
+        \\    if (opt.large) return struct { value: T };
+        \\    return struct { small: u8 };
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = head ++ "@sizeOf(usize)" ++ tail },
+    };
+    try tests.checkFiles(&s, &files, "start", 82);
+    files[1].bytes = head ++ "2" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 22);
+    files[1].bytes = head ++ "256" ++ tail;
+    try testing.expectError(error.OutOfRange, s.beginFiles(&files, "start"));
+    // The inactive payload determines the hidden result slot. Its option
+    // constants must not consume the first argument's IR index.
+    files[0].bytes =
+        \\const lib = @import("lib.zig");
+        \\const U = union(enum) { data: lib.Data, value: u8 };
+        \\fn make(n: u8) U { return .{ .value = n }; }
+        \\export fn start() u8 {
+        \\    const u = make(42);
+        \\    switch (u) { .value => |x| return x, .data => return 0 }
+        \\}
+    ;
+    files[1].bytes = head ++ "8" ++ tail ++ "pub const Data = struct { a: @import(\"lib.zig\").Wrap(.{ .large = true }) };";
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "nested fields bind both factory arguments in the declaring scope across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1610,6 +2053,47 @@ test "nested fields bind both factory arguments in the declaring scope across ed
     try tests.checkFiles(&s, &graph, "start", 2408);
     graph[3].bytes = "pub fn Index(comptime T: type) type { return struct { pub const other = @sizeOf(T); }; }";
     try testing.expectError(error.MissingMember, s.beginFiles(&graph, "start"));
+}
+
+test "factory method parameters follow an enum alias through another specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const lib =
+        \\pub fn Map(comptime E: type, comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Order = Make(E);
+        \\        const Tag = Order.Item;
+        \\        const Val = T;
+        \\        table: [Order.count]Val,
+        \\        pub fn read(self: Self, tag: Tag) Val { return self.table[Order.pos(tag)]; }
+        \\    };
+        \\}
+        \\fn Make(comptime K: type) type {
+        \\    return struct {
+        \\        pub const Item = K;
+        \\        pub const count = @typeInfo(K).@"enum".field_names.len;
+        \\        pub fn pos(k: K) usize { return @backingInt(k); }
+        \\    };
+        \\}
+    ;
+    const root =
+        \\const lib = @import("map.zig");
+        \\const C = struct { m: lib.Map(Tag, u64) };
+        \\fn read(c: *const C) u64 { return c.m.read(.x); }
+        \\export fn start() u8 {
+        \\    var c: C = undefined;
+        \\    c.m.table[0] = 17;
+        \\    c.m.table[1] = 9;
+        \\    c.m.table[2] = 42;
+        \\    return @intCast(read(&c));
+        \\}
+        \\const Tag =
+    ;
+    var files = [_]Session.Source{ .{ .path = "root.zig", .bytes = root ++ " enum { z, y, x };" }, .{ .path = "map.zig", .bytes = lib } };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = root ++ " enum { x, y, z };";
+    try tests.checkFiles(&s, &files, "start", 17);
 }
 
 test "factory array lengths reflect the captured enum's declared names" {
@@ -1729,8 +2213,25 @@ test "imported extern records place named packed fields, aliases and arrays in d
     }
 }
 
+test "extern register arrays use the context's scalar alias, not the caller's" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Reader = struct {
+        \\    const Gpr = u8;
+        \\    fn read() usize { return @sizeOf(Context) + @sizeOf(Gpr); }
+        \\};
+        \\export fn start() usize { return Reader.read(); }
+        \\const Context = extern struct { x: [31]Gpr, sp: Gpr, pc: Gpr, pub const Gpr = Word;
+    ;
+    try tests.checkSource(&s, source ++ "const Word = u64; };", "start", 265);
+    try tests.checkSource(&s, source ++ "const Word = u32; };", "start", 133);
+    try testing.expectError(error.NameTooDeep, s.begin(source ++ "const Word = Gpr; };", "start"));
+}
+
 test "file checks and replay follow nested extern layouts without runtime records" {
     const body =
+        \\const UnusedContext = extern struct { x: [31]Gpr, sp: Gpr, pub const Gpr: type = u64; };
         \\const Outer = extern struct { tag: u8, flags: Flags, pairs: [2]Pair, tail: [1]u32 };
         \\const Flags = packed struct(u32) { active: bool = false, pad: u31 = 0 };
         \\const Id = u32;

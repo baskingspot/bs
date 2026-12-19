@@ -17,6 +17,11 @@ pub const Offset = metadata.Offset;
 pub const Passing = metadata.Passing;
 pub const Size = metadata.Size;
 
+pub fn checkOptionalMany(src: Info, dest: Info) !void {
+    if (src.child != dest.child or (src.attrs.is_const and !dest.attrs.is_const) or src.alignment() < dest.alignment()) return error.TypeMismatch;
+    if (dest.sentinel != null and src.sentinel != dest.sentinel) return error.TypeMismatch;
+}
+
 /// Reflection retains the child type even when there is no runtime passing mode.
 pub const Reflection = struct {
     child: Program.TypeValue,
@@ -158,7 +163,7 @@ pub fn decode(zir: *const Zir, ref: Inst.Ref) !?Type {
     if (zir.instructions.items(.tag)[i] != .ptr_type) return null;
     const ptr = zir.instructions.items(.data)[i].ptr_type;
     if (try terminated(zir, ref)) |ty| {
-        const optional = if (ty.elem.toIndex()) |el| ty.passing == .slice_z and zir.instructions.items(.tag)[@backingInt(el)] == .optional_type else false;
+        const optional = if (ty.elem.toIndex()) |el| zir.instructions.items(.tag)[@backingInt(el)] == .optional_type else false;
         if (!optional) _ = try Program.intType(ty.elem);
         // AstGen folds byte and usize coercions, but leaves @as(T, 0)
         // for the other integer widths.

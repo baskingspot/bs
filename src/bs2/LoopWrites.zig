@@ -87,6 +87,7 @@ pub fn dispatch(input: Input, block: Inst.Index, bindings: anytype) !LoopWrites 
 const Body = struct {
     block: Inst.Index,
     continue_block: Inst.Index,
+    root: ?Inst.Index = null,
     enclosing_block: ?Inst.Index = null,
     parts: [2][]const Inst.Index,
     ends_break: bool,
@@ -109,7 +110,8 @@ fn summarize(input: Input, updates: Body, bindings: anytype) !LoopWrites {
         .outer_break = false,
         .copy_input = false,
     };
-    writes.local_break = try writes.walk(&input, updates, bindings, 0);
+    const local = try writes.walk(&input, updates, bindings, 0);
+    writes.local_break = local or writes.local_break;
     return writes;
 }
 
@@ -120,6 +122,7 @@ fn memorySlot(input: *const Input, dest: Inst.Ref, bindings: anytype) bool {
     var ref = dest;
     while (ref.toIndex()) |i| {
         if (p.tag(i) == .ret_ptr) return true;
+        if (p.tag(i) == .alloc_mut) return input.snapshot == .none and bindings.loopOptionalLocal(ref);
         if (p.tag(i) == .field_ptr) return input.snapshot == .none and bindings.loopBorrowedField(ref);
         if (p.tag(i) != .struct_init_field_ptr) return false;
         const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
@@ -143,6 +146,7 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
         .@"break" => {
             const target = try p.breakTarget(inst);
             if (target == input.outer_block) w.outer_break = true;
+            if (target == updates.root) w.local_break = true;
             if (target == updates.block) has_break = true;
             if (target == updates.continue_block) w.has_continue = true;
         },
@@ -168,9 +172,9 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
             const dest = aggregate.Stores.destination(&p.zir, inst);
             if (memorySlot(input, dest, bindings)) continue;
             const tag = p.tag(dest.toIndex() orelse return error.UnsupportedBody);
-            // The return slot never feeds the next iteration. Writes in the
-            // field expressions still contribute to the loop summary.
-            if (tag == .ret_ptr) continue;
+            // An alloc initializes a const, unlike alloc_mut which may be a
+            // replacement. Still walk writes inside the field expressions.
+            if (tag == .alloc or tag == .ret_ptr) continue;
             // The outer struct validation checks aliases below. Array validation
             // has no such check, so keep rejecting a possible snapshot write.
             if (tag == .array_init_elem_ptr and input.snapshot != .none) return error.UnsupportedBody;
@@ -193,9 +197,11 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
             if (loop.outer_target == updates.continue_block) w.has_continue = true;
             var nested = input.*;
             nested.outer_block = null;
-            _ = try w.walk(&nested, .loop(loop), bindings, depth + 1);
+            var child = Body.loop(loop);
+            child.root = updates.root orelse updates.block;
+            _ = try w.walk(&nested, child, bindings, depth + 1);
             if (loop.exhaustion.len != 0) {
-                var handler = Body.loop(loop);
+                var handler = child;
                 handler.parts = .{ loop.exhaustion, &.{} };
                 _ = try w.walk(&nested, handler, bindings, depth + 1);
             }
@@ -235,9 +241,14 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
                 arms.enclosing_block = inst;
                 arms.parts = .{ p.blockBody(inst), &.{} };
             } else if (iteration.fallbackTag(p.tree, node) == .@"break") {
+                if (updates.enclosing_block) |label| {
+                    const fallback = (try p.conditional(inst)).no;
+                    const exit = fallback[fallback.len - 1];
+                    if (p.tag(exit) == .@"break" and try p.breakTarget(exit) == label) continue;
+                }
                 has_break = true;
                 continue;
-            } else if (p.tree.nodeTag(node) == .@"catch") {
+            } else if (p.tree.nodeTag(node) == .@"catch" or p.tree.nodeTag(node) == .@"orelse") {
                 const body = p.blockBody(inst);
                 const failure = (try p.conditional(inst)).no;
                 arms.parts = .{ body[0 .. body.len - 1], failure };
@@ -253,7 +264,10 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
                     w.outer_break = true;
                     continue;
                 }
-                if (target == updates.block) has_break = true else if (target == updates.continue_block) w.has_continue = true else return error.UnsupportedBody;
+                // Only the destination loop needs a break flag. Sema checks
+                // nonlocal targets against the live stack of loop headers.
+                if (target == updates.root) w.local_break = true;
+                if (target == updates.block) has_break = true else if (target == updates.continue_block) w.has_continue = true;
                 continue;
             } else {
                 const cond = try p.conditional(inst);

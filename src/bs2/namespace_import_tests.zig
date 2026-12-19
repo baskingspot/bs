@@ -5,6 +5,110 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+const catalog = "pub const formats = struct { pub const fixed = struct { pub const Row = @import(\"rows.zig\").Small; }; };";
+
+fn rowSource(comptime skip: u8) [:0]const u8 {
+    return std.fmt.comptimePrint(
+        \\pub const Small = Make(7);
+        \\fn Make(comptime n: usize) type {{
+        \\    return struct {{
+        \\        pub const width = 2;
+        \\        pub const skip = {d};
+        \\        pub fn value() u8 {{ return n; }}
+        \\    }};
+        \\}}
+    , .{skip});
+}
+
+test "nested imported factory alias retains the method selector" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "const Row = @import(\"catalog.zig\").formats.fixed.Row; export fn start() u8 { return Row.value(); }" },
+        .{ .path = "catalog.zig", .bytes = catalog },
+        .{ .path = "rows.zig", .bytes = rowSource(2) },
+    };
+    try tests.checkFiles(&s, &files, "start", 7);
+    files[1].bytes =
+        \\fn check() void { @compileError("bad"); }
+        \\pub const formats = struct { pub const fixed = struct {
+        \\    pub const Row = blk: { check(); break :blk @import("rows.zig").Small; };
+        \\}; };
+    ;
+    try testing.expectError(error.ExpectedNamespace, s.beginFiles(&files, "start"));
+    files[1].bytes = catalog;
+    files[2].bytes = "const Small = struct {};";
+    try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
+}
+
+test "nested imported factory alias supplies a field slice bound" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Row = @import("catalog.zig").formats.fixed.Row;
+        \\const Buffer = @This();
+        \\const Data = [2 * Row.width]u8;
+        \\data: Data,
+        \\fn read(self: *Buffer) u8 {
+        \\    const tail = self.data[Row.skip..];
+        \\    return tail[0];
+        \\}
+        \\export fn start() u8 { var b: Buffer = .{ .data = .{ 3, 5, 8, 13 } }; return read(&b); }
+        },
+        .{ .path = "catalog.zig", .bytes = catalog },
+        .{ .path = "rows.zig", .bytes = rowSource(2) },
+    };
+    try tests.checkFiles(&s, &files, "start", 8);
+    files[2].bytes = rowSource(3);
+    try tests.checkFiles(&s, &files, "start", 13);
+    files[2].bytes = rowSource(5);
+    try testing.expectError(error.IndexOutOfBounds, s.beginFiles(&files, "start"));
+}
+
+test "array arguments use the declared length of a file constant" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Row = @import("catalog.zig").formats.fixed.Row;
+        \\const pad: [Row.skip]u8 = @splat(9);
+        \\fn sum(a: [2]u8, b: [2]u8) u8 { return a[1] + b[0]; }
+        \\export fn start() u8 { return sum(.{ 3, 5 }, pad); }
+        },
+        .{ .path = "catalog.zig", .bytes = catalog },
+        .{ .path = "rows.zig", .bytes = rowSource(2) },
+    };
+    try tests.checkFiles(&s, &files, "start", 14);
+    files[2].bytes = rowSource(3);
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
+test "a method initializes its sibling record with a borrowed suffix and an imported node" {
+    const head =
+        \\const Queue = struct {
+        \\    const Put = struct { remaining: []const u8, needed: usize, node: @import("list.zig").Node };
+        \\    fn put(bytes: []const u8, n: usize) u8 {
+        \\        var pending: Put = .{ .remaining = bytes[n..], .needed = n, .node = .{} };
+        \\        pending.needed += pending.remaining.len;
+        \\        return pending.remaining[0] + @as(u8, @intCast(pending.needed)) + pending.node.tag;
+        \\    }
+        \\};
+        \\export fn start() u8 { return Queue.put("a!c", 1); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head },
+        .{ .path = "list.zig", .bytes = "pub const Node = struct { tag: u8 = 6 };" },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "pub const Node = struct { guard: u64 = 1, tag: u8 = 7 };";
+    try tests.checkFiles(&s, &files, "start", 43);
+    files[1].bytes = "pub const Node = struct { tag: u8 };";
+    try testing.expectError(error.MissingMember, s.beginFiles(&files, "start"));
+}
+
 test "type predicates follow switched aliases and distinguish nominal alternatives across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -856,6 +960,29 @@ test "hasDecl uses the selected struct rather than the enclosing switch" {
         \\};
         \\export fn answer() u8 { return if (@hasDecl(Box, "item")) 23 else 5; }
     , "answer", 23);
+}
+
+test "taking the address of a function alias resolves the target across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const caller: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const left = api.first;
+        \\const right = api.forward;
+        \\fn read(flag: bool) u8 {
+        \\    const f = if (flag) &left else &right;
+        \\    return f();
+        \\}
+        \\export fn start() u8 { return read(true) * 2 + read(false); }
+    };
+    const api =
+        \\pub fn first() u8 { return 13; }
+        \\fn second() u8 { return 29; }
+        \\pub const forward =
+    ;
+    inline for (.{ "second;", "first;" }, .{ 55, 39 }) |name, expected| {
+        try tests.checkFiles(&s, &.{ caller, .{ .path = "api.zig", .bytes = api ++ name } }, "start", expected);
+    }
 }
 
 test "conditional function aliases reach only the selected anonymous namespace" {

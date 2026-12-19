@@ -95,7 +95,7 @@ pub fn resolveWithData(gpa: Allocator, initial: []const atom.Atom, data: []const
     for (initial) |a| {
         if (a.weak != null) return error.UnsupportedObject;
         try r.define(a.name, .code);
-        for (a.aliases orelse &.{}) |alias| try r.define(alias, .code);
+        for (a.aliases orelse &.{}) |alias| try r.define(alias.name, if (alias.weak) .weak else .code);
     }
     try r.atoms.appendSlice(r.out, initial);
     try r.initialData(data);
@@ -124,6 +124,25 @@ pub fn resolveWithData(gpa: Allocator, initial: []const atom.Atom, data: []const
         if (copy) |calls| r.atoms.items[index].calls = calls;
     }
     try r.extract(entry, &work);
+    // A Zig weak alias satisfies demand without pulling an archive member.
+    // A live strong definition replaces only that name, never the Zig body.
+    for (r.atoms.items[0..initial.len]) |*a| {
+        const aliases = a.aliases orelse continue;
+        var copy: ?[]atom.Atom.Alias = null;
+        var kept: usize = 0;
+        for (aliases) |alias| {
+            if (alias.weak) {
+                if (r.symbols.get(alias.name).? == .code) {
+                    if (copy == null) copy = try r.out.dupe(atom.Atom.Alias, aliases);
+                    continue;
+                }
+                try r.define(alias.name, .code);
+            }
+            if (copy) |list| list[kept] = alias;
+            kept += 1;
+        }
+        if (copy) |list| a.aliases = list[0..kept];
+    }
     // Zig's second resolution pass ranks only live members. A dormant
     // strong provider must not hide an incidentally included weak definition.
     for (r.fallbacks.keys(), r.fallbacks.values()) |name, fallback| {
@@ -372,10 +391,10 @@ const Resolver = struct {
                 if (member.order.member == 0 and !r.symbols.contains(f.name)) try r.define(f.name, .weak);
                 name = try r.out.print(":weak:{d}", .{atom_index});
             } else try r.define(f.name, .code);
-            const aliases = try r.out.alloc([]const u8, f.aliases.len);
+            const aliases = try r.out.alloc(atom.Atom.Alias, f.aliases.len);
             for (f.aliases, aliases) |sym, *alias| {
-                alias.* = std.mem.sliceTo(reader.strings[sym.name..], 0);
-                try r.define(alias.*, .code);
+                alias.* = .{ .name = std.mem.sliceTo(reader.strings[sym.name..], 0), .weak = false };
+                try r.define(alias.name, .code);
             }
             if (reader.text_offsets) {
                 // For text, the section index names the first contiguous span.

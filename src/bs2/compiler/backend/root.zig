@@ -26,7 +26,18 @@ pub fn x86Feature(cpu: *const std.Target.Cpu, name: []const u8) !bool {
     return cpu.has(.x86, feature);
 }
 
+/// Cached file layouts have no request and may only fold invariant fields.
+pub const Platform = struct {
+    abi: std.Target.Abi,
+    is_test: bool,
+    output_mode: std.lang.OutputMode,
+    reads_output_mode: *bool,
+};
+
 const Field = union(enum) {
+    output_mode: std.lang.OutputMode,
+    link_mode: std.lang.LinkMode,
+    unwind_tables: std.lang.UnwindTables,
     zig_backend: std.lang.CompilerBackend,
     optimize: std.lang.Optimize,
     object_format: std.Target.ObjectFormat,
@@ -34,6 +45,7 @@ const Field = union(enum) {
     abi: std.Target.Abi,
     os: std.Target.Os.Tag,
     endian: std.lang.Endian,
+    stack_growth: std.Target.StackGrowth,
 };
 
 pub const Comparison = struct {
@@ -70,12 +82,19 @@ fn pathIs(fields: []const []const u8, expected: []const []const u8) bool {
     return true;
 }
 
-fn platformField(fields: []const []const u8, abi: ?std.Target.Abi) ?Field {
+fn platformField(fields: []const []const u8, platform: ?Platform) ?Field {
+    if (pathIs(fields, &.{"output_mode"})) {
+        const request = platform orelse return null;
+        request.reads_output_mode.* = true;
+        return .{ .output_mode = request.output_mode };
+    }
+    if (pathIs(fields, &.{"link_mode"})) return .{ .link_mode = .static };
+    if (pathIs(fields, &.{"unwind_tables"})) return .{ .unwind_tables = .async };
     if (pathIs(fields, &.{"zig_backend"})) return .{ .zig_backend = .stage2_x86_64 };
     if (pathIs(fields, &.{"mode"}) or pathIs(fields, &.{"optimize"})) return .{ .optimize = .debug };
     if (pathIs(fields, &.{"object_format"}) or pathIs(fields, &.{ "target", "ofmt" })) return .{ .object_format = .default(os, arch) };
     const rest = if (fields.len > 0 and std.mem.eql(u8, fields[0], "target")) fields[1..] else fields;
-    if (pathIs(rest, &.{"abi"})) return .{ .abi = abi orelse return null };
+    if (pathIs(rest, &.{"abi"})) return .{ .abi = (platform orelse return null).abi };
     if (pathIs(rest, &.{ "cpu", "arch" })) return .{ .arch = arch };
     if (pathIs(rest, &.{ "os", "tag" })) return .{ .os = os };
     return null;
@@ -107,24 +126,24 @@ pub const Query = struct {
     }
 
     /// The caller can substitute a proven const alias for the subject.
-    pub fn bind(q: Query, zir: *const Zir, abi: ?std.Target.Abi, is_test: ?bool) ?Comparison {
+    pub fn bind(q: Query, zir: *const Zir, platform: ?Platform) ?Comparison {
         if (q.kind == .flag) {
             var scratch: [1][]const u8 = undefined;
             const path = names.read(zir, q.subject, null, &scratch) catch return null;
-            if (pathIs(path.fields, &.{"is_test"})) return Comparison.boolean(path.start, is_test orelse return null);
+            if (pathIs(path.fields, &.{"is_test"})) return Comparison.boolean(path.start, (platform orelse return null).is_test);
             if (pathIs(path.fields, &.{"have_error_return_tracing"})) return Comparison.boolean(path.start, true);
             // Zig enables client requests for unstripped Debug on x86_64-linux
             // except for the ILP32 ABIs, independently of CPU extensions.
-            if (pathIs(path.fields, &.{"valgrind_support"})) return Comparison.boolean(path.start, switch (abi orelse return null) {
+            if (pathIs(path.fields, &.{"valgrind_support"})) return Comparison.boolean(path.start, switch ((platform orelse return null).abi) {
                 .gnux32, .muslx32, .x32 => false,
                 else => true,
             });
-            for ([_][]const u8{ "link_libc", "fuzz", "strip_debug_info", "single_threaded" }) |flag| {
+            for ([_][]const u8{ "link_libc", "fuzz", "strip_debug_info", "single_threaded", "omit_frame_pointer" }) |flag| {
                 if (pathIs(path.fields, &.{flag})) return Comparison.boolean(path.start, false);
             }
             return null;
         }
-        const operand = readEnum(zir, q.subject, abi) orelse return null;
+        const operand = readEnum(zir, q.subject, platform) orelse return null;
         if (q.kind == .method) {
             const result = switch (operand.field) {
                 .arch => predicate(arch, q.kind.method),
@@ -168,47 +187,53 @@ pub fn query(zir: *const Zir, index: Inst.Index) ?Query {
 }
 
 fn read(zir: *const Zir, index: Inst.Index, abi: std.Target.Abi) ?Comparison {
-    return (query(zir, index) orelse return null).bind(zir, abi, false);
+    var observed = false;
+    return (query(zir, index) orelse return null).bind(zir, .{ .abi = abi, .is_test = false, .output_mode = .Exe, .reads_output_mode = &observed });
 }
 
 pub const Operand = struct { namespace: @FieldType(names.Path, "start"), field: Field };
 
 /// The caller must establish that the namespace resolves to builtin.
-pub fn readEnum(zir: *const Zir, ref: Inst.Ref, abi: ?std.Target.Abi) ?Operand {
+pub fn readEnum(zir: *const Zir, ref: Inst.Ref, platform: ?Platform) ?Operand {
     const field = zir.instructions.get(@backingInt(ref.toIndex() orelse return null));
     var scratch: [3][]const u8 = undefined;
     const path = switch (field.tag) {
         .field_ptr_load, .field_ptr => names.read(zir, ref, null, &scratch) catch return null,
-        .field_call => blk: {
+        .field_call => {
             const call = zir.extraData(Inst.FieldCall, field.data.pl_node.payload_index).data;
-            if (call.flags.args_len != 0 or !std.mem.eql(u8, zir.nullTerminatedString(call.field_name_start), "endian")) return null;
-            break :blk names.read(zir, call.obj_ptr, null, &scratch) catch return null;
+            if (call.flags.args_len != 0) return null;
+            const receiver = names.read(zir, call.obj_ptr, null, &scratch) catch return null;
+            const method = zir.nullTerminatedString(call.field_name_start);
+            if (std.mem.eql(u8, method, "stackGrowth") and pathIs(receiver.fields, &.{"target"})) {
+                const machine = target(if (platform) |request| request.abi else .none, &baseline);
+                return .{ .namespace = receiver.start, .field = .{ .stack_growth = machine.stackGrowth() } };
+            }
+            if (!std.mem.eql(u8, method, "endian") or (platformField(receiver.fields, platform) orelse return null) != .arch) return null;
+            return .{ .namespace = receiver.start, .field = .{ .endian = arch.endian() } };
         },
         else => return null,
     };
-    const kind = platformField(path.fields, abi) orelse return null;
-    if (field.tag == .field_call and kind != .arch) return null;
-    return .{
-        .namespace = path.start,
-        .field = if (field.tag == .field_call) .{ .endian = arch.endian() } else kind,
-    };
+    return .{ .namespace = path.start, .field = platformField(path.fields, platform) orelse return null };
 }
 
-test "cached layouts can select invariant fields but neither spelling of the ABI" {
+test "cached layouts can select invariant fields but not the ABI or output mode" {
     var zir = try lower(
         \\const a = @import("builtin").abi;
         \\const b = @import("builtin").target.abi;
         \\const c = @import("builtin").target.os.tag;
+        \\const d = @import("builtin").output_mode;
     );
     defer zir.deinit(testing.allocator);
     for (0..2) |i| {
         const ref = initializer(&zir, i).toRef();
         try testing.expect(readEnum(&zir, ref, null) == null);
         for ([_]std.Target.Abi{ .gnu, .musl }) |abi| {
-            try testing.expectEqual(abi, readEnum(&zir, ref, abi).?.field.abi);
+            var observed = false;
+            try testing.expectEqual(abi, readEnum(&zir, ref, .{ .abi = abi, .is_test = false, .output_mode = .Exe, .reads_output_mode = &observed }).?.field.abi);
         }
     }
     try testing.expectEqual(.linux, readEnum(&zir, initializer(&zir, 2).toRef(), null).?.field.os);
+    try testing.expect(readEnum(&zir, initializer(&zir, 3).toRef(), null) == null);
 }
 
 test "every named CompilerBackend member in both comparison directions" {

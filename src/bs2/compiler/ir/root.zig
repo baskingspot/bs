@@ -721,6 +721,8 @@ pub const Value = struct {
         parameter: u8,
         constant: u64,
         return_address,
+        /// Read the current thread's self pointer without a TLS symbol relocation.
+        thread_pointer,
         /// Address of a mutable va_list after this many named arguments.
         va_start: u8,
         /// Snapshot the pointed-to cursor and return the new cursor's address.
@@ -744,10 +746,18 @@ pub const Value = struct {
         },
         /// Volatile Linux syscall: RAX in/out, then RDI, RSI, RDX, R10, R8, R9 in order.
         /// Clobbers RCX, R11 and memory. No symbol binding or relocation.
-        syscall: struct { start: Ref, len: u8 },
+        syscall: struct {
+            start: Ref,
+            len: u8,
+            /// With two immediate numbers the only inputs are RDI and RSI.
+            /// Clear RDI before the second syscall, with no spills or reloads.
+            pair: ?[2]u32 = null,
+        },
         /// Volatile Valgrind client request: RAX points to the request,
         /// RDX carries the default and result. May read and write memory.
         client_request: struct { ptr: Ref, default: Ref },
+        /// Volatile stores through one fixed register. No spills between ops.
+        register_stores: struct { ptr: Ref, base: Naked.Reg, ops: []const Naked },
         alloc: struct { size: u32, alignment: u32, scalar: bool = false },
         data: u32,
         /// Same binding ordinals as data, resolved in the current thread.
@@ -755,7 +765,9 @@ pub const Value = struct {
         /// A volatile access executes exactly once in program order, even
         /// when its result is unused. It does not imply atomic ordering.
         load: struct { ptr: Ref, offset: u32, is_volatile: bool = false },
-        store: struct { ptr: Ref, offset: u32, value: Ref, is_volatile: bool = false },
+        // Only a typed pointer store can certify a field independently of
+        // other addresses stored in the same allocation.
+        store: struct { ptr: Ref, offset: u32, value: Ref, is_volatile: bool = false, nonlocal_pointer: bool = false },
         /// Naturally aligned, in program order. Loads and RMWs always
         /// provide seq_cst; only stores need a weaker variant on x86.
         atomic_load: Ref,
@@ -877,6 +889,7 @@ pub const Block = struct {
         target: Ref,
         /// A scalar Ref, or the start of len exact-width Refs in arguments.
         value: Ref,
+        /// Zero when a label break is the sole predecessor of its continuation.
         len: u8 = 1,
         sign_extend: bool = false,
     };
@@ -894,7 +907,40 @@ pub const Block = struct {
     },
 };
 
+/// Naked bodies have no SSA values, stack slots or implicit return.
+pub const Naked = struct {
+    line: u32,
+    op: Naked.Op,
+
+    pub const Reg = u4;
+    const Pair = struct { src: Reg, dst: Reg };
+    pub const Address = struct { base: Reg, displacement: i32 };
+    const Memory = struct { reg: Reg, address: Address };
+    const Immediate = struct { dst: Reg, value: i32 };
+    pub const Op = union(enum) {
+        movl: Immediate,
+        movl_reg: Pair,
+        movq: Pair,
+        loadq: Memory,
+        storeq: Memory,
+        lea_rip: Reg,
+        andq: Immediate,
+        subq: Immediate,
+        testq: Pair,
+        xorl: Pair,
+        popq: Reg,
+        callq: Reg,
+        undefined_rip,
+        label: u8,
+        jz: usize,
+        syscall,
+        ret,
+        ud2,
+    };
+};
+
 pub const Function = struct {
+    naked: ?[]const Naked = null,
     values: []const Value,
     /// Calls, transfers and packed arithmetic select contiguous operands here.
     arguments: []const Ref,
@@ -983,7 +1029,8 @@ pub const Function = struct {
         while (i > 0) {
             i -= 1;
             switch (f.blocks[i].exit) {
-                .ret, .trap, .jump, .enter, .repeat => {},
+                .ret, .trap, .enter, .repeat => {},
+                .jump => |j| if (j.len == 0 and j.target == block) return i,
                 .branch => |b| if (b.yes == block or b.no == block) return i,
             }
         }
@@ -1023,7 +1070,16 @@ pub const Function = struct {
     /// The binding owner checks call signatures. Each incoming edge of a
     /// merge selects how to extend its value to the declared width.
     pub fn validate(f: Function) !void {
-        // Ordinary blocks prove one branch edge, joins two transfers and
+        if (f.naked != null) {
+            if (f.values.len != 0 or f.blocks.len != 0 or f.arguments.len != 0 or f.floats != null or f.result_extension != null) return error.InvalidRef;
+            const ops = f.naked.?;
+            for (ops, 0..) |inst, i| if (inst.op == .jz) {
+                const target = inst.op.jz;
+                if (target <= i or target >= ops.len or ops[target].op != .label) return error.InvalidRef;
+            };
+            return;
+        }
+        // Ordinary blocks prove one branch or jump edge, joins two transfers and
         // headers one entry plus each validated repeat.
         // Matching the total rules out extra edges without a predecessor table.
         var edges: usize = 0;
@@ -1042,6 +1098,7 @@ pub const Function = struct {
                 .ret => |ref| if (try f.widthOf(chain, index, block.end, ref) != f.result) return error.WidthMismatch,
                 .jump => |j| {
                     if (j.target <= index or j.target >= f.blocks.len) return error.InvalidRef;
+                    if (j.len == 0 and (j.value != 0 or j.sign_extend)) return error.InvalidRef;
                     edges += 1;
                 },
                 .enter => |e| {
@@ -1121,10 +1178,18 @@ pub const Function = struct {
             // leave only the guard's false edge reaching the continuation.
             // An inline return can also leave this arm by repeating an
             // enclosing loop. validateTransfer already checked its arguments.
-            const split_at = try f.parent(arm);
+            const predecessor = try f.parent(arm);
+            // A break may jump over a terminating else arm. Check that
+            // region just like a terminating then arm of a normal guard.
+            const skips_else = f.blocks[predecessor].exit == .jump;
+            const split_at = if (skips_else) try f.parent(predecessor) else predecessor;
             const guard = f.blocks[split_at].exit;
-            if (guard != .branch or guard.branch.yes != split_at + 1 or guard.branch.no != arm) return error.InvalidRef;
-            for (f.blocks[split_at + 1 .. arm]) |block| switch (block.exit) {
+            if (guard != .branch or guard.branch.yes != split_at + 1) return error.InvalidRef;
+            const start_skip = split_at + 1 + @as(usize, @intFromBool(skips_else));
+            if (skips_else) {
+                if (guard.branch.yes != predecessor or guard.branch.no != start_skip or start_skip >= arm) return error.InvalidRef;
+            } else if (guard.branch.no != arm) return error.InvalidRef;
+            for (f.blocks[start_skip..arm]) |block| switch (block.exit) {
                 .trap, .ret => {},
                 // An inner loop (e.g. a copy before break) must fit entirely
                 // inside this arm. Its guard is checked like any other branch.
@@ -1202,7 +1267,7 @@ pub const Function = struct {
                     if (a.size == 0) return error.InvalidSize;
                     if (@popCount(a.alignment) != 1) return error.InvalidAlignment;
                 },
-                .data, .tls_address, .return_address => if (v.width != .qword) return error.WidthMismatch,
+                .data, .tls_address, .return_address, .thread_pointer => if (v.width != .qword) return error.WidthMismatch,
                 .va_start => |prefix| {
                     if (index != 0 or prefix != parameters or floats.snapshots().count() != 0) return error.InvalidRef;
                     for (f.values[parameters..i]) |prior| if (prior.kind != .constant) return error.InvalidRef;
@@ -1358,12 +1423,25 @@ pub const Function = struct {
                         if (call.abi.floats.args.isSet(slot) and width == .byte) return error.WidthMismatch;
                     }
                 },
+                .register_stores => |stores| {
+                    if (v.width != .qword or try f.widthOf(chain, index, i, stores.ptr) != .qword) return error.WidthMismatch;
+                    switch (stores.base) {
+                        1, 2, 6...11 => {},
+                        else => return error.InvalidRef,
+                    }
+                    for (stores.ops) |inst| switch (inst.op) {
+                        .storeq => |m| if (m.address.base != stores.base) return error.InvalidRef,
+                        .lea_rip => |reg| if (reg != 0) return error.InvalidRef,
+                        else => return error.InvalidRef,
+                    };
+                },
                 .client_request => |request| {
                     if (v.width != .qword or try f.widthOf(chain, index, i, request.ptr) != .qword or
                         try f.widthOf(chain, index, i, request.default) != .qword) return error.WidthMismatch;
                 },
                 .syscall => |args| {
                     if (args.len == 0 or args.len > 7 or args.start > f.arguments.len or args.len > f.arguments.len - args.start) return error.InvalidRef;
+                    if (args.pair != null and args.len != 2) return error.InvalidRef;
                     if (v.width != .qword) return error.WidthMismatch;
                     for (f.arguments[args.start..][0..args.len]) |ref| {
                         if (try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch;
@@ -1552,6 +1630,7 @@ pub const Function = struct {
 
     /// Null suspends at a call. Write its result to next - 1 before resuming.
     fn runUntilCall(f: *const Function, frame: *Frame, parameters: []const u64, scratch: []u64, budget: *Budget, mem: *memory.Memory, data: []const u64, folded: bool, trace: *Trace, pending: ?*Trace.Addresses) !?u64 {
+        if (f.naked != null) return error.UnsupportedExecution;
         var index = frame.block;
         // Merges and loop parameters always precede the first possible call.
         var incoming: [max_join_values]u64 = undefined;
@@ -1720,7 +1799,7 @@ pub const Function = struct {
                     },
                     .bounds => |b| if (std.math.compare(scratch[b.index], if (b.inclusive) .lte else .lt, scratch[b.len])) scratch[b.index] else return error.OutOfBounds,
                     .merge, .loop_param => incoming[i - f.start(index)],
-                    .syscall, .client_request, .return_address, .va_start, .va_copy, .va_arg, .va_arg_float => return error.UnsupportedExecution,
+                    .syscall, .client_request, .register_stores, .return_address, .thread_pointer, .va_start, .va_copy, .va_arg, .va_arg_float => return error.UnsupportedExecution,
                     .comptime_branch => blk: {
                         try budget.chargeBranch();
                         break :blk 0;
@@ -3391,6 +3470,30 @@ test "long diamond chains can reuse distant joins but not their arm values" {
         blocks[last].exit.ret = bad;
         try testing.expectError(error.InvalidRef, f.validate());
     }
+}
+
+test "a sole forward jump carries only its own reaching definitions" {
+    const values = [_]Value{
+        .{ .width = .byte, .kind = .{ .parameter = 0 } },
+        .{ .width = .byte, .kind = .{ .constant = 0 } },
+        .{ .width = .byte, .kind = .{ .constant = 13 } },
+        .{ .width = .byte, .kind = .{ .constant = 29 } },
+    };
+    var blocks = [_]Block{
+        branches(2, 0, .eq, 1, 1, 2),
+        .{ .end = 3, .exit = .{ .jump = .{ .target = 3, .value = 0, .len = 0 } } },
+        returns(4, 3),
+        returns(4, 2),
+    };
+    const f: Function = .{ .values = &values, .arguments = &.{}, .blocks = &blocks, .result = .byte };
+    var scratch: [values.len]u64 = undefined;
+    try testing.expectEqual(13, try f.execute(&.{0}, &.{}, &scratch, blocks.len));
+    try testing.expectEqual(29, try f.execute(&.{1}, &.{}, &scratch, blocks.len));
+    blocks[3].exit.ret = 3;
+    try testing.expectError(error.InvalidRef, f.validate());
+    blocks[3].exit.ret = 2;
+    blocks[1].exit.jump.value = 1;
+    try testing.expectError(error.InvalidRef, f.validate());
 }
 
 test "nested merges carry only the chosen value and skip calls and traps" {

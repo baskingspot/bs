@@ -242,6 +242,42 @@ test "a constant pointer follows a writable global slice field" {
     , "start", 6);
 }
 
+test "an optional slice field accepts and forwards only matching record borrows" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Entry = struct { code: usize, mark: usize };
+        \\const Other = struct { code: usize, mark: usize };
+        \\const State = struct { cache: ?[]Entry };
+        \\const Raw = struct { cache: []Entry };
+        \\fn read(items: []const
+    ;
+    const replace = ") usize { return items[1].mark; } fn replace(s: *State, entries: []";
+    const tail =
+        \\    if (s.cache) |cache| return read(cache);
+        \\    return 1;
+        \\}
+        \\export fn start() usize {
+        \\    var entries = [_]Entry{ .{ .code = 7, .mark = 3 }, .{ .code = 9, .mark = 39 } };
+        \\    var raw = Raw{ .cache = entries[0..0] };
+        \\    const n = replace(@ptrCast(&raw), &entries);
+        \\    return n + raw.cache.len;
+        \\}
+    ;
+    const store = "Entry) usize { s.cache = entries;" ++ tail;
+    const prefix = head ++ " Entry" ++ replace;
+    try tests.checkSource(&s, prefix ++ store, "start", 41);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " Other" ++ replace ++ store, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const " ++ store, "start"));
+    const local =
+        \\Entry) usize {
+        \\    var tmp = [_]Entry{ .{ .code = entries.len, .mark = 3 }, .{ .code = 0, .mark = 9 } };
+        \\    s.cache = tmp[0..];
+    ;
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ local ++ tail, "start"));
+    try tests.checkSource(&s, prefix ++ store, "start", 41);
+}
+
 test "global vector loads snapshot both lanes across stores and initializer edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -298,6 +334,55 @@ test "a nullable global callback keeps its signature across stores and loads" {
     ;
     try tests.checkSource(&s, source ++ "fn step(x: u8) u8 { return x + 7; }", "start", 18);
     try testing.expectError(error.TypeMismatch, s.begin(source ++ "fn step(_: u16) u8 { return 18; }", "start"));
+}
+
+test "a method loads an imported global through its sibling alias across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const Impl = struct {
+        \\    const lib = @import("lib.zig");
+        \\    fn read() usize { return lib.desc.alignment; }
+        \\};
+        \\export fn start() usize { return Impl.read(); }
+    ;
+    const lib =
+        \\const Desc = struct { size: usize, alignment: usize };
+        \\pub var desc: Desc = .{ .size = 71, .alignment =
+    ;
+    inline for (.{ "8", "32" }, .{ 8, 32 }, 0..) |value, expected, revision| {
+        try tests.checkFiles(&s, &.{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "lib.zig", .bytes = lib ++ value ++ " };" },
+        }, "start", expected);
+        try testing.expectEqual(2 * revision, s.committed.?.reused);
+    }
+}
+
+test "inferred enum globals keep their tag type and writable storage across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const state = @import("state.zig");
+        \\export fn start() u16 {
+        \\    const old = @intFromEnum(state.level);
+        \\    state.level = .quiet;
+        \\    return old + @intFromEnum(state.level);
+        \\}
+    ;
+    const prefix = "const api = @import(\"api.zig\"); pub var level = api.log.Level.";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "state.zig", .bytes = prefix ++ "warn;" },
+        .{ .path = "api.zig", .bytes = "pub const log = struct { pub const Level = enum(u16) { quiet = 3, warn = 513 }; };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 516);
+    files[1].bytes = prefix ++ "quiet;";
+    try tests.checkFiles(&s, &files, "start", 6);
+    files[2].bytes = "pub const log = struct { pub const Level = enum(u16) { quiet = 21, warn = 513 }; };";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = prefix ++ "missing;";
+    try testing.expectError(error.MissingMember, s.compileFiles(&files, "start"));
 }
 
 test "a mutable pointer starts at the selected array element across edits" {
@@ -597,6 +682,62 @@ test "a nullable TLS pointer follows a qualified cell across alias edits" {
     }
 }
 
+test "a TLS optional integer distinguishes zero from null across calls and edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const Cache = struct {
+        \\    threadlocal var id: ?Id = null;
+        \\    fn get(next: Id) Id {
+        \\        return id orelse {
+        \\            id = next;
+        \\            return next;
+        \\        };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    if (Cache.get(0) != 0) return 1;
+        \\    if (Cache.get(9) != 0) return 2;
+        \\    Cache.id = 0x8123;
+        \\    if (Cache.get(7) != 0x8123) return 3;
+        \\    Cache.id = null;
+        \\    return @intCast(Cache.get(42));
+        \\}
+    ;
+    inline for (.{ u32, u16, u64, u32 }) |Id| {
+        try tests.checkSource(&s, "const Id = " ++ @typeName(Id) ++ ";" ++ body, "start", 42);
+        const cell = s.committed.?.data.values()[0];
+        try testing.expect(cell.is_tls);
+        try testing.expectEqual(@sizeOf(?Id), cell.bss_size);
+        try testing.expectEqual(@alignOf(?Id), cell.alignment);
+    }
+}
+
+test "a captured TLS pointer still targets the original record after replacing the slot" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Node = struct {
+        \\    value: u8,
+        \\    threadlocal var current: ?*Node = null;
+        \\};
+        \\var first = Node{ .value = 11 };
+        \\var other = Node{ .value = 23 };
+        \\fn change() void {
+        \\    if (Node.current) |p| {
+        \\        Node.current = &other;
+        \\        p.value = 42;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    Node.current = &first;
+        \\    change();
+        \\    if (other.value != 23) return 1;
+        \\    return first.value;
+        \\}
+    , "start", 42);
+}
+
 test "an orelse payload from an incoming TLS pointer can escape in a record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -626,6 +767,31 @@ test "an orelse payload from an incoming TLS pointer can escape in a record" {
         \\    var local = Node{ .value = 9 };
         \\    Node.current = &local;
     ++ body, "start"));
+}
+
+test "local TLS array length captures an optional integer payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Options = struct { size: ?u64, label: []const u8 = "" };
+        \\const options: Options = .{ .size =
+    ;
+    const body =
+        \\};
+        \\export fn start() usize {
+        \\    const size = options.size orelse return 7;
+    ;
+    const storage =
+        \\    const State = struct { threadlocal var buf: [size]u8 = undefined; };
+        \\    return State.buf.len;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "42" ++ body ++ storage, "start", 42);
+    try tests.checkSource(&s, head ++ "23" ++ body ++ storage, "start", 23);
+    try testing.expectError(error.RuntimeArgument, s.begin(
+        \\export fn start() usize { return length(42); }
+        \\fn length(size: usize) usize {
+    ++ storage, "start"));
 }
 
 test "TLS container cells and arrays use the same slots as ordinary data" {
@@ -686,6 +852,47 @@ test "TLS storage cannot be emitted in objects or archives" {
         try s.generate();
         try testing.expectError(error.UnsupportedLinkInput, s.finish());
     }
+}
+
+test "optional many globals track imported strides and rebind array addresses" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const Entry = lib.Entry;
+        \\var items: [2]Entry = undefined;
+        \\fn read() u8 {
+        \\    const p = saved orelse return 7;
+        \\    return p[0].code * 10 + p[1].code;
+        \\}
+        \\export fn start() u8 {
+        \\    items[0].code = 3;
+        \\    items[1].code = 5;
+        \\    const first = read();
+        \\    saved = &items;
+        \\    if (read() != 35) return 1;
+        \\    saved = null;
+        \\    return first + read();
+        \\}
+    ;
+    const initialized = root ++ "var saved: ?[*]lib.Entry = &items;";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "var saved: ?[*]lib.Entry = null;" },
+        .{ .path = "lib.zig", .bytes = "pub const Entry = extern struct { id: u32, code: u8 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 14);
+    try testing.expectEqual(8, s.committed.?.data.get("root.zig:saved").?.bss_size);
+    files[0].bytes = initialized;
+    try tests.checkFiles(&s, &files, "start", 42);
+    try testing.expectEqual(16, s.committed.?.data.get("root.zig:items").?.bss_size);
+    files[1].bytes =
+        \\pub const Entry = extern struct { id: if (@sizeOf(usize) == 8) u64 else u32, code: u8 };
+        \\pub const Other = extern struct { id: u64, code: u8 };
+    ;
+    try tests.checkFiles(&s, &files, "start", 42);
+    try testing.expectEqual(32, s.committed.?.data.get("root.zig:items").?.bss_size);
+    files[0].bytes = root ++ "var saved: ?[*]lib.Other = &items;";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
 }
 
 test "nullable pointer globals snapshot the address across clearing" {
@@ -1330,6 +1537,52 @@ test "factory statics copy nominal record arguments and nested defaults across e
     try tests.checkSource(&s, head ++ " Handle = .{ .code = 23" ++ tail, "start", 41);
 }
 
+test "factory statics relocate selected method results beside a writable slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Mode = enum { other };
+        \\const Table = struct { inc: *const fn (u8) u8 };
+        \\const table: Table = .{ .inc = add };
+        \\fn add(n: u8) u8 { return n + 1; }
+        \\const Handle = struct { ptr: *anyopaque, tag: u8, vt: *const Table };
+        \\fn make(ptr: *anyopaque) Handle { return .{ .ptr = ptr, .tag = 12, .vt = &table }; }
+        \\const Cell = struct {
+        \\    n: u8,
+        \\    fn view(self: *Cell) Handle { return make(self); }
+        \\};
+        \\var left: Cell = undefined;
+        \\var right: Cell = undefined;
+        \\const selected = if (choose) left.view() else right.view();
+        \\fn List(comptime T: type) type { return Make(T, null); }
+        \\fn Make(comptime T: type, comptime mode: ?Mode) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Slice = if (mode) |_| []const T else []T;
+        \\        items: Slice,
+        \\        handle: Handle,
+        \\        pub fn init(h: Handle) Self { return Self{ .items = &[_]T{}, .handle = h }; }
+        \\    };
+        \\}
+        \\var data: [4]u32 = undefined;
+        \\export fn start() u8 {
+        \\    const S = struct { const h = selected; var list = List(u32).init(h); };
+        \\    if (S.list.items.len != 0) return 0;
+        \\    S.list.items = data[0..];
+        \\    S.list.items.len = 2;
+        \\    const n: u8 = @intCast(S.list.items.len);
+        \\    const vt = S.list.handle.vt;
+        \\    const tag = vt.inc(S.list.handle.tag);
+        \\    if (@intFromPtr(S.list.handle.ptr) == @intFromPtr(&left)) return tag + n;
+        \\    if (@intFromPtr(S.list.handle.ptr) == @intFromPtr(&right)) return tag - n;
+        \\    return 0;
+        \\}
+        \\const choose =
+    ;
+    try tests.checkSource(&s, source ++ "true;", "start", 15);
+    try tests.checkSource(&s, source ++ "false;", "start", 11);
+}
+
 test "a static record owns the slice length even when the elements are const" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1941,6 +2194,34 @@ test "function defers run after reading the result, newest first, on each reache
     try tests.checkSource(&s, prefix ++ " bump();\n" ++ suffix, "start", 32);
 }
 
+test "a comptime errdefer runs only on error exits after its registration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\var events: u8 = 0;
+        \\fn mark(id: u8) void { events = events * 4 + id; }
+        \\fn work(bad: bool) error{Bad}!u8 {
+        \\    defer mark(2);
+        \\    errdefer mark(3);
+    ;
+    const fail = "if (bad) return error.Bad;";
+    const guard = "errdefer comptime unreachable;";
+    const tail =
+        \\    defer mark(1);
+        \\    return 7;
+        \\}
+        \\export fn start() u8 {
+        \\    const n = work(false) catch 0;
+        \\    const m = work(true) catch 0;
+        \\    return events + n + m;
+        \\}
+    ;
+    // Success records 1,2 and failure records 3,2. The saved result adds 7.
+    try tests.checkSource(&s, head ++ fail ++ guard ++ tail, "start", 117);
+    try testing.expectError(error.ReachedUnreachable, s.begin(head ++ guard ++ fail ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "errdefer comptime { if (@sizeOf(u32) != 4) unreachable; };" ++ fail ++ tail, "start", 117);
+}
+
 test "errdefer follows the saved result and interleaves with reached defers" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -2169,6 +2450,43 @@ test "block exits publish deferred assignments in reverse order" {
     , "start", 9);
 }
 
+test "scoped errdefer blocks call in source order only on escaping errors" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var events: u32 = 0;
+        \\fn mark(n: u32) void { events = events * 10 + n; }
+        \\fn fail() error{Bad}!void { return error.Bad; }
+        \\fn work(n: u8) error{Bad}!void {
+        \\    defer mark(1);
+        \\    if (n < 4) {
+        \\        errdefer { mark(2); mark(3); }
+        \\        defer mark(4);
+        \\        if (n == 0) return;
+        \\        if (n == 1) return error.Bad;
+        \\        if (n == 2) {
+        \\            defer mark(5);
+        \\            try fail();
+        \\        }
+        \\    }
+        \\    mark(6);
+        \\    return error.Bad;
+        \\}
+        \\fn run(n: u8) u32 {
+        \\    events = 0;
+        \\    work(n) catch return events;
+        \\    return events + 100;
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(0) != 141) return 1;
+        \\    if (run(1) != 4231) return 2;
+        \\    if (run(2) != 54231) return 3;
+        \\    if (run(3) != 461) return 4;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "deferred blocks keep their loop exits local and unwind only the selected return" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -2232,6 +2550,33 @@ test "a handled error resumes before the enclosing defer" {
     , "start", 14);
 }
 
+test "scoped defer handles a failing call before the next cleanup" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var n: u8 = 0;
+        \\fn mark() void { n += 1; }
+        \\fn attempt(bad: bool) error{Bad}!void {
+        \\    n *= 2;
+        \\    if (bad) return error.Bad;
+        \\    n += 3;
+        \\}
+        \\fn work(active: bool, bad: bool) void {
+        \\    if (active) {
+        \\        defer mark();
+        \\        defer attempt(bad) catch {};
+        \\        n += 5;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    work(false, false);
+        \\    work(true, false);
+        \\    work(true, true);
+        \\    return n;
+        \\}
+    , "start", 39);
+}
+
 test "unsupported scopes cannot bypass cleanup" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -2291,6 +2636,58 @@ test "comptime compares global identities without demanding runtime storage" {
         \\export fn start() u8 { return comptime check(); }
     , "start", 3);
     try testing.expectEqual(0, s.committed.?.data.count());
+}
+
+test "selected global method freezes the declaring cell across selector and method edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\var left: u8 = 0;
+        \\export fn start() u8 {
+        \\    const view = lib.selected;
+        \\    if (@intFromPtr(view.ptr) == @intFromPtr(&lib.left)) return view.tag;
+        \\    if (@intFromPtr(view.ptr) == @intFromPtr(&lib.right)) return view.tag + 10;
+        \\    return 0;
+        \\}
+    ;
+    const lib =
+        \\pub var left: Cell = undefined;
+        \\pub var right: Cell = undefined;
+        \\pub const selected = if (choose) left.view() else right.view();
+        \\const View = struct { ptr: *anyopaque, tag: u8 };
+        \\const Cell = struct {
+        \\    n: u8,
+        \\    fn view(self: *Cell) View { return .{ .ptr = self, .tag =
+    ;
+    inline for (.{ "3", "3", "7" }, .{ "true", "false", "false" }, .{ 3, 13, 17 }) |tag, choice, expected| {
+        try tests.checkFiles(&s, &.{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "lib.zig", .bytes = lib ++ tag ++ " }; } }; const choose = " ++ choice ++ ";" },
+        }, "start", expected);
+    }
+}
+
+test "selected global method takes an address without reading or leaking storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const View = struct { ptr: *anyopaque, tag: u8 };
+        \\var cell: Cell = undefined;
+        \\const selected = if (enabled) cell.view() else @compileError("disabled");
+        \\export fn start() u8 {
+        \\    const v = selected;
+        \\    if (@intFromPtr(v.ptr) != @intFromPtr(&cell)) return 0;
+        \\    return v.tag;
+        \\}
+        \\const Cell = struct { n: u8, fn view(self: *Cell) View {
+    ;
+    const suffix = " } }; const enabled = true;";
+    const valid = prefix ++ "return .{ .ptr = self, .tag = 7 };";
+    try tests.checkSource(&s, valid ++ suffix, "start", 7);
+    try testing.expectError(error.ComptimeError, s.begin(valid ++ " } }; const enabled = false;", "start"));
+    try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ "return .{ .ptr = self, .tag = self.n };" ++ suffix, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "_ = self; var local: u8 = 1; return .{ .ptr = &local, .tag = 1 };" ++ suffix, "start"));
 }
 
 test "comptime returns a mutable global as an opaque context" {
@@ -2533,6 +2930,233 @@ test "a forward receiver can erase its global address but not its const qualifie
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
 }
 
+test "global fields evaluate calls in reified integer widths" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\marker: u8,
+        \\const Self = @This();
+        \\var state: Self = .{ .word = undefined, .marker = 42 };
+        \\export fn start() u8 { return state.marker; }
+        \\const Width = struct {
+        \\    fn widen(comptime T: type, n: T) T { if (n > 15) unreachable; return n + 5; }
+        \\    const Word = @Int(.unsigned, widen(usize, @min(@bitSizeOf(Slot), 16)));
+        \\    const Slot =
+    ;
+    inline for (.{ "", "[3]" }, .{ u18, [3]u18 }) |prefix, Word| {
+        const State = struct { word: Word, marker: u8 };
+        try tests.checkSource(&s, "word: " ++ prefix ++ "Width.Word," ++ source ++ "u13; };", "start", 42);
+        const atom = s.committed.?.data.get("root.zig:state").?;
+        try testing.expectEqual(@sizeOf(State), atom.bytes.len);
+        try testing.expectEqual(42, atom.bytes[@offsetOf(State, "marker")]);
+    }
+    try testing.expectError(error.ReachedUnreachable, s.begin("word: Width.Word," ++ source ++ "u19; };", "start"));
+}
+
+test "namespace checks size qualified extern siblings with string bounds and packed fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Prefix = extern struct { magic: [bytes.len]u8, flags: u16 };
+        \\const Format = struct {
+        \\    const Word = u64;
+        \\    const Header = extern struct {
+        \\        prefix: Prefix,
+        \\        bits: packed struct(u32) { x: u13, y: u19 },
+        \\        flags: Flags,
+        \\        addr: Format.Word,
+        \\    };
+        \\    fn touch() u8 { return 42; }
+        \\    comptime { if (@sizeOf(Format.Header) != 24) @compileError("wrong size"); }
+        \\};
+        \\export fn start() u8 { return Format.touch(); }
+        \\const Flags = packed union
+    ;
+    const fields = " { all: u32, parts: packed struct(u32) { x: u13, y: u19 } };";
+    const six = "const bytes = \"a\\x00bcde\";";
+    try tests.checkSource(&s, prefix ++ "(u32)" ++ fields ++ six, "start", 42);
+    try testing.expectError(error.ComptimeError, s.begin(prefix ++ "(u32)" ++ fields ++ "const bytes = \"a\\x00bcdef\";", "start"));
+    try testing.expectError(error.UnsupportedUnionType, s.begin(prefix ++ fields ++ six, "start"));
+}
+
+test "nested extern array bounds use the declaring namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Self = @This();
+        \\items: [3]Node.Storage,
+        \\marker: u8,
+        \\var state: Self = .{ .items = undefined, .marker = 40 };
+        \\export fn start() u8 { const width = 2; return state.marker + width; }
+        \\const Other = struct { const width = 5; comptime { @compileError("inactive"); } };
+        \\const Node = struct {
+    ;
+    const storage =
+        \\const Storage = extern struct {
+        \\    a: u32, b: u32, name: [width]u8 align(@alignOf(usize)),
+    ;
+    inline for (.{ 120, 9 }) |width| {
+        const Storage = extern struct { a: u32, b: u32, name: [width]u8 align(@alignOf(usize)) };
+        const State = struct { items: [3]Storage, marker: u8 };
+        try tests.checkSource(&s, prefix ++ std.fmt.comptimePrint("const width = {d};", .{width}) ++ storage ++
+            "comptime { if (@sizeOf(Storage) % 4 != 0) @compileError(\"stride\"); } }; };", "start", 42);
+        const atom = s.committed.?.data.get("root.zig:state").?;
+        try testing.expectEqual(@sizeOf(State), atom.bytes.len);
+        try testing.expectEqual(@alignOf(State), atom.alignment);
+        try testing.expectEqual(40, atom.bytes[@offsetOf(State, "marker")]);
+        const query = std.fmt.comptimePrint("const Node = struct {{ const width = {d};", .{width}) ++ storage ++
+            "comptime { if (@sizeOf(Storage) % 4 != 0) @compileError(\"stride\"); } }; };" ++
+            "export fn start() u8 { return @sizeOf(Node.Storage); }";
+        try tests.checkSource(&s, query, "start", @sizeOf(Storage));
+    }
+    const active = prefix ++ "const width = 120;" ++ storage;
+    try testing.expectError(error.ComptimeError, s.begin(active ++ "comptime { if (@sizeOf(Storage) == 128) @compileError(\"active\"); } }; };", "start"));
+    try testing.expectError(error.Lowering, s.begin(active ++ "const width = 8; }; };", "start"));
+    try testing.expectError(error.Lowering, s.begin(prefix ++ storage ++ "}; };", "start"));
+}
+
+test "undefined array fields follow named lengths and qualified enum layouts" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Self = @This();
+        \\const api = @import("api.zig");
+        \\const count = api.capacity - 1;
+        \\parents: [count]api.Node.Parent,
+        \\marker: u8,
+        \\var state: Self = .{ .parents = undefined, .marker = 41 };
+        \\export fn start() u8 { state.marker += 1; return state.marker; }
+        },
+        .{ .path = "api.zig", .bytes = undefined },
+    };
+    inline for (.{ 4, 8, 8 }, .{ u8, u8, u16 }) |capacity, Tag| {
+        const Parent = enum(Tag) { unused = std.math.maxInt(Tag) - 1, none = std.math.maxInt(Tag), _ };
+        const State = struct { parents: [capacity - 1]Parent, marker: u8 };
+        files[1].bytes = std.fmt.comptimePrint(
+            \\pub const capacity = {d};
+            \\pub const Node = struct {{
+            \\    pub const Parent = enum({s}) {{ unused = {d}, none = {d}, _ }};
+            \\    pub fn unused() void {{ @compileError("not demanded"); }}
+            \\}};
+        , .{ capacity, @typeName(Tag), std.math.maxInt(Tag) - 1, std.math.maxInt(Tag) });
+        try tests.checkFiles(&s, &files, "start", 42);
+        const atom = s.committed.?.data.get("root.zig:state").?;
+        try testing.expectEqual(@sizeOf(State), atom.bytes.len);
+        try testing.expectEqual(@alignOf(State), atom.alignment);
+        const bytes: [@sizeOf(@FieldType(State, "parents"))]u8 = @splat(0xaa);
+        try testing.expectEqualSlices(u8, &bytes, atom.bytes[@offsetOf(State, "parents")..][0..bytes.len]);
+        try testing.expectEqual(41, atom.bytes[@offsetOf(State, "marker")]);
+    }
+}
+
+test "null optional factory fields follow payload edits without demanding methods" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const E = error{Failed};
+        \\const Self = @This();
+        \\worker: ?api.Job(E!api.Payload),
+        \\marker: u8,
+        \\var state: Self = .{ .worker = null, .marker = 41 };
+        \\export fn start() u8 { state.marker += 1; return state.marker + @sizeOf(Self); }
+        },
+        .{ .path = "api.zig", .bytes = undefined },
+    };
+    const factory =
+        \\pub fn Job(Result: type) type {
+        \\    return struct {
+        \\        handle: ?*anyopaque,
+        \\        result: Result,
+        \\        pub fn unused() void { @compileError("not demanded"); }
+        \\    };
+        \\}
+    ;
+    inline for (.{ void, u64, u8 }) |Payload| {
+        const Job = struct { handle: ?*anyopaque, result: error{Failed}!Payload };
+        const State = struct { worker: ?Job, marker: u8 };
+        files[1].bytes = factory ++ "\npub const Payload = " ++ @typeName(Payload) ++ ";";
+        try tests.checkFiles(&s, &files, "start", 42 + @sizeOf(State));
+        const atom = s.committed.?.data.get("root.zig:state").?;
+        try testing.expectEqual(@sizeOf(State), atom.bytes.len);
+        try testing.expectEqual(@alignOf(State), atom.alignment);
+        try testing.expectEqual(0, atom.bytes[@offsetOf(State, "worker") + @sizeOf(Job)]);
+        try testing.expectEqual(41, atom.bytes[@offsetOf(State, "marker")]);
+    }
+}
+
+test "packed global fields encode enum and integer parts at their bit offsets" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Index = enum(u8) { none = 255, first = 3, _ };
+        \\const Entry = packed struct(u32) { head: Index, generation: u24 };
+        \\const Other = packed struct(u32) { head: Index, generation: u24 };
+        \\entry: Entry,
+        \\marker: u8,
+        \\export fn start() u8 { return state.marker; }
+        \\var state: @This() = .{ .marker = 42, .entry =
+    ;
+    try tests.checkSource(&s, source ++ ".{ .generation = 0x123456, .head = .none } };", "start", 42);
+    const atom = s.committed.?.data.get("root.zig:state").?;
+    try testing.expectEqualSlices(u8, &.{ 255, 0x56, 0x34, 0x12, 42 }, atom.bytes[0..5]);
+    try tests.checkSource(&s, source ++ "undefined };", "start", 42);
+    try testing.expectEqualSlices(u8, &.{ 0xaa, 0xaa, 0xaa, 0xaa, 42 }, s.committed.?.data.get("root.zig:state").?.bytes[0..5]);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "Other{ .head = .first, .generation = 0 } };", "start"));
+    try testing.expectError(error.OutOfRange, s.begin(source ++ ".{ .head = .first, .generation = 0x1000000 } };", "start"));
+}
+
+test "inactive error set payloads reserve storage in tagged globals" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const Status = union(enum) { failed: ";
+    const tail =
+        \\, ready };
+        \\status: Status,
+        \\marker: u8,
+        \\export fn start() u8 { return state.marker; }
+        \\var state: @This() = .{ .marker = 42, .status =
+    ;
+    inline for (.{ "error{}", "error{One}", "error{One,Two}" }) |errors| {
+        try tests.checkSource(&s, head ++ errors ++ tail ++ ".ready };", "start", 42);
+        const atom = s.committed.?.data.get("root.zig:state").?;
+        try testing.expectEqual(6, atom.bytes.len);
+        try testing.expectEqual(2, atom.alignment);
+        try testing.expectEqual(1, atom.bytes[2]);
+        try testing.expectEqual(42, atom.bytes[4]);
+    }
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "error{One}" ++ tail ++ ".failed };", "start"));
+}
+
+test "a file singleton selects a tagged payload before laying out mutable fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const Self = @This();
+        \\const Mode = union(enum) { off: if (visible) void else noreturn, on, other: if (enabled) u64 else noreturn };
+        \\mode: Mode,
+        \\pending: bool,
+        \\var state: Self = .{ .mode = .on, .pending = true };
+        \\export fn start() u8 {
+        \\    if (!state.pending) return 1;
+        \\    state.pending = false;
+        \\    if (state.pending) return 2;
+        \\    return 42;
+        \\}
+    ;
+    inline for (.{ false, true, true }, .{ false, false, true }) |visible, enabled| {
+        const Mode = union(enum) { off: if (visible) void else noreturn, on, other: if (enabled) u64 else noreturn };
+        const State = struct { mode: Mode, pending: bool };
+        const flags = std.fmt.comptimePrint("const visible = {}; const enabled = {};\n", .{ visible, enabled });
+        try tests.checkSource(&s, flags ++ body, "start", 42);
+        const atom = s.committed.?.data.get("root.zig:state").?;
+        try testing.expectEqual(@sizeOf(State), atom.bytes.len);
+        try testing.expectEqual(1, atom.bytes[@offsetOf(State, "pending")]);
+    }
+}
+
 test "a file singleton follows imported field layout changes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -2603,9 +3227,10 @@ test "forwarded factories bind nested element types and recheck the selected ini
     var files = [_]Session.Source{
         .{ .path = "root.zig", .bytes =
         \\const api = @import("api.zig");
+        \\const List = api.List;
         \\const Part = struct { id: u8, const Range = struct { size: usize }; };
         \\parts: api.List(Part),
-        \\ranges: api.List(Part.Range),
+        \\ranges: List(Part.Range),
         \\var state: @This() = .{ .parts = .empty, .ranges = .empty };
         \\export fn start() usize {
         \\    state.parts.capacity += 2;
@@ -2632,6 +3257,191 @@ test "forwarded factories bind nested element types and recheck the selected ini
     const clean = try fresh.compileFiles(&files, "start");
     defer testing.allocator.free(clean);
     try testing.expectEqualSlices(u8, clean, after);
+
+    files[0].bytes =
+        \\const api = @import("api.zig");
+        \\const State = struct { stack: api.List(struct { id: usize }) = .empty, marker: usize };
+        \\fn make() State { return .{ .marker = 42 }; }
+        \\export fn start() usize { return make().marker; }
+    ;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[2].bytes = factory ++ " -1" ++ end;
+    try testing.expectError(error.OutOfRange, s.beginFiles(&files, "start"));
+    files[2].bytes = factory ++ " 7" ++ end;
+
+    const head = "const api = @import(\"api.zig\"); const State = struct { stack: api.List(struct { id: usize, ";
+    const tail = " }) }; export fn start() usize { return @sizeOf(State); }";
+    files[0].bytes = head ++ "count: u8," ++ tail;
+    try tests.checkFiles(&s, &files, "start", 24);
+    files[0].bytes = head ++ "comptime { @compileError(\"not inert\"); }" ++ tail;
+    try testing.expectError(error.UnsupportedDeclaration, s.beginFiles(&files, "start"));
+
+    files[2].bytes = factory ++
+        \\ 0 };
+        \\        pub fn size(self: *Self) usize {
+        \\            const view = self.items.ptr[0..self.capacity];
+        \\            return bytes(view);
+        \\        }
+        \\    };
+        \\}
+        \\fn bytes(view: anytype) usize { return @sizeOf(@typeInfo(@TypeOf(view)).pointer.child); }
+    ;
+    const use =
+        \\ }) = .empty };
+        \\fn run(s: *State) usize { return s.stack.size(); }
+        \\export fn start() usize { var state: State = .{}; return run(&state); }
+    ;
+    files[0].bytes = head ++ "code: u8" ++ use;
+    try tests.checkFiles(&s, &files, "start", 16);
+    files[0].bytes = head ++ use;
+    try tests.checkFiles(&s, &files, "start", 8);
+    files[0].bytes = "const Bad = 3; " ++ head ++ "code: Bad" ++ use;
+    try testing.expectError(error.UnsupportedSignature, s.beginFiles(&files, "start"));
+
+    const rule = "const Rule = union(enum) { none, pair: struct { x: u8, y: i64 }, data: ";
+    const fields = " }; const Range = struct { first: usize, len: u8 }; " ++ head ++ "rule: Rule, range: Range" ++ use;
+    files[0].bytes = rule ++ "[]const u8" ++ fields;
+    try tests.checkFiles(&s, &files, "start", 48);
+    files[0].bytes = rule ++ "[]u8" ++ fields;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    files[0].bytes = rule ++ "[]const u8, other: *u8" ++ fields;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+}
+
+test "labeled optional and error guards borrow only the successful field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const E = error{Missing};
+        \\const Item = struct {
+        \\    cached: ?(E!Data),
+        \\    const Data = struct { n: usize };
+        \\};
+        \\const Raw = struct { n: usize, code: usize, present: usize };
+        \\fn put(p: *Item) void {
+        \\    found: {
+        \\        const v = &(p.cached orelse break :found catch break :found);
+        \\        v.n += 20;
+        \\    }
+        \\}
+        \\export fn start() usize {
+        \\    var absent: Raw = .{ .n = 3, .code = 0, .present = 0 };
+        \\    var failed: Raw = .{ .n = 8, .code = 1, .present = 1 };
+        \\    var ok: Raw = .{ .n = 11, .code = 0, .present = 1 };
+        \\    put(@ptrCast(&absent));
+        \\    put(@ptrCast(&failed));
+        \\    put(@ptrCast(&ok));
+        \\    if (absent.n != 3 or failed.n != 8) return 0;
+        \\    return ok.n;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 31);
+}
+
+test "optional record slice fields distinguish null from a present empty slice" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Words = struct { ptr: usize, len: usize };
+        \\const Entry = struct { code: usize, mark: usize };
+        \\const enabled = true;
+        \\const State = struct { cache: if (enabled) ?[]Entry else ?noreturn };
+        \\const Raw = struct { cache: []Entry };
+        \\fn lookup(s: *State) usize {
+        \\    if (s.cache) |cache| {
+        \\        if (cache.len == 0) return 2;
+        \\        return cache[1].mark;
+        \\    }
+        \\    return 1;
+        \\}
+        \\export fn start() usize {
+        \\    var entries = [_]Entry{ .{ .code = 7, .mark = 3 }, .{ .code = 9, .mark = 39 } };
+        \\    var full: Raw = .{ .cache = &entries };
+        \\    var empty: Raw = .{ .cache = entries[0..0] };
+        \\    var absent = Words{ .ptr = 0, .len = 6 };
+        \\    return lookup(@ptrCast(&full)) + lookup(@ptrCast(&empty)) + lookup(@ptrCast(&absent));
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+}
+
+test "memset resolves a record literal in the slice element's file" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Rule = union(enum) { skip, use: usize };
+        \\pub const Entry = struct {
+        \\    key: usize,
+        \\    rule: Rule,
+        \\    pub const reset: Entry = .{ .rule = undefined, .key =
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const State = struct { cache: ?[]api.Entry };
+        \\const Raw = struct { cache: []usize };
+        \\fn reset(s: *State) usize {
+        \\    if (s.cache) |cache| {
+        \\        @memset(cache, .reset);
+        \\        return cache[0].key + cache[1].key;
+        \\    }
+        \\    return 1;
+        \\}
+        \\export fn start() usize {
+        \\    var words = [_]usize{ 1, 2, 3, 4, 5, 7, 6 };
+        \\    var raw: Raw = .{ .cache = words[0..2] };
+        \\    return reset(@ptrCast(&raw)) + words[6];
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = head ++ " 18 }; };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = head ++ " 11 }; };";
+    try tests.checkFiles(&s, &files, "start", 28);
+}
+
+test "a forwarded slice uses its record stride for captures and indexed addresses" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const api =
+        \\pub const Mode = enum { special };
+        \\pub fn List(comptime T: type) type { return Make(T, null); }
+        \\fn Make(comptime T: type, comptime mode: ?Mode) type {
+        \\    return struct {
+        \\        items: Slice,
+        \\        const Slice = if (mode) |_| []const T else
+    ;
+    const mutable = api ++ " []T; }; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const Entry = struct { start: usize, len: usize, index: usize };
+        \\const State = struct { ranges: api.List(Entry) };
+        \\const Raw = struct { items: []Entry };
+        \\fn find(s: *State, addr: usize) error{Missing}!*Entry {
+        \\    for (s.ranges.items) |*r| {
+        \\        if (addr >= r.start and addr < r.start + r.len) return &s.ranges.items[r.index];
+        \\    }
+        \\    return error.Missing;
+        \\}
+        \\export fn start() usize {
+        \\    var entries = [_]Entry{
+        \\        .{ .start = 1, .len = 2, .index = 0 },
+        \\        .{ .start = 8, .len = 4, .index = 2 },
+        \\        .{ .start = 42, .len = 1, .index = 1 },
+        \\    };
+        \\    var raw: Raw = .{ .items = &entries };
+        \\    const hit = find(@ptrCast(&raw), 11) catch return 1;
+        \\    return hit.start;
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = mutable },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = api ++ " []const T; }; }";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[1].bytes = mutable;
+    try tests.checkFiles(&s, &files, "start", 42);
 }
 
 test "writes through a borrowed factory field follow same-size specialization edits" {
@@ -2895,6 +3705,57 @@ test "global record defaults construct captured enum and packed values across fi
     ;
     try tests.checkFiles(&s, &files, "start", 42);
     try testing.expectEqualSlices(u8, std.mem.asBytes(&[4]u32{ 0, 0x20001, 3, 42 }), s.committed.?.data.get("root.zig:state").?.bytes);
+
+    // The same declaration literal must also initialize fresh stack storage.
+    files[0].bytes =
+        \\const Pending = struct { event: @import("lib.zig").Event };
+        \\export fn start() u8 {
+        \\    var pending: Pending = .{ .event = .init };
+        \\    const words: [*]const u32 = @ptrCast(&pending);
+        \\    return if (words[0] == 0xa12b36f4 and words[1] == 0x87654321) 42 else 0;
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = prefix ++ ".busy" ++ middle ++ ".{ .a = 65536, .b = 0 }" ++ suffix;
+    try testing.expectError(error.OutOfRange, s.beginFiles(&files, "start"));
+}
+
+test "qualified static constructors share a cell across aliases and follow edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const lib = @import("lib.zig");
+        \\fn bump() u8 {
+        \\    const S = struct { var value: lib.Counter = .init(lib.seed); };
+        \\    const Alias = S;
+        \\    Alias.value.n += 1;
+        \\    return S.value.n;
+        \\}
+        \\export fn start() u8 { return bump() * 10 + bump(); }
+    ;
+    const counter =
+        \\pub const Counter = struct {
+        \\    n: u8,
+        \\    pub fn init(x: u8) Counter { return .{ .n = x }; }
+        \\};
+        \\pub const seed: u8 =
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = prefix },
+        .{ .path = "lib.zig", .bytes = counter ++ "3;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 45);
+    files[1].bytes = counter ++ "7;";
+    try tests.checkFiles(&s, &files, "start", 89);
+    files[0].bytes =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 { return read(4); }
+        \\fn read(x: u8) u8 {
+        \\    const S = struct { var value: lib.Counter = .init(x); };
+        \\    return S.value.n;
+        \\}
+    ;
+    try testing.expectError(error.UnsupportedExpression, s.beginFiles(&files, "start"));
 }
 
 test "global field constructors read scalar arguments in the caller" {
@@ -3417,6 +4278,82 @@ test "optional callback globals check nominal C parameters" {
     try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "Other" ++ suffix, "start"));
 }
 
+test "a recovered method receiver cannot publish sibling storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const View = struct { bytes: []u8 };
+        \\const Table = struct { n: u32 };
+        \\const Reader = struct {
+        \\    table: *const Table, context: ?*anyopaque, view: View,
+        \\    fn size(r: *Reader) u32 {
+    ;
+    const suffix =
+        \\    }
+        \\};
+        \\fn discard(view: *View) u32 {
+    ;
+    const parent = "const r: *Reader = @alignCast(@fieldParentPtr(\"view\", view));";
+    const tail =
+        \\    return r.size();
+        \\}
+        \\export fn start() u32 {
+        \\    var bytes = [_]u8{ 5, 9 };
+        \\    const table = Table{ .n = 37 };
+        \\    var reader = Reader{ .table = &table, .context = null, .view = .{ .bytes = &bytes } };
+        \\    return discard(&reader.view);
+        \\}
+    ;
+    const read = prefix ++ "return r.table.n + r.view.bytes[0];" ++ suffix;
+    try tests.checkSource(&s, read ++ parent ++ tail, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "save(&r.view.bytes[0]); return 0;" ++ suffix ++ parent ++ tail ++ "extern fn save(p: *u8) void;", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const Reader = struct {
+        \\    n: u32,
+        \\    fn size(r: *Reader) u32 { return r.n; }
+        \\};
+        \\fn read(r: *align(1) Reader) u32 { return r.size(); }
+        \\export fn start() u32 { var r = Reader{ .n = 42 }; return read(&r); }
+    , "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(read ++ "const r: *const Reader = @alignCast(@fieldParentPtr(\"view\", view));" ++ tail, "start"));
+    try tests.checkSource(&s, read ++ parent ++ tail, "start", 42);
+}
+
+test "a recovered writer can forward its sibling table only to a non-retaining body" {
+    const source =
+        \\const View = struct { bytes: []u8 };
+        \\const Writer = @This();
+        \\io: @import("types.zig").Handle, context: ?*anyopaque, view: View,
+        \\export fn start() u32 { const cb: *const fn (*View, *View) u32 = send; _ = cb; return 42; }
+        \\fn send(view: *View, reader: *View) u32 {
+        \\    const w: *Writer = @alignCast(@fieldParentPtr("view", view));
+        \\    return forward(w, reader);
+        \\}
+        \\fn forward(w: *Writer, reader: *View) u32 {
+    ;
+    const read = source ++ "_ = reader; return w.io.vtable.read(); }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = read },
+        .{ .path = "types.zig", .bytes =
+        \\pub const Table = struct { read: *const fn () u32 };
+        \\pub const Handle = struct { vtable: *const Table };
+        },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 42);
+    inline for (.{
+        "reader.bytes = w.view.bytes; return 0; }",
+        "_ = reader; save(&w.view.bytes[0]); return 0; } extern fn save(p: *u8) void;",
+    }) |body| {
+        files[0].bytes = source ++ body;
+        try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+        try testing.expectEqual(7, s.diagnostic.?.location.line);
+    }
+    files[0].bytes = read;
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "a handle borrows a local callback table" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -3485,6 +4422,92 @@ test "a handle borrows a local callback table" {
             \\}
         , "start"));
     }
+}
+
+test "frozen handles share an imported table and preserve undefined contexts" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const Alias = lib;
+        \\const Table = lib.Table;
+        \\const Handle = struct { ptr: *anyopaque, vt: *const Table };
+        \\const first: Handle = .{ .ptr = undefined, .vt = &lib.table };
+        \\const second: Handle = .{ .ptr = undefined, .vt = &Alias.table };
+        \\export fn start() u8 {
+        \\    const a = first;
+        \\    const b = second;
+        \\    if (a.vt != b.vt) return 0;
+        \\    return a.vt.read();
+        \\}
+    ;
+    const lib =
+        \\pub const Table = struct { read: *const fn () u8 };
+        \\fn left() u8 { return 13; }
+        \\fn right() u8 { return 37; }
+        \\pub const table: Table = .{ .read =
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = lib ++ "left };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 13);
+    files[1].bytes = lib ++ "right };";
+    try tests.checkFiles(&s, &files, "start", 37);
+}
+
+test "qualified static constructors forward a handle through a method and relocate its table" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 {
+        \\    const S = struct { var box: lib.Box = .init(lib.handle); };
+        \\    const Alias = S;
+        \\    const vt = S.box.handle.vt;
+        \\    return vt.read() + Alias.box.state.n;
+        \\}
+    ;
+    const lib =
+        \\const ops = @import("ops.zig");
+        \\const Table = ops.Table;
+        \\const Handle = struct { ptr: *anyopaque, vt: *const Table };
+        \\pub const handle: Handle = .{ .ptr = undefined, .vt = &ops.table };
+        \\pub const Box = struct {
+        \\    state: State,
+        \\    handle: Handle,
+        \\    pub fn init(h: Handle) Box { return State.initial.wrap(h); }
+        \\};
+        \\const State = struct {
+        \\    n: u8,
+        \\    fn wrap(self: State, h: Handle) Box { return .{ .state = self, .handle = h }; }
+        \\    const initial: State = .{ .n =
+    ;
+    const ops =
+        \\pub const Table = struct { read: *const fn () u8 };
+        \\fn left() u8 { return 13; }
+        \\fn right() u8 { return 37; }
+        \\pub const table: Table = .{ .read =
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = lib ++ "5 }; };" },
+        .{ .path = "ops.zig", .bytes = ops ++ "left };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 18);
+    const data = s.committed.?.data;
+    try testing.expectEqual(2, data.count());
+    const box = data.values()[0];
+    try testing.expectEqualSlices(u8, &@as([8]u8, @splat(0xaa)), box.bytes[0..8]);
+    try testing.expectEqual(1, box.pointers.len);
+    try testing.expectEqual(8, box.pointers[0].offset);
+    try testing.expectEqualStrings("ops.zig:table", box.pointers[0].target);
+    files[2].bytes = ops ++ "wrong }; fn wrong() u16 { return 2; }";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[2].bytes = ops ++ "right };";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = lib ++ "9 }; };";
+    try tests.checkFiles(&s, &files, "start", 46);
 }
 
 test "a comptime constructor preserves callback table targets across edits" {
@@ -3819,4 +4842,59 @@ test "signed global stores in a loop and a callee share storage" {
     defer testing.allocator.free(image);
     try testing.expectEqualSlices(u8, "\xf4\xff", s.committed.?.data.values()[0].bytes);
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "a qualified callback table keeps its declaration and follows target edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Space = struct {
+        \\    const Table = struct { get: *const fn () u8 };
+        \\    const Other = struct { get: *const fn () u8 };
+        \\};
+        \\const Handle = struct { table: *const Space.Table };
+        \\fn first() u8 { return 37; }
+        \\fn second() u8 { return 53; }
+        \\fn handle() Handle { return .{ .table = &table }; }
+        \\export fn start() u8 { return handle().table.get(); }
+        \\const table: Space.
+    ;
+    try tests.checkSource(&s, head ++ "Table = .{ .get = first };", "start", 37);
+    try tests.checkSource(&s, head ++ "Table = .{ .get = second };", "start", 53);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other = .{ .get = second };", "start"));
+    try tests.checkSource(&s, head ++ "Table = .{ .get = first };", "start", 37);
+}
+
+test "an undefined record array tracks imported element alignment and stride across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Self = @This();
+        \\const config = @import("config.zig");
+        \\const Thread = struct { _: void align(config.line) = {}, count: usize, next: ?*Thread };
+        \\threads: [3]Thread,
+        \\marker: u8,
+        \\var pool: Self = .{ .threads = undefined, .marker = 39 };
+        \\export fn start() u8 { pool.marker += 3; return pool.marker; }
+        },
+        .{ .path = "config.zig", .bytes = undefined },
+    };
+    inline for (.{ 32, 128, 64 }) |line| {
+        const Thread = struct {
+            const Self = @This();
+            _: void align(line) = {},
+            count: usize,
+            next: ?*Self,
+        };
+        const Pool = struct { threads: [3]Thread, marker: u8 };
+        files[1].bytes = std.fmt.comptimePrint("pub const line = {d};", .{line});
+        try tests.checkFiles(&s, &files, "start", 42);
+        const atom = s.committed.?.data.get("root.zig:pool").?;
+        try testing.expectEqual(@alignOf(Pool), atom.alignment);
+        try testing.expectEqual(@sizeOf(Pool), atom.bytes.len);
+        try testing.expectEqual(39, atom.bytes[@offsetOf(Pool, "marker")]);
+        const bytes: [@sizeOf([3]Thread)]u8 = @splat(0xaa);
+        try testing.expectEqualSlices(u8, &bytes, atom.bytes[@offsetOf(Pool, "threads")..][0..bytes.len]);
+    }
 }
