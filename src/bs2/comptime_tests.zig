@@ -11,6 +11,52 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "only a value block's continuing path supplies the comptime result" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var calls: u8 = 0;
+        \\fn stop() u8 { calls += 1; return 3; }
+        \\fn choose(ok: bool) u8 {
+        \\    const n: comptime_int = b: {
+        \\        if (ok) break :b 7;
+        \\        return stop();
+        \\    };
+        \\    comptime if (n != 7) unreachable;
+        \\    return n + 1;
+        \\}
+        \\export fn start() u8 {
+        \\    const pair = choose(false) * 10 + choose(true);
+        \\    return calls * 100 + pair;
+        \\}
+    , "start", 138);
+}
+
+test "selected record retains the literal slice for concatenation" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn last(bytes: []const u8) u8 { return bytes[2]; }
+        \\export fn start() u8 {
+        \\    const t = b: {
+        \\        const S = struct { str: []const u8 };
+        \\        const s = if (false) @compileError("inactive") else S{ .str = "ab" };
+        \\        break :b "!" ++ s.str;
+        \\    };
+        \\    return comptime last(t);
+        \\}
+    , "start", 'b');
+}
+
+test "comptime can discard a runtime subscript but cannot use its value" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "export fn start() u8 { const a: [2]u8 = .{ 4, 5 }; var i: usize = undefined; i = 3; comptime { ";
+    try tests.checkSource(&s, head ++ "_ = a[i]; } return 7; }", "start", 7);
+    try testing.expectError(error.RuntimeArgument, s.begin(head ++ "if (a[i] == 4) unreachable; } return 7; }", "start"));
+    try testing.expectError(error.IndexOutOfBounds, s.begin(head ++ "_ = a[2]; } return 7; }", "start"));
+}
+
 test "comptime array arguments retain distinct contents across calls" {
     var s = Session.init(gpa);
     defer s.deinit();

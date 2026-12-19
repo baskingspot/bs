@@ -4733,6 +4733,23 @@ fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, bod
     const outer = s.value_block;
     defer s.value_block = outer;
     s.value_block = inst;
+    // `if (c) break :label x; return y;` has the same two arms as
+    // `if (c) break :label x else return y`. Only the break reaches the use.
+    const p = &s.file.program;
+    if (statements.len == 2 and p.tree.nodeTag(statements[1]) == .@"return" and iteration.guardedExit(p.tree, statements[0])) {
+        var branch_ast = p.tree.ifSimple(statements[0]);
+        if (branch_ast.payload_token == null) for (body, 0..) |check, pos| {
+            if (p.tag(check) != .ensure_result_used) continue;
+            const block = p.data(check).un_node.operand.toIndex() orelse return error.UnsupportedBody;
+            const guard = try p.ifBlock(block);
+            if (p.tag(guard.action) != .@"break" or try p.breakTarget(guard.action) != inst) break;
+            branch_ast.ast.else_expr = statements[1].toOptional();
+            const edge = try s.conditionBranch(block, guard.condition, depth);
+            const cond: iteration.Branch = .{ .condition = guard.condition, .yes = guard.yes, .no = body[pos + 1 ..] };
+            if (!try s.statementBranches(block, branch_ast, cond, .{ .edge = edge }, result, depth)) return error.UnsupportedBody;
+            return s.locals.get(inst.toRef());
+        };
+    }
     if (!try s.lowerStatements(statements, body, result, depth + 1)) return error.UnsupportedBody;
     // A return exits the function. Only a break targeting this block binds a value.
     return s.locals.get(inst.toRef());
@@ -8820,6 +8837,21 @@ fn bindDiscard(s: *Sema, ref: Inst.Ref) !void {
     // Discarding an undefined record needs its type, never its storage.
     const p = &s.file.program;
     if (s.locals.get(s.recordSource(ref))) |local| if (local == .undef) return;
+    // A discarded read of a plain array needs no element when its index
+    // is a runtime local. Calls and computed indices still run normally.
+    if (s.outer) |outer| if (ref.toIndex()) |i| if (p.tag(i) == .elem_ptr_load) runtime: {
+        if (outer.file != s.file) break :runtime;
+        const bin = p.storeOperands(i);
+        const load = bin.rhs.toIndex() orelse break :runtime;
+        if (p.tag(load) != .load) break :runtime;
+        const index = outer.variables.get(p.data(load).un_node.operand) orelse break :runtime;
+        if (index.comptime_depth != null or !index.plainInteger()) break :runtime;
+        const base = outer.locals.get(referenceBase(p, bin.lhs)) orelse break :runtime;
+        if (base != .sequence or !base.sequence.array or base.sequence.elem != .scalar) break :runtime;
+        if (!index.ty.integer.canCoerceTo(usize_type)) return error.TypeMismatch;
+        if (try base.sequence.fixedLen(outer) == 0 and base.sequence.sentinel == null) return error.IndexOutOfBounds;
+        return;
+    };
     if (ref.toIndex()) |i| if (p.tag(i) == .as_node and s.caller.decl.kind == .@"comptime") {
         const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
         if (cast.operand == .undef) if (s.caller.context(s.symbols)) |c| {
@@ -22693,19 +22725,34 @@ fn recordInit(s: *Sema, elem: Program.Element, fields: []const aggregate.InitFie
     var record: RecordValue = .{ .ptr = ptr, .ty = elem.record, .borrows_local = borrows_local };
     var word_count = elem.record.fields.len;
     for (elem.record.fields) |field| {
-        // A null slice has two constant words and no address to relocate.
-        if (!field.fixed and field.ty == .slice and field.ty.slice.optional) {
+        if (field.fixed) return .{ .record = record };
+        if (field.ty == .slice) {
+            const slice = field.ty.slice;
+            if (!slice.optional and (slice.writable or !slice.elem.same(.byte))) return .{ .record = record };
             word_count += 1;
             continue;
         }
-        if (field.ty != .scalar or field.fixed or field.ty.scalar.zeroBit()) return .{ .record = record };
+        if (field.ty != .scalar or field.ty.scalar.zeroBit()) return .{ .record = record };
     }
     // Reuse the checked, coerced stores rather than evaluating any input twice.
     const values = s.values.items;
     var words: std.ArrayList(Comptime.RecordOutput.Word) = .empty;
-    for (values[ptr + 1 ..]) |v| {
+    for (values[ptr + 1 ..], ptr + 1..) |v, pos| {
         if (v.kind != .store or v.kind.store.ptr != ptr) continue;
         const input = values[v.kind.store.value];
+        // storePair emits the length immediately after the slice address.
+        if (input.kind == .data) {
+            const dep = s.bindings.items[input.kind.data].dependency;
+            if (dep.target != null or dep.kind != .string or dep.kind.string != .literal) return .{ .record = record };
+            for (elem.record.fields) |field| {
+                if (field.offset == v.kind.store.offset and field.ty == .slice and !field.ty.slice.optional) break;
+            } else return .{ .record = record };
+            const len = values[values[pos + 1].kind.store.value].kind;
+            const bytes = dep.kind.string.literal;
+            if (len != .constant or len.constant != bytes.len) return .{ .record = record };
+            try words.append(s.arena, .{ .offset = v.kind.store.offset, .width = .qword, .bits = 0, .bytes = bytes });
+            continue;
+        }
         if (input.kind != .constant) return .{ .record = record };
         try words.append(s.arena, .{ .offset = v.kind.store.offset, .width = v.width, .bits = input.kind.constant, .bytes = null });
     }
@@ -40379,7 +40426,8 @@ fn sequenceWithLength(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, dep
     };
     if (arg.toIndex()) |i| if (p.tag(i) == .block and passing.isSlice() and !s.locals.contains(arg) and s.returnGuard(arg) == null) {
         if (depth >= 64) return error.ExpressionTooDeep;
-        const value = try s.conditionalValue(i, depth, null, target);
+        // A surrounding frame may already have executed the block.
+        const value = try s.findLocal(arg) orelse try s.conditionalValue(i, depth, null, target);
         if (value != .sequence or value.sequence.array) return error.TypeMismatch;
         return s.coerceSequence(arg, value.sequence, target);
     };
@@ -42172,7 +42220,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
         else => error.UnsupportedBody,
     };
     if (record.writer == null) if (record.frozen) |output| switch (f.ty) {
-        .slice => return s.comptimeBytes(output.wordAt(f.offset).bytes.?),
+        .slice => if (output.wordAt(f.offset).bytes) |bytes| return s.comptimeBytes(bytes),
         .scalar, .tag => {
             const word = output.wordAt(f.offset);
             const ref = try s.add(.{ .width = word.width, .kind = .{ .constant = word.bits } });
