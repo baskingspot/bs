@@ -5535,6 +5535,23 @@ test "zero-sized casts distinguish identity from an unknown destination count" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "u0" ++ tail, "main"));
 }
 
+test "a void view keeps the original address through a return and singleton coercion" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn erase(x: *usize) *void { return @ptrCast(x); }
+        \\export fn main() usize {
+        \\    var x: usize = 37;
+        \\    const p = erase(&x);
+        \\    p.* = {};
+        \\    const a: *[1]void = p;
+        \\    const b: []void = a;
+        \\    if (@intFromPtr(b.ptr) != @intFromPtr(&x) or b.len != 1) return 0;
+        \\    return x;
+        \\}
+    , "main", 37);
+}
+
 test "a single pointer contributes one element even when it contributes no bytes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

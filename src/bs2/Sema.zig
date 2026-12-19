@@ -1255,7 +1255,6 @@ const Local = union(enum) {
         } };
         if (ty.elem == .slice) return .{ .descriptor = .{ .ptr = ptr, .child = ty.elem.slice, .writable = ty.passing == .writable, .table = .parameters } };
         if (ty.elem.scalar == .optional) return .{ .optional_slot = .{ .ptr = ptr, .ty = ty.elem.scalar.optional, .writable = ty.passing.writableSingle(), .alignment = ty.alignment } };
-        if (ty.elem == .scalar and ty.elem.scalar == .void_value) return .{ .field_address = .{ .elem = ty.elem, .ptr = ptr, .writable = ty.passing.writableSingle(), .local = true } };
         if (ty.elem.scalar != .integer) return .{ .scalar_ptr = .{ .ptr = ptr, .ty = ty.elem.scalar, .writable = ty.passing.writableSingle(), .alignment = ty.alignment } };
         return .{ .pointer = .{ .ty = ty.elem.scalar.integer, .ptr = ptr, .writable = ty.passing.writableSingle(), .is_volatile = ty.passing.isVolatile(), .allow_zero = ty.passing.allowZero(), .field_alignment = ty.alignment, .local_storage = true } };
     }
@@ -8956,6 +8955,22 @@ fn undefinedValue(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
     if (source == null and (target.is(.comptime_int_type) or target == .layout_int or target == .pointer or target == .single_pointer)) return .{ .undef = target };
     if (source) |from| {
         if (from != .undef) return error.TypeMismatch;
+        // *T to *[1]T changes the type without reading the address.
+        if (from.undef == .single_pointer and !from.undef.single_pointer.optional) {
+            const query: LayoutQuery = .{ .sema = s, .file = s.file };
+            const dest = try query.singlePointer(cast.dest_type, depth) orelse return error.TypeMismatch;
+            const ty = try query.singlePointerType(dest, depth);
+            if (ty != .array_pointer) return error.TypeMismatch;
+            const one = from.undef.single_pointer;
+            const a = ty.array_pointer;
+            if (one.is_volatile or one.child != .scalar or !one.child.scalar.zeroBit()) return error.TypeMismatch;
+            if (a.ty.len != 1 or a.sentinel != null or !std.meta.eql(a.ty.elem, one.child.scalar)) return error.TypeMismatch;
+            if ((!one.writable and a.mode == .writable) or (one.allow_zero and !a.allow_zero)) return error.TypeMismatch;
+            try checkAlignment(.{ .scalar = a.ty.elem }, one.alignment, a.alignment);
+            return .{ .undef = ty };
+        }
+        // The slice length comes from the array type, not the undefined address.
+        if (from.undef == .array_pointer and from.undef.array_pointer.ty.len == 0) return null;
         try checkUndefinedCast(try from.undef.scalar(), try target.scalar());
     } else _ = target.scalar() catch return null;
     return .{ .undef = target };
@@ -14468,7 +14483,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 if (PackedPointer.constant(base)) |ptr| return .{ .packed_ptr = ptr };
                 if (base == .union_value) return (base.union_value.address orelse return error.TypeMismatch).parent();
                 if (base == .union_slot) return base.union_slot.parent();
-                if (p.tag(i) == .decl_ref and base == .record) return base;
+                if (p.tag(i) == .decl_ref and (base == .record or base == .scalar_ptr)) return base;
                 if (base == .sequence and base.sequence.array) return arrayAddress(base.sequence);
                 if (base == .literal_view and !base.literal_view.pointer) return base.literal_view.address();
                 if (literalNumber(base)) |n| {
@@ -15042,7 +15057,6 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                         return .{ .literal_view = .{ .values = view.values, .dims = dims, .pointer = true } };
                     }
                     if (source == .pointer_word) return source.pointer_word.view(p, one, true);
-                    if (one.child == .void_type) return ptr.voidView(s, one, source);
                     if (try ptr.record(types, one, source)) |view| return view;
                     return ptr.single(s, ref, source, try types.singlePointerType(one, depth));
                 }
@@ -17670,6 +17684,16 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             if (found == .file) {
                 if (try s.declaredFunctions(found.file)) |functions| break :blk functions;
                 if (try s.declaredSequence(found.file, depth)) |seq| break :blk seq;
+                const decl = p.decls.values()[found.file];
+                if (p.tag(inst) == .decl_ref and decl.kind == .@"const" and decl.type_body == null and decl.linkage == .normal) {
+                    if (decl.value_body) |body| if (body.len == 1 and try p.result(body) == .void_value) {
+                        try p.checkDecl(decl);
+                        try s.reads.append(s.arena, .declSource(p, found.file));
+                        // As in Zig Debug, a standalone void constant has no backing bytes.
+                        const ptr = try s.add(undefinedWord(.{ .integer = usize_type }));
+                        return .{ .scalar_ptr = .{ .ty = .void_value, .ptr = ptr, .writable = false, .local_storage = false } };
+                    };
+                }
             }
             const binding = try s.bindData(.decl(name), s.next_order) orelse sibling: {
                 if (found != .sibling or p.tag(inst) != .decl_ref) return null;
@@ -19287,7 +19311,7 @@ fn singleArgument(s: *Sema, ref: Inst.Ref, depth: u32, dest: Program.Result.Sing
 
 fn coerceSingle(s: *Sema, ref: Inst.Ref, depth: u32, dest: Program.Result.Single) !Local {
     if (dest.child.scalar == .integer) return .{ .pointer = try s.singleArgument(ref, depth, dest) };
-    if (dest.child.scalar != .float and dest.child.scalar != .boolean) return error.UnsupportedSignature;
+    if (dest.child.scalar != .float and dest.child.scalar != .boolean and dest.child.scalar != .void_value) return error.UnsupportedSignature;
     return .{ .scalar_ptr = try ScalarPointer.coerce(try s.infer(ref, depth + 1, null), dest) };
 }
 
@@ -19540,22 +19564,27 @@ const PointerCast = struct {
         return .{ .cast_record = view };
     }
 
-    fn voidView(cast: PointerCast, s: *Sema, one: LayoutQuery.Single, source: Local) !Local {
+    fn voidView(cast: PointerCast, s: *Sema, one: @FieldType(Program.TypeValue, "single_pointer"), source: Local) !Local {
         if (one.is_volatile or one.allow_zero or one.alignment != null) return error.UnsupportedExpression;
-        const addr, const mutable = switch (source) {
-            .field_address => |a| if (a.elem == .scalar and a.elem.scalar.zeroBit()) .{ a.ptr, a.writable } else return error.UnsupportedExpression,
+        const addr, const mutable, const local = switch (source) {
+            .pointer, .scalar_ptr, .field_address => blk: {
+                const a = try FieldAddress.fromLocal(source);
+                if (a.is_volatile and !cast.flags.volatile_cast) return error.TypeMismatch;
+                if (a.allow_zero) try s.rejectAddress(.eq, a.ptr);
+                break :blk .{ a.ptr, a.writable, a.local };
+            },
             .sequence => |a| blk: {
                 if (!a.array_ptr) return error.TypeMismatch;
                 const info = try a.arrayInfo(s);
                 const array: Program.ArrayType = .{ .ty = info.ty, .sentinel = info.sentinel };
                 if (!array.zeroBit()) return error.UnsupportedExpression;
-                break :blk .{ a.ptr, a.writer != .none };
+                break :blk .{ a.ptr, a.writer != .none, a.local_storage };
             },
-            .record => |r| if (r.ty.layout.size == 0 and r.borrow != .none) .{ r.ptr, r.borrow == .writable } else return error.UnsupportedExpression,
+            .record => |r| if (r.ty.layout.size == 0 and r.borrow != .none) .{ r.ptr, r.borrow == .writable, r.local_projection } else return error.UnsupportedExpression,
             else => return error.UnsupportedExpression,
         };
         if (one.writable and !mutable and !cast.flags.const_cast) return error.TypeMismatch;
-        return .{ .field_address = .{ .elem = .{ .scalar = .void_value }, .ptr = addr, .writable = one.writable, .local = true } };
+        return .{ .scalar_ptr = .{ .ty = .void_value, .ptr = addr, .writable = one.writable, .local_storage = local } };
     }
 
     fn single(cast: PointerCast, s: *Sema, owner: Inst.Ref, source: Local, target: Program.TypeValue) !Local {
@@ -19599,6 +19628,7 @@ const PointerCast = struct {
             .array_pointer => |a| if (a.sentinel == null) .{ a.ty.elem, a.mode == .writable, a.alignment } else return error.UnsupportedExpression,
             else => return error.UnsupportedExpression,
         };
+        if (target == .single_pointer and child == .void_value) return cast.voidView(s, target.single_pointer, source);
         if (target == .single_pointer and source == .incomplete_pointer) {
             const src = source.incomplete_pointer;
             if (src.optional or src.base != null or (writable and !src.writable and !cast.flags.const_cast)) return error.TypeMismatch;
@@ -19710,7 +19740,7 @@ const PointerCast = struct {
         ptr.ty = child.integer;
         ptr.writable = writable;
         if (target == .single_pointer) return .{ .pointer = ptr };
-        return .{ .sequence = try s.oneElement(owner, ptr, null) };
+        return .{ .sequence = try s.oneElement(owner, .{ .pointer = ptr }, null) };
     }
 
     // Parameters and record fields use different representations of ?*anyopaque.
@@ -24609,7 +24639,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         .descriptor => |desc| try s.loadDescriptor(desc, lhs),
         .pointer_word => |word| if (s.file.program.tag(lhs.toIndex().?) == .optional_payload_safe_ptr) word.load() else storage,
         .slice_address => |addr| try addr.load(s),
-        .pointer => |ptr| if (op == .slice_end) Local{ .sequence = try s.oneElement(lhs, ptr, null) } else storage,
+        .pointer => if (op == .slice_end) Local{ .sequence = try s.oneElement(lhs, storage, null) } else storage,
         else => storage,
     };
     if (base == .union_array and (op == .elem_ptr_load or op == .elem_ptr_node)) {
@@ -32362,6 +32392,8 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
     if (result == .error_void or result == .plain_void) {
         if (try s.findLocal(ref)) |local| {
             if (local != .void_value) return error.TypeMismatch;
+        } else if (ref.toIndex() != null and p.tag(ref.toIndex().?) == .deref) {
+            if (try s.infer(ref, depth + 1, null) != .void_value) return error.TypeMismatch;
         } else if (ref != .void_value) {
             const call = ref.toIndex() orelse return error.TypeMismatch;
             const value = if (p.tag(call) == .block_comptime)
@@ -33288,19 +33320,17 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         if (!same) return .{ .known = op == .neq };
         return s.compare(op, a.base, b.base, usize_type);
     }
-    if ((op == .eq or op == .neq) and left == .field_address and right == .field_address) {
-        if (!left.field_address.matches(right.field_address.elem)) return error.TypeMismatch;
-        return s.compare(op, left.field_address.ptr, right.field_address.ptr, usize_type);
+    if ((op == .eq or op == .neq) and (left == .field_address or left == .scalar_ptr) and (right == .field_address or right == .scalar_ptr)) {
+        const a = try FieldAddress.fromLocal(left);
+        const b = try FieldAddress.fromLocal(right);
+        if (!a.matches(b.elem)) return error.TypeMismatch;
+        return s.compare(op, a.ptr, b.ptr, usize_type);
     }
     if ((op == .eq or op == .neq) and left == .incomplete_pointer and right == .incomplete_pointer) {
         const a = left.incomplete_pointer;
         const b = right.incomplete_pointer;
         if (a.identity != b.identity) return error.TypeMismatch;
         return s.compare(op, a.ptr, b.ptr, usize_type);
-    }
-    if ((op == .eq or op == .neq) and left == .scalar_ptr and right == .scalar_ptr) {
-        if (!std.meta.eql(left.scalar_ptr.ty, right.scalar_ptr.ty)) return error.TypeMismatch;
-        return s.compare(op, left.scalar_ptr.ptr, right.scalar_ptr.ptr, usize_type);
     }
     if ((op == .eq or op == .neq) and left == .pointer and right == .pointer) {
         if (left.pointer.ty != right.pointer.ty) return error.TypeMismatch;
@@ -40039,6 +40069,18 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
     // A named address already holds the pointer, even when AstGen reuses the initializer.
     if (s.locals.get(arg)) |local| {
         if (address and local == .sequence and local.sequence.array_ptr) return local;
+        if (local == .undef and local.undef == .array_pointer and target.passing.isSlice()) {
+            const a = local.undef.array_pointer;
+            if (a.ty.len != 0 or a.sentinel != null) return error.Uninitialized;
+            return arrayAddress(.{
+                .elem = .{ .scalar = a.ty.elem },
+                .array = true,
+                .ptr = try s.add(undefinedWord(.{ .integer = usize_type })),
+                .len = try s.coerce(.{ .literal = 0 }, usize_type),
+                .alignment = a.alignment,
+                .allow_zero = a.allow_zero,
+            });
+        }
     }
     // A declaration can name a scalar as well as an array. Infer its address
     // so the singleton view inherits the global's alignment and mutability.
@@ -40057,6 +40099,7 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
         if (value == .tuple_pointer) return .{ .sequence = value.tuple_pointer };
         if (value == .empty_tuple_ptr) return arrayAddress((try s.immutableArray(.literal(target.elem, &.{}, target.sentinel()), depth)).sequence);
     }
+    if (target.passing.isArray() and (value == .field_address or value == .scalar_ptr)) return value;
     if ((value == .pointer or value == .slice_ptr or value == .optional_slice or value == .optional_single) and !address) return value;
     if (value == .array_snapshot and address and s.evaluation.depth != 0 and !value.array_snapshot.slice) {
         const cell = value.array_snapshot.cell;
@@ -40081,17 +40124,18 @@ fn arrayPointerSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, dep
     const single = if (elem == .scalar and elem.scalar == .integer) try s.scalarBorrow(arg, depth) else null;
     const value: Local = if (single) |ptr| .{ .pointer = ptr } else try s.borrowSource(arg, target, depth);
     if (value == .sequence) return value.sequence;
-    if (value != .pointer) return error.TypeMismatch;
-    return s.oneElement(arg, value.pointer, target.sentinel());
+    if (value != .pointer and value != .field_address and value != .scalar_ptr) return error.TypeMismatch;
+    return s.oneElement(arg, value, target.sentinel());
 }
 
-fn oneElement(s: *Sema, arg: Inst.Ref, ptr: Pointer, sentinel: ?u64) !Sequence {
+fn oneElement(s: *Sema, arg: Inst.Ref, value: Local, sentinel: ?u64) !Sequence {
+    const ptr = try FieldAddress.fromLocal(value);
     if (ptr.is_volatile) return error.TypeMismatch;
     // Only a pointer-to-array destination permits *T to denote one element.
     // Zig checks the length and element type here. A sentinel on the
     // destination describes the same memory, never a new allocation.
     return .{
-        .elem = ptr.element(),
+        .elem = ptr.elem,
         .array = false,
         .array_ptr = true,
         .ptr = ptr.ptr,
@@ -40099,8 +40143,8 @@ fn oneElement(s: *Sema, arg: Inst.Ref, ptr: Pointer, sentinel: ?u64) !Sequence {
         .sentinel = sentinel,
         .writer = if (ptr.writable) arg else .none,
         .allow_zero = ptr.allow_zero,
-        .alignment = ptr.field_alignment,
-        .local_storage = ptr.local_storage,
+        .alignment = ptr.alignment,
+        .local_storage = ptr.local,
     };
 }
 

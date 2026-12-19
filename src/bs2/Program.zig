@@ -6884,7 +6884,7 @@ fn errorSingle(p: *const Program, ptr: pointer.Type, set: ?ErrorSet, resolver: a
 }
 
 pub fn singleChild(ref: Inst.Ref, passing: pointer.Passing) !Scalar {
-    if (passing == .read_only or passing == .writable) return Scalar.fromElementRef(ref);
+    if (passing == .read_only or passing == .writable) return if (ref == .void_type) .void_value else Scalar.fromElementRef(ref);
     return .{ .integer = try intType(ref) };
 }
 
