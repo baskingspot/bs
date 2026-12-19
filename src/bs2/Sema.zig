@@ -68983,6 +68983,7 @@ fn breakPair(tree: Ast, stmts: []const Ast.Node.Index) bool {
 
 const ValueArm = struct {
     ref: Inst.Ref,
+    success: ?*const ValueBranch = null,
     body: []const Inst.Index = &.{},
     label: ?*const Label = null,
     unwrap: ?struct { binding: Inst.Ref, payload: Inst.Ref } = null,
@@ -69006,6 +69007,7 @@ const ValueArm = struct {
     // Run calls and bind initializers in order, only on the selected edge.
     fn bind(arm: ValueArm, s: *Sema) !void {
         const p = &s.file.program;
+        if (arm.success) |branch_info| try branch_info.bindSuccess(s);
         if (arm.unwrap) |u| try s.bindConst(u.binding, try s.infer(u.payload, 0, null));
         for (arm.body) |inst| switch (p.tag(inst)) {
             .dbg_var_val => try s.bindLocal(p.data(inst).str_op.operand),
@@ -69354,17 +69356,17 @@ fn conditionalArms(s: *Sema, i: Inst.Index, result: ?Program.Result, cond: itera
             }
             return try s.conditionalOperand(selected, depth + 1, arg_type, slice);
         },
-        .join => try value_branch.bindSuccess(s),
+        .join => {},
     }
     const yes = try p.result(cond.yes);
     const no = try value_branch.fallback(p, cond.no);
-    // A catch payload is already defined in the success block. Only
-    // independent arms can be reordered to learn a float or optional peer first.
-    const reverse = arg_type == null and value_branch.payload == null and no.toIndex() != null and s.numericArm(yes, depth) == .integer and s.numericArm(no, depth) == .unknown;
+    // Peer resolution can invert the branch. Load an indirect payload only
+    // once its success arm is selected, never on the failure edge.
+    const reverse = value_branch.payload == null and arg_type == null and no.toIndex() != null and s.numericArm(yes, depth) == .integer and s.numericArm(no, depth) == .unknown;
     const joined = if (reverse) blk: {
         s.invertBranch(edge.runtime);
         break :blk try s.joinValues(i, edge.runtime, no, yes, depth, arg_type, slice);
-    } else try s.joinValues(i, edge.runtime, yes, no, depth, arg_type, slice);
+    } else try s.joinArms(i, edge.runtime, .{ .ref = yes, .success = &value_branch }, .{ .ref = no }, depth, arg_type, slice);
     return joined;
 }
 
@@ -69660,13 +69662,18 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         }
         // Error codes are local to their source set. Preserve the first
         // arm's numbering without extending the field's own error set.
-        const codes = try s.arena.create(ErrorNames);
-        codes.* = .{ .open = left.names.open, .names = try left.names.names.clone(s.arena) };
-        const code = try s.errorPeerCode(other, codes);
+        var codes = left.names;
+        const code = if (other == .null_value) try s.coerce(.{ .literal = 0 }, byte) else blk: {
+            const joined = try s.arena.create(ErrorNames);
+            joined.* = .{ .open = left.names.open, .names = try left.names.names.clone(s.arena) };
+            codes = joined;
+            break :blk try s.errorPeerCode(other, joined);
+        };
         const no = try s.endArm(code);
         var plan = try assignment_join.plan(incoming, incoming, right);
         try s.mergeDefinitions(split, yes, no, &plan, &.{.{ left.ref, code }});
-        return .{ .captured_error = .{ .names = codes, .ref = try s.merge(split, yes, no, .byte) } };
+        const merged: CapturedError = .{ .names = codes, .ref = try s.merge(split, yes, no, .byte) };
+        return if (other == .null_value) .{ .optional_error = merged } else .{ .captured_error = merged };
     }
     if (optionalVector(arm_value) != null) {
         const j = try AggregateJoin.resolve(s, &.{ (try s.aggregatePeer(arm_value)).?, try s.boundPeer(s.armOperand(else_ref)) });

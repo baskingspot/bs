@@ -25,6 +25,25 @@ test "an inferred const keeps the status and indirect usize payload of a fallibl
     , "start", 42);
 }
 
+test "joining a captured error with null remaps only the error into a wider field set" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Report = struct { failure: ?error{Alpha,Missing,Other} };
+        \\fn count(ok: bool) error{Missing,Other}!usize {
+        \\    if (!ok) return error.Missing;
+        \\    return 9;
+        \\}
+        \\fn read(ok: bool) u8 {
+        \\    const result = count(ok);
+        \\    const report: Report = .{ .failure = if (result) |_| null else |err| err };
+        \\    if (report.failure) |err| return if (err == error.Missing) 37 else 1;
+        \\    return 5;
+        \\}
+        \\export fn start() u8 { return read(false) + read(true); }
+    , "start", 42);
+}
+
 test "tuple expansion forwards anyerror identity to an inferred parameter" {
     var s = Session.init(gpa);
     defer s.deinit();
