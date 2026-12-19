@@ -6907,6 +6907,50 @@ test "fallible optional slice edits preserve escape and forwarding checks" {
     try tests.checkSource(&s, empty, "main", 0);
 }
 
+test "fallible pointer table edits preserve optional entries, constness and sentinels" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const caller =
+        \\export fn start() u8 {
+        \\    var rows = [_]?[*:0]const u8{ "*", null };
+        \\    const view = table(&rows) catch return 37;
+        \\    if (view.len != 2 or view[1] != null) return 2;
+        \\    return view[0].?[0];
+        \\}
+    ;
+    const signature = "fn table(rows: []?[*:0]const u8) error{Full}!";
+    const table = signature ++ "[]?[*:0]const u8 { return rows; }";
+    try tests.checkSource(&s, table ++ caller, "start", 42);
+    try tests.checkSource(&s, signature ++ "[]?[*:0]const u8 { _ = rows; return error.Full; }" ++ caller, "start", 37);
+    const erased = signature ++ "[]const ?[*]const u8 { return rows; }";
+    try tests.checkSource(&s, erased ++ caller, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(signature ++ "[]?[*]const u8 { return rows; }" ++ caller, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(signature ++ "[]?[*:0]u8 { return rows; }" ++ caller, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(signature ++ "[:null]?[*:0]const u8 { return rows; }" ++ caller, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("fn table(rows: []const ?[*:0]const u8) ![]?[*:0]const u8 { return rows; }" ++ caller, "start"));
+    try tests.checkSource(&s, table ++ caller, "start", 42);
+    const needs_zero =
+        \\export fn start() u8 {
+        \\    var rows = [_]?[*:0]const u8{"*"};
+        \\    const view = table(&rows) catch return 1;
+        \\    const item: ?[*:0]const u8 = view[0];
+        \\    return item.?[0];
+        \\}
+    ;
+    try tests.checkSource(&s, table ++ needs_zero, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(erased ++ needs_zero, "start"));
+
+    try tests.checkSource(&s,
+        \\fn table(rows: [:null]const ?[*:0]const u8) ![:null]const ?[*:0]const u8 { return rows; }
+        \\export fn start() u8 {
+        \\    var rows = [_:null]?[*:0]const u8{"*"};
+        \\    const view = table(&rows) catch return 1;
+        \\    if (view[view.len] != null) return 2;
+        \\    return view[0].?[0];
+        \\}
+    , "start", 42);
+}
+
 test "fallible slice replay checks both the payload and the declared errors" {
     var s = Session.init(gpa);
     defer s.deinit();

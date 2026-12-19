@@ -8087,6 +8087,19 @@ fn optionalComptimeInt(p: *const Program, ref: Inst.Ref) bool {
     return p.tag(i) == .optional_type and p.data(i).un_node.operand == .comptime_int_type;
 }
 
+fn tableElement(p: *const Program, ptr: pointer.Type) !?Element {
+    if (!ptr.passing.isSlice() or ptr.passing.allowZero()) return null;
+    const i = ptr.elem.toIndex() orelse return null;
+    if (p.tag(i) == .optional_type) {
+        const elem = try p.optionalElement(ptr.elem) orelse return null;
+        return if (elem == .address) elem else null;
+    }
+    if (ptr.passing.terminated()) return null;
+    const child = try pointer.decode(&p.zir, ptr.elem) orelse return null;
+    if (child.passing != .writable and child.passing != .read_only) return null;
+    return .{ .address = try .decode(child) };
+}
+
 pub fn optionalElement(p: *const Program, ref: Inst.Ref) !?Element {
     if (ref.toIndex()) |i| if (p.tag(i) == .optional_type) {
         if (try pointer.decode(&p.zir, p.data(i).un_node.operand)) |ptr| {
@@ -8945,6 +8958,8 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                 break :blk try p.errorSingle(ptr, set, resolver, null);
             }
             if (!ptr.passing.isSlice() and !ptr.passing.isMany()) return error.UnsupportedSignature;
+            if (try p.tableElement(ptr)) |elem|
+                break :blk .{ .error_slice = .{ .payload = .{ .elem = elem, .passing = ptr.passing }, .errors = set } };
             const slice: Result.Slice = if (ptr.elem.toIndex()) |elem| slice: {
                 if (generic.captureSlot(p.zir, elem) != null)
                     break :slice try (context orelse return error.UnsupportedSignature).factory.capturedSlice(p, elem, ty.payload);
@@ -9567,7 +9582,12 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
                 if (inner.passing == .read_only or inner.passing == .writable) nested = .{ .address = try .decode(inner) };
                 if (inner.passing.isSlice()) nested = try Element.sliceType(inner);
             };
-            if (passing.terminated() and decl.linkage == .normal) nested = try p.optionalElement(ref);
+            if (decl.linkage == .normal) {
+                if (try p.tableElement(ptr)) |elem| {
+                    try error_flow.optionalChild(p.zir, param_body[0 .. param_body.len - 1], try p.result(param_body));
+                    nested = elem;
+                } else if (passing.terminated()) nested = try p.optionalElement(ref);
+            }
             if (context) |c| if (passing.isSlice() and param_body.len == 3 and ref == param_body[0].toRef()) if (generic.captureSlot(p.zir, param_body[0])) |slot| {
                 if (@TypeOf(resolver) != @TypeOf(null) and passing == .slice) {
                     const arg = try c.factory.capture(p, slot);
@@ -9586,13 +9606,11 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             _ = try sig.place(&layout, index);
             continue;
         };
-        if ((passing == .many or passing == .mutable_many or passing == .slice or passing == .mutable_slice) and !external) {
+        if (nested == null and (passing == .many or passing == .mutable_many or passing == .slice or passing == .mutable_slice) and !external) {
             if (try pointer.decode(&p.zir, ref)) |child| {
                 if (child.passing.isSlice()) {
                     nested = try Element.sliceElement(p, child);
                     if (nested.?.slice.child == .nested and passing != .slice) return error.UnsupportedSignature;
-                } else if (passing.isSlice() and (child.passing == .writable or child.passing == .read_only)) {
-                    nested = .{ .address = try .decode(child) };
                 } else {
                     if (passing == .mutable_slice or passing == .mutable_many or child.passing != .many_z or child.elem != .u8_type) return error.UnsupportedSignature;
                     passing = if (passing == .many) .many_string else .slice_string;

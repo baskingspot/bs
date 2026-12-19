@@ -426,14 +426,11 @@ fn checkedResult(zir: Zir, body: []const Inst.Index, ref: Inst.Ref, set: Inst.Re
             else => return error.UnsupportedSignature,
         },
         .array_type => return .{ .error_set = set, .payload = ref, .array_body = body, .optional = false },
-        .ptr_type => if (body.len != 1) {
+        .ptr_type => {
             // Program validates the entire dimension expression with generic.fixedArray.
-            if (zir.instructions.items(.tag)[@backingInt(body[body.len - 2])] == .array_type)
+            if (body.len >= 2 and zir.instructions.items(.tag)[@backingInt(body[body.len - 2])] == .array_type)
                 return .{ .error_set = set, .payload = ref, .array_body = body, .optional = false };
-            const child = zir.instructions.get(@backingInt(body[0]));
-            if (body.len == 2 and child.tag == .extended and child.data.extended.opcode == .closure_get) {
-                if (zir.extraData(Inst.PtrType, ty.data.ptr_type.payload_index).data.elem_type != body[0].toRef()) return error.UnsupportedSignature;
-            } else try optionalChild(zir, body, ref);
+            try optionalChild(zir, body, ref);
         },
         .field_ptr_load => _ = try names.setPrefix(&zir, body, ref),
         .optional_type => {
@@ -458,12 +455,23 @@ fn checkedResult(zir: Zir, body: []const Inst.Index, ref: Inst.Ref, set: Inst.Re
 pub fn optionalChild(zir: Zir, body: []const Inst.Index, child: Inst.Ref) error{UnsupportedSignature}!void {
     var prefix = body;
     var ref = child;
-    if (child.toIndex()) |i| if (zir.instructions.items(.tag)[@backingInt(i)] == .ptr_type) {
-        if (body.len == 0 or body[body.len - 1] != i) return error.UnsupportedSignature;
+    // A slice may contain another pointer, optionally wrapped in `?`.
+    for (0..2) |depth| {
+        const i = ref.toIndex() orelse break;
+        if (zir.instructions.items(.tag)[@backingInt(i)] != .ptr_type) break;
+        if (prefix.len == 0 or prefix[prefix.len - 1] != i) return error.UnsupportedSignature;
         const ptr = zir.instructions.items(.data)[@backingInt(i)].ptr_type;
         const extra = zir.extraData(Inst.PtrType, ptr.payload_index);
         ref = extra.data.elem_type;
-        prefix = body[0 .. body.len - 1];
+        prefix = prefix[0 .. prefix.len - 1];
+        if (ptr.flags.has_sentinel) {
+            if (ptr.flags.has_align) return error.UnsupportedSignature;
+            // pointer.decode checks the cast's destination and value.
+            if (zir.refSlice(extra.end, 1)[0].toIndex()) |cast| {
+                if (prefix.len == 0 or prefix[prefix.len - 1] != cast or zir.instructions.items(.tag)[@backingInt(cast)] != .as_node) return error.UnsupportedSignature;
+                prefix = prefix[0 .. prefix.len - 1];
+            }
+        }
         if (ptr.flags.has_align) if (zir.refSlice(extra.end, 1)[0].toIndex()) |alignment| {
             if (prefix.len == 0 or prefix[0] != alignment) return error.UnsupportedSignature;
             switch (zir.instructions.items(.tag)[@backingInt(alignment)]) {
@@ -472,7 +480,14 @@ pub fn optionalChild(zir: Zir, body: []const Inst.Index, child: Inst.Ref) error{
             }
             prefix = prefix[1..];
         };
-    };
+        if (depth != 0 or ptr.size != .slice) break;
+        const elem = ref.toIndex() orelse break;
+        if (zir.instructions.items(.tag)[@backingInt(elem)] == .optional_type) {
+            if (prefix.len == 0 or prefix[prefix.len - 1] != elem) return error.UnsupportedSignature;
+            prefix = prefix[0 .. prefix.len - 1];
+            ref = zir.instructions.items(.data)[@backingInt(elem)].un_node.operand;
+        }
+    }
     const leaf = ref.toIndex() orelse return if (prefix.len == 0) {} else error.UnsupportedSignature;
     switch (zir.instructions.items(.tag)[@backingInt(leaf)]) {
         .extended => if (prefix.len != 1 or prefix[0] != leaf or (!names.isThis(&zir, ref) and zir.instructions.items(.data)[@backingInt(leaf)].extended.opcode != .closure_get)) return error.UnsupportedSignature,
@@ -749,6 +764,25 @@ test "optional returns consume the whole child type before the wrapper" {
     const outer = (try returnType(f.zir, f.function(5))).?;
     try testing.expect(outer.optional);
     try testing.expectEqual(.u32_type, outer.payload);
+}
+
+test "a pointer table consumes exactly its element, wrappers and sentinel casts" {
+    var f = try Fixture.init(
+        \\fn table() ![:null]const ?[*:0]const u16 { return error.Full; }
+    );
+    defer f.deinit();
+    const info = f.function(0);
+    const ty = (try returnType(f.zir, info)).?;
+    const body = info.ret_ty_body[0 .. info.ret_ty_body.len - 1];
+    var edited: [8]Inst.Index = undefined;
+    for (body, 0..) |step, i| {
+        @memcpy(edited[0..i], body[0..i]);
+        @memcpy(edited[i..][0 .. body.len - i - 1], body[i + 1 ..]);
+        try testing.expectError(error.UnsupportedSignature, checkedResult(f.zir, edited[0 .. body.len - 1], ty.payload, .none));
+        edited[i] = step;
+        @memcpy(edited[i + 1 ..][0 .. body.len - i], body[i..]);
+        try testing.expectError(error.UnsupportedSignature, checkedResult(f.zir, edited[0 .. body.len + 1], ty.payload, .none));
+    }
 }
 
 test "computed types cannot be skipped" {

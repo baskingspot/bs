@@ -61362,8 +61362,10 @@ fn checkSlice(src: Program.Element, mutable: bool, elem: Program.Element, writab
         std.meta.eql(src.slice.child, elem.slice.child) and
         (elem.slice.sentinel == null or src.slice.sentinel == elem.slice.sentinel)) return;
     if (!writable and src == .address and elem == .address and src.address.optional == elem.address.optional and src.address.child == elem.address.child) {
-        if (src.address.passing == .writable and elem.address.passing == .read_only) return;
-        if (src.address.passing == .mutable_many_z and elem.address.passing == .many_z) return;
+        const from = src.address.passing;
+        const to = elem.address.passing;
+        if (from == .writable and to == .read_only) return;
+        if (from.isMany() and to.isMany() and !from.acceptsZero() and !to.acceptsZero() and try from.addressPeer(to) == to) return;
     }
     if (!std.meta.eql(src, elem) or (writable and !mutable)) return error.TypeMismatch;
 }
