@@ -5106,7 +5106,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         else if (ty.passing.isSlice() or ty.passing.isArray())
             .sequenceParameter(ty, param, try s.parameter(slot, .qword), if (span.len == 2) try s.parameter(slot + 1, .qword) else undefined, info.signature.sharedTable(index))
         else switch (ty.elem) {
-            .type_value, .slice, .incomplete, .row, .record_row, .vector_row, .vector, .callback, .address, .record_address, .const_indirect, .extended, .union_storage, .enumeration, .packed_record => return error.UnsupportedSignature,
+            .type_value, .slice, .incomplete, .row, .record_row, .vector_row, .vector, .callback, .address, .record_address, .const_indirect, .extended, .union_storage, .enumeration, .packed_record, .wide_integer => return error.UnsupportedSignature,
             .scalar => |scalar| if (scalar.wideOptional()) .{ .optional = .{
                 .ty = scalar.optional,
                 .ref = try s.parameter(slot, .qword),
@@ -7025,6 +7025,10 @@ const LayoutQuery = struct {
                     return .{ .record_row = .{ .record = elem.record, .len = ty.record_array.len } };
                 }
                 if (ty.extendedFloat()) return .{ .extended = ty.ref };
+                if (ty == .layout_int and rows == null) return .{ .wide_integer = .{
+                    .ty = ty.layout_int,
+                    .layout = q.integerShape(ty.layout_int.bits()).layout,
+                } };
                 if (ty == .single_pointer and !ty.single_pointer.optional) return .{ .address = try ty.single_pointer.address() };
                 if (ty == .pointer) return .{ .slice = try Program.Element.Slice.fromInfo(ty.pointer) };
                 if (ty == .vector) {
@@ -26784,6 +26788,7 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
             },
             .record => |r| _ = try s.initRecordElement(ptr, offset, r, operand, fields, stores, depth),
             .extended => |ty| try s.storeExtended(try s.fieldPtr(ptr, offset), ty, try s.infer(operand, depth + 1, null)),
+            .wide_integer => |int| try s.storeIntegerSlot(.{ .ptr = try s.fieldPtr(ptr, offset), .ty = int.ty }, try s.infer(operand, depth + 1, null)),
             .scalar => |scalar| try s.storeScalar(ptr, offset, scalar, operand, depth),
         }
     }
@@ -28286,6 +28291,7 @@ fn elementValue(s: *Sema, seq: Sequence, index: ir.Ref, owner: Inst.Ref) !Local 
             break :blk if (projection != null) .{ .record = record } else s.recordCopy(record);
         },
         .extended => |ty| s.loadExtended(ptr, ty),
+        .wide_integer => |int| s.loadWide(ptr, int.ty),
         .scalar => |scalar| try s.loadScalar(ptr, scalar),
     };
 }
@@ -30356,7 +30362,7 @@ fn snapshotElements(s: *Sema, dst: ir.Ref, src: ir.Ref, elem: Program.Element, l
     switch (elem) {
         .scalar => |scalar| try s.snapshotArray(dst, src, scalar, len),
         .row => |row| try s.snapshotArray(dst, src, row.leaf.elem, len * row.count()),
-        .record, .record_row, .record_address, .vector, .vector_row => {
+        .record, .record_row, .record_address, .vector, .vector_row, .wide_integer => {
             const layout = try elem.layout().array(len);
             if (layout.size == 0) return;
             if (s.evaluation.depth != 0) return s.comptimeMove(dst, src, layout.size);
@@ -30496,7 +30502,7 @@ fn copyToFreshArray(s: *Sema, ptr: ir.Ref, src: ir.Ref, bytes: u32) !void {
 
 fn arrayCopy(s: *Sema, seq: Sequence) !Local {
     switch (seq.elem) {
-        .scalar, .enumeration, .slice, .row, .record_row, .vector_row, .vector, .address => {},
+        .scalar, .wide_integer, .enumeration, .slice, .row, .record_row, .vector_row, .vector, .address => {},
         .record => |record| if (record.hasBorrow(.any)) return error.UnsupportedBody,
         else => return error.UnsupportedBody,
     }
@@ -32695,7 +32701,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
     if (s.locals.get(store.lhs)) |dest| if (dest.arrayValue() and dest.sequence.writer == store.lhs) {
         const seq = dest.sequence;
         if (store.rhs == .undef) return s.poison(seq.ptr, try s.sequenceBytes(seq));
-        if (seq.elem == .vector) return s.copyArray(seq.ptr, seq.elem, try seq.fixedLen(s), null, store.rhs, 0);
+        if (seq.elem == .vector or seq.elem == .wide_integer) return s.copyArray(seq.ptr, seq.elem, try seq.fixedLen(s), seq.sentinel, store.rhs, 0);
         if (s.vectorSource(store.rhs)) |src| if (src.vectorValue()) return s.storeVector(dest.sequence, src);
         if (seq.elem == .scalar) if (store.rhs.toIndex()) |rhs| if (s.file.program.tag(rhs) == .load)
             return s.copyArray(seq.ptr, seq.elem, try seq.fixedLen(s), seq.sentinel, store.rhs, 0);
@@ -33005,13 +33011,14 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             return v.write(s, index, try s.infer(store.rhs, 0, null));
         };
         if (s.locals.get(target.lhs)) |base| if (base.arrayValue() and base.sequence.writer == target.lhs and
-            (base.sequence.elem == .extended or (base.sequence.elem == .scalar and base.sequence.elem.scalar == .float)))
+            (base.sequence.elem == .extended or base.sequence.elem == .wide_integer or (base.sequence.elem == .scalar and base.sequence.elem.scalar == .float)))
         {
             const seq = base.sequence;
             const index = try s.coerce(try s.expression(target.rhs, 0, usize_type), usize_type);
             try s.checkBound(index, .lt, seq.len);
             const ptr = try s.elementPtr(seq, index);
             if (seq.elem == .extended) return s.storeExtended(ptr, seq.elem.extended, try s.infer(store.rhs, 0, null));
+            if (seq.elem == .wide_integer) return s.storeIntegerSlot(.{ .ptr = ptr, .ty = seq.elem.wide_integer.ty }, try s.infer(store.rhs, 0, null));
             return s.storeScalar(ptr, 0, seq.elem.scalar, store.rhs, 0);
         };
         const addr = try s.checkedElement(target, 0, .store);

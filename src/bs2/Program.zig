@@ -1896,6 +1896,7 @@ pub const Element = union(enum) {
     enumeration: *const Enum,
     packed_record: struct { decl: StructFields.Declaration, layout: Layout },
     extended: Inst.Ref,
+    wide_integer: struct { ty: Int, layout: Layout },
     row: Row,
     vector_row: VectorRow,
     record_row: struct { record: *const Record, len: u32 },
@@ -2041,6 +2042,7 @@ pub const Element = union(enum) {
         if (e == .record_row) return e.record_row.record.layout.array(e.record_row.len) catch unreachable;
         if (e == .vector_row) return (e.vector_row.vector.layout() catch unreachable).array(e.vector_row.len) catch unreachable;
         if (e == .extended) return .{ .size = 16, .alignment = 16 };
+        if (e == .wide_integer) return e.wide_integer.layout;
         if (e == .vector) return e.vector.layout() catch unreachable;
         if (e == .slice) return .{ .size = 16, .alignment = 8 };
         if (e == .type_value or e == .callback or e == .address or e == .record_address or e == .const_indirect) return .{ .size = 8, .alignment = 8 };

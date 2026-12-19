@@ -11,6 +11,32 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "arrays of reflected wide lanes copy all words independently" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn probe(comptime init: anytype) u8 {
+        \\    const V = @TypeOf(init);
+        \\    const Elem = @typeInfo(V).vector.child;
+        \\    const src: [2]Elem = .{ init[1], init[0] };
+        \\    var dst: [2]Elem = undefined;
+        \\    dst = src;
+        \\    var v: V = undefined;
+        \\    v = init;
+        \\    inline for (0..@typeInfo(V).vector.len) |i| {
+        \\        const p = &v[i];
+        \\        v[i] = dst[i];
+        \\        dst[i] = 0;
+        \\        if (p.* == init[i] or p.* != src[i]) return 1;
+        \\    }
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return probe(
+    ;
+    try tests.checkSource(&s, prefix ++ "@Vector(2, u128){ 0x80000000000000000000000000000005, 5 }); }", "start", 42);
+    try tests.checkSource(&s, prefix ++ "@Vector(2, u256){ 0x8000000000000000000000000000000000000000000000000000000000000005, 5 }); }", "start", 42);
+}
+
 test "wide vector lane borrows stay live while loaded words are snapshots" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
