@@ -366,6 +366,7 @@ pub fn nestedField(p: *const Program, decls: []const Inst.Index, prefix: []const
     if (std.mem.countScalar(u8, prefix, ':') >= alias_limit) return error.NameTooDeep;
     const decl = try p.nestedAlias(.local, decls, p.zir.getDeclaration(member), null);
     const body = try p.invariantBody(decl.value_body.?);
+    if (body.len == 1) return .{ .scalar = try Scalar.fromRef(try p.result(body)) };
     if (try p.vectorField(try p.result(body))) |ty| return ty;
     if (body.len != 2 or try p.result(body) != body[0].toRef()) return error.UnsupportedSignature;
     const child = body[0];
@@ -1129,9 +1130,17 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             if (rows == null) if (try p.capturedRecord(value, leaf.elem, parent)) |child|
                 break :blk .{ .array = .{ .elem = .{ .record = child }, .len = len } };
             if (rows == null and name.len != 0 and leaf.elem.toIndex() != null and p.tag(leaf.elem.toIndex().?) == .decl_val) {
-                if (try p.nestedField(container.decls, name, try p.declName(leaf.elem))) |child| {
-                    if (child != .record) return null;
-                    break :blk .{ .array = .{ .elem = .{ .record = child.record }, .len = len } };
+                const nested = p.nestedField(container.decls, name, try p.declName(leaf.elem)) catch |err| switch (err) {
+                    error.OutOfMemory, error.MissingFile => return err,
+                    else => return null,
+                };
+                if (nested) |child| {
+                    const elem: Element = switch (child) {
+                        .record => |r| .{ .record = r },
+                        .scalar => |scalar| if (scalar == .integer) .{ .scalar = scalar } else return null,
+                        else => return null,
+                    };
+                    break :blk .{ .array = .{ .elem = elem, .len = len } };
                 }
             }
             if (@TypeOf(resolver) != @TypeOf(null) and rows == null) if (try resolver.siblingStruct(value, leaf.elem)) |child|

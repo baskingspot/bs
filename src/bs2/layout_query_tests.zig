@@ -5,6 +5,34 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "array fields follow sibling scalar aliases across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const R = extern struct {
+        \\    x: [31]Word,
+        \\    sp: Word,
+        \\    const Word = Register;
+        \\    const Register =
+    ;
+    const suffix =
+        \\;
+        \\};
+        \\export fn start() usize { return @offsetOf(R, "sp"); }
+    ;
+    try tests.checkSource(&s, prefix ++ " u64" ++ suffix, "start", 248);
+    try tests.checkSource(&s, prefix ++ " u32" ++ suffix, "start", 124);
+    try tests.checkSource(&s, prefix ++ " u64" ++ suffix, "start", 248);
+}
+
+test "a non-type sibling array element fails only when the layout is needed" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const record = "const R = struct { x: [31]Word, const Word = 5; };";
+    try tests.checkSource(&s, record ++ "export fn start() usize { return 17; }", "start", 17);
+    try testing.expectError(error.UnsupportedSignature, s.begin(record ++ "export fn start() usize { return @sizeOf(R); }", "start"));
+}
+
 test "field alignment follows layout extrema across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
