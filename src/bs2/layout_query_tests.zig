@@ -108,6 +108,32 @@ test "extern union callback sentinels occupy the pointer word and follow edits" 
     try tests.checkSource(&s, aligned ++ "Handler = @ptrFromInt(8)" ++ suffix, "start", 89);
 }
 
+test "extern pointer offsets follow qualified lengths and enum backing types" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "const Limits = struct { pub const count = ";
+    const suffix = "; }; pub const Header = extern struct { bytes: [Limits.count]u8, tail: u32 };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\export fn start() usize {
+        \\    const h = @as(*api.Header, @ptrFromInt(4096));
+        \\    return @intFromPtr(&h.tail) - 4096;
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = prefix ++ "5" ++ suffix },
+    };
+    try tests.checkFiles(&s, &files, "start", 8);
+    files[1].bytes = prefix ++ "16" ++ suffix;
+    try tests.checkFiles(&s, &files, "start", 16);
+    files[1].bytes = "const Kind = enum(u16) { a, _ }; pub const Header = extern struct { kind: Kind, tail: u32 };";
+    try tests.checkFiles(&s, &files, "start", 4);
+    files[1].bytes = "const Word = u64; const Kind = enum(Word) { a, _ }; pub const Header = extern struct { kind: Kind, tail: u32 };";
+    try tests.checkFiles(&s, &files, "start", 8);
+    files[1].bytes = "const Kind = enum(u3) { a, _ }; pub const Header = extern struct { kind: Kind, tail: u32 };";
+    try testing.expectError(error.UnsupportedUnionType, s.beginFiles(&files, "start"));
+}
+
 test "field alignment follows layout extrema across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

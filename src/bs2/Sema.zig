@@ -28399,6 +28399,15 @@ const PointerLayout = struct {
         return fileContainerName(member.file, index) catch null;
     }
 
+    fn enumStorage(s: *Sema, e: *const Enum, name: ?[]const u8, field: ?*Field) !Layout {
+        if (field) |f| {
+            f.enumeration = e;
+            if (name != null and e.tag.bits() <= 64)
+                f.value = .{ .tag = .{ .file = e.key.file.path, .name = name.?, .ty = e.tag, .inst = e.key.index } };
+        }
+        return integerLayout(s, e.tag);
+    }
+
     fn blockAlias(p: *const Program, alias: Program.Decl) !?Inst.Index {
         if (alias.kind != .@"const" or alias.linkage != .normal or alias.type_body != null) return null;
         const root = (try p.result(alias.value_body orelse return null)).toIndex() orelse return null;
@@ -28640,12 +28649,7 @@ const PointerLayout = struct {
                 .enum_decl => {
                     const name = try siblingEnumName(s, file, scope, member, index);
                     const e = try s.fileEnum(member.file, index, name);
-                    if (field) |f| {
-                        f.enumeration = e;
-                        if (name != null and e.tag.bits() <= 64)
-                            f.value = .{ .tag = .{ .file = member.file.path, .name = name.?, .ty = e.tag, .inst = index } };
-                    }
-                    return integerLayout(s, e.tag);
+                    return enumStorage(s, e, name, field);
                 },
                 // A sibling has no file-level name for tagged value lookup.
                 .union_decl => return taggedStorage(s, member.file, index, member.prefix orelse return error.UnsupportedSignature, null, depth, reached),
@@ -29132,7 +29136,15 @@ const PointerLayout = struct {
         var origin: Files.Origin = .empty;
         const member = try s.files.memberType(s.arena, q.file, walk.container, path, &walk.reached, &origin);
         const p = &member.file.program;
-        if (namespace.structIndex(&p.zir, member.ref)) |i| {
+        if (namespace.containerIndex(&p.zir, member.ref)) |i| {
+            if (p.data(i).extended.opcode == .enum_decl) {
+                if (p.zir.getEnumDecl(i).tag_type_body == null) return error.UnsupportedUnionType;
+                const name = try siblingEnumName(s, q.file, walk.container, member, i);
+                const e = try s.fileEnum(member.file, i, name);
+                try checkExternInt(e.tag);
+                return enumStorage(s, e, name, field);
+            }
+            if (p.data(i).extended.opcode != .struct_decl) return error.UnsupportedUnionType;
             const decl = p.zir.getStructDecl(i);
             if (decl.layout == .@"packed") {
                 // Extern fields require an explicit ABI-compatible backing type.
@@ -29204,7 +29216,7 @@ const PointerLayout = struct {
             } else if (tag == .array_type) {
                 if (order == .@"extern") try checkExternField(p, f.ty);
                 const array = try p.arrayType(try p.scalarBody(f.type_body));
-                const len = std.math.cast(u32, try p.integer(array.len)) orelse return error.Overflow;
+                const len = try q.length(array.len, depth + 1);
                 layout.* = try (try Program.Scalar.fromRef(array.elem_type)).layout().array(len);
             } else if (tag == .array_type_sentinel) {
                 if (order == .@"extern") try checkExternField(p, f.ty);
@@ -43352,7 +43364,11 @@ fn pointerFromInt(s: *Sema, dest: Inst.Index, op: Inst.Index, depth: u32) !Local
             return .{ .incomplete_pointer = .{ .ptr = ptr, .identity = null, .writable = ty.flags.is_mutable, .local = s.mayBorrowLocal(ptr) } };
         }
         const elem = try query.element(child);
-        if (elem != .scalar or (ty.flags.is_volatile and elem.scalar != .integer)) return error.UnsupportedSignature;
+        switch (elem) {
+            .scalar => if (ty.flags.is_volatile and elem.scalar != .integer) return error.UnsupportedSignature,
+            .record => if (ty.flags.is_volatile or ty.flags.is_allowzero) return error.UnsupportedSignature,
+            else => return error.UnsupportedSignature,
+        }
         const ptr = try s.addressFromInt(op, alignmentBytes(elem, alignment), depth, ty.flags.is_allowzero);
         return (FieldAddress{
             .allow_zero = ty.flags.is_allowzero,
