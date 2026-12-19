@@ -2842,6 +2842,49 @@ test "imports keep equal local names distinct across a transitive edit" {
 
 test "every allocation failure releases the attempt" {
     const Scenario = struct {
+        backing: Allocator,
+        offset: usize,
+
+        const Self = @This();
+
+        // Arena chunks need only 8-byte alignment, but a 16-byte value
+        // inside can cost another chunk. Replay each layout separately.
+        fn padding(self: Self, alignment: std.mem.Alignment) usize {
+            return if (alignment.toByteUnits() < 16) self.offset else 0;
+        }
+
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            const pad = self.padding(alignment);
+            const size = std.math.add(usize, len, pad) catch return null;
+            const ptr = self.backing.rawAlloc(size, alignment.max(.@"16"), ra) orelse return null;
+            return ptr + pad;
+        }
+
+        fn free(ctx: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            const pad = self.padding(alignment);
+            self.backing.rawFree((bytes.ptr - pad)[0 .. bytes.len + pad], alignment.max(.@"16"), ra);
+        }
+
+        fn check(base: []const Session.Source, edit: []const Session.Source) !void {
+            var heap = simulationHeap();
+            defer assert(heap.deinit() == 0);
+            // Recovery must still reject frees from the failing heap and vice versa.
+            var recovery = std.heap.SafeAllocator.init(std.heap.smp_allocator, .{ .stack_trace_frames = 0, .canary = 0xb52 });
+            defer assert(recovery.deinit() == 0);
+            for ([_]usize{ 0, 8 }) |offset| {
+                var layout: Self = .{ .backing = heap.allocator(), .offset = offset };
+                const backing: Allocator = .{ .ptr = &layout, .vtable = &.{
+                    .alloc = alloc,
+                    .free = free,
+                    .resize = Allocator.noResize,
+                    .remap = Allocator.noRemap,
+                } };
+                try testing.checkAllAllocationFailures(backing, run, .{ recovery.allocator(), base, edit });
+            }
+        }
+
         fn run(allocator: Allocator, recovery: Allocator, base: []const Session.Source, edit: []const Session.Source) !void {
             var s = Session.init(allocator);
             defer s.deinit();
@@ -2859,18 +2902,13 @@ test "every allocation failure releases the attempt" {
             defer allocator.free(edited);
         }
     };
-    var heap = simulationHeap();
-    defer assert(heap.deinit() == 0);
-    // Recovery must still reject frees from the failing heap and vice versa.
-    var recovery = std.heap.SafeAllocator.init(std.heap.smp_allocator, .{ .stack_trace_frames = 0, .canary = 0xb52 });
-    defer assert(recovery.deinit() == 0);
     const base = [_]Session.Source{ importing, library("pub fn leaf() u8 { return 10; }") };
     const edit = [_]Session.Source{ importing, library("pub fn leaf() u8 { return 11; }") };
-    try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ recovery.allocator(), &base, &edit });
-    try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ recovery.allocator(), &base, &base });
+    try Scenario.check(&base, &edit);
+    try Scenario.check(&base, &base);
     const before = [_]Session.Source{.{ .path = "root.zig", .bytes = revision("", "10") }};
     const after = [_]Session.Source{.{ .path = "root.zig", .bytes = revision("", "11") }};
-    try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ recovery.allocator(), &before, &after });
+    try Scenario.check(&before, &after);
     // During rollback a prefix of the ZON documents may already own ZOIR,
     // even when every Zig file still belongs to the previous snapshot.
     const zon: Session.Source = .{ .path = "root.zig", .bytes =
@@ -2880,14 +2918,14 @@ test "every allocation failure releases the attempt" {
     const first: Session.Source = .{ .path = "a.zon", .bytes = "2" };
     const old = [_]Session.Source{ zon, first, .{ .path = "b.zon", .bytes = "3" } };
     const new = [_]Session.Source{ zon, first, .{ .path = "b.zon", .bytes = "4" } };
-    try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ recovery.allocator(), &old, &new });
+    try Scenario.check(&old, &new);
     const tuple: Session.Source = .{ .path = "root.zig", .bytes =
         \\fn leaf() u8 { const t: struct { u8, []const u8 } = @import("t.zon"); return t[0] + t[1][0]; }
         \\export fn answer() u8 { return leaf(); }
     };
     const initial = [_]Session.Source{ tuple, .{ .path = "t.zon", .bytes = ".{ 1, \"a\" }" } };
     const changed = [_]Session.Source{ tuple, .{ .path = "t.zon", .bytes = ".{ 2, \"b\" }" } };
-    try testing.checkAllAllocationFailures(heap.allocator(), Scenario.run, .{ recovery.allocator(), &initial, &changed });
+    try Scenario.check(&initial, &changed);
 }
 
 test "test selection changes the roots even with unchanged files" {
