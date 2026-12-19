@@ -653,6 +653,14 @@ const UnionType = struct {
         return record;
     }
 
+    fn packedPayload(ty: *const UnionType, s: *Sema, ref: Inst.Ref) !?PackedType {
+        if (!isPacked(&ty.file.program, ref)) return null;
+        var walk: ScalarWalk = .{};
+        const record = try s.packedType(.{ .file = ty.file, .ref = ref }, &walk);
+        if (record.carrier.bits() == 0 or record.carrier.bits() > 64) return error.UnsupportedUnionType;
+        return record;
+    }
+
     // Payload instructions belong to the declaration, initializer instructions to the caller.
     fn payloadRecord(ty: *const UnionType, s: *Sema, ref: Inst.Ref) !?*const Program.Record {
         if (try ty.qualifiedRecord(s, ref)) |record| return record;
@@ -762,6 +770,15 @@ const UnionSlot = struct {
         return .{ .incomplete_pointer = .{ .ptr = slot.ptr, .identity = slot.ty.identity(), .writable = slot.writable, .local = true } };
     }
 
+    fn pointerValue(slot: UnionSlot, s: *Sema) !Local {
+        const element = try s.arena.create(UnionSlot);
+        element.* = slot;
+        var ptr = slot.parent();
+        ptr.incomplete_pointer.alignment = slot.alignment;
+        ptr.incomplete_pointer.union_element = element;
+        return ptr;
+    }
+
     fn checkBorrowAlignment(slot: UnionSlot, alignment: ?std.mem.Alignment) !void {
         const available = if (slot.alignment) |a| a.toByteUnits() else slot.storage.layout.alignment;
         const required = if (alignment) |a| a.toByteUnits() else slot.storage.layout.alignment;
@@ -810,6 +827,7 @@ const UnionSlot = struct {
     fn read(slot: UnionSlot, s: *Sema, ty: Program.Record.FieldType, name: []const u8) !Local {
         if (ty == .scalar and ty.scalar == .void_value) return .void_value;
         const offset = slot.storage.payload_offset;
+        if (ty == .packed_record) return s.loadPackedField(slot.ptr, offset, ty.packed_record);
         if (ty == .record) return s.recordCopy(.{ .ptr = try s.fieldPtr(slot.ptr, offset), .ty = ty.record });
         if (ty == .array) return s.arrayCopy(try slot.arrayView(s, ty, name));
         if (ty == .slice) return s.loadDescriptor(.{
@@ -13689,9 +13707,18 @@ fn unionOperand(s: *Sema, owner: Inst.Index, ref: Inst.Ref, fields: *const Union
     return value;
 }
 
-fn unionPointerArgument(s: *Sema, arg: Inst.Ref, fields: *const UnionType, alignment: ?std.mem.Alignment, depth: u32) !Local {
+fn unionPointerArgument(s: *Sema, arg: Inst.Ref, fields: *const UnionType, alignment: ?std.mem.Alignment, writable: bool, depth: u32) !Local {
     const p = &s.file.program;
     const inst = arg.toIndex() orelse return error.TypeMismatch;
+    if (isAddress(p, inst)) if (try s.findLocal(arg)) |local| if (local == .union_slot) {
+        var slot = local.union_slot;
+        if (slot.ty != fields or (writable and !slot.writable)) return error.TypeMismatch;
+        try slot.checkBorrowAlignment(alignment);
+        slot.writable = writable;
+        slot.alignment = alignment;
+        return slot.pointerValue(s);
+    };
+    if (writable) return error.TypeMismatch;
     var v = if (p.tag(inst) == .struct_init_ref) blk: {
         const literal = try s.readStructOrRef(p, inst);
         if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .elem_type) return error.TypeMismatch;
@@ -13808,6 +13835,10 @@ fn unionInit(s: *Sema, owner: *const UnionType, items: []const aggregate.InitFie
             payload.* = try s.unionSlice(owner, operand, stores, depth);
             return .{ .union_value = .{ .ty = owner, .active = active, .payload = payload } };
         }
+    }
+    if (try owner.packedPayload(s, ty)) |record| {
+        payload.* = .{ .packed_value = .{ .ty = record, .ref = try s.packedInput(record, operand, stores, depth + 1, null) } };
+        return .{ .union_value = .{ .ty = owner, .active = active, .payload = payload } };
     }
     if (try owner.payloadRecord(s, ty)) |record| {
         const i = operand.toIndex() orelse return error.TypeMismatch;
@@ -13986,6 +14017,7 @@ fn storeUnion(s: *Sema, slot: UnionSlot, value: Local) !void {
         .undef => if (!v.ty.arrayPayload(v.ty.fields.values()[v.active])) return error.UnsupportedUnionType,
         inline .incomplete_pointer, .function_pointer => |ptr| try s.storeWord(try s.fieldPtr(slot.ptr, offset), usize_type, 0, ptr.ptr),
         .wide => |pair| try s.storePair(slot.ptr, offset, pair.lo, pair.hi),
+        .packed_value => |r| _ = try s.add(.{ .width = Program.storageWidth(r.ty.carrier), .kind = .{ .store = .{ .ptr = slot.ptr, .offset = offset, .value = r.ref } } }),
         .sequence => |seq| if (seq.array)
             try s.copyToFreshArray(try s.fieldPtr(slot.ptr, offset), seq.ptr, (try seq.elem.layout().array(try seq.fixedLen(s))).size)
         else
@@ -16212,14 +16244,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
             .field => |address| address.value(),
             .scalar => |ptr| .{ .scalar_ptr = ptr },
             .lane => |ptr| .{ .lane_ptr = ptr },
-            .union_slot => |slot| blk: {
-                const element = try s.arena.create(UnionSlot);
-                element.* = slot;
-                var ptr = slot.parent();
-                ptr.incomplete_pointer.alignment = slot.alignment;
-                ptr.incomplete_pointer.union_element = element;
-                break :blk ptr;
-            },
+            .union_slot => |slot| slot.pointerValue(s),
             .record, .tuple_slice, .vector, .address, .type_id => error.TypeMismatch,
         },
         .deref => blk: {
@@ -24639,7 +24664,7 @@ fn packedNumber(s: *Sema, ty: PackedField, file: *const Files.File, ref: Inst.Re
         if (words) |bytes| return Number.fromBytes(s.arena, bytes);
         return .{ .small = v.raw };
     }
-    if (ty == .tag) return .{ .small = try enumLiteral(&file.program, ty.tag, ref) };
+    if (ty == .tag) return .{ .small = try s.tagInitializer(file, ty.tag, ref, walk, if (default_owner) |owner| owner.toIndex() else null) };
     const value = try s.scalarExpr(file, ref, walk, depth + 1, baseline);
     if (ty == .extended_float) return .{ .small = (try s.extendedCast(ty.extended_float, try value.number(), false)).bits() };
     if (ty == .float) return .{ .small = try value.floatBits(ty.float, false) };
@@ -44200,16 +44225,15 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         };
         if (op.value != null and (named.unions[index] != null or named.records[index] != null or named.vectors[index] != null or named.widened.isSet(index))) return error.UnsupportedSignature;
         if (named.unions[index]) |u| {
-            if (sig.passing[index] == .writable) return error.UnsupportedSignature;
             u.value = if (sig.passing[index] == .slice)
                 try s.unionSlice(u.fields, arg, null, depth + 1)
-            else if (sig.passing[index] == .read_only)
-                try s.unionPointerArgument(arg, u.fields, sig.alignments[index], depth + 1)
+            else if (sig.passing[index] == .read_only or sig.passing[index] == .writable)
+                try s.unionPointerArgument(arg, u.fields, sig.alignments[index], sig.passing[index] == .writable, depth + 1)
             else if (u.optional)
                 u.local(try s.unionInput(i, arg, u, depth + 1))
             else
                 try s.unionArgument(i, arg, u.fields, depth + 1, ordinary);
-            if (u.value == .tagged_field and u.value.tagged_field.borrows_local) frame.local.data = true;
+            if (u.value == .incomplete_pointer or (u.value == .tagged_field and u.value.tagged_field.borrows_local)) frame.local.data = true;
             inline_only = true;
             continue;
         }
@@ -47676,6 +47700,7 @@ fn unionMember(s: *Sema, slot: UnionSlot, name: []const u8) !Program.Record.Fiel
 fn unionMemberType(s: *Sema, owner: *const UnionType, name: []const u8) !Program.Record.FieldType {
     const ty = owner.fields.get(name) orelse return error.MissingMember;
     if (ty == .void_type) return .{ .scalar = .void_value };
+    if (try owner.packedPayload(s, ty)) |r| return .{ .packed_record = .{ .file = owner.file.path, .inst = ty.toIndex().?, .int = r.carrier } };
     if (try owner.payloadRecord(s, ty)) |record| return .{ .record = record };
     if (try owner.slicePayload(ty)) |elem| return .{ .slice = .{ .elem = elem, .writable = false } };
     const p = &owner.file.program;

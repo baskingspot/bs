@@ -8,6 +8,55 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a borrowed union loads a packed payload by declaration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Other = packed struct { low: u2, on: bool, high: u5 };
+        \\export fn probe() u8 {
+        \\    const Flags = packed struct { low: u2, on: bool, high: u5 };
+        \\    const U = union {
+        \\        word: u64, flags: Flags,
+        \\        fn read(p: *@This()) u8 {
+        \\            if (!p.flags.on) return 0;
+        \\            return @bitCast(p.flags);
+        \\        }
+        \\    };
+        \\    var flags =
+    ;
+    const tail =
+        \\{ .low = 2, .on = true, .high = 21 };
+        \\    _ = &flags;
+        \\    var u = U{ .flags = flags };
+        \\    return U.read(&u);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " Flags" ++ tail, "probe", 0xae);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " Other" ++ tail, "probe"));
+}
+
+test "qualified enum constants preserve packed field identity and neighboring bits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const A = enum(u3) { first = 5, next = 3 };
+        \\const B = enum(u3) { first = 5, next = 3 };
+        \\const Bits = packed struct { a: A, b: B, high: u2 };
+        \\const initial = Bits{ .a = A.first, .b =
+    ;
+    const tail =
+        \\.first, .high = 2 };
+        \\export fn probe() u8 {
+        \\    var bits = initial;
+        \\    if (bits.b != B.first) return 0;
+        \\    bits.b = B.next;
+        \\    return @bitCast(bits);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " B" ++ tail, "probe", 0x9d);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " A" ++ tail, "probe"));
+}
+
 test "packed Self returns a nested union between nonzero neighbors" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
