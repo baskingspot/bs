@@ -259,6 +259,7 @@ const Snapshot = struct {
                         .location = file.program.lines.location(span.main).?,
                         .span = .{ .start = span.start, .main = span.main, .end = span.end },
                         .file_only = false,
+                        .notes = &.{},
                         .reason = .{ .declaration_failure = err },
                     };
                     return err;

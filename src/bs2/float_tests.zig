@@ -1,6 +1,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const print = std.debug.print;
+const Io = std.Io;
 const testing = std.testing;
 
 const ir = @import("ir");
@@ -356,6 +357,44 @@ test "linked binary128 division truncates an underflowing quotient without trapp
     , "start");
     defer testing.allocator.free(image);
     try tests.execute(image, .{ .exited = 42 });
+}
+
+test "mixed comptime division requires zero remainder before result coercion" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.AmbiguousDivision, s.begin(
+        \\export fn start() u8 {
+        \\    const f: f32 = 54.0 / 5;
+        \\    return @intFromFloat(f);
+        \\}
+    , "start"));
+    try testing.expectEqual(25, s.diagnostic.?.location.column);
+    var buf: [160]u8 = undefined;
+    var w = Io.Writer.fixed(&buf);
+    try s.diagnostic.?.writeMessage(&w);
+    try testing.expectEqualStrings("ambiguous coercion of division operands 'comptime_float' and 'comptime_int'; non-zero remainder '4'\n", w.buffered());
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const a: f32 = 55.0 / 5;
+        \\    const b: f32 = 55 / 5.0;
+        \\    if (a != 11 or b != 11) return 1;
+        \\    if (5.0 / 2.0 != 2.5 or @as(f32, 5) / 2 != 2.5) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "file constant division checks folded comptime_int over comptime_float" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const use = "; export fn start() u8 { return @intFromFloat(f); }";
+    try testing.expectError(error.AmbiguousDivision, s.begin("const f: f32 = (50 + 4) / 5.0" ++ use, "start"));
+    try testing.expect(!s.diagnostic.?.reason.ambiguous_division.float_first);
+    // The f128 quotient rounds to an integer despite the remainder.
+    try testing.expectError(error.AmbiguousDivision, s.begin("const f: f32 = 0x1p114 / 3" ++ use, "start"));
+    try testing.expectEqual(1, s.diagnostic.?.reason.ambiguous_division.remainder);
+    try testing.expectError(error.TypeMismatch, s.begin("const f: f32 = @as(u8, 55) / 5.0" ++ use, "start"));
+    try tests.checkSource(&s, "const f: f32 = (50 + 5) / 5.0" ++ use, "start", 11);
 }
 
 test "float division rejects ambiguous percent and inexact constant quotients" {

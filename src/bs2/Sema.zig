@@ -1959,13 +1959,14 @@ const ScalarValue = union(enum) {
         return convertFloat(x.width, x.bits, width, explicit);
     }
 
-    fn binary(lhs: ScalarValue, rhs: ScalarValue, op: anytype) !ScalarValue {
+    fn binary(lhs: ScalarValue, rhs: ScalarValue, op: anytype, s: *Sema) !ScalarValue {
         const comparison = @TypeOf(op) == std.math.CompareOperator;
         if (lhs != .float and rhs != .float) {
-            const a = try floatLiteral(try lhs.number());
-            const b = try floatLiteral(try rhs.number());
-            if (comparison) return .{ .boolean = std.math.compare(a, op, b) };
-            return .literal(try literalArithmetic(try floatArithmetic(op), a, b));
+            const a = try lhs.number();
+            const b = try rhs.number();
+            if (comparison) return .{ .boolean = std.math.compare(try floatLiteral(a), op, try floatLiteral(b)) };
+            if (op == .div and ((lhs == .integer and lhs.integer.ty != null) or (rhs == .integer and rhs.integer.ty != null))) return error.TypeMismatch;
+            return .literal(try s.literalArithmetic(try floatArithmetic(op), a, b));
         }
         const width = widerFloat(if (lhs == .float) lhs.float.width else .word, if (rhs == .float) rhs.float.width else .word);
         const a = try lhs.floatBits(width, false);
@@ -2181,8 +2182,8 @@ resolved_unions: std.AutoHashMapUnmanaged(UnionType.Key, *const UnionType),
 variables: Variables,
 location: Location,
 observed_position: bool,
-panic_use: PanicUse = .none,
-runtime_safety: bool = true,
+panic_use: PanicUse,
+runtime_safety: bool,
 test_name: ?[]const u8,
 reason: ?Reason,
 baseline: Ast.Node.Index,
@@ -2356,6 +2357,8 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .variables = .empty,
         .location = undefined,
         .observed_position = false,
+        .panic_use = .none,
+        .runtime_safety = true,
         .test_name = null,
         .reason = null,
         .baseline = undefined,
@@ -11067,7 +11070,7 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
             const lhs = try s.scalarExpr(file, bin.lhs, walk, depth + 1, baseline);
             const rhs = try s.scalarExpr(file, bin.rhs, walk, depth + 1, baseline);
             const op = Program.comparisonOp(tag).?;
-            if (lhs.isFloat() or rhs.isFloat()) return lhs.binary(rhs, op);
+            if (lhs.isFloat() or rhs.isFloat()) return lhs.binary(rhs, op, s);
             if (lhs == .boolean and rhs == .boolean and (op == .eq or op == .neq))
                 return .{ .boolean = (lhs.boolean == rhs.boolean) == (op == .eq) };
             if (lhs == .type_value and rhs == .type_value and (op == .eq or op == .neq))
@@ -11151,7 +11154,7 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
                     const op = try booleanOp(tag);
                     return .{ .boolean = try op.eval(.byte, @intFromBool(lhs.boolean), @intFromBool(rhs.boolean)) != 0 };
                 }
-                if (lhs.isFloat() or rhs.isFloat()) return lhs.binary(rhs, tag);
+                if (lhs.isFloat() or rhs.isFloat()) return lhs.binary(rhs, tag, s);
                 break :binop try s.arithmetic(null, tag, try s.scalarOperand(lhs), try s.scalarOperand(rhs));
             };
             return .{ .integer = .{ .number = s.knownInt(result).?, .ty = if (result == .value) result.value.ty else null } };
@@ -14141,7 +14144,16 @@ fn foldExtended(op: ir.FloatArithmetic, a: Program.ExtendedFloat, b: Program.Ext
     };
 }
 
-fn literalArithmetic(op: ir.FloatArithmetic, a: f128, b: f128) !f128 {
+fn literalArithmetic(s: *Sema, op: ir.FloatArithmetic, lhs: Local, rhs: Local) !f128 {
+    const a = try floatLiteral(lhs);
+    const b = try floatLiteral(rhs);
+    if (op == .div and (lhs == .float_literal) != (rhs == .float_literal)) {
+        const rem = @rem(a, b);
+        if (rem != 0) {
+            s.reason = .{ .ambiguous_division = .{ .float_first = lhs == .float_literal, .remainder = rem } };
+            return error.AmbiguousDivision;
+        }
+    }
     if (b == 0 and op.binary() == .div) return error.DivisionByZero;
     return op.fold(a, b);
 }
@@ -14858,7 +14870,7 @@ const NamedParams = struct {
         var fields: [names.max_fields][]const u8 = undefined;
         const target: names.Path = if (role == .value and names.isThis(&params.file.program.zir, ref)) blk: {
             const e = params.enclosing orelse {
-                const ns = Files.Namespace.init(s.files.by_path.getIndex(params.file.path).?, .main_struct_inst, null);
+                const ns: Files.Namespace = .init(s.files.by_path.getIndex(params.file.path).?, .main_struct_inst, null);
                 var path: std.ArrayList(Files.Namespace) = .empty;
                 const record = try PointerLayout.valueRecord(s, ns, params.call orelse &path);
                 if (params.call == null) try s.visit(path.items);
@@ -22057,9 +22069,7 @@ fn binaryValue(s: *Sema, i: Inst.Index, tag: Inst.Tag, lhs: Local, rhs: Local) a
             .add, .sub, .mul, .div => error.TypeMismatch,
             else => error.UnsupportedExpression,
         };
-        const a = try floatLiteral(lhs);
-        const b = try floatLiteral(rhs);
-        return .{ .float_literal = try literalArithmetic(float_op, a, b) };
+        return .{ .float_literal = try s.literalArithmetic(float_op, lhs, rhs) };
     };
     return .{ .float = try s.floatBinary(float_op, width, lhs, rhs) };
 }
@@ -41383,7 +41393,10 @@ fn loadRecordPointer(s: *Sema, ns: Files.Namespace, ty: Inst.Ref, base: ir.Ref, 
         break :blk .{ .elem = a.child, .passing = a.passing() };
     } else try pointer.decode(&p.zir, ty) orelse return null;
     if (ptr.passing == .writable or ptr.passing == .read_only) {
-        if (try s.constArrayField(file, ty)) |array| return try s.loadArrayField(array, base, offset, local);
+        if (try s.constArrayField(file, ty)) |array| {
+            const value = try s.loadArrayField(array, base, offset, local);
+            return value;
+        }
         return s.loadSingleRecord(file, ptr, base, offset, local);
     }
     const many = ptr.passing == .many or ptr.passing == .mutable_many;
@@ -54306,6 +54319,7 @@ fn sourceDiagnostic(file: *const Files.File, span: Ast.Span, reason: Reason) Dia
         .location = file.program.lines.location(span.main).?,
         .span = .{ .start = span.start, .main = span.main, .end = span.end },
         .file_only = false,
+        .notes = &.{},
         .reason = reason,
     };
 }

@@ -1,5 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
+const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
 const Location = @import("source").Location;
@@ -13,6 +14,7 @@ pub const Reason = union(enum) {
     untyped_bit_not,
     expected_fixed_integer,
     division_by_zero,
+    ambiguous_division: struct { float_first: bool, remainder: f128 },
     unexpected_remainder,
     empty_index,
     bounds: struct { left: u64, right: u64, strict: bool },
@@ -52,15 +54,15 @@ pub const Diagnostic = struct {
     location: Location,
     reason: Reason,
     span: Span,
-    /// Frontend notes refer to the same file as the primary error.
-    notes: []const Note = &.{},
+    /// Notes refer to the same file as the primary error.
+    notes: []const Note,
     /// File-level errors use 1:1 for display only. A real position can lack a byte span.
     file_only: bool,
 
     const Span = struct { start: u32, main: u32, end: u32 };
     pub const Note = struct { location: Location, span: Span, message: []const u8 };
 
-    pub fn clone(d: Diagnostic, gpa: std.mem.Allocator) !Diagnostic {
+    pub fn clone(d: Diagnostic, gpa: Allocator) !Diagnostic {
         var owned = d;
         owned.file = try gpa.dupe(u8, d.file);
         errdefer gpa.free(owned.file);
@@ -85,7 +87,7 @@ pub const Diagnostic = struct {
         return owned;
     }
 
-    pub fn deinit(d: Diagnostic, gpa: std.mem.Allocator) void {
+    pub fn deinit(d: Diagnostic, gpa: Allocator) void {
         gpa.free(d.file);
         for (d.notes) |note| gpa.free(note.message);
         gpa.free(d.notes);
@@ -97,7 +99,7 @@ pub const Diagnostic = struct {
     }
 
     pub fn at(file: []const u8, location: Location, reason: Reason) Diagnostic {
-        return .{ .file = file, .location = location, .reason = reason, .span = .{ .start = 0, .main = 0, .end = 0 }, .file_only = false };
+        return .{ .file = file, .location = location, .reason = reason, .span = .{ .start = 0, .main = 0, .end = 0 }, .file_only = false, .notes = &.{} };
     }
 
     pub fn forFile(file: []const u8, reason: Reason) Diagnostic {
@@ -140,6 +142,11 @@ pub const Diagnostic = struct {
             .untyped_bit_not => try w.writeAll("bitwise not operation on type 'comptime_int'\n"),
             .expected_fixed_integer => try w.writeAll("expected integer or vector, found 'comptime_int'\n"),
             .division_by_zero => try w.writeAll("division by zero here causes illegal behavior\n"),
+            .ambiguous_division => |r| try w.print("ambiguous coercion of division operands '{s}' and '{s}'; non-zero remainder '{d}'\n", .{
+                if (r.float_first) "comptime_float" else "comptime_int",
+                if (r.float_first) "comptime_int" else "comptime_float",
+                r.remainder,
+            }),
             .unexpected_remainder => try w.writeAll("exact division produced remainder\n"),
             .empty_index => try w.writeAll("cannot index into empty array\n"),
             .bounds => |r| try w.print("{s} {d} {s} {d}\n", .{ if (r.strict) "index" else "slice bound", r.left, if (r.strict) "outside array of length" else "exceeds limit", r.right }),
