@@ -107,6 +107,13 @@ const Unit = struct {
     evaluated: bool,
     reads_error_codes: bool,
     state: Scheduler.State,
+    may_io: bool = true,
+
+    fn saveCode(u: *Unit, arena: Allocator, code: x86.Code) !void {
+        u.state = .{ .done = try arena.dupe(u8, code.bytes) };
+        u.rows = try arena.dupe(Atom.Row, code.rows);
+        for (u.relocations, code.rel32) |*r, offset| r.offset = offset;
+    }
 
     pub fn bindings(u: *const Unit) []const Sema.Dependency {
         return u.dependencies[0..u.relocations.len];
@@ -146,8 +153,9 @@ const Snapshot = struct {
         if (!s.math.includes(required)) s.math = required;
     }
 
-    fn release(s: *const Snapshot, keep: *const Files) void {
+    fn release(s: *Snapshot, keep: *const Files) void {
         s.files.releaseExcept(s.arena.child_allocator, keep);
+        s.units.deinit(s.arena.child_allocator);
         s.pending.deinit();
         s.arena.deinit();
     }
@@ -157,6 +165,9 @@ const Snapshot = struct {
         test_root: runner.Test,
     };
     const Queue = struct {
+        // The two per-function maps grow throughout discovery. Return their
+        // old backing arrays instead of keeping every capacity in an arena.
+        gpa: Allocator,
         scratch: Allocator,
         selection: ?TestSelection,
         main: ?Program.Main = null,
@@ -195,7 +206,7 @@ const Snapshot = struct {
                     .global = try p.global(root.decl, null, null),
                 });
             }
-            const slot = try q.work.getOrPut(q.scratch, root.symbol);
+            const slot = try q.work.getOrPut(q.gpa, root.symbol);
             if (slot.found_existing) return error.DuplicateSymbol;
             if (q.selection != null) try q.roots.append(q.scratch, slot.index);
             slot.value_ptr.* = .{ .function = .{ .decl = root } };
@@ -203,7 +214,7 @@ const Snapshot = struct {
 
         fn exports(q: *Queue, s: *Snapshot, file: *const Files.File) !void {
             if (file.export_count == 0) return;
-            if (q.selection != null) try q.work.ensureUnusedCapacity(q.scratch, file.export_count);
+            if (q.selection != null) try q.work.ensureUnusedCapacity(q.gpa, file.export_count);
             for (file.program.decls.values(), 0..) |decl, index| {
                 if (decl.linkage != .@"export") continue;
                 try q.addExport(s, file.declaration(index));
@@ -262,7 +273,7 @@ const Snapshot = struct {
                     try a.print(":test:{s}:{s}", .{ file.path, t.name });
                 try q.symbols.append(a, symbol);
                 try q.roots.append(q.scratch, q.work.count());
-                try q.work.put(q.scratch, symbol, .{ .test_root = t });
+                try q.work.put(q.gpa, symbol, .{ .test_root = t });
             }
             try q.tests.appendSlice(a, tests);
         }
@@ -306,7 +317,7 @@ const Snapshot = struct {
             // Consecutive callers often demand the same callee.
             const keys = q.work.keys();
             if (quota == 0 and keys.len != 0 and std.mem.eql(u8, keys[keys.len - 1], decl.symbol)) return;
-            const slot = try q.work.getOrPut(q.scratch, decl.symbol);
+            const slot = try q.work.getOrPut(q.gpa, decl.symbol);
             if (slot.found_existing) {
                 const pending = &slot.value_ptr.function;
                 pending.quota = @max(pending.quota, quota);
@@ -355,14 +366,15 @@ const Snapshot = struct {
     fn roots(s: *Snapshot, selection: ?TestSelection) !Queue {
         const scratch = s.pending.allocator();
         s.files.selections = .{ .arena = scratch };
-        var queue: Queue = .{ .scratch = scratch, .selection = selection };
+        var queue: Queue = .{ .gpa = s.arena.child_allocator, .scratch = scratch, .selection = selection };
+        errdefer queue.work.deinit(queue.gpa);
         try queue.reach(s, 0, .main_struct_inst, null);
         if (selection == null) {
             // Reserve all known roots together. Test discovery instead adds
             // exports one namespace at a time as it reaches files.
             var count: usize = 0;
             for (s.files.by_path.values()) |file| count += file.export_count;
-            try queue.work.ensureTotalCapacity(scratch, count);
+            try queue.work.ensureTotalCapacity(queue.gpa, count);
             for (s.files.by_path.values()) |file| try queue.exports(s, file);
             const exported = if (s.entry) |name| queue.work.get(name) else null;
             if (exported) |entry| {
@@ -375,7 +387,7 @@ const Snapshot = struct {
                 .object, .library => _ = try s.demandMain(&queue),
             }
         }
-        try s.units.ensureTotalCapacity(s.arena.allocator(), queue.work.count());
+        try s.units.ensureTotalCapacity(queue.gpa, queue.work.count());
         return queue;
     }
 
@@ -407,7 +419,7 @@ const Snapshot = struct {
         return true;
     }
 
-    fn prepare(s: *Snapshot, session: *Session, queue: *Queue, temporary: *std.heap.ArenaAllocator) !?Files.Need {
+    fn prepare(s: *Snapshot, session: *Session, queue: *Queue, temporary: *std.heap.ArenaAllocator, emission: Emission) !?Files.Need {
         const a = s.arena.allocator();
         const scratch = temporary.allocator();
         if (queue.main) |m| {
@@ -488,12 +500,13 @@ const Snapshot = struct {
                 // must outlive the previous snapshot, even after a move.
                 var unit = old.?.*;
                 unit.aliases = .empty; // Rebind from this revision's file checks.
+                unit.may_io = true;
                 unit.file = file.path;
                 unit.source = source;
                 unit.line = decl.src_line + 1;
                 unit.state = .{ .done = try a.dupe(u8, unit.state.done) };
                 unit.rows = try a.dupe(Atom.Row, unit.rows);
-                try s.units.put(a, key, unit);
+                try s.units.put(queue.gpa, key, unit);
                 s.reused += 1;
                 continue;
             }
@@ -501,12 +514,10 @@ const Snapshot = struct {
             ir.raiseQuota(&evaluation.quota, &evaluation.branches_left, quota);
             var sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
             const reuse = valid and try sema.replay(old.?.bindings(), old.?.queries(), old.?.scalars, old.?.imports, old.?.reads);
-            var state: Scheduler.State = undefined;
-            if (reuse) {
-                state = .{ .done = try a.dupe(u8, old.?.state.done) };
-            } else {
+            var lowered: ir.Function = undefined;
+            if (!reuse) {
                 if (valid) sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
-                const lowered = (switch (work) {
+                lowered = (switch (work) {
                     .function => if (queue.main != null and std.mem.eql(u8, key, s.entry.?)) sema.analyzeMain(queue.main.?) else sema.analyze(null),
                     .test_root => |t| sema.analyzeTest(decl, t.name[t.function_start..]),
                 }) catch |err| {
@@ -520,9 +531,6 @@ const Snapshot = struct {
                     try session.saveFailure(&sema, err);
                     return err;
                 };
-                const input = try s.pending.allocator().create(ir.Function);
-                input.* = try copyInput(s.pending.allocator(), lowered);
-                state = .{ .ready = input };
             }
             // Data is rebuilt even on a text hit. Its calls can demand lazy
             // imports, so publish neither partial cells nor tables on retry.
@@ -672,7 +680,7 @@ const Snapshot = struct {
                 read.owner = try a.dupe(u8, read.owner);
                 read.name = try a.dupe(u8, read.name);
             }
-            try s.units.put(a, key, .{
+            var unit: Unit = .{
                 .file = file.path,
                 .source = source,
                 .instance_quota = quota,
@@ -688,8 +696,24 @@ const Snapshot = struct {
                 .retention = if (reuse) old.?.retention else sema.retention,
                 .evaluated = sema.evaluations.items.len != 0,
                 .reads_error_codes = if (reuse) old.?.reads_error_codes else evaluation.reads_error_codes,
-                .state = state,
-            });
+                .state = undefined,
+            };
+            if (reuse) {
+                unit.state = .{ .done = try a.dupe(u8, old.?.state.done) };
+            } else switch (emission) {
+                .scheduled => {
+                    const input = try s.pending.allocator().create(ir.Function);
+                    input.* = try copyInput(s.pending.allocator(), lowered);
+                    unit.state = .{ .ready = input };
+                },
+                .synchronous => {
+                    // No worker can outlive this declaration. Retain only the
+                    // emitted atom in the candidate snapshot until finish.
+                    unit.may_io = hasSyscall(lowered);
+                    try unit.saveCode(a, try x86.emit(scratch, lowered));
+                },
+            }
+            try s.units.put(queue.gpa, key, unit);
         }
         if (queue.needs_error_table) {
             const codes = try s.files.errorCodes(a);
@@ -888,7 +912,13 @@ pub fn wantsBytes(s: *const Session) bool {
 
 /// Null means discovery is complete and lowering can start.
 pub fn supply(s: *Session, bytes: [:0]const u8) !?[]const u8 {
-    return s.supplyInput(.{ .bytes = bytes });
+    return s.supplyInput(.{ .bytes = bytes }, .scheduled);
+}
+
+/// Emit completed bodies before returning their scratch storage. Like
+/// supply, this never publishes a revision or skips the final graph checks.
+pub fn supplyAndGenerate(s: *Session, bytes: [:0]const u8) !?[]const u8 {
+    return s.supplyInput(.{ .bytes = bytes }, .synchronous);
 }
 
 pub const Syntax = Program.Syntax;
@@ -896,10 +926,12 @@ pub const Syntax = Program.Syntax;
 /// The caller keeps the newest-language AST, its source and the ZIR generated
 /// from that AST immutable until session deinit, including across rollback.
 pub fn supplySyntax(s: *Session, parsed: *const Syntax) !?[]const u8 {
-    return s.supplyInput(.{ .syntax = parsed });
+    return s.supplyInput(.{ .syntax = parsed }, .scheduled);
 }
 
-fn supplyInput(s: *Session, input: Files.Input) !?[]const u8 {
+const Emission = enum { scheduled, synchronous };
+
+fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8 {
     if (s.state != .discovering) return error.NotRequested;
     errdefer s.rollback();
     const d = &s.state.discovering;
@@ -929,6 +961,7 @@ fn supplyInput(s: *Session, input: Files.Input) !?[]const u8 {
             try files.enqueue(arena, path);
             return path;
         }
+        if (d.queue) |*q| q.work.deinit(q.gpa);
         d.snapshot.release(previous);
         s.state = .relink;
         return null;
@@ -936,7 +969,7 @@ fn supplyInput(s: *Session, input: Files.Input) !?[]const u8 {
     if (d.queue == null) d.queue = try d.snapshot.roots(d.selection);
     var scratch = std.heap.ArenaAllocator.init(s.gpa);
     defer scratch.deinit();
-    while (try d.snapshot.prepare(s, &d.queue.?, &scratch)) |needed| {
+    while (try d.snapshot.prepare(s, &d.queue.?, &scratch, emission)) |needed| {
         if (needed.kind == .bytes) return needed.path;
         try files.enqueue(arena, needed.path);
         const bytes = files.embeds.get(needed.path) orelse return needed.path;
@@ -945,6 +978,7 @@ fn supplyInput(s: *Session, input: Files.Input) !?[]const u8 {
     }
     files.modules = .empty;
     files.selections = null;
+    d.queue.?.work.deinit(s.gpa);
     s.state = .{ .building = d.snapshot };
     try s.jobs.begin();
     return null;
@@ -1003,7 +1037,10 @@ fn rollback(s: *Session) void {
     s.jobs.cancel();
     const keep = if (s.committed) |*prev| &prev.files else &Files.empty;
     switch (s.state) {
-        .discovering => |*d| d.snapshot.release(keep),
+        .discovering => |*d| {
+            if (d.queue) |*q| q.work.deinit(q.gpa);
+            d.snapshot.release(keep);
+        },
         .building => |*a| a.release(keep),
         .idle, .relink => {},
     }
@@ -1039,22 +1076,23 @@ pub fn accept(s: *Session, result: Completion) !bool {
     const units = s.state.building.units.values();
     if (!s.jobs.accept(units, result.ticket, result.code.bytes)) return false;
     errdefer s.cancel();
-    const unit = &units[result.ticket.index];
-    const arena = s.state.building.arena.allocator();
-    unit.state.done = try arena.dupe(u8, result.code.bytes);
-    unit.rows = try arena.dupe(Atom.Row, result.code.rows);
-    for (unit.relocations, result.code.rel32) |*r, offset| r.offset = offset;
+    try units[result.ticket.index].saveCode(s.state.building.arena.allocator(), result.code);
     return true;
 }
 
-/// Only fresh, unissued units still have their IR. Treat opaque code as
-/// effectful. The driver must also account for external link inputs.
+fn hasSyscall(input: ir.Function) bool {
+    for (input.values) |*value| if (value.kind == .syscall) return true;
+    return false;
+}
+
+/// Treat reused and worker-issued code as opaque. The driver must also
+/// account for external link inputs.
 pub fn mayPerformIo(s: *const Session) bool {
     if (s.state != .building) return true;
-    for (s.state.building.units.values()) |*unit| {
-        if (unit.state != .ready) return true;
-        for (unit.state.ready.values) |*value| if (value.kind == .syscall) return true;
-    }
+    for (s.state.building.units.values()) |*unit| switch (unit.state) {
+        .ready => |input| if (hasSyscall(input.*)) return true,
+        .issued, .done => if (unit.may_io) return true,
+    };
     return false;
 }
 
@@ -1154,6 +1192,41 @@ pub fn compileFiles(s: *Session, sources: []const Source, entry: []const u8) ![]
     return s.finish();
 }
 
+test "synchronous supply preserves the runner channel and needs no worker jobs" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const caller = "export fn start() u64 { return leaf(); }\n";
+    const leaf = "fn leaf() u64 { return 42; }\n";
+    const syscall =
+        \\fn leaf() u64 {
+        \\    return asm volatile ("syscall" : [out] "={rax}" (-> u64),
+        \\        : [nr] "{rax}" (39), : .{ .rcx = true, .r11 = true, .memory = true });
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for ([_]struct { source: [:0]const u8, io: bool, reused: usize, units: usize }{
+        .{ .source = caller ++ leaf, .io = false, .reused = 0, .units = 2 },
+        // Move the same leaf. Replayed code is opaque even if originally pure.
+        .{ .source = leaf ++ "export fn start() u64 { return leaf() + 1; }", .io = true, .reused = 1, .units = 2 },
+        .{ .source = caller ++ syscall, .io = true, .reused = 0, .units = 2 },
+        .{ .source = "export fn start() u64 { return 7; }\n" ++ syscall, .io = false, .reused = 0, .units = 1 },
+    }) |step| {
+        var fresh = Session.init(gpa);
+        defer fresh.deinit();
+        const expected = try fresh.compile(step.source, "start");
+        defer gpa.free(expected);
+        _ = try s.request(Files.root, "start");
+        try testing.expectEqual(null, try s.supplyAndGenerate(step.source));
+        try testing.expectEqual(step.io, s.mayPerformIo());
+        const image = try s.finish();
+        defer gpa.free(image);
+        try testing.expectEqualSlices(u8, expected, image);
+        try testing.expectEqual(step.reused, s.committed.?.reused);
+        try testing.expectEqual(step.units, s.committed.?.units.count());
+    }
+}
+
 test "immutable table demands private functions and retargets a reused load and indirect call" {
     const testing = std.testing;
     const tests = @import("tests.zig");
@@ -1198,9 +1271,8 @@ test "immutable table demands private functions and retargets a reused load and 
         if (tests.native) try tests.execute(image, .{ .exited = expected });
 
         _ = try incremental.request(Files.root, null);
-        try testing.expectEqual(null, try incremental.supply(source));
+        try testing.expectEqual(null, try incremental.supplyAndGenerate(source));
         try testing.expectEqual(reused, incremental.state.building.reused);
-        try incremental.generate();
         const obj = try incremental.finish();
         defer gpa.free(obj);
         var resolved = try objects.resolve(gpa, &.{}, &.{.{ .name = "ops.o", .bytes = obj }}, &.{}, "start");

@@ -119,11 +119,10 @@ test "lazy replay stops at the changed importer and keeps only eager exports" {
                 s.cancel();
                 continue :steps;
             }
-            request = try s.supply(file.bytes);
+            request = try s.supplyAndGenerate(file.bytes);
         }
         try testing.expectEqual(null, request);
         try testing.expectEqual(step.action == .relink, s.state == .relink);
-        try s.generate();
         const image = try s.finish();
         defer s.gpa.free(image);
         var fresh = Session.init(s.gpa);

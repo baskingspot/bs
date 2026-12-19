@@ -6079,6 +6079,9 @@ test "a reused call can lend local bytes only while the callee does not publish 
             defer fresh.deinit();
             try testing.expectError(error.UnsupportedBody, fresh.begin(source ++ store, "start"));
             try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+            _ = try s.request("root.zig", "start");
+            try testing.expectError(error.UnsupportedBody, s.supplyAndGenerate(source ++ store));
+            try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
         }
         try tests.checkSource(&s, source ++ "v.items[0] = bytes[0] - 1; }", "start", 41);
         try testing.expectEqual(3, s.committed.?.reused);

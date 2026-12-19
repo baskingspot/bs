@@ -4445,7 +4445,7 @@ pub const Argument = union(enum) {
     inline_callback_type: *const Signature,
     inline_error: struct { status: ir.Ref, names: *error_flow.Capture },
     inline_mask: ir.Ref,
-    inline_optional: struct { child: TypeValue, value: ?union(enum) { integer: wide_literal.Number, float: ExtendedFloat } },
+    inline_optional: *const InlineOptional,
     inline_vector: union(enum) {
         empty: Vector,
         small: IntVector,
@@ -4469,6 +4469,9 @@ pub const Argument = union(enum) {
     inferred_single: Result.Single,
     inferred_packed_pointer: PackedPointer,
 
+    // Only expanded calls need the wide payload. Keep it out of the
+    // instance array retained for every specialized runtime function.
+    pub const InlineOptional = struct { child: TypeValue, value: ?union(enum) { integer: wide_literal.Number, float: ExtendedFloat } };
     pub const InferredRecord = struct { ty: RecordType, passing: pointer.Passing, optional: bool };
     pub const Singleton = enum { null, undefined };
     pub const PackedPointer = struct { carrier: Int, child: Int, offset: u16, in_host: bool, alignment: ?std.mem.Alignment };
@@ -4560,6 +4563,7 @@ pub const Argument = union(enum) {
             .vector_array_arg => |x| b == .vector_array_arg and std.meta.eql(x.ty, b.vector_array_arg.ty) and std.mem.eql(u8, x.bytes, b.vector_array_arg.bytes),
             .enum_arg => b == .enum_arg and std.mem.eql(u8, a.enum_arg, b.enum_arg),
             .union_arg => |u| b == .union_arg and u.same(b.union_arg),
+            .inline_optional => |opt| b == .inline_optional and std.meta.eql(opt.*, b.inline_optional.*),
             .options => a.sameOptions(b),
             .function => a.sameFunction(b),
             .record_type, .type_address => a.sameRecordType(b),

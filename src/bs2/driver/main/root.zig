@@ -341,14 +341,13 @@ const Revision = struct {
                 hash.addBytes(input);
                 hash.addBytes(bytes);
             }
-            requested = try session.supply(bytes);
+            requested = if (command.checkOnly()) try session.supply(bytes) else try session.supplyAndGenerate(bytes);
         }
         if (opts.objects.len + opts.archives.len + opts.c_sources.len != 0) try host.linkInputs(r, opts);
     }
 
     fn emit(r: *Revision, session: *Session) ![]u8 {
         if (r.root.len == 0) return Session.writeArchive(session.gpa, null, r.objects);
-        try session.generate();
         return session.finishWithInputs(r.objects, r.archives);
     }
 

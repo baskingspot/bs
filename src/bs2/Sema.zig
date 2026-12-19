@@ -47051,13 +47051,14 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 const input = try s.inferArgument(i, arg, depth + 1);
                 if (input == .optional_wide and input.optional_wide.runtime) return error.RuntimeArgument;
                 const value = try s.optionalWideOperand(child, input);
-                const result: Program.Argument = .{ .inline_optional = .{ .child = child, .value = if (value) |v| switch (v) {
+                const result = try s.symbols.create(Program.Argument.InlineOptional);
+                result.* = .{ .child = child, .value = if (value) |v| switch (v) {
                     .extended_float => |f| .{ .float = f },
                     else => .{ .integer = try s.comptimeInteger(v) },
-                } else null } };
+                } else null };
                 try s.discardComptimeArgument(start);
                 inline_only = true;
-                break :blk result;
+                break :blk .{ .inline_optional = result };
             } else if (try s.undefinedArgument(undef_type, arg, depth + 1)) |ty| blk: {
                 break :blk .{ .undef_arg = ty };
             } else if (sig.constantFloatType(callee, param.ty)) |ty| blk: {

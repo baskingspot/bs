@@ -2897,12 +2897,22 @@ test "every allocation failure releases the attempt" {
             }
         }
 
+        fn emitEdit(s: *Session, edit: []const Session.Source) ![]u8 {
+            var request: ?[]const u8 = try s.request("root.zig", "answer");
+            for (edit) |file| {
+                try testing.expectEqualStrings(file.path, request.?);
+                request = try s.supplyAndGenerate(file.bytes);
+            }
+            try testing.expectEqual(null, request);
+            return s.finish();
+        }
+
         fn run(allocator: Allocator, recovery: Allocator, base: []const Session.Source, edit: []const Session.Source) !void {
             var s = Session.init(allocator);
             defer s.deinit();
             const initial = try s.compileFiles(base, "answer");
             defer allocator.free(initial);
-            const edited = s.compileFiles(edit, "answer") catch |err| {
+            const edited = emitEdit(&s, edit) catch |err| {
                 try testing.expect(s.state == .idle);
                 s.gpa = recovery;
                 const recovered = try s.compileFiles(base, "answer");
@@ -2921,6 +2931,14 @@ test "every allocation failure releases the attempt" {
     const before = [_]Session.Source{.{ .path = "root.zig", .bytes = revision("", "10") }};
     const after = [_]Session.Source{.{ .path = "root.zig", .bytes = revision("", "11") }};
     try Scenario.check(&before, &after);
+    // The caller is already emitted when the callee requests a lazy import.
+    try Scenario.check(&before, &.{
+        .{ .path = "root.zig", .bytes =
+        \\export fn answer() u8 { return pick(); }
+        \\fn pick() u8 { return @import("std").value; }
+        },
+        .{ .path = "std:std.zig", .bytes = "pub const value: u8 = 17;" },
+    });
     // During rollback a prefix of the ZON documents may already own ZOIR,
     // even when every Zig file still belongs to the previous snapshot.
     const zon: Session.Source = .{ .path = "root.zig", .bytes =
