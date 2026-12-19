@@ -2155,8 +2155,9 @@ test "an aligned slice loaded through a const record pointer retains its element
         \\}
         \\fn edit(r: *const R) usize {
         \\    const memory = r.memory;
-        \\    const p: [*]align(8) u8 = memory.ptr;
+        \\    const p: [*]align(8) u8 = r.memory.ptr;
         \\    p[1] += 2;
+        \\    if (r.memory.len != memory.len) return 0;
         \\    return memory.len;
         \\}
         \\export fn start() usize {
@@ -2168,7 +2169,7 @@ test "an aligned slice loaded through a const record pointer retains its element
     ;
     var files = [_]Session.Source{
         .{ .path = "root.zig", .bytes = root },
-        .{ .path = "state.zig", .bytes = "pos: ?*u8, memory: []align(8) u8," },
+        .{ .path = "state.zig", .bytes = "pos: ?*u8, memory: []align(@alignOf(usize)) u8," },
     };
     var s = Session.init(testing.allocator);
     defer s.deinit();

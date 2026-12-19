@@ -17734,6 +17734,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
                 if (f.value == .record_pointer) return try s.loadOptionalRecordPointer(f.owner, f.value.record_pointer, ptr.ptr, f.offset, ptr.local);
                 if (f.enumeration) |e| return try s.loadTag(ptr.ptr, f.offset, e);
                 if (f.value == .slice and !f.value.slice.optional) return try f.loadSlice(s, ptr, base);
+                if (try f.alignedSlice(s, ptr, base)) |slice| return slice;
                 if (try s.loadRecordPointer(f.owner, f.ty, ptr.ptr, f.offset, ptr.local, base)) |value| return value;
                 return f.embedded(s, ptr);
             }
@@ -27431,6 +27432,15 @@ const PointerField = struct {
     fn embedded(f: PointerField, s: *Sema, ptr: @FieldType(Local, "incomplete_pointer")) !?Local {
         const elem = try f.field.embeddedElement(s, f.file) orelse return null;
         return recordBorrow(elem, try s.fieldPtr(ptr.ptr, f.offset), ptr.writable, ptr.local);
+    }
+
+    fn alignedSlice(f: PointerField, s: *Sema, ptr: @FieldType(Local, "incomplete_pointer"), ref: Inst.Ref) !?Local {
+        const bytes = f.aligned_bytes orelse return null;
+        const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset } } });
+        const len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset + 8 } } });
+        var seq: Sequence = .sliceValue(.{ .elem = .byte, .passing = bytes.passing, .alignment = bytes.alignment }, ref, addr, len);
+        seq.local_storage = ptr.local;
+        return .{ .sequence = seq };
     }
 
     fn valueType(f: PointerField) !Program.Record.FieldType {
@@ -42410,13 +42420,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (f.value == .record) return s.recordCopy(.{ .ty = f.value.record, .ptr = try s.fieldPtr(ptr.ptr, f.offset) });
         if (f.value == .array) return s.copyArrayField(ptr.ptr, f.offset, f.value.array);
         if (f.value == .slice and !f.value.slice.optional) return f.loadSlice(s, ptr, i.toRef());
-        if (f.aligned_bytes) |bytes| {
-            const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset } } });
-            const len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset + 8 } } });
-            var seq: Sequence = .sliceValue(.{ .elem = .byte, .passing = bytes.passing, .alignment = bytes.alignment }, i.toRef(), addr, len);
-            seq.local_storage = ptr.local;
-            return .{ .sequence = seq };
-        }
+        if (try f.alignedSlice(s, ptr, i.toRef())) |slice| return slice;
         if (f.value == .sentinel_slice and f.value.sentinel_slice.optional and f.value.sentinel_slice.end == .zero_byte) {
             // Null slices have no initialized length word.
             const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset } } });
