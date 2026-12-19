@@ -6,6 +6,34 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a selected void field accepts the corresponding void default" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const enabled = false;
+        \\const State = struct { guard: if (enabled) u32 else void = if (enabled) 99 else {}, code: u8 = 43 };
+        \\export fn main() u8 { const state: State = .{}; return state.code; }
+    , "main", 43);
+}
+
+test "nested defaults preserve the constructor's callback table and surrounding fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const lib =
+        \\pub const Table = struct { read: *const fn () u8 };
+        \\fn answer() u8 { return 39; }
+        \\pub const Interface = struct { table: *const Table, buffer: []u8 };
+        \\pub fn make(buf: []u8) Interface { return .{ .table = &.{ .read = answer }, .buffer = buf }; }
+        \\pub const Device = struct { interface: Interface, handle: u8 };
+    ;
+    const root =
+        \\const pkg = @import("device.zig");
+        \\const State = struct { device: pkg.Device = .{ .interface = pkg.make(&.{}), .handle = 3 } };
+        \\export fn main() u8 { const state: State = .{}; return state.device.interface.table.read() + state.device.handle; }
+    ;
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "device.zig", .bytes = lib } }, "main", 42);
+}
+
 test "record defaults use the selected struct and file's own constants" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

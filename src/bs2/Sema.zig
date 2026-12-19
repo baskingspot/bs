@@ -33133,12 +33133,16 @@ fn importedTable(s: *Sema, operand: Inst.Ref, child: *const Program.Record) !ir.
     const literal = try local.readStruct(p, value);
     if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .declaration) return error.TypeMismatch;
     const binding = try local.recordTable(p, child, literal, null);
+    return s.localTable(&local, binding.dependency.kind.literal_aggregate, decl.symbol);
+}
+
+fn localTable(s: *Sema, local: *Sema, literal: constant_data.Table, symbol: ?[]const u8) !ir.Ref {
     var targets: std.ArrayList(Target) = .empty;
     try local.orderedTargets(&targets);
     for (targets.items) |target| try s.visit(target);
-    for (local.queries.items) |*query| try s.evaluation.demand(&query.decl, p);
-    var table = binding.dependency.kind.literal_aggregate;
-    table.symbol = decl.symbol;
+    for (local.queries.items) |*query| try s.evaluation.demand(&query.decl, &local.file.program);
+    var table = literal;
+    table.symbol = symbol;
     const slots = try s.arena.dupe(constant_data.Table.Slot, table.slots);
     for (slots) |*slot| {
         const index = slot.target.callback;
@@ -34174,6 +34178,46 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                 const dest: ErrorDestination = .{ .ptr = ptr, .base = offset + field.offset, .ty = eu };
                 try dest.storeStatus(s, try s.coerce(.{ .literal = code }, byte));
                 initialized += 1;
+                continue;
+            }
+            if (info.value == .void_value) {
+                const file = s.files.by_path.get(record.file).?;
+                if (file != s.file) try s.visit(&.{});
+                const v = try s.globalDefaultOperand(file, record, try owner.scalarBody(body));
+                if (v != .void_value) {
+                    const i = v.toIndex() orelse return error.TypeMismatch;
+                    if (owner.tag(i) != .as_node) return error.TypeMismatch;
+                    const cast = owner.zir.extraData(Inst.As, owner.data(i).pl_node.payload_index).data;
+                    if (cast.dest_type != record.inst.toRef() or cast.operand != .void_value) return error.TypeMismatch;
+                }
+                if (!overridden) initialized += 1;
+                continue;
+            }
+            if (!info.underaligned and (info.nested != null or info.value == .record)) {
+                // Freeze in the declaring file, then install the table and slice
+                // addresses into the local copy, never into the shared image.
+                const child = if (info.nested) |ns| try (try PointerLayout.resolve(s, ns, 0)).materialize(s, ns, .global) else info.value.record;
+                try s.visit(&.{});
+                const bytes = try s.arena.alloc(u8, child.layout.size);
+                const addresses = try constant_data.recordDefault(s, record, child, body, bytes);
+                if (!overridden) {
+                    const src = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = child.layout.alignment, .slots = &.{} } }));
+                    try s.copyToFreshArray(try s.fieldPtr(ptr, offset + field.offset), src, child.layout.size);
+                    initialized += 1;
+                }
+                for (addresses) |address| {
+                    if (address != .named) return error.UnsupportedBody;
+                    const a = address.named;
+                    const value = if (a.literal) |lit| blk: {
+                        var local = Sema.init(s.arena, s.symbols, s.files, lit.source, s.evaluation);
+                        const table = try local.globalTable(.{ .owner = lit.source, .record = lit.table, .literal = lit.index, .named = lit.named, .symbol = null });
+                        break :blk try s.localTable(&local, table, if (lit.named) lit.source.symbol else null);
+                    } else if (a.field.ty == .slice and a.string == null and a.name.len == 0)
+                        try s.coerce(.{ .literal = zeroSizeAddress(a.field.ty.slice.elem.layout().alignment) }, usize_type)
+                    else
+                        return error.UnsupportedBody;
+                    if (!overridden) _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + field.offset + a.field.offset, .value = value } } });
+                }
                 continue;
             }
             const child = info.factory orelse return error.UnsupportedBody;

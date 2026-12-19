@@ -88,7 +88,7 @@ pub const GlobalTable = struct {
     named: bool,
 };
 
-const Address = union(enum) {
+pub const Address = union(enum) {
     named: NamedAddress,
     evaluated: struct { offset: u32, binding: *const Sema.Binding },
 };
@@ -485,6 +485,16 @@ pub fn factoryWord(s: *Sema, child: *const Program.Record, name: []const u8, cal
     return std.mem.readInt(u64, &bytes, .little);
 }
 
+pub fn recordDefault(s: *Sema, record: *const Program.Record, child: *const Program.Record, body: []const Inst.Index, bytes: []u8) ![]const Address {
+    var addresses: std.ArrayList(Address) = .empty;
+    var tables: std.ArrayList(GlobalTable) = .empty;
+    const writer: GlobalWriter = .{ .files = s.files, .decl = s.caller, .sema = s, .addresses = &addresses, .tables = &tables, .tags = .{ .nested = record.inst } };
+    @memset(bytes, 0);
+    try writer.nestedDefault(s.arena, bytes, record, child, body, 0);
+    if (tables.items.len != 0) return error.UnsupportedExpression;
+    return addresses.items;
+}
+
 const GlobalWriter = struct {
     files: *Files,
     decl: Files.Decl,
@@ -533,6 +543,16 @@ const GlobalWriter = struct {
         var origin: Files.Origin = .empty;
         const actual = try w.files.memberType(scratch, file, scope, path, &reached, &origin);
         if (actual.ref != child.inst.toRef() or !std.mem.eql(u8, actual.file.path, child.file)) return error.TypeMismatch;
+    }
+
+    fn nestedDefault(w: GlobalWriter, scratch: Allocator, bytes: []u8, record: *const Program.Record, child: *const Program.Record, body: []const Inst.Index, offset: u32) !void {
+        var writer = w;
+        writer.decl.file = writer.files.by_path.get(record.file).?;
+        writer.decl.decl.src_node = record.baseline;
+        writer.source = .nested_literal;
+        writer.scope = record;
+        const initial = try writer.decl.file.program.globalInit(body, null, child);
+        try writer.nested(scratch, bytes, child, initial.operand, record.inst, offset);
     }
 
     fn nested(w: GlobalWriter, scratch: Allocator, bytes: []u8, child: *const Program.Record, operand: Ref, default_owner: ?Inst.Index, offset: u32) anyerror!void {
@@ -1093,14 +1113,9 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
         }
         if (field.ty == .record and field.default_body != null) {
             const child = field.ty.record;
-            const initial = try defaults.globalInit(field.default_body.?, null, child);
-            var writer = global.?;
-            writer.decl.file = writer.files.by_path.get(record.file).?;
-            writer.decl.decl.src_node = record.baseline;
-            writer.source = .nested_literal;
-            writer.scope = record;
+            const writer = global.?;
             const start = writer.addresses.items.len;
-            try writer.nested(scratch, row[field.offset..][0..child.layout.size], child, initial.operand, record.inst, field.offset);
+            try writer.nestedDefault(scratch, row[field.offset..][0..child.layout.size], record, child, field.default_body.?, field.offset);
             for (init) |item| if (std.mem.eql(u8, item.name, field.name)) {
                 for (writer.addresses.items[start..]) |address| {
                     if (address != .named) continue;
