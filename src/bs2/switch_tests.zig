@@ -1514,6 +1514,28 @@ test "returned switches trap only on selected unreachable prongs" {
     }
 }
 
+test "a runtime union field statement switch joins only paths that did not return" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = union(enum) { add: u8, absent: noreturn, stop };
+        \\const Options = struct { mode: Mode };
+        \\fn run(opts: Options) u8 {
+        \\    var n: u8 = 3;
+        \\    switch (opts.mode) {
+        \\        .stop => return 7,
+        \\        .add => |value| { n += value; },
+        \\        .absent => unreachable,
+        \\    }
+        \\    return n + 1;
+        \\}
+        \\export fn start() u8 {
+        \\    if (run(.{ .mode = .stop }) != 7) return 1;
+        \\    return run(.{ .mode = .{ .add = 38 } });
+        \\}
+    , "start", 42);
+}
+
 test "returned switches on runtime union fields capture only the selected payload" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

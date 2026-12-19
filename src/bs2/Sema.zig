@@ -5171,7 +5171,12 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                             return true;
                         }
                     }
-                    const key, const sw = try s.decodeSwitch(block, depth, .returns);
+                    const operand = try s.infer(p.zir.getSwitchBlock(block).main_operand, depth + 1, null);
+                    if (operand == .tagged_field) {
+                        if (try s.taggedStatement(block, operand, result, stmt, depth)) return true;
+                        continue;
+                    }
+                    const key, const sw = try s.typedSwitch(block, depth, .returns, operand);
                     if (try s.statementSwitch(block, stmt, key, sw, result, depth)) return true;
                     continue;
                 };
@@ -31341,7 +31346,7 @@ fn switchExit(s: *Sema, block: Inst.Index, arm: switch_cases.Arm, result: Progra
     _ = try s.statementArm(block, target, arm.body, result, depth, ret);
 }
 
-fn returnTaggedSwitch(s: *Sema, i: Inst.Index, obj: Local, result: Program.Result, node: Ast.Node.Index, depth: u32) !void {
+fn taggedArms(s: *Sema, i: Inst.Index, obj: Local, depth: u32) !struct { ir.Ref, []const switch_cases.UnionArm } {
     const zir = s.file.program.zir;
     const block = zir.getSwitchBlock(i);
     if (block.has_continue) return error.UnsupportedExpression;
@@ -31350,13 +31355,41 @@ fn returnTaggedSwitch(s: *Sema, i: Inst.Index, obj: Local, result: Program.Resul
     var fields: switch_cases.UnionFields = .empty;
     for (field.ty.variants) |v| try fields.put(s.arena, v.name, v.ty);
     const arms = try switch_cases.unionArms(s.arena, zir, block, &fields, 63 - depth, null);
+    for (arms) |arm| if (arm.selection.tag_capture or arm.selection.capture == .by_ref) return error.UnsupportedExpression;
     const tag = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = field.ptr, .offset = field.offset + pos } } });
+    return .{ tag, arms };
+}
+
+fn taggedStatement(s: *Sema, i: Inst.Index, obj: Local, result: Program.Result, node: Ast.Node.Index, depth: u32) !bool {
+    const tag, const arms = try s.taggedArms(i, obj, depth);
+    const block = s.file.program.zir.getSwitchBlock(i);
+    const ranges = try s.arena.alloc(switch_cases.Range, arms.len);
+    const cases = try s.arena.alloc(switch_cases.Case, arms.len - 1);
+    var sw: switch_cases.Switch = .{ .operand = block.main_operand, .cases = cases, .ranges = ranges, .fallback = undefined };
+    // Keep the original discriminants across uninhabited fields. The last
+    // inhabited field is the fallback after unionArms checks coverage.
+    for (arms, ranges, 0..) |arm, *range, n| {
+        const sel = arm.selection;
+        range.* = .{ .first = arm.field, .last = arm.field };
+        var prong = switch_cases.Arm.init(sel.body, .void_value, sel.index);
+        if (sel.capture == .by_val) {
+            sw.capture = .{ .ref = (block.payload_capture_placeholder.unwrap() orelse i).toRef(), .boolean = false };
+            prong.capture_item = range;
+        }
+        if (n == cases.len) sw.fallback = prong else cases[n] = .{ .ranges = ranges[n..][0..1], .arm = prong };
+    }
+    return s.dispatchStatements(i, .{ .node = node, .key = .typed(byte, tag), .cases = sw, .tagged = &obj }, result, depth);
+}
+
+fn returnTaggedSwitch(s: *Sema, i: Inst.Index, obj: Local, result: Program.Result, node: Ast.Node.Index, depth: u32) !void {
+    const zir = s.file.program.zir;
+    const block = zir.getSwitchBlock(i);
+    const tag, const arms = try s.taggedArms(i, obj, depth);
     s.runtime_depth += 1;
     defer s.runtime_depth -= 1;
     const pending = s.early_returns.items.len;
     for (arms, 0..) |arm, n| {
         const sel = arm.selection;
-        if (sel.tag_capture or sel.capture == .by_ref) return error.UnsupportedExpression;
         defer s.endSelection(i, sel);
         const split = if (n + 1 < arms.len) try s.switchRange(.{ .ty = byte, .ref = tag }, .{ .first = arm.field, .last = arm.field }) else null;
         if (sel.capture == .by_val) {
@@ -43590,10 +43623,16 @@ const StatementSwitch = struct {
     cases: switch_cases.Switch,
     errors: ?*ErrorNames = null,
     payload: ?*const Emitted = null,
+    tagged: ?*const Local = null,
 
     // AstGen shares the switch ref between the success payload and the error.
     // Bind it after branching: result storage is undefined on the error edges.
     fn bind(d: StatementSwitch, s: *Sema, block: Inst.Index, arm: switch_cases.Arm) !void {
+        if (d.tagged) |obj| {
+            const item = arm.capture_item orelse return;
+            const value = try s.variantPayload(obj.*, @intCast(item.first));
+            return s.locals.put(s.arena, d.cases.capture.?.ref, value);
+        }
         const codes = d.errors orelse return s.bindSwitchCapture(d.key, d.cases, arm);
         if (arm.index == null) {
             if (d.payload) |call| try s.bindPayload(block.toRef(), call.*);
