@@ -3636,6 +3636,55 @@ test "union payload aliases follow file edits without forcing unrelated storage"
     try testing.expectEqual(2, session.committed.?.reused);
 }
 
+test "selected union pointer alias preserves the active field and nominal tag" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head =
+        \\const C = struct { const Native = u8; };
+        \\const Ptr = if (C.Native == noreturn) noreturn else *const C.Native;
+        \\const Tag = enum(u8) { first = 7, fp = 23 };
+        \\const Other = enum(u8) { first = 7, fp = 23 };
+        \\const U = union(Tag) { first: Ptr, fp: u8 };
+        \\export fn start() u8 {
+        \\    const v = U{ .fp = 19 };
+    ;
+    const good = head ++ "return v.fp + @backingInt(@as(Tag, v)); }";
+    const before = try session.compile(good, "start");
+    defer gpa.free(before);
+    try testing.expectError(error.TypeMismatch, session.compile(head ++ "return @backingInt(@as(Other, v)); }", "start"));
+    try testing.expectError(error.InactiveUnionField, session.compile(head ++ "_ = v.first; return 42; }", "start"));
+    try testing.expectError(error.TypeMismatch, session.compile(head ++ "switch (v) { .fp => |*x| { x.* = 3; }, .first => unreachable } return v.fp; }", "start"));
+    const after = try session.compile(good, "start");
+    defer gpa.free(after);
+    try testing.expectEqualSlices(u8, before, after);
+    if (tests.native) try tests.execute(after, .{ .exited = 42 });
+}
+
+test "conditional union payload selects only the live type after predicate edits" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const body =
+        \\const U = union(enum) {
+        \\    data: if (enabled) Word else @compileError("dead field"),
+        \\    other: u8,
+        \\    const Word = u16;
+        \\};
+        \\export fn start() u8 {
+        \\    const x = U{ .data = 38 };
+        \\    return @intCast(x.data + @sizeOf(U));
+        \\}
+    ;
+    const good = "const enabled = true;" ++ body;
+    const before = try session.compile(good, "start");
+    defer gpa.free(before);
+    try testing.expectError(error.ComptimeError, session.compile("const enabled = false;" ++ body, "start"));
+    try testing.expectEqualStrings("dead field", session.diagnostic.?.reason.lowering);
+    const after = try session.compile(good, "start");
+    defer gpa.free(after);
+    try testing.expectEqualSlices(u8, before, after);
+    if (tests.native) try tests.execute(after, .{ .exited = 42 });
+}
+
 test "bare tags initialize single-valued union payloads" {
     var session = Session.init(gpa);
     defer session.deinit();

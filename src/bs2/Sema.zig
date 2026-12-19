@@ -6964,7 +6964,7 @@ const LayoutQuery = struct {
                 const ref = try p.scalarBody(body);
                 // A field can name an alias in the union's own namespace.
                 if (q.scalar == null and q.file == q.sema.file) if (ref.toIndex()) |i| {
-                    const alias = p.tag(i) == .decl_val and decl.kind.layout() != .@"packed";
+                    const alias = (p.tag(i) == .decl_val or p.tag(i) == .block) and decl.kind.layout() != .@"packed";
                     if (alias or Program.generic.captureSlot(p.zir, i) != null) break :blk try q.sema.unionPayloadType(q.file, owner, ref);
                 };
                 break :blk ref;
@@ -7718,6 +7718,10 @@ fn selectedScalar(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Scala
         }
         if (cond.no.len != 1 or try p.voidTarget(cond.no[0]) != guard) return error.UnsupportedExpression;
         body = body[2..];
+    }
+    if (body.len == 2 and p.tag(body[0]) == .str and p.tag(body[1]) == .compile_error) {
+        s.diagnostic = try compileErrorDiagnostic(file, baseline, body[1]);
+        return error.ComptimeError;
     }
     if (try p.breakTarget(body[body.len - 1]) != i) return error.UnsupportedExpression;
     const ref = try p.result(body);
@@ -13002,7 +13006,19 @@ fn capturedContainerIn(s: *Sema, owner: Inst.Index, name: []const u8) !Inst.Inde
 fn unionPayloadType(s: *Sema, file: *const Files.File, owner: Inst.Index, ref: Inst.Ref) !Inst.Ref {
     const p = &file.program;
     var ty = ref;
-    if (ref.toIndex()) |i| if (Program.generic.captureSlot(p.zir, i)) |slot| {
+    if (ty.toIndex()) |i| if (p.tag(i) == .block) {
+        var walk: ScalarWalk = .{ .container = .{ .owner = owner, .scope = .local } };
+        var depth: u32 = 0;
+        ty = try s.selectedOperand(file, ty, &walk, &depth, p.zir.getUnionDecl(owner).fields_baseline_src_node);
+        try s.visit(walk.reached.items);
+        // AstGen pushes the field's type coercion into each branch.
+        if (ty.toIndex()) |cast| if (p.tag(cast) == .as_node) {
+            const as = p.zir.extraData(Inst.As, p.data(cast).pl_node.payload_index).data;
+            if (as.dest_type != .type_type) return error.UnsupportedUnionType;
+            ty = as.operand;
+        };
+    };
+    if (ty.toIndex()) |i| if (Program.generic.captureSlot(p.zir, i)) |slot| {
         if (file != s.file) return error.UnsupportedUnionCapture;
         const capture = namespace.captures(&p.zir, owner)[slot].unwrap();
         if (capture == .decl_val) {
@@ -13050,7 +13066,13 @@ fn unionPayloadType(s: *Sema, file: *const Files.File, owner: Inst.Index, ref: I
         const body = try s.files.selectedBody(s.arena, p, init_body, &reached);
         if (body.ptr != init_body.ptr) try s.visit(reached.items);
         ty = try p.result(body);
-        if (body.len != 1 and (body.len != 2 or ty != body[0].toRef())) return error.UnsupportedUnionType;
+        if (body.len == 1) continue;
+        if (ty != body[body.len - 2].toRef()) return error.UnsupportedUnionType;
+        // A qualified child type precedes the pointer constructor in ZIR.
+        for (body[0 .. body.len - 2]) |step| switch (p.tag(step)) {
+            .import, .decl_val, .decl_ref, .ref, .field_ptr, .field_ptr_load => {},
+            else => return error.UnsupportedUnionType,
+        };
     }
     return error.ExpressionTooDeep;
 }

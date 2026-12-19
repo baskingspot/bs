@@ -57,7 +57,7 @@ pub const Declaration = struct {
         if (f.type_body == null and (d.tag == .ordinary or d.tag == .@"extern")) return error.UnsupportedUnionType;
         return .{
             .name = d.zir.nullTerminatedString(f.name),
-            .payload = if (f.type_body) |body| try result(d.zir, d.owner, body, .type) else .void_type,
+            .payload = if (f.type_body) |body| try result(d.zir, d.owner, body, .payload) else .void_type,
             .value = if (f.value_body) |body| try result(d.zir, d.owner, body, .value) else null,
             .align_body = f.align_body,
         };
@@ -91,18 +91,29 @@ pub fn readWithAlignment(zir: *const Zir, owner: Inst.Index) !Declaration {
 }
 
 // Never skip a call, effect or branch to reach a simple result.
-fn result(zir: *const Zir, owner: Inst.Index, body: []const Inst.Index, comptime kind: enum { type, value }) !Inst.Ref {
-    const unsupported = if (kind == .type) error.UnsupportedUnionType else error.UnsupportedUnionValue;
+fn result(zir: *const Zir, owner: Inst.Index, body: []const Inst.Index, comptime kind: enum { type, payload, value }) !Inst.Ref {
+    const unsupported = if (kind == .value) error.UnsupportedUnionValue else error.UnsupportedUnionType;
+    const last = zir.instructions.get(@backingInt(body[body.len - 1]));
+    if (last.tag != .break_inline) return unsupported;
+    const br = last.data.@"break";
+    if (zir.extraData(Inst.Break, br.payload_index).data.block_inst != owner) return unsupported;
     for (body[0 .. body.len - 1]) |i| switch (zir.instructions.items(.tag)[@backingInt(i)]) {
         .dbg_stmt => {},
         .extended => switch (zir.instructions.items(.data)[@backingInt(i)].extended.opcode) {
-            .closure_get => if (kind != .type) return error.UnsupportedUnionCapture,
-            .this, .struct_decl, .tuple_decl, .union_decl, .enum_decl => if (kind != .type) return unsupported,
+            .closure_get => if (kind == .value) return error.UnsupportedUnionCapture,
+            .this, .struct_decl, .tuple_decl, .union_decl, .enum_decl => if (kind == .value) return unsupported,
             else => return unsupported,
         },
-        .decl_val, .decl_ref, .field_ptr, .field_ptr_load, .int_type, .ptr_type, .array_type => if (kind != .type) return unsupported,
+        .decl_val, .decl_ref, .field_ptr, .field_ptr_load, .int_type, .ptr_type, .array_type => if (kind == .value) return unsupported,
+        .block => {
+            // Forward the whole conditional, never an arbitrary block's final value.
+            if (kind != .payload or body.len != 2 or br.operand != i.toRef()) return unsupported;
+            const block = zir.extraData(Inst.Block, zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index);
+            const inner = zir.bodySlice(block.end, block.data.body_len);
+            if (zir.instructions.items(.tag)[@backingInt(inner[inner.len - 1])] != .condbr) return unsupported;
+        },
         .block_inline => {
-            if (kind != .type or body.len != 3 or body[0] != i) return unsupported;
+            if (kind == .value or body.len != 3 or body[0] != i) return unsupported;
             const ptr = zir.instructions.get(@backingInt(body[1]));
             if (ptr.tag != .ptr_type or zir.extraData(Inst.PtrType, ptr.data.ptr_type.payload_index).data.elem_type != i.toRef()) return unsupported;
         },
@@ -110,10 +121,6 @@ fn result(zir: *const Zir, owner: Inst.Index, body: []const Inst.Index, comptime
         .negate => if (kind != .value) return unsupported,
         else => return unsupported,
     };
-    const last = zir.instructions.get(@backingInt(body[body.len - 1]));
-    if (last.tag != .break_inline) return unsupported;
-    const br = last.data.@"break";
-    if (zir.extraData(Inst.Break, br.payload_index).data.block_inst != owner) return unsupported;
     return br.operand;
 }
 
