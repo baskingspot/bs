@@ -7535,6 +7535,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                 return resolver.queryResult(decl, last, &.{}, &.{});
             if (@TypeOf(resolver) != @TypeOf(null) and !c_abi and body.len == 2) if (resolver.enclosing) |scope| {
                 if (try p.selfUnionResult(scope.owner, last.toRef())) |ty| return ty;
+                if (try resolver.localTaggedResult(last.toRef())) |tagged| return .{ .tagged = tagged };
             };
             // Direct union results stay in the expansion, never in an external signature.
             if (@TypeOf(resolver) != @TypeOf(null) and decl.linkage == .normal and body.len == 2 and p.tag(last) == .decl_val and try resolver.unionResult(last.toRef(), c_abi)) return .plain_void;
@@ -7570,6 +7571,8 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             break :blk .{ .optional_union = .{ .payload = payload, .errors = set } };
         }
         if (ty.payload == .void_type) break :blk .{ .error_void = set };
+        if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.localTaggedResult(ty.payload)) |tagged|
+            break :blk .{ .error_tagged = .{ .payload = tagged, .errors = set } };
         if (ty.payload == .noreturn_type) break :blk .{ .error_never = set };
         if (ty.payload.toIndex()) |i| if (p.tag(i) == .vector_type) break :blk try Result.errorVector(try p.literalVector(i), set);
         if (p.typeValue(ty.payload).wordPair()) |int| break :blk .{ .error_wide = .{ .payload = int, .errors = set } };

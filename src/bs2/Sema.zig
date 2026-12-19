@@ -3020,12 +3020,13 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) !Local {
             return s.rootLocal(i);
         },
         .extended => {
+            if (p.data(i).extended.opcode == .union_decl) return .{ .union_type = try s.localUnionDecl(i) };
             if (p.data(i).extended.opcode != .enum_decl and !isTupleDecl(p, i)) return error.UnsupportedCapture;
             const local = try s.infer(ref, 0, null);
             try s.locals.put(s.arena, ref, local);
             return local;
         },
-        .error_set_decl => {},
+        .error_set_decl, .str => {},
         else => if (!directLiteral(p, i)) return error.UnsupportedCapture,
     }
     return s.infer(ref, 0, null);
@@ -12559,7 +12560,17 @@ const NamedParams = struct {
         }
         const u = try s.localUnionDecl(child);
         if (u.fields.count() > 256 or p.zir.getUnionDecl(child).kind != .tagged_enum) return error.UnsupportedSignature;
+        var has_slice = false;
         if (!u.tag_only) for (u.fields.values()) |ty| if (ty != .void_type) {
+            if (try u.slicePayload(ty) != null) {
+                has_slice = true;
+                continue;
+            }
+            if (namespace.structIndex(&p.zir, ty)) |inst| {
+                const record = try p.recordType(inst) orelse return error.UnsupportedSignature;
+                has_slice = has_slice or record.hasBorrow(.any);
+                continue;
+            }
             const value = p.typeValue(ty);
             if (value != .layout_int or !value.layout_int.isWordPair()) _ = try unionScalar(p, ty);
         };
@@ -12573,7 +12584,7 @@ const NamedParams = struct {
             .inst = child,
             .name = name,
             .variants = variants,
-            .has_slice = false,
+            .has_slice = has_slice,
             .tag_offset = storage.tag_offset,
             .layout = storage.layout,
         };
@@ -12630,6 +12641,20 @@ const NamedParams = struct {
             error.UnsupportedSignature => file.program.declaredVariants(params.sema.evaluation.symbols, name, inst, Variants{ .sema = params.sema, .file = file }),
             else => return err,
         };
+    }
+
+    pub fn localTaggedResult(params: *NamedParams, ref: Inst.Ref) !?*const Program.Record.Tagged {
+        const scope = params.enclosing orelse return null;
+        if (scope.source == null or params.call == null or params.file != params.sema.file or scope.factory != null) return null;
+        const p = &params.file.program;
+        const idx = ref.toIndex() orelse return null;
+        const child = if (Program.generic.captureSlot(p.zir, idx)) |slot| blk: {
+            const capture = namespace.captures(&p.zir, scope.owner)[slot].unwrap();
+            if (capture != .instruction) return null;
+            break :blk capture.instruction;
+        } else if (names.isThis(&p.zir, ref)) scope.owner else return null;
+        if (p.tag(child) != .extended or p.data(child).extended.opcode != .union_decl or p.zir.getUnionDecl(child).kind != .tagged_enum) return null;
+        return (try params.capturedUnion(child, "")).tagged;
     }
 
     pub fn taggedResult(params: *NamedParams, ref: Inst.Ref) !?*const Program.Record.Tagged {
@@ -27260,6 +27285,12 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
     if (tagged.captured) {
         const u = try s.localUnionDecl(tagged.inst);
         const slot = try s.unionSlot(u, try s.fieldPtr(ptr, offset));
+        if (operand.toIndex()) |idx| if (p.tag(idx) == .validate_ptr_struct_init) {
+            var fields: [1]aggregate.InitField = undefined;
+            const items = try (stores orelse return error.UnsupportedBody).record(&p.zir, idx, &fields);
+            try s.storeUnion(slot, try s.unionInit(u, items, stores, depth + 1));
+            return false;
+        };
         try s.storeUnion(slot, try s.infer(operand, depth + 1, null));
         return false;
     }
@@ -33479,12 +33510,15 @@ fn payloadPointer(call: Emitted, storage: Inst.Tag) !Local {
     return .{ .pointer = .{ .ty = call.ty.error_scalar.payload.integer, .ptr = call.result_ptr orelse return error.UnsupportedExpression, .writable = error_flow.mutableStorage(storage), .local_storage = true } };
 }
 
+fn taggedCallValue(s: *Sema, call: Emitted) !Local {
+    const ty = call.ty.taggedPayload().?;
+    if (ty.captured) return .{ .union_slot = try s.unionSlot(try s.localUnionDecl(ty.inst), call.result_ptr.?) };
+    return .{ .tagged_field = .{ .ptr = call.result_ptr.?, .ty = ty, .borrows_local = ty.has_slice and call.borrows_local } };
+}
+
 fn bindPayload(s: *Sema, ref: Inst.Ref, call: Emitted) !void {
     if (call.ty == .error_void) return s.bindConst(ref, .void_value);
-    if (call.ty == .error_tagged) {
-        const ty = call.ty.error_tagged.payload;
-        return s.bindConst(ref, .{ .tagged_field = .{ .ptr = call.result_ptr.?, .ty = ty, .borrows_local = ty.has_slice and call.borrows_local } });
-    }
+    if (call.ty == .error_tagged) return s.bindConst(ref, try s.taggedCallValue(call));
     if (call.ty == .error_array) return s.bindConst(ref, try call.arrayValue(s));
     if (call.ty == .error_vector) return s.bindConst(ref, try s.loadVector(try s.vectorSlots(call.result_ptr.?, call.ty.error_vector.payload)));
     if (call.ty == .error_record) {
@@ -41532,7 +41566,7 @@ fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) any
     if ((call.ty == .error_scalar or call.ty == .error_void or call.ty == .error_never) and call.result_ptr == null) return .{ .fallible = call };
     if (call.ty == .wide or call.ty == .extended) return s.wideResult(call);
     if (call.ty == .array) return call.arrayValue(s);
-    if (call.ty == .tagged) return .{ .tagged_field = .{ .ptr = call.result_ptr.?, .ty = call.ty.tagged, .borrows_local = call.ty.tagged.has_slice and call.borrows_local } };
+    if (call.ty == .tagged) return s.taggedCallValue(call);
     if (call.ty == .record) return .{ .record = call.recordValue() };
     if (call.ty == .const_record_ptr) return .{ .record = .{ .ty = call.ty.const_record_ptr, .ptr = call.value, .borrow = .immutable_data } };
     if (call.ty == .optional_record) return .{ .optional_record = call.recordValue() };
@@ -44811,6 +44845,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     const tuples = try s.arena.alloc(TupleValue, instance.len);
     var first_table: ?struct { index: usize, table: Table } = null;
     var inline_only = named.union_result != null;
+    if (spec == null) if (sig.result.taggedPayload()) |ty| {
+        inline_only = inline_only or ty.captured;
+    };
     // A method must not outlive the enum its factory borrowed from this lowering.
     if (decl.enclosing) |owner| if (owner.factory) |f| {
         inline_only = inline_only or f.parent != null or borrowsEnum(f.args);

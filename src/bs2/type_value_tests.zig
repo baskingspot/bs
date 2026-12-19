@@ -3094,6 +3094,36 @@ test "union function fields keep the checked body across comptime writes" {
     try testing.expectError(error.TypeMismatch, session.compile(head ++ "x.f = U.bad; return first; }", "start"));
 }
 
+test "local union methods return a different union and forward its slice" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\fn run() !u8 {
+        \\    const Label = struct { text: []const u8 };
+        \\    const Result = union(enum) {
+        \\        none, bytes: []const u8,
+        \\        fn forward(self: @This()) @This() { return self; }
+        \\    };
+        \\    const Input = union(enum) {
+        \\        label: Label, empty,
+        \\        fn read(self: @This()) !Result {
+        \\            switch (self) {
+        \\                .label => |v| return .{ .bytes = v.text },
+        \\                .empty => return error.Empty,
+        \\            }
+        \\        }
+        \\    };
+        \\    const Box = struct { input: Input };
+        \\    var box: Box = .{ .input = .{ .label = .{ .text = "a*" } } };
+        \\    _ = &box;
+        \\    const result = try box.input.read();
+        \\    const copy = result.forward();
+        \\    switch (copy) { .bytes => |bytes| return bytes[1], else => return 0 }
+        \\}
+        \\export fn start() u8 { return run() catch 1; }
+    , "start", 42);
+}
+
 test "constructed unions and their generated tags share identity by capture" {
     var session = Session.init(gpa);
     defer session.deinit();
