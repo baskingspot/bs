@@ -153,6 +153,43 @@ test "sibling array aliases retain size and field alignment across edits" {
     }
 }
 
+test "record layout follows a sibling union folded from scoped result types" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const api =
+        \\pub const Op = union(enum) {
+        \\    read: Read, close: Close,
+        \\    const Read = struct { const E = error{Failed}; pub const Result = E!
+    ;
+    const tail =
+        \\; };
+        \\    const Close = struct { pub const Result = u8; };
+        \\    const Tag = @typeInfo(Op).@"union".tag_type.?;
+        \\    pub const Output = make: {
+        \\        const info = @typeInfo(Op).@"union";
+        \\        var types: [info.field_names.len]type = undefined;
+        \\        for (info.field_types, &types) |F, *ty| ty.* = F.Result;
+        \\        break :make @Union(.auto, Tag, info.field_names, &types, &@splat(.{}));
+        \\    };
+        \\    pub const Completion = struct { result: Output, marker: u8 };
+        \\};
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const R = @import("api.zig").Op.Completion;
+        \\export fn start() usize {
+        \\    return @sizeOf(R) * 10000 + @alignOf(R) * 100 + @offsetOf(R, "marker");
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = undefined },
+    };
+    inline for (.{ u32, u64, u32 }) |T| {
+        files[1].bytes = api ++ @typeName(T) ++ tail;
+        const R = struct { result: union(enum) { read: error{Failed}!T, close: u8 }, marker: u8 };
+        try tests.checkFiles(&s, &files, "start", @sizeOf(R) * 10000 + @alignOf(R) * 100 + @offsetOf(R, "marker"));
+    }
+}
+
 test "by-value records follow an imported union tag across the zero-bit boundary" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

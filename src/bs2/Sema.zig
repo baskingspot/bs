@@ -6938,7 +6938,7 @@ const LayoutQuery = struct {
             if (container != .main_struct_inst and try PointerLayout.siblingDecl(p, .{ .owner = container, .scope = .file }, path) != null) return true;
             if (p.tag(i) == .decl_val) {
                 const alias = p.decls.get(path.start.decl) orelse continue;
-                if (try PointerLayout.conditionalAlias(p, alias)) return true;
+                if (try PointerLayout.blockAlias(p, alias) != null) return true;
             }
         }
         return false;
@@ -11600,9 +11600,13 @@ const NamedParams = struct {
     }
 
     pub fn taggedResult(params: *NamedParams, ref: Inst.Ref) !?*const Program.Record.Tagged {
-        const s = params.sema;
         var fields: [names.max_fields][]const u8 = undefined;
         const target = try names.read(&params.file.program.zir, ref, null, &fields);
+        return params.taggedResultPath(target);
+    }
+
+    fn taggedResultPath(params: *NamedParams, target: names.Path) !?*const Program.Record.Tagged {
+        const s = params.sema;
         var reached: std.ArrayList(Files.Namespace) = .empty;
         const def = try s.typeDefinition(params.file, target, &reached);
         if (def.initializer) |owner| {
@@ -28361,12 +28365,19 @@ const PointerLayout = struct {
         return fileContainerName(member.file, index) catch null;
     }
 
-    fn conditionalAlias(p: *const Program, alias: Program.Decl) !bool {
-        if (alias.kind != .@"const" or alias.linkage != .normal or alias.type_body != null) return false;
-        const root = (try p.result(alias.value_body orelse return false)).toIndex() orelse return false;
-        if (p.tag(root) != .block) return false;
+    fn blockAlias(p: *const Program, alias: Program.Decl) !?Inst.Index {
+        if (alias.kind != .@"const" or alias.linkage != .normal or alias.type_body != null) return null;
+        const root = (try p.result(alias.value_body orelse return null)).toIndex() orelse return null;
+        if (p.tag(root) != .block) return null;
         try p.checkDecl(alias);
-        return true;
+        return root;
+    }
+
+    fn reifiesUnion(p: *const Program, block: Inst.Index) !bool {
+        const body = p.blockBody(block);
+        if (body.len == 0 or p.tag(body[body.len - 1]) != .@"break") return false;
+        const result = (try p.result(body)).toIndex() orelse return false;
+        return p.tag(result) == .extended and p.data(result).extended.opcode == .reify_union;
     }
 
     fn fieldErrors(s: *Sema, p: *const Program, scope: ?names.Container, path: names.Path, reached: *std.ArrayList(Files.Namespace)) !Program.ErrorSet {
@@ -28568,14 +28579,21 @@ const PointerLayout = struct {
                 if (try reflectedTag(s, bound, child != ref, field)) |layout| return layout;
             }
             if (child != ref) break :blk null;
-            if (path.fields.len == 0 and try conditionalAlias(p, alias)) {
+            if (path.fields.len == 0) if (try blockAlias(p, alias)) |block| {
                 if (depth >= 64) return error.ExpressionTooDeep;
+                if (try reifiesUnion(p, block)) {
+                    // Fold in the declaring namespace, as for a function result.
+                    const parent = try fileContainerName(file, scope.?.owner);
+                    var params: NamedParams = .{ .sema = s, .file = file, .enclosing = null };
+                    const tagged = try params.taggedResultPath(.init(.{ .decl = parent }, &.{path.start.decl})) orelse return error.UnsupportedSignature;
+                    return tagged.layout;
+                }
                 var walk: ScalarWalk = .{ .reached = reached.* };
                 var level = depth;
                 const selected = try s.selectedInitializer(bound, &walk, &level);
                 reached.* = walk.reached;
                 return storage(s, file, scope, selected, field, level, reached);
-            }
+            };
             const member = try s.files.memberType(s.arena, file, scope, path, reached, &origin);
             const inst = member.ref.toIndex() orelse return storage(s, member.file, null, member.ref, field, depth, reached);
             if (member.file.program.tag(inst) == .array_type) {
