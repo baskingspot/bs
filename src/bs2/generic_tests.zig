@@ -314,6 +314,45 @@ test "anytype preserves null terminated C pointer arrays" {
     , "start", 40);
 }
 
+test "anytype forwards a many pointer to optional opaque pointers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn address(ptr: anytype) usize {
+        \\    switch (@typeInfo(@TypeOf(ptr))) {
+        \\        .pointer => |info| {
+        \\            const name = @typeName(info.child);
+        \\            if (name.len != 11 or name[0] != '?' or name[1] != '*') return 1;
+        \\            return @intFromPtr(ptr);
+        \\        },
+        \\        else => return 2,
+        \\    }
+        \\}
+        \\export fn start() usize {
+        \\    const view: []const ?*anyopaque = @as(*const [2]?*anyopaque, @ptrFromInt(4096));
+        \\    return address(view.ptr);
+        \\}
+    , "start", 4096);
+}
+
+test "anytype forwards a record pointer selected by field name" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct { x: u8 };
+        \\fn set(ptr: anytype) void { ptr.x = 42; }
+        \\fn forward(ptr: *S) void {
+        \\    const args = .{ptr};
+        \\    set(@field(args, "0"));
+        \\}
+        \\export fn start() u8 {
+        \\    var obj: S = .{ .x = 3 };
+        \\    forward(&obj);
+        \\    return obj.x;
+        \\}
+    , "start", 42);
+}
+
 test "a factory freezes tuples built from function parameters across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

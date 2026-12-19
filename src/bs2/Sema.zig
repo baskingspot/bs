@@ -20026,8 +20026,13 @@ fn typeSpelling(s: *Sema, ty: Program.TypeValue) anyerror![]const u8 {
         },
         .small, .layout_int => |int| return s.arena.print("{c}{d}", .{ @as(u8, if (int.signedness() == .signed) 'i' else 'u'), int.bits() }),
         .single_pointer => |ptr| {
-            if (ptr.alignment != null or ptr.child != .scalar) return error.UnsupportedExpression;
-            return s.arena.print("{s}*{s}{s}{s}", .{ if (ptr.optional) "?" else "", if (ptr.writable) "" else "const ", if (ptr.is_volatile) "volatile " else "", try s.typeSpelling(try scalarTypeValue(ptr.child.scalar)) });
+            if (ptr.alignment != null) return error.UnsupportedExpression;
+            const child: Program.TypeValue = switch (ptr.child) {
+                .scalar => |scalar| try scalarTypeValue(scalar),
+                .incomplete => |id| if (id == null and !ptr.allow_zero) .{ .ref = .anyopaque_type } else return error.UnsupportedExpression,
+                else => return error.UnsupportedExpression,
+            };
+            return s.arena.print("{s}*{s}{s}{s}", .{ if (ptr.optional) "?" else "", if (ptr.writable) "" else "const ", if (ptr.is_volatile) "volatile " else "", try s.typeSpelling(child) });
         },
         .pointer => |ptr| {
             if (ptr.attrs.alignment != null) return error.UnsupportedExpression;
@@ -45277,7 +45282,7 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
     };
     const projected = switch (p.tag(address)) {
         .elem_ptr_node, .elem_ptr => true,
-        .decl_ref, .field_ptr, .as_node, .param_anytype => elem == .record,
+        .decl_ref, .field_ptr, .field_ptr_named_load, .as_node, .param_anytype => elem == .record,
         .extended => elem == .record and !extendedAlloc(p, address),
         else => false,
     };
@@ -47327,8 +47332,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     } };
                 }
                 if (value == .slice_ptr) {
-                    if (value.slice_ptr.elem == .address and !param.is_comptime) {
-                        inline_only = true;
+                    const elem = value.slice_ptr.elem;
+                    if (!param.is_comptime and (elem == .address or (elem == .scalar and elem.scalar == .optional_context))) {
+                        if (value.slice_ptr.local_storage) frame.local.data = true;
                         break :blk try named.inlineLocal(index, value);
                     }
                     op.inferred = .{ .many = value.slice_ptr };
