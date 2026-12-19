@@ -57,6 +57,29 @@ test "a defaulted imported packed field keeps its type when passed by value" {
     try tests.checkFiles(&s, &.{ root, flags }, "probe", 3);
 }
 
+test "nested packed defaults share the outer bit image across a word boundary" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn probe() u8 {
+        \\    const Outer = packed struct {
+        \\        prefix: u5 = 17,
+        \\        inner: packed struct {
+        \\            first: u51 = 0x123456789abcd,
+        \\            middle: u16 = 0x5aff,
+        \\            last: u5 = 19,
+        \\        } = .{},
+        \\        suffix: u3 = 5,
+        \\    };
+        \\    var x = Outer{};
+        \\    if (@as(i80, @bitCast(x)) >= 0) return 0;
+        \\    x.inner.middle += 1;
+        \\    if (@as(u80, @bitCast(x)) != 0xb35b002468acf13579b1) return 0;
+        \\    return x.inner.last;
+        \\}
+    , "probe", 19);
+}
+
 test "packed literals read narrow mutable globals at runtime" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

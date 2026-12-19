@@ -8080,7 +8080,7 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
         .packed_record => |r| blk: {
             const ty = try s.packedLayout(.{ .file = s.files.by_path.get(r.file).?, .ref = r.inst.toRef() }, &walk, 0);
             const bits = try s.packedNumber(.{ .record = ty }, file, initializer, &walk, 0, record.baseline, record.inst.toRef());
-            break :blk .{ .integer = .{ .number = bits, .ty = r.int } };
+            break :blk .{ .integer = .{ .number = bits.small, .ty = r.int } };
         },
         .wide, .vector, .record, .optional_record, .error_union, .optional_single, .optional_many, .many => return error.UnsupportedBody,
         .record_pointer, .context, .optional_context, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .callback, .optional_error, .optional_storage, .layout_only => unreachable,
@@ -9533,6 +9533,13 @@ fn wideBitCast(s: *Sema, ref: Inst.Ref, to: Int, depth: u32) !Local {
     if (input == .sequence and to.bits() == 128) {
         const seq = try s.byteArray(input, 128);
         return s.loadWide(seq.ptr, to);
+    }
+    if (input == .packed_words and input.packed_words.ty == .record) {
+        const record = input.packed_words;
+        const carrier = record.ty.record.carrier;
+        if (carrier.bits() != to.bits()) return error.InvalidBitCast;
+        const pair = try s.loadWide(record.ptr, carrier);
+        return .{ .wide = try s.reinterpretPair(pair.wide, to) };
     }
     if (input != .wide) return error.InvalidBitCast;
     return .{ .wide = try s.reinterpretPair(input.wide, to) };
@@ -21565,31 +21572,27 @@ fn enumFieldValue(s: *Sema, ty: *const Enum, ref: Inst.Ref, depth: u32) !ir.Ref 
     return local.enum_value.ref;
 }
 
-fn packedNumber(s: *Sema, ty: PackedField, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWalk, depth: u32, baseline: Ast.Node.Index, default_owner: ?Inst.Ref) anyerror!Literal {
-    if (ty == .void_value) return if (ref == .void_value) 0 else error.TypeMismatch;
+fn packedNumber(s: *Sema, ty: PackedField, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWalk, depth: u32, baseline: Ast.Node.Index, default_owner: ?Inst.Ref) anyerror!Number {
+    if (ty == .void_value) return if (ref == .void_value) .{ .small = 0 } else error.TypeMismatch;
     if (ty == .record) {
         const literal = try s.readStruct(&file.program, ref.toIndex() orelse return error.TypeMismatch);
         if (literal.ty != default_owner) {
             const target = if (default_owner) |owner| try s.packedMemberType(&file.program, file.program.zir.typeDecls(owner.toIndex().?), literal.ty) else literal.ty;
             try s.checkPackedLiteral(ty.record, file, target, walk);
         }
-        const v = try s.packedRecord(ty.record, .{ .file = file, .fields = literal.fields, .baseline = baseline }, walk, depth + 1);
-        return v.raw;
+        const words = if (ty.record.carrier.bits() > 64) try s.wordBuffer(ty.record.carrier) else null;
+        const v = try s.packedRecord(ty.record, .{ .file = file, .fields = literal.fields, .baseline = baseline, .words = words }, walk, depth + 1);
+        if (words) |bytes| return Number.fromBytes(s.arena, bytes);
+        return .{ .small = v.raw };
     }
-    if (ty == .tag) {
-        const tag = try enumLiteral(&file.program, ty.tag, ref);
-        return tag;
-    }
+    if (ty == .tag) return .{ .small = try enumLiteral(&file.program, ty.tag, ref) };
     const value = try s.scalarExpr(file, ref, walk, depth + 1, baseline);
-    if (ty == .extended_float) return (try s.extendedCast(ty.extended_float, try value.number(), false)).bits();
-    if (ty == .float) {
-        const bits = try value.floatBits(ty.float, false);
-        return bits;
-    }
-    if (ty == .boolean and value == .boolean) return @intFromBool(value.boolean);
+    if (ty == .extended_float) return .{ .small = (try s.extendedCast(ty.extended_float, try value.number(), false)).bits() };
+    if (ty == .float) return .{ .small = try value.floatBits(ty.float, false) };
+    if (ty == .boolean and value == .boolean) return .{ .small = @intFromBool(value.boolean) };
     if (ty != .integer or value != .integer) return error.TypeMismatch;
     if (!ty.integer.fits(value.integer.number)) return error.OutOfRange;
-    return value.integer.number;
+    return .{ .small = value.integer.number };
 }
 
 const PackedInit = struct {
@@ -22423,8 +22426,8 @@ fn packedRecord(s: *Sema, record: PackedType, input: PackedInit, walk: *ScalarWa
             break :blk try s.packedNumber(ty, input.file, input.fields[entry.value].operand, walk, depth, input.baseline, null);
         } else if (record.overlay) continue else default orelse return error.MissingMember;
         if (input.words) |bytes| {
-            try (Number{ .small = n }).writeField(bytes, field.slot.offset, ty.carrier());
-        } else try value.put(field.slot.offset, ty.carrier(), @intCast(n));
+            try n.writeField(bytes, field.slot.offset, ty.carrier());
+        } else try value.put(field.slot.offset, ty.carrier(), @intCast(n.small));
     }
     if (supplied.count() != 0) return error.MissingMember;
     return value;
