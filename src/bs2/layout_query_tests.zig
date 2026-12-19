@@ -640,6 +640,28 @@ test "file-level field alias selects void without demanding the other arm" {
     try tests.checkFiles(&s, &files, "start", 2);
 }
 
+test "a slice of a pointed union record writes through to its array" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Body = extern struct { tag: u16, data: [4]u8 };
+        \\const U = extern union { body: Body, raw: u64 };
+        \\fn fill(u: *U, src: []const u8) void {
+        \\    u.body.tag = 31;
+        \\    const n = src.len;
+        \\    @memcpy(u.body.data[0..n], src[0..]);
+        \\    if (n < u.body.data.len) u.body.data[n] = 9;
+        \\}
+        \\export fn start() u32 {
+        \\    var u: U = undefined;
+        \\    fill(&u, "abc");
+        \\    const data = u.body.data;
+        \\    return @as(u32, data[0]) * 10000 + @as(u32, data[2]) * 100 + data[3];
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 979909);
+}
+
 test "extern union storage follows qualified record payloads across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

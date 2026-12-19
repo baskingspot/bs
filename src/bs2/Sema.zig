@@ -18893,7 +18893,15 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             if (obj == .tagged_field or obj == .union_value or obj == .union_slot) return try s.loadVariant(obj, name);
             if (obj == .incomplete_pointer) {
                 const ptr = obj.incomplete_pointer;
-                if (try s.pointedUnion(ptr)) |slot| return try s.loadVariant(.{ .union_slot = slot }, name);
+                if (try s.pointedUnion(ptr)) |slot| {
+                    const member = try s.unionMember(slot, name);
+                    if (p.tag(inst) == .field_ptr and member == .record) {
+                        var storage = slot;
+                        storage.writable = ptr.writable;
+                        return try storage.address(s, member, name, base);
+                    }
+                    return try slot.read(s, member, name);
+                }
                 const f = try s.pointerField(ptr.identity, name);
                 if (f.value == .record_pointer) return try s.loadOptionalRecordPointer(f.owner, f.value.record_pointer, ptr.ptr, f.offset, ptr.local);
                 if (f.value == .packed_record) return try s.loadPackedField(ptr.ptr, f.offset, f.value.packed_record);
