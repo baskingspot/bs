@@ -9,6 +9,40 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a many pointer counts rows while a row address counts scalars" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\export fn start() usize {
+        \\    var grid = [4][3]u16{ .{ 2, 3, 5 }, .{ 7, 11, 13 }, .{ 17, 19, 23 }, .{ 29, 31, 37 } };
+        \\    const first = &grid[0];
+        \\    const rows: [*][3]u16 = @ptrCast(first);
+        \\    const last = rows + 3;
+        \\    const row: []u16 = &last[0];
+        \\    const scalar_count = &row[1] - &grid[1][2];
+        \\    return (last - rows) * 100 + scalar_count * 10 + row[2];
+        \\}
+    ;
+    // Row 3, scalar positions 10 and 5, final element 37.
+    try tests.checkSource(&s, source, "start", 387);
+}
+
+test "comptime distance cannot expose the placement of unrelated allocations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.RuntimeArgument, s.begin(
+        \\export fn start() usize {
+        \\    comptime {
+        \\        var a: [3]u32 = undefined;
+        \\        var b: [5]u32 = undefined;
+        \\        const n = &b[3] - &a[1];
+        \\        if (n == 0) unreachable;
+        \\    }
+        \\    return 0;
+        \\}
+    , "start"));
+}
+
 test "many pointer parameters follow imported record aliases across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

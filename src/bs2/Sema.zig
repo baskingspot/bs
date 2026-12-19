@@ -14444,6 +14444,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             return if (base == .pointer or base == .slice_address or base == .packed_ptr or (base == .sequence and base.sequence.array_ptr)) base else error.TypeMismatch;
         },
         .elem_ptr_node => return switch (try s.checkedElement(s.elementTarget(ref).?, depth, .borrow)) {
+            .row => |row| arrayAddress(row),
             .literal_view => |view| .{ .literal_view = view },
             .function => |value| .{ .function = value },
             .integer => |ptr| .{ .pointer = ptr },
@@ -15343,6 +15344,19 @@ fn packedOperand(s: *Sema, ref: Inst.Ref, depth: u32) !Local {
     return .{ .byte_vector = .{ .lane = v.lane, .mask_width = width, .operand = .{ .kind = .address, .ref = ptr } } };
 }
 
+// *[N]T measures distance in T, whereas [*][N]T counts entire rows.
+fn distanceAddress(value: Local) ?struct { ptr: ir.Ref, elem: Program.Element } {
+    return switch (value) {
+        .sequence => |seq| if (seq.array_ptr) .{ .ptr = seq.ptr, .elem = seq.elem } else null,
+        .slice_ptr => |ptr| .{ .ptr = ptr.ptr, .elem = ptr.elem },
+        .packed_ptr => |ptr| if (ptr.slot.ty == .integer) .{ .ptr = ptr.ptr, .elem = .{ .scalar = .{ .integer = ptr.slot.ty.integer } } } else null,
+        else => blk: {
+            const address = FieldAddress.fromLocal(value) catch return null;
+            break :blk .{ .ptr = address.ptr, .elem = address.elem };
+        },
+    };
+}
+
 fn binaryValue(s: *Sema, i: Inst.Index, tag: Inst.Tag, lhs: Local, rhs: Local) anyerror!Local {
     if (lhs.integerVector() and (rhs == .indirect_vector or rhs == .vector_arg)) {
         const ty = if (rhs == .indirect_vector) rhs.indirect_vector.ty else rhs.vector_arg.ty;
@@ -15449,6 +15463,17 @@ fn binaryValue(s: *Sema, i: Inst.Index, tag: Inst.Tag, lhs: Local, rhs: Local) a
         }
         return .{ .float_vector = refs };
     }
+    if (tag == .sub and rhs != .integer) if (distanceAddress(lhs)) |a| {
+        const b = distanceAddress(rhs) orelse return error.TypeMismatch;
+        if (a.elem == .incomplete or !a.elem.same(b.elem)) return error.TypeMismatch;
+        const stride = a.elem.layout().size;
+        if (stride == 0) return error.TypeMismatch;
+        const known = s.evaluation.depth != 0 or (s.values.items[a.ptr].kind == .constant and s.values.items[b.ptr].kind == .constant);
+        const bytes = try s.binary(if (known) .sub else .sub_wrap, usize_type, .typed(usize_type, a.ptr), .typed(usize_type, b.ptr));
+        const kind = &s.values.items[bytes.value.ref].kind;
+        if (s.evaluation.depth != 0 and kind.* == .binary) kind.binary.pointer_check = .distance;
+        return .{ .integer = if (stride == 1) bytes else try s.binary(if (known) .div else .div_exact, usize_type, bytes, .{ .literal = stride }) };
+    };
     if ((tag == .add or tag == .sub) and lhs == .slice_ptr and rhs == .integer) {
         var ptr = lhs.slice_ptr;
         if (ptr.extent != null) return error.UnsupportedExpression;
@@ -19055,6 +19080,7 @@ fn pointerAt(s: *const Sema, ref: Inst.Ref) ?Pointer {
 }
 
 const ElementAddress = union(enum) {
+    row: Sequence,
     literal_view: LiteralView,
     union_slot: UnionSlot,
     vector: Sequence,
@@ -19127,7 +19153,7 @@ fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !Elem
     const index = try s.coerce(operand, usize_type);
     const seq = switch (base) {
         .slice_ptr => |ptr| blk: {
-            if (ptr.elem != .record and (ptr.elem != .scalar or ptr.elem.scalar != .integer)) return error.TypeMismatch;
+            if (ptr.elem != .row and ptr.elem != .record and (ptr.elem != .scalar or ptr.elem.scalar != .integer)) return error.TypeMismatch;
             break :blk try ptr.indexed(s, target.lhs, index);
         },
         .sequence => base.sequence,
@@ -19144,6 +19170,7 @@ fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !Elem
             .local_storage = seq.local_storage,
         } };
     }
+    if (seq.elem == .row and use == .borrow) return .{ .row = try s.rowElement(seq, target.lhs, index, target.lhs) };
     if (seq.elem == .vector) {
         if (use != .store or !writableElement(seq, target.lhs)) return error.TypeMismatch;
         return .{ .vector = try s.vectorSlots(try s.elementPtr(seq, index), seq.elem.vector) };
@@ -19581,8 +19608,9 @@ const PointerCast = struct {
         // the layout of an enclosing record. Comptime checks the allocation.
         const byte_array = target == .single_pointer and source == .sequence and source.sequence.array_ptr and source.sequence.elem.same(.byte);
         const scalar_view = target == .array_pointer and source == .pointer;
+        const array_view = target == .array_pointer and source == .sequence and source.sequence.array_ptr and source.sequence.elem.same(.{ .scalar = child });
         const interpreted = s.evaluation.depth != 0 and source != .packed_ptr and (source != .pointer or !source.pointer.is_volatile);
-        if (byte_array or scalar_view or interpreted) {
+        if (byte_array or scalar_view or array_view or interpreted) {
             // A byte slice can report a size without reading an auto-layout
             // record. Reinterpreting the record itself needs a defined layout.
             if (source == .record and source.record.ty.kind == .auto) return error.TypeMismatch;
@@ -19590,7 +19618,9 @@ const PointerCast = struct {
                 if (target.array_pointer.ty.len * @as(u64, child.layout().size) > source.pointer.element().layout().size) return error.TypeMismatch;
             } else if (!interpreted) {
                 const seq = source.sequence;
-                if (child.layout().size > try Program.Array.storageCount(try seq.fixedLen(s), seq.sentinel)) return error.TypeMismatch;
+                const count = try Program.Array.storageCount(try seq.fixedLen(s), seq.sentinel);
+                const len = if (array_view) target.array_pointer.ty.len else 1;
+                if (@as(u64, len) * child.layout().size > @as(u64, count) * seq.elem.layout().size) return error.TypeMismatch;
             }
             if (source == .pointer and source.pointer.ty.bits() != source.pointer.element().layout().size * 8) return error.UnsupportedExpression;
             if (child.integer.bits() != child.layout().size * 8) return error.TypeMismatch;
@@ -19752,9 +19782,11 @@ fn pointerCast(s: *Sema, owner: Inst.Ref, target: Program.Result.Slice, source: 
         .sequence => |seq| blk: {
             if (seq.array) return error.UnsupportedSignature;
             var ptr = seq.many(s);
-            ptr.extent = seq.len;
-            if (mode.isMany() and ptr.sentinel != null and s.evaluation.depth == 0)
+            if (mode.isMany() and seq.array_ptr and elem == .row and elem.row.element().same(seq.elem) and elem.row.len() == try seq.fixedLen(s)) {
+                ptr.elem = elem;
+            } else if (mode.isMany() and ptr.sentinel != null and s.evaluation.depth == 0) {
                 ptr.extent = (try s.binary(.add, usize_type, .typed(usize_type, seq.len), .{ .literal = 1 })).value.ref;
+            } else ptr.extent = seq.len;
             break :blk ptr;
         },
         .optional_slice => |seq| blk: {
@@ -23866,8 +23898,22 @@ fn offsetPtr(s: *Sema, ptr: ir.Ref, index: ir.Ref, size: u64, op: ir.Op) !ir.Ref
     const offset = try s.binary(.mul, usize_type, Operand.typed(usize_type, index), .{ .literal = size });
     const result = (try s.binary(op, usize_type, Operand.typed(usize_type, ptr), offset)).value.ref;
     const kind = &s.values.items[result].kind;
-    if (s.evaluation.depth != 0 and kind.* == .binary) kind.binary.pointer_offset = true;
+    if (s.evaluation.depth != 0 and kind.* == .binary) kind.binary.pointer_check = .offset;
     return result;
+}
+
+fn rowElement(s: *Sema, seq: Sequence, base: Inst.Ref, index: ir.Ref, owner: Inst.Ref) !Sequence {
+    const proof = s.offsetProof(seq.alignment, seq.allow_zero, seq.elem, index);
+    return .{
+        .elem = if (seq.elem == .row) seq.elem.row.element() else .{ .vector = seq.elem.vector_row.vector },
+        .array = true,
+        .ptr = try s.elementPtr(seq, index),
+        .len = try s.coerce(.{ .literal = if (seq.elem == .row) seq.elem.row.len() else seq.elem.vector_row.len }, usize_type),
+        .alignment = proof.alignment,
+        .allow_zero = proof.allow_zero,
+        .writer = if (writableElement(seq, base)) owner else .none,
+        .local_storage = seq.local_storage,
+    };
 }
 
 fn writableElement(seq: Sequence, base: Inst.Ref) bool {
@@ -24672,17 +24718,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             return .{ .vector_storage = lanes };
         }
         if (seq.elem == .row or seq.elem == .vector_row) {
-            const proof = s.offsetProof(seq.alignment, seq.allow_zero, seq.elem, start);
-            const row: Sequence = .{
-                .elem = if (seq.elem == .row) seq.elem.row.element() else .{ .vector = seq.elem.vector_row.vector },
-                .array = true,
-                .ptr = try s.elementPtr(seq, start),
-                .len = try s.coerce(.{ .literal = if (seq.elem == .row) seq.elem.row.len() else seq.elem.vector_row.len }, usize_type),
-                .alignment = proof.alignment,
-                .allow_zero = proof.allow_zero,
-                .writer = if (writableElement(seq, lhs)) i.toRef() else .none,
-                .local_storage = seq.local_storage,
-            };
+            const row = try s.rowElement(seq, lhs, start, i.toRef());
             return if (op == .elem_ptr_load) s.arrayCopy(row) else .{ .sequence = row };
         }
         if (seq.elem == .record and !seq.array and op == .elem_ptr_node)
@@ -34444,6 +34480,14 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             const peer = try pointers.result();
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             if (peer.single) |single| return (try s.localShape(.{ .pointer = single })).?;
+            if (peer.elem == .row and peer.elem.row.rows == null and peer.len == null and !peer.optional) {
+                return pointerTypeValue(try .init(.{ .array = .{ .ty = peer.elem.row.leaf, .sentinel = null } }, peer.size(), .{
+                    .is_const = !peer.writable,
+                    .is_volatile = false,
+                    .allow_zero = peer.allow_zero,
+                    .alignment = peer.alignment,
+                }, peer.sentinel));
+            }
             if (peer.elem == .record and peer.len != null and !peer.optional and peer.sentinel == null) {
                 const record = peer.elem.record;
                 if (record.factory != null or record.reified != null) return error.UnsupportedSignature;
@@ -39942,7 +39986,7 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
     }
     const value = if (p.tag(i) == .array_init_ref)
         try s.aggregateInit(i, depth, null)
-    else if (p.tag(i) == .field_ptr_load or p.tag(i) == .as_node or p.tag(i) == .add or p.tag(i) == .sub or p.tag(i) == .array_cat)
+    else if (p.tag(i) == .elem_ptr_node or p.tag(i) == .field_ptr_load or p.tag(i) == .as_node or p.tag(i) == .add or p.tag(i) == .sub or p.tag(i) == .array_cat)
         try s.infer(arg, depth, null)
     else
         try s.localAt(arg, depth) orelse return error.TypeMismatch;
