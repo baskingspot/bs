@@ -26235,14 +26235,17 @@ const PointerLayout = struct {
                 const alias = p.zir.getDeclaration(member);
                 try p.checkDecl(alias);
                 if (alias.kind != .@"const" or alias.type_body != null or alias.linkage != .normal) return error.UnsupportedSignature;
-                var alias_depth: u32 = 0;
-                ref = try s.selectedInitializer(.{ .file = file, .decl = alias, .index = null, .owner = owner }, &walk, &alias_depth);
+                // A record's declarations do not participate in its storage.
+                ref = if (namespace.container(&p.zir, alias)) |inst| inst.toRef() else blk: {
+                    var alias_depth: u32 = 0;
+                    break :blk try s.selectedInitializer(.{ .file = file, .decl = alias, .index = null, .owner = owner }, &walk, &alias_depth);
+                };
             };
             if (variants) |items| items[seen.count() - 1] = .{ .name = variant.name, .ty = ref };
             if (ref == .void_type or ref == .noreturn_type) continue;
             const layout = if (namespace.structIndex(&p.zir, ref)) |inst| blk: {
                 variants = null;
-                const ns: Files.Namespace = .init(s.files.by_path.getIndex(file.path).?, inst, null);
+                const ns: Files.Namespace = .{ .file = s.files.by_path.getIndex(file.path).?, .container = inst, .parent = owner, .name = null };
                 break :blk try recordStorage(s, ns, null, depth, reached);
             } else if (try pointer.decode(&p.zir, ref)) |ptr| blk: {
                 variants = null;

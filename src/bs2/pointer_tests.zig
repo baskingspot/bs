@@ -33,6 +33,38 @@ test "many pointer parameters follow imported record aliases across edits" {
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "tagged union field layout follows nested records with declarations across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const api =
+        \\pub const State = struct { op: Op, marker: u8 };
+        \\const Op = union(enum) {
+        \\    idle, read: Read,
+        \\    const Read = struct {
+        \\        pub const Error = error{Closed};
+        \\        data: []const u8,
+    ;
+    const tail = "}; };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const State = @import("api.zig").State;
+        \\const Raw = extern struct { a: u64, b: u64, c: u64, d: u64, e: u64 };
+        \\fn read(raw: *const anyopaque) u8 {
+        \\    const p: *const State = @ptrCast(@alignCast(raw));
+        \\    return p.marker;
+        \\}
+        \\export fn start() u8 {
+        \\    const data = Raw{ .a = 0, .b = 0, .c = 0, .d = 37, .e = 42 };
+        \\    return read(&data);
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = api ++ tail },
+    };
+    try tests.checkFiles(&s, &files, "start", 37);
+    files[1].bytes = api ++ "offset: u64," ++ tail;
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "an incomplete pointer stores a selected tagged union field" {
     const source =
         \\const Mode = union(enum) { off, on, unavailable: noreturn };
