@@ -1330,6 +1330,7 @@ const Local = union(enum) {
         return .{ .pointer_attrs = switch (info) {
             .pointer_info => |ptr| ptr.attrs,
             .function_pointer_type => |ptr| ptr.attrs(),
+            .nominal_type => |ptr| .{ .is_const = !(ptr.pointer_mutable orelse return error.TypeMismatch), .is_volatile = false, .allow_zero = false, .alignment = ptr.alignment },
             .record_pointer_type => |r| .{ .is_const = r.passing == .read_only, .is_volatile = false, .allow_zero = false },
             else => return error.TypeMismatch,
         } };
@@ -7012,6 +7013,12 @@ const LayoutQuery = struct {
                 if (local == .nominal_type) {
                     const t = local.nominal_type;
                     if (t.pointer_mutable != null) return pointerShape(false, false);
+                    if (isPacked(&t.file.program, t.index.toRef())) {
+                        var walk: ScalarWalk = .{};
+                        const ty = try q.sema.packedLayout(.{ .file = t.file, .ref = t.index.toRef() }, &walk, depth);
+                        try q.sema.visit(walk.reached.items);
+                        return q.integerShape(ty.carrier.bits());
+                    }
                     if (try t.file.program.recordType(t.index)) |record| return q.recordLayout(record);
                 }
                 if (local == .optional_error_type) return .{ .layout = Program.ErrorSet.layout, .bits = null };
@@ -11467,14 +11474,21 @@ const NamedParams = struct {
             .value_arg => |v| try child.locals.put(s.arena, call.params[i].toRef(), try child.scalarBinding(v)),
             else => {},
         };
-        try bindTypeArguments(&child, call, instance, 0);
+        try params.bindTypeArguments(&child, call, instance, 0);
         const result = try child.callResult(call.inst, 0, .{});
         try child.discardComptimeArgument(start);
         return result;
     }
 
-    fn inferredType(arg: Program.Argument) !Local {
-        return switch (arg) {
+    fn inferredType(params: *NamedParams, instance: []const Program.Argument, index: usize) !Local {
+        return switch (instance[index]) {
+            .inline_local => blk: {
+                const value = params.inline_locals[index].*;
+                if (value != .packed_ptr) return error.UnsupportedSignature;
+                const ptr = value.packed_ptr;
+                const def = ptr.slot.ty.record.def;
+                break :blk .{ .nominal_type = .{ .file = def.file, .index = def.extended().?, .pointer_mutable = ptr.writable, .alignment = ptr.alignment } };
+            },
             .inferred_pointer => |ptr| .{ .type_value = .{ .pointer = ptr } },
             .inferred_single => |ptr| .{ .type_value = ptr.typeValue() },
             .inferred => |scalar| .{ .type_value = try scalarTypeValue(scalar) },
@@ -11493,12 +11507,12 @@ const NamedParams = struct {
         };
     }
 
-    fn bindTypeArguments(child: *Sema, call: Program.generic.Call, instance: []const Program.Argument, depth: usize) anyerror!void {
+    fn bindTypeArguments(params: *NamedParams, child: *Sema, call: Program.generic.Call, instance: []const Program.Argument, depth: usize) anyerror!void {
         if (depth >= 16 or call.count > Program.max_parameters) return error.UnsupportedSignature;
         const p = &child.file.program;
         if (call.receiver_type_of) |slot| {
             const field = p.zir.extraData(Inst.FieldCall, p.data(call.inst).pl_node.payload_index).data;
-            try child.locals.put(child.arena, field.obj_ptr, try inferredType(instance[slot]));
+            try child.locals.put(child.arena, field.obj_ptr, try params.inferredType(instance, slot));
         }
         for (0..call.count) |i| {
             const body = call.argument(p.zir, i);
@@ -11507,13 +11521,13 @@ const NamedParams = struct {
             switch (p.tag(last)) {
                 .call => {
                     const inner = (try call.typeArgument(p.zir, i)).type_call;
-                    try bindTypeArguments(child, inner, instance, depth + 1);
+                    try params.bindTypeArguments(child, inner, instance, depth + 1);
                     try child.bindLocal(inner.inst.toRef());
                 },
                 .typeof_builtin => {
                     const ty = try call.typeArgument(p.zir, i);
                     if (ty != .type_of) return error.UnsupportedSignature;
-                    try child.locals.put(child.arena, last.toRef(), try inferredType(instance[ty.type_of]));
+                    try child.locals.put(child.arena, last.toRef(), try params.inferredType(instance, ty.type_of));
                 },
                 else => {},
             }
@@ -20412,7 +20426,7 @@ const PointerCast = struct {
 
     fn single(cast: PointerCast, s: *Sema, owner: Inst.Ref, source: Local, target: Program.TypeValue) !Local {
         // A byte view includes the physical sentinel, unlike iteration.
-        if ((source == .extern_snapshot or source == .record or (source == .sequence and source.sequence.array_ptr)) and target == .array_pointer and target.array_pointer.ty.elem == .integer and target.array_pointer.ty.elem.integer == byte) {
+        if ((source == .extern_snapshot or source == .record or source == .packed_ptr or (source == .sequence and source.sequence.array_ptr)) and target == .array_pointer and target.array_pointer.ty.elem == .integer and target.array_pointer.ty.elem.integer == byte) {
             const dst = target.array_pointer;
             if (dst.sentinel != null) return error.UnsupportedExpression;
             if (source == .extern_snapshot) {
@@ -20421,7 +20435,13 @@ const PointerCast = struct {
                 if (dst.mode != .writable or dst.ty.len != cell.spec.len) return error.TypeMismatch;
                 return .{ .array_snapshot = .{ .cell = cell } };
             }
-            const ptr, const size, const mutable, const local = if (source == .record) blk: {
+            const ptr, const size, const mutable, const local = if (source == .packed_ptr) blk: {
+                const v = source.packed_ptr;
+                if (v.slot.ty != .record or v.slot.in_host or v.slot.ty.record.carrier != v.carrier or v.carrier.bits() > 64) return error.UnsupportedExpression;
+                const elem: Program.Element = .{ .scalar = .{ .integer = v.carrier } };
+                try checkAlignment(elem, v.alignment, dst.alignment);
+                break :blk .{ v.ptr, elem.layout().size, v.writable, !v.borrowed };
+            } else if (source == .record) blk: {
                 const r = source.record;
                 if (r.ty.kind != .@"extern" or r.borrow == .none or r.ty.hasBorrow(.any)) return error.TypeMismatch;
                 if (dst.alignment != null) try checkAlignment(.{ .record = r.ty }, r.field_alignment, dst.alignment);
@@ -23090,6 +23110,7 @@ fn bindPacked(s: *Sema, ref: Inst.Ref, record: PackedType, initial: ?ir.Ref) !vo
 const PackedPointer = struct {
     ptr: ir.Ref,
     writable: bool = true,
+    borrowed: bool = false,
     alignment: ?std.mem.Alignment = null,
     carrier: Int,
     slot: PackedInit.Slot,
@@ -36669,7 +36690,8 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
     return switch (ty) {
         .function_pointer_type => |ptr| if (ptr == .callback) .{ .inline_callback_type = ptr.callback } else error.UnsupportedSignature,
         // These types borrow the caller's analysis arena.
-        .reflected_pointer, .record_pointer_type, .union_type, .error_union_type, .error_set, .record_array_type => blk: {
+        .nominal_type, .reflected_pointer, .record_pointer_type, .union_type, .error_union_type, .error_set, .record_array_type => blk: {
+            if (ty == .nominal_type and ty.nominal_type.pointer_mutable == null) return error.UnsupportedSignature;
             const local = try s.arena.create(Local);
             local.* = ty;
             saved.* = local;
@@ -37011,7 +37033,7 @@ fn singleResult(s: *Sema, ref: Inst.Ref, call: Emitted) !Local {
         .array_ptr = true,
         .ptr = ptr,
         .len = try s.coerce(.{ .literal = len }, usize_type),
-        .writer = if (ty.writable) ref else .none,
+        .writer = if (ty.writable) call.array_writer orelse ref else .none,
         .alignment = ty.alignment,
         .local_storage = call.borrows_local,
     } };
@@ -38024,6 +38046,7 @@ fn inferArgument(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, depth: u32) anyerro
 const Emitted = struct {
     ty: Program.Result,
     value: ir.Ref,
+    array_writer: ?Inst.Ref = null,
     payload_enum: ?*const Enum = null,
     frozen: ?*const Comptime.RecordOutput = null,
     result_ptr: ?ir.Ref = null,
@@ -40569,6 +40592,14 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 }
                 if (value == .packed_ptr) {
                     const ptr = value.packed_ptr;
+                    if (ptr.slot.ty == .record and !ptr.slot.in_host and ptr.slot.ty.record.carrier == ptr.carrier) {
+                        const def = ptr.slot.ty.record.def;
+                        if (!isPacked(&def.file.program, def.ref)) return error.UnsupportedSignature;
+                        if (!ptr.borrowed) frame.local.data = true;
+                        var borrowed = ptr;
+                        borrowed.borrowed = true;
+                        break :blk try named.inlineLocal(index, .{ .packed_ptr = borrowed });
+                    }
                     if (!ptr.writable) return error.UnsupportedSignature;
                     if (ptr.slot.ty != .integer or ptr.carrier.bits() > 64) return error.UnsupportedSignature;
                     try ptr.checkInitialized();
@@ -41163,6 +41194,17 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             }
             expanded.emitted.borrows_local = result_borrow.local;
             expanded.emitted.context_owner = result_borrow.context_owner;
+            // A byte view returned unchanged still writes the caller's host.
+            if (sig.result == .single and sig.result.single.array_len != null) {
+                for (instance, 0..) |param, n| {
+                    if (param != .inline_local or n < skip) continue;
+                    const local = named.inline_locals[n].*;
+                    if (local == .packed_ptr and local.packed_ptr.ptr == expanded.emitted.value) {
+                        expanded.emitted.array_writer = args.operand(i, n, skip).ref;
+                        break;
+                    }
+                }
+            }
             if (named.result) |ty| {
                 if (!sig.result.fallible()) return .enumResult(ty, sig.result, expanded.emitted.value);
                 expanded.emitted.payload_enum = ty;
@@ -43010,6 +43052,7 @@ fn reflectionBinding(s: *Sema, target: Inst.Ref) !Local {
     }
     if (binding == .nominal_type and binding.nominal_type.file == s.file) {
         const ty = binding.nominal_type;
+        if (ty.pointer_mutable != null and isPacked(p, ty.index.toRef())) return binding;
         if (ty.pointer_mutable) |mutable| return .{ .pointer_info = .{
             .child = .{ .ref = ty.index.toRef() },
             .size = .one,
@@ -43096,6 +43139,7 @@ fn infoPayload(s: *Sema, binding: Local) !Local {
     if (binding == .error_union_type) return .{ .error_union_info = binding.error_union_type };
     if (binding == .enum_type) return .{ .enum_info = binding.enum_type };
     if (binding == .nominal_type and binding.nominal_type.isOpaque()) return .{ .opaque_info = binding.nominal_type };
+    if (binding == .nominal_type and binding.nominal_type.pointer_mutable != null) return binding;
     if (binding == .pointer_info or binding == .function_pointer_type or binding == .record_pointer_type) return binding;
     if (binding == .reflected_pointer) return .{ .pointer_info = binding.reflected_pointer };
     if (binding == .struct_type) return .{ .struct_info = binding.struct_type };
@@ -43378,6 +43422,7 @@ fn infoOwner(s: *Sema, ref: Inst.Ref) !?Local {
     if (p.tag(ptr) != .ref) return null;
     const value = try s.findLocal(p.data(ptr).un_tok.operand) orelse return null;
     return switch (value) {
+        .nominal_type => if (value.nominal_type.pointer_mutable != null) value else null,
         .numeric_info, .vector_info, .array_info, .address_array_info, .record_array_info, .pair_array_type, .record_array_type, .pointer_info, .function_pointer_type, .record_pointer_type, .optional_info, .struct_info, .enum_info, .opaque_info, .union_info, .error_set_info, .error_union_info, .function_info => value,
         else => null,
     };
@@ -43687,7 +43732,8 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             if (!std.mem.eql(u8, name, "child")) return error.UnsupportedExpression;
             return .{ .type_value = info.optional_info };
         }
-        if (info == .function_pointer_type or info == .record_pointer_type) {
+        if (info == .function_pointer_type or info == .record_pointer_type or info == .nominal_type) {
+            if (info == .nominal_type and std.mem.eql(u8, name, "child")) return .{ .nominal_type = .{ .file = info.nominal_type.file, .index = info.nominal_type.index } };
             if (std.mem.eql(u8, name, "child")) return if (info == .record_pointer_type)
                 .{ .record_type = info.record_pointer_type.ty }
             else
@@ -45677,7 +45723,7 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
             if (try s.infoOwner(field.lhs)) |info| {
                 const size: pointer.Size = switch (info) {
                     .pointer_info => |ptr| ptr.size,
-                    .function_pointer_type, .record_pointer_type => .one,
+                    .function_pointer_type, .record_pointer_type, .nominal_type => .one,
                     else => return error.TypeMismatch,
                 };
                 const selected = try switch_cases.selectEnum(p.zir, block, size);

@@ -27,6 +27,26 @@ test "packed union defaults query the enclosing layout and overlay nested fields
     , "probe", 42);
 }
 
+test "a generic byte view initializes a packed union only on a full fill" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn Bytes(comptime P: type) type {
+        \\    const pointer = @typeInfo(P).pointer;
+        \\    const size = @sizeOf(pointer.child);
+        \\    return @Pointer(.one, pointer.attrs, [size]u8, null);
+        \\}
+        \\fn bytes(p: anytype) Bytes(@TypeOf(p)) { return @ptrCast(@alignCast(p)); }
+        \\export fn start() u32 {
+        \\    const U = packed union { raw: u32, parts: packed struct { lo: u12, hi: u20 } };
+        \\    var u: U = undefined;
+        \\    @memset(bytes(&u)
+    ;
+    const tail = ", 0xb7); u.parts.lo = 0x42a; return u.raw; }";
+    try testing.expectError(error.Uninitialized, s.begin(prefix ++ "[0..2]" ++ tail, "start"));
+    try tests.checkSource(&s, prefix ++ tail, "start", 0xb7b7b42a);
+}
+
 test "returned records store packed fields at their padded width" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
