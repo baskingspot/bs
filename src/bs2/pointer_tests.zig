@@ -356,6 +356,58 @@ test "a pointer word retains every address bit and uses zero for absence" {
     , "start"));
 }
 
+test "C pointer views distinguish tagged absence from a nullable address word" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() usize {
+        \\    const absent: ?[*c]u8 = null;
+        \\    const zero: [*c]u8 = null;
+        \\    const present: ?[*c]u8 = zero;
+        \\    comptime if (absent != null or present == null) @compileError("wrong tag");
+        \\    const opt: ?*u8 = @ptrFromInt(0x1234);
+        \\    const outer: [*c]const ?*u8 = &opt;
+        \\    const inner = &outer.*.?;
+        \\    comptime if (@TypeOf(inner) != *const *u8 or @intFromPtr(inner.*) != 0x1234) @compileError("bad payload");
+        \\    return @intFromPtr(inner.*);
+        \\}
+    , "start", 0x1234);
+}
+
+test "C pointer views round trip a borrowed optional many pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var bytes: []const u8 = "ao";
+        \\    _ = &bytes;
+        \\    const opt: ?[*]const u8 = bytes.ptr;
+        \\    var p = &opt;
+        \\    const c: [*c]const [*c]const u8 = p;
+        \\    if (c.*.* != 'a') return 0;
+        \\    const empty: ?[*]const u8 = null;
+        \\    p = &empty;
+        \\    const absent: [*c]const [*c]const u8 = p;
+        \\    if (absent.* != null) return 0;
+        \\    p = c;
+        \\    return p.*.?[1];
+        \\}
+    , "start", 'o');
+    const prefix = "export fn start() usize { const opt: ?[*]const u8 = null; const c: ";
+    inline for (.{ "[*c]const [*c]u8", "[*c]const [*c]const u16", "[*c]const [*]const u8", "[*c]const ?[*c]const u8" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ ty ++ " = &opt; return @intFromPtr(c.*); }", "start"));
+    }
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const opt: ?[*]const u8 = null;
+        \\    var p = &opt;
+        \\    const c: [*c]const [*c]const u8 = p;
+        \\    p = c;
+        \\    return p.*.?[0];
+        \\}
+    , "start", error.ReachedUnreachable);
+}
+
 test "reloading a pointer through a parameter keeps the original allocation" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

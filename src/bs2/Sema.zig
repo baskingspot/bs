@@ -354,6 +354,7 @@ const Cursor = struct {
     slot: ir.Ref,
     elem: Program.Element,
     packed_view: ?*const PackedPointer.View = null,
+    word_view: ?pointer.Size = null,
     union_type: ?*const UnionType = null,
     passing: pointer.Passing,
     optional: bool,
@@ -2688,6 +2689,22 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
         var ptr = local.slice_ptr;
         ptr.ptr = try s.coerce(.{ .literal = 0 }, usize_type);
         return .{ .slice_ptr = ptr };
+    }
+    if (local == .optional_single and outer.knownInt(.typed(usize_type, local.optional_single.ptr)) == 0) {
+        var v = local.optional_single;
+        v.ptr = try s.captureWord(outer.values.items[v.ptr]);
+        if (v.present) |tag| v.present = try s.captureWord(outer.values.items[tag]);
+        return .{ .optional_single = v };
+    }
+    if (local == .pointer_word) {
+        if (s.query_depth == 0) {
+            const load = s.address_bits.toIndexAllowNone() orelse return error.RuntimeArgument;
+            const p = &s.file.program;
+            if (p.tag(load) != .deref or p.data(load).un_node.operand != ref) return error.RuntimeArgument;
+        }
+        var word = local.pointer_word;
+        word.value.ptr = try s.captureWord(outer.values.items[word.value.ptr]);
+        return .{ .pointer_word = word };
     }
     if (s.address_bits == ref or s.query_depth != 0) switch (local) {
         inline .pointer, .optional_single, .field_address => |v, tag| {
@@ -6015,9 +6032,15 @@ const LayoutQuery = struct {
         return (try q.singleReflection(one, depth)).runtimeType() orelse error.UnsupportedSignature;
     }
 
-    fn singleReflection(q: LayoutQuery, one: Single, depth: u32) !pointer.Reflection {
+    fn singleReflection(q: LayoutQuery, one: Single, depth: u32) anyerror!pointer.Reflection {
+        if (depth >= 64) return error.ExpressionTooDeep;
         const operand = one.child;
-        const child = if (q.scalar == null and try q.sema.emptyTupleType(operand)) Program.TypeValue{ .ref = .empty_tuple_type } else try q.resolveType(operand, depth + 1);
+        const child = if (q.scalar == null and try q.sema.emptyTupleType(operand))
+            Program.TypeValue{ .ref = .empty_tuple_type }
+        else if (try q.singlePointer(operand, depth + 1)) |inner|
+            try q.singlePointerType(inner, depth + 1)
+        else
+            try q.resolveType(operand, depth + 1);
         return pointer.Reflection.init(child, .one, .{
             .is_const = !one.writable,
             .is_volatile = one.is_volatile,
@@ -14139,6 +14162,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 const elements = table.elements orelse return s.unwrapNull(d.un_node.src_node.toAbsolute(s.baseline));
                 return s.initArray(.literal(string_element, elements, null), null, depth);
             }
+            var borrowed_word = false;
             const value = if (tag == .optional_payload_safe_ptr) blk: {
                 const slot = try s.localAt(d.un_node.operand, depth + 1) orelse blk_slot: {
                     const source = d.un_node.operand.toIndex() orelse return error.UnsupportedExpression;
@@ -14151,6 +14175,10 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     return slot.optional_tuple_slot.payload.snapshot(s);
                 }
                 if (slot == .optional_tuple) break :blk slot;
+                if (slot == .pointer_word and slot.pointer_word.optional) {
+                    borrowed_word = true;
+                    break :blk slot.pointer_word.load();
+                }
                 if (slot == .optional_record_storage) {
                     const record = slot.optional_record_storage;
                     try s.checkOptionalPayload(record.ptr, record.ty.layout.size);
@@ -14224,6 +14252,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (value == .optional_callback) return .{ .function_pointer = value.optional_callback };
             if (value == .optional_single) {
                 var ptr = value.optional_single;
+                if (borrowed_word) return .{ .pointer_word = .{ .value = ptr, .optional = false } };
                 if (ptr.ty.nested) {
                     ptr.ty.nested = false;
                     ptr.present = null;
@@ -14775,6 +14804,13 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     if (s.evaluation.depth != 0) return .{ .sequence = try s.sequenceArgument(cast.operand, .type_value, .slice, depth + 1) };
                     return s.typeSlice(cast.operand, depth + 1);
                 }
+                if (ty.passing == .c) if (ty.elem.toIndex()) |child| {
+                    if (p.tag(child) == .optional_type or p.tag(child) == .ptr_type) {
+                        const v = try s.infer(cast.operand, depth + 1, null);
+                        if (v != .pointer_word) return error.TypeMismatch;
+                        return v.pointer_word.childView(p, ty.elem, .c, false);
+                    }
+                };
                 if (ty.passing.isMany() or ty.passing.isSlice()) {
                     const query: LayoutQuery = .{ .sema = s, .file = s.file };
                     const elem = try query.element(ty.elem);
@@ -16967,7 +17003,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             if (depth >= 64) return error.ExpressionTooDeep;
             if (s.sliceAliasAddress(p.data(inst).un_node.operand)) |addr| return .{ .slice_address = addr };
             const local = try s.derefBase(p.data(inst).un_node.operand, depth + 1) orelse return null;
-            if (local == .pointer or local == .descriptor or local == .packed_ptr or local == .optional_slot or local == .record_slot_ptr) break :blk local;
+            if (local == .pointer or local == .descriptor or local == .packed_ptr or local == .optional_slot or local == .record_slot_ptr or local == .pointer_word) break :blk local;
             if (local == .vector_ptr and !local.vector_ptr.is_volatile) {
                 var slots = local.vector_ptr.slots;
                 if (slots.writer != .none) slots.writer = base;
@@ -17303,6 +17339,15 @@ fn inferVariable(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref) !?Variable {
         try s.locals.put(s.arena, dest, .{ .indirect_vector_slot = try input.snapshot(s) });
         return null;
     }
+    if (value == .pointer_word) {
+        const word = value.pointer_word;
+        const cursor = try s.newCursor(word.value.ty.child, word.value.ty.passing, word.optional);
+        cursor.field_alignment = word.value.ty.alignment;
+        cursor.word_view = word.size;
+        try s.storeCursorAddress(cursor, word.value.ptr, word.value.local_storage);
+        try s.locals.put(s.arena, dest, .{ .cursor = cursor });
+        return null;
+    }
     if (value == .pointer or (value == .incomplete_pointer and !value.incomplete_pointer.optional and value.incomplete_pointer.base == null)) {
         const ptr = try FieldAddress.fromLocal(value);
         const cursor = try s.newCursor(ptr.elem, .forSingle(ptr.writable, ptr.is_volatile), false);
@@ -17428,6 +17473,7 @@ fn inferVariable(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref) !?Variable {
 const PointerWord = struct {
     value: OptionalSingle,
     optional: bool,
+    size: pointer.Size = .one,
 
     fn borrow(base: Local) !Local {
         const word = try OptionalSingle.fromLocal(base);
@@ -17437,21 +17483,36 @@ const PointerWord = struct {
 
     fn view(word: PointerWord, p: *const Program, one: LayoutQuery.Single, explicit: bool) !Local {
         if (one.writable or one.is_volatile or one.alignment != null or one.allow_zero) return error.UnsupportedExpression;
-        const opt = try p.optionalPointer(one.child);
+        return word.childView(p, one.child, .one, explicit);
+    }
+
+    fn childView(word: PointerWord, p: *const Program, child: Inst.Ref, size: pointer.Size, explicit: bool) !Local {
+        const opt = try p.optionalPointer(child);
         var result = word;
+        result.size = size;
         if (opt) |ty| {
             if (ty != .optional_single or ty.optional_single.tagged()) return error.TypeMismatch;
             result.value.ty = ty.optional_single;
         } else {
-            const ptr = try pointer.decode(&p.zir, one.child) orelse return error.TypeMismatch;
+            const ptr = try pointer.decode(&p.zir, child) orelse return error.TypeMismatch;
             if (ptr.passing.isSlice() or ptr.passing.terminated() or ptr.passing.isVolatile()) return error.UnsupportedExpression;
             const elem: Program.Element = if (ptr.elem == .anyopaque_type and ptr.passing.isSingle()) .{ .incomplete = null } else .{ .scalar = .{ .integer = try Program.intType(ptr.elem) } };
             result.value.ty = .{ .child = elem, .passing = ptr.passing, .nested = false };
         }
-        if (word.optional and opt == null) return error.TypeMismatch;
-        if (!explicit) try checkOptionalPointer(word.value.ty, result.value.ty);
         result.optional = opt != null;
+        if (explicit and word.optional and !result.optional) return error.TypeMismatch;
+        if (!explicit) try word.check(result.value.ty, result.optional);
         return .{ .pointer_word = result };
+    }
+
+    fn check(word: PointerWord, target: Program.Result.OptionalSingle, optional: bool) !void {
+        var src = word.value.ty;
+        // C and ordinary optional pointers both encode absence as address zero.
+        if ((word.optional and target.passing.isC()) or (src.passing.isC() and optional)) {
+            if (target.writable() and !src.writable()) return error.TypeMismatch;
+            src.passing = target.passing;
+        } else if (word.optional and !optional) return error.TypeMismatch;
+        try checkOptionalPointer(src, target);
     }
 
     fn load(word: PointerWord) Local {
@@ -17942,6 +18003,13 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
 
 fn storePointer(s: *Sema, cursor: *Cursor, rhs: Inst.Ref, depth: u32) !void {
     if (rhs == .undef) return s.poison(cursor.slot, try s.coerce(.{ .literal = if (cursor.passing.isSlice()) 16 else 8 }, usize_type));
+    if (cursor.word_view != null) {
+        const value = try s.infer(rhs, depth + 1, null);
+        if (value != .pointer_word) return error.TypeMismatch;
+        const word = value.pointer_word;
+        try word.check(cursor.singleType(), cursor.optional);
+        return s.storeCursorAddress(cursor, word.value.ptr, word.value.local_storage);
+    }
     if (cursor.optional and cursor.passing.isSingle()) {
         const value = try s.optionalSingleValue(cursor.singleType(), rhs, depth);
         return s.storeCursorAddress(cursor, value.ptr, value.local_storage);
@@ -18182,8 +18250,9 @@ fn cursorLength(s: *const Sema, slot: ir.Ref) ?Literal {
 fn loadCursor(s: *Sema, ref: Inst.Ref, cursor: *const Cursor) !Local {
     const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = cursor.slot, .offset = 0 } } });
     if (cursor.packed_view) |view| return .{ .packed_ptr = view.at(ptr) };
-    if (cursor.passing.isSingle()) {
+    if (cursor.word_view != null or cursor.passing.isSingle()) {
         const value: OptionalSingle = .{ .ty = cursor.singleType(), .ptr = ptr, .local_storage = cursor.local_storage };
+        if (cursor.word_view) |size| return .{ .pointer_word = .{ .value = value, .optional = cursor.optional, .size = size } };
         return if (cursor.optional) .{ .optional_single = value } else value.payload();
     }
     if (cursor.passing.isMany()) return .{ .slice_ptr = .{
@@ -23779,6 +23848,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     };
     const base = switch (storage) {
         .descriptor => |desc| try s.loadDescriptor(desc, lhs),
+        .pointer_word => |word| if (s.file.program.tag(lhs.toIndex().?) == .optional_payload_safe_ptr) word.load() else storage,
         .slice_address => |addr| try addr.load(s),
         .pointer => |ptr| if (op == .slice_end) Local{ .sequence = try s.oneElement(lhs, ptr, null) } else storage,
         else => storage,
@@ -33463,6 +33533,12 @@ fn localShape(s: *Sema, local: Local) !?Local {
     if (local.typeCell()) |cell| return .{ .type_value = .{ .single_pointer = .{ .child = .type_value, .writable = cell.writable, .is_volatile = false, .optional = false, .alignment = null } } };
     if (local == .optional_error) return .{ .optional_error_type = .{ .members = local.optional_error.names.names.keys() } };
     if (local == .optional_identity) return .{ .optional_error_type = .all };
+    if (local == .pointer_word) {
+        const word = local.pointer_word;
+        const child = try s.localShape(word.load()) orelse return null;
+        if (child != .type_value) return null;
+        return pointerTypeValue(try .init(child.type_value, word.size, .{ .is_const = true, .is_volatile = false, .allow_zero = false }, null));
+    }
     if (local == .optional_single) {
         const ty = local.optional_single.ty;
         if (ty.nested or !ty.passing.isSingle()) return null;
