@@ -10,6 +10,22 @@ const execute = @import("tests.zig").execute;
 const native = @import("tests.zig").native;
 const prepareGraph = @import("tests.zig").prepareGraph;
 
+test "enum selects which exact vector shift checks lost bits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn probe(x: @Vector(2, i24), n: @Vector(2, u5), dir: enum { Left, Right }) u8 {
+        \\    const v = if (dir == .Left) @shlExact(x, n) else @shrExact(x, n);
+        \\    return if (v[0] == -6 and v[1] == 12) 42 else 1;
+        \\}
+        \\export fn start() u8 { return probe(
+    ;
+    try checkSource(&s, prefix ++ ".{ -3, 3 }, .{ 1, 2 }, .Left); }", "start", 42);
+    try checkSource(&s, prefix ++ ".{ -12, 12 << 19 }, .{ 1, 19 }, .Right); }", "start", 42);
+    try checkSource(&s, prefix ++ ".{ -3, 1 << 21 }, .{ 1, 2 }, .Left); }", "start", error.Overflow);
+    try checkSource(&s, prefix ++ ".{ -12, 49 }, .{ 1, 2 }, .Right); }", "start", error.Overflow);
+}
+
 test "vector shifts check the count and lost bits in every lane" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

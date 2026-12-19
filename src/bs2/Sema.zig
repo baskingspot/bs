@@ -42930,6 +42930,12 @@ fn boundPeer(s: *Sema, ref: Inst.Ref) !Program.AggregatePeer {
             break :blk try s.aggregateLoadType(local) orelse return error.TypeMismatch;
         },
         .array_init => try s.boundType(try p.typeOperand((try p.arrayInit(i)).ty)),
+        // Shifts preserve the left operand's type. Emit count and lost-bit
+        // checks only when lowering the arm that performs the shift.
+        .shl, .shr, .shl_exact, .shr_exact, .shl_sat => {
+            const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+            return s.boundPeer(bin.lhs);
+        },
         else => return error.UnsupportedExpression,
     };
     return try s.aggregatePeer(.{ .undef = ty }) orelse error.TypeMismatch;
