@@ -207,6 +207,61 @@ test "assignment label initializes both orders of an error union field" {
     try testing.expectEqual(0xaa, try mem.load(ptr, 1));
 }
 
+test "reflected sentinel slice store preserves the selected descriptor and rejects unsafe writes" {
+    const head =
+        \\const Fields = struct { a: ?[:0]const u8 = null, b: ?[:0]const u8 = null };
+        \\const State = struct { pad: i96, fields: Fields };
+    ;
+    const body =
+        \\fn edit(p: *State, value: [:0]const u8) void {
+        \\    inline for (@typeInfo(Fields).@"struct".field_names) |name| {
+        \\        if (name[0] == 'b') @field(p.fields, name) = value;
+        \\    }
+        \\}
+    ;
+    const tail =
+        \\fn call(p: *State) void { edit(p, "xyz"); }
+        \\const Ops = struct { f: *const fn (*State) void };
+        \\export fn start() u8 { const o = Ops{ .f = call }; _ = o; return 0; }
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(head ++ body ++ tail, "start");
+    const Fields = struct { a: ?[:0]const u8, b: ?[:0]const u8 };
+    const State = struct { pad: i96, fields: Fields };
+    var cells: [128]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "root.zig:edit", &mem);
+    const bytes = try mem.input("xyz\x00", 1);
+    const ptr = try mem.alloc(@sizeOf(State), @alignOf(State));
+    const fields = ptr + @offsetOf(State, "fields");
+    try mem.store(fields + @offsetOf(Fields, "a"), 8, 0);
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [64]u64 = undefined;
+    _ = try graph.execute(&.{ ptr, bytes, 3 }, &frames, &scratch, .{ .blocks = 16 }, &mem);
+    try testing.expectEqual(0, try mem.load(fields + @offsetOf(Fields, "a"), 8));
+    try testing.expectEqual(bytes, try mem.load(fields + @offsetOf(Fields, "b"), 8));
+    try testing.expectEqual(3, try mem.load(fields + @offsetOf(Fields, "b") + 8, 8));
+    s.cancel();
+    try testing.expectError(error.TypeMismatch, s.begin(head ++
+        \\fn edit(p: *const State, value: [:0]const u8) void {
+        \\    @field(p.fields, "b") = value;
+        \\}
+    ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++
+        \\fn edit(p: *State, value: [:0]const u8) void {
+        \\    const plain: []const u8 = value;
+        \\    @field(p.fields, "b") = plain;
+        \\}
+    ++ tail, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++
+        \\fn edit(p: *State, value: [:0]const u8) void {
+        \\    var buf: [1:0]u8 = .{value[0]};
+        \\    @field(p.fields, "b") = &buf;
+        \\}
+    ++ tail, "start"));
+}
+
 test "tagged union field orelse tries recovery only on absence" {
     const source =
         \\const Mode = union(enum) {

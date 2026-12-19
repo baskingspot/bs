@@ -23563,6 +23563,10 @@ fn storeDescriptor(s: *Sema, slot: Descriptor, offset: u32, operand: Inst.Ref, d
     return seq.local_storage;
 }
 
+fn optionalSentinelBytes(ty: Program.Record.FieldType) bool {
+    return ty == .sentinel_slice and ty.sentinel_slice.optional and ty.sentinel_slice.end == .zero_byte;
+}
+
 fn storeSliceField(s: *Sema, ptr: ir.Ref, offset: u32, ty: Program.Record.FieldType, operand: Inst.Ref, depth: u32) !bool {
     const slice: Program.Result.Slice = .{
         .elem = ty.slice.elem,
@@ -27971,7 +27975,16 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Ins
         if (f.fixed) return error.UnsupportedBody;
         const root = s.locals.get(target.base).?;
         if (root != .record and f.ty != .scalar and f.ty != .many) {
-            if (root != .incomplete_pointer or (f.ty != .slice and f.ty != .record)) return error.UnsupportedUnionType;
+            if (root != .incomplete_pointer) return error.UnsupportedUnionType;
+            // A shallow record can hide the slice behind its default. Recover
+            // the declared sentinel without evaluating that default.
+            if (!intermediate and f.ty == .layout_only) {
+                const member = try PointerLayout.recordMember(s, ty, index);
+                if (member.underaligned) return error.TypeMismatch;
+                if (optionalSentinelBytes(member.value))
+                    return .{ .base = target.base, .ptr = target.ptr, .offset = target.offset + f.offset, .record = ty, .ty = member.value };
+            }
+            if (f.ty != .slice and f.ty != .record and !optionalSentinelBytes(f.ty)) return error.UnsupportedUnionType;
         }
         return .{ .base = target.base, .ptr = target.ptr, .offset = target.offset + f.offset, .record = ty, .ty = try s.targetFieldType(ty, index, intermediate) };
     };
@@ -28330,6 +28343,12 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             if (src.borrows_local) return error.UnsupportedBody;
             if (src.ty.hasBorrow(.any)) s.retention.stores_descriptor = true;
             return s.copyRecordFields(try s.fieldPtr(field.ptr, field.offset), src);
+        }
+        if (optionalSentinelBytes(field.ty) and s.locals.get(field.base).? == .incomplete_pointer) {
+            const seq = try s.optionalSliceValue(.{ .elem = .byte, .passing = .slice_z }, store.rhs, 0);
+            if (seq.local_storage) return error.UnsupportedBody;
+            s.retention.stores_descriptor = true;
+            return s.storePair(field.ptr, field.offset, seq.ptr, seq.len);
         }
         if (field.ty == .slice) {
             const local = if (field.pointer_only) blk: {
@@ -42794,7 +42813,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (f.value == .record) return s.recordCopy(.{ .ty = f.value.record, .ptr = try s.fieldPtr(ptr.ptr, f.offset) });
         if (f.value == .array) return s.copyArrayField(ptr.ptr, f.offset, f.value.array);
         if (try f.loadSlice(s, ptr, i.toRef())) |slice| return slice;
-        if (f.value == .sentinel_slice and f.value.sentinel_slice.optional and f.value.sentinel_slice.end == .zero_byte) {
+        if (optionalSentinelBytes(f.value)) {
             // Null slices have no initialized length word.
             const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset } } });
             const zero = try s.coerce(.{ .literal = 0 }, usize_type);
