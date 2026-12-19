@@ -134,6 +134,28 @@ test "extern pointer offsets follow qualified lengths and enum backing types" {
     try testing.expectError(error.UnsupportedUnionType, s.beginFiles(&files, "start"));
 }
 
+test "imported extern record results copy defaulted integer arrays" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const R = @import("types.zig").Outer.R;
+        \\fn make(x: u32) R { return .{ .x = x }; }
+        \\export fn start() u32 {
+        \\    const r = make(27);
+        \\    const data = r.data;
+        \\    return r.x + data[0] + data[2];
+        \\}
+        },
+        .{ .path = "types.zig", .bytes =
+        \\pub const Outer = struct {
+        \\    pub const R = extern struct { x: u32, data: [3]u16 = [3]u16{ 103, 7, 501 } };
+        \\};
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 631);
+}
+
 test "field alignment follows layout extrema across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

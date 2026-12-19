@@ -203,6 +203,38 @@ test "enum else capture returns through success and error cleanups" {
     , "start", 42);
 }
 
+test "returned switch on an imported union pointer binds value and const pointer captures" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const api =
+        \\const root = @import("root.zig");
+        \\fn small(v: root.Small) u32 { return v.code + 7; }
+        \\fn large(p: *const root.Large) u32 { return p.code + p.extra; }
+        \\pub fn read(u: *const root.U) u32 {
+        \\    return switch (u.*) {
+        \\        .small => |v| { return small(v); },
+        \\        .large => |*p| { return large(p); },
+        \\    };
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\pub const Small = struct { code: u32 };
+        \\pub const Large = struct { code: u32, extra: u32 };
+        \\pub const U = union(enum) { small: Small, large: Large };
+        \\export fn start() u32 {
+        \\    var u: U = .{ .small = .{ .code = 13 } };
+        \\    const a = api.read(&u);
+        \\    u = U{ .large = .{ .code = 301, .extra = 17 } };
+        \\    return a * 1000 + api.read(&u);
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = api },
+    };
+    try tests.checkFiles(&s, &files, "start", 20318);
+}
+
 test "loop switch pointer captures update the payload and carry writes across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

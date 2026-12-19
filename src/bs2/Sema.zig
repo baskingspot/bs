@@ -5615,14 +5615,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     const source = s.switchSource(block);
                     // A tag-only switch can fall through and join mutable locals.
                     if (s.locals.get(source)) |local| if (local == .union_slot and switch_cases.hasCapture(dispatch)) {
-                        const slot = local.union_slot;
-                        const tag = slot.ty.tag orelse return error.UnsupportedUnionTag;
-                        const key = try s.loadTag(slot.ptr, slot.storage.tag_offset orelse return error.UnsupportedUnionTag, tag);
-                        s.runtime_depth += 1;
-                        defer s.runtime_depth -= 1;
-                        const pending = s.early_returns.items.len;
-                        try UnionDispatch.emit(slot, s, block, stmt, .{ .ty = tag.tag, .ref = key.enum_value.ref }, depth);
-                        try s.joinReturns(pending);
+                        try s.terminalUnionSwitch(block, stmt, local.union_slot, depth);
                         return true;
                     };
                     if (p.tag(block) == .switch_block_ref) return unsupported;
@@ -15988,7 +15981,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
             }
             if (p.tag(i) == .switch_block_ref) return error.UnsupportedExpression;
             const block = p.zir.getSwitchBlock(i);
-            const operand: Local = if (try s.switchPointee(block.main_operand)) |slot| .{ .union_slot = slot } else try s.infer(block.main_operand, depth + 1, null);
+            const operand: Local = if (try s.switchPointee(i)) |slot| .{ .union_slot = slot } else try s.infer(block.main_operand, depth + 1, null);
             if (operand == .union_slot and switch_cases.hasCapture(block))
                 return s.unionExpression(i, operand.union_slot, depth, expected);
             const key, const sw = try s.typedSwitch(i, depth, if (expected == null) .inferred else .expression, operand);
@@ -25803,10 +25796,17 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             initialized += 1;
             const body = field.default_body.?;
             // Undefined, void and the empty initializer have no stores.
-            // Only a sentinel array admits a splat here.
-            if (body.len == 1 or field.ty.array.sentinel == null) continue;
-            if (!std.mem.eql(u8, record.file, s.file.program.file_path)) return error.UnsupportedBody;
+            if (body.len == 1 or field.ty == .void_value) continue;
             const a = field.ty.array;
+            if (a.sentinel == null) {
+                if (a.len == 0) continue;
+                for (try s.fixedComponents(record, field), 0..) |value, i| {
+                    const pos = offset + field.offset + @as(u32, @intCast(i)) * a.elem.layout().size;
+                    _ = try s.add(.{ .width = value.width, .kind = .{ .store = .{ .ptr = ptr, .offset = pos, .value = try s.add(value) } } });
+                }
+                continue;
+            }
+            if (!std.mem.eql(u8, record.file, s.file.program.file_path)) return error.UnsupportedBody;
             const dst = try s.fieldPtr(ptr, offset + field.offset);
             const len = try s.coerce(.{ .literal = a.len }, usize_type);
             try s.initSplat(.{ .ptr = dst, .len = len, .elem = a.elem, .array = true, .sentinel = a.sentinel }, (try s.file.program.result(body)).toIndex().?, depth + 1);
@@ -28378,6 +28378,9 @@ const PointerLayout = struct {
                 // unsupported defaults opaque until an initializer needs them.
                 switch (ty) {
                     .tag, .optional_tag, .tagged, .scalar, .optional, .packed_record => {},
+                    .array => |a| if (a.sentinel != null) {
+                        ty = .layout_only;
+                    },
                     .record => if (body.len != 2 or p.tag(body[0]) != .struct_init_empty_result or try p.result(body) != body[0].toRef()) {
                         ty = .layout_only;
                     },
@@ -29312,7 +29315,9 @@ const PointerLayout = struct {
                 if (order == .@"extern") try checkExternField(p, f.ty);
                 const array = try p.arrayType(try p.scalarBody(f.type_body));
                 const len = try q.length(array.len, depth + 1);
-                layout.* = try (try Program.Scalar.fromRef(array.elem_type)).layout().array(len);
+                const elem = try Program.Scalar.fromRef(array.elem_type);
+                if (std.math.cast(u32, len)) |n| field.value = .{ .array = .{ .elem = .{ .scalar = elem }, .len = n } };
+                layout.* = try elem.layout().array(len);
             } else if (tag == .array_type_sentinel) {
                 if (order == .@"extern") try checkExternField(p, f.ty);
                 const a = (try q.sequenceType(f.ty.toIndex().?, depth)).array;
@@ -35154,6 +35159,9 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
             if (p.tag(i) == .int_cast) {
                 const operand = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data.rhs;
                 if (s.returnGuard(operand)) |block| if (try s.guardPayload(block, result, depth)) return;
+            }
+            if (p.tag(i) == .switch_block_ref and !p.zir.getSwitchBlock(i).has_continue) {
+                if (try s.switchPointee(i)) |slot| return s.terminalUnionSwitch(i, node, slot, depth);
             }
             if (p.tag(i) == .switch_block and (result.recordPayload() != null or result == .wide or result == .error_wide or result == .error_scalar or result == .slice or result == .error_slice or (result == .scalar and hasTrapProng(p.tree, node)))) {
                 if (try s.typeSwitch(i)) |sel| {
@@ -47613,10 +47621,20 @@ fn decodeLabels(labels: anytype, depth: u32, mode: switch_cases.Mode) !switch_ca
     };
 }
 
-fn switchPointee(s: *Sema, ref: Inst.Ref) !?UnionSlot {
+fn terminalUnionSwitch(s: *Sema, block: Inst.Index, node: Ast.Node.Index, slot: UnionSlot, depth: u32) !void {
+    const tag = slot.ty.tag orelse return error.UnsupportedUnionTag;
+    const key = try s.loadTag(slot.ptr, slot.storage.tag_offset orelse return error.UnsupportedUnionTag, tag);
+    s.runtime_depth += 1;
+    defer s.runtime_depth -= 1;
+    const pending = s.early_returns.items.len;
+    try UnionDispatch.emit(slot, s, block, node, .{ .ty = tag.tag, .ref = key.enum_value.ref }, depth);
+    try s.joinReturns(pending);
+}
+
+fn switchPointee(s: *Sema, block: Inst.Index) !?UnionSlot {
     const p = &s.file.program;
-    const idx = ref.toIndex() orelse return null;
-    if (p.tag(idx) != .deref) return null;
+    const idx = p.zir.getSwitchBlock(block).main_operand.toIndex() orelse return null;
+    if (p.tag(idx) != (if (p.tag(block) == .switch_block_ref) Inst.Tag.ref_deref else Inst.Tag.deref)) return null;
     const ptr = s.locals.get(p.data(idx).un_node.operand) orelse return null;
     if (ptr != .incomplete_pointer) return null;
     return s.pointedUnion(ptr.incomplete_pointer);
@@ -47625,7 +47643,7 @@ fn switchPointee(s: *Sema, ref: Inst.Ref) !?UnionSlot {
 fn decodeSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode) !struct { Operand, switch_cases.Switch } {
     const ref = s.file.program.zir.getSwitchBlock(i).main_operand;
     // Without a payload capture only the discriminant needs a load.
-    const slot = try s.switchPointee(ref) orelse return s.typedSwitch(i, depth, mode, try s.infer(ref, depth + 1, null));
+    const slot = try s.switchPointee(i) orelse return s.typedSwitch(i, depth, mode, try s.infer(ref, depth + 1, null));
     const tag = slot.ty.tag orelse return error.UnsupportedUnionTag;
     const value = try s.enumValue(i, tag, .{ .union_slot = slot });
     const key, const sw = try s.typedSwitch(i, depth, mode, value);
