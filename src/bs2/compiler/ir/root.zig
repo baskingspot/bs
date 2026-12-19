@@ -622,8 +622,9 @@ pub const Value = struct {
         parameter: u8,
         constant: u64,
         return_address,
-        /// Opaque mutable GP cursor, initialized after this many named words.
+        /// Address of a mutable GP cursor after this many named words.
         va_start: u8,
+        /// Snapshot the pointed-to cursor and return the new cursor's address.
         va_copy: Ref,
         va_arg: Ref,
         /// Block indices of the split and each arm's final jump, in branch order.
@@ -1042,9 +1043,9 @@ pub const Function = struct {
                     if (v.width != .qword) return error.WidthMismatch;
                 },
                 .va_copy, .va_arg => |cursor| {
-                    _ = try f.widthOf(chain, index, i, cursor);
+                    if (try f.widthOf(chain, index, i, cursor) != .qword) return error.WidthMismatch;
                     const source = f.values[cursor].kind;
-                    if (source != .va_start and source != .va_copy) return error.InvalidRef;
+                    if (source != .va_start and source != .va_copy and source != .parameter) return error.InvalidRef;
                     if (v.width != .qword and !(v.kind == .va_arg and v.width == .dword)) return error.WidthMismatch;
                 },
                 inline .load, .store => |access, tag| {

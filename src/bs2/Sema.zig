@@ -4409,6 +4409,8 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         }
         const local: Local = if (info.signature.error_params.isSet(index))
             .{ .error_identity = try s.parameter(slot, .qword) }
+        else if (info.signature.va_lists.isSet(index))
+            .{ .va_list = try s.parameter(slot, .qword) }
         else if (info.signature.optional_records.isSet(index))
             .{ .optional_record = .{ .ty = ty.elem.record, .ptr = try s.parameter(slot, .qword) } }
         else if (info.signature.optional_pointers.isSet(index) and !ty.passing.isArray())
@@ -37435,6 +37437,8 @@ const CallArguments = struct {
                 if (dest.* == .error_scalar) break :blk (try s.convertUnion(.{ .ty = dest.* }, arg, depth + 1, .implicit)).fallible.value;
                 break :blk try s.bareErrorWord(dest.bare_error, try s.infer(arg, depth + 1, null));
             } else try s.errorIdentity(try s.infer(arg, depth + 1, null));
+        } else if (sig.va_lists.isSet(index)) {
+            a.inputs[slot] = try s.vaList(arg);
         } else if (sig.optional_records.isSet(index)) {
             const record = try s.optionalRecordValue(ty.elem.record, arg, null);
             a.inputs[slot] = record.ptr;
@@ -39394,6 +39398,10 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
         const ty = sig.parameter(index);
         if (span.len == 0) {
             try child.locals.put(s.arena, param.toRef(), try child.zeroParameter(ty, named, index));
+            continue;
+        }
+        if (sig.va_lists.isSet(index)) {
+            try child.locals.put(s.arena, param.toRef(), .{ .va_list = inputs[slot] });
             continue;
         }
         if (sig.optional_records.isSet(index)) {

@@ -100,13 +100,15 @@ const Frame = struct {
             for (f.values[start..block.end], start..) |v, i| {
                 switch (v.kind) {
                     .constant => continue,
-                    .va_start => {
-                        f.first_unnamed = incoming.gp;
-                        f.size = (sysv.gp_count - incoming.gp) * 8;
+                    .va_start, .va_copy => {
+                        if (v.kind == .va_start) {
+                            f.first_unnamed = incoming.gp;
+                            f.size = (sysv.gp_count - incoming.gp) * 8;
+                        } else try f.use(v.kind.va_copy, false);
+                        f.size = std.mem.alignForward(u32, f.size, 8) + @sizeOf(std.lang.VaListX86_64);
                         try f.reserve(@intCast(i));
                     },
-                    .va_copy => try f.reserve(@intCast(i)),
-                    .va_arg => {}, // The cursor always has its own slot.
+                    .va_arg => |cursor| try f.use(cursor, false),
                     .error_trace, .trace_save => {},
                     .trace_push, .trace_restore => |ref| try f.use(ref, false),
                     .return_address => {
@@ -1327,19 +1329,47 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.put(.{ .mov_eax = 0 });
                 },
                 .trace_push => |ref| try e.tracePush(ref),
-                .va_start => |prefix| try e.memory(.{ .lea_rax_rbp = sysv.gpOffset(prefix) }),
-                .va_copy => |cursor| try e.load(cursor),
-                .va_arg => |cursor| {
-                    const home = e.frame.slots[cursor];
-                    try e.put(.{ .load_rax_rbp = home });
+                .va_start => |prefix| {
+                    // SysV gp_offset and fp_offset share the first word. Only
+                    // GP arguments are supported, so the SSE bank starts unused.
+                    const gp_bytes = sysv.gp_count * 8;
+                    try e.put(.{ .mov_rax = (gp_bytes << 32) | @as(u64, @min(prefix, sysv.gp_count)) * 8 });
+                    try e.put(.{ .store_rax_rbp = slot + 8 });
+                    try e.memory(.{ .lea_rax_rbp = sysv.gpOffset(@max(prefix, sysv.gp_count)) });
+                    try e.put(.{ .store_rax_rbp = slot + 16 });
+                    try e.memory(.{ .lea_rax_rbp = sysv.gpOffset(0) });
+                    try e.put(.{ .store_rax_rbp = slot + 24 });
+                    try e.memory(.{ .lea_rax_rbp = slot + 8 });
+                },
+                .va_copy => |cursor| {
+                    try e.load(cursor);
                     try e.put(.mov_rcx_rax);
+                    inline for (.{ 0, 8, 16 }) |offset| {
+                        if (offset != 0) try e.put(.mov_rax_rcx);
+                        try e.loadScalar(.qword, offset);
+                        try e.put(.{ .store_rax_rbp = slot + 8 + offset });
+                    }
+                    try e.memory(.{ .lea_rax_rbp = slot + 8 });
+                },
+                .va_arg => |cursor| {
+                    try e.load(cursor);
+                    try e.put(.mov_rcx_rax);
+                    try e.loadScalar(.dword, 0);
+                    try e.put(.{ .cmp_eax = sysv.gp_count * 8 });
+                    try e.put(.{ .jcc_rel32 = .{ .condition = .above_equal, .displacement = 0 } });
+                    const stack = e.bytes.items.len;
                     try e.put(.{ .add_rax_imm8 = 8 });
-                    try e.put(.cmp_rax_rbp);
-                    try e.put(.{ .jnz_rel8 = 4 });
-                    try e.put(.{ .add_rax_imm8 = 16 });
-                    try e.put(.{ .store_rax_rbp = home });
+                    try e.storeScalar(.dword, 0);
+                    try e.memory(.{ .add_rax_m64_rcx = 16 });
+                    try e.put(.{ .jmp_rel32 = 0 });
+                    const next = e.bytes.items.len;
+                    try e.bind(stack, next);
                     try e.put(.mov_rax_rcx);
-                    try e.memory(if (v.width == .dword) .{ .load_eax_rax = 0 } else .{ .load_rax_rax = 0 });
+                    try e.loadScalar(.qword, 8);
+                    try e.put(.{ .add_rax_imm8 = 8 });
+                    try e.storeScalar(.qword, 8);
+                    try e.bind(next, e.bytes.items.len);
+                    try e.loadScalar(v.width, -8);
                 },
                 .merge => |m| if (input.blocks[m.yes].exit.jump.len > 1) continue,
                 .loop_param => |loop| if (input.blocks[loop.entry].exit.enter.len > 1) continue,

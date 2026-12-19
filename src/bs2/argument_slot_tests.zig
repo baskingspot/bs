@@ -243,6 +243,42 @@ test "C variadic copies snapshot the current position across the GP boundary" {
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
 }
 
+test "C helpers accept single and many pointers but require the right pointee for VaList" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const caller = "export fn start() u8 { var x: u8 = 0; put(&x, \"*\"); return x; }";
+    const image = try s.compile("fn put(out: *u8, text: [*:0]const u8) callconv(.c) void { out.* = text[0]; }" ++ caller, "start");
+    defer s.gpa.free(image);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        "fn put(_: *@import(\"std\").lang.VaList, _: [*:0]const u8) callconv(.c) void {}" ++ caller,
+        "start",
+    ));
+}
+
+test "C variadic helper advances the caller's cursor across the GP boundary" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\const std = @import("std");
+        \\fn take(ap: *std.builtin.VaList) callconv(.c) u64 {
+        \\    var copy = @cVaCopy(ap);
+        \\    defer @cVaEnd(&copy);
+        \\    if (@cVaArg(&copy, u64) != 17) return 1;
+        \\    return @cVaArg(ap, u64);
+        \\}
+        \\fn pick(_: u64, _: u64, _: u64, _: u64, ...) callconv(.c) u64 {
+        \\    var ap = @cVaStart();
+        \\    defer @cVaEnd(&ap);
+        \\    if (@cVaArg(&ap, u64) != 9) return 2;
+        \\    if (take(&ap) != 17) return 3;
+        \\    return @cVaArg(&ap, u64);
+        \\}
+        \\export fn start() u64 { return pick(1, 2, 3, 4, @as(u64, 9), @as(u64, 17), @as(u64, 42)); }
+    , "start");
+    defer s.gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
 test "C variadic output pointer and named stack word precede the first unnamed word" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

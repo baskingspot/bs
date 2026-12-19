@@ -5011,6 +5011,7 @@ pub const Signature = struct {
     alignments: [max_parameters]?std.mem.Alignment,
     void_params: std.bit_set.Static(max_parameters),
     error_params: std.bit_set.Static(max_parameters),
+    va_lists: std.bit_set.Static(max_parameters),
     optional_pointers: std.bit_set.Static(max_parameters),
     nested_optional_pointers: std.bit_set.Static(max_parameters),
     optional_records: std.bit_set.Static(max_parameters),
@@ -5061,9 +5062,9 @@ pub const Signature = struct {
     pub fn checkCScalars(sig: *const Signature) !void {
         for (0..sig.count) |i| {
             if (sig.record_slots.isSet(i)) continue;
-            // A single pointer, nullable or not, occupies one address slot.
-            if (!sig.nested_optional_pointers.isSet(i) and
-                (sig.passing[i] == .read_only or sig.passing[i] == .writable)) continue;
+            if (sig.void_params.isSet(i) or sig.named_params.isSet(i)) return error.UnsupportedSignature;
+            // Pointers occupy one INTEGER slot unless an optional adds a tag.
+            if ((sig.passing[i].isSingle() or sig.passing[i].isMany()) and !sig.parameter(i).tagged_optional) continue;
             try checkCSlot(try sig.callbackScalarParameter(i));
         }
         if (sig.record_result != null) return;
@@ -5094,6 +5095,7 @@ pub const Signature = struct {
             .alignments = @splat(null),
             .void_params = .empty,
             .error_params = .empty,
+            .va_lists = .empty,
             .optional_pointers = .empty,
             .nested_optional_pointers = .empty,
             .optional_records = .empty,
@@ -6195,6 +6197,7 @@ pub const Signature = struct {
         if (a.variadic != b.variadic or a.count != b.count or a.instance.len != b.instance.len) return false;
         if (!a.void_params.eql(b.void_params)) return false;
         if (!a.error_params.eql(b.error_params)) return false;
+        if (!a.va_lists.eql(b.va_lists)) return false;
         if (!a.optional_pointers.eql(b.optional_pointers)) return false;
         if (!a.nested_optional_pointers.eql(b.nested_optional_pointers)) return false;
         if (!a.optional_records.eql(b.optional_records)) return false;
@@ -7306,6 +7309,10 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
         if (try pointer.decode(&p.zir, ref)) |ptr| {
             passing = ptr.passing;
             ref = ptr.elem;
+            if (passing == .writable and p.vaListType(ref)) {
+                sig.va_lists.set(index);
+                nested = .{ .incomplete = null };
+            }
             if (context) |c| if ((passing == .read_only or passing == .writable) and param_body.len == 5 and param_body[3].toRef() == try p.result(param_body) and try c.factory.recursiveCall(p, param_body[0..3], ref)) {
                 nested = .{ .record = try c.factory.resolveLayout(c.arena, p, resolver) };
             };
@@ -7673,6 +7680,14 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
 pub fn pointerSizeParameter(p: *const Program, param: generic.Parameter) bool {
     if (!param.is_comptime or param.ty != .ref) return false;
     return p.pointerSizeType(param.ty.ref);
+}
+
+fn vaListType(p: *const Program, ref: Inst.Ref) bool {
+    var scratch: [2][]const u8 = undefined;
+    const path = names.read(&p.zir, ref, null, &scratch) catch return false;
+    return path.fields.len == 2 and std.mem.eql(u8, path.fields[1], "VaList") and
+        (std.mem.eql(u8, path.fields[0], "builtin") or std.mem.eql(u8, path.fields[0], "lang")) and
+        p.stdNamespace(path.start);
 }
 
 pub fn pointerSizeType(p: *const Program, ref: Inst.Ref) bool {
