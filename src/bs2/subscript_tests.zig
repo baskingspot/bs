@@ -10,6 +10,40 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime scalar slice and local view share edited global data" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\inline fn first(comptime w: []const f32) f32 { return w[0]; }
+        \\export fn probe() u8 {
+        \\    const view: []const f32 = &weights;
+        \\    return @intFromFloat(first(&weights) * 10 + view[1]);
+        \\}
+    ;
+    try tests.checkSource(&s, "const weights = [_]f32{ 1, 2, 3 };" ++ body, "probe", 12);
+    try tests.checkSource(&s, "const weights = [_]f32{ 4, 7, 3 };" ++ body, "probe", 47);
+}
+
+test "comptime block preserves edited slice bounds on either side of concat" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\export fn probe() usize {
+        \\    const part = comptime blk: {
+        \\        const b = text;
+        \\        break :blk b[1..end];
+        \\    };
+        \\    const a = "!" ++ part;
+        \\    const b = part ++ "?";
+        \\    return a.len + a[1] + b[b.len - 2];
+        \\}
+    ;
+    try tests.checkSource(&s, "const text = \"xAZ\"; const end = 2;" ++ body, "probe", 132);
+    try tests.checkSource(&s, "const text = \"xCZ\"; const end = 2;" ++ body, "probe", 136);
+    try tests.checkSource(&s, "const text = \"xCZ\"; const end = 3;" ++ body, "probe", 160);
+    try testing.expectError(error.IndexOutOfBounds, s.begin("const text = \"xCZ\"; const end = 5;" ++ body, "probe"));
+}
+
 test "folded enum arrays retain the nominal lane through reflected pointer captures" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -10221,21 +10221,30 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
                 const imp = p.zir.extraData(Inst.Import, p.data(body[0]).pl_tok.payload_index).data;
                 if (try s.zonValue(body[0], imp.res_ty)) |value| return value;
             }
-            // Keep the backing allocation of a literal slice in this frame.
-            if (result.toIndex()) |root| if (p.tag(root) == .as_node) literal: {
-                const cast = p.zir.extraData(Inst.As, p.data(root).pl_node.payload_index).data;
-                if (p.tag(cast.operand.toIndex() orelse break :literal) != .array_init_ref) break :literal;
-                if (try pointer.decode(&p.zir, cast.dest_type)) |ptr| if (ptr.passing == .slice) {
-                    for (body[0 .. body.len - 1]) |step| switch (p.tag(step)) {
-                        .ptr_type, .int, .str, .validate_ref_ty, .validate_array_init_ref_ty, .array_init_elem_type, .array_init_ref, .as_node, .validate_const => {},
-                        else => break :literal,
-                    };
-                    const value = try s.infer(result, 0, null);
-                    if (value != .sequence) return error.TypeMismatch;
-                    _ = try s.knownStorage(value.sequence);
-                    return value;
-                };
-            };
+            // Keep the backing allocation and offset of a pure slice in this frame.
+            if (result.toIndex()) |root| slice: {
+                switch (p.tag(root)) {
+                    .slice_start, .slice_end => for (body[0 .. body.len - 1]) |step| switch (p.tag(step)) {
+                        .str, .decl_val, .validate_const, .ref, .int, .slice_start, .slice_end => {},
+                        else => break :slice,
+                    },
+                    .as_node => {
+                        const cast = p.zir.extraData(Inst.As, p.data(root).pl_node.payload_index).data;
+                        if (p.tag(cast.operand.toIndex() orelse break :slice) != .array_init_ref) break :slice;
+                        const ptr = try pointer.decode(&p.zir, cast.dest_type) orelse break :slice;
+                        if (ptr.passing != .slice) break :slice;
+                        for (body[0 .. body.len - 1]) |step| switch (p.tag(step)) {
+                            .ptr_type, .int, .str, .validate_ref_ty, .validate_array_init_ref_ty, .array_init_elem_type, .array_init_ref, .as_node, .validate_const => {},
+                            else => break :slice,
+                        };
+                    },
+                    else => break :slice,
+                }
+                const value = try s.infer(result, 0, null);
+                if (value != .sequence) return error.TypeMismatch;
+                _ = try s.knownStorage(value.sequence);
+                return value;
+            }
             // Keep the reflection payload in this analysis. The interpreter
             // has no scalar representation for a type or its metadata.
             if (body.len >= 2 and body[body.len - 2].toRef() == result and p.tag(body[body.len - 2]) == .type_info) {
@@ -42612,6 +42621,16 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 if (value != .record_array_address) return error.TypeMismatch;
                 if (decl.file != s.file or decl.enclosing == null or decl.enclosing.?.owner != value.record_array_address.owner) return error.TypeMismatch;
                 break :blk .{ .record_slice = value.record_array_address };
+            } else if (param.is_comptime and param.ty == .slice) blk: {
+                const slice = param.ty.slice;
+                if (param.optional or slice.writable or slice.parameter != null or slice.sentinel != null or slice.aligned != null) return error.UnsupportedSignature;
+                // Inline with the caller's relocation. No IR reference escapes
+                // into a persistent specialization, and byte edits rebind it.
+                const seq = try s.sequenceArgument(arg, try callee.element(slice.elem), .slice, depth + 1);
+                _ = try seq.fixedLen(s);
+                const addr = try s.staticAddress(seq.ptr) orelse return error.RuntimeArgument;
+                if (s.values.items[addr.base].kind != .data) return error.RuntimeArgument;
+                break :blk try named.inlineLocal(index, .{ .sequence = seq });
             } else if (param.is_comptime and param.ty == .pointer and param.ty.pointer.child == .ref and param.ty.pointer.child.ref == .type_type) blk: {
                 const ptr = param.ty.pointer;
                 if (param.optional or ptr.writable or ptr.alignment != null or ptr.many_sentinel != null) return error.UnsupportedSignature;
