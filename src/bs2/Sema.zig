@@ -35846,7 +35846,7 @@ fn fieldResultType(field: Program.Record.FieldType) !Program.Scalar {
     };
 }
 
-fn resultLocationType(s: *Sema, dest: Inst.Index, array_elem: ?Program.Scalar) !Program.Scalar {
+fn resultLocationType(s: *Sema, dest: Inst.Index, expected: ?Program.Scalar) !Program.Scalar {
     const p = &s.file.program;
     const ptr = try s.resultLocationPtr(dest);
     if (s.sliceDestination(ptr)) |addr| if (addr.part == .len or (addr.part == .ptr and p.tag(dest) == .extended)) return .{ .integer = usize_type };
@@ -35875,7 +35875,7 @@ fn resultLocationType(s: *Sema, dest: Inst.Index, array_elem: ?Program.Scalar) !
     if (s.variables.get(ptr)) |value| return value.ty;
     if (try s.globalBinding(ptr)) |binding| return binding.dependency.kind.global.scalar();
     const alloc = ptr.toIndex() orelse return error.UnsupportedExpression;
-    if (p.tag(alloc) == .array_init_elem_ptr) return array_elem orelse error.UnsupportedExpression;
+    if (p.tag(alloc) == .array_init_elem_ptr or p.tag(alloc) == .struct_init_field_ptr) return expected orelse error.UnsupportedExpression;
     if (p.tag(alloc) != .alloc_mut and p.tag(alloc) != .alloc) return error.UnsupportedExpression;
     return s.variableType(try s.boundType(p.data(alloc).un_node.operand));
 }

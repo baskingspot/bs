@@ -472,6 +472,22 @@ test "conditional optional field initializes only the selected record payload" {
     try tests.checkSource(&s, source ++ "false" ++ tail, "start", 134);
 }
 
+test "nested field casts use the wide destination and check its bounds" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Stamp = struct { n: i96 };
+        \\const R = struct { item: ?Stamp, other: Stamp };
+        \\fn make(skip: bool, n: i128) R {
+        \\    return .{ .item = if (skip) null else .{ .n = @intCast(n) }, .other = .{ .n = @intCast(n - 1) } };
+        \\}
+        \\export fn start() u8 { const r = make(
+    ;
+    try tests.checkSource(&s, source ++ "false, -0x10000000000000001); if (r.item.?.n != -0x10000000000000001) return 1; if (r.other.n != -0x10000000000000002) return 2; return 42; }", "start", 42);
+    try tests.checkSource(&s, source ++ "true, 0x800000000000000000000000); if (r.item != null) return 1; return 37; }", "start", 37);
+    try tests.checkSource(&s, source ++ "false, 0x800000000000000000000000); _ = r; return 0; }", "start", error.OutOfRange);
+}
+
 test "conditional optional field resolves the payload in the declaring file" {
     var s = Session.init(gpa);
     defer s.deinit();
