@@ -25707,8 +25707,8 @@ const PointerLayout = struct {
         return .{ .slice = .{ .elem = .byte, .writable = ptr.passing == .mutable_slice, .optional = optional } };
     }
 
-    // Frozen globals outlive the evaluator. Keep the entire selected tree in
-    // the revision, separate from the shallow records used by runtime reads.
+    // Frozen globals outlive the evaluator. Keep their records separate
+    // from runtime values, which can leave unsupported defaults opaque.
     fn materialize(layout: PointerLayout, s: *Sema, ns: Files.Namespace, mode: enum { value, global }) anyerror!*const Program.Record {
         if (if (mode == .global) layout.global else layout.record) |record| return record;
         const file = s.files.by_path.values()[ns.file];
@@ -25720,15 +25720,16 @@ const PointerLayout = struct {
             var ty = f.value;
             // typeDefinition builds qualified names in scratch, unlike file-level names.
             if (ty == .tag and std.mem.findScalar(u8, ty.tag.name, ':') != null) ty.tag.name = try arena.dupe(u8, ty.tag.name);
+            if (f.nested) |child| {
+                const nested = try PointerLayout.resolve(s, child, 0);
+                ty = .{ .record = try nested.materialize(s, child, mode) };
+            }
             if (mode == .global) {
                 if (f.raw.align_body != null) return error.UnsupportedSignature;
                 if (ty == .optional_error or ty == .optional_storage) if (f.raw.default_body) |body| {
                     if (body.len != 1 or try p.result(body) != .null_value) return error.UnsupportedSignature;
                 };
-                if (f.nested) |child| {
-                    const nested = try PointerLayout.resolve(s, child, 0);
-                    ty = .{ .record = try nested.materialize(s, child, .global) };
-                } else if (f.factory) |factory| {
+                if (f.factory) |factory| {
                     ty = .{ .record = factory };
                 } else if (ty == .layout_only) ty = try globalSlice(p, f.raw.*);
             } else if (ty == .error_union) {

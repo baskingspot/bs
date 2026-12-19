@@ -534,6 +534,27 @@ test "by-value file parameters replay imported handle layouts" {
     }
 }
 
+test "a nested file value snapshots its imported fields across layout edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Parent = @import("parent.zig");
+        \\fn read(p: Parent) u64 {
+        \\    const file = p.file;
+        \\    return file.handle + p.count + @sizeOf(@TypeOf(file));
+        \\}
+        \\export fn start() u64 { return read(.{ .file = .{ .handle = 31 }, .count = 3 }); }
+        },
+        .{ .path = "parent.zig", .bytes = "file: @import(\"file.zig\"), count: u32," },
+        .{ .path = "file.zig", .bytes = "handle: @import(\"types.zig\").Handle," },
+        .{ .path = "types.zig", .bytes = "pub const Handle = u64;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[3].bytes = "pub const Handle = u8;";
+    try tests.checkFiles(&s, &files, "start", 35);
+}
+
 test "a union payload accepts a by-value alias of the same file record across layout edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
