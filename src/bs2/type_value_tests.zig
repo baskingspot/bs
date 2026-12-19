@@ -46,6 +46,22 @@ test "a discarded function value still requires a non-opaque return type" {
     , "probe"));
 }
 
+test "function types and referenced declarations reject uninhabitable parameters" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "const O = opaque {};\n";
+    inline for (.{ "O", "anyopaque", "noreturn" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.begin(head ++ "export fn probe() u8 { const a: fn (" ++ ty ++ ") void = undefined; _ = a; return 42; }", "probe"));
+        try testing.expectError(error.TypeMismatch, s.begin(head ++ "fn bad(x: " ++ ty ++ ") void { _ = x; }\nexport fn probe() u8 { _ = bad; return 42; }", "probe"));
+        try testing.expectEqual(2, s.diagnostic.?.location.line);
+        try testing.expectEqual(8, s.diagnostic.?.location.column);
+    }
+    try tests.checkSource(&s, head ++
+        \\fn take(_: *O, _: *anyopaque) noreturn { @compileError("unused body"); }
+        \\export fn probe() u8 { _ = take; return 42; }
+    , "probe", 42);
+}
+
 test "explicit error unions reject opaque and error set payloads" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -20404,7 +20404,7 @@ fn inferBuiltin(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) 
             };
             const payload = try s.arena.create(Local);
             payload.* = try s.typeBinding(bin.rhs);
-            try s.checkResultType(i, payload.*, true);
+            try s.checkSlotType(i, payload.*, .error_payload);
             return .{ .error_union_type = .{ .set = .{ .explicit = set.error_set }, .payload = payload } };
         },
         .merge_error_sets => {
@@ -63575,27 +63575,38 @@ fn reifyFn(s: *Sema, i: Inst.Index) !*const FunctionType {
     return f;
 }
 
-fn checkResultType(s: *Sema, inst: Inst.Index, ty: Local, payload: bool) !void {
+fn checkSlotType(s: *Sema, inst: Inst.Index, ty: Local, use: enum { parameter, result, error_payload }) !void {
     switch (ty) {
-        .type_value => |v| if (!v.is(.anyopaque_type)) return,
+        .type_value => |v| if (!v.is(.anyopaque_type) and !(use == .parameter and v.is(.noreturn_type))) return,
         .nominal_type => |t| if (!t.isOpaque()) return,
-        .error_set, .inferred_set => if (!payload) return,
+        .error_set, .inferred_set => if (use != .error_payload) return,
         else => return,
     }
     const p = &s.file.program;
-    const node = p.data(inst).pl_node.src_node.toAbsolute(s.baseline);
-    const site = if (p.tag(inst) == .error_union_type) p.tree.nodeData(node).node_and_node[1] else blk: {
+    const span = if (use == .parameter) p.tree.tokenToSpan(p.data(inst).pl_tok.src_tok.toAbsolute(p.tree.firstToken(s.baseline))) else blk: {
+        const node = p.data(inst).pl_node.src_node.toAbsolute(s.baseline);
+        if (p.tag(inst) == .error_union_type) break :blk p.tree.nodeToSpan(p.tree.nodeData(node).node_and_node[1]);
         var buf: [1]Ast.Node.Index = undefined;
         const proto = p.tree.fullFnProto(&buf, node) orelse return error.TypeMismatch;
-        break :blk proto.ast.return_type.unwrap() orelse return error.TypeMismatch;
+        break :blk p.tree.nodeToSpan(proto.ast.return_type.unwrap() orelse return error.TypeMismatch);
     };
-    const message = switch (ty) {
-        .type_value => if (payload) "error union with payload of opaque type 'anyopaque' not allowed" else "opaque return type 'anyopaque' not allowed",
-        .nominal_type => if (payload) "error union with opaque payload not allowed" else "opaque return type not allowed",
-        .error_set, .inferred_set => if (ty == .error_set and ty.error_set.members == null) "error union with payload of error set type 'anyerror' not allowed" else "error union with error set payload not allowed",
-        else => unreachable,
+    const message = if (ty == .error_set or ty == .inferred_set)
+        if (ty == .error_set and ty.error_set.members == null) "error union with payload of error set type 'anyerror' not allowed" else "error union with error set payload not allowed"
+    else if (ty == .type_value and ty.type_value.is(.noreturn_type))
+        "parameter of type 'noreturn' not allowed"
+    else blk: {
+        const name = if (ty == .nominal_type) s.containerName(ty.nominal_type.file, ty.nominal_type.index) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => "(anonymous)",
+        } else "anyopaque";
+        const prefix: []const u8 = switch (use) {
+            .parameter => "parameter of opaque type",
+            .result => "opaque return type",
+            .error_payload => "error union with payload of opaque type",
+        };
+        break :blk try s.evaluation.scratch.print("{s} '{s}' not allowed", .{ prefix, name });
     };
-    s.report(s.file, p.tree.nodeToSpan(site), .{ .lowering = message });
+    s.report(s.file, span, .{ .lowering = message });
     return error.TypeMismatch;
 }
 
@@ -63628,7 +63639,9 @@ fn prototype(s: *Sema, func: Inst.Index) anyerror!*const FunctionType {
         noalias_bits >>= 1;
         if (tag == .param_anytype or tag == .param_anytype_comptime) continue;
         const extra = p.zir.extraData(Inst.Param, p.data(i).pl_tok.payload_index);
-        if (!extra.data.type.is_generic) param.ty = try s.prototypeSlot(try p.result(p.zir.bodySlice(extra.end, extra.data.type.body_len)));
+        if (extra.data.type.is_generic) continue;
+        param.ty = try s.prototypeSlot(try p.result(p.zir.bodySlice(extra.end, extra.data.type.body_len)));
+        try s.checkSlotType(i, param.ty.?.*, .parameter);
     }
     if (info.ret_ty_is_generic) {
         // The reflected return is null in both cases, but !T still owns a
@@ -63636,7 +63649,7 @@ fn prototype(s: *Sema, func: Inst.Index) anyerror!*const FunctionType {
         if (info.inferred_error_set) f.generic_error = func;
     } else {
         const result = try s.prototypeSlot(if (info.ret_ty_body.len == 0) info.ret_ty_ref else try p.result(info.ret_ty_body));
-        try s.checkResultType(func, result.*, info.inferred_error_set);
+        try s.checkSlotType(func, result.*, if (info.inferred_error_set) .error_payload else .result);
         if (info.inferred_error_set) {
             const wrapped = try s.arena.create(Local);
             const source = try s.arena.create(ErrorUnionType.Inferred);
