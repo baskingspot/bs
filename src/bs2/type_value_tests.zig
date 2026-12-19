@@ -2345,6 +2345,46 @@ test "@Union accepts anonymous struct arguments and distinguishes empty tags fro
     , "start", 42);
 }
 
+test "enum literal peers with a tagged union in either arm" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\export fn start() u8 {
+        \\    const U = union(enum) {
+        \\        number: u8, empty,
+        \\        fn read(c: bool, n: u8) u8 {
+        \\            const x = if (c) .empty else @This(){ .number = n };
+        \\            return if (x == .empty) 5 else x.number;
+        \\        }
+        \\    };
+        \\    return U.read(true, 9) + U.read(false, 37);
+        \\}
+    , "start", 42);
+    try tests.checkSource(&session,
+        \\fn read(c: bool) u8 {
+        \\    const U = union(enum) { a, b: u0, n: u8 };
+        \\    var x: U = .a;
+        \\    _ = &x;
+        \\    const y = if (c) x else .b;
+        \\    return switch (y) { .a => 4, else => 2 };
+        \\}
+        \\export fn start() u8 { return read(true) * 10 + read(false); }
+    , "start", 42);
+}
+
+test "enum literal peer must initialize the selected union payload" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try testing.expectError(error.TypeMismatch, session.compile(
+        \\fn read(c: bool) bool {
+        \\    const U = union(enum) { empty, n: u8 };
+        \\    const x = if (c) U{ .n = 1 } else .n;
+        \\    return x == .empty;
+        \\}
+        \\export fn start() u8 { return @intFromBool(read(true)); }
+    , "start"));
+}
+
 test "local tagged union switch selects the active scalar payload" {
     var session = Session.init(gpa);
     defer session.deinit();

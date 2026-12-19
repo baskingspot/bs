@@ -41777,8 +41777,9 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
             for (local.tagged_field.ty.variants) |v| try variants.put(s.arena, v.name, v.ty);
             break :blk .{ &variants, index, try switch_cases.selectUnion(s.arena, p.zir, block, &variants, index, null) };
         } else blk: {
-            const tag = knownTag(local) orelse return error.UnsupportedUnionTag;
             const ty = if (local == .union_slot) local.union_slot.ty else local.union_value.ty;
+            if (ty.tag == null) return error.UnsupportedUnionTag;
+            const tag = knownTag(local) orelse return null;
             const labels: SwitchLabels = .{ .sema = s, .owner = i, .ty = .{ .enumeration = tag.ty } };
             break :blk .{ &ty.fields, tag.index, try switch_cases.selectUnion(s.arena, p.zir, block, &ty.fields, tag.index, labels) };
         };
@@ -42129,7 +42130,14 @@ fn decodeSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode) !s
     return s.typedSwitch(i, depth, mode, operand);
 }
 
-fn typedSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode, operand: Local) !struct { Operand, switch_cases.Switch } {
+fn typedSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode, input: Local) !struct { Operand, switch_cases.Switch } {
+    // Without captures a runtime union switch needs only the stored tag.
+    const operand = if (input == .union_slot) blk: {
+        const block = s.file.program.zir.getSwitchBlock(i);
+        if (block.payload_capture_placeholder.unwrap() != null or block.tag_capture_placeholder.unwrap() != null) return error.UnsupportedExpression;
+        const tag = input.union_slot.ty.tag orelse return error.UnsupportedUnionTag;
+        break :blk try s.enumValue(i, tag, input);
+    } else input;
     if (WideDispatch.intType(operand)) |ty| return WideDispatch.decode(s, i, depth, mode, operand, ty);
     if (operand == .captured_error) {
         const labels: SwitchLabels = .{ .sema = s, .ty = .{ .errors = operand.captured_error.names }, .owner = i };
@@ -43820,6 +43828,18 @@ fn joinValues(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: Inst.Ref, else
         const no = try s.endArm(b.ref);
         const bits, const status = try s.mergePair(split, yes, no, .{ a.ref, a.status.? }, .{ b.ref, b.status.? });
         return .{ .optional = .{ .ty = a.ty, .ref = bits, .status = status } };
+    }
+    if (arm_value == .union_value or arm_value == .union_slot) {
+        const ty = if (arm_value == .union_value) arm_value.union_value.ty else arm_value.union_slot.ty;
+        var slot = try s.unionSlot(ty, null);
+        try s.storeUnion(slot, arm_value);
+        const yes = try s.endArm(slot.ptr);
+        try s.beginElse(split);
+        const other = try s.conditionalOperand(else_ref, depth + 1, null, null);
+        slot.ptr = try s.stackSpace(slot.storage.layout);
+        try s.storeUnion(slot, if (other == .enum_literal) try s.unionFromTag(ty, other, depth) else other);
+        slot.ptr = try s.merge(split, yes, try s.endArm(slot.ptr), .qword);
+        return .{ .union_slot = slot };
     }
     if (arm_value == .enum_value) {
         const ty = arm_value.enum_value.ty;
