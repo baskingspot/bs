@@ -1534,6 +1534,8 @@ test "a data-only object defines each exported integer once with its ELF storage
         \\export var explicit: u32 linksection(writable) = 0;
         \\const writable = ".data";
         \\export const @"if": u16 align(32) linksection(".rodata") = 0xabcd;
+        \\export const file_tuple: c_int = @intFromBool(@typeInfo(@This()).@"struct".is_tuple);
+        \\export const pair_tuple: u16 = @intFromBool(@typeInfo(struct { u8, u16 }).@"struct".is_tuple);
     ));
     try s.generate();
     const image = try s.finish();
@@ -1545,6 +1547,8 @@ test "a data-only object defines each exported integer once with its ELF storage
         .{ .name = "blank", .alignment = 8, .writable = true, .bytes = null },
         .{ .name = "explicit", .alignment = 4, .writable = true, .bytes = "\x00\x00\x00\x00" },
         .{ .name = "if", .alignment = 32, .writable = false, .bytes = "\xcd\xab" },
+        .{ .name = "file_tuple", .alignment = 4, .writable = false, .bytes = "\x00\x00\x00\x00" },
+        .{ .name = "pair_tuple", .alignment = 2, .writable = false, .bytes = "\x01\x00" },
     };
     var seen: [expected.len]bool = @splat(false);
     const Elf = std.elf.Elf64;

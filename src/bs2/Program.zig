@@ -2352,6 +2352,22 @@ pub fn staticPointer(p: *const Program, decl: Decl) !?StaticPointer {
     return .{ .access = .{ .writable = ptr.passing == .writable, .optional = optional }, .child = elem, .address = address };
 }
 
+// A file's tuple flag depends on the container kind, not its fields or
+// declarations. In particular, asking for it cannot force this export again.
+fn globalBool(p: *const Program, body: []const Inst.Index, operand: Inst.Ref) !bool {
+    if (body.len == 0) return switch (operand) {
+        .bool_true => true,
+        .bool_false => false,
+        else => error.TypeMismatch,
+    };
+    if (body.len != 5 or operand != body[4].toRef()) return error.UnsupportedExpression;
+    const ty = generic.typeInfoMember(p.zir, body[4], "struct", "is_tuple") orelse return error.UnsupportedExpression;
+    if (ty != body[0].toRef()) return error.UnsupportedExpression;
+    if (names.isThis(&p.zir, ty)) return false;
+    if (try p.tupleParameter(ty, null) != null) return true;
+    return error.UnsupportedExpression;
+}
+
 fn scalarGlobal(p: *const Program, decl: Decl, body: []const Inst.Index, declared: Inst.Ref, operand: Inst.Ref) !Global {
     for (body) |i| switch (p.tag(i)) {
         .int, .negate, .int_type => {},
@@ -2665,7 +2681,22 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
                 };
             }
         }
-        if (annotation.len == 1) return p.scalarGlobal(decl, body[0 .. body.len - 1], declared, operand);
+        if (annotation.len == 1) {
+            const steps = body[0 .. body.len - 1];
+            if (owner == null and steps.len != 0) {
+                const last = steps[steps.len - 1];
+                if (operand == last.toRef() and p.tag(last) == .int_from_bool) {
+                    _ = try intType(declared);
+                    const b = try p.globalBool(steps[0 .. steps.len - 1], p.data(last).un_node.operand);
+                    return p.scalarGlobal(decl, &.{}, declared, if (b) .one else .zero);
+                }
+                if (declared == .bool_type) {
+                    const b = try p.globalBool(steps, operand);
+                    return p.scalarGlobal(decl, &.{}, declared, if (b) .bool_true else .bool_false);
+                }
+            }
+            return p.scalarGlobal(decl, steps, declared, operand);
+        }
         const last = annotation[annotation.len - 2];
         if (decl.kind == .@"var" and annotation.len == 2 and last.toRef() == declared and p.tag(last) == .error_union_type) {
             const bin = p.zir.extraData(Inst.Bin, p.data(last).pl_node.payload_index).data;
