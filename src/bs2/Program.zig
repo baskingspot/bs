@@ -2482,6 +2482,18 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
     if (exported and (decl.type_body == null or decl.type_body.?.len != 1)) return error.UnsupportedDeclaration;
     const body = decl.value_body orelse return error.UnsupportedDeclaration;
     const operand = try p.result(body);
+    if (decl.kind == .@"var") if (operand.toIndex()) |i| if (p.tag(i) == .array_init) {
+        const init = try p.arrayInit(i);
+        if (try p.vectorField(init.ty)) |field| {
+            const v = field.vector;
+            if (decl.type_body) |annotation| {
+                const declared = try p.vectorField(try p.result(annotation)) orelse return error.TypeMismatch;
+                if (!std.meta.eql(declared.vector, v)) return error.TypeMismatch;
+            }
+            if (init.operands.len != v.len) return error.ArrayLengthMismatch;
+            return .{ .ty = .{ .vector = v }, .storage = .direct, .operand = operand, .owner = owner, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
+        }
+    };
     const ty = if (decl.type_body) |annotation| blk: {
         const declared = try p.result(annotation);
         if (decl.kind == .@"var" and operand == .undef and body.len == 1) {

@@ -220,6 +220,13 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, symb
     if (global.ty == .scalar or global.ty == .union_storage) return encode(arena, scratch, p, symbol, kind, .literal(global.ty, &.{global.operand}, null));
     const bytes = try arena.alloc(u8, layout.size);
     @memset(bytes, 0);
+    if (global.ty == .vector) {
+        const lane = try global.ty.vector.storageLane();
+        const stride = lane.layout().size;
+        const init = try p.arrayInit(global.operand.toIndex().?);
+        for (init.operands, 0..) |operand, i| try write(p, bytes[i * stride ..][0..stride], lane, operand);
+        return .initialized(symbol, kind, bytes, layout.alignment, &.{});
+    }
     const record = global.ty.record;
     const defaults = files.by_path.get(record.file).?;
     var decl = cell.decl;

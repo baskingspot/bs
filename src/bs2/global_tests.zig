@@ -6,6 +6,28 @@ const elf_relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "global vector loads snapshot both lanes across stores and initializer edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\fn swap() void { v = @Vector(2, f32){ v[1], v[0] }; }
+        \\export fn start() u8 {
+        \\    const old = v;
+        \\    swap();
+        \\    if (v[0] != 7.5 or old[1] != 7.5 or v[1] != old[0]) return 0;
+        \\    return @intFromFloat(v[1]);
+        \\}
+    ;
+    try tests.checkSource(&s, "var v = @Vector(2, f32){ 13.0, 7.5 };" ++ body, "start", 13);
+    try tests.checkSource(&s, "var v = @Vector(2, f32){ 31.0, 7.5 };" ++ body, "start", 31);
+    try testing.expect(s.committed.?.reused > 0);
+    const cell = s.committed.?.data.get("root.zig:v").?;
+    try testing.expectEqual(@sizeOf(@Vector(2, f32)), cell.bytes.len);
+    try testing.expectEqual(@alignOf(@Vector(2, f32)), cell.alignment);
+    try testing.expectError(error.ArrayLengthMismatch, s.begin("var v = @Vector(2, f32){ 31.0 };" ++ body, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("var v: @Vector(3, f32) = .{ 1.0, 2.0, 3.0 };" ++ body, "start"));
+}
+
 test "an extern global dispatches through an assigned callback across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

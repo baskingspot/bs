@@ -4135,6 +4135,7 @@ fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
         if (slice != null) return error.UnsupportedExpression;
         if (p.tag(i) == .field_ptr) {
             const g = binding.dependency.kind.global;
+            if (g.ty == .vector) return s.globalLocal(binding, i.toRef());
             // A local constant has readable bytes in comptime memory, unlike
             // the opaque addresses of runtime globals. Preserve its symbol.
             if (s.evaluation.depth != 0) {
@@ -19290,7 +19291,7 @@ fn staticPointerBinding(s: *Sema, target: names.Path, order: u32, bound: Files.S
     const global = binding.dependency.kind.global;
     const ty = global.ty;
     if (global.storage == .optional_record) return error.TypeMismatch;
-    if (ty == .union_storage) return error.UnsupportedSignature;
+    if (ty == .union_storage or ty == .vector) return error.UnsupportedSignature;
     if (ty == .scalar and ty.scalar != .integer) return error.UnsupportedSignature;
     if (global.storage == .pointer or underaligned(ty, global.alignment)) return error.UnsupportedSignature;
     if (global.read_only and spec.child != null and spec.access.writable) return error.TypeMismatch;
@@ -19357,6 +19358,11 @@ fn globalLocal(s: *Sema, binding: Binding, ref: Inst.Ref) !?Local {
     }
     if (g.storage == .optional_record) return .{ .optional_record_storage = .global(g, try s.dataAddress(binding)) };
     if (g.ty == .union_storage) return .{ .union_slot = try s.staticUnionSlot(g.ty, try s.dataAddress(binding)) };
+    if (g.ty == .vector) {
+        var slots = try s.vectorSlots(try s.dataAddress(binding), g.ty.vector);
+        slots.writer = ref;
+        return .{ .vector_storage = slots };
+    }
     if (g.ty != .record) return null;
     return .{ .record = .global(g, try s.dataAddress(binding)) };
 }
@@ -19390,6 +19396,7 @@ fn globalValue(s: *Sema, binding: Binding, ref: Inst.Ref) !Local {
         .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr, .offset = 0 } } }),
     } };
     if (ty == .union_storage) return s.unionCopy(try s.staticUnionSlot(ty, ptr));
+    if (ty == .vector) return s.loadLanes(ptr, try ty.vector.storageLane(), ty.vector.len, false);
     if (ty == .record) return s.recordCopy(.{ .ty = ty.record, .ptr = ptr });
     return s.loadScalar(ptr, ty.scalar);
 }
@@ -31539,6 +31546,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             return;
         }
         if (ty == .union_storage) return s.assignUnion(try s.staticUnionSlot(ty, ptr), store.rhs);
+        if (ty == .vector) return s.assignVector(try s.vectorSlots(ptr, ty.vector), store.rhs, 0);
         const optional = g.storage == .optional_record;
         if (optional and store.rhs == .null_value) return s.storeRecordPresence(ptr, ty.record, .{ .known = false });
         if (ty.record.hasBorrow(.record_address)) s.retention.stores_descriptor = true;
