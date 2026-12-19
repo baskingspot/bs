@@ -1140,12 +1140,20 @@ const Snapshot = struct {
         return syscall.retention.linux_body == .syscall4;
     }
 
-    fn receivesMessage(s: *const Snapshot, wrapper: *const Unit) bool {
-        if (wrapper.retention.linux_body != .recvmsg) return false;
-        const edge = wrapper.relocations[wrapper.retention.linux_body.recvmsg];
+    // These calls don't publish the descriptor address, even on failure
+    // or a partial send. This says nothing about output initialization,
+    // futex word updates or the lifetime of MSG_ZEROCOPY payload pages.
+    fn borrowsDescriptor(s: *const Snapshot, wrapper: *const Unit) bool {
+        const body = wrapper.retention.linux_body;
+        const binding = switch (body) {
+            .recvmsg, .sendmsg, .sendmmsg, .futex => |index| index,
+            else => return false,
+        };
+        const edge = wrapper.relocations[binding];
         if (edge.kind != .call) return false;
         const syscall = s.units.getPtr(edge.target) orelse return false;
-        return syscall.retention.linux_body == .syscall3;
+        if (body == .recvmsg or body == .sendmsg) return syscall.retention.linux_body == .syscall3;
+        return syscall.retention.linux_body == .syscall4;
     }
 
     const Symbols = std.array_hash_map.String(void);
@@ -1268,7 +1276,7 @@ const Snapshot = struct {
                         else => {},
                     };
                     if ((!dep.require_view or callee.retention.returns_view) and
-                        (!dep.require_control or callee.retention.unused_inputs.isSet(1) or s.receivesMessage(callee)) and
+                        (!dep.require_control or callee.retention.unused_inputs.isSet(1) or (callee.retention.linux_body == .recvmsg and s.borrowsDescriptor(callee))) and
                         dep.require_unused.subsetOf(non_destinations)) continue;
                 };
                 if (live == null) live = try s.runtimeSymbols(scratch, queue);
@@ -1287,9 +1295,7 @@ const Snapshot = struct {
         var callback_bytes: call_borrow.Inputs = .full;
         var graph = try call_borrow.Retention.init(scratch, units.len + 1);
         for (units, 0..) |*u, i| {
-            // @intFromPtr normally exposes the address. The exact recvmsg
-            // chain only lends it to the kernel for the duration of the call.
-            if (u.retention.stores_descriptor and !s.receivesMessage(u)) graph.publish(i);
+            if (u.retention.stores_descriptor and !s.borrowsDescriptor(u)) graph.publish(i);
             if (u.retention.forwards_descriptor) graph.forward(i);
             if (u.retention.calls_indirect) try graph.call(scratch, i, indirect);
             for (u.bindings(), u.relocations) |*dep, r| {

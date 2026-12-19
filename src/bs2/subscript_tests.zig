@@ -1655,6 +1655,57 @@ test "a mixed header keeps its control pointer only across the proven syscall" {
     try testing.expectEqual(4, s.committed.?.reused);
 }
 
+test "Linux sends and futex waits lend stack descriptors only to the exact syscall helper" {
+    const source =
+        \\const Vec = extern struct { ptr: [*]u8, len: usize };
+        \\const Header = extern struct { vec: [*]const Vec, count: usize };
+        \\const Timeout = extern struct { sec: isize, nsec: isize };
+        \\export fn start() u8 {
+        \\    var bytes = [_]u8{ 3, 5 };
+        \\    var vec: [1]Vec = undefined;
+        \\    vec[0] = .{ .ptr = &bytes, .len = 2 };
+        \\    var headers: [1]Header = undefined;
+        \\    headers[0] = .{ .vec = &vec, .count = 1 };
+        \\    var word: u32 = 0;
+        \\    var ts = Timeout{ .sec = 1, .nsec = 0 };
+        \\    _ = one(42, headers[0..].ptr, 0);
+        \\    _ = many(42, headers[0..].ptr, 1, 0);
+        \\    _ = wait(&word, 128, 0, &ts);
+        \\    return bytes[0];
+        \\}
+        \\fn one(fd: u32, h: [*]const Header, flags: u32) usize {
+        \\    return three(46, fd, @intFromPtr(h), flags);
+        \\}
+        \\fn many(fd: u32, h: [*]Header, count: u32, flags: u32) usize {
+        \\    return four(307, fd, @intFromPtr(h), count, flags);
+        \\}
+        \\fn wait(p: *const anyopaque, op: u32, val: u32, ts: ?*const Timeout) usize {
+        \\    return four(202, @intFromPtr(p), op, val, @intFromPtr(ts));
+        \\}
+        \\fn three(n: usize, a: usize, b: usize, c: usize) usize {
+        \\    return asm volatile ("syscall"
+        \\        : [out] "={rax}" (-> u64),
+        \\        : [nr] "{rax}" (n), [a] "{rdi}" (a), [b] "{rsi}" (b), [c] "{rdx}" (c),
+        \\        : .{ .rcx = true, .r11 = true, .memory = true });
+        \\}
+        \\fn four(n: usize, a: usize, b: usize, c: usize, d: usize) usize {
+        \\    const rc = asm volatile ("syscall"
+        \\        : [out] "={rax}" (-> u64),
+        \\        : [nr] "{rax}" (n), [a] "{rdi}" (a), [b] "{rsi}" (b), [c] "{rdx}" (c), [d] "{r10}" (d),
+        \\        : .{ .rcx = true, .r11 = true, .memory = true });
+    ;
+    const valid = source ++ "return rc; }";
+    // Compile only. A helper can leak an address even on a failed syscall.
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compile(valid, "start");
+    defer gpa.free(image);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "return if (rc > 0xfffffffffffff000) d else rc; }", "start"));
+    const recovered = try s.compile(valid, "start");
+    defer gpa.free(recovered);
+    try testing.expectEqual(6, s.committed.?.reused);
+}
+
 test "a local record sequence requires a non-retaining consumer on every loop iteration" {
     const head =
         \\const Sink = struct { saved: []u8 };

@@ -7,7 +7,7 @@ const call_borrow = @import("call_borrow");
 const ir = @import("ir");
 const Location = @import("source").Location;
 
-pub const Body = union(enum) { unknown, syscall3, syscall4, recvmsg: u32, wait4: u32, decoder };
+pub const Body = union(enum) { unknown, syscall3, syscall4, recvmsg: u32, sendmsg: u32, sendmmsg: u32, futex: u32, wait4: u32, decoder };
 pub const Requirement = struct { wait: u32, decoder: u32, site: Location };
 
 fn constant(f: ir.Function, ref: ir.Ref, n: u64) bool {
@@ -36,25 +36,38 @@ pub fn classify(f: ir.Function, bindings: anytype) Body {
         }
         return if (op.len == 4) .syscall3 else .syscall4;
     }
-    // Both wrappers widen the first and third inputs and pass the pointer
-    // unchanged. Exact counts leave no room for stores or other calls.
-    const number: std.os.linux.syscalls.X64 = switch (v.len) {
-        7 => .recvmsg,
-        8 => .wait4,
+    // Count every parameter, widening, syscall number and call. Nothing
+    // else (in particular no store of an address) can execute.
+    const args = arguments(f, result, switch (v.len) {
+        7 => 4,
+        8, 9 => 5,
+        else => return .unknown,
+    }) orelse return .unknown;
+    const nr = v[args[0]];
+    if (nr.width != .qword or nr.kind != .constant) return .unknown;
+    const Sys = std.os.linux.syscalls.X64;
+    const binding = call_borrow.bindingIndex(bindings, result) orelse return .unknown;
+    const body: Body = switch (nr.kind.constant) {
+        @backingInt(Sys.recvmsg) => if (v.len == 7) .{ .recvmsg = binding } else return .unknown,
+        @backingInt(Sys.sendmsg) => if (v.len == 7) .{ .sendmsg = binding } else return .unknown,
+        @backingInt(Sys.wait4) => if (v.len == 8) .{ .wait4 = binding } else return .unknown,
+        @backingInt(Sys.futex) => if (v.len == 8) .{ .futex = binding } else return .unknown,
+        @backingInt(Sys.sendmmsg) => if (v.len == 9) .{ .sendmmsg = binding } else return .unknown,
         else => return .unknown,
     };
-    const args = arguments(f, result, v.len - 3) orelse return .unknown;
-    if (!constant(f, args[0], @backingInt(number))) return .unknown;
     for (args[1..], 0..) |arg, i| {
         if (v[arg].width != .qword) return .unknown;
-        const narrow = i == 0 or i == 2;
+        const narrow = switch (body) {
+            .futex => i == 1 or i == 2,
+            .sendmmsg => i != 1,
+            else => i == 0 or i == 2,
+        };
         if (narrow and v[arg].kind != .widen) return .unknown;
         const param = if (narrow) v[arg].kind.widen else arg;
         if (v[param].kind != .parameter or v[param].kind.parameter != i or
             v[param].width != (if (narrow) ir.Width.dword else .qword)) return .unknown;
     }
-    const binding = call_borrow.bindingIndex(bindings, result) orelse return .unknown;
-    return if (number == .recvmsg) .{ .recvmsg = binding } else .{ .wait4 = binding };
+    return body;
 }
 
 // Follow one path for the entire kernel error range. Ordered comparisons
