@@ -7375,6 +7375,10 @@ pub const Signature = struct {
                     if (!param.optional) if (generic.captureSlot(p.zir, i)) |slot| if (resolver.enclosing) |scope| if (scope.factory) |f| {
                         const captured = try f.capture(p, slot);
                         if (captured == .type_arg and captured.type_arg == .pointer) return sig.pointerParameter(index, captured.type_arg.pointer);
+                        if (captured == .inline_struct and captured.inline_struct == .declared) {
+                            const t = captured.inline_struct.declared;
+                            return sig.setElement(index, try resolver.capturedStruct(t.file, t.inst));
+                        }
                     };
                     const elem = try resolver.resolve(sig, index, param.ty.ref, &sig.passing[index]);
                     if (elem == .row and param.optional) return error.UnsupportedSignature;

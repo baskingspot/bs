@@ -123,6 +123,37 @@ test "a sibling factory specializes slice types, a context and a boolean for a b
     try testing.expectEqual(81, try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 128 }, &mem));
 }
 
+test "generic factory methods accept a captured sibling struct beside an inferred argument" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "factory.zig", .bytes =
+        \\pub fn Table(comptime Context: type) type {
+        \\    return struct {
+        \\        value: u8,
+        \\        pub fn read(self: @This(), ctx: Context) u8 {
+        \\            return adapted(self.value, ctx);
+        \\        }
+        \\        fn adapted(value: anytype, ctx: Context) u8 { return value + ctx.bias; }
+        \\    };
+        \\}
+        },
+        .{ .path = "root.zig", .bytes =
+        \\const lib = @import("factory.zig");
+        \\const Map = struct {
+        \\    const Context = struct { bias: u8 };
+        \\    const Table = lib.Table(Context);
+        \\    table: Table,
+        \\    fn read(self: Map) u8 { return self.table.read(.{ .bias = 5 }); }
+        \\};
+        \\export fn start() u8 {
+        \\    const map = Map{ .table = .{ .value = 37 } };
+        \\    return map.read();
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "a file factory alias sizes an empty literal across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -7775,6 +7806,45 @@ test "factory result pointers retain captured integer and record types" {
         \\    return if (key == 301) item.n else 0;
         \\}
     , "start", 42);
+}
+
+test "factory result pointers publish slices without a private output table" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn Table(comptime K: type) type {
+        \\    return struct {
+        \\        const Entry = struct { slot: *K };
+        \\        fn get(slots: []K) error{Missing}!Entry {
+        \\            return .{ .slot = &slots[1] };
+        \\        }
+        \\    };
+        \\}
+        \\fn put(slots: [][]const u8, data: []const u8) void {
+        \\    const entry = Table([]const u8).get(slots) catch return;
+    ;
+    const start =
+        \\export fn start() u8 {
+        \\    var slots = [_][]const u8{ "abc", "q" };
+        \\    put(&slots, "x*!");
+        \\    if (slots[0].len != 3 or slots[1].len != 2) return 3;
+        \\    return slots[1][0];
+        \\}
+    ;
+    const put = head ++ "entry.slot.* = data[1..]; }";
+    try tests.checkSource(&s, put ++ start, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var tmp = [_]u8{data[0], 42}; entry.slot.* = &tmp; }" ++ start, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(put ++
+        \\fn relay(slots: [][]const u8) void {
+        \\    var buf = [_]u8{ 1, 42, 3 };
+        \\    put(slots, &buf);
+        \\}
+        \\export fn start() u8 {
+        \\    var slots = [_][]const u8{ "abc", "q" };
+        \\    relay(&slots);
+        \\    return slots[1][0];
+        \\}
+    , "start"));
 }
 
 test "void parameters leave captured record pointers in the first runtime slot" {

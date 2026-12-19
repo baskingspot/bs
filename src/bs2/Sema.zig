@@ -151,7 +151,7 @@ const Descriptor = struct {
     child: Program.Element.Slice,
     alignment: ?std.mem.Alignment = null,
     writable: bool = true,
-    ownership: enum { owned, borrowed, returned } = .borrowed,
+    ownership: enum { owned, borrowed, returned, field } = .borrowed,
     local_storage: bool = false,
     table: ?Table = null,
 };
@@ -32766,7 +32766,9 @@ fn storeDescriptor(s: *Sema, slot: Descriptor, offset: u32, operand: Inst.Ref, d
     const seq = if (child.optional) try s.optionalSliceValue(slice, operand, depth + 1) else try s.sequenceAs(operand, slice, depth + 1);
     // Different parameters can borrow from different caller frames.
     const same_table = slot.table != null and slot.table == seq.table;
-    if (child.optional and slot.ownership != .owned) {
+    // A pointer loaded from a record has no table identity. Count the
+    // write as publication rather than claiming a private output slot.
+    if (slot.ownership == .field or (child.optional and slot.ownership != .owned)) {
         if (seq.local_storage) return error.UnsupportedBody;
         if (operand != .null_value and !s.isDataAddress(seq.ptr)) s.retention.stores_descriptor = true;
     } else if (slot.ownership != .owned and !same_table and !s.isDataAddress(seq.ptr)) {
@@ -64785,6 +64787,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
         .descriptor_ptr => |child| .{ .descriptor = .{
             .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } }),
             .child = child,
+            .ownership = .field,
             .local_storage = record.borrows_local,
         } },
         .single => |ty| s.loadCursor(owner, &.element(try s.fieldPtr(record.ptr, f.offset), ty, record.borrows_local)),
