@@ -5906,6 +5906,26 @@ test "callback try widens void errors and packed callback success retains its pa
     if (tests.native) try tests.execute(image, .{ .exited = 127 });
 }
 
+test "field calls capture the callback before an argument overwrites it" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct {
+        \\    f: *const fn (u32) u32,
+        \\    fn one(x: u32) u32 { return x + 1; }
+        \\    fn two(x: u32) u32 { return x + 2; }
+        \\};
+        \\export fn start() u32 {
+        \\    var s: S = undefined;
+        \\    s.f = S.one;
+        \\    const p: *const S = &s;
+        \\    const a = p.f(blk: { s.f = S.two; break :blk 3; });
+        \\    const b = @field(p, "f")(blk: { s.f = S.one; break :blk 5; });
+        \\    return a * 100 + b * 10 + s.f(0);
+        \\}
+    , "start", 471);
+}
+
 test "fallible callback fields retain qualified enum results across forwarding" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

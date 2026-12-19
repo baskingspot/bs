@@ -17135,9 +17135,14 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 if (ty.passing == .read_only and ty.elem.toIndex() != null) {
                     const elem = try s.recordElement(ty.elem);
                     if (elem == .record) {
-                        const value = try s.infer(cast.operand, depth + 1, null);
-                        if (value != .record or value.record.borrow != .read_only or !value.record.ty.sameType(elem.record)) return error.TypeMismatch;
+                        var value = try s.infer(cast.operand, depth + 1, null);
+                        if (value != .record or !value.record.ty.sameType(elem.record)) return error.TypeMismatch;
                         try checkAlignment(elem, value.record.field_alignment, null);
+                        if (value.record.borrow == .none) {
+                            if (value.record.writer != cast.operand) return error.TypeMismatch;
+                            return value.record.constAddress();
+                        }
+                        if (value.record.borrow == .writable) value.record.borrow = .read_only;
                         return value;
                     }
                 }
@@ -43028,6 +43033,16 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 .function => |value_fn| selected = value_fn,
                 else => return error.ExpectedFunction,
             }
+        } else if (ref.toIndex() != null and p.tag(ref.toIndex().?) == .field_ptr_named_load) {
+            const field = try p.namedField(ref.toIndex().?);
+            const member = try s.stringArgument(field.name.toRef(), depth + 1);
+            if (try s.localAt(field.object, depth + 1)) |obj| {
+                if (obj != .record or forced) return error.UnsupportedExpression;
+                const value = try s.recordMember(obj.record, member, field.object, ref);
+                if (value != .function_pointer) return error.ExpectedFunction;
+                return s.indirectCall(value.function_pointer, i, &args, depth, call_context);
+            }
+            target = try names.read(&p.zir, field.object, member, &fields);
         } else if (namespace.projection(&p.zir, ref)) |method| {
             scope = .{ .local = try s.localOrdinal(method.owner) };
             target = .decl(method.name);
