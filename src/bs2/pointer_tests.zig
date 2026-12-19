@@ -897,6 +897,25 @@ test "C pointer views distinguish tagged absence from a nullable address word" {
     , "start", 0x1234);
 }
 
+test "a C pointer callback accepts an optional terminated many pointer parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        const Handler = ?fn ([*c]const u8) callconv(.c) void;
+        \\        fn take(comptime h: Handler) u8 { return if (h != null) 42 else 0; }
+        \\        fn cb(_:
+    ;
+    const suffix = ") callconv(.c) void {} }; return S.take(S.cb); }";
+    inline for (.{ "?[*:0]const u8", "?[*]const u8" }) |ty| {
+        try tests.checkSource(&s, prefix ++ ty ++ suffix, "start", 42);
+    }
+    inline for (.{ "?[*:0]u8", "?[*:0]const u16", "?[*]allowzero const u8", "?[*c]const u8" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ ty ++ suffix, "start"));
+    }
+}
+
 test "a read-only table can view non-null many pointers as optional words" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

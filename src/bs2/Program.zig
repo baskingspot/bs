@@ -4153,6 +4153,20 @@ fn isPrototype(p: *const Program, ref: Inst.Ref) bool {
     return (p.tag(proto) == .func or p.tag(proto) == .func_fancy) and p.zir.getFnInfo(proto).body.len == 0;
 }
 
+pub fn optionalPrototypeAlias(p: *const Program, ref: Inst.Ref, enclosing: ?Enclosing) !?generic.Prototype {
+    const scope = (enclosing orelse return null).container();
+    if (p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
+    const index = try names.findMember(&p.zir, scope.scope, p.zir.typeDecls(scope.owner), try p.declName(ref)) orelse return null;
+    const decl = p.zir.getDeclaration(index);
+    if (decl.kind != .@"const" or decl.type_body != null) return null;
+    const body = decl.value_body orelse return null;
+    if (body.len != 3 or p.tag(body[1]) != .optional_type or try p.result(body) != body[1].toRef()) return null;
+    const child = p.data(body[1]).un_node.operand;
+    if (child != body[0].toRef() or !p.isPrototype(child)) return null;
+    try p.checkDecl(decl);
+    return .{ .func = (try p.result(p.blockBody(body[0]))).toIndex().?, .outer = &.{} };
+}
+
 pub fn genericSignature(p: *const Program, decl: Decl, scratch: Allocator, resolver: anytype, context: ?Context, site: *generic.Site) !?generic.Signature {
     if (decl.linkage != .normal or p.tree.nodeTag(decl.src_node) != .fn_decl) return null;
     const func = (try p.result(decl.value_body.?)).toIndex() orelse return error.ExpectedFunction;
@@ -5653,6 +5667,7 @@ pub const Signature = struct {
         }
         if (arg == .function) {
             if (param.is_comptime and param.ty == .callback) return;
+            if (@TypeOf(resolver) != @TypeOf(null) and param.is_comptime and param.ty == .ref and try p.optionalPrototypeAlias(param.ty.ref, resolver.enclosing) != null) return;
             if (param.ty != .any_type and param.ty != .prototype) return error.UnsupportedSignature;
             return;
         }

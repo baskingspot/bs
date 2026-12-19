@@ -4682,7 +4682,7 @@ fn callbackLocal(s: *Sema, param: Inst.Index, value: Callback) !Local {
     const local: Local = .{ .function = value };
     if (p.tag(param) != .param_comptime) return local;
     const ty = (try p.parameterType(param)).toIndex() orelse return local;
-    if (p.tag(ty) != .optional_type) return local;
+    if (p.tag(ty) != .optional_type and try p.optionalPrototypeAlias(ty.toRef(), s.caller.enclosing) == null) return local;
     const payload = try s.arena.create(Local);
     payload.* = local;
     return .{ .optional_present = payload };
@@ -39575,7 +39575,13 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         var op = args.operand(i, index, skip);
         const arg = op.ref;
         if (spec) |g| {
-            const param = g.params[index];
+            var param = g.params[index];
+            if (param.is_comptime and !param.optional and param.ty == .ref) {
+                if (try callee.optionalPrototypeAlias(param.ty.ref, decl.enclosing)) |proto| {
+                    param.ty = .{ .prototype = proto };
+                    param.optional = true;
+                }
+            }
             const undef_type = if (op.value == null) sig.nonScalarComptime(callee, param) else null;
             instance[index] = if (sig.singleton(param.ty)) |kind| blk: {
                 try checkSingleton(kind, if (op.value) |v| v.* else try s.bindingValue(arg, depth + 1));
@@ -39669,7 +39675,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                         break :blk .{ .function = key };
                     }
                 }
-                const expected = try s.declaredPrototype(decl, proto, instance[0..index]);
+                const expected = try s.declaredPrototype(decl, proto, instance[0..proto.outer.len]);
                 break :blk .{ .function = try s.coerceFunction(key, expected, i) };
             } else if (try s.reflectionArgument(decl.file, param, arg, depth + 1)) |info| blk: {
                 named.inline_locals[index] = info;
@@ -41893,6 +41899,16 @@ fn coerceFunction(s: *Sema, key: *const Program.Argument.Callback, expected: *co
         if (dst.is_comptime != src.is_comptime or dst.is_noalias != src.is_noalias) return error.TypeMismatch;
         param.* = if (dst.ty) |ty| if (ty.* == .type_value) ty.type_value else return error.UnsupportedSignature else null;
         if (src.ty == null or dst.ty == null or try FunctionType.sameSlot(s, i, src.ty, dst.ty)) continue;
+        if (src.ty.?.* == .optional_pointer_type and param.*.? == .pointer and param.*.?.pointer.size == .c) {
+            // The caller supplies a C pointer. Its zero is null, and Zig
+            // permits the callee to assume a sentinel on a non-null address.
+            const incoming = param.*.?.pointer;
+            const target = src.ty.?.optional_pointer_type;
+            if (target.size != .many or target.attrs.allow_zero or target.attrs.is_volatile or
+                (target.child.integer() catch return error.TypeMismatch) != incoming.child or
+                (incoming.attrs.is_const and !target.attrs.is_const) or target.attrs.alignment != incoming.attrs.alignment) return error.TypeMismatch;
+            continue;
+        }
         if (src.ty.?.* != .type_value or src.ty.?.type_value != .single_pointer or param.*.? != .single_pointer) return error.TypeMismatch;
         var ptr = param.*.?.single_pointer;
         if (!ptr.writable) return error.TypeMismatch;
