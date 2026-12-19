@@ -8979,6 +8979,33 @@ test "a typed receiver can fill local bytes but cannot publish them through its 
     try tests.checkSource(&s, head ++ "b[0] = 4; b[1] = h.n; }", "start", 41);
 }
 
+test "a callback loan reaches only compatible targets on each revision" {
+    const head =
+        \\const View = struct { saved: []const u8, original: []const u8 };
+        \\const Table = struct {
+        \\    read: *const fn (*View, []const u8) u8,
+        \\    reset: *const fn (*View) void,
+        \\};
+        \\fn reset(v: *View) void { v.saved = v.original; }
+        \\fn lend(v: *View, table: *const Table) u8 {
+        \\    return table.read(v, &.{ v.original[0], 7 });
+        \\}
+        \\export fn start() u8 {
+        \\    const table: *const Table = &.{ .read = read, .reset = reset };
+        \\    var v = View{ .saved = "?", .original = "#" };
+        \\    table.reset(&v);
+        \\    return lend(&v, table);
+        \\}
+        \\fn read(v: *View, bytes: []const u8) u8 {
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const safe = head ++ "return v.saved[0] + bytes[1]; }";
+    try tests.checkSource(&s, safe, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "v.saved = bytes; return bytes[1]; }", "start"));
+    try tests.checkSource(&s, safe, "start", 42);
+}
+
 test "retention follows the installed callback rather than an overridden default" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

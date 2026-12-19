@@ -1718,7 +1718,9 @@ pub const Retention = struct {
     returns_slot: bool,
     stores_descriptor: bool,
     forwards_descriptor: bool,
-    calls_indirect: bool,
+    callback_words: ?u8,
+    calls_indirect: call_borrow.Callbacks.Set,
+    guarded_calls: call_borrow.Callbacks.Set,
     check_indirect: ?Location,
     check_expanded: ?Location,
 
@@ -1743,7 +1745,9 @@ pub const Retention = struct {
         .returns_slot = false,
         .stores_descriptor = false,
         .forwards_descriptor = false,
-        .calls_indirect = false,
+        .callback_words = null,
+        .calls_indirect = .empty,
+        .guarded_calls = .empty,
         .check_indirect = null,
         .check_expanded = null,
     };
@@ -5878,6 +5882,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     }
     var input = try s.functionBody(info.body, result);
     if (known == null and !info.signature.variadic and !info.signature.c_abi) {
+        s.retention.callback_words = layout.count;
         if (check_unused or loans.count() != 0) s.retention.loans = try call_borrow.Loans.analyze(s.symbols, input, s.bindings.items, loans, check_unused);
         if (handles.isSet(1)) s.retention.receiver_dispatch = call_borrow.receiverDispatch(input, layout.count);
         for (s.bindings.items) |*binding| {
@@ -57195,8 +57200,14 @@ fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *Call
         }
     }
     if (frame.extended_result) |result| output.result_ptr = try s.fieldPtr(result.ptr, 8);
-    if (s.query_depth == 0) s.retention.calls_indirect = true;
-    if (s.retention.check_indirect == null) s.retention.check_indirect = output.borrow.check;
+    if (s.query_depth == 0) {
+        const slot = if (sig.c_abi or sig.variadic) call_borrow.Callbacks.any else frame.layout.count;
+        s.retention.calls_indirect.set(slot);
+        if (output.borrow.check) |site| {
+            s.retention.guarded_calls.set(slot);
+            if (s.retention.check_indirect == null) s.retention.check_indirect = site;
+        }
+    }
     const saved = try s.callTrace(call, args, sig.result);
     const raw = try s.callValue(callee.ptr, sig, &frame);
     if (!sig.c_abi and sig.count == 2 and params.unions[1] != null and sig.passing[1] == .value and output.result_ptr != null) s.message_call = raw;
@@ -57336,10 +57347,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     const stored = s.retention.stores_descriptor;
     const indirect = s.retention.calls_indirect;
     s.retention.stores_descriptor = false;
-    s.retention.calls_indirect = false;
+    s.retention.calls_indirect = .empty;
     defer {
         s.retention.stores_descriptor = stored or s.retention.stores_descriptor;
-        s.retention.calls_indirect = indirect or s.retention.calls_indirect;
+        s.retention.calls_indirect.setUnion(indirect);
     }
     var expanded = try s.expand(pending.decl, pending.info, sig, named, frame.words(), pending.kind, pending.tuples, pending.codes, payload, pending.inline_result, pending.discard_result);
     const dispatch: Dispatch = if (expanded == .emitted) expanded.emitted.dispatch else .none;
@@ -57415,7 +57426,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     }
     if (check) |site| {
         if (s.retention.stores_descriptor and s.retention.check_expanded == null) s.retention.check_expanded = site;
-        if (s.retention.calls_indirect and s.retention.check_indirect == null) s.retention.check_indirect = site;
+        if (s.retention.calls_indirect.count() != 0) {
+            s.retention.guarded_calls.setUnion(s.retention.calls_indirect);
+            if (s.retention.check_indirect == null) s.retention.check_indirect = site;
+        }
     }
     if (pending.saved) |trace| if (expanded == .emitted) try trace.finish(s, expanded.emitted.value);
     // An inferred caller also propagates declared errors that the expanded

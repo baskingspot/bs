@@ -1293,52 +1293,54 @@ const Snapshot = struct {
         if (outputs) try s.checkOutputs(session);
         if (!guarded and !expanded_calls) return;
 
-        // Route indirect calls through one extra node. Taking an address
-        // makes a target possible, but does not itself call that function.
-        const indirect = units.len;
-        // Use the same target set as the indirect node. A callback can
-        // save an integer address without a typed descriptor store.
+        // Taking an address only makes a target possible. Only actual
+        // calls connect the caller to compatible address-taken bodies.
+        var callbacks: call_borrow.Callbacks = .{ .first = units.len, .targets = .empty };
+        var graph = try call_borrow.Retention.init(scratch, units.len + call_borrow.Callbacks.nodes);
+        // Integer addresses still need the byte-use proof for all targets.
         var callback_bytes: call_borrow.Inputs = .full;
-        var graph = try call_borrow.Retention.init(scratch, units.len + 1);
         for (units, 0..) |*u, i| {
             if (u.retention.stores_descriptor and !s.borrowsDescriptor(u)) graph.publish(i);
             if (u.retention.forwards_descriptor) graph.forward(i);
-            if (u.retention.calls_indirect) try graph.call(scratch, i, indirect);
+            var calls = u.retention.calls_indirect.iterator(.{});
+            while (calls.next()) |slot| try graph.call(scratch, i, callbacks.node(slot));
             for (u.bindings(), u.relocations) |*dep, r| {
                 if (!r.targetsCode()) continue;
-                const caller = if (r.kind == .call) i else indirect;
+                if (r.kind != .call) {
+                    const target = s.units.getIndex(r.target);
+                    if (target) |j| callback_bytes.setIntersection(units[j].retention.byte_uses.consumed());
+                    try callbacks.add(&graph, scratch, if (target) |j| units[j].retention.callback_words else null, target);
+                    continue;
+                }
                 // An unresolved body can retain its inputs even when no
                 // lowered body in the snapshot stores a descriptor.
                 const callee = s.units.getIndex(r.target) orelse {
-                    graph.publish(caller);
+                    graph.publish(i);
                     continue;
                 };
-                if (caller == indirect) callback_bytes.setIntersection(units[callee].retention.byte_uses.consumed());
                 // Only this checked edge sees a private copy and an unused
                 // context. Other callers still reach the indirect node.
                 if (dep.dispatch_loan and (receivers.get(dep) orelse false)) continue;
                 // A helper linking only this frame's records cannot publish
                 // them. Recheck its writes even when the caller was reused.
                 if (dep.record_arguments != .other and u.retention.writes == .frame and units[callee].retention.writes == .inputs) continue;
-                try graph.call(scratch, caller, callee);
+                try graph.call(scratch, i, callee);
             }
         }
         for (s.data.values()) |data| for (data.pointers) |ptr| {
             if (ptr.encoding != .callback64) continue;
-            const callee = s.units.getIndex(ptr.target) orelse {
-                graph.publish(indirect);
-                continue;
-            };
-            callback_bytes.setIntersection(units[callee].retention.byte_uses.consumed());
-            try graph.call(scratch, indirect, callee);
+            const target = s.units.getIndex(ptr.target);
+            if (target) |j| callback_bytes.setIntersection(units[j].retention.byte_uses.consumed());
+            try callbacks.add(&graph, scratch, if (target) |j| units[j].retention.callback_words else null, target);
         };
+        try callbacks.connect(&graph, scratch);
         graph.propagate();
-        if (graph.retains(indirect)) callback_bytes = .empty;
+        if (graph.retains(callbacks.node(call_borrow.Callbacks.any))) callback_bytes = .empty;
 
         for (units, 0..) |*u, i| {
             const site: Location = blk: {
                 if (u.retention.check_expanded) |site| if (graph.retainsLocal(i)) break :blk site;
-                if (u.retention.check_indirect) |site| if (graph.retains(indirect)) break :blk site;
+                if (u.retention.check_indirect) |site| if (callbacks.retains(graph, u.retention.guarded_calls)) break :blk site;
                 const closed = s.closedFrame(u);
                 var checked_factory: ?u32 = null;
                 for (u.bindings(), u.relocations) |*dep, r| {
@@ -1383,7 +1385,7 @@ const Snapshot = struct {
         // stores among address-taken functions does not prove a callback
         // cannot retain a local descriptor through opaque storage.
         if (!expanded_calls) return;
-        graph.publish(indirect);
+        for (0..call_borrow.Callbacks.any + 1) |slot| graph.publish(callbacks.node(slot));
         graph.propagate();
         for (units) |*u| for (u.bindings(), u.relocations) |*dep, r| {
             const site = dep.expanded_borrow orelse continue;

@@ -1871,6 +1871,78 @@ pub const Retention = struct {
     }
 };
 
+// Fixed private calls and targets must agree on the lowered word count,
+// including result storage. Unknown ABIs overlap every class. If the
+// matching class is empty, keep the full address-taken set.
+pub const Callbacks = struct {
+    pub const any = ir.max_arguments + 1;
+    pub const Set = std.bit_set.Static(any + 1);
+    pub const nodes = any + 2;
+
+    first: usize,
+    targets: Set,
+
+    pub fn add(c: *Callbacks, g: *Retention, scratch: Allocator, arity: ?u8, target: ?usize) !void {
+        c.targets.set(arity orelse any);
+        const slot = c.first + (arity orelse any + 1);
+        if (target) |to| {
+            try g.call(scratch, slot, to);
+        } else g.publish(slot);
+    }
+
+    pub fn connect(c: Callbacks, g: *Retention, scratch: Allocator) !void {
+        const all = c.first + any;
+        const wildcard = all + 1;
+        try g.call(scratch, all, wildcard);
+        if (c.targets.count() == 0) g.publish(all);
+        for (0..any) |n| {
+            if (c.targets.isSet(n)) {
+                try g.call(scratch, all, c.first + n);
+                if (c.targets.isSet(any)) try g.call(scratch, c.first + n, wildcard);
+            } else try g.call(scratch, c.first + n, all);
+        }
+    }
+
+    pub fn node(c: Callbacks, slot: usize) usize {
+        return c.first + slot;
+    }
+
+    pub fn retains(c: Callbacks, g: Retention, calls: Set) bool {
+        var it = calls.iterator(.{});
+        while (it.next()) |slot| if (g.retains(c.node(slot))) return true;
+        return false;
+    }
+};
+
+test "callback publication agrees with filtering the current address list" {
+    const classes = [_]?u8{ 0, 3, ir.max_arguments, null };
+    var buf: [16384]u8 = undefined;
+    for (classes) |first| for (classes) |second| for (0..4) |writes| {
+        var storage = std.heap.FixedBufferAllocator.init(&buf);
+        const scratch = storage.allocator();
+        var g = try Retention.init(scratch, 2 + Callbacks.nodes);
+        var callbacks: Callbacks = .{ .first = 2, .targets = .empty };
+        const targets = [_]?u8{ first, second };
+        for (targets, 0..) |arity, i| {
+            if (writes & (@as(usize, 1) << @intCast(i)) != 0) g.publish(i);
+            try callbacks.add(&g, scratch, arity, i);
+        }
+        try callbacks.connect(&g, scratch);
+        g.propagate();
+        for (classes) |call| {
+            const use_all = call == null or (call != first and call != second);
+            var retained = false;
+            for (targets, 0..) |arity, i| {
+                if (!use_all and arity != null and call != arity) continue;
+                retained = retained or writes & (@as(usize, 1) << @intCast(i)) != 0;
+            }
+            var calls: Callbacks.Set = .empty;
+            calls.set(call orelse Callbacks.any);
+            try testing.expectEqual(retained, callbacks.retains(g, calls));
+        }
+    };
+}
+
 const Action = union(enum) {
     write: ?Table,
     share: Table,
