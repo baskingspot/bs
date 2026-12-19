@@ -631,7 +631,7 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
                         if (body.len != 1) return error.UnsupportedSignature;
                         const int = try intType(try p.result(body));
                         if (int.bits() > 64 or int.bits() != @backingInt(storageWidth(int))) return error.UnsupportedSignature;
-                        return .{ .packed_record = .{ .inst = capture.instruction, .int = int } };
+                        return .{ .packed_record = .{ .file = p.file_path, .inst = capture.instruction, .int = int } };
                     }
                 }
             }
@@ -1492,7 +1492,7 @@ pub const Record = struct {
     pub const FieldType = union(enum) {
         tagged: *const Tagged,
         record: *const Record,
-        packed_record: struct { inst: Inst.Index, int: Int },
+        packed_record: struct { file: []const u8, inst: Inst.Index, int: Int },
         // Resolve in the declaring file only on use. Null denotes @This().
         record_pointer: struct {
             target: ?names.Path,
@@ -1608,6 +1608,7 @@ pub const Record = struct {
             }
             if (a == .optional_tag) return b == .optional_tag and a.optional_tag.eql(b.optional_tag);
             if (a == .tag) return b == .tag and a.tag.eql(b.tag);
+            if (a == .packed_record) return b == .packed_record and a.packed_record.int == b.packed_record.int and a.packed_record.inst == b.packed_record.inst and std.mem.eql(u8, a.packed_record.file, b.packed_record.file);
             return std.meta.eql(a, b);
         }
 

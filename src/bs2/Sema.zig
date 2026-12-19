@@ -7954,7 +7954,12 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
             if (tagged.variants[index].ty != .void_type) return error.TypeMismatch;
             break :blk .{ .integer = .{ .number = index, .ty = byte } };
         },
-        .wide, .vector, .record, .optional_record, .packed_record, .error_union, .optional_single, .optional_many, .many => return error.UnsupportedBody,
+        .packed_record => |r| blk: {
+            const ty = try s.packedLayout(.{ .file = s.files.by_path.get(r.file).?, .ref = r.inst.toRef() }, &walk, 0);
+            const bits = try s.packedNumber(.{ .record = ty }, file, initializer, &walk, 0, record.baseline, record.inst.toRef());
+            break :blk .{ .integer = .{ .number = bits, .ty = r.int } };
+        },
+        .wide, .vector, .record, .optional_record, .error_union, .optional_single, .optional_many, .many => return error.UnsupportedBody,
         .record_pointer, .context, .optional_context, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .callback, .optional_error, .optional_storage, .layout_only => unreachable,
     };
     return .{ .read = .{ .target = .decl(record.name), .source = .{ .default_field = read }, .value = value, .order = order }, .reached = walk.reached.items };
@@ -21930,9 +21935,9 @@ fn localPackedType(s: *Sema, ty: Inst.Ref) !?PackedType {
     return layout;
 }
 
-fn packedChild(s: *Sema, parent: *const Program.Record, inst: Inst.Index) !PackedType {
+fn packedChild(s: *Sema, child: @FieldType(Program.Record.FieldType, "packed_record")) !PackedType {
     var walk: ScalarWalk = .{};
-    return s.packedType(.{ .file = s.files.by_path.get(parent.file).?, .ref = inst.toRef() }, &walk);
+    return s.packedType(.{ .file = s.files.by_path.get(child.file).?, .ref = child.inst.toRef() }, &walk);
 }
 
 fn packedType(s: *Sema, def: TypeDefinition, walk: *ScalarWalk) !PackedType {
@@ -22989,7 +22994,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
         switch (field.ty) {
             .record_slice, .sentinel_slice => return error.UnsupportedBody,
             .packed_record => |r| {
-                const ty = try s.packedChild(record, r.inst);
+                const ty = try s.packedChild(r);
                 const value = try s.packedInput(ty, init_field.operand, stores, depth + 1, null);
                 _ = try s.add(.{ .width = try field.ty.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = offset + field.offset, .value = value } } });
             },
@@ -25733,7 +25738,7 @@ const PointerLayout = struct {
                 // Binding a signature does not construct the record. Keep
                 // unsupported defaults opaque until an initializer needs them.
                 switch (ty) {
-                    .tag, .optional_tag, .tagged, .scalar, .optional => {},
+                    .tag, .optional_tag, .tagged, .scalar, .optional, .packed_record => {},
                     .optional_error, .optional_storage => if (body.len != 1 or try p.result(body) != .null_value) {
                         ty = .layout_only;
                     },
@@ -26127,6 +26132,9 @@ const PointerLayout = struct {
             var walk: ScalarWalk = .{};
             const record = try s.packedLayout(.{ .file = owner, .ref = ns.container.toRef() }, &walk, depth + 1);
             try reached.appendSlice(s.arena, walk.reached.items);
+            if (field) |f| if (record.carrier.bits() > 0 and record.carrier.bits() <= 64) {
+                f.value = .{ .packed_record = .{ .file = owner.path, .inst = ns.container, .int = record.carrier } };
+            };
             return integerLayout(s, record.carrier);
         }
         if (try owner.program.recordType(ns.container)) |r| {
@@ -41186,8 +41194,8 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
         .layout_only, .optional_storage, .record_slice, .sentinel_slice, .error_union => error.UnsupportedBody,
         .vector => |v| s.loadLanes(try s.fieldPtr(record.ptr, f.offset), try v.storageLane(), v.len, false),
         .packed_record => |r| .{ .packed_value = .{
-            .ty = try s.packedChild(record.ty, r.inst),
-            .ref = try s.add(.{ .width = try f.ty.storage(), .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } }),
+            .ty = try s.packedChild(r),
+            .ref = (try s.loadScalarAt(record.ptr, f.offset, .{ .integer = r.int }, false)).integer.value.ref,
         } },
         .tagged => |ty| blk: {
             if (ty.captured) {

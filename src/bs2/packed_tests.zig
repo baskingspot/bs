@@ -34,6 +34,29 @@ test "selected result locations initialize packed locals across edits" {
     try tests.checkSource(&s, head ++ "low" ++ tail ++ "8); }", "probe", 0x8a);
 }
 
+test "a defaulted imported packed field keeps its type when passed by value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const flags = @import("flags.zig");
+        \\const Options = struct {
+        \\    len: usize,
+        \\    mode: flags.Mode = .{ .read = true, .exec = true },
+        \\};
+        \\fn bits(mode: flags.Mode) u8 { return @as(u3, @bitCast(mode)); }
+        \\fn read(options: Options) u8 { return bits(options.mode); }
+        \\export fn probe() u8 { return read(.{ .len = 42 }); }
+    };
+    var flags: Session.Source = .{ .path = "flags.zig", .bytes =
+        \\pub const Mode = packed struct(u3) { read: bool = false, write: bool = false, exec: bool = false };
+    };
+    try tests.checkFiles(&s, &.{ root, flags }, "probe", 5);
+    flags.bytes =
+        \\pub const Mode = packed struct(u3) { read: bool = false, exec: bool = false, write: bool = false };
+    ;
+    try tests.checkFiles(&s, &.{ root, flags }, "probe", 3);
+}
+
 test "packed literals read narrow mutable globals at runtime" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
