@@ -1319,7 +1319,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             .error_union => |eu| eu.layout,
             .tag => |backing| (Scalar{ .integer = backing.ty }).layout(),
             .slice, .slice_string, .record_slice, .sentinel_slice => .{ .size = 16, .alignment = 8 },
-            .void_value => .{ .size = 0, .alignment = 1 },
+            .void_value, .type_fields => .{ .size = 0, .alignment = 1 },
         };
         // A nominal capture has the carrier's layout, not its operations.
         if (context != null and context.?.nominal != null and f.type_body.len == 2 and
@@ -1661,6 +1661,7 @@ pub const Record = struct {
         slice_string,
         sentinel_slice: struct { optional: bool, end: enum { zero_byte, null_pointer } },
         record_slice: struct { target: ?names.Path, writable: bool },
+        type_fields: *const Anonymous,
         void_value,
         layout_only,
 
@@ -1707,6 +1708,7 @@ pub const Record = struct {
         }
 
         fn same(a: FieldType, b: FieldType) bool {
+            if (a == .type_fields) return b == .type_fields and (a.type_fields.sameType(b.type_fields.*) catch false);
             if (a == .tagged) {
                 if (b != .tagged or !std.mem.eql(u8, a.tagged.file, b.tagged.file) or !std.mem.eql(u8, a.tagged.name, b.tagged.name) or a.tagged.variants.len != b.tagged.variants.len) return false;
                 if (a.tagged.tag_offset != b.tagged.tag_offset or !std.meta.eql(a.tagged.layout, b.tagged.layout)) return false;
@@ -1772,7 +1774,7 @@ pub const Record = struct {
                 .record_pointer, .indirect_optional, .context, .optional_context, .optional_single, .optional_many, .many => .qword,
                 .optional_error, .empty_error_record => .word,
                 .tag => |backing| storageWidth(backing.ty),
-                .optional_storage, .optional_tag => error.UnsupportedBody,
+                .optional_storage, .optional_tag, .type_fields => error.UnsupportedBody,
                 .wide, .optional, .optional_record, .tagged, .record, .vector, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .error_union, .layout_only => error.UnsupportedBody,
             };
         }
@@ -3994,7 +3996,7 @@ pub const StructFields = union(enum) {
 
         pub const Field = struct {
             name: []const u8,
-            ty: union(enum) { scalar: TypeValue, record: *const Record },
+            ty: union(enum) { scalar: TypeValue, record: *const Record, type_fields: *const Anonymous },
             alignment: ?std.mem.Alignment = null,
             default: ?Int.Literal = null,
         };
@@ -4003,7 +4005,10 @@ pub const StructFields = union(enum) {
             if (a == b) return true;
             if (!std.meta.eql(a.site, b.site) or a.fields.len != b.fields.len) return false;
             for (a.fields, b.fields) |x, y| {
-                if (!std.mem.eql(u8, x.name, y.name) or !std.meta.eql(x.ty, y.ty) or x.alignment != y.alignment or x.default != y.default) return false;
+                if (!std.mem.eql(u8, x.name, y.name) or x.alignment != y.alignment or x.default != y.default) return false;
+                if (x.ty == .type_fields) {
+                    if (y.ty != .type_fields or !(x.ty.type_fields.sameType(y.ty.type_fields.*) catch false)) return false;
+                } else if (!std.meta.eql(x.ty, y.ty)) return false;
             }
             return true;
         }

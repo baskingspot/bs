@@ -24,6 +24,35 @@ test "tagName reads the active type info field" {
     , "start", 53);
 }
 
+test "a reified result checks its zero-bit field's type before copying runtime fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        fn Box(comptime m: anytype) type {
+        \\            return @Struct(.auto, null, &.{ "types", "n" }, &.{ @TypeOf(m.a), u8 }, &@splat(.{}));
+        \\        }
+        \\        fn make(comptime m: anytype) Box(m) {
+        \\            var b: Box(m) = undefined;
+        \\            b.types = m.
+    ;
+    const suffix =
+        \\;
+        \\            b.n = 42;
+        \\            return b;
+        \\        }
+        \\    };
+        \\    const box = S.make(.{ .a = .{ .T = struct {} }, .b = .{ .T = struct {} } });
+        \\    const types = box.types;
+        \\    if (types.T == u8) return 0;
+        \\    return box.n;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "a" ++ suffix, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "b" ++ suffix, "start"));
+}
+
 test "generic calls retain the reflected layout enum declaration" {
     var s = Session.init(gpa);
     defer s.deinit();

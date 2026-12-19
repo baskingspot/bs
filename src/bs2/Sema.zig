@@ -1257,7 +1257,7 @@ const Local = union(enum) {
         env_len: ir.Ref,
     },
     sequence: Sequence,
-    anonymous: struct { ty: Program.Anonymous, values: []const Local, inferred: bool = false, address: ?*const TupleStorage = null },
+    anonymous: struct { ty: Program.Anonymous, values: []const Local, inferred: bool = false, types_only: bool = false, address: ?*const TupleStorage = null },
     anonymous_storage: struct { ty: Program.Anonymous, slots: TupleStorage },
     tuple: TupleValue,
     tuple_ref: []const Local,
@@ -6891,6 +6891,7 @@ const LayoutQuery = struct {
                         if (query.kind == .field) return .{ .present = true };
                         return switch (field.ty) {
                             .scalar => |ty| .{ .ty = ty },
+                            .type_fields => error.UnsupportedExpression,
                             .record => |rec| .{ .nominal = .{ .file = s.files.by_path.get(rec.file).?, .index = rec.inst } },
                         };
                     };
@@ -9712,7 +9713,7 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
             const bits = try s.packedNumber(.{ .record = ty }, file, initializer, &walk, 0, record.baseline, record.inst.toRef());
             break :blk .{ .integer = .{ .number = bits.small, .ty = r.int } };
         },
-        .wide, .vector, .record, .optional_record, .empty_error_record, .error_union, .optional_single, .indirect_optional, .optional_many, .many => return error.UnsupportedBody,
+        .wide, .vector, .record, .optional_record, .empty_error_record, .error_union, .optional_single, .indirect_optional, .optional_many, .many, .type_fields => return error.UnsupportedBody,
         .record_pointer, .context, .optional_context, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .callback, .optional_error, .optional_storage, .layout_only => unreachable,
     };
     return .{ .read = .{ .target = .decl(record.name), .source = .{ .default_field = read }, .value = value, .order = order }, .reached = walk.reached.items };
@@ -13061,6 +13062,7 @@ const NamedParams = struct {
             .record_type => |ty| try child.locals.put(s.arena, call.params[i].toRef(), .{ .record_type = ty }),
             .inline_enum => |e| try child.locals.put(s.arena, call.params[i].toRef(), .{ .enum_type = e }),
             .inline_struct => |r| try child.locals.put(s.arena, call.params[i].toRef(), .{ .struct_type = r }),
+            .inline_local => if (params.inline_locals[i].* == .anonymous and params.inline_locals[i].anonymous.types_only) try child.locals.put(s.arena, call.params[i].toRef(), params.inline_locals[i].*),
             .value_arg => |v| try child.locals.put(s.arena, call.params[i].toRef(), try child.scalarBinding(v)),
             else => {},
         };
@@ -13207,6 +13209,8 @@ const NamedParams = struct {
 
     fn runtimeResult(params: *NamedParams, result: CallResult) !Program.Result {
         if (result == .factory) return .{ .record = try params.sema.factoryLayout(result.factory) };
+        if (result == .struct_type and result.struct_type == .reified and result.struct_type.reified.storage == .record)
+            return .{ .record = result.struct_type.reified.storage.record };
         if (result != .type_value) return error.UnsupportedSignature;
         if (result.type_value == .packed_pointer) return .{ .slice = result.type_value.packed_pointer.slice() };
         if (result.type_value == .array_pointer) {
@@ -27207,6 +27211,10 @@ fn fieldErrorCode(s: *Sema, codes: *const ErrorNames, value: Local) !ir.Ref {
 
 fn storeField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record, ty: Program.Record.FieldType, operand: Inst.Ref, depth: u32) !void {
     switch (ty) {
+        .type_fields => |fields| {
+            const value = try s.infer(operand, depth + 1, null);
+            if (value != .anonymous or !try fields.sameType(value.anonymous.ty)) return error.TypeMismatch;
+        },
         .callback => |cb| {
             const sig = try s.fieldSignature(record.?, cb);
             const value = if (cb == .optional) blk: {
@@ -27920,6 +27928,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
             };
         }
         switch (field.ty) {
+            .type_fields => try s.storeField(ptr, offset + field.offset, record, field.ty, init_field.operand, depth),
             .record_slice, .sentinel_slice => return error.UnsupportedBody,
             .packed_record => |r| {
                 const ty = try s.packedChild(r);
@@ -30932,7 +30941,7 @@ fn copyRecordFields(s: *Sema, dest: ir.Ref, record: RecordValue) !void {
             try s.copyRecordFields(try s.fieldPtr(dest, field.offset), .{ .ty = field.ty.record, .ptr = try s.fieldPtr(src, field.offset) });
             continue;
         }
-        if (field.ty == .void_value or (field.ty == .scalar and field.ty.scalar.zeroBit())) continue;
+        if (field.ty == .void_value or field.ty == .type_fields or (field.ty == .scalar and field.ty.scalar.zeroBit())) continue;
         if (field.ty == .wide or field.ty == .slice or field.ty == .record_slice or field.ty == .slice_string or field.ty == .sentinel_slice) {
             try s.snapshotArray(try s.fieldPtr(dest, field.offset), try s.fieldPtr(src, field.offset), .{ .integer = usize_type }, 2);
             continue;
@@ -45989,12 +45998,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                                 break :blk try named.inlineLocal(index, value);
                             };
                         }
-                        if (p.tag(idx) == .struct_init and g.result == .ref and g.result.ref == .type_type) {
+                        if (p.tag(idx) == .struct_init and (g.result == .type_call or (g.result == .ref and g.result.ref == .type_type))) {
                             if (try s.argumentFields(i, arg)) |entries| {
-                                const local = try s.arena.create(Local);
-                                local.* = try s.typeFields(entries, depth + 1);
-                                named.inline_locals[index] = local;
-                                break :blk .inline_local;
+                                break :blk try named.inlineLocal(index, try s.typeFields(idx, entries, depth + 1));
                             }
                         }
                     }
@@ -46014,6 +46020,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 if (!param.is_comptime) if (UnionType.of(value)) |ty| break :blk try named.inlineLocal(index, try s.unionArgumentValue(value, ty, ordinary));
                 if (value == .enum_literal or value == .type_info) break :blk try named.inlineLocal(index, value);
                 if (param.is_comptime and value.typeCell() != null) break :blk try named.inlineLocal(index, value);
+                if (param.is_comptime and value == .anonymous and value.anonymous.types_only) break :blk try named.inlineLocal(index, value);
                 if (value == .source_location) break :blk .{ .source_location = value.source_location };
                 if (value == .float_literal) break :blk .{ .float_literal = @bitCast(value.float_literal) };
                 if (!param.is_comptime) if (value.extendedType()) |ty| {
@@ -48848,23 +48855,31 @@ fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const ag
 
 // A comptime anytype literal can carry nested types into an inline factory.
 // Keep only type bindings here: no caller IR addresses cross the call.
-fn typeFields(s: *Sema, fields: []const aggregate.InitField, depth: u32) anyerror!Local {
+fn typeFields(s: *Sema, site: Inst.Index, fields: []const aggregate.InitField, depth: u32) anyerror!Local {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
-    const labels = try s.arena.alloc([]const u8, fields.len);
+    const labels = try s.symbols.alloc([]const u8, fields.len);
     const values = try s.arena.alloc(Local, fields.len);
-    for (fields, labels, values) |field, *label, *value| {
+    const types = try s.symbols.alloc(TupleField, fields.len);
+    var leaf = true;
+    for (fields, labels, values, types) |field, *label, *value, *ty| {
         label.* = field.name;
         if (field.operand.toIndex()) |i| if (p.tag(i) == .struct_init) {
             const nested = try s.readStruct(p, i);
             if (p.tag(nested.ty.toIndex() orelse return error.TypeMismatch) != .struct_init_field_type) return error.TypeMismatch;
-            value.* = try s.typeFields(nested.fields, depth + 1);
+            leaf = false;
+            value.* = try s.typeFields(i, nested.fields, depth + 1);
             continue;
         };
         value.* = try s.bindingValue(field.operand, depth + 1);
-        if (value.* != .type_value and value.* != .nominal_type) return error.UnsupportedSignature;
+        const fixed: Program.TypeValue = switch (value.*) {
+            .type_value => |t| t,
+            .nominal_type => |t| if (t.pointer_mutable == null) .{ .tuple_record = .{ .file = t.file.path, .inst = t.index, .layout = null } } else return error.UnsupportedSignature,
+            else => return error.UnsupportedSignature,
+        };
+        ty.* = .{ .ty = .{ .ref = .type_type }, .fixed = .{ .type_value = fixed } };
     }
-    return .{ .anonymous = .{ .ty = .{ .labels = labels }, .values = values, .inferred = true } };
+    return .{ .anonymous = .{ .ty = .{ .labels = labels, .site = .{ .file = s.file, .inst = site }, .fields = if (leaf) types else null }, .values = values, .inferred = true, .types_only = true } };
 }
 
 fn isStructAttrs(s: *Sema, elem: Inst.Ref) !bool {
@@ -48946,11 +48961,21 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
         field.* = .{ .name = try s.symbols.dupe(u8, name), .ty = switch (binding) {
             .type_value => |t| .{ .scalar = t },
             .nominal_type => |t| if (t.pointer_mutable == null and layout == .auto) .{ .record = try t.file.program.recordType(t.index) orelse return error.UnsupportedSignature } else return error.UnsupportedSignature,
+            .struct_type => |st| blk: {
+                if (layout != .auto or st != .anonymous or st.anonymous.site == null) return error.UnsupportedSignature;
+                for (st.anonymous.fields orelse return error.UnsupportedSignature) |f| {
+                    if (!f.ty.is(.type_type) or f.fixed == null or f.fixed.? != .type_value) return error.UnsupportedSignature;
+                }
+                const copy = try s.symbols.create(Program.Anonymous);
+                copy.* = st.anonymous;
+                break :blk .{ .type_fields = copy };
+            },
             else => return error.UnsupportedSignature,
         } };
         const runtime: Program.Record.FieldType = switch (field.ty) {
             .scalar => |t| .{ .scalar = try t.scalar() },
             .record => |r| .{ .record = r },
+            .type_fields => |a| .{ .type_fields = a },
         };
         if (runtime == .scalar and runtime.scalar == .optional) return error.UnsupportedSignature;
         if (layout == .@"extern") try checkExternField(p, ty);
@@ -48984,7 +49009,7 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
             }) catch return error.Overflow;
             continue;
         }
-        slot.* = if (runtime == .record) runtime.record.layout else runtime.scalar.layout();
+        slot.* = if (runtime == .type_fields) .{ .size = 0, .alignment = 1 } else if (runtime == .record) runtime.record.layout else runtime.scalar.layout();
         if (field.alignment) |a| slot.alignment = std.math.cast(u32, a.toByteUnits()) orelse return error.InvalidAlignment;
         member.* = .{ .name = field.name, .ty = runtime, .alignment = field.alignment, .fixed = false, .default_body = null, .offset = undefined };
     }
@@ -49378,6 +49403,7 @@ const ReflectedList = union(enum) {
             },
             .union_fields => |u| return if (u.attrs) .union_attrs else s.unionFieldType(u.info, index),
             .reified_fields => |r| return if (r.attrs) .{ .reified_attrs = &r.fields[index] } else switch (r.fields[index].ty) {
+                .type_fields => |a| .{ .struct_type = .{ .anonymous = a.* } },
                 .scalar => |ty| .{ .type_value = ty },
                 .record => |rec| .{ .nominal_type = .{ .file = s.files.by_path.get(rec.file).?, .index = rec.inst } },
             },
@@ -50428,6 +50454,18 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
         else => {},
     };
     return switch (f.ty) {
+        .type_fields => |a| blk: {
+            const fields = a.fields.?;
+            const values = try s.arena.alloc(Local, fields.len);
+            for (fields, values) |field, *value| {
+                const ty = field.fixed.?.type_value;
+                value.* = if (ty == .tuple_record)
+                    .{ .nominal_type = .{ .file = s.files.by_path.get(ty.tuple_record.file).?, .index = ty.tuple_record.inst } }
+                else
+                    .{ .type_value = ty };
+            }
+            break :blk .{ .anonymous = .{ .ty = a.*, .values = values, .types_only = true } };
+        },
         .layout_only, .optional_storage, .record_slice, .error_union, .empty_error_record => error.UnsupportedBody,
         .indirect_optional => |elem| blk: {
             const slot = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } });
