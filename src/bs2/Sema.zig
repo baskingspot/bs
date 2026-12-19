@@ -29682,6 +29682,12 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Ins
         if (!intermediate and f.value == .error_union) {
             return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = f.value, .error_payload = try f.errorRecord(s) };
         }
+        if (intermediate and f.field.factory != null) {
+            // pointerField visited the declaring specialization. Project its
+            // storage just as for &ptr.field, without re-binding the factory.
+            const elem = try f.field.embeddedElement(s, f.file) orelse return error.TypeMismatch;
+            return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = .{ .record = elem.record } };
+        }
         if (intermediate and f.value == .record) {
             return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = f.value };
         }

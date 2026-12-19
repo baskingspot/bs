@@ -2159,6 +2159,60 @@ test "forwarded factories bind nested element types and recheck the selected ini
     try testing.expectEqualSlices(u8, clean, after);
 }
 
+test "writes through a borrowed factory field follow same-size specialization edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const factory =
+        \\pub const Mode = enum { special };
+        \\pub fn Make(comptime T: type, comptime mode: ?Mode) type {
+        \\    if (mode) |_| @compileError("inactive");
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Slice = if (mode) |_| []const T else []T;
+        \\        items: Slice,
+    ;
+    const end = " pub const empty: Self = .{ .items = &.{}, .capacity = 5, .guard = ";
+    const state =
+        \\const api = @import("api.zig");
+        \\const A = struct { x: u32 };
+        \\const B = struct { y: u32 };
+        \\const Self = @This();
+        \\pub const init: Self = .{ .left = .empty, .right = .empty };
+        \\left: api.List(A),
+        \\right: api.
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const State = @import("state.zig");
+        \\inline fn get() !*State {
+        \\    const S = struct { var cell: State = .init; };
+        \\    return &S.cell;
+        \\}
+        \\export fn start() usize {
+        \\    const first = get() catch return 1;
+        \\    first.right.capacity = 30;
+        \\    const second = get() catch return 2;
+        \\    if (second.right.capacity != 30 or second.left.capacity != 5) return 3;
+        \\    return second.right.guard;
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\const alt = @import("alt.zig");
+        \\pub fn List(comptime T: type) type { return lib.Make(T, null); }
+        \\pub fn Other(comptime T: type) type { return alt.Make(T, null); }
+        },
+        .{ .path = "lib.zig", .bytes = factory ++ "capacity: usize, guard: usize," ++ end ++ "42 }; }; }" },
+        .{ .path = "alt.zig", .bytes = factory ++ "guard: usize, capacity: usize," ++ end ++ "17 }; }; }" },
+        .{ .path = "state.zig", .bytes = state ++ "List(A)," },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[4].bytes = state ++ "Other(B),";
+    try tests.checkFiles(&s, &files, "start", 17);
+    files[4].bytes = state ++ "List(B),";
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "nested global enum defaults and overrides use their own files on replay" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
