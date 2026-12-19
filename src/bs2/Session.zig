@@ -330,6 +330,7 @@ const Snapshot = struct {
 
     fn roots(s: *Snapshot, selection: ?TestSelection) !Queue {
         const scratch = s.pending.allocator();
+        s.files.selections = .{ .arena = scratch };
         var queue: Queue = .{ .scratch = scratch, .selection = selection };
         try queue.reach(s, 0, .main_struct_inst, null);
         if (selection == null) {
@@ -903,6 +904,7 @@ fn supplyInput(s: *Session, input: Files.Input) !?[]const u8 {
         if (try files.nextZon(s.gpa, &s.diagnostic)) |path| return path;
     }
     files.modules = .empty;
+    files.selections = null;
     s.state = .{ .building = d.snapshot };
     try s.jobs.begin();
     return null;

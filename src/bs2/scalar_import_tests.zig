@@ -815,6 +815,32 @@ test "imported predicates select function aliases lazily across edits" {
     }
 }
 
+test "a selector replays its predicate namespace after the selected import suspends" {
+    const enabled = "pub const active = true;";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = "export fn start() u8 { return @import(\"std\").run(); }" },
+        .{ .path = "std:std.zig", .bytes =
+        \\const flags = @import("flags.zig");
+        \\pub const run = if (flags.active) @import("a.zig").read else @import("b.zig").read;
+        },
+        .{ .path = "std:flags.zig", .bytes = enabled },
+        .{ .path = "std:a.zig", .bytes = "pub fn read() u8 { return 42; }" },
+        .{ .path = "std:b.zig", .bytes = "pub fn read() u8 { return 17; }" },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[2].bytes = "pub const active = false; comptime { @compileError(\"bad flags\"); }";
+    try testing.expectError(error.ComptimeError, s.beginFiles(&files, "start"));
+    try testing.expectEqualStrings("std:flags.zig", s.diagnostic.?.file);
+    files[2].bytes = "pub const active = false;";
+    try tests.checkFiles(&s, &files, "start", 17);
+    try testing.expectEqual(1, s.committed.?.reused);
+    files[2].bytes = enabled;
+    try tests.checkFiles(&s, &files, "start", 42);
+    try testing.expectEqual(1, s.committed.?.reused);
+}
+
 test "target-selected namespace aliases replay equal-width integer types" {
     const prefix =
         \\const b = @import("builtin");

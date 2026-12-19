@@ -48,6 +48,13 @@ missing: ?Need,
 codes: error_flow.Codes,
 coded_files: usize,
 factory_pointees: std.AutoHashMapUnmanaged(struct { *const Inst.Data, ?*const File, Inst.Ref }, *const Inst.Data),
+selections: ?struct {
+    arena: Allocator,
+    arms: std.AutoHashMapUnmanaged(struct { *const Program, Inst.Index }, struct {
+        body: []const Inst.Index,
+        reached: []const Namespace,
+    }) = .empty,
+} = null,
 
 /// Intern an incomplete identity in the snapshot, never in either file's
 /// reusable arena. Builtin refs are global; instruction refs are file-local.
@@ -649,7 +656,27 @@ pub fn selectedBody(files: *Files, scratch: Allocator, p: *const Program, init_b
         }
         try p.checkSelector(body, i);
         var budget: Selector = .{ .scratch = scratch, .reached = reached };
+        // Only the outer selector starts with a fresh budget. Nested bindings
+        // must still check the predicate recursion guard. Within discovery,
+        // observed files and the target never change, even on a missing input.
+        if (files.binding_predicate or files.selections == null) {
+            body = try files.selectedArm(p, i, &budget);
+            continue;
+        }
+        const cache = &files.selections.?;
+        const key = .{ p, i };
+        if (cache.arms.get(key)) |arm| {
+            try reached.appendSlice(scratch, arm.reached);
+            body = arm.body;
+            continue;
+        }
+        const start = reached.items.len;
         body = try files.selectedArm(p, i, &budget);
+        const visits = try cache.arena.dupe(Namespace, reached.items[start..]);
+        for (visits) |*ns| if (ns.name) |name| {
+            ns.name = try cache.arena.dupe(u8, name);
+        };
+        try cache.arms.put(cache.arena, key, .{ .body = body, .reached = visits });
     }
     return error.NameTooDeep;
 }
