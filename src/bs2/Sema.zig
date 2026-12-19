@@ -240,6 +240,7 @@ const Sequence = struct {
 // Only the address crosses a call. Stack borrows cannot leave their frame.
 const Pointer = struct {
     allow_zero: bool = false,
+    undefined_bytes: u8 = 0,
     ptr: ir.Ref,
     ty: Int,
     writable: bool,
@@ -1714,6 +1715,7 @@ snapshot_loop: bool,
 type_result: bool,
 inline_line: ?u32,
 inline_result: ?ir.Ref,
+inline_undefined: ?ir.Ref = null,
 loop_return: ?struct { header: ir.Ref, carried: []const *ir.Ref, limit: ?ir.Ref, slot: u8 } = null,
 switch_loop: ?*SwitchLoop = null,
 loop_continue: ?struct { header: ir.Ref, target: Inst.Index, exit: ?Inst.Index, value: ?*LoopValue, flow: iteration.Flow, limit: ?ir.Ref, step: []const Inst.Index, carried: []const *ir.Ref, keys: []const Inst.Ref, base: usize } = null,
@@ -11520,6 +11522,7 @@ const NamedParams = struct {
     vectors: [Program.max_parameters]?ir.Width = @splat(null),
     widened: std.bit_set.Static(Program.max_parameters) = .empty,
     target_pointers: std.bit_set.Static(Program.max_parameters) = .empty,
+    undefined_integers: std.bit_set.Static(Program.max_parameters) = .empty,
     splats: std.bit_set.Static(Program.max_parameters) = .empty,
     enums: [Program.max_parameters]?*const Enum = @splat(null),
     records: [Program.max_parameters]?*const PackedParam = @splat(null),
@@ -16349,7 +16352,13 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 if (owner.locals.get(operand)) |local| if (local == .undef_integer) {
                     const v = local.undef_integer;
                     const ptr = if (owner == s) v.address else try s.captureLiteral(v.address, owner.bindings.items[owner.values.items[v.address].kind.data].dependency.kind);
-                    return .{ .pointer = .{ .ty = v.ty, .ptr = ptr, .writable = false, .local_storage = true } };
+                    return .{ .pointer = .{
+                        .ty = v.ty,
+                        .ptr = ptr,
+                        .writable = false,
+                        .local_storage = true,
+                        .undefined_bytes = if (s.evaluation.depth == 0) 0 else @backingInt(Program.storageWidth(v.ty)) / 8,
+                    } };
                 };
             }
             if (try s.localAt(ref, depth)) |base| {
@@ -16408,7 +16417,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 .extended_slot => |slot| return s.loadExtended(slot.ptr, slot.ty),
                 .integer_slot => |slot| return s.loadWide(slot.ptr, slot.ty),
                 .scalar_ptr => |ptr| return s.loadScalar(ptr.ptr, ptr.ty),
-                .pointer => break :blk false,
+                .pointer => |ptr| if (ptr.undefined_bytes != 0) return s.loadPointer(ptr) else break :blk false,
                 else => {},
             };
             const base = try s.derefBase(operand, depth + 1) orelse return error.TypeMismatch;
@@ -22333,7 +22342,7 @@ const PointerCast = struct {
         const byte_array = target == .single_pointer and source == .sequence and source.sequence.array_ptr and source.sequence.elem.same(.byte);
         const scalar_view = target == .array_pointer and source == .pointer;
         const array_view = target == .array_pointer and source == .sequence and source.sequence.array_ptr and source.sequence.elem.same(.{ .scalar = child });
-        const interpreted = s.evaluation.depth != 0 and source != .packed_ptr and (source != .pointer or !source.pointer.is_volatile);
+        const interpreted = s.evaluation.depth != 0 and source != .packed_ptr and (source != .pointer or (!source.pointer.is_volatile and source.pointer.undefined_bytes == 0));
         if (byte_array or scalar_view or array_view or interpreted) {
             // A byte slice can report a size without reading an auto-layout
             // record. Reinterpreting the record itself needs a defined layout.
@@ -22369,7 +22378,7 @@ const PointerCast = struct {
             },
             else => return error.UnsupportedExpression,
         };
-        if (source != .packed_ptr) {
+        if (source != .packed_ptr and ptr.undefined_bytes == 0) {
             if (child.integer.bits() != ptr.ty.bits() and !(target == .single_pointer and child.integer == byte)) {
                 if (target != .single_pointer or source != .pointer or child.layout().size <= ptr.element().layout().size or
                     ptr.ty.bits() != ptr.element().layout().size * 8) return error.TypeMismatch;
@@ -27347,6 +27356,10 @@ fn aggregateScalar(s: *Sema, ty: Program.Scalar, operand: Inst.Ref, depth: u32) 
 }
 
 fn loadPointer(s: *Sema, ptr: Pointer) !Local {
+    if (ptr.undefined_bytes != 0) {
+        if (ptr.element().layout().size > ptr.undefined_bytes) return error.OutOfBounds;
+        return .{ .undef = try scalarTypeValue(ptr.element().scalar) };
+    }
     return s.loadScalarAt(ptr.ptr, 0, .{ .integer = ptr.ty }, ptr.is_volatile);
 }
 
@@ -37289,6 +37302,19 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         try s.storeOptional(s.return_ptr.?, 0, try s.wideOptionalValue(result.error_scalar.payload.optional, ref, depth));
         return s.endReturn(try s.coerce(.{ .literal = 0 }, byte));
     }
+    if (s.inline_depth != 0 and s.evaluation.depth != 0 and result == .scalar and ty == .integer) check: {
+        const i = ref.toIndex() orelse break :check;
+        const from = if (s.locals.contains(ref))
+            try s.undefinedType(ref, depth) orelse break :check
+        else if (p.tag(i) == .deref) blk: {
+            const value = try s.infer(ref, depth + 1, ty);
+            if (value != .undef) return s.endReturn(try s.coerce(try s.integerOperand(ref, value), ty.integer));
+            break :blk value.undef;
+        } else break :check;
+        if (try from.integer() != ty.integer) return error.TypeMismatch;
+        s.inline_undefined = try s.undefinedLane(ty);
+        return s.endReturn(s.inline_undefined.?);
+    }
     const value = if (ref == .undef and (ty == .integer or ty == .float)) blk: {
         if (s.evaluation.depth != 0 and !ty.zeroBit()) return error.Uninitialized;
         break :blk try s.undefinedLane(ty);
@@ -40501,6 +40527,7 @@ fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) any
     if (result == .enum_value) return .{ .enum_value = result.enum_value };
     if (result == .optional_enum) return .{ .optional_enum = result.optional_enum };
     const call = result.emitted;
+    if (call.undefined_scalar) return .{ .undef = try scalarTypeValue(call.ty.scalar) };
     if (call.ty == .plain_void) return .void_value;
     // A status consumer must retain the union, even when the payload is
     // indirect. Only the success edge may read that storage.
@@ -41400,6 +41427,7 @@ fn inferArgument(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, depth: u32) anyerro
 const Emitted = struct {
     ty: Program.Result,
     value: ir.Ref,
+    undefined_scalar: bool = false,
     array_writer: ?Inst.Ref = null,
     payload_enum: ?*const Enum = null,
     frozen: ?*const Comptime.RecordOutput = null,
@@ -44619,6 +44647,15 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             inline_only = true;
             continue;
         }
+        // A comptime borrow must see typed undefined, not Debug's runtime fill bytes.
+        if (s.evaluation.depth != 0 and op.value == null and named.enums[index] == null and named.records[index] == null) undef: {
+            const scalar = sig.callbackScalarParameter(index) catch break :undef;
+            if (scalar != .integer or scalar.zeroBit() or scalar.integer.bits() > 64) break :undef;
+            if (!try s.undefinedScalar(scalar, arg, depth + 1)) break :undef;
+            named.undefined_integers.set(index);
+            inline_only = true;
+            continue;
+        }
         const span = sig.place(&frame.layout, index) catch |err|
             return s.signatureFailure(decl, .{ .parameter = index }, err);
         if ((ordinary or sig.discarded.isSet(index)) and op.value == null and spec != null and spec.?.params[index].ty == .parameter) {
@@ -45204,6 +45241,10 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             try child.locals.put(s.arena, param.toRef(), .target_pointer);
             continue;
         }
+        if (named.undefined_integers.isSet(index)) {
+            try child.locals.put(s.arena, param.toRef(), .{ .undef = try scalarTypeValue(sig.scalars[index]) });
+            continue;
+        }
         if (decl.instance.len != 0 and decl.instance[index] == .inline_local) {
             try child.locals.put(s.arena, param.toRef(), named.inline_locals[index].*);
             continue;
@@ -45589,7 +45630,9 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
     child.emitBody(statements, info.body, sig.result) catch |err| return if (err == error.UnsupportedTest) error.UnsupportedBody else err;
     try child.joinReturns(0);
     if (sig.result == .never or (child.inline_result == null and child.failures.items.len > s.failures.items.len)) return .terminated;
-    return .{ .emitted = .{ .ty = sig.result, .value = child.inline_result orelse return error.UnsupportedBody, .result_ptr = child.return_ptr } };
+    const result = child.inline_result orelse return error.UnsupportedBody;
+    if (child.inline_undefined != null and child.inline_undefined != result) return error.Uninitialized;
+    return .{ .emitted = .{ .ty = sig.result, .value = result, .undefined_scalar = child.inline_undefined != null, .result_ptr = child.return_ptr } };
 }
 
 fn checkFold(child: *const Sema, parent: *const Sema, body_start: usize) !void {
@@ -49177,7 +49220,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
                 if (field.ty != .scalar or field.ty.scalar != .integer) return error.TypeMismatch;
                 return (try s.loadScalarAt(field.ptr, field.offset, field.ty.scalar, false)).integer;
             }
-            if (s.pointerAt(d.un_node.operand)) |ptr| return (try s.loadPointer(ptr)).integer;
+            if (s.pointerAt(d.un_node.operand)) |ptr| return s.integerOperand(ref, try s.loadPointer(ptr));
             if (tag == .deref) {
                 if (s.referencedInteger(d.un_node.operand)) |value| return value;
                 const base = try s.derefBase(d.un_node.operand, depth + 1) orelse return error.TypeMismatch;
@@ -49185,7 +49228,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
                 if (base == .comptime_address) return s.integerOperand(ref, try base.comptime_address.load(s));
                 if (base == .lane_ptr) return s.integerOperand(ref, try base.lane_ptr.slot.loadLane(s));
                 if (base != .pointer) return error.TypeMismatch;
-                return (try s.loadPointer(base.pointer)).integer;
+                return s.integerOperand(ref, try s.loadPointer(base.pointer));
             }
             if (try s.globalBinding(d.un_node.operand)) |binding| {
                 const ty = try binding.dependency.kind.global.scalar();

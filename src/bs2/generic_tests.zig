@@ -8,6 +8,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime integer pointer views propagate undefined until a value is required" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "fn view(comptime T: type, comptime U: type, x: T) U { return @as(";
+    const tail = ", @ptrCast(&x)).*; } export fn start() u8 { comptime { const y = view(";
+    const finish = " } return 42; }";
+    const view = head ++ "*const U" ++ tail ++ "u32, u16, ";
+    try tests.checkSource(&s, view ++ "undefined); _ = y;" ++ finish, "start", 42);
+    try tests.checkSource(&s, view ++ "0x12345678); if (y != 0x5678) unreachable;" ++ finish, "start", 42);
+    try testing.expectError(error.Uninitialized, s.compile(view ++ "undefined); if (y == 0) unreachable;" ++ finish, "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "*U" ++ tail ++ "u32, u16, undefined); _ = y;" ++ finish, "start"));
+    try testing.expectError(error.OutOfBounds, s.compile(head ++ "*align(1) const U" ++ tail ++ "u16, u32, undefined); _ = y;" ++ finish, "start"));
+    try tests.checkSource(&s,
+        \\fn low(x: u32) u16 {
+        \\    const p: *const u16 = @ptrCast(&x);
+        \\    const y = p.*;
+        \\    return y;
+        \\}
+        \\export fn start() u8 { comptime { _ = low(undefined); } return 42; }
+    , "start", 42);
+}
+
 test "an anytype borrow divides the caller's wide integer in place" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
