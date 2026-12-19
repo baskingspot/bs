@@ -4902,15 +4902,7 @@ pub fn scalarOption(p: *const Program, ty: Scalar, ref: Inst.Ref) !Option.Value 
     return .{ .integer = .{ .ty = ty.integer, .number = n } };
 }
 
-fn signatureAlignment(p: *const Program, ref: Inst.Ref) !std.mem.Alignment {
-    if (ref.toIndex()) |i| if (p.tag(i) == .align_of) {
-        const elem = try p.element(p.data(i).un_node.operand);
-        return pointer.byteAlignment(elem.layout().alignment);
-    };
-    return pointer.byteAlignment(try p.integer(ref));
-}
-
-fn alignedPointer(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?struct { ty: pointer.Aligned, alignment: std.mem.Alignment } {
+fn alignedPointer(p: *const Program, body: []const Inst.Index, ref: Inst.Ref, resolver: anytype) !?struct { ty: pointer.Aligned, alignment: std.mem.Alignment } {
     if (body.len < 2 or body.len > 4) return null;
     const last = body[body.len - 2];
     if (ref != last.toRef() or p.tag(last) != .ptr_type or !p.data(last).ptr_type.flags.has_align) return null;
@@ -4920,7 +4912,7 @@ fn alignedPointer(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?
         if (ptr.child == i.toRef() and ptr.size == .one and p.tag(i) == .ptr_type and p.data(i).ptr_type.size == .slice) continue;
         if (ptr.child != i.toRef() or (p.tag(i) != .optional_type and !names.isThis(&p.zir, ptr.child) and p.tag(i) != .decl_val)) return error.UnsupportedSignature;
     }
-    return .{ .ty = ptr, .alignment = try p.signatureAlignment(ptr.alignment) };
+    return .{ .ty = ptr, .alignment = try p.signatureAlignment(ptr.alignment, resolver) };
 }
 
 /// A direct call with constant arguments and an unconditional struct return.
@@ -4965,7 +4957,7 @@ pub fn factory(callee: *const Program, index: usize, file: *const Files.File, ar
             continue;
         }
         if (param.isTypeArgument()) {
-            if (try p.alignedPointer(expr, ref)) |ptr| {
+            if (try p.alignedPointer(expr, ref, null)) |ptr| {
                 if (ptr.ty.size != .slice) return error.UnsupportedSignature;
                 arg.* = .{ .type_arg = .{ .pointer = try ptr.ty.resolve(try intType(ptr.ty.child), ptr.alignment) } };
                 continue;
@@ -5529,7 +5521,7 @@ pub const Signature = struct {
     fn fixedArrayParameter(sig: *Signature, index: usize, p: *const Program, array: generic.Array, resolver: anytype) !void {
         const count = if (array.qualified_len) blk: {
             if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
-            break :blk try resolver.arrayLength(array.len);
+            break :blk try resolver.namedDimension(array.len);
         } else try dimension(sig.instance, p, array.params, array.len, 0);
         if (array.mode != .value) return sig.arrayParameter(index, try fixedArrayLen(sig.instance, p, array, count), array.mode);
         const len = std.math.cast(u32, count) orelse return error.UnsupportedSignature;
@@ -5915,7 +5907,7 @@ pub const Signature = struct {
             const ptr = param.ty.pointer;
             if (param.is_comptime or arg != .fixed) return error.UnsupportedSignature;
             sig.passing[index] = if (ptr.writable) .writable else .read_only;
-            if (ptr.alignment) |a| sig.alignments[index] = try p.signatureAlignment(a);
+            if (ptr.alignment) |a| sig.alignments[index] = try p.signatureAlignment(a, resolver);
             if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.enumPointer(index, ptr.child)) |elem| return sig.setElement(index, elem);
             if (ptr.child == .capture) {
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
@@ -6852,6 +6844,18 @@ pub fn optionalPointer(p: *const Program, ref: Inst.Ref) !?Result {
     return p.decodeOptionalPointer(ref, null, null, &.{});
 }
 
+fn signatureAlignment(p: *const Program, ref: Inst.Ref, resolver: anytype) !std.mem.Alignment {
+    if (ref.toIndex()) |i| switch (p.tag(i)) {
+        .align_of => {
+            const elem = try p.element(p.data(i).un_node.operand);
+            return pointer.byteAlignment(elem.layout().alignment);
+        },
+        .decl_val => if (@TypeOf(resolver) != @TypeOf(null)) return pointer.byteAlignment(try resolver.namedDimension(ref)),
+        else => {},
+    };
+    return pointer.byteAlignment(try p.integer(ref));
+}
+
 pub fn decodeOptionalPointer(p: *const Program, ref: Inst.Ref, resolver: anytype, parameter: ?usize, outer: []const generic.Callback.Binding) !?Result {
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) != .optional_type) return null;
@@ -6862,7 +6866,7 @@ pub fn decodeOptionalPointer(p: *const Program, ref: Inst.Ref, resolver: anytype
     const ptr: pointer.Type = blk: {
         if (child.toIndex()) |index| if (p.tag(index) == .ptr_type and p.data(index).ptr_type.flags.has_align) {
             const aligned = try pointer.aligned(&p.zir, p.data(index).ptr_type);
-            alignment = try pointer.byteAlignment(try p.integer(aligned.alignment));
+            alignment = try p.signatureAlignment(aligned.alignment, resolver);
             break :blk .{ .elem = aligned.child, .passing = aligned.passing() };
         };
         break :blk try pointer.decode(&p.zir, child) orelse return null;
@@ -7008,7 +7012,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             return if (array.mode == .value) .{ .array = ty } else .{ .single = Result.arrayPointer(ty, array.mode) };
         }
         const last = body[body.len - 2];
-        if (try p.alignedPointer(body, try p.result(body))) |ptr| {
+        if (try p.alignedPointer(body, try p.result(body), resolver)) |ptr| {
             if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
             const child = try intType(ptr.ty.child);
             if (ptr.ty.size == .one) {
@@ -7147,6 +7151,13 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             break :blk .{ .error_slice = .{ .payload = slice, .errors = set } };
         };
         if (try p.namedErrorResult(ty.payload, set, resolver, context)) |named| break :blk named;
+        if (ty.payload.toIndex()) |i| if (p.tag(i) == .ptr_type and p.data(i).ptr_type.flags.has_align) {
+            const ptr = try pointer.aligned(&p.zir, p.data(i).ptr_type);
+            if (ptr.size != .slice) return error.UnsupportedSignature;
+            const alignment = try p.signatureAlignment(ptr.alignment, resolver);
+            const view = try ptr.resolve(try intType(ptr.child), alignment);
+            break :blk .{ .error_slice = .{ .payload = Result.fromSlice(view).slice, .errors = set } };
+        };
         if (try pointer.decode(&p.zir, ty.payload)) |ptr| {
             if (ptr.passing.isSingle()) {
                 if (ptr.elem.toIndex()) |elem| if (generic.captureSlot(p.zir, elem) != null) {
@@ -7643,7 +7654,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             sig.alignments[index] = slice.alignment;
             nested = slice.elem;
         };
-        if (if (external) null else try p.alignedPointer(param_body, ref)) |aligned| {
+        if (if (external) null else try p.alignedPointer(param_body, ref, resolver)) |aligned| {
             if (decl.linkage != .normal and aligned.ty.size == .one) return error.UnsupportedSignature;
             sig.alignments[index] = aligned.alignment;
             passing = aligned.ty.passing();

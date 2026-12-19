@@ -829,7 +829,10 @@ const Reader = struct {
         const value = if (exits) blk: {
             if (body.len == 0) return error.UnsupportedBody;
             const end = r.zir.instructions.get(@backingInt(body[body.len - 1]));
-            if (end.tag == .ret_node or end.tag == .ret_load or end.tag == .ret_err_value or end.tag == .@"unreachable" or end.tag == .panic or (catching and end.tag == .condbr))
+            // AstGen splits a return with errdefer into two cleanup paths.
+            // Sema validates both paths and lowers their shared operand once.
+            const cleanup = end.tag == .condbr and body.len >= 2 and r.zir.instructions.items(.tag)[@backingInt(body[body.len - 2])] == .ret_is_non_err;
+            if (end.tag == .ret_node or end.tag == .ret_load or end.tag == .ret_err_value or end.tag == .@"unreachable" or end.tag == .panic or cleanup or (catching and end.tag == .condbr))
                 return .{ .body = body, .result = body[body.len - 1].toRef(), .index = index, .terminal_statements = true, .forwarded_error = null };
             if (forwarding) return error.UnsupportedExpression;
             if (end.tag == .@"break" and r.mode == .catch_return) break :blk try r.result(body, .@"break");

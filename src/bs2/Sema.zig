@@ -3413,7 +3413,7 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
             .file => {},
         };
     }
-    const function = try s.files.bind(.call, s.arena, s.file, target, reached, origin);
+    const function = try s.files.bindScoped(.call, s.arena, s.file, ScalarWalk.lexical(s).container, target, reached, origin);
     if (function.receiver) |r| {
         const out = receiver orelse return error.ExpectedNamespace;
         const last = r.path.len - 1;
@@ -10917,7 +10917,7 @@ const NamedParams = struct {
         return first;
     }
 
-    pub fn arrayLength(params: *NamedParams, ref: Inst.Ref) !u64 {
+    pub fn namedDimension(params: *NamedParams, ref: Inst.Ref) !u64 {
         const s = params.sema;
         var fields: [names.max_fields][]const u8 = undefined;
         const path = try names.readLexical(&params.file.program.zir, ref, null, &fields);
@@ -15500,6 +15500,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                     .signature = local.function_slot.signature,
                     .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = local.function_slot.ptr, .offset = 0 } } }),
                 } };
+                if (local == .field_address and local.field_address.elem == .scalar and local.field_address.elem.scalar == .void_value) return .void_value;
                 if (local == .scalar_ptr) return s.loadScalar(local.scalar_ptr.ptr, local.scalar_ptr.ty);
                 if (local == .single_slot) return s.loadOptionalSingle(local.single_slot.*);
                 if (local == .optional_array_slot) return local.optional_array_slot.load(s, null);
@@ -19732,6 +19733,12 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
         }
         if (local != .type_value) return error.TypeMismatch;
         const bound = local.type_value;
+        if (bound.is(.void_type)) {
+            const address = try s.zeroScalarAddress(.void_value, true, null);
+            try address.field_address.storeVoid(s, store.rhs);
+            try s.locals.put(s.arena, store.lhs, address);
+            return null;
+        }
         if (bound == .vector and store.rhs == .undef) {
             try s.locals.put(s.arena, store.lhs, try s.undefinedVector(bound.vector));
             return null;
@@ -29556,6 +29563,8 @@ fn fixedTarget(s: *Sema, ptr: Inst.Ref) !?struct { record: *const Program.Record
 fn assignMemory(s: *Sema, store: Inst.Bin) !void {
     if (s.sliceDestination(store.lhs)) |addr| return addr.store(s, store.rhs);
     if (try s.packedTarget(store.lhs, 0)) |dest| return dest.store(s, store.rhs, null);
+    if (s.locals.get(store.lhs)) |dest| if (dest == .field_address and dest.field_address.elem == .scalar and dest.field_address.elem.scalar == .void_value)
+        return dest.field_address.storeVoid(s, store.rhs);
     if (s.locals.get(store.lhs)) |dest| if (dest.arrayValue() and dest.sequence.writer == store.lhs) {
         const seq = dest.sequence;
         if (seq.elem == .vector) return s.copyArray(seq.ptr, seq.elem, try seq.fixedLen(s), null, store.rhs, 0);
@@ -37499,7 +37508,7 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
         switch (p.tag(i)) {
             .block_inline, .error_union_type, .error_set_decl, .merge_error_sets, .decl_val, .field_ptr_load, .field_type_ref, .elem_ptr_load, .array_type, .array_type_sentinel, .vector_type, .reify_int, .switch_block, .optional_payload_safe => try s.bindLocal(ref),
             // A bare call can be the result location of its own argument.
-            .call, .field_call => if (ref != target) try s.bindLocal(ref),
+            .call, .field_call, .block => if (ref != target) try s.bindLocal(ref),
             else => if (inline_type or isTypeQuery(p, i) or isTupleDecl(p, i)) try s.bindLocal(ref),
         }
         if (try s.findLocal(ref)) |local| return local;

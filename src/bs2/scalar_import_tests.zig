@@ -13,15 +13,15 @@ test "a method follows a sibling namespace alias through re-exports and edits" {
         \\    const platform = api.
     ;
     const tail =
-        \\    fn read() u8 { return platform.tls.size; }
+        \\    fn read() u8 { return platform.tls.prepare(platform.tls.size); }
         \\};
         \\export fn start() u8 { return Impl.read(); }
     ;
     var files = [_]Session.Source{
         .{ .path = "root.zig", .bytes = head ++ "left;" ++ tail },
         .{ .path = "api.zig", .bytes = "pub const left = @import(\"left.zig\"); pub const right = @import(\"right.zig\");" },
-        .{ .path = "left.zig", .bytes = "pub const tls = struct { pub const size = 42; };" },
-        .{ .path = "right.zig", .bytes = "pub const tls = struct { pub const size = 17; };" },
+        .{ .path = "left.zig", .bytes = "pub const tls = struct { pub const size = 41; pub fn prepare(n: u8) u8 { return n + 1; } };" },
+        .{ .path = "right.zig", .bytes = "pub const tls = struct { pub const size = 15; pub fn prepare(n: u8) u8 { return n + 2; } };" },
     };
     var s = Session.init(testing.allocator);
     defer s.deinit();

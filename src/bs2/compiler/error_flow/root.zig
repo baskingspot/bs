@@ -458,7 +458,11 @@ pub fn optionalChild(zir: Zir, body: []const Inst.Index, child: Inst.Ref) error{
         ref = extra.data.elem_type;
         prefix = body[0 .. body.len - 1];
         if (ptr.flags.has_align) if (zir.refSlice(extra.end, 1)[0].toIndex()) |alignment| {
-            if (prefix.len == 0 or prefix[0] != alignment or zir.instructions.items(.tag)[@backingInt(alignment)] != .int) return error.UnsupportedSignature;
+            if (prefix.len == 0 or prefix[0] != alignment) return error.UnsupportedSignature;
+            switch (zir.instructions.items(.tag)[@backingInt(alignment)]) {
+                .int, .decl_val => {},
+                else => return error.UnsupportedSignature,
+            }
             prefix = prefix[1..];
         };
     };

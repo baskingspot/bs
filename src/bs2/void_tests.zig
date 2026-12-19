@@ -5,6 +5,21 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a conditional void local retains its writable address" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn clear(p: *void) void { p.* = {}; }
+        \\export fn start() u8 {
+        \\    var desc: if (@sizeOf(usize) == 4) u32 else void = undefined;
+        \\    clear(&desc);
+        \\    desc = {};
+        \\    if (desc != {}) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "empty accesses need no address, but a sentinel occupies storage" {
     var s = Session.init(gpa);
     defer s.deinit();

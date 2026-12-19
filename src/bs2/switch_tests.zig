@@ -134,6 +134,36 @@ test "switch joins null and borrowed slices on live edges" {
     , "start", 42);
 }
 
+test "enum else capture returns through success and error cleanups" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Code = enum(u8) { ok = 0, full = 3, retry = 7, bad = 19 };
+        \\const E = error{Full, Bad};
+        \\fn translate(code: Code) E!u8 {
+        \\    if (code == .retry) return 21;
+        \\    return error.Bad;
+        \\}
+        \\fn run(code: Code, n: *u8) E!u8 {
+        \\    defer n.* += 1;
+        \\    errdefer n.* += 10;
+        \\    switch (code) {
+        \\        .ok => {},
+        \\        .full => return error.Full,
+        \\        else => |err| return translate(err),
+        \\    }
+        \\    return 9;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    const a = run(.retry, &n) catch return 1;
+        \\    if (n != 1) return 2;
+        \\    _ = run(.bad, &n) catch |e| return if (e == error.Bad) a + n + 9 else 0;
+        \\    return 3;
+        \\}
+    , "start", 42);
+}
+
 test "loop switch pointer captures update the payload and carry writes across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

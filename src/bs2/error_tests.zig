@@ -245,6 +245,47 @@ test "early returns in either inline arm carry assignments and run cleanups once
     try tests.checkSource(&s, "noinline " ++ body, "start", 42);
 }
 
+test "error slice and optional address use the callee's alignment" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const page = 4;
+        \\export fn start() u8 {
+        \\    var buf: [2]u8 align(16) = .{ 1, 41 };
+        \\    const bytes = @import("map.zig").map(null, &buf) catch return 0;
+        \\    if (@TypeOf(bytes) != []align(16) u8) return 1;
+        \\    bytes[1] += 1;
+        \\    const view = @import("map.zig").view(bytes);
+        \\    if (@TypeOf(view) != []align(16) const u8) return 2;
+        \\    if (view[1] != buf[1]) return 3;
+        \\    return buf[1];
+        \\}
+    ;
+    const body =
+        \\const E = error{Busy};
+        \\pub fn view(bytes: []align(page) const u8) []align(page) const u8 { return bytes; }
+        \\pub fn map(addr: ?[*]align(page) u8, buf: []align(16) u8) E![]align(page) u8 {
+        \\    if (addr != null) return error.Busy;
+        \\    return buf;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "map.zig", .bytes = "const page = 16;" ++ body },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "const page = 3;" ++ body;
+    try testing.expectError(error.OutOfRange, s.beginFiles(&files, "start"));
+    files[1].bytes = "const page = 16;" ++ body;
+    files[0].bytes =
+        \\export fn start() u8 {
+        \\    const buf: [2]u8 align(4) = .{ 1, 41 };
+        \\    return @import("map.zig").view(&buf)[1];
+        \\}
+    ;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "error fallback copies the suffix only when its labeled arm runs" {
     var s = Session.init(gpa);
     defer s.deinit();
