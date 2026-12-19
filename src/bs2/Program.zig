@@ -6121,6 +6121,10 @@ pub const Signature = struct {
         if (param.is_comptime) {
             if (arg != .value_arg) return error.UnsupportedSignature;
         } else if (param.ty == .any_type) {
+            if (arg == .value_arg and arg.value_arg.value == .undef) {
+                sig.scalars[index] = arg.value_arg.ty;
+                return;
+            }
             if (arg != .inferred) return error.UnsupportedSignature;
         } else {
             if (arg != .fixed) return error.UnsupportedSignature;

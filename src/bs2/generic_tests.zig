@@ -6741,6 +6741,21 @@ test "undefined numeric arguments retain their type across comptime and runtime 
     , "start"));
 }
 
+test "an undefined anytype argument supplies the next cast's result type without a read" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn take(x: anytype, y: @TypeOf(x)) u16 { return
+    ;
+    const suffix =
+        \\; }
+        \\export fn start() u16 { return comptime take(@as(u16, undefined), @truncate(0x99990222)); }
+    ;
+    try tests.checkSource(&s, prefix ++ " y" ++ suffix, "start", 0x222);
+    try testing.expectError(error.Uninitialized, s.compile(prefix ++ " if (x == y) 0 else y" ++ suffix, "start"));
+    try tests.checkSource(&s, prefix ++ " y" ++ suffix, "start", 0x222);
+}
+
 test "editing an erased parameter type rekeys its forwarded undefined value" {
     const prefix =
         \\fn width(comptime x: anytype) u8 { return @bitSizeOf(@TypeOf(x)); }

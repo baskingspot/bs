@@ -43556,6 +43556,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     break :blk .{ .inferred = try ty.scalar() };
                 };
                 if (op.value == null and arg == .undef) break :blk .{ .singleton = .undefined };
+                // A later @TypeOf parameter needs the type, not a read of the argument.
+                if (op.value == null and param.ty == .any_type and (param.is_comptime or s.evaluation.depth != 0)) {
+                    if (try s.undefinedType(arg, depth + 1)) |ty| break :blk .{ .value_arg = .{ .ty = try ty.scalar(), .value = .undef } };
+                }
                 if (!param.is_comptime and op.value == null) if (arg.toIndex()) |idx| {
                     if (p.tag(idx) == .array_init and !s.locals.contains(arg)) {
                         if (try s.pairArrayLiteral(try p.arrayInit(idx), depth + 1, ordinary)) |a| {
@@ -43581,7 +43585,6 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                             }
                         }
                     }
-                    if (try s.undefinedType(arg, depth + 1)) |ty| break :blk .{ .value_arg = .{ .ty = try ty.scalar(), .value = .undef } };
                     if (try s.inferredCallback(arg)) |key| break :blk .{ .function = key };
                 }
                 const start = s.values.items.len;
