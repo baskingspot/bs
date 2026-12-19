@@ -587,6 +587,19 @@ test "wide integer vectors round each binary128 lane independently" {
     try testing.expectEqual(42, try graph.execute(&.{}, &frames, &scratch, .{ .blocks = 128 }, &mem));
 }
 
+test "comptime float vector calls preserve lanes across distinct input and result parameters" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn cast(comptime R: type, comptime T: type, x: T) R { return @floatCast(x); }
+        \\fn check(comptime T: type, comptime x: T) u8 {
+        \\    const y = comptime cast(@Vector(1, f32), T, x);
+        \\    return @intFromFloat(y[0]);
+        \\}
+        \\export fn start() u8 { return check(@Vector(1, f16), .{42.5}); }
+    , "start", 42);
+}
+
 test "runtime floatCast preserves extended precision and rounds directly to the destination" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
