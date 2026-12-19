@@ -6012,9 +6012,8 @@ pub const Signature = struct {
                 adjusted.error_scalar.payload = a;
         }
         if (expected.result.same(adjusted)) return true;
-        const dest = expected.result.errors() orelse return false;
+        const dest = expected.result.errors();
         const src = adjusted.errors() orelse return false;
-        if (dest.missing(src) != null) return false;
         switch (adjusted) {
             .error_scalar => |*r| r.errors = dest,
             .error_single => |*r| r.errors = dest,
@@ -6027,8 +6026,10 @@ pub const Signature = struct {
         }
         if (!expected.result.same(adjusted)) return false;
         // A bare function address cannot carry a status translation table.
+        const set = dest orelse return src.members.len == 0;
+        if (set.missing(src) != null) return false;
         for (src.members) |name| {
-            if (try src.status(name) != try dest.status(name)) return error.UnsupportedSignature;
+            if (try src.status(name) != try set.status(name)) return error.UnsupportedSignature;
         }
         return true;
     }
@@ -6835,7 +6836,7 @@ fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?I
         if (payload == .void_type) return .{ .error_void = set };
         if (try pointer.decode(&p.zir, payload)) |ptr| if (ptr.passing.isSingle()) return p.errorSingle(ptr, set, resolver, owner);
         if (record) |r| return .{ .error_record = .{ .payload = r, .errors = set } };
-        return Result.errorScalar(try p.callbackScalar(payload, .result), set orelse return error.UnsupportedSignature);
+        return Result.errorScalar(try p.callbackScalar(payload, .result), set);
     };
     return .{ .scalar = try p.callbackScalar(ref, .result) };
 }

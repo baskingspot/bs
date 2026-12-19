@@ -109,6 +109,53 @@ test "tagged union field orelse tries recovery only on absence" {
     try testing.expectEqual(2, try mem.load(calls, 1));
 }
 
+test "an empty callback error set widens to anyerror at runtime and comptime" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn ok() error{}!void {}
+        \\fn invoke(f: *const fn () anyerror!void) u8 {
+        \\    const result = f();
+        \\    result catch return 1;
+        \\    return 42;
+        \\}
+        \\fn run() u8 {
+        \\    var ptr = &ok;
+        \\    _ = &ptr;
+        \\    return invoke(ptr);
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "\nexport fn start() u8 { return run(); }", "start", 42);
+    try tests.checkSource(&s, source ++ "\nexport fn start() u8 { return comptime run(); }", "start", 42);
+}
+
+test "comptime indirect calls distinguish targets with the same signature" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn first() error{}!u8 { return 40; }
+        \\fn second() error{}!u8 { return 2; }
+        \\fn invoke(f: *const fn () anyerror!u8) u8 { return f() catch 99; }
+        \\export fn start() u8 { return comptime invoke(first) + invoke(second); }
+    , "start", 42);
+}
+
+test "callback widening preserves the payload and never narrows anyerror" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn invoke(f: *const fn () anyerror!u8) u8 { return f() catch 1; }
+        \\export fn start() u8 { return invoke(read); }
+    ;
+    try tests.checkSource(&s, source ++ "\nfn read() error{}!u8 { return 42; }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "\nfn read() error{}!u16 { return 42; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn read() anyerror!void { return error.Bad; }
+        \\fn invoke(f: *const fn () error{}!void) void { f() catch unreachable; }
+        \\export fn start() u8 { invoke(read); return 42; }
+    , "start"));
+}
+
 test "type queries on an aligned array do not read undefined slice bounds" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

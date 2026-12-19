@@ -16418,7 +16418,6 @@ fn symbolOptions(s: *Sema, ref: Inst.Ref, depth: u32, use: enum { definition, re
 }
 
 fn runtimeCallback(s: *Sema, value: Callback) !FunctionPointer {
-    if (s.evaluation.depth != 0) return error.RuntimeArgument;
     const binding = try s.callbackBinding(value, .infer);
     const sig = try s.arena.create(Program.Signature);
     sig.* = binding.dependency.kind.call;
@@ -16492,13 +16491,8 @@ fn callbackArgument(s: *Sema, arg: Inst.Ref, expected: *const Program.Signature,
 }
 
 fn functionBinding(s: *Sema, ref: Inst.Ref, expected: ?*const Program.Signature) !?Binding {
-    return s.resolveFunctionBinding(ref, expected, .address);
-}
-
-fn resolveFunctionBinding(s: *Sema, ref: Inst.Ref, expected: ?*const Program.Signature, use: enum { address, table }) !?Binding {
     const p = &s.file.program;
     if (expected) |sig| if (namespace.projection(&p.zir, ref)) |method| {
-        if (use == .address and s.evaluation.depth != 0) return error.RuntimeArgument;
         const binding = try s.bindFunctionAddress(.decl(method.name), .{ .local = try s.localOrdinal(method.owner) }, .{ .check = sig });
         return binding;
     };
@@ -16507,6 +16501,7 @@ fn resolveFunctionBinding(s: *Sema, ref: Inst.Ref, expected: ?*const Program.Sig
         if (p.tag(ref.toIndex() orelse return null) != .decl_ref) return null;
         const decl = p.decls.get(try p.declName(ref)) orelse return null;
         if (p.tree.nodeTag(decl.src_node) != .fn_decl and decl.linkage != .@"extern") return null;
+        if (s.evaluation.depth != 0) return error.RuntimeArgument;
     }
     var fields: [names.max_fields][]const u8 = undefined;
     var target = names.readLexical(&p.zir, ref, null, &fields) catch |err| switch (err) {
@@ -16514,7 +16509,6 @@ fn resolveFunctionBinding(s: *Sema, ref: Inst.Ref, expected: ?*const Program.Sig
         else => return err,
     };
     target.fields = try s.arena.dupe([]const u8, target.fields);
-    if (use == .address and s.evaluation.depth != 0) return error.RuntimeArgument;
     const binding = try s.bindFunctionAddress(target, .lexical, if (expected) |sig| .{ .check = sig } else .address);
     return binding;
 }
@@ -22440,7 +22434,7 @@ fn recordTable(s: *Sema, child: *const Program.Record, literal: aggregate.Struct
             // the callback signature below, just as for a direct initializer.
             operand = try p.scalarResult(sel.body, try sel.expression(p.zir, i));
         };
-        const binding = try s.resolveFunctionBinding(operand, try s.fieldSignature(child, field.ty.callback), .table) orelse return error.TypeMismatch;
+        const binding = try s.functionBinding(operand, try s.fieldSignature(child, field.ty.callback)) orelse return error.TypeMismatch;
         try slots.append(s.arena, .{ .offset = field.offset, .target = .{ .callback = try s.functionQuery(binding) } });
     }
     var initialized = literal.fields.len;
@@ -33970,7 +33964,7 @@ fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) any
     if (call.ty == .optional_union or (call.ty == .error_array and call.ty.error_array.optional)) return .{ .optional_union = call };
     if (call.ty == .bare_error or call.ty == .optional_error) return s.decodeErrorWord(call.ty, call.value);
     if (call.ty == .error_single) return .{ .fallible = call };
-    if ((call.ty == .error_scalar or call.ty == .error_void or call.ty == .error_never) and call.ty.errors() != null and call.result_ptr == null) return .{ .fallible = call };
+    if ((call.ty == .error_scalar or call.ty == .error_void or call.ty == .error_never) and call.result_ptr == null) return .{ .fallible = call };
     if (call.ty == .wide or call.ty == .extended) return s.wideResult(call);
     if (call.ty == .array) return call.arrayValue(s);
     if (call.ty == .record) return .{ .record = call.recordValue() };

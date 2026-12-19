@@ -271,9 +271,12 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
     }) {
         .done => |value| break value,
         .call => |call| {
-            if (call.target != null) return error.UnsupportedExpression;
             const caller = if (call.caller == 0) wrapper else graph.instances.values()[call.caller - 1];
-            const target = try caller.target(call.site);
+            const target = if (call.target) |token| blk: {
+                const index: ir.Ref = @truncate(token);
+                if (token != ir.Program.functionToken(index) or index >= graph.decls.count()) return error.InvalidRef;
+                break :blk index;
+            } else try caller.target(call.site);
             const decl = graph.decls.values()[target];
             if (decl.decl.linkage == .@"extern") return error.ComptimeExtern;
             var key: Graph.Key = .{ .target = target, .words = @splat(0) };
@@ -448,6 +451,12 @@ const Graph = struct {
         return binding;
     }
 
+    fn functionIndex(g: *Graph, decl: Files.Decl) !ir.Ref {
+        const slot = try g.decls.getOrPut(g.arena, decl.symbol);
+        if (!slot.found_existing) slot.value_ptr.* = decl;
+        return @intCast(slot.index);
+    }
+
     fn lower(g: *Graph, parent: *Sema, owner: Files.Decl, request: Input) !ir.Program.Definition {
         const a = g.arena;
         const ctx = parent.evaluation;
@@ -504,14 +513,13 @@ const Graph = struct {
             const kind = binding.dependency.kind;
             if (v.kind == .call) {
                 assert(kind == .call);
-                const slot = try g.decls.getOrPut(a, decl.symbol);
-                if (!slot.found_existing) slot.value_ptr.* = decl;
-                try calls.append(a, .{ .site = @intCast(i), .function = @intCast(slot.index) });
+                try calls.append(a, .{ .site = @intCast(i), .function = try g.functionIndex(decl) });
             } else {
                 assert(v.kind.data == cursor);
                 if (data.len == 0) data = try a.alloc(u64, sema.bindings.items.len);
                 data[cursor] = switch (kind) {
-                    .call, .extern_address, .math => unreachable,
+                    .call => ir.Program.functionToken(try g.functionIndex(decl)),
+                    .extern_address, .math => unreachable,
                     .global => |global| blk: {
                         if (global.read_only and global.storage == .direct and global.ty == .scalar and global.ty.scalar == .integer and global.operand != .undef) {
                             const input = try g.inputs.getOrPut(a, decl.symbol);
