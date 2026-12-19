@@ -580,6 +580,15 @@ class ServerSession:
             _live.discard(self.proc)
         return b"".join(self.err).decode("utf-8", "replace")
 
+    def finish(self):
+        # Test stdout shares the protocol pipe. A plausible last result can
+        # precede the real result or a crash. Require a clean exit and EOF.
+        err = self.close()
+        os.set_blocking(self.proc.stdout.fileno(), False)
+        if self.proc.returncode or self.buf or self.proc.stdout.read(1) != b"":
+            return f"unclean test runner shutdown (exit {self.proc.returncode}) or trailing output\n" + tail(err)
+        return None
+
     def kill(self):
         kill_group(self.proc)
         return self.close()
@@ -598,10 +607,13 @@ def query_test_names(bin_path, args, workdir):
             raise EOFError
         strings_len = int.from_bytes(body[0:4], "little")
         n = int.from_bytes(body[4:8], "little")
+        if len(body) != 8 + 8 * n + strings_len:
+            return None, "invalid test metadata length\n" + s.kill()
+        if err := s.finish():
+            return None, err
         offs = [int.from_bytes(body[8 + 4 * i : 12 + 4 * i], "little") for i in range(n)]
         strings = body[8 + 8 * n : 8 + 8 * n + strings_len]
         names = [strings[o : strings.index(b"\0", o)].decode("utf-8", "replace") for o in offs]
-        s.close()
         return names, None
     except (EOFError, TimeoutError, OSError):
         return None, s.kill()
@@ -650,21 +662,30 @@ def run_server(bin_path, names, start, skip, by_index, args, workdir):
         current = None
         try:
             tag, _ = s.receive(time.monotonic() + args.run_timeout)
+            if tag != SERVER_ZIG_VERSION:
+                return "incomplete", "invalid test runner greeting\n" + s.kill()
             for i in range(start, len(names)):
                 if names[i] in skip:
                     continue
                 current = i
-                s.send(CLIENT_RUN_TEST, i.to_bytes(4, "little"))
+                index = i.to_bytes(4, "little")
+                s.send(CLIENT_RUN_TEST, index)
                 deadline = time.monotonic() + args.run_timeout
-                while True:
-                    tag, body = s.receive(deadline)
-                    if tag == SERVER_TEST_RESULTS:
-                        break
-                flags = int.from_bytes(body[4:12], "little")
+                if s.receive(deadline) != (SERVER_TEST_STARTED, b""):
+                    return "incomplete", f"expected test_started for {names[i]}\n" + s.kill()
+                tag, body = s.receive(deadline)
+                if tag != SERVER_TEST_RESULTS or len(body) != 12 or body[:4] != index:
+                    return "incomplete", f"invalid test_results for {names[i]}\n" + s.kill()
+                flags = int.from_bytes(body[4:], "little")
                 st = ("pass", "fail", "skip", "fail")[flags & 3]
-                leaks = (flags >> 33) & ((1 << 31) - 1)
-                by_index[i] = ["leak" if st == "pass" and leaks else st, None]
-            s.close()
+                # Bit 2 marks fuzz tests. Logged errors and leaks invalidate even a skip.
+                if flags >> 33:
+                    st = "leak"
+                elif flags >> 3:
+                    st = "fail"
+                by_index[i] = [st, None]
+            if err := s.finish():
+                return "incomplete", err
             break
         except (EOFError, TimeoutError, OSError) as e:
             timed = isinstance(e, TimeoutError)
