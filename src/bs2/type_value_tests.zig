@@ -3094,6 +3094,27 @@ test "union function fields keep the checked body across comptime writes" {
     try testing.expectError(error.TypeMismatch, session.compile(head ++ "x.f = U.bad; return first; }", "start"));
 }
 
+test "constructed unions and their generated tags share identity by capture" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        fn Bits(comptime T: type) type {
+        \\            const width = @typeInfo(T).int.bits;
+        \\            return union { n: @Int(.unsigned, width) };
+        \\        }
+        \\        fn Tagged(n: u8) type { return union(enum(u8)) { a: u8 = n, b }; }
+        \\    };
+        \\    const x: S.Bits(i8) = .{ .n = 40 };
+        \\    if (@TypeOf(x) != S.Bits(u8) or S.Bits(u16) == S.Bits(u8)) return 1;
+        \\    if (@typeInfo(S.Tagged(2)).@"union".tag_type.? == @typeInfo(S.Tagged(3)).@"union".tag_type.?) return 2;
+        \\    const y: S.Tagged(2) = .{ .a = 9 };
+        \\    return x.n + @backingInt(@as(@typeInfo(S.Tagged(2)).@"union".tag_type.?, y));
+        \\}
+    , "start", 42);
+}
+
 test "generated union tags continue after explicit values and check the backing range" {
     var session = Session.init(gpa);
     defer session.deinit();

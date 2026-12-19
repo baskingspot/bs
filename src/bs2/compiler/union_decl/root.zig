@@ -100,11 +100,13 @@ fn result(zir: *const Zir, owner: Inst.Index, body: []const Inst.Index, comptime
     for (body[0 .. body.len - 1]) |i| switch (zir.instructions.items(.tag)[@backingInt(i)]) {
         .dbg_stmt => {},
         .extended => switch (zir.instructions.items(.data)[@backingInt(i)].extended.opcode) {
-            .closure_get => if (kind == .value) return error.UnsupportedUnionCapture,
+            .closure_get => if (kind == .value and br.operand != i.toRef()) return error.UnsupportedUnionCapture,
+            .std_lang_value => if (kind != .payload) return unsupported,
             .this, .struct_decl, .tuple_decl, .union_decl, .enum_decl => if (kind == .value) return unsupported,
             else => return unsupported,
         },
         .decl_val, .decl_ref, .field_ptr, .field_ptr_load, .int_type, .ptr_type, .array_type => if (kind == .value) return unsupported,
+        .decl_literal, .reify_int => if (kind != .payload) return unsupported,
         .block => {
             // Forward the whole conditional, never an arbitrary block's final value.
             if (kind != .payload or body.len != 2 or br.operand != i.toRef()) return unsupported;

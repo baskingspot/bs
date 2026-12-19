@@ -593,7 +593,8 @@ const FunctionPointerType = union(enum) {
 };
 
 const UnionType = struct {
-    const Key = struct { file: *const Files.File, index: Inst.Index };
+    const Capture = struct { ty: ?Int, value: Literal };
+    const Key = struct { file: *const Files.File, index: Inst.Index, capture: ?Capture = null };
 
     file: *const Files.File,
     owner: Inst.Index,
@@ -13752,6 +13753,16 @@ fn unionPayloadType(s: *Sema, file: *const Files.File, owner: Inst.Index, ref: I
         const i = ty.toIndex() orelse return if (@backingInt(ty) <= @backingInt(Inst.Ref.empty_tuple_type)) ty else error.UnsupportedUnionType;
         switch (p.tag(i)) {
             .int_type, .ptr_type, .array_type, .field_ptr_load => return ty,
+            .reify_int => {
+                if (file != s.file) return error.UnsupportedUnionCapture;
+                const width = try Program.generic.castTarget(p.zir, p.storeOperands(i).rhs);
+                if (width.toIndex()) |idx| if (Program.generic.captureSlot(p.zir, idx)) |slot| {
+                    const bits = (try s.unionCapture(file, owner, slot)).value;
+                    try s.locals.put(s.arena, width, .{ .integer = .{ .literal = bits } });
+                };
+                const value = (try s.infer(ty, 0, null)).type_value;
+                return if (value == .ref) value.ref else error.UnsupportedUnionType;
+            },
             .block_inline => if (file == s.file and try s.infer(ty, 0, null) == .function_type) return ty else return error.UnsupportedUnionType,
             .extended => return switch (p.data(i).extended.opcode) {
                 .enum_decl, .struct_decl, .tuple_decl, .union_decl => ty,
@@ -13836,6 +13847,18 @@ fn namedUnion(s: *Sema, file: *const Files.File, i: Inst.Index) !*const UnionTyp
     return ty;
 }
 
+fn unionCapture(s: *Sema, file: *const Files.File, owner: Inst.Index, slot: u16) !UnionType.Capture {
+    if (file != s.file) return error.UnsupportedUnionCapture;
+    const capture = namespace.captures(&file.program.zir, owner)[slot].unwrap();
+    if (capture != .instruction) return error.UnsupportedUnionCapture;
+    const local = s.locals.get(capture.instruction.toRef()) orelse return error.UnsupportedUnionCapture;
+    if (local != .integer) return error.TypeMismatch;
+    return .{
+        .ty = if (local.integer == .value) local.integer.value.ty else null,
+        .value = s.knownInt(local.integer) orelse return error.RuntimeArgument,
+    };
+}
+
 fn unionType(s: *Sema, file: *const Files.File, i: Inst.Index) !Local {
     const p = &file.program;
     const ty = try s.arena.create(UnionType);
@@ -13883,7 +13906,13 @@ fn unionType(s: *Sema, file: *const Files.File, i: Inst.Index) !Local {
         if (field.align_body) |body| ty.alignments[ty.fields.count()] = try p.fieldAlignment(i, body, null);
         const payload = try s.unionPayloadType(file, i, field.payload);
         try ty.addField(s, field.name, payload);
-        if (generated) |e| e.fields.putAssumeCapacityNoClobber(field.name, try tags.assign(if (field.value) |ref| try p.integer(ref) else null));
+        if (generated) |e| {
+            const number: ?Literal = if (field.value) |ref| blk: {
+                if (ref.toIndex()) |idx| if (Program.generic.captureSlot(p.zir, idx)) |slot| break :blk (try s.unionCapture(file, i, slot)).value;
+                break :blk try p.integer(ref);
+            } else null;
+            e.fields.putAssumeCapacityNoClobber(field.name, try tags.assign(number));
+        }
     }
     if (generated) |e| {
         if (try tags.finish(s.arena, e.fields.values(), false)) |problem| return switch (problem) {
@@ -25125,6 +25154,8 @@ fn structLiteral(s: *Sema, literal: aggregate.StructInit, declared: ?Inst.Ref, s
         const values = try s.initFields(a.fields.?, a, .{ .named = literal.fields }, depth);
         return .{ .anonymous = .{ .ty = a, .values = values } };
     }
+    const type_ref = try p.typeOperand(literal.ty);
+    if (type_ref.toIndex()) |idx| if (error_flow.isCall(p.tag(idx))) try s.bindLocal(type_ref);
     if (try s.localUnion(literal.ty)) |ty| {
         if (declared) |dest| if (try s.localUnion(dest) != ty) return error.TypeMismatch;
         return s.unionInit(ty, literal.fields, stores, depth);
@@ -39079,6 +39110,7 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         if (left == .type_value and right == .type_value) return .{ .known = std.meta.eql(left.type_value, right.type_value) == (op == .eq) };
         if (left == .type_id or right == .type_id) return s.compare(op, try s.typeIdentity(left), try s.typeIdentity(right), usize_type);
         if (left == .enum_type and right == .enum_type) return .{ .known = (left.enum_type == right.enum_type) == (op == .eq) };
+        if (left == .union_type and right == .union_type) return .{ .known = (left.union_type == right.union_type) == (op == .eq) };
         if ((left == .enum_type and right == .type_value) or (right == .enum_type and left == .type_value)) return .{ .known = op == .neq };
         if ((left == .union_value or right == .union_value or left == .union_slot or right == .union_slot or left == .tagged_field or right == .tagged_field) and enumOfValue(left) == null and enumOfValue(right) == null) {
             const value = if (left == .enum_literal) right else left;
@@ -40277,6 +40309,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             const ptr_ref = p.data(load).un_node.operand;
             const binding = s.locals.get(ptr_ref) orelse if (s.outer) |outer| outer.locals.get(ptr_ref) else null;
             if (binding) |local| switch (local) {
+                .union_value, .union_slot => if (args.len == 1) return (try s.localShape(local)).?,
                 .record => |r| if (args.len == 1 and r.borrow == .none) return (try s.localShape(local)).?,
                 .anonymous_storage => if (args.len == 1) return .{ .struct_type = .{ .anonymous = local.anonymous_storage.ty } },
                 .extended_slot => |slot| {
@@ -40771,6 +40804,8 @@ const IndirectType = struct {
 
 fn localShape(s: *Sema, local: Local) !?Local {
     if (IndirectType.of(local)) |ty| return .{ .indirect_type = ty };
+    if (local == .union_value) return .{ .union_type = local.union_value.ty };
+    if (local == .union_slot) return .{ .union_type = local.union_slot.ty };
     if (local == .literal_view and local.literal_view.pointer and local.literal_view.dims.len == 0)
         return pointerTypeValue(.{ .child = .{ .ref = .comptime_int_type }, .size = .one, .attrs = .{ .is_const = true, .is_volatile = false, .allow_zero = false } });
     if (local == .packed_ptr) return local.packed_ptr.view().fieldType(s);
@@ -46773,7 +46808,18 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
                 else => {},
             };
             if (local == .enum_type) break :blk .{ .enum_type = local.enum_type };
-            if (local == .union_type and local.union_type.file == s.file and local.union_type.reified()) break :blk .{ .union_type = local.union_type };
+            if (local == .union_type and local.union_type.file == s.file) {
+                const u = local.union_type;
+                if (u.reified()) break :blk .{ .union_type = u };
+                // Intern by what the union closes over, not the arguments of
+                // the function that returned it. Its generated tag shares that identity.
+                const captures = namespace.captures(&p.zir, u.owner);
+                if (captures.len > 1) return error.UnsupportedUnionCapture;
+                const key: UnionType.Key = .{ .file = u.file, .index = u.owner, .capture = if (captures.len == 0) null else try child.unionCapture(u.file, u.owner, 0) };
+                const entry = try child.resolved_unions.getOrPut(child.arena, key);
+                if (!entry.found_existing) entry.value_ptr.* = u;
+                break :blk .{ .union_type = entry.value_ptr.* };
+            }
             if (local == .factory) break :blk .{ .factory = local.factory };
             if (local != .type_value) return error.TypeMismatch;
             break :blk .{ .type_value = local.type_value };

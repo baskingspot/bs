@@ -876,7 +876,16 @@ pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
             if (body.len != 3 or captureSlot(zir, body[0]) == null or
                 data[@backingInt(last)].un_node.operand != body[0].toRef()) return error.UnsupportedSignature;
         },
-        .optional_payload_safe, .field_ptr_load, .add, .mul, .div, .switch_block, .as_node => try intOperands(zir, body[0 .. body.len - 2]),
+        .optional_payload_safe => {
+            const prefix = body[0 .. body.len - 2];
+            for (prefix, 0..) |i, n| {
+                if (tags[@backingInt(i)] == .field_call or tags[@backingInt(i)] == .call) {
+                    if (n + 1 >= prefix.len or tags[@backingInt(prefix[n + 1])] != .type_info or
+                        zir.instructions.items(.data)[@backingInt(prefix[n + 1])].un_node.operand != i.toRef()) return error.UnsupportedSignature;
+                } else try intOperands(zir, prefix[n..][0..1]);
+            }
+        },
+        .field_ptr_load, .add, .mul, .div, .switch_block, .as_node => try intOperands(zir, body[0 .. body.len - 2]),
         .vector_type, .min, .max => for (body[0 .. body.len - 2]) |i| switch (tags[@backingInt(i)]) {
             .int, .int_type, .decl_val, .add, .sub, .mul => {},
             .ptr_type, .optional_type => if (tags[@backingInt(last)] != .vector_type) return error.UnsupportedSignature,
