@@ -13,6 +13,17 @@ const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
+test "tagName reads the active type info field" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() usize {
+        \\    const info = @typeInfo([3]u8);
+        \\    return @tagName(info).len * 10 + @tagName(@typeInfo(u8)).len;
+        \\}
+    , "start", 53);
+}
+
 test "a borrowed builtin target selects the architecture in the callee" {
     var s = Session.init(gpa);
     defer s.deinit();

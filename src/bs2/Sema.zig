@@ -19602,6 +19602,7 @@ fn typeSpelling(s: *Sema, ty: Program.TypeValue) anyerror![]const u8 {
 fn tagName(s: *Sema, i: Inst.Index, depth: u32) !Local {
     const value = try s.infer(s.file.program.data(i).un_node.operand, depth + 1, null);
     if (value == .enum_literal) return s.inlineString(.{ .literal = value.enum_literal });
+    if (value == .type_info) return s.inlineString(.{ .literal = @tagName(try typeId(value.type_info.*)) });
     if (value == .union_value) {
         const v = value.union_value;
         const tag = v.ty.tag orelse return error.TypeMismatch;
