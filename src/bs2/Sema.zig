@@ -14764,7 +14764,13 @@ const NamedParams = struct {
         };
         var fields: [names.max_fields][]const u8 = undefined;
         const target: names.Path = if (role == .value and names.isThis(&params.file.program.zir, ref)) blk: {
-            const e = params.enclosing orelse return null;
+            const e = params.enclosing orelse {
+                const ns = Files.Namespace.init(s.files.by_path.getIndex(params.file.path).?, .main_struct_inst, null);
+                var path: std.ArrayList(Files.Namespace) = .empty;
+                const record = try PointerLayout.valueRecord(s, ns, params.call orelse &path);
+                if (params.call == null) try s.visit(path.items);
+                return record;
+            };
             if (e.source != null or e.factory != null or namespace.structIndex(&params.file.program.zir, e.owner.toRef()) == null) return null;
             const name = namespace.declaringName(&params.file.program.zir, params.file.program.zir.typeDecls(.main_struct_inst), e.owner) orelse return null;
             break :blk .decl(params.file.program.zir.nullTerminatedString(name));

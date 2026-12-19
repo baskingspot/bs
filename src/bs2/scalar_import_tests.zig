@@ -6,6 +6,26 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a file constructor returning @This() follows imported field layouts" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Cursor = @import("Cursor.zig");
+        \\export fn main() u8 { const c = Cursor.init("abc"); return c.input[c.pos.index]; }
+        },
+        .{ .path = "Cursor.zig", .bytes =
+        \\const Position = @import("Position.zig");
+        \\pos: Position, input: []const u8,
+        \\pub fn init(input: []const u8) @This() { return .{ .pos = .{}, .input = input }; }
+        },
+        .{ .path = "Position.zig", .bytes = "index: u8 = 1," },
+    };
+    try tests.checkFiles(&s, &files, "main", 'b');
+    files[2].bytes = "index: usize = 2,";
+    try tests.checkFiles(&s, &files, "main", 'c');
+}
+
 test "a selected void field accepts the corresponding void default" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
