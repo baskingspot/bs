@@ -8,6 +8,21 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "forwarding a comptime string choice observes the selected bytes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\fn second(comptime bytes: []const u8) u8 { return bytes[1]; }
+        \\fn choose(comptime fmt: []const u8) u8 {
+        \\    const selected = comptime if (fmt.len > 0 and fmt[0] == '?') "bc" else fallback;
+        \\    return second(selected);
+        \\}
+        \\export fn main() u8 { return choose("?") + choose(""); }
+    ;
+    try tests.checkSource(&s, "const fallback = \"ax\";" ++ body, "main", 219);
+    try tests.checkSource(&s, "const fallback = \"ay\";" ++ body, "main", 220);
+}
+
 test "comptime integer pointer views propagate undefined until a value is required" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

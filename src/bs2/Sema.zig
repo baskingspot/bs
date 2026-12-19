@@ -47049,7 +47049,9 @@ fn stringView(s: *Sema, arg: Inst.Ref, depth: u32) !Program.Argument.String {
     const p = &s.file.program;
     const i = arg.toIndex() orelse return error.TypeMismatch;
     if (p.tag(i) == .str) return .whole(p.data(i).str.get(p.zir));
-    if (p.tag(i) == .block_comptime) {
+    // A bound comptime choice already has a value. Check its byte slice
+    // and storage below rather than decoding the block a second time.
+    if (p.tag(i) == .block_comptime and !s.locals.contains(arg)) {
         if (depth >= 64) return error.ExpressionTooDeep;
         const block = p.zir.extraData(Inst.BlockComptime, p.data(i).pl_node.payload_index);
         const body = p.zir.bodySlice(block.end, block.data.body_len);
