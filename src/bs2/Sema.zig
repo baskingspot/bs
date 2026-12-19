@@ -5192,7 +5192,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         else if (ty.passing.isSlice() or ty.passing.isArray())
             .sequenceParameter(ty, param, try s.parameter(slot, .qword), if (span.len == 2) try s.parameter(slot + 1, .qword) else undefined, info.signature.sharedTable(index))
         else switch (ty.elem) {
-            .type_value, .slice, .incomplete, .row, .record_row, .vector_row, .vector, .callback, .address, .record_address, .optional_record_address, .const_indirect, .extended, .union_storage, .enumeration, .packed_record, .wide_integer => return error.UnsupportedSignature,
+            .type_value, .slice, .incomplete, .row, .record_row, .vector_row, .vector, .optional_vector, .callback, .address, .record_address, .optional_record_address, .const_indirect, .extended, .union_storage, .enumeration, .packed_record, .wide_integer => return error.UnsupportedSignature,
             .scalar => |scalar| if (scalar.wideOptional()) .{ .optional = .{
                 .ty = scalar.optional,
                 .ref = try s.parameter(slot, .qword),
@@ -7079,6 +7079,11 @@ const LayoutQuery = struct {
                 if (q.file == q.sema.file and q.sema.caller.enclosing != null and scope.owner == q.sema.caller.enclosing.?.owner) {
                     if (p.isTupleDecl(i)) return .{ .record = try p.tupleRecord(i, scope.owner) };
                     if (namespace.structIndex(&p.zir, ref) != null) return q.sema.recordElement(ref);
+                    if (p.tag(i) == .optional_type) if (p.data(i).un_node.operand.toIndex()) |payload| {
+                        if (Program.generic.captureSlot(p.zir, payload)) |slot| {
+                            if (try p.capturedVectorField(scope.owner, slot)) |ty| return .{ .optional_vector = ty.vector };
+                        }
+                    };
                 }
             };
             if (q.scalar == null and q.file == q.sema.file and p.tag(i) == .field_ptr_load) {
@@ -27558,7 +27563,7 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
         switch (elem) {
             .incomplete => unreachable,
             .union_storage => |u| _ = try s.initVariant(ptr, offset, u.tagged orelse return error.UnsupportedBody, operand, stores, depth + 1, null),
-            .record_address, .optional_record_address, .const_indirect, .packed_record => return error.UnsupportedBody,
+            .record_address, .optional_record_address, .const_indirect, .packed_record, .optional_vector => return error.UnsupportedBody,
             .enumeration => |ty| try s.storeTag(ptr, offset, ty, operand, depth),
             .row, .record_row, .vector_row => {
                 const row = elem.rowInfo().?;
@@ -29118,6 +29123,10 @@ fn elementValue(s: *Sema, seq: Sequence, index: ir.Ref, owner: Inst.Ref) !Local 
         .union_storage => |u| s.snapshotVariant(ptr, 0, u.tagged orelse return error.UnsupportedBody, seq.local_storage),
         .enumeration => |ty| s.loadTag(ptr, 0, ty),
         .vector => |v| s.loadLanes(ptr, try vectorScalar(v), v.len, false),
+        .optional_vector => |v| blk: {
+            const present = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = ptr, .offset = (try v.layout()).size } } });
+            break :blk s.runtimeOptionalVector(v, ptr, present);
+        },
         .address => |ty| s.loadCursor(owner, &.element(ptr, ty, seq.local_storage)),
         .optional_record_address => |ty| s.loadOptionalSingle(.{
             .ty = .recordPointer(ty, true),

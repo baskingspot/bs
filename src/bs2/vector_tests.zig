@@ -24,9 +24,11 @@ test "local container splat uses the captured vector type" {
         \\            .{ .v = @splat(3), .b = true },
         \\        };
         \\        const pairs: [2]struct { bool, V } = .{ .{ true, @splat(3) }, .{ false, @splat(7) } };
+        \\        const opts: [2]?V = .{ null, @splat(3) };
         \\        fn check() bool {
         \\            var i: usize = 1;
         \\            _ = &i;
+        \\            if (opts[0] != null or !@reduce(.And, opts[i].? == three)) return false;
         \\            if (pairs[i][0] or !@reduce(.And, pairs[i][1] == rows[0].v)) return false;
         \\            return @reduce(.And, rows[i].v == three) and rows[i].b and rows[0].v[7] == 7;
         \\        }

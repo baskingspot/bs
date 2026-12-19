@@ -482,7 +482,7 @@ fn vectorField(p: *const Program, ref: Inst.Ref) !?Record.FieldType {
     return .{ .vector = v };
 }
 
-fn capturedVectorField(p: *const Program, owner: Inst.Index, slot: u16) !?Record.FieldType {
+pub fn capturedVectorField(p: *const Program, owner: Inst.Index, slot: u16) !?Record.FieldType {
     const captures = namespace.captures(&p.zir, owner);
     if (slot >= captures.len) return null;
     const capture = captures[slot].unwrap();
@@ -1975,6 +1975,7 @@ pub const Element = union(enum) {
     vector_row: VectorRow,
     record_row: struct { record: *const Record, len: u32 },
     vector: Vector,
+    optional_vector: Vector,
     record: *const Record,
     record_address: *const Record,
     optional_record_address: *const Record,
@@ -2120,6 +2121,10 @@ pub const Element = union(enum) {
         if (e == .extended) return .{ .size = 16, .alignment = 16 };
         if (e == .wide_integer) return e.wide_integer.layout;
         if (e == .vector) return e.vector.layout() catch unreachable;
+        if (e == .optional_vector) {
+            const payload = e.optional_vector.layout() catch unreachable;
+            return .{ .size = payload.size + payload.alignment, .alignment = payload.alignment };
+        }
         if (e == .slice) return .{ .size = 16, .alignment = 8 };
         if (e == .type_value or e == .callback or e == .address or e == .record_address or e == .optional_record_address or e == .const_indirect) return .{ .size = 8, .alignment = 8 };
         return if (e == .record) e.record.layout else e.scalar.layout();

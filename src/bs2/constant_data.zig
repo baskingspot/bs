@@ -353,6 +353,10 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
         switch (elem) {
             .type_value, .slice, .incomplete, .record_row, .vector_row, .vector, .callback, .address, .record_address, .optional_record_address, .const_indirect, .extended, .enumeration, .packed_record, .wide_integer => return error.UnsupportedSignature,
             .row => |ty| try writeRow(p, row, ty, operand),
+            .optional_vector => |v| if (operand != .null_value) {
+                try writeVectorSplat(p, row, v, operand);
+                row[(try v.layout()).size] = 1;
+            },
             .scalar => |ty| try write(p, row, ty, operand),
             .union_storage => |u| try writeTagged(p, row, u.tagged orelse return error.UnsupportedSignature, operand, null),
             .record => |record| {
@@ -954,6 +958,15 @@ fn writeField(global: ?GlobalWriter, p: *const Program, dest: []u8, field: Progr
     try write(p, dest, ty, ref);
 }
 
+fn writeVectorSplat(p: *const Program, bytes: []u8, v: Program.Vector, ref: Ref) !void {
+    const lane = try v.storageLane();
+    const stride = lane.layout().size;
+    const splat = ref.toIndex() orelse return error.UnsupportedExpression;
+    if (p.tag(splat) != .splat) return error.UnsupportedExpression;
+    try write(p, bytes, lane, p.splatOperand(p.storeOperands(splat).rhs));
+    for (1..v.len) |i| @memcpy(bytes[i * stride ..][0..stride], bytes[0..stride]);
+}
+
 // A literal can supply operands from the caller while omitted fields still
 // refer to instructions in the record's defining file.
 fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, row: []u8, record: *const Program.Record, init: []const aggregate.InitField, global: ?GlobalWriter) !void {
@@ -1033,15 +1046,7 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
         } else if (field.ty == .scalar) {
             try writeField(global, p, row[field.offset..], field, try p.globalOperand(item.operand), null);
         } else if (field.ty == .vector) {
-            const v = field.ty.vector;
-            const lane = try v.storageLane();
-            const stride = lane.layout().size;
-            const splat = item.operand.toIndex() orelse return error.UnsupportedExpression;
-            if (p.tag(splat) != .splat) return error.UnsupportedExpression;
-            const operand = p.splatOperand(p.storeOperands(splat).rhs);
-            const bytes = row[field.offset..];
-            try write(p, bytes, lane, operand);
-            for (1..v.len) |i| @memcpy(bytes[i * stride ..][0..stride], bytes[0..stride]);
+            try writeVectorSplat(p, row[field.offset..], field.ty.vector, item.operand);
         } else if (field.ty == .many) {
             const operand = try p.globalOperand(item.operand);
             if (operand != .null_value) try write(p, row[field.offset..], .{ .integer = .usize }, operand);
