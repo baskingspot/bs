@@ -28,6 +28,30 @@ test "returned records store packed fields at their padded width" {
     , "start", 173);
 }
 
+test "guarded packed field stores join the whole word and skip the untaken RHS" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Flags = packed struct(u8) { low: u3, enabled: bool, high: u4 };
+        \\var calls: u8 = 0;
+        \\fn set(value: bool) bool {
+        \\    calls += 1;
+        \\    return value;
+        \\}
+        \\fn encode(skip: bool, initial: bool) u8 {
+        \\    var flags: Flags = .{ .low = 5, .enabled = initial, .high = 10 };
+        \\    if (@hasField(Flags, "enabled") and !skip) flags.enabled = set(!initial);
+        \\    return @bitCast(flags);
+        \\}
+        \\export fn probe() u8 { const bits = encode(
+    ;
+    const tail = "); return if (calls == ";
+    try tests.checkSource(&s, source ++ "false, false" ++ tail ++ "1) bits else 0; }", "probe", 0xad);
+    try tests.checkSource(&s, source ++ "false, true" ++ tail ++ "1) bits else 0; }", "probe", 0xa5);
+    try tests.checkSource(&s, source ++ "true, true" ++ tail ++ "0) bits else 0; }", "probe", 0xad);
+    try tests.checkSource(&s, source ++ "true, false" ++ tail ++ "0) bits else 0; }", "probe", 0xa5);
+}
+
 test "selected result locations initialize packed locals across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

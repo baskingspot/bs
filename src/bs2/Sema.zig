@@ -22539,9 +22539,20 @@ const PackedVariable = struct {
         return s.packedProjection(self.carrier, word.packed_value.ref, self.slot);
     }
 
-    fn store(self: PackedVariable, s: *Sema, rhs: Inst.Ref, stores: ?*aggregate.Stores) !void {
+    fn store(self: PackedVariable, s: *Sema, rhs: Inst.Ref, stores: ?*aggregate.Stores, conditional: ?ConditionalStore) !void {
         const current = s.variables.get(self.root).?;
-        const updated = try s.updatePacked(self.carrier, self.slot, rhs, .{ .value = current.ref }, stores);
+        const incoming: PackedStorage = .{ .value = current.ref };
+        var updated = try s.updatePacked(self.carrier, self.slot, rhs, incoming, stores);
+        if (conditional) |cond| {
+            // Join whole carriers so the skipped edge preserves every field.
+            const yes = try s.endArm(updated);
+            try s.beginElse(cond.split);
+            const other = if (cond.fallback) |fallback|
+                try s.updatePacked(self.carrier, self.slot, fallback, incoming, null)
+            else
+                current.ref orelse return error.Uninitialized;
+            updated = try s.merge(cond.split, yes, try s.endArm(other), current.ty.storage());
+        }
         s.variables.getPtr(self.root).?.ref = updated;
     }
 };
@@ -25958,7 +25969,7 @@ fn assignAggregate(s: *Sema, inst: Inst.Index, stores: *aggregate.Stores) !void 
             return target.store(s, inst.toRef(), stores);
         }
         if (s.variables.get(dest)) |variable| if (variable.packed_type != null) return error.UnsupportedBody;
-        if (try s.packedVariable(dest)) |target| return target.store(s, inst.toRef(), stores);
+        if (try s.packedVariable(dest)) |target| return target.store(s, inst.toRef(), stores, null);
         if (s.locals.get(dest)) |local| if (local == .union_slot or local == .union_value) {
             const ty = if (local == .union_slot) local.union_slot.ty else local.union_value.ty;
             var fields: [1]aggregate.InitField = undefined;
@@ -28392,10 +28403,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
             } else cell.value.* = try s.optionalLiteral(store.rhs, 0);
             return;
         };
-        if (try s.packedVariable(store.lhs)) |target| {
-            if (conditional != null) return error.UnsupportedBody;
-            return target.store(s, store.rhs, null);
-        }
+        if (try s.packedVariable(store.lhs)) |target| return target.store(s, store.rhs, null, conditional);
         if (s.pointerLocal(store.lhs)) |local| if (local == .comptime_element) {
             const elem = local.comptime_element;
             if (conditional != null or s.query_depth != 0 or s.runtime_depth != elem.array.runtime_depth) return error.RuntimeArgument;
