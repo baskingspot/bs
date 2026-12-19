@@ -6,6 +6,21 @@ const elf_relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "local namespace array loads snapshot the mutable storage across calls and edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "export fn start() u8 { const S = struct { var pair: [2]u8 = ";
+    const body =
+        \\    fn put(x: u8) void { pair = [2]u8{ x, 7 }; }
+        \\};
+        \\const old = S.pair;
+        \\S.put(11);
+        \\return old[1] + S.pair[0]; }
+    ;
+    try tests.checkSource(&s, prefix ++ ".{ 3, 19 };" ++ body, "start", 30);
+    try tests.checkSource(&s, prefix ++ ".{ 3, 31 };" ++ body, "start", 42);
+}
+
 test "global vector loads snapshot both lanes across stores and initializer edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

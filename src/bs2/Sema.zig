@@ -4198,8 +4198,11 @@ fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
         const value = try s.globalValue(binding, i.toRef());
         return value;
     }
-    if (slice == null and p.tag(i) != .field_ptr) return error.UnsupportedExpression;
     var value = try s.dataLocal(binding);
+    if (slice == null and p.tag(i) == .field_ptr_load) {
+        if (binding.dependency.sequence_form != .mutable_array) return error.UnsupportedExpression;
+        return try s.arrayCopy(value.sequence);
+    }
     if (slice) |ty| {
         if (!value.sequence.elem.same(try p.element(ty.elem))) return error.TypeMismatch;
         value.sequence.array = false;
