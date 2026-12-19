@@ -7,6 +7,29 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "conditional tags assigned to a union field require single-value payloads" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const State = union(enum) { more, count: u16, done };
+        \\const Item = struct { state: State, last: bool };
+        \\fn update(item: *Item) void {
+        \\    item.state = if (item.last) .done else .
+    ;
+    const suffix =
+        \\;
+        \\}
+        \\fn run(last: bool) u8 {
+        \\    var item: Item = .{ .state = .{ .count = 9 }, .last = last };
+        \\    update(&item);
+        \\    return switch (item.state) { .more => 4, .done => 2, .count => 0 };
+        \\}
+        \\export fn start() u8 { return run(false) * 10 + run(true); }
+    ;
+    try tests.checkSource(&s, prefix ++ "more" ++ suffix, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "count" ++ suffix, "start"));
+}
+
 test "an optional capture runs fallible statements before joining its labeled value" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

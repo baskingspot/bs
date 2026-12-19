@@ -32855,6 +32855,12 @@ fn observeCallback(s: *Sema, slot: CallbackSlot, target: names.Path, order: u32)
     return .{ .read = .{ .target = target, .source = .{ .callback = slot }, .order = order, .value = .{ .integer = .{ .number = bits, .ty = usize_type } } }, .reached = walk.reached.items };
 }
 
+fn variantTag(s: *Sema, tagged: *const Program.Record.Tagged, ref: Inst.Ref) !ir.Ref {
+    const index = try tagged.index(try literalName(&s.file.program, s.armOperand(ref)));
+    if (tagged.variants[index].ty != .void_type) return error.TypeMismatch;
+    return s.coerce(.{ .literal = index }, byte);
+}
+
 fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record.Tagged, operand: Inst.Ref, stores: ?*aggregate.Stores, depth: u32, layout: ?u32) !bool {
     const p = &s.file.program;
     if (operand == .undef) {
@@ -32875,6 +32881,25 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
     }
     const i = operand.toIndex() orelse return error.TypeMismatch;
     const source = s.recordSource(operand);
+    // AstGen pushes the field's result type into both literals. Join just
+    // the discriminant and leave the destination intact until the test runs.
+    if (p.tag(i) == .block and !s.locals.contains(source)) tags: {
+        const expr = p.tree.fullIf(p.data(i).pl_node.src_node.toAbsolute(s.baseline)) orelse break :tags;
+        if (expr.payload_token != null or p.tree.nodeTag(expr.ast.then_expr) != .enum_literal or
+            p.tree.nodeTag(expr.ast.else_expr.unwrap() orelse break :tags) != .enum_literal) break :tags;
+        const cond = try p.conditional(i);
+        const edge = try s.conditionBranch(i, cond.condition, depth);
+        const tag = if (edge == .known)
+            try s.variantTag(tagged, try p.result(if (edge.known) cond.yes else cond.no))
+        else blk: {
+            const yes = try s.endArm(try s.variantTag(tagged, try p.result(cond.yes)));
+            try s.beginElse(edge.runtime);
+            const no = try s.endArm(try s.variantTag(tagged, try p.result(cond.no)));
+            break :blk try s.merge(edge.runtime, yes, no, .byte);
+        };
+        try s.storeVariantTag(ptr, offset, tagged, tag);
+        return false;
+    }
     if (s.locals.contains(source) or p.tag(i) == .field_ptr_load or p.tag(i) == .elem_ptr_load or p.tag(i) == .block or p.tag(i) == .call or p.tag(i) == .field_call or p.tag(i) == .@"try") {
         const value = if (p.tag(i) == .call and !s.locals.contains(source) and tagged.factory == null)
             try s.contextualCall(i, depth + 1, .{ .container_type = .{
@@ -32928,14 +32953,16 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
     return s.initVariantField(ptr, offset, tagged, items[0], stores, depth, layout);
 }
 
+fn storeVariantTag(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record.Tagged, tag: ir.Ref) !void {
+    const pos = tagged.tag_offset orelse return error.TypeMismatch;
+    try s.clearVariant(ptr, offset, tagged.layout);
+    _ = try s.add(.{ .width = .byte, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + pos, .value = tag } } });
+}
+
 fn initVariantField(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record.Tagged, item: aggregate.InitField, stores: ?*aggregate.Stores, depth: u32, layout: ?u32) !bool {
     const p = &s.file.program;
     const index = try tagged.index(item.name);
-    if (tagged.tag_offset) |pos| {
-        try s.clearVariant(ptr, offset, tagged.layout);
-        const tag = try s.coerce(.{ .literal = index }, byte);
-        _ = try s.add(.{ .width = .byte, .kind = .{ .store = .{ .ptr = ptr, .offset = offset + pos, .value = tag } } });
-    }
+    if (tagged.tag_offset != null) try s.storeVariantTag(ptr, offset, tagged, try s.coerce(.{ .literal = index }, byte));
     const base = offset + tagged.payloadOffset();
     if (layout != null and tagged.tag_offset == null and tagged.variants[index].layout_only != null) {
         const record = s.reads.items[layout.?].fact.record;
