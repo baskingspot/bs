@@ -1258,6 +1258,13 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
                 .void_value, .many, .layout_only => {},
                 .record_pointer => |ptr| if (!ptr.optional and ptr.local_child == null) return null,
                 .record => |r| if (r.kind != .@"extern") return null,
+                .tag => |t| {
+                    if (!std.mem.eql(u8, t.file, p.file_path) or p.zir.getEnumDecl(t.inst).tag_type_body == null) return null;
+                    switch (t.ty.bits()) {
+                        8, 16, 32, 64, 128 => {},
+                        else => return null,
+                    }
+                },
                 .tagged => |t| if (!std.mem.eql(u8, t.file, p.file_path) or p.zir.getUnionDecl(t.inst).kind != .@"extern") return null,
                 else => return null,
             }

@@ -9,6 +9,29 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "extern fields retain a captured singleton enum's storage and identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Other = enum(u16) { only = 0x1234 };
+        \\export fn start() u16 {
+        \\    const E = enum(u16) { only = 0x1234 };
+        \\    const S = extern struct { e: E, tail: u8 };
+        \\    if (@sizeOf(S) != 4 or @offsetOf(S, "tail") != 2) return 0;
+        \\    var v: S = undefined;
+        \\    v.tail = 1;
+        \\    v.e =
+    ;
+    const suffix =
+        \\;
+        \\    const ptr: *u16 = @ptrCast(&v);
+        \\    return ptr.*;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ ".only" ++ suffix, "start", 0x1234);
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "Other.only" ++ suffix, "start"));
+}
+
 test "optional enum parameters preserve imported identity, null and all tag bits" {
     var s = Session.init(gpa);
     defer s.deinit();
