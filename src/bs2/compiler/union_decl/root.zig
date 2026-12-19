@@ -107,6 +107,7 @@ fn result(zir: *const Zir, owner: Inst.Index, body: []const Inst.Index, comptime
         },
         .decl_val, .decl_ref, .field_ptr, .field_ptr_load, .int_type, .ptr_type, .array_type => if (kind == .value) return unsupported,
         .decl_literal, .reify_int => if (kind != .payload) return unsupported,
+        .call => if (kind != .payload or br.operand != i.toRef()) return unsupported,
         .block => {
             // Forward the whole conditional, never an arbitrary block's final value.
             if (kind != .payload or body.len != 2 or br.operand != i.toRef()) return unsupported;

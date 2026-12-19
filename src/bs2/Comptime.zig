@@ -317,6 +317,7 @@ pub const Outputs = struct {
         direct: Result,
         words: Int,
         vector: Program.Vector,
+        integer_lanes: Program.IntVector,
         extended: struct { ty: Inst.Ref, hi: ir.Ref },
         wide: struct { ty: Int, status: ir.Ref },
         optional_bytes: ir.Ref,
@@ -513,6 +514,11 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
             const len = try graph.mem.load(slots[slot], 8);
             if (len > max_values) return error.NoSpaceLeft;
             break :blk .{ .optional_bytes = try readBytes(parent.arena, &graph.mem, bits, len) };
+        },
+        .integer_lanes => |v| blk: {
+            const values = try parent.arena.alloc(Literal, v.refs.len);
+            for (values, v.refs) |*value, ref| value.* = Sema.decode(v.lane, slots[ref]);
+            break :blk .{ .vector = .{ .words = .{ .lane = v.lane, .values = values } } };
         },
         .vector => |v| blk: {
             // Only the numbers escape. Each addressable slot has padding

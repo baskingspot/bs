@@ -603,6 +603,7 @@ const UnionType = struct {
     qualified_payload: bool = false,
     tag: ?*const Enum = null,
     fields: switch_cases.UnionFields = .empty,
+    computed: []?Int = &.{},
     alignments: []?std.mem.Alignment = &.{},
     payload_scopes: []const ?names.Container = &.{},
     overlay: ?*const PackedType = null,
@@ -2380,6 +2381,11 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
         const lanes = call.inline_vector;
         result.* = .{ .vector = (try vectorTypeValue(vectorLen(lanes), s.vectorElement(lanes).scalar)).vector };
         try s.endReturn((try s.vectorArray(lanes)).ptr);
+        return s.finish(.qword);
+    }
+    if (call == .inline_vector and call.inline_vector == .int_vector) {
+        result.* = .{ .integer_lanes = call.inline_vector.int_vector };
+        try s.endReturn(try s.coerce(.{ .literal = 0 }, usize_type));
         return s.finish(.qword);
     }
     if (call == .inline_vector and call.inline_vector == .indirect_vector) {
@@ -13072,6 +13078,8 @@ const NamedParams = struct {
         const ty = result.type_value;
         sig.scalars[index] = if (!param.is_comptime and !param.optional and ty.extendedFloat())
             sig.extendedParameter(index, ty.ref)
+        else if (!param.is_comptime and !param.optional and ty.indirectInt() != null)
+            sig.indirectInteger(index, ty.layout_int)
         else if (param.is_comptime) try ty.scalar() else try ty.valueScalar();
     }
 
@@ -13973,6 +13981,23 @@ fn unionCapture(s: *Sema, file: *const Files.File, owner: Inst.Index, slot: u16)
     };
 }
 
+fn bindPayloadCaptures(s: *Sema, owner: Inst.Index, call: Inst.Index, depth: u32) !void {
+    if (depth >= 16) return error.DepthExceeded;
+    const p = &s.file.program;
+    const args = p.zir.extraData(Inst.Call, p.data(call).pl_node.payload_index);
+    var buf: [Program.max_parameters]Inst.Ref = undefined;
+    for (try p.arguments(args.end, args.data.flags.args_len, &buf)) |arg| {
+        const i = arg.toIndex() orelse continue;
+        if (p.tag(i) == .call) try s.bindPayloadCaptures(owner, i, depth + 1);
+        const slot = Program.generic.captureSlot(p.zir, i) orelse continue;
+        const capture = namespace.captures(&p.zir, owner)[slot].unwrap();
+        if (capture != .instruction) return error.UnsupportedUnionCapture;
+        const value = s.locals.get(capture.instruction.toRef()) orelse return error.UnsupportedUnionCapture;
+        if (value != .type_value) return error.UnsupportedUnionCapture;
+        try s.locals.put(s.arena, arg, value);
+    }
+}
+
 fn unionType(s: *Sema, file: *const Files.File, i: Inst.Index) !Local {
     const p = &file.program;
     const ty = try s.arena.create(UnionType);
@@ -14018,7 +14043,25 @@ fn unionType(s: *Sema, file: *const Files.File, i: Inst.Index) !Local {
     while (try decl.next()) |field| {
         if (field.value != null and backing == null) return error.UnsupportedUnionTag;
         if (field.align_body) |body| ty.alignments[ty.fields.count()] = try p.fieldAlignment(i, body, null);
-        const payload = try s.unionPayloadType(file, i, field.payload);
+        const payload = payload: {
+            const inst = field.payload.toIndex();
+            if (inst == null or p.tag(inst.?) != .call) break :payload try s.unionPayloadType(file, i, field.payload);
+            if (file != s.file or ty.kind != .tagged) return error.UnsupportedUnionType;
+            const saved = s.locals.count();
+            defer s.locals.shrinkRetainingCapacity(saved);
+            const baseline = s.baseline;
+            defer s.baseline = baseline;
+            s.baseline = p.zir.getUnionDecl(i).fields_baseline_src_node;
+            try s.bindPayloadCaptures(i, inst.?, 0);
+            const result = try s.lowerCall(inst.?, 0);
+            if (result != .type_value) return error.TypeMismatch;
+            if (ty.computed.len == 0) {
+                ty.computed = try s.arena.alloc(?Int, count);
+                @memset(ty.computed, null);
+            }
+            ty.computed[ty.fields.count()] = try result.type_value.integer();
+            break :payload field.payload;
+        };
         try ty.addField(s, field.name, payload);
         if (generated) |e| {
             const number: ?Literal = if (field.value) |ref| blk: {
@@ -14484,7 +14527,8 @@ fn unionInit(s: *Sema, owner: *const UnionType, items: []const aggregate.InitFie
             payload.* = try s.unionInit(nested, children, stores, depth + 1);
         }
     } else {
-        const scalar = try unionScalar(p, ty);
+        const computed = if (owner.computed.len == 0) null else owner.computed[active];
+        const scalar: Program.Scalar = if (computed) |t| .{ .integer = t } else try unionScalar(p, ty);
         // The tag is defined even when the active payload is not.
         payload.* = if (scalar.zeroBit() and operand == .undef)
             .typed(scalar, try s.add(try s.constant(0, Program.zero_bit)))
@@ -18852,8 +18896,8 @@ fn selectLanes(s: *Sema, args: Inst.Select, depth: u32) !Local {
         return .{ .empty_vector = dest };
     }
     const mask = if (pred == .bool_vector) pred else try s.coerceLanes(pred, len, .boolean);
-    if (child.extendedFloat()) {
-        // Select one address for both words, preserving NaN payloads and signed zero.
+    if (child.extendedFloat() or child == .layout_int) {
+        // Select one address for the whole lane, including its upper words.
         const flags = if (mask == .bool_vector) try s.unpackMask(mask.bool_vector) else mask;
         const left = try s.runtimeVector(try s.coerceVector(try s.infer(args.a, depth + 1, null), dest));
         const right = try s.runtimeVector(try s.coerceVector(try s.infer(args.b, depth + 1, null), dest));
@@ -18863,7 +18907,11 @@ fn selectLanes(s: *Sema, args: Inst.Select, depth: u32) !Local {
             const yes = try left.lanePtr(s, j);
             const no = try right.lanePtr(s, j);
             const ptr = try s.choose(try s.compare(.neq, bit, zero, byte), yes, no, .qword);
-            try out.write(s, j, try s.loadExtended(ptr, child.ref));
+            if (child.extendedFloat()) {
+                try out.write(s, j, try s.loadExtended(ptr, child.ref));
+            } else {
+                try s.copyToFreshArray(try out.lanePtr(s, j), ptr, @intCast(indirectStride(child)));
+            }
         }
         return .{ .indirect_vector = out };
     }
@@ -38948,7 +38996,9 @@ fn comparisonOperand(s: *Sema, ref: Inst.Ref, peer: Inst.Ref, depth: u32) !Local
     if (peer.toIndex()) |i| if (isTypeQuery(&s.file.program, i)) {
         if (try s.packedDeclaration(ref)) |fields| return .{ .struct_type = fields };
     };
-    return s.packedOperand(ref, depth);
+    const value = try s.packedOperand(ref, depth);
+    if (value == .vector_arg and !value.vector_arg.ty.indirect()) return s.argumentLanes(value.vector_arg);
+    return value;
 }
 
 // Equality needs compatible prototypes but never calls through either
@@ -39038,7 +39088,7 @@ fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, dept
         for (lanes, a.lanes, b.lanes) |*lane, x, y| lane.* = try s.edgeValue(.{ .known = x.order(y).compare(op) });
         return .{ .lanes = lanes };
     }
-    if ((left == .indirect_vector or right == .indirect_vector) and left.extendedVector() == null) {
+    if ((left == .indirect_vector or right == .indirect_vector or left == .wide_vector or right == .wide_vector) and left.extendedVector() == null) {
         const a = try s.runtimeVector(left);
         const b = try s.runtimeVector(right);
         if (!std.meta.eql(a.ty, b.ty)) return error.TypeMismatch;
@@ -39751,7 +39801,7 @@ fn add(s: *Sema, value: ir.Value) !ir.Ref {
     return ref;
 }
 
-fn decode(ty: Int, n: u64) i128 {
+pub fn decode(ty: Int, n: u64) i128 {
     return if (ty.signedness() == .signed) Program.storageWidth(ty).signedValue(n) else n;
 }
 
@@ -47214,6 +47264,9 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
                 break :blk .{ .vector = .{ .numbers = .{ .ty = vector, .lanes = numbers } } };
             }
             const lane = try vectorInteger(vector);
+            if (depth != 0 and lanes == .int_vector) {
+                child.checkFold(s, body_start) catch return .{ .inline_vector = lanes };
+            }
             const values = try s.arena.alloc(Literal, vector.len);
             for (values, 0..) |*n, j| n.* = child.knownInt(.typed(lane, try child.vectorLane(lanes, @intCast(j)))) orelse return error.RuntimeArgument;
             break :blk .{ .vector = .{ .words = .{ .lane = lane, .values = values } } };

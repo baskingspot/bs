@@ -813,6 +813,28 @@ const Reader = struct {
         return cast.tag == .as_node and r.zir.extraData(Inst.As, cast.data.pl_node.payload_index).data.operand == i.toRef();
     }
 
+    fn selectResult(r: Reader, initial: Inst.Ref, users: []const Inst.Index, value: Inst.Ref) bool {
+        var ref = initial;
+        for (users) |user| {
+            if (ref == value) return true;
+            const inst = r.zir.instructions.get(@backingInt(user));
+            switch (inst.tag) {
+                .extended => if (inst.data.extended.opcode == .select and r.zir.extraData(Inst.Select, inst.data.extended.operand).data.elem_type == ref) {
+                    ref = user.toRef();
+                },
+                .bit_not => if (inst.data.un_node.operand == ref) {
+                    ref = user.toRef();
+                },
+                .bit_and, .bit_or, .xor => {
+                    const bin = r.zir.extraData(Inst.Bin, inst.data.pl_node.payload_index).data;
+                    if (bin.lhs == ref or bin.rhs == ref) ref = user.toRef();
+                },
+                else => {},
+            }
+        }
+        return ref == value;
+    }
+
     fn arm(r: Reader, raw: []const Inst.Index, index: Zir.UnwrappedSwitchBlock.Case.Index, forwarding: bool) !Arm {
         // Only the selected body determines whether execution continues.
         // Sema lowers it in full after every label has been checked.
@@ -950,6 +972,13 @@ const Reader = struct {
             .dbg_stmt, .str, .array_cat, .int, .int_big, .float, .float128, .int_type, .decl_val, .decl_ref, .load, .as_node, .as_shift_operand, .int_cast, .float_from_int, .truncate, .bitcast, .error_set_decl, .error_value => {},
             .typeof_log2_int_type, .field_ptr, .field_ptr_load, .ref, .int_from_bool, .enum_literal, .decl_literal, .decl_literal_no_coerce, .backing_int, .int_from_enum => {},
             .dbg_var_val, .size_of, .bit_size_of, .align_of, .elem_ptr_load => {},
+            .type_info => if (i.toRef() != value) {
+                const user = r.zir.instructions.get(@backingInt(value.toIndex() orelse return error.UnsupportedExpression));
+                if (user.tag != .field_ptr_load) return error.UnsupportedExpression;
+                const field = r.zir.extraData(Inst.Field, user.data.pl_node.payload_index).data;
+                const ptr = r.zir.instructions.get(@backingInt(field.lhs.toIndex() orelse return error.UnsupportedExpression));
+                if (ptr.tag != .ref or ptr.data.un_tok.operand != i.toRef()) return error.UnsupportedExpression;
+            },
             .block, .@"try" => |tag| {
                 // A conditional or try must be on the result walk. Otherwise
                 // lowering the result alone could silently skip an effect.
@@ -1010,7 +1039,8 @@ const Reader = struct {
                 switch (ext.opcode) {
                     .restore_err_ret_index, .int_from_error => {},
                     .std_lang_value => if (ext.small != @backingInt(Inst.StdLangValue.clobbers) and ext.small != @backingInt(Inst.StdLangValue.signedness) and ext.small != @backingInt(Inst.StdLangValue.reduce_op)) return error.UnsupportedExpression,
-                    .select, .struct_decl, .enum_decl, .union_decl, .opaque_decl => if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedExpression,
+                    .select => if (!r.suppliesResult(i, body[next], value) and !r.selectResult(i.toRef(), body[next..], value)) return error.UnsupportedExpression,
+                    .struct_decl, .enum_decl, .union_decl, .opaque_decl => if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedExpression,
                     // Never skip a volatile instruction independent of the arm result.
                     .@"asm", .asm_expr => if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedAssembly,
                     else => return error.UnsupportedExpression,
@@ -1018,6 +1048,7 @@ const Reader = struct {
             },
             .block_comptime => {
                 if (value == i.toRef()) continue;
+                if (r.selectResult(i.toRef(), body[next..], value)) continue;
                 // The result must consume the block as a value or type operand.
                 var consumer = next;
                 while (consumer < body.len - 1) : (consumer += 1) {
@@ -1038,7 +1069,7 @@ const Reader = struct {
                         const cast = r.zir.extraData(Inst.As, query.data.pl_node.payload_index).data;
                         if (cast.dest_type != i.toRef() and (cast.operand != i.toRef() or body[consumer].toRef() != value)) return error.UnsupportedExpression;
                     },
-                    .size_of, .bit_size_of, .align_of => if (query.data.un_node.operand != i.toRef()) return error.UnsupportedExpression,
+                    .size_of, .bit_size_of, .align_of, .type_info => if (query.data.un_node.operand != i.toRef()) return error.UnsupportedExpression,
                     .bitcast => if (r.zir.extraData(Inst.Bin, query.data.pl_node.payload_index).data.lhs != i.toRef()) return error.UnsupportedExpression,
                     .reify_int, .vector_type => {
                         const bin = r.zir.extraData(Inst.Bin, query.data.pl_node.payload_index).data;

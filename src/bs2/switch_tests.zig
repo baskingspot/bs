@@ -55,6 +55,45 @@ test "nested switch assignment excludes early returns from the join in either or
     try tests.checkSource(&s, head ++ "2 => n, 1...1 => 11, 0 => return 7," ++ tail, "start", 45);
 }
 
+test "computed union payloads retain zero and padded widths across specializations" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn scalar(comptime T: type) type {
+        \\    return switch (@typeInfo(T)) { .vector => |v| v.child, else => T };
+        \\}
+        \\fn shift(comptime T: type) type {
+        \\    const bits: u16 = @typeInfo(T).int.bits;
+        \\    const w = 16 - @clz(bits - 1);
+        \\    return @Int(.unsigned, w);
+        \\}
+        \\fn mask(comptime T: type) type {
+        \\    const bits: u16 = @typeInfo(T).int.bits;
+        \\    const w = 16 - @clz(bits);
+        \\    return @Int(.unsigned, w);
+        \\}
+        \\fn probe(comptime T: type, comptime n: u8) u8 {
+        \\    const info = switch (@typeInfo(T)) {
+        \\        .vector => |v| @typeInfo(v.child).int,
+        \\        .int => |i| i,
+        \\        else => unreachable,
+        \\    };
+        \\    return switch (@as(union(enum) { a: shift(scalar(T)), b: mask(scalar(T)) }, switch (info.signedness) {
+        \\        .signed => .{ .a = n },
+        \\        .unsigned => .{ .b = n },
+        \\    })) {
+        \\        .a => |v| @bitSizeOf(@TypeOf(v)) + @as(u8, v),
+        \\        .b => |v| @bitSizeOf(@TypeOf(v)) + @as(u8, v),
+        \\    };
+        \\}
+        \\export fn start() u8 { return
+    ;
+    try tests.checkSource(&s, prefix ++ " probe(i1, 0) + probe(@Vector(3, i8), 7) + probe(u8, 8); }", "start", 22);
+    inline for (.{ "probe(i1, 1)", "probe(@Vector(3, i8), 8)", "probe(u8, 16)" }) |bad| {
+        try testing.expectError(error.OutOfRange, s.begin(prefix ++ " " ++ bad ++ "; }", "start"));
+    }
+}
+
 test "signedness switches construct and capture the selected union payload" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

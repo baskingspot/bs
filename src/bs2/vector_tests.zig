@@ -37,6 +37,37 @@ test "arrays of reflected wide lanes copy all words independently" {
     try tests.checkSource(&s, prefix ++ "@Vector(2, u256){ 0x8000000000000000000000000000000000000000000000000000000000000005, 5 }); }", "start", 42);
 }
 
+test "signed vector narrowing selects full masks at runtime and comptime" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\fn scalar(comptime T: type) type { return @typeInfo(T).vector.child; }
+        \\inline fn fill(comptime T: type, n: scalar(T)) T { return @splat(n); }
+        \\inline fn narrow(comptime R: type, comptime T: type, v: T, comptime init: T) R {
+        \\    return @intCast(switch (@typeInfo(T)) {
+        \\        .vector => v | @select(scalar(T), init < fill(T, 0), fill(T, -128), fill(T, 0)) &
+        \\            ~@select(scalar(T), init >= fill(T, 0), fill(T, -128), fill(T, 0)),
+        \\        else => unreachable,
+        \\    });
+        \\}
+        \\fn probe(comptime init: anytype) u8 {
+        \\    const T = @TypeOf(init);
+        \\    var v: T = undefined;
+        \\    v = init;
+        \\    const a = narrow(@Vector(3, i8), T, v, init);
+        \\    const b = comptime narrow(@Vector(3, i8), T, init, init);
+        \\    return if (a[0] == -1 and a[1] == 0 and a[2] == 42 and b[0] == -1 and b[1] == 0 and b[2] == 42) 21 else 0;
+        \\}
+        \\export fn start() u8 { return probe(@Vector(3, i65){ -257, 0, 298 }) + probe(@Vector(3, i257){ -257, 0, 298 }); }
+    , "start");
+    var cells: [4096]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "start", &mem);
+    var frames: [8]ir.Frame = undefined;
+    var scratch: [4096]u64 = undefined;
+    try testing.expectEqual(42, try graph.execute(&.{}, &frames, &scratch, .{ .blocks = 128 }, &mem));
+}
+
 test "wide vector lane borrows stay live while loaded words are snapshots" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
