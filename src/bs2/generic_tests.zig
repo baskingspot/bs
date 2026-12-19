@@ -75,6 +75,25 @@ test "comptime unions preserve the declared type, active field and payload" {
     , "start"));
 }
 
+test "computed record parameters use the producing factory specialization" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Decimal(comptime T: type) type {
+        \\    return struct { mantissa: T, sign: bool };
+        \\}
+        \\fn make(comptime T: type, n: T) Decimal(T) {
+        \\    return .{ .mantissa = n, .sign = true };
+        \\}
+        \\fn render(comptime T: type, d: Decimal(T)) T {
+        \\    return if (d.sign) d.mantissa + 1 else d.mantissa;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return render(u8, make(u8, 6)); }", "start", 7);
+    try tests.checkSource(&s, source ++ "export fn start() u16 { return render(u16, make(u16, 300)); }", "start", 301);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "export fn start() u16 { return render(u16, make(u8, 6)); }", "start"));
+}
+
 test "method calls and function addresses follow sibling and file aliases across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

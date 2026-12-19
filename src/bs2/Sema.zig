@@ -11752,10 +11752,15 @@ const NamedParams = struct {
         return pointer.byteAlignment(value.bits);
     }
 
-    pub fn computedParameter(params: *NamedParams, decl: Program.Decl, call: Program.generic.Call, instance: []const Program.Argument) !Program.TypeValue {
-        const result = try params.computedType(decl, call, instance);
+    pub fn computedParameter(params: *NamedParams, sig: *Program.Signature, index: usize, decl: Program.Decl, param: Program.generic.Parameter) !void {
+        const result = try params.computedType(decl, param.ty.type_call, sig.instance[0..index]);
+        if (result == .factory and !param.is_comptime and !param.optional)
+            return sig.setElement(index, .{ .record = try params.sema.factoryLayout(result.factory) });
         if (result != .type_value) return error.TypeMismatch;
-        return result.type_value;
+        const ty = result.type_value;
+        sig.scalars[index] = if (!param.is_comptime and !param.optional and ty.extendedFloat())
+            sig.extendedParameter(index, ty.ref)
+        else if (param.is_comptime) try ty.scalar() else try ty.valueScalar();
     }
 
     pub fn fieldScalar(params: *NamedParams, call: Program.generic.Call) !Program.Scalar {

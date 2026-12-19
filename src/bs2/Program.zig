@@ -3582,7 +3582,7 @@ pub const TypeValue = union(enum) {
         return if (ty == .ref) intType(ty.ref) else error.UnsupportedSignature;
     }
 
-    fn valueScalar(ty: TypeValue) !Scalar {
+    pub fn valueScalar(ty: TypeValue) !Scalar {
         if (ty.wordPair()) |int| return .{ .integer = int };
         return ty.scalar();
     }
@@ -5972,11 +5972,9 @@ pub const Signature = struct {
             if (arg != .fixed) return error.UnsupportedSignature;
             if (p.zir.extraData(Inst.Param, p.data(param.inst).pl_tok.payload_index).data.name == .empty) sig.discarded.set(index);
         }
-        sig.scalars[index] = if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .type_call) blk: {
-            const ty = try resolver.computedParameter(decl, param.ty.type_call, sig.instance[0..index]);
-            if (!param.is_comptime and !param.optional and ty.extendedFloat()) break :blk sig.extendedParameter(index, ty.ref);
-            break :blk if (param.is_comptime) try ty.scalar() else try ty.valueScalar();
-        } else if (param.is_comptime) blk: {
+        if (@TypeOf(resolver) != @TypeOf(null) and param.ty == .type_call)
+            return resolver.computedParameter(sig, index, decl, param);
+        sig.scalars[index] = if (param.is_comptime) blk: {
             if (param.ty == .any_type) break :blk arg.value_arg.ty;
             break :blk try p.resolveType(param.ty, sig);
         } else if (param.ty == .any_type or param.ty == .reify_int) blk: {
