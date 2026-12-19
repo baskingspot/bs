@@ -1597,6 +1597,20 @@ test "comptime array results freeze bytes without accepting runtime dimensions" 
     try testing.expectError(error.RuntimeArgument, s.begin(source ++ tail, "start"));
 }
 
+test "generic slice results resolve a fixed record child in the declaring namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Row = extern struct { x: u32 };
+        \\fn read(data: anytype) []const Row { return data; }
+        \\export fn start() u32 {
+        \\    var arr = [_]Row{.{ .x = 3 }, .{ .x = 513 }};
+        \\    const slice: []Row = &arr;
+        \\    return read(slice)[1].x;
+        \\}
+    , "start", 513);
+}
+
 test "a computed slice child keeps the nominal identity of a reflected record" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

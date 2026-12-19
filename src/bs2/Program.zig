@@ -7690,7 +7690,14 @@ pub const Signature = struct {
             var slice: Result.Slice = if (spec.result == .computed_slice) blk: {
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
                 break :blk try resolver.computedSlice(decl, spec.result.computed_slice, sig.instance);
-            } else try sig.resolveSliceResult(spec);
+            } else blk: {
+                const child = spec.result.slice;
+                if (child.parameter == null and child.sentinel == null) {
+                    if (try p.resultRecord(child.elem, resolver, context)) |record|
+                        break :blk .{ .elem = .{ .record = record }, .passing = .forSlice(!child.writable, false) };
+                }
+                break :blk try sig.resolveSliceResult(spec);
+            };
             if (spec.result == .slice) if (spec.result.slice.aligned) |index| {
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
                 const size = p.data(index).ptr_type.size;
