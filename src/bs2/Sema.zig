@@ -35454,7 +35454,14 @@ fn guardedOptional(s: *Sema, split: ir.Ref, source: Inst.Ref) !Edge {
 fn pollErrorUnion(s: *Sema, poll: iteration.ErrorLoop, active: ?ir.Ref) !Edge {
     const zero = try s.coerce(.{ .literal = 0 }, byte);
     const guard = if (active) |flag| (try s.runtimeCompare(.neq, flag, zero, byte)).runtime else null;
-    var call, const codes = try s.callWithErrorNames(poll.call, 0);
+    const local = s.locals.get(poll.call.toRef());
+    const open = if (local != null and local.? == .identity_union) local.?.identity_union else null;
+    var call, const codes = if (open) |v|
+        .{ v.call, null }
+    else if (error_flow.isCall(s.file.program.tag(poll.call)))
+        try s.callWithErrorNames(poll.call, 0)
+    else
+        try s.savedWithErrorNames(poll.call);
     if (!call.ty.hasErrorPayload()) return error.TypeMismatch;
     if (guard) |split| {
         // A break skips the call. Join with a failing status and an unused
@@ -35471,7 +35478,8 @@ fn pollErrorUnion(s: *Sema, poll: iteration.ErrorLoop, active: ?ir.Ref) !Edge {
         } else call.value = try s.merge(split, yes, try s.endArm(skipped), width);
     }
     const status = try s.errorStatus(call);
-    try s.locals.put(s.arena, poll.code, .{ .captured_error = .{ .names = codes, .ref = status } });
+    const failure: Local = if (open) |v| .{ .error_identity = v.identity } else .{ .captured_error = .{ .names = codes.?, .ref = status } };
+    try s.locals.put(s.arena, poll.code, failure);
     const edge = try s.runtimeCompare(.eq, status, zero, byte);
     try s.bindPayload(poll.payload, call);
     return edge;
@@ -37806,6 +37814,24 @@ fn captureIdentity(s: *Sema, capture: CapturedError) !ir.Ref {
     return word;
 }
 
+// A private status byte cannot name every anyerror. Pass a snapshot of the
+// packed value and its error identity together, as for an identity join.
+fn openUnionArgument(s: *Sema, dest: Program.Result, arg: Inst.Ref, depth: u32) !ir.Ref {
+    const payload = dest.error_scalar.payload;
+    const value = try s.infer(arg, depth, payload);
+    const word, const identity = switch (value) {
+        .identity_union => |v| blk: {
+            try checkStoredPayload(dest, null, v.call);
+            break :blk .{ v.call.value, v.identity };
+        },
+        .error_literal, .error_identity, .captured_error => .{ try s.coerce(.{ .literal = 1 }, usize_type), try s.errorIdentity(value) },
+        else => .{ try s.packPayload(try s.payloadBits(try .fromScalar(payload), value)), try s.coerce(.{ .literal = 0 }, usize_type) },
+    };
+    const ptr = try s.stackSpace(.{ .size = 16, .alignment = 8 });
+    try s.storePair(ptr, 0, word, identity);
+    return ptr;
+}
+
 fn decodeErrorWord(s: *Sema, ty: Program.Result, word: ir.Ref) !Local {
     // Record arguments only enter this ABI by success coercion. The word
     // addresses the caller's snapshot, so no status crosses the call.
@@ -37815,6 +37841,11 @@ fn decodeErrorWord(s: *Sema, ty: Program.Result, word: ir.Ref) !Local {
         return .{ .union_success = payload };
     }
     if (ty == .bare_error and ty.bare_error == null) return .{ .error_identity = word };
+    if (ty == .error_scalar and ty.errors() == null) {
+        const value = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = word, .offset = 0 } } });
+        const identity = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = word, .offset = 8 } } });
+        return .{ .identity_union = .{ .call = .{ .ty = ty, .value = value }, .identity = identity } };
+    }
     if (ty == .error_scalar) return .{ .fallible = .{ .ty = ty, .value = word } };
     if (ty == .error_void) return .{ .fallible = .{ .ty = ty, .value = try s.intCast(.typed(usize_type, word), byte, false) } };
     if (ty == .optional_error and ty.optional_error == null) return .{ .optional_identity = word };
@@ -44843,6 +44874,7 @@ const CallArguments = struct {
             a.inputs[slot] = if (sig.aggregate_info[index].error_type) |dest| blk: {
                 if (dest.* == .error_record) break :blk try s.recordArgument(try s.recordOperand(arg, dest.error_record.payload, depth + 1));
                 if (dest.* == .optional_error) break :blk try s.optionalErrorWord(dest.optional_error, try s.infer(arg, depth + 1, null));
+                if (dest.* == .error_scalar and dest.errors() == null) break :blk try s.openUnionArgument(dest.*, arg, depth + 1);
                 if (dest.* == .error_scalar) break :blk (try s.convertUnion(.{ .ty = dest.* }, arg, depth + 1, .implicit)).fallible.value;
                 break :blk try s.bareErrorWord(dest.bare_error, try s.infer(arg, depth + 1, null));
             } else try s.errorIdentity(try s.infer(arg, depth + 1, null));

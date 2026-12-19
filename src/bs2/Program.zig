@@ -8001,10 +8001,9 @@ fn errorParameterType(p: *const Program, i: Inst.Index, resolver: anytype) !?*co
                 saved.* = .{ .error_record = .{ .payload = record, .errors = errors } };
                 return saved;
             };
-            const set = errors orelse return error.UnsupportedSignature;
             const payload = try p.typeValue(bin.rhs).scalar();
             if (payload.storage() == .qword) return error.UnsupportedSignature;
-            break :blk try Result.errorScalar(payload, set);
+            break :blk try Result.errorScalar(payload, errors);
         },
         else => return null,
     };

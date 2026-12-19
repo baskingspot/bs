@@ -25,6 +25,28 @@ test "anonymous error payload preserves wide fields through catch" {
     , "start", 42);
 }
 
+test "open error union parameter distinguishes false from error in while" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn read(x: anyerror!bool, stop: bool) u8 {
+        \\    var result: u8 = 0;
+        \\    result = while (x) |v| {
+        \\        if (stop) break 2;
+        \\        if (v) break 10;
+        \\        break 11;
+        \\    } else |err| if (err == error.Bad) 19 else 1;
+        \\    return result;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++
+        \\export fn start() u8 {
+        \\    return read(true, true) + read(true, false) + read(false, false) + read(error.Bad, false) + read(error.Other, false);
+        \\}
+    , "start", 43);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "export fn start() u8 { return read(1,false); }", "start"));
+}
+
 test "inline error set merges preserve both sides of a fallible result" {
     var s = Session.init(gpa);
     defer s.deinit();
