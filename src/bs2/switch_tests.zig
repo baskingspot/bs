@@ -67,6 +67,51 @@ test "switch prongs initialize the return slot before leaving the arm" {
     , "start", 41);
 }
 
+test "a loop switch returns a record with mutations from every retry" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Result = struct { total: u32, last: u32 };
+        \\fn poll(out: *u32, left: u32) u32 {
+        \\    out.* += 5;
+        \\    return left;
+        \\}
+        \\fn read(count: u32) error{Failed}!Result {
+        \\    var left = count;
+        \\    var total: u32 = 7;
+        \\    var out: u32 = 11;
+        \\    while (true) switch (poll(&out, left)) {
+        \\        0 => return .{ .total = total, .last = out },
+        \\        else => {
+        \\            total += left;
+        \\            left -= 1;
+        \\            continue;
+        \\        },
+        \\    };
+        \\}
+        \\export fn start() u32 {
+        \\    const a = read(0) catch return 1;
+        \\    const b = read(3) catch return 2;
+        \\    return a.last * 10000 + b.last * 100 + b.total;
+        \\}
+    , "start", 163113);
+}
+
+test "a loop switch returns a record from a known default arm" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Result = struct { value: u32 };
+        \\fn read(n: u32) Result {
+        \\    while (true) switch (@as(u8, 1)) {
+        \\        0 => continue,
+        \\        else => return .{ .value = n + 3 },
+        \\    };
+        \\}
+        \\export fn start() u32 { return read(39).value; }
+    , "start", 42);
+}
+
 test "union pointer captures meet the alignments of all prong labels" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

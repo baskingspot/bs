@@ -111,6 +111,14 @@ fn summarize(input: Input, updates: Body, bindings: anytype) !LoopWrites {
     return writes;
 }
 
+fn returnsValue(p: *const Program, body: []const Inst.Index) bool {
+    if (body.len == 0) return false;
+    return switch (p.tag(body[body.len - 1])) {
+        .ret_node, .ret_load => true,
+        else => false,
+    };
+}
+
 // A nested loop contributes writes and returns, but consumes its own breaks.
 fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, depth: u32) error{ UnsupportedBody, UnsupportedExpression, TooManyLoopValues, ExpressionTooDeep }!bool {
     if (depth >= 64) return error.ExpressionTooDeep;
@@ -120,7 +128,7 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
     // feeds ensure_result_used, and a scope feeds neither.
     for (updates.parts) |part| for (part) |inst| switch (p.tag(inst)) {
         .dbg_var_ptr, .alloc_comptime_mut => w.locals += 1,
-        .@"try", .try_ptr, .ret_node, .ret_err_value, .condbr => w.has_return = true,
+        .@"try", .try_ptr, .ret_node, .ret_load, .ret_err_value, .condbr => w.has_return = true,
         .@"break" => {
             const target = try p.breakTarget(inst);
             if (target == updates.block) has_break = true;
@@ -146,7 +154,11 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
         },
         .validate_ptr_struct_init => {
             const dest = aggregate.Stores.destination(&p.zir, inst);
-            if (input.snapshot == .none and p.tag(dest.toIndex() orelse return error.UnsupportedBody) == .ref_deref) continue;
+            const tag = p.tag(dest.toIndex() orelse return error.UnsupportedBody);
+            // The return slot never feeds the next iteration. Writes in the
+            // field expressions still contribute to the loop summary.
+            if (tag == .ret_ptr) continue;
+            if (input.snapshot == .none and tag == .ref_deref) continue;
             const target = bindings.elementTarget(dest) orelse return error.UnsupportedBody;
             if (target.lhs == input.snapshot) return error.UnsupportedBody;
         },
@@ -185,12 +197,12 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
                     offset += pair[1].bodyLen() orelse 0;
                 }
                 arms.parts = .{ body, &.{} };
-                if (body.len != 0 and p.tag(body[body.len - 1]) == .ret_node) w.switch_return = true;
+                if (returnsValue(p, body)) w.switch_return = true;
                 if (try w.walk(input, arms, bindings, depth + 1)) has_break = true;
             }
             if (sw.else_case) |other| {
                 arms.parts = .{ other.body, &.{} };
-                if (other.body.len != 0 and p.tag(other.body[other.body.len - 1]) == .ret_node) w.switch_return = true;
+                if (returnsValue(p, other.body)) w.switch_return = true;
                 if (try w.walk(input, arms, bindings, depth + 1)) has_break = true;
             }
         },
