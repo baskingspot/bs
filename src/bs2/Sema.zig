@@ -452,6 +452,17 @@ const Variable = struct {
                 try s.copyRecordFields(slot.payload_ptr.?, r);
                 return s.add(try s.constant(0, v.ty.integer));
             }
+            if (slot.ty == .error_single) {
+                const dest = slot.ty.error_single.payload;
+                if (rhs.toIndex()) |i| if (p.tag(i) == .ptr_from_int) {
+                    const address = try s.addressFromInt(i, alignmentBytes(dest.child, dest.alignment), 0, dest.allow_zero);
+                    if (s.mayBorrowLocal(address)) return error.UnsupportedBody;
+                    return s.successWord(slot.payload_ptr, address, byte);
+                };
+                const ptr = try s.singleArgument(rhs, 0, dest);
+                if (ptr.local_storage) return error.UnsupportedBody;
+                return s.successWord(slot.payload_ptr, ptr.ptr, byte);
+            }
             const ty = slot.ty.error_scalar;
             if (v.enum_type) |e| {
                 const value = try s.infer(rhs, 0, null);
@@ -13699,6 +13710,9 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
             const set = try s.typeBinding(bin.lhs);
             if (set != .error_set) return error.TypeMismatch;
+            if (closedSet(set.error_set)) |errors| if (try p.optionalPointer(bin.rhs)) |opt| {
+                if (opt == .optional_single) return AddressJoin.shape(errors, opt.optional_single, s);
+            };
             const payload = try s.arena.create(Local);
             payload.* = try s.typeBinding(bin.rhs);
             return .{ .error_union_type = .{ .set = .{ .explicit = set.error_set }, .payload = payload } };
@@ -14490,6 +14504,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 const value = try s.infer(cast.operand, depth + 1, null);
                 return s.convertError(value, binding.error_set, .implicit);
             }
+            if (binding == .error_union_type) return AddressJoin.cast(s, binding.error_union_type, cast.operand, depth + 1);
             if (binding == .struct_type and binding.struct_type == .tuple) {
                 const fields = binding.struct_type.tuple.fields orelse return error.UnsupportedExpression;
                 if (cast.operand == .undef) {
@@ -17435,6 +17450,7 @@ fn opaqueValue(s: *Sema, ty: Program.Result.OptionalSingle, ref: Inst.Ref, depth
 
 fn checkOptionalPointer(src: Program.Result.OptionalSingle, dest: Program.Result.OptionalSingle) !void {
     if (src.nested != dest.nested) return error.TypeMismatch;
+    if (dest.passing.terminated() and !src.passing.terminated()) return error.TypeMismatch;
     if (src.passing.isMany() != dest.passing.isMany() or src.passing.isC() != dest.passing.isC()) return error.TypeMismatch;
     if (src.tagged() != dest.tagged() or (dest.writable() and !src.writable())) return error.TypeMismatch;
     if (!(dest.child == .incomplete and dest.child.incomplete == null) and !src.child.same(dest.child)) return error.TypeMismatch;
@@ -17484,6 +17500,7 @@ fn coerceOptionalPointer(s: *Sema, ty: Program.Result.OptionalSingle, value: Loc
     }
     if (ty.passing.isMany() and (value == .slice_ptr or (value == .sequence and value.sequence.array_ptr and !aligned))) {
         const ptr = if (value == .sequence) value.sequence.many(s) else value.slice_ptr;
+        if (ty.passing.terminated() and ptr.sentinel != 0) return error.TypeMismatch;
         if (!ptr.elem.same(ty.child) or (ty.writable() and !ptr.writable)) return error.TypeMismatch;
         if (ptr.allow_zero and !ty.tagged()) return error.TypeMismatch;
         try checkAlignment(ty.child, ptr.alignment, ty.alignment);
@@ -17598,7 +17615,7 @@ fn bindComptimeFailure(s: *Sema, ref: Inst.Ref) !bool {
 
 fn bindErrorLocal(s: *Sema, target: UnionTarget, store: Inst.Bin, components: ?*aggregate.Stores) !void {
     const ty = target.ty;
-    if (ty != .error_scalar and ty != .error_record and ty != .bare_error) return error.UnsupportedSignature;
+    if (ty != .error_scalar and ty != .error_record and ty != .error_single and ty != .bare_error) return error.UnsupportedSignature;
     const slot = try s.arena.create(ErrorLocal);
     slot.* = .{ .ty = ty };
     // Keep a closed set in declaration order for switches, without
@@ -17609,6 +17626,8 @@ fn bindErrorLocal(s: *Sema, target: UnionTarget, store: Inst.Bin, components: ?*
             slot.codes = (try set.fieldCodes(s.arena)).*;
             width = .byte;
         }
+    } else if (ty == .error_single) {
+        slot.payload_ptr = try s.stackScalar(.{ .integer = usize_type }, try s.coerce(.{ .literal = 0 }, usize_type), 8);
     } else if (ty == .error_record) {
         slot.payload_ptr = try s.stackSpace(ty.error_record.payload.layout);
         if (components) |stores| if (store.rhs.toIndex()) |i| if (s.file.program.tag(i) == .validate_ptr_struct_init) {
@@ -17826,6 +17845,10 @@ fn storePointer(s: *Sema, cursor: *Cursor, rhs: Inst.Ref, depth: u32) !void {
         return s.storeCursorAddress(cursor, ptr.ptr, true);
     }
     if (cursor.passing.isArray()) {
+        if (rhs.toIndex()) |i| if (s.file.program.tag(i) == .ptr_from_int) {
+            const ptr = try s.addressFromInt(i, alignmentBytes(cursor.elem, cursor.field_alignment), depth, false);
+            return s.storeCursorAddress(cursor, ptr, s.mayBorrowLocal(ptr));
+        };
         if (PointerCast.read(&s.file.program, rhs)) |cast| {
             if (cast.flags.volatile_cast) return error.UnsupportedExpression;
             const view = try cast.single(s, rhs, try cast.operand(s, depth), .{ .array_pointer = .{
@@ -30071,6 +30094,11 @@ fn unionTarget(s: *Sema, ref: Inst.Ref) !?UnionTarget {
     if (set != .error_set) return error.TypeMismatch;
     const errors = closedSet(set.error_set);
     if (bin.rhs == .void_type) return .{ .ty = .{ .error_void = errors } };
+    if (bin.rhs.toIndex()) |idx| if (p.tag(idx) == .ptr_type and p.data(idx).ptr_type.size == .one) {
+        const ptr = try pointer.decode(&p.zir, bin.rhs) orelse return error.UnsupportedSignature;
+        const child = try Program.intType(ptr.elem);
+        return .{ .ty = .{ .error_single = .{ .payload = .scalar(.{ .integer = child }, ptr.passing), .errors = errors } } };
+    };
     if (try s.contextRecordType(try p.typeOperand(bin.rhs))) |record| return .{ .ty = .{ .error_record = .{ .payload = record, .errors = errors } } };
     const payload = try s.typeBinding(bin.rhs);
     if (payload == .optional_record_type) return .{ .ty = .{ .error_record = .{ .payload = payload.optional_record_type, .errors = errors, .wrapper = .optional } } };
@@ -32661,6 +32689,121 @@ fn peerSet(s: *Sema, sets: []const error_flow.Set) !error_flow.Set {
     return error_flow.Set.resolve(sets, try s.errorCodes(), s.arena);
 }
 
+// Resolve bound addresses without loading an outer frame's runtime values.
+// Errors add no address constraints. An array can decay only when a many
+// pointer supplies the context, regardless of which arm comes first.
+const AddressJoin = struct {
+    set: Program.ErrorSet,
+    payload: Program.Result.OptionalSingle,
+    local: bool = false,
+
+    fn resolve(s: *Sema, refs: []const Inst.Ref, cases: []const switch_cases.Case) !?AddressJoin {
+        const p = &s.file.program;
+        var sets: std.ArrayList(error_flow.Set) = .empty;
+        var addr: ?Program.Element.Address = null;
+        var optional = false;
+        for (0..refs.len + cases.len) |n| {
+            const ref = if (n < refs.len) refs[n] else cases[n - refs.len].arm.result;
+            const i = ref.toIndexAllowNone() orelse return null;
+            if (p.tag(i) != .load) return null;
+            const base = p.data(i).un_node.operand;
+            const owner = if (s.query_depth == 0 or s.locals.contains(base) or s.variables.contains(base)) s else s.outer orelse return null;
+            if (owner.file != s.file) return null;
+            const next: Program.Element.Address = if (owner.variables.get(base)) |v| blk: {
+                const ty = (v.error_type orelse return null).ty;
+                if (ty != .bare_error and ty != .error_single) return null;
+                const set = ty.errors() orelse return null;
+                try sets.append(s.arena, set.explicit());
+                if (ty == .bare_error) continue;
+                const ptr = ty.error_single.payload;
+                if (ptr.allow_zero or ptr.is_volatile or ptr.alignment != null or ptr.array_len != null) return error.UnsupportedSignature;
+                if (ptr.child != .scalar or ptr.child.scalar != .integer) return null;
+                break :blk .{ .child = ptr.child.scalar.integer, .passing = .forSingle(ptr.writable, false) };
+            } else switch (owner.locals.get(base) orelse return null) {
+                .single_slot => |slot| blk: {
+                    const ty = slot.ty;
+                    if (ty.tagged() or ty.alignment != null or ty.child != .scalar or ty.child.scalar != .integer) return null;
+                    optional = true;
+                    break :blk .{ .child = ty.child.scalar.integer, .passing = ty.passing };
+                },
+                .cursor => |c| blk: {
+                    if (!c.passing.isArray() or c.elem != .scalar or c.elem.scalar != .integer or c.field_alignment != null) return null;
+                    break :blk .{ .child = c.elem.scalar.integer, .passing = .forMany(c.passing == .const_array, c.sentinel_bits == 0) };
+                },
+                else => return null,
+            };
+            addr = if (addr) |prev| try prev.peer(next) else next;
+        }
+        if (!optional or sets.items.len == 0) return null;
+        const a = addr.?;
+        return .{
+            .set = closedSet(try s.peerSet(sets.items)).?,
+            .payload = .{ .child = .{ .scalar = .{ .integer = a.child } }, .passing = a.passing, .nested = false },
+        };
+    }
+
+    fn shape(set: Program.ErrorSet, ty: Program.Result.OptionalSingle, s: *Sema) !Local {
+        if (ty.child != .scalar or ty.child.scalar != .integer or ty.tagged()) return error.UnsupportedSignature;
+        const child = try s.arena.create(Local);
+        if (ty.passing.isMany()) {
+            const info = try pointer.Info.fromPassing(ty.child.scalar.integer, ty.passing, ty.alignment);
+            child.* = .{ .optional_pointer_type = try .init(try scalarTypeValue(ty.child.scalar), .many, info.attrs, info.sentinel) };
+        } else {
+            var ptr = Program.Result.Single.scalar(ty.child.scalar, ty.passing).typeValue();
+            ptr.single_pointer.alignment = ty.alignment;
+            ptr.single_pointer.optional = true;
+            child.* = .{ .type_value = ptr };
+        }
+        return .{ .error_union_type = .{ .set = .{ .explicit = set.explicit() }, .payload = child } };
+    }
+
+    fn cast(s: *Sema, eu: ErrorUnionType, ref: Inst.Ref, depth: u32) !Local {
+        if (eu.set != .explicit) return error.UnsupportedSignature;
+        const set = closedSet(eu.set.explicit) orelse return error.UnsupportedSignature;
+        const child = eu.payload.*;
+        const ty: Program.Result.OptionalSingle = if (child == .optional_pointer_type and child.optional_pointer_type.size == .many) blk: {
+            const info = (child.optional_pointer_type.runtimeType() orelse return error.UnsupportedSignature).pointer;
+            if (info.attrs.is_volatile or (info.sentinel != null and info.sentinel != 0)) return error.UnsupportedSignature;
+            break :blk .{ .child = .{ .scalar = .{ .integer = info.child } }, .passing = info.passing(), .alignment = info.attrs.alignment, .nested = false };
+        } else if (child == .type_value and child.type_value == .single_pointer and child.type_value.single_pointer.optional)
+            try pointerLane(.{ .single_pointer = child.type_value.single_pointer })
+        else
+            return error.TypeMismatch;
+        if (ty.tagged()) return error.UnsupportedSignature;
+        var j: AddressJoin = .{ .set = set, .payload = ty };
+        const pair = try j.convert(s, try s.infer(ref, depth, null));
+        return j.finish(s, pair);
+    }
+
+    fn arm(j: *AddressJoin, s: *Sema, ref: Inst.Ref, depth: u32) ![2]ir.Ref {
+        const i = ref.toIndex().?;
+        if (s.unionVariable(i)) |v| if (v.error_type.?.ty == .error_single) {
+            const call = try s.savedUnion(i);
+            const status = try s.translateErrors(call.ty, call.value, .byte, .{ .dest = j.set });
+            return .{ status, try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = call.result_ptr.?, .offset = 0 } } }) };
+        };
+        return j.convert(s, try s.infer(ref, depth, null));
+    }
+
+    fn convert(j: *AddressJoin, s: *Sema, value: Local) ![2]ir.Ref {
+        if (value == .error_literal or value == .captured_error) {
+            return .{ try s.failureCode(value, j.set, .implicit), try s.coerce(.{ .literal = 0 }, usize_type) };
+        }
+        const ptr = if (value == .null_value) try s.optionalSingleValue(j.payload, .null_value, 0) else try s.coerceOptionalPointer(j.payload, value, false);
+        j.local = j.local or ptr.local_storage;
+        return .{ try s.coerce(.{ .literal = 0 }, byte), ptr.ptr };
+    }
+
+    fn finish(j: AddressJoin, s: *Sema, pair: [2]ir.Ref) !Local {
+        return .{ .fallible = .{
+            .ty = .{ .error_optional_single = .{ .payload = j.payload, .errors = j.set } },
+            .value = pair[0],
+            .result_ptr = try s.stackScalar(.{ .integer = usize_type }, pair[1], 8),
+            .borrows_local = j.local,
+        } };
+    }
+};
+
 fn extendedPeer(a: ?Inst.Ref, b: Inst.Ref) Inst.Ref {
     if (a == null or a == b) return b;
     return if (a == .f128_type or b == .f128_type) .f128_type else .f80_type;
@@ -32720,10 +32863,12 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
         const value = if (param.isStringArgument()) try s.comptimeBytes(arg.string) else try s.inlineString(.{ .literal = arg.string });
         try s.locals.put(s.arena, param.inst.toRef(), value);
     };
+    if (args.len > 1) if (try AddressJoin.resolve(s, args, &.{})) |j| return AddressJoin.shape(j.set, j.payload, s);
     var peers: Program.ScalarPeers = .empty;
     var extended: ?Inst.Ref = null;
     var enum_peer: ?*const Enum = null;
     var error_peers: ErrorPeers = .{};
+    var address_payload: ?Program.Result.OptionalSingle = null;
     var optional_peer = false;
     var payload: ?Program.Payload = null;
     var nulls: usize = 0;
@@ -32799,7 +32944,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             else => null,
         };
         if (optional) |child| {
-            if (enum_peer != null or optional_peer or error_peers.sets.items.len != 0 or type_peer) return error.TypeMismatch;
+            if (enum_peer != null or optional_peer or type_peer) return error.TypeMismatch;
             if (payload) |prev| if (!std.meta.eql(prev, child)) return error.TypeMismatch;
             payload = child;
             if (args.len == 1) break;
@@ -32934,6 +33079,13 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
         }
         if (local == .fallible or local == .undef_union or local == .identity_union) {
             const ty = if (local == .fallible) local.fallible.ty else if (local == .identity_union) local.identity_union.call.ty else local.undef_union;
+            if (ty == .error_optional_single) {
+                const ptr = ty.error_optional_single;
+                if (address_payload) |prev| if (!std.meta.eql(prev, ptr.payload)) return error.TypeMismatch;
+                address_payload = ptr.payload;
+                try error_peers.sets.append(s.arena, (ptr.errors orelse return error.UnsupportedSignature).explicit());
+                continue;
+            }
             try error_peers.addUnion(s.arena, ty, local == .undef_union, &peers);
             continue;
         }
@@ -32989,13 +33141,18 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
         return .{ .type_value = .{ .ref = if (ty == .c_longdouble_type and peers.float_width != null) .f80_type else ty } };
     }
     if (error_peers.sets.items.len != 0 or error_peers.has_void) {
-        if (type_peer or has_null or payload != null or optional_peer or enum_peer != null) return error.TypeMismatch;
+        if (type_peer or has_null or optional_peer or enum_peer != null) return error.TypeMismatch;
         const success = try error_peers.success(peers);
         if (error_peers.sets.items.len == 0) return .{ .type_value = .{ .ref = .void_type } };
         const set = try s.peerSet(error_peers.sets.items);
+        if (address_payload) |ptr| {
+            if (success != null) return error.TypeMismatch;
+            return AddressJoin.shape(closedSet(set) orelse return error.UnsupportedSignature, ptr, s);
+        }
         const child = success orelse return .{ .error_set = set };
         const slot = try s.arena.create(Local);
-        slot.* = .{ .type_value = try scalarTypeValue(child) };
+        if (payload) |opt| if (!std.meta.eql(opt.scalar(), child)) return error.TypeMismatch;
+        slot.* = .{ .type_value = if (payload) |opt| .{ .optional = opt } else try scalarTypeValue(child) };
         return .{ .error_union_type = .{ .set = .{ .explicit = set }, .payload = slot } };
     }
     if (singletons == args.len) return .{ .type_value = .{ .ref = if (has_null) .null_type else .undefined_type } };
@@ -36801,7 +36958,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 if (value == .fallible) {
                     const call = value.fallible;
                     // An open set needs its identity beside the status, just as at a branch join.
-                    if (captured.open or ((call.ty == .error_slice or call.ty == .error_record) and call.ty.errors() != null)) {
+                    if (captured.open or ((call.ty == .error_slice or call.ty == .error_record or call.ty == .error_optional_single) and call.ty.errors() != null)) {
                         if (call.borrows_local) frame.local.data = true;
                         const saved = try s.arena.create(Local);
                         saved.* = if (captured.open) try s.identityUnion(call, &captured) else value;
@@ -42832,6 +42989,10 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
     var has_null = false;
     var aggregate_join: ?AggregateJoin = null;
     var sequences: ?[]Sequence = null;
+    var address_join = if (!trap_default and context == .scalar and arg_type == null)
+        try AddressJoin.resolve(s, &.{sw.fallback.result}, sw.cases)
+    else
+        null;
     for (sw.cases, 0..) |case, index| {
         const split = try s.switchBranch(key.value, case.ranges);
         const last = trap_default and index + 1 == sw.cases.len;
@@ -42844,6 +43005,12 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
         const arm = &arms[live];
         live += 1;
         try s.bindSwitchCapture(key, sw, case.arm);
+        if (address_join) |*j| {
+            const pair = try j.arm(s, case.arm.result, depth + 1);
+            arm.* = .{ .split = split, .yes = try s.endArm(pair[0]), .second = pair[1] };
+            try s.beginElse(split);
+            continue;
+        }
         // Packed null always has the same encoding. Poison needs the
         // final width, so reserve its definition here like a literal.
         if (case.arm.result == .undef or case.arm.result == .null_value) {
@@ -42934,9 +43101,10 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
         }
         return result;
     }
-    if (identities != null or (float != null and Program.floatWidth(float.?) == null)) {
-        const value = try IdentityJoin.operand(context, s, sw.fallback.result, depth + 1);
-        var pair = if (identities) |*join| try join.arm(s, value) else blk: {
+    if (address_join != null or identities != null or (float != null and Program.floatWidth(float.?) == null)) {
+        var pair = if (address_join) |*j| try j.arm(s, sw.fallback.result, depth + 1) else blk: {
+            const value = try IdentityJoin.operand(context, s, sw.fallback.result, depth + 1);
+            if (identities) |*join| break :blk try join.arm(s, value);
             const x = try s.extendedOperand(float.?, value);
             break :blk [2]ir.Ref{ x.lo, x.hi };
         };
@@ -42946,6 +43114,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
             const word_ref = s.blocks.items[arm.yes].exit.jump.value;
             pair = try s.mergePair(arm.split, arm.yes, try s.endArm(pair[0]), .{ word_ref, arm.second.? }, pair);
         }
+        if (address_join) |j| return j.finish(s, pair);
         if (float) |target| return pairLocal(target, extendedCarrier(target), pair[0], pair[1]);
         const payload = identities.?.payload orelse return .{ .error_identity = pair[1] };
         return .{ .identity_union = .{ .call = .{ .ty = try .errorScalar(payload, null), .value = pair[0] }, .identity = pair[1] } };
@@ -43066,6 +43235,14 @@ fn optionalPeer(s: *const Sema, ref: Inst.Ref) bool {
     const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
     const dest = cast.dest_type.toIndex() orelse return false;
     return p.tag(dest) == .optional_type;
+}
+
+fn bareErrorPeer(s: *Sema, ref: Inst.Ref) bool {
+    if (s.locals.get(ref)) |v| return v == .captured_error or v == .error_literal;
+    const i = ref.toIndex() orelse return false;
+    if (s.file.program.tag(i) == .error_value) return true;
+    const v = s.unionVariable(i) orelse return false;
+    return v.error_type != null and v.error_type.?.ty == .bare_error;
 }
 
 // A typed undefined address still participates in peer resolution. Only
@@ -43343,10 +43520,18 @@ fn joinValues(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: Inst.Ref, else
     // the defined arm's cast so it still gets the destination width.
     if (s.armOperand(then_ref) == .undef) then_ref = .undef;
     if (s.armOperand(else_ref) == .undef) else_ref = .undef;
+    if (arg_type == null and slice == null) if (try AddressJoin.resolve(s, &.{ then_ref, else_ref }, &.{})) |resolved| {
+        var j = resolved;
+        const a = try j.arm(s, then_ref, depth + 1);
+        const yes = try s.endArm(a[0]);
+        try s.beginElse(split);
+        const b = try j.arm(s, else_ref, depth + 1);
+        return j.finish(s, try s.mergePair(split, yes, try s.endArm(b[0]), a, b));
+    };
     // Lower the typed peer first so a literal can take its type.
     const literal = then_ref == .bool_true or then_ref == .bool_false or (if (then_ref.toIndex()) |t| p.tag(t) == .enum_literal else false);
     if (then_ref == .undef or then_ref == .null_value or (literal and else_ref.toIndex() != null) or
-        (s.optionalPeer(else_ref) and !s.optionalPeer(then_ref)))
+        (s.optionalPeer(else_ref) and !s.optionalPeer(then_ref)) or (s.bareErrorPeer(else_ref) and !s.bareErrorPeer(then_ref)))
     {
         s.invertBranch(split);
         std.mem.swap(Inst.Ref, &then_ref, &else_ref);
@@ -43438,6 +43623,21 @@ fn joinValues(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: Inst.Ref, else
         if (pending != s.early_returns.items.len) return error.UnsupportedBody;
         const right = s.variables;
         s.variables = incoming;
+        if (other == .integer or other == .boolean or other == .float) {
+            if (left.names.open) return error.UnsupportedExpression;
+            const payload, const value = try s.localWord(other);
+            const dest: Program.ErrorSet = .{ .members = left.names.names.keys(), .owners = &.{} };
+            const ty = try Program.Result.errorScalar(payload, dest);
+            if (ty.indirectLayout() != null) return error.UnsupportedExpression;
+            const success = try s.packPayload(value);
+            const no = try s.endArm(success);
+            var plan = try assignment_join.plan(incoming, incoming, right);
+            try s.mergeDefinitions(split, yes, no, &plan, &.{.{ left.ref, success }});
+            const word = try s.merge(split, yes, no, .qword);
+            const status = try s.errorStatus(.{ .ty = ty, .value = word });
+            const mapped = try s.convertCodes(.{ .names = left.names, .ref = status }, word, dest, null, .implicit);
+            return .{ .fallible = .{ .ty = ty, .value = mapped } };
+        }
         // Error codes are local to their source set. Preserve the first
         // arm's numbering without extending the field's own error set.
         const codes = try s.arena.create(ErrorNames);

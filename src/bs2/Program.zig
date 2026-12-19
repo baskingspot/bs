@@ -6418,7 +6418,7 @@ fn decodeOptionalPointer(p: *const Program, ref: Inst.Ref, resolver: anytype, pa
         if (ptr.passing.allowZero() and parameter == null) return error.UnsupportedSignature;
         return .{ .optional_slice = .{ .elem = .{ .scalar = .{ .integer = try intType(ptr.elem) } }, .passing = ptr.passing, .alignment = alignment } };
     }
-    if (ptr.passing.isVolatile() or ptr.passing.terminated()) return error.UnsupportedSignature;
+    if (ptr.passing.isVolatile() or (ptr.passing.terminated() and @TypeOf(resolver) != @TypeOf(null))) return error.UnsupportedSignature;
     const elem: Element = if (ptr.passing.isMany() or ptr.passing.allowZero() or alignment != null)
         .{ .scalar = .{ .integer = try intType(ptr.elem) } }
     else blk: {

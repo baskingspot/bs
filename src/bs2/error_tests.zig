@@ -1374,11 +1374,83 @@ test "error peers combine failures independently of success types" {
         \\    if (@TypeOf(c,b) != error{B,C}!u32) return 4;
         \\    const d: anyerror!u32 = undefined;
         \\    if (@TypeOf(a,d) != anyerror!u32 or @TypeOf(d,a) != anyerror!u32) return 5;
+        \\    const opt: ?u8 = null;
+        \\    if (@TypeOf(a,opt) != error{A,B}!?u8 or @TypeOf(opt,a) != error{A,B}!?u8) return 6;
         \\    return 42;
         \\}
     , "start", 42);
     try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { const a: error{X}!bool = undefined; const b: error{Y}!u8 = undefined; _ = @TypeOf(a,b); return 0; }", "start"));
     try testing.expectError(error.Uninitialized, s.begin("export fn start() u8 { const a: error{X}!u8 = undefined; return a catch 0; }", "start"));
+}
+
+test "bare failures and scalar successes form a union in either order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u32 {
+        \\    var t = true;
+        \\    var a: error{Z,A} = error.Z;
+        \\    _ = .{ &a, &t };
+        \\    const b = @as(u32, 0xfedcba98);
+        \\    const x = if (t) a else b;
+        \\    const y = if (t) b else a;
+        \\    if (@TypeOf(x) != error{Z,A}!u32 or @TypeOf(x) != @TypeOf(y)) return 1;
+        \\    if (x != error.Z) return 2;
+        \\    return y catch 3;
+        \\}
+    , "start", 0xfedcba98);
+}
+
+test "error and optional address peers preserve failure, null and a nonzero address" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() usize {
+        \\    const E = error{Z,A};
+        \\    var a: E = error.Z;
+        \\    var b: *const [5:0]u8 = @ptrFromInt(4096);
+        \\    var c: ?[*:0]u8 = null;
+        \\    var x: u8 = 0;
+        \\    _ = .{ &a, &b, &c, &x };
+        \\    const T = E!?[*:0]const u8;
+        \\    if (@TypeOf(a,b,c) != T or @TypeOf(a,c,b) != T) return 1;
+        \\    if (@TypeOf(b,a,c) != T or @TypeOf(b,c,a) != T) return 2;
+        \\    if (@TypeOf(c,a,b) != T or @TypeOf(c,b,a) != T) return 3;
+        \\    const err = switch (x) { 0 => a, 1 => b, else => c };
+        \\    const ptr = switch (x) { 0 => b, 1 => c, else => a };
+        \\    const nil = switch (x) { 0 => c, 1 => a, else => b };
+        \\    if (@TypeOf(err) != T or err != error.Z) return 4;
+        \\    const absent = nil catch return 5;
+        \\    if (absent != null) return 6;
+        \\    const present = ptr catch return 7;
+        \\    return @intFromPtr(present.?);
+        \\}
+    , "start", 4096);
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const E = error{X};
+        \\    var a: E!*u8 = error.X;
+        \\    var b: ?*u8 = null;
+        \\    var t = true;
+        \\    _ = .{ &a, &b, &t };
+        \\    if (@TypeOf(a,b) != E!?*u8 or @TypeOf(b,a) != E!?*u8) return 1;
+        \\    const x = if (t) a else b;
+        \\    const y = if (t) b else a;
+        \\    if (x != error.X) return 2;
+        \\    const ptr = y catch return 3;
+        \\    if (ptr != null) return 4;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn start() u8 {
+        \\    var a: error{X}!*u8 = error.X;
+        \\    var b: ?*u16 = null;
+        \\    _ = .{ &a, &b };
+        \\    _ = @TypeOf(a,b);
+        \\    return 0;
+        \\}
+    , "start"));
 }
 
 test "conditional union peers translate status without changing the payload" {
