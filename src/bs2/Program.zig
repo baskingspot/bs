@@ -4202,15 +4202,20 @@ pub const Argument = union(enum) {
 pub fn comptimeRecord(p: *const Program, ref: Inst.Ref) bool {
     const i = ref.toIndex() orelse return false;
     if (p.tag(i) != .decl_val) return generic.comptimeTuple(p.zir, i);
-    const name = p.declName(ref) catch return false;
-    const owner = p.recordDecl(p.decls.get(name) orelse return false) catch return false;
+    return p.comptimeRecordOwner(ref) != null;
+}
+
+pub fn comptimeRecordOwner(p: *const Program, ref: Inst.Ref) ?Inst.Index {
+    const name = p.declName(ref) catch return null;
+    const decl = p.decls.get(name) orelse return null;
+    const owner = if (p.thisAliasDecl(decl) catch return null) Inst.Index.main_struct_inst else p.recordDecl(decl) catch return null;
     var it = p.zir.getStructDecl(owner).iterateFields();
     while (it.next()) |field| {
         if (field.is_comptime or field.type_body.len != 1) continue;
         const ty = p.result(field.type_body) catch continue;
-        if (ty == .type_type or ty == .comptime_int_type) return true;
+        if (ty == .type_type or ty == .comptime_int_type) return owner;
     }
-    return false;
+    return null;
 }
 
 fn isPrototype(p: *const Program, ref: Inst.Ref) bool {

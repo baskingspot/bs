@@ -75,6 +75,38 @@ test "comptime unions preserve the declared type, active field and payload" {
     , "start"));
 }
 
+test "file records with comptime fields fold the selected return initializer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const info =
+        \\const Self = @This();
+        \\min: comptime_int,
+        \\max: comptime_int,
+        \\pub fn from(comptime T: type) Self {
+        \\    return switch (T) {
+        \\        f32 => .{ .min = -4, .max = 10 },
+        \\        f64 => .{ .max = 1 << 53, .min = lower },
+        \\        else => unreachable,
+        \\    };
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Info = @import("info.zig");
+        \\export fn start() u8 {
+        \\    const a = Info.from(f32);
+        \\    const b = Info.from(f64);
+        \\    if (b.max != 9007199254740992) return 0;
+        \\    return a.max + a.min - b.min;
+        \\}
+        },
+        .{ .path = "info.zig", .bytes = info ++ "const lower = -22;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 28);
+    files[1].bytes = info ++ "const lower = -36;";
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "assigning a factory result to a parameter copy reads the old fields" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

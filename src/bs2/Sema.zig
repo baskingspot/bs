@@ -1642,6 +1642,7 @@ optional_literal_result: bool,
 widened_result: bool,
 field_names_result: bool,
 folded_return: ?*?Inst.Ref = null,
+folded_record_owner: ?Inst.Index = null,
 value_block: ?Inst.Index = null,
 value_base: usize,
 catch_label: ?*CatchLabel = null,
@@ -5048,7 +5049,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
     var discarded: usize = 0;
     var store: ?Inst.Bin = null;
     var components: aggregate.Stores = .empty;
-    const aggregate_return = s.return_union != null or s.return_tuple != null or result.recordPayload() != null or result.taggedPayload() != null or result.arrayPayload() != null;
+    const aggregate_return = s.return_union != null or s.return_tuple != null or s.folded_record_owner != null or result.recordPayload() != null or result.taggedPayload() != null or result.arrayPayload() != null;
     var index: usize = 0;
     while (index < body.len) : (index += 1) {
         const inst = body[index];
@@ -5371,17 +5372,28 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 // Contextual literals initialize ret_ptr just like a typed local.
                 const ret = p.data(inst).un_node;
                 s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(ret.src_node.toAbsolute(s.baseline)))).?;
+                if (s.folded_record_owner != null and store == null and !components.values.contains(ret.operand)) {
+                    const expr = p.tree.nodeData(ret.src_node.toAbsolute(s.baseline)).opt_node.unwrap() orelse return unsupported;
+                    try s.collectSelected(&components, body[0..index], expr, depth);
+                }
                 const validation = if (store) |bin| blk: {
                     if (bin.lhs != ret.operand or p.tag(bin.rhs.toIndex() orelse return unsupported) != .struct_init_empty_result) return unsupported;
                     break :blk null;
                 } else (try components.take(ret.operand)).toIndex() orelse return unsupported;
-                if (s.return_union != null or s.return_tuple != null) {
-                    const value = if (s.return_union) |ty| blk: {
+                if (s.return_union != null or s.return_tuple != null or s.folded_record_owner != null) {
+                    const value = if (s.return_tuple) |ty|
+                        try s.typedAggregate(ty, if (validation) |v| v.toRef() else store.?.rhs, &components) orelse return unsupported
+                    else blk: {
                         const v = validation orelse return error.TypeMismatch;
                         if (p.tag(v) != .validate_ptr_struct_init) return unsupported;
-                        var fields: [1]aggregate.InitField = undefined;
-                        break :blk try s.unionInit(ty, try components.record(&p.zir, v, &fields), &components, depth);
-                    } else try s.typedAggregate(s.return_tuple.?, if (validation) |v| v.toRef() else store.?.rhs, &components) orelse return unsupported;
+                        if (s.return_union) |ty| {
+                            var field: [1]aggregate.InitField = undefined;
+                            break :blk try s.unionInit(ty, try components.record(&p.zir, v, &field), &components, depth);
+                        }
+                        const owner = s.folded_record_owner.?;
+                        const fields = try s.arena.alloc(aggregate.InitField, p.zir.getStructDecl(owner).field_names.len);
+                        break :blk try s.typeRecord(p, owner, try components.record(&p.zir, v, fields), depth);
+                    };
                     if (components.values.count() != 0) return unsupported;
                     try s.bindConst(inst.toRef(), value);
                     s.folded_return.?.* = inst.toRef();
@@ -27303,6 +27315,7 @@ fn collectSelected(s: *Sema, stores: *aggregate.Stores, body: []const Inst.Index
     var iter = std.mem.reverseIterator(body);
     while (iter.next()) |i| {
         if (p.tag(i) == .make_ptr_const or p.tag(i) == .save_err_ret_index) continue;
+        if (p.tag(i) == .dbg_stmt or p.tag(i) == .load or p.tag(i) == .restore_err_ret_index_fn_entry) continue;
         if (p.tag(i) != .switch_block and p.tag(i) != .block) break;
         if (p.data(i).pl_node.src_node.toAbsolute(s.baseline) != node) break;
         const arm, const expr = if (p.tag(i) == .switch_block) blk: {
@@ -42111,6 +42124,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
         if (kind == .inline_tuple) child.return_tuple = try p.result(info.ret_ty_body);
         var returned: ?Inst.Ref = null;
         child.folded_return = &returned;
+        if (kind == .comptime_record) child.folded_record_owner = p.comptimeRecordOwner(try p.result(info.ret_ty_body));
         if (!try child.lowerStatements(statements, info.body, .plain_void, 0)) return error.UnsupportedBody;
         const last = (returned orelse return error.UnsupportedBody).toIndex().?;
         var operand = if (p.tag(last) == .ret_load) last.toRef() else p.data(last).un_node.operand;
@@ -42182,7 +42196,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             }
             if (kind != .inline_optional) {
                 const ret = try p.result(info.ret_ty_body);
-                const value = if (try child.tupleType(ret)) |fields| blk: {
+                const value = if (child.folded_record_owner != null and p.tag(last) == .ret_load) try child.infer(operand, 0, null) else if (try child.tupleType(ret)) |fields| blk: {
                     const tuple = try child.coerceTuple(fields, try child.infer(operand, 0, null));
                     if (kind == .inline_tuple) return .{ .inline_tuple = tuple.tuple };
                     // No references to folded IR may escape the call.
@@ -42191,6 +42205,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
                 } else blk: {
                     var literal = try child.readStruct(p, operand.toIndex() orelse return error.TypeMismatch);
                     if (literal.ty.toIndexAllowNone()) |ty| if (p.tag(ty) == .ret_type) {
+                        if (child.folded_record_owner) |owner| break :blk try child.typeRecord(p, owner, literal.fields, 0);
                         literal.ty = ret;
                     };
                     break :blk try child.structLiteral(literal, ret, null, 0);
