@@ -68,8 +68,10 @@ pub const Range = struct { first: i128, last: i128 };
 
 /// Borrows the arena's explicit labels in ZIR order, even on failure.
 pub const Coverage = struct {
-    ranges: []const Range = &.{},
-    duplicate: ?struct { previous: usize, current: usize } = null,
+    ranges: []const Range,
+    duplicate: ?struct { previous: usize, current: usize },
+
+    pub const empty: Coverage = .{ .ranges = &.{}, .duplicate = null };
 
     pub fn contains(c: Coverage, value: i130) bool {
         for (c.ranges) |r| if (r.first <= value and value <= r.last) return true;
@@ -81,12 +83,12 @@ pub const Coverage = struct {
 /// bounded comparison chain in place, without reordering arms. A comptime
 /// integer has no finite width and always needs a fallback.
 fn coversDomain(ranges: []const Range, bits: ?u7) !bool {
-    var coverage: Coverage = .{};
+    var coverage: Coverage = .empty;
     return checkCoverage(ranges, bits, &coverage);
 }
 
 fn checkCoverage(ranges: []const Range, bits: ?u7, coverage: *Coverage) !bool {
-    coverage.* = .{ .ranges = ranges };
+    coverage.* = .{ .ranges = ranges, .duplicate = null };
     var covered: i128 = 0;
     for (ranges, 0..) |item, n| {
         if (item.first > item.last) return error.UnsupportedExpression;
@@ -452,7 +454,7 @@ pub const Transition = union(enum) {
 };
 
 fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, labels: anytype, mode: Mode) !Switch {
-    var coverage: Coverage = .{};
+    var coverage: Coverage = .empty;
     return decodeChecked(arena, zir, i, max_items, labels, mode, &coverage);
 }
 
@@ -1415,7 +1417,7 @@ test "interval coverage agrees with marking each i3 value" {
             duplicate = duplicate or seen[i];
             seen[i] = true;
         }
-        var coverage: Coverage = .{};
+        var coverage: Coverage = .empty;
         if (duplicate) {
             try testing.expectError(error.DuplicateSwitchValue, checkCoverage(&ranges, 3, &coverage));
             try testing.expectEqual(0, coverage.duplicate.?.previous);

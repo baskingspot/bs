@@ -12865,9 +12865,9 @@ fn prefetch(s: *Sema, payload: u32, stmt: Ast.Node.Index, depth: u32) !void {
 fn ignoredDiagnostic(s: *Sema, node: Ast.Node.Index, comptime fmt: []const u8, args: anytype, messages: []const []const u8) anyerror {
     // A comptime frame can disappear before the session clones its diagnostic.
     const scratch = s.evaluation.scratch;
-    const message = scratch.print(fmt, args) catch |err| return err;
+    const message = try scratch.print(fmt, args);
     var d = sourceDiagnostic(s.file, s.file.program.tree.nodeToSpan(node), .{ .lowering = message });
-    const notes = scratch.alloc(Diagnostic.Note, messages.len) catch |err| return err;
+    const notes = try scratch.alloc(Diagnostic.Note, messages.len);
     for (notes, messages) |*note, text| note.* = .{ .file = null, .location = d.location, .span = d.span, .message = text };
     d.notes = notes;
     s.diagnostic = d;
@@ -12880,7 +12880,7 @@ fn ignoredValue(s: *Sema, node: Ast.Node.Index, name: []const u8) anyerror {
 
 fn ignoredResult(s: *Sema, node: Ast.Node.Index, result: Program.Result) anyerror {
     const ty = switch (result) {
-        .scalar => |scalar| scalarTypeValue(scalar) catch |err| return err,
+        .scalar => |scalar| try scalarTypeValue(scalar),
         .wide => |int| Program.TypeValue{ .layout_int = int },
         else => return error.TypeMismatch,
     };
@@ -12902,8 +12902,8 @@ fn ignoredCall(s: *Sema, node: Ast.Node.Index, call: Emitted) anyerror {
     var set: []const u8 = "anyerror";
     if (p.zir.getFnInfo(func).inferred_error_set) {
         if (decl.enclosing != null or decl.instance.len != 0) return error.TypeMismatch;
-        const prefix = decl.file.typePrefix(s.arena) catch |err| return err;
-        set = s.arena.print("@typeInfo(@typeInfo(@TypeOf({s}.{s})).@\"fn\".return_type.?).error_union.error_set", .{ prefix, p.zir.nullTerminatedString(decl.decl.name) }) catch |err| return err;
+        const prefix = try decl.file.typePrefix(s.arena);
+        set = try s.arena.print("@typeInfo(@typeInfo(@TypeOf({s}.{s})).@\"fn\".return_type.?).error_union.error_set", .{ prefix, p.zir.nullTerminatedString(decl.decl.name) });
     }
     const scalar: Program.Scalar = if (call.ty == .error_void) .void_value else call.ty.error_scalar.payload;
     const ty = scalarTypeValue(scalar) catch return error.TypeMismatch;
@@ -42132,7 +42132,7 @@ fn siblingReceiver(s: *Sema, name: []const u8, index: Inst.Index) !?RecordValue 
     if (e.source != null or e.factory != null) return null;
     const decl = s.file.program.zir.getDeclaration(index);
     if (decl.type_body != null) return null;
-    var root = Files.Decl.init(s.file, decl, try e.memberSymbol(s.symbols, name));
+    var root: Files.Decl = .init(s.file, decl, try e.memberSymbol(s.symbols, name));
     root.enclosing = e;
     const value = try s.callInitializer(root) orelse return null;
     return value.record;
@@ -68105,7 +68105,7 @@ fn decodeLabels(labels: anytype, depth: u32, mode: switch_cases.Mode) !switch_ca
     const s = labels.sema;
     const i = labels.owner;
     const p = &s.file.program;
-    var coverage: switch_cases.Coverage = .{};
+    var coverage: switch_cases.Coverage = .empty;
     return switch_cases.decodeChecked(s.arena, p.zir, i, labelLimit(&p.zir, i, depth), labels, mode, &coverage) catch |err| {
         const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
         switch (err) {
