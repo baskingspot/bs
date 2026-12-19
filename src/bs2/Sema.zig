@@ -3456,11 +3456,19 @@ fn importedDecl(s: *Sema, target: names.Path, reached: *std.ArrayList(Files.Name
     };
 }
 
+fn qualifiedData(s: *Sema, target: names.Path, order: u32, bound: Files.ScalarDecl, reached: std.ArrayList(Files.Namespace)) !?Binding {
+    if (bound.index == null) {
+        if (bound.owner == null or bound.field != null or bound.receiver != null) return null;
+        if (try bound.file.program.constantString(bound.decl) == null) return null;
+    }
+    return s.dataBinding(target, .lexical, order, try s.dataDecl(bound), reached, bound.owner);
+}
+
 fn bindData(s: *Sema, target: names.Path, order: u32) !?Binding {
     if (target.fields.len != 0) {
         var reached: std.ArrayList(Files.Namespace) = .empty;
         const found = try s.importedDecl(target, &reached) orelse return null;
-        return s.dataBinding(target, .lexical, order, found.file.declaration(found.index orelse return null), reached, null);
+        return s.qualifiedData(target, order, found, reached);
     }
     const name = target.start.decl;
     const bound = switch (try s.caller.lookup(name)) {
@@ -9336,9 +9344,9 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         s.next_order += 1;
         return s.enumValue(i, try s.fileEnum(value.def.file, value.def.extended().?, value.def.enum_name), .{ .enum_literal = value.read.member });
     }
-    if (target.fields.len != 0) if (bound.index) |index| {
-        if (try s.dataBinding(target, .lexical, s.next_order, bound.file.declaration(index), walk.reached, null)) |binding| return s.dataLocal(binding);
-    };
+    if (target.fields.len != 0) {
+        if (try s.qualifiedData(target, s.next_order, bound, walk.reached)) |binding| return s.dataLocal(binding);
+    }
     if (try s.recordConstant(bound, &walk)) |local| {
         if (bound.field) |name| return s.recordMember(local.record, name, base, i.toRef());
         return local;
@@ -18395,8 +18403,8 @@ fn dataAddress(s: *Sema, binding: Binding) !ir.Ref {
     return ptr;
 }
 
-fn globalData(s: *Sema, target: names.Path, order: u32, bound: Files.ScalarDecl, reached: std.ArrayList(Files.Namespace)) !Binding {
-    const decl = if (bound.index) |index| bound.file.declaration(index) else member: {
+fn dataDecl(s: *Sema, bound: Files.ScalarDecl) !Files.Decl {
+    return if (bound.index) |index| bound.file.declaration(index) else member: {
         const owner = bound.owner orelse return error.UnsupportedDeclaration;
         if (s.caller.enclosing) |e| if (bound.file == s.file and owner == e.owner) {
             if (e.factory) |factory| if (factory.origin != .local) return error.UnsupportedDeclaration;
@@ -18419,6 +18427,10 @@ fn globalData(s: *Sema, target: names.Path, order: u32, bound: Files.ScalarDecl,
         const symbol = try s.symbols.print(":global:{d}:{s}:{d}:{s}", .{ file.path.len, file.path, @backingInt(owner), file.program.zir.nullTerminatedString(bound.decl.name) });
         break :member Files.Decl.init(file, bound.decl, symbol);
     };
+}
+
+fn globalData(s: *Sema, target: names.Path, order: u32, bound: Files.ScalarDecl, reached: std.ArrayList(Files.Namespace)) !Binding {
+    const decl = try s.dataDecl(bound);
     // An ordinary typed constant needs storage only when its address is taken.
     if (!bound.file.program.hasStorage(bound.decl)) {
         const global = try bound.file.program.global(bound.decl, bound.owner, null);

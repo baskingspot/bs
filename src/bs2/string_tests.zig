@@ -7,6 +7,29 @@ const paths = @import("import_path");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "imported namespace string members rebind bytes and sentinel lengths across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const Names = api.Names;
+        \\fn read(version: [:0]const u8, symbol: []const u8) usize {
+        \\    if (version[version.len] != 0) return 0;
+        \\    return version.len * 10 + version[version.len - 1] + symbol[0];
+        \\}
+        \\export fn start() usize { return read(Names.version, Names.symbol); }
+    };
+    inline for (.{ "a1", "a2", "abc3" }, .{ 134, 135, 156 }, 0..) |version, expected, rev| {
+        const api: Session.Source = .{ .path = "api.zig", .bytes = "pub const Names = struct { pub const version = \"" ++ version ++ "\"; pub const symbol = \"A\"; };" };
+        try tests.checkFiles(&s, &.{ root, api }, "start", expected);
+        if (rev != 0) try testing.expectEqual(if (rev == 1) 2 else 1, s.committed.?.reused);
+    }
+    const slice: Session.Source = .{ .path = "api.zig", .bytes =
+        \\pub const Names = struct { pub const version: []const u8 = "abc3"; pub const symbol = "A"; };
+    };
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&.{ root, slice }, "start"));
+}
+
 test "static names and embedded bytes decay to sentinel pointers across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
