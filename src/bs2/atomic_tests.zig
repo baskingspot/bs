@@ -635,10 +635,19 @@ test "atomic enum exchanges share storage with ordinary accesses and preserve th
         \\}
         \\export fn start() u8 { return run() + (comptime run()); }
     , "start", 42);
+    try tests.checkSource(&s,
+        \\const E = enum(u16) { a = 500, b = 77, _ };
+        \\export fn start() u8 {
+        \\    var x: E = .a;
+        \\    const old = @atomicRmw(E, &x, .Xchg, undefined, .monotonic);
+        \\    return if (old == .a) 42 else 0;
+        \\}
+    , "start", 42);
     const prefix = "const E = enum(u16) { a, b }; const F = enum(u16) { a, b }; export fn start() u8 { ";
     inline for (.{
         "var x = E.a; _ = @atomicLoad(F, &x, .monotonic);",
         "var x = E.a; @atomicStore(F, &x, .b, .release);",
+        "var x = E.a; _ = @atomicRmw(F, &x, .Xchg, undefined, .monotonic);",
         "var x = E.a; _ = @atomicRmw(E, &x, .Add, .b, .seq_cst);",
         "var x = E.a; _ = @cmpxchgStrong(E, &x, .a, @as(F, .b), .seq_cst, .seq_cst);",
         "var x align(1) = E.a; @atomicStore(E, &x, .b, .release);",

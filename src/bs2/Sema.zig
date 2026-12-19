@@ -36885,7 +36885,14 @@ fn lowerAtomic(s: *Sema, comptime Args: type, inst: Inst.Index, depth: u32) !Loc
         const load = try s.add(.{ .width = width, .kind = .{ .atomic_load = ptr.ptr } });
         return cell.result(try s.restorePadding(ptr.ty, load, .low));
     }
-    const value = try cell.operand(s, args.operand, depth);
+    // Exchange returns the old tag. An undefined replacement poisons the
+    // storage without first constructing a valid member of the enum.
+    const value = if (Args == Inst.AtomicRmw and op == .Xchg and cell.enumeration != null and
+        coercion != null and coercion.?.operand == .undef and s.evaluation.depth == 0)
+    blk: {
+        if (!ptr.writable or try s.enumTarget(elem) != cell.enumeration.?) return error.TypeMismatch;
+        break :blk try s.add(undefinedWord(.{ .integer = ptr.ty }));
+    } else try cell.operand(s, args.operand, depth);
     if (Args == Inst.AtomicStore) {
         if (ptr.ty.bits() == 0) return .void_value;
         return s.atomicStore(ptr.ptr, width, value, order);
