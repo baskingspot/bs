@@ -421,6 +421,9 @@ const Report = struct {
             .outcomes = if (r.mode == .execute) &r.outcomes else null,
             .jsonl = r.jsonl,
         };
+        // JSONL has no file totals, and a batch image can never run in isolation.
+        if (r.jsonl != null and n > 1 and !zir.hasCompileErrors())
+            return r.individual.retry(arena, root, n);
         switch (try root.link(count, .{ .filters = &.{} })) {
             .linked => {
                 r.compiled += 1;
