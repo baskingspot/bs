@@ -1426,6 +1426,7 @@ const Local = union(enum) {
     comptime_slice: struct { value: *Sequence, runtime_depth: u32 },
     comptime_strings: struct { value: *std.ArrayList([]const u8), runtime_depth: u32 },
     comptime_integer: struct { value: *Number, runtime_depth: u32 },
+    comptime_pair: *Wide,
     comptime_float_cell: struct { value: *f128, runtime_depth: u32 },
     comptime_vector: struct { ty: Program.Vector, lanes: []Number, runtime_depth: u32 },
     comptime_optional: struct { value: *?Number, runtime_depth: u32 },
@@ -1492,7 +1493,7 @@ const Local = union(enum) {
     }
 
     fn comptimeValueCell(local: Local) bool {
-        return local == .comptime_integer or local == .comptime_float_cell or local == .comptime_optional or local == .comptime_vector;
+        return local == .comptime_integer or local == .comptime_pair or local == .comptime_float_cell or local == .comptime_optional or local == .comptime_vector;
     }
 
     fn peerSequence(local: Local) ?Sequence {
@@ -18741,6 +18742,9 @@ fn storeWideEnum(s: *Sema, ptr: ir.Ref, ty: *const Enum, rhs: Inst.Ref) !void {
 }
 
 fn bindWide(s: *Sema, ref: Inst.Ref, ty: Int, rhs: Inst.Ref) !void {
+    if (s.foldingLocals() and rhs != .undef and !s.file.program.addresses.contains(ref)) {
+        return s.bindFoldedPair(ref, try s.wideValue(rhs, 0, ty));
+    }
     const ptr = try s.stackSpace(.{ .size = 16, .alignment = 8 });
     if (rhs == .undef) {
         try s.poison(ptr, try s.coerce(.{ .literal = 16 }, usize_type));
@@ -18749,6 +18753,13 @@ fn bindWide(s: *Sema, ref: Inst.Ref, ty: Int, rhs: Inst.Ref) !void {
         try s.storePair(ptr, 0, value.lo, value.hi);
     }
     try s.locals.put(s.arena, ref, .{ .integer_slot = .{ .ptr = ptr, .ty = ty } });
+}
+
+fn bindFoldedPair(s: *Sema, ref: Inst.Ref, value: Wide) !void {
+    // Unrolled iterations restore the bindings but share writes to outer cells.
+    const cell = try s.arena.create(Wide);
+    cell.* = value;
+    try s.locals.put(s.arena, ref, .{ .comptime_pair = cell });
 }
 
 fn loadWide(s: *Sema, ptr: ir.Ref, ty: Int) !Local {
@@ -19114,6 +19125,7 @@ fn reverseWords(s: *Sema, input: @FieldType(Local, "packed_words"), op: ir.Unary
 }
 
 fn wideCount(s: *Sema, tag: Inst.Tag, x: Wide) !Operand {
+    if (s.foldingLocals() and s.knownWide(x) != null) return s.multiwordCount(tag, x.ty, .{ .wide = x });
     const upper = try Int.init(.unsigned, x.ty.bits() - 64);
     const hi = try s.intCast(.typed(usize_type, x.hi), upper, false);
     const high = try s.countBits(tag, hi, @intCast(upper.bits()));
@@ -19292,6 +19304,12 @@ fn saturationLimits(s: *Sema, ty: Int, left: ir.Ref, subtract: bool) !struct { i
 }
 
 fn wideArithmetic(s: *Sema, tag: Inst.Tag, a: Wide, b: Wide, flag: ?*ir.Ref) !Wide {
+    if (s.foldingLocals() and flag == null and (tag == .subwrap or tag == .addwrap)) {
+        if (s.knownWide(a)) |x| if (s.knownWide(b)) |y| {
+            const n: Number = .{ .small = if (tag == .subwrap) x - y else x + y };
+            return s.wideOperand(numberLocal(try n.truncated(s.arena, a.ty)), a.ty);
+        };
+    }
     const op: ir.Op = switch (tag) {
         .add, .addwrap, .add_sat => .add_wrap,
         .sub, .subwrap, .sub_sat => .sub_wrap,
@@ -25293,6 +25311,10 @@ fn inferredValue(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, initial: Local, captur
         return null;
     }
     if (value == .wide or value == .wide_enum) {
+        if (value == .wide and s.foldingLocals() and !s.file.program.addresses.contains(dest)) {
+            try s.bindFoldedPair(dest, value.wide);
+            return null;
+        }
         const ptr = try s.stackSpace(.{ .size = 16, .alignment = 8 });
         const bits = if (value == .wide) value.wide else value.wide_enum.bits;
         try s.storePair(ptr, 0, bits.lo, bits.hi);
@@ -37860,6 +37882,12 @@ fn loadVariable(s: *Sema, ptr: Inst.Ref) !Local {
     const binding = s.locals.get(ptr) orelse if (s.outer) |outer| outer.locals.get(ptr) else null;
     if (binding) |local| {
         if (local == .comptime_integer) return numberLocal(local.comptime_integer.value.*);
+        if (local == .comptime_pair) {
+            const pair = local.comptime_pair.*;
+            if (s.locals.contains(ptr)) return .{ .wide = pair };
+            const n = s.outer.?.knownWide(pair) orelse return error.RuntimeArgument;
+            return .{ .wide = try s.wideOperand(.{ .integer = .{ .literal = n } }, pair.ty) };
+        }
         if (local == .comptime_float_cell) return .{ .float_literal = local.comptime_float_cell.value.* };
         if (local == .comptime_vector) {
             const v = local.comptime_vector;
@@ -37922,8 +37950,14 @@ fn loadVariable(s: *Sema, ptr: Inst.Ref) !Local {
     return .typed(current.ty, try s.runtimeValue(ref));
 }
 
+// Folded calls unroll their loops during lowering, before the interpreter
+// can recover a constant hidden behind a runtime copy or stack load.
+fn foldingLocals(s: *const Sema) bool {
+    return s.runtime_depth == 0 and s.folded_return != null and s.evaluation.depth != 0;
+}
+
 fn runtimeValue(s: *Sema, ref: ir.Ref) !ir.Ref {
-    if (s.borrows_comptime_record and s.runtime_depth == 0) return ref;
+    if (s.foldingLocals() or (s.borrows_comptime_record and s.runtime_depth == 0)) return ref;
     const value = s.values.items[ref];
     return if (value.kind == .constant) s.add(.{ .width = value.width, .kind = .{ .copy = ref } }) else ref;
 }
@@ -43419,6 +43453,11 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
             .comptime_integer => |cell| {
                 if (conditional != null or cell.runtime_depth != s.runtime_depth) return error.UnsupportedBody;
                 cell.value.* = try s.comptimeInteger(try s.infer(store.rhs, 0, null));
+                return;
+            },
+            .comptime_pair => |cell| {
+                if (conditional != null or !s.foldingLocals()) return error.RuntimeArgument;
+                cell.* = try s.wideValue(store.rhs, 0, cell.ty);
                 return;
             },
             .comptime_float_cell => |cell| {
@@ -50957,6 +50996,7 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         }
         const a = try s.wideOperand(left, ty);
         const b = try s.wideOperand(right, ty);
+        if (s.foldingLocals()) if (s.knownWide(a)) |x| if (s.knownWide(b)) |y| return .{ .known = std.math.compare(x, op, y) };
         const zero = try s.add(try s.constant(0, usize_type));
         if (op == .eq or op == .neq) return s.compare(op, try s.wideDifference(a, b), zero, usize_type);
         return s.compare(if (op == .lte or op == .gte) .eq else .neq, try s.wideLess(op, a, b), zero, usize_type);
@@ -52432,7 +52472,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
                     extended = extendedPeer(extended, slot.ty);
                     continue;
                 },
-                .integer_slot => |slot| {
+                inline .integer_slot, .comptime_pair => |slot| {
                     try peers.add(.{ .integer = slot.ty }, false);
                     continue;
                 },
@@ -53453,10 +53493,13 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
                     }
                 };
                 if (s.extendedSlot(ptr)) |slot| return .{ .type_value = .{ .ref = slot.ty } };
-                if (s.integerSlot(ptr)) |slot| return .{ .type_value = if (p.tag(i) == .typeof_log2_int_type)
-                    .{ .small = slot.ty.shiftCount() }
-                else
-                    .{ .layout_int = slot.ty } };
+                if (s.locals.get(s.pointerBase(ptr))) |local| switch (local) {
+                    inline .integer_slot, .comptime_pair => |slot| return .{ .type_value = if (p.tag(i) == .typeof_log2_int_type)
+                        .{ .small = slot.ty.shiftCount() }
+                    else
+                        .{ .layout_int = slot.ty } },
+                    else => {},
+                };
                 if (s.locals.get(ptr)) |local| switch (local) {
                     .comptime_integer => return .{ .type_value = .{ .ref = .comptime_int_type } },
                     .comptime_float_cell => return .{ .type_value = .{ .ref = .comptime_float_type } },
@@ -66336,6 +66379,9 @@ fn checkedShiftWords(s: *Sema, ty: Int, src: ir.Ref, count: Operand, left: bool,
 }
 
 fn shiftPair(s: *Sema, tag: Inst.Tag, lhs: Wide, count: ir.Ref) !Wide {
+    if (s.foldingLocals()) if (s.knownWide(lhs)) |x| if (s.knownInt(.typed(lhs.ty.shiftCount(), count))) |n| {
+        return s.wideOperand(numberLocal(try s.foldShift(tag, .{ .small = x }, lhs.ty, n)), lhs.ty);
+    };
     const left = tag == .shl or tag == .shl_exact;
     const result = if (left) try s.wideShiftLeft(lhs, count) else try s.wideShiftRight(lhs, count);
     if (tag == .shl_exact or tag == .shr_exact) {

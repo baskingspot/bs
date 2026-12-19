@@ -11,6 +11,41 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a comptime result loop reads each new typed local value" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn digits() comptime_int {
+        \\    var n: u8 = 19;
+        \\    var count: u8 = 0;
+        \\    while (n != 0) : (n >>= 1) count += 1;
+        \\    return count;
+        \\}
+        \\export fn start() u8 { return digits(); }
+    , "start", 5);
+}
+
+test "folded loops carry wrapped pairs and count bits across the word boundary" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn distance() comptime_int {
+        \\    var high: u80 = 0;
+        \\    high -%= 1;
+        \\    var bits = high +% 0x5_0000_0000_0000_0401;
+        \\    var total: u8 = 0;
+        \\    while (bits != 0) {
+        \\        const zeros = @ctz(bits);
+        \\        total += zeros;
+        \\        bits >>= @intCast(zeros);
+        \\        bits -%= 1;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 { return distance(); }
+    , "start", 66);
+}
+
 test "a sibling table checks every comptime index against the parameter width" {
     var s = Session.init(gpa);
     defer s.deinit();
