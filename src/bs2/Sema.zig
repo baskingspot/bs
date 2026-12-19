@@ -42013,8 +42013,15 @@ fn importedData(s: *Sema, ref: Inst.Ref, use: enum { value, store }) !?Local {
         try s.dataBinding(target, .lexical, s.next_order, found.file.declaration(index), reached, null) orelse return null
     else if (found.decl.kind == .@"var")
         try s.globalData(target, s.next_order, found, reached)
-    else
+    else {
+        // Resolve a namespace constant in its declaring scope before
+        // projecting the next field, as for a local bound to the record.
+        if (use == .value and found.decl.type_body != null and s.file.program.tag(ref.toIndex().?) == .field_ptr) {
+            var walk: ScalarWalk = .{ .reached = reached };
+            return s.recordConstant(found, &walk);
+        }
         return null;
+    };
     if (use == .store and binding.dependency.kind != .global) return null;
     target.fields = try s.arena.dupe([]const u8, target.fields);
     binding.dependency.target = target;

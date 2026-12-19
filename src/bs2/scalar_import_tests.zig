@@ -69,6 +69,28 @@ test "a static optional method receiver follows the selected declaration across 
     try tests.checkFiles(&s, &files, "start", 23);
 }
 
+test "a namespace record supplies both a callback table and its argument across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const api =
+        \\const Table = struct { read: *const fn (u8) u8 };
+        \\const Device = struct { table: *const Table, code: u8 };
+        \\fn read(code: u8) u8 { return code + 3; }
+        \\fn make(code: u8) Device { return .{ .table = &.{ .read = read }, .code = code }; }
+        \\pub const Options = struct { pub const device: Device = make(
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\export fn start() u8 { return api.Options.device.table.read(api.Options.device.code); }
+        },
+        .{ .path = "api.zig", .bytes = api ++ "39); };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = api ++ "14); };";
+    try tests.checkFiles(&s, &files, "start", 17);
+}
+
 test "a static optional method mutates only the selected global" {
     const root = "const lib = @import(\"lib.zig\"); export fn start() u8 { lib.selected.?.bump(); return lib.read(); }";
     const lib =
