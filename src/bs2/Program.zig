@@ -7812,8 +7812,12 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         if (ty.payload == .noreturn_type) break :blk .{ .error_never = set };
         if (ty.payload.toIndex()) |i| if (p.tag(i) == .vector_type) break :blk try Result.errorVector(try p.literalVector(i), set);
         if (p.typeValue(ty.payload).wordPair()) |int| break :blk .{ .error_wide = .{ .payload = int, .errors = set } };
-        if (ty.payload.toIndex()) |i| if (p.tag(i) == .extended and p.data(i).extended.opcode == .tuple_decl) {
-            break :blk .{ .error_record = .{ .payload = try p.tupleLayout(i, null, decl.src_node), .errors = set } };
+        if (ty.payload.toIndex()) |i| if (p.tag(i) == .extended) switch (p.data(i).extended.opcode) {
+            .tuple_decl => break :blk .{ .error_record = .{ .payload = try p.tupleLayout(i, null, decl.src_node), .errors = set } },
+            .struct_decl => if (@TypeOf(resolver) != @TypeOf(null)) {
+                break :blk .{ .error_record = .{ .payload = try resolver.signatureRecord(decl, i, &.{}), .errors = set } };
+            },
+            else => {},
         };
         if (ty.payload.toIndex()) |i| if (p.tag(i) == .extended and p.data(i).extended.opcode == .struct_decl) {
             const record = try p.namedRecord("", i) orelse return error.UnsupportedSignature;

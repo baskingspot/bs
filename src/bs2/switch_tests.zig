@@ -2384,6 +2384,42 @@ test "returned switches coerce the selected string to the slice result" {
     , "start", 42);
 }
 
+test "local union methods divide nested i96 captures after an error union call" {
+    const source =
+        \\fn check() u8 {
+        \\    const Op = union(enum) {
+        \\        empty, direct: B, offset: C,
+        \\        const B = struct { inner: struct { x: i96 }, flag: bool };
+        \\        const C = struct { inner: struct { x: i96 }, flag: bool };
+        \\        fn read(op: @This()) i64 {
+        \\            switch (op) {
+        \\                .empty => { return -9223372036854775808; },
+        \\                .direct => |b| {
+        \\                    const x = b.inner.x;
+        \\                    return @intCast(@divTrunc(x, 100));
+        \\                },
+        \\                .offset => |c| {
+        \\                    const a = get() catch unreachable;
+        \\                    const b = a.x + c.inner.x;
+        \\                    return @intCast(@divTrunc(b, 100));
+        \\                },
+        \\            }
+        \\        }
+        \\        fn get() anyerror!struct { x: i96 } { return .{ .x = 999999999 }; }
+        \\    };
+        \\    if (Op.read(.{ .empty = {} }) != -9223372036854775808) return 1;
+        \\    if (Op.read(.{ .direct = .{ .inner = .{ .x = -922337203685477580799 }, .flag = false } }) != -9223372036854775807) return 2;
+        \\    if (Op.read(.{ .offset = .{ .inner = .{ .x = 123456789101112131415 }, .flag = true } }) != 1234567891021121314) return 3;
+        \\    return 42;
+        \\}
+    ;
+    inline for (.{ "", "comptime " }) |mode| {
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try tests.checkSource(&s, source ++ "export fn start() u8 { return " ++ mode ++ "check(); }", "start", 42);
+    }
+}
+
 test "runtime switch joins both words of captured signed integers" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
