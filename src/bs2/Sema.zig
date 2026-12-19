@@ -4162,16 +4162,32 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
     const function = s.files.bindScoped(.call, s.arena, s.file, walk.container, target, reached, origin) catch |err| switch (err) {
         error.UnsupportedExpression, error.ExpectedNamespace => {
             if (target.fields.len == 0 or s.replaying) return err;
-            // A bare function field is a comptime value, not a method with
-            // an implicit receiver. Follow the record's selected initializer.
             var field_origin: Files.Origin = .empty;
             const bound = s.files.bindScoped(.projection, s.arena, s.file, walk.container, target, &walk.reached, &field_origin) catch |failure| switch (failure) {
                 error.OutOfMemory, error.MissingFile => return failure,
                 else => return err,
             };
-            if (bound.field == null) return err;
-            const annotation = try bound.file.program.scalarBody(bound.decl.type_body orelse return err);
+            const name = bound.field orelse return err;
+            const owner = &bound.file.program;
+            const annotation = try owner.scalarBody(bound.decl.type_body orelse return err);
             if (annotation.toIndex() == null) return err;
+            // A method belongs to the annotated type. Only a bare function
+            // field takes its callee from the selected initializer.
+            if (receiver) |out| method: {
+                if (bound.owner != null) break :method;
+                const def = try s.packedDefinition(bound.file, annotation, &walk);
+                const container = def.extended() orelse break :method;
+                const z = &def.file.program.zir;
+                if (def.file.program.data(container).extended.opcode != .struct_decl) break :method;
+                if (try names.findMember(z, .file, z.typeDecls(container), name) == null) break :method;
+                var base = bound;
+                base.index = owner.decls.getIndex(owner.zir.nullTerminatedString(bound.decl.name)) orelse return err;
+                base.field = null;
+                const value = try s.recordConstant(base, &walk) orelse return err;
+                if (value != .record) return error.TypeMismatch;
+                out.* = value.record;
+                return s.resolve(.decl(name), try s.recordMethodScope(value.record.ty), reached, origin, null);
+            }
             const field = try s.bindingProjection(bound, &walk, 0, false);
             if (field != .function) return error.ExpectedFunction;
             try s.visit(walk.reached.items);

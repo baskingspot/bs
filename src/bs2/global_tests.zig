@@ -2690,6 +2690,28 @@ test "comptime compares global identities without demanding runtime storage" {
     try testing.expectEqual(0, s.committed.?.data.count());
 }
 
+test "a method on a typed file constant receives the selected initializer across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const lib =
+        \\const T = struct {
+        \\    n: u8,
+        \\    pub fn add(self: @This(), b: u8) u8 { return self.n + b; }
+        \\};
+        \\pub const value: T = if (choose) .{ .n = 9 } else .{ .n = 1 };
+        \\const choose =
+    ;
+    inline for (.{ "true", "false" }, .{ 12, 4 }) |choice, expected| {
+        try tests.checkFiles(&s, &.{
+            .{ .path = "root.zig", .bytes =
+            \\const lib = @import("lib.zig");
+            \\export fn start() u8 { return lib.value.add(3); }
+            },
+            .{ .path = "lib.zig", .bytes = lib ++ choice ++ ";" },
+        }, "start", expected);
+    }
+}
+
 test "selected global method freezes the declaring cell across selector and method edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
