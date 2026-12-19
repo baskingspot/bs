@@ -2578,7 +2578,7 @@ test "widening an indexed pointer needs both alignment and remaining storage" {
 test "a packed slice after an extern header preserves the element identity and bounds" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    const pool =
+    const types =
         \\const Pool = extern struct {
         \\    next: ?*Pool,
         \\    fn entries(p: *Pool, n: usize) []Entry {
@@ -2593,8 +2593,8 @@ test "a packed slice after an extern header preserves the element identity and b
         \\    };
         \\};
         \\const Other = packed struct(usize) { flags: u2, high: u62 };
-        \\fn get(p: *Pool, i: usize) error{Bad}!*
     ;
+    const pool = types ++ "fn get(p: *Pool, i: usize) error{Bad}!*";
     const body =
         \\ { return &p.entries(3)[i]; }
         \\export fn start() usize {
@@ -2609,6 +2609,19 @@ test "a packed slice after an extern header preserves the element identity and b
     try tests.checkSource(&s, head ++ "3" ++ tail, "start", error.OutOfBounds);
     try testing.expectError(error.ComptimeError, s.begin(head ++ "2" ++ end ++ "16;", "start"));
     try testing.expectError(error.TypeMismatch, s.begin(pool ++ "Other" ++ body ++ "2" ++ tail, "start"));
+    // Reach Entry by the unqualified result type of entries, without a
+    // Pool.Entry lookup first. The same comptime check must still run.
+    const bare = types ++
+        \\export fn start() u8 {
+        \\    var data = [_]usize{ 0, 168 };
+        \\    const p: *Pool = @ptrFromInt(@intFromPtr(&data));
+        \\    for (p.entries(1)) |*entry| return @intCast(entry.high);
+        \\    return 0;
+        \\}
+        \\const required =
+    ;
+    try tests.checkSource(&s, bare ++ "8;", "start", 42);
+    try testing.expectError(error.ComptimeError, s.begin(bare ++ "16;", "start"));
 }
 
 test "record array field addresses check bounds and use the padded stride" {

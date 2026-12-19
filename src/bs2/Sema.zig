@@ -14465,9 +14465,13 @@ const NamedParams = struct {
         const p = &params.file.program;
         if (p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
         const path = e.prefix[params.file.path.len + 1 ..];
-        const parts = std.mem.cutScalarLast(u8, path, ':') orelse std.mem.cutScalarLast(u8, path, '.') orelse return null;
-        if (!std.mem.eql(u8, parts[1], try p.declName(ref)) or namespace.structIndex(&p.zir, e.owner.toRef()) == null) return null;
-        const parent = e.parent orelse (try PointerLayout.lexicalScope(p, e.owner, .decl(parts[1])) orelse return null).owner;
+        // A sibling lookup can reach the child by its bare name. Confirm
+        // its parent lexically even when the lookup had no qualifier.
+        const parts = std.mem.cutScalarLast(u8, path, ':') orelse std.mem.cutScalarLast(u8, path, '.');
+        const name = if (parts) |pair| pair[1] else path;
+        if (!std.mem.eql(u8, name, try p.declName(ref)) or namespace.structIndex(&p.zir, e.owner.toRef()) == null) return null;
+        if (parts == null and p.decls.contains(name)) return null;
+        const parent = e.parent orelse (try PointerLayout.lexicalScope(p, e.owner, .decl(name)) orelse return null).owner;
         return .{ .file = params.sema.files.by_path.getIndex(params.file.path).?, .container = e.owner, .parent = parent, .name = path };
     }
 
