@@ -8087,7 +8087,9 @@ pub fn constructorRecord(s: *Sema, caller: Files.Decl, arg: Inst.Ref, expected: 
             else => {},
         };
         try s.visit(walk.reached.items);
-        return .{ .decl = if (bound.index) |index| file.declaration(index) else .init(file, bound.decl, caller.symbol), .value = value };
+        var decl = if (bound.index) |index| file.declaration(index) else Files.Decl.init(file, bound.decl, caller.symbol);
+        if (bound.owner) |owner| decl.enclosing = .{ .owner = owner, .prefix = caller.symbol, .source = null, .factory = null };
+        return .{ .decl = decl, .value = value };
     }
     return error.ExpressionTooDeep;
 }
@@ -27017,13 +27019,31 @@ fn staticRecordAddress(s: *Sema, child: *const Program.Record, writable: bool, o
     return s.dataAddress(try s.recordTable(p, child, literal, null));
 }
 
+pub fn globalTargetRecord(s: *Sema, file: *const Files.File, scope: ?names.Container, path: names.Path) !*const Program.Record {
+    var reached: std.ArrayList(Files.Namespace) = .empty;
+    var origin: Files.Origin = .empty;
+    const ty = try s.files.memberType(s.arena, file, scope, path, &reached, &origin);
+    const i = ty.ref.toIndex() orelse return error.TypeMismatch;
+    const p = &ty.file.program;
+    if (p.tag(i) != .extended or p.data(i).extended.opcode != .struct_decl) return error.TypeMismatch;
+    const ns = ty.container(s.files, i);
+    const record = try p.recordType(i) orelse blk: {
+        const layout = try PointerLayout.resolve(s, ns, 0);
+        try reached.appendSlice(s.arena, layout.reached);
+        break :blk try layout.materialize(s, ns, .global);
+    };
+    try s.visit(reached.items);
+    return record;
+}
+
 pub fn globalTable(s: *Sema, table: constant_data.GlobalTable) !constant_data.Table {
     const p = &s.file.program;
     s.baseline = s.caller.decl.src_node;
     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(s.baseline))).?;
     const fields = try s.arena.alloc(aggregate.InitField, table.record.fields.len);
     const literal = try aggregate.structInitOrRef(&p.zir, table.literal, fields);
-    if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .elem_type) return error.TypeMismatch;
+    const expected: Inst.Tag = if (table.named) .declaration else .elem_type;
+    if (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != expected) return error.TypeMismatch;
     return (try s.recordTable(p, table.record, literal, null)).dependency.kind.literal_aggregate;
 }
 

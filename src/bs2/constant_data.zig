@@ -14,6 +14,7 @@ const names = @import("names");
 const Layout = @import("types").Layout;
 
 const Files = @import("Files.zig");
+const pointer = @import("pointer.zig");
 const Program = @import("Program.zig");
 const Sema = @import("Sema.zig");
 
@@ -71,12 +72,14 @@ pub const GlobalTable = struct {
     symbol: ?[]const u8, // An overridden default is checked but never emitted.
     record: *const Program.Record,
     literal: Inst.Index,
+    named: bool,
 };
 
 const Address = struct {
     field: Program.Record.Field,
     name: []const u8,
-    literal: ?struct { index: Inst.Index, table: *const Program.Record, source: Files.Decl } = null,
+    cell: ?*const Cell = null,
+    literal: ?struct { index: Inst.Index, table: *const Program.Record, source: Files.Decl, named: bool = false } = null,
 };
 
 pub const Cell = struct {
@@ -173,15 +176,15 @@ pub fn globals(arena: Allocator, scratch: Allocator, files: *Files, atoms: *std.
                 continue;
             }
             if (address.literal) |literal| {
-                if (initializer.global.owner != null) return error.UnsupportedSignature;
+                if (!literal.named and initializer.global.owner != null) return error.UnsupportedSignature;
                 const source = literal.source;
                 // Copies of the same constant point at the same literal.
-                const target = try arena.print(":table:{d}:{s}", .{ @backingInt(literal.index), source.file.path });
-                try tables.append(scratch, .{ .owner = source, .symbol = target, .record = literal.table, .literal = literal.index });
+                const target = if (literal.named) source.symbol else try arena.print(":table:{d}:{s}", .{ @backingInt(literal.index), source.file.path });
+                try tables.append(scratch, .{ .owner = source, .symbol = target, .record = literal.table, .literal = literal.index, .named = literal.named });
                 ptr.* = .{ .offset = address.field.offset, .target = target, .target_offset = 0, .encoding = .abs64 };
                 continue;
             }
-            const target = try initializer.resolve(arena, address);
+            const target = if (address.cell) |cell| cell.* else try initializer.resolve(arena, address);
             ptr.* = .{ .offset = address.field.offset, .target = target.decl.symbol, .target_offset = 0, .encoding = .abs64 };
             try pending.append(scratch, target);
         }
@@ -432,7 +435,10 @@ const GlobalWriter = struct {
 
     fn checkType(w: GlobalWriter, scratch: Allocator, file: *const Files.File, scope: ?names.Container, ref: Ref, child: *const Program.Record) !void {
         const zir = &file.program.zir;
-        if (names.isThis(zir, ref) and scope != null) return;
+        if (names.isThis(zir, ref) and scope != null) {
+            if (scope.?.owner != child.inst or !std.mem.eql(u8, file.path, child.file)) return error.TypeMismatch;
+            return;
+        }
         var fields: [names.max_fields][]const u8 = undefined;
         const path = try names.read(zir, ref, null, &fields);
         var reached: std.ArrayList(Files.Namespace) = .empty;
@@ -463,6 +469,15 @@ const GlobalWriter = struct {
             return writeRecord(scratch, source, defaults, bytes, child, items, next);
         }
         if (source.tag(i) == .field_call) {
+            const call = source.zir.extraData(Inst.FieldCall, source.data(i).pl_node.payload_index).data;
+            if (call.flags.args_len == 0) {
+                if (call.flags.packed_modifier != 0 or child.factory != null) return error.UnsupportedSignature;
+                const receiver = try w.receiverCell(scratch, call.obj_ptr);
+                const record = receiver.global.ty.record;
+                const method_file = w.files.by_path.get(record.file).?;
+                const method = try w.member(method_file, record, source.zir.nullTerminatedString(call.field_name_start));
+                return next.construct(scratch, bytes, child, method_file, method, .{ .receiver = receiver });
+            }
             const c = try names.setCall(&source.zir, i);
             const arg = c.argument;
             if (arg.len != 3 or source.tag(arg[0]) != .validate_ref_ty or source.tag(arg[1]) != .struct_init_empty_ref_result or
@@ -533,7 +548,55 @@ const GlobalWriter = struct {
         return decl;
     }
 
-    const Argument = union(enum) { operand: Ref, empty_slice, none };
+    fn receiverCell(w: GlobalWriter, scratch: Allocator, ref: Ref) !*const Cell {
+        const sema = w.sema orelse return error.UnsupportedSignature;
+        const file = w.decl.file;
+        const p = &file.program;
+        if (p.tag(ref.toIndex() orelse return error.TypeMismatch) != .decl_ref) return error.UnsupportedExpression;
+        const name = try p.declName(ref);
+        const binding = try w.decl.lookup(name);
+        const decl = file.declaration(if (binding == .file) binding.file else return error.UnsupportedSignature);
+        try p.checkDecl(decl.decl);
+        if (decl.decl.is_threadlocal) return error.RuntimeArgument;
+        if (decl.decl.linkage != .normal or (decl.decl.kind != .@"var" and decl.decl.kind != .@"const")) return error.UnsupportedDeclaration;
+        var fields: [names.max_fields][]const u8 = undefined;
+        const ty = try p.scalarBody(decl.decl.type_body orelse return error.UnsupportedDeclaration);
+        const record = try sema.globalTargetRecord(file, null, try names.read(&p.zir, ty, null, &fields));
+        if (record.layout.size == 0) return error.UnsupportedSignature;
+        const cell = try scratch.create(Cell);
+        const init = decl.decl.value_body orelse return error.UnsupportedDeclaration;
+        var global = try p.recordGlobal(record, init, null, null, decl.decl.kind == .@"const", null);
+        global.alignment = try p.declAlignment(decl.decl);
+        if (global.alignment) |a| if (a.toByteUnits() < record.layout.alignment) return error.TypeMismatch;
+        cell.* = .{ .decl = decl, .global = global, .sema = sema };
+        return cell;
+    }
+
+    // Resolve the table's type in the result record, but its address and
+    // callback names in the method's file. Copies share the declaration symbol.
+    fn methodTable(w: GlobalWriter, scratch: Allocator, owner: *const Files.File, receiver: Inst.Index, child: *const Program.Record, field: Program.Record.Field, operand: Ref) !void {
+        const p = &owner.program;
+        const sema = w.sema orelse return error.UnsupportedSignature;
+        if (field.ty != .record_pointer) return error.TypeMismatch;
+        const link = field.ty.record_pointer;
+        if (link.writable or link.optional_child != null or link.array_len != null or link.alignment != null) return error.UnsupportedSignature;
+        if (p.tag(operand.toIndex() orelse return error.TypeMismatch) != .decl_ref) return error.TypeMismatch;
+        const name = try p.declName(operand);
+        const scope: ?names.Container = if (receiver == .main_struct_inst) null else .{ .owner = receiver, .scope = .file };
+        const binding = try names.lookup(&p.zir, &p.decls, scope, name);
+        const source = owner.declaration(if (binding == .file) binding.file else return error.UnsupportedSignature);
+        try p.checkDecl(source.decl);
+        if (source.decl.kind != .@"const" or source.decl.linkage != .normal or source.decl.is_threadlocal or source.decl.align_body != null) return error.UnsupportedDeclaration;
+        const result_scope: ?names.Container = if (child.inst == .main_struct_inst) null else .{ .owner = child.inst, .scope = .file };
+        const table = try sema.globalTargetRecord(w.files.by_path.get(child.file).?, result_scope, link.target orelse return error.UnsupportedSignature);
+        try w.checkType(scratch, owner, null, try p.scalarBody(source.decl.type_body orelse return error.TypeMismatch), table);
+        const value = try p.scalarBody(source.decl.value_body orelse return error.UnsupportedDeclaration);
+        const literal = value.toIndex() orelse return error.TypeMismatch;
+        if (p.tag(literal) != .struct_init) return error.TypeMismatch;
+        try w.addresses.append(scratch, .{ .field = field, .name = name, .literal = .{ .source = source, .index = literal, .table = table, .named = true } });
+    }
+
+    const Argument = union(enum) { operand: Ref, receiver: *const Cell, empty_slice, none };
 
     // Evaluate a single return of an anonymous record, possibly selected by target.
     // Parameter operands belong to the caller; all other stores use the callee.
@@ -554,6 +617,8 @@ const GlobalWriter = struct {
         };
         if (child.factory) |factory| {
             if (!try factory.isSelf(p, ret)) return error.TypeMismatch;
+        } else if (argument == .receiver) {
+            try w.checkType(scratch, owner, .{ .owner = argument.receiver.global.ty.record.inst, .scope = .file }, ret, child);
         } else try w.checkType(scratch, owner, if (argument == .empty_slice) null else .{ .owner = child.inst, .scope = .file }, ret, child);
         var stores: aggregate.Stores = .empty;
         const items = if (info.body.len >= 5 and p.tag(info.body[info.body.len - 1]) == .ret_node) blk: {
@@ -583,6 +648,32 @@ const GlobalWriter = struct {
         const ty = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
         const body = p.zir.bodySlice(ty.end, ty.data.type.body_len);
         const ref = try p.result(body);
+        if (argument == .receiver) {
+            const receiver = argument.receiver;
+            const record = receiver.global.ty.record;
+            if (body.len != 3 or body[1].toRef() != ref) return error.UnsupportedSignature;
+            const ptr = try pointer.decode(&p.zir, ref) orelse return error.TypeMismatch;
+            if (ptr.elem != body[0].toRef()) return error.UnsupportedSignature;
+            if (ptr.passing != .writable and ptr.passing != .read_only) return error.TypeMismatch;
+            if (ptr.passing == .writable and receiver.global.read_only) return error.TypeMismatch;
+            try w.checkType(scratch, owner, .{ .owner = record.inst, .scope = .file }, ptr.elem, record);
+            if (items.len != child.fields.len) return error.MissingMember;
+            var used = false;
+            for (items, 0..) |item, index| {
+                var field = try child.initField(items, index);
+                if (field.fixed or field.default_body != null) return error.UnsupportedSignature;
+                field.offset += w.offset;
+                if (item.operand == param.toRef()) {
+                    if (field.ty != .context or (field.ty.context and ptr.passing != .writable)) return error.TypeMismatch;
+                    try w.addresses.append(scratch, .{ .field = field, .name = "", .cell = receiver });
+                    used = true;
+                    continue;
+                }
+                try w.methodTable(scratch, owner, record.inst, child, field, item.operand);
+            }
+            if (!used) return error.UnsupportedExpression;
+            return;
+        }
         if (argument == .empty_slice) {
             const slice = try p.sliceField(body, ref) orelse return error.UnsupportedSignature;
             if (slice != .slice) return error.UnsupportedSignature;
@@ -895,7 +986,7 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
             for (init) |item| if (std.mem.eql(u8, item.name, field.name)) {
                 for (writer.addresses.items[start..]) |address| {
                     const literal = address.literal orelse continue;
-                    try writer.tables.append(scratch, .{ .owner = literal.source, .symbol = null, .record = literal.table, .literal = literal.index });
+                    try writer.tables.append(scratch, .{ .owner = literal.source, .symbol = null, .record = literal.table, .literal = literal.index, .named = literal.named });
                 }
                 writer.addresses.shrinkRetainingCapacity(start);
                 break;

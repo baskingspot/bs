@@ -3458,6 +3458,81 @@ test "a copied global callback table follows target edits" {
     try testing.expect(s.committed.?.reused != 0);
 }
 
+test "a global receiver and its method's named callback table retain distinct storage across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const Pool = @import("pool.zig");
+        \\const Handle = @import("handle.zig");
+        \\const handle = pool.handle();
+        \\const Mode = enum { other };
+        \\fn List(comptime T: type) type { return Make(T, null); }
+        \\fn Make(comptime T: type, comptime mode: ?Mode) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Slice = if (mode) |_| []const T else []T;
+        \\        items: Slice,
+        \\        handle: Handle,
+        \\        pub fn init(h: Handle) Self { return Self{ .items = &[_]T{}, .handle = h }; }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    const S = struct { var list = List(u32).init(handle); };
+        \\    S.list.items.len = 0;
+        \\    const vt = S.list.handle.vtable;
+        \\    return vt.read(13);
+        \\}
+    ;
+    const pool =
+        \\const Pool = @This();
+        \\const Handle = @import("handle.zig");
+        \\value: usize,
+        \\pub fn handle(self: *Pool) Handle { return .{ .ptr = self, .vtable = &vtable }; }
+        \\fn add(x: usize) usize { return x + 7; }
+        \\fn twice(x: usize) usize { return x * 2; }
+        \\fn wrong() usize { return 0; }
+        \\const vtable: Handle.Table = .{ .read =
+    ;
+    const handle =
+        \\ptr: *anyopaque,
+        \\vtable: *const Table,
+        \\pub const Table = struct { read: *const fn (usize) usize };
+    ;
+    const initial = root ++ "var pool: Pool = .{ .value = 13 };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = initial },
+        .{ .path = "pool.zig", .bytes = pool ++ " add };" },
+        .{ .path = "handle.zig", .bytes = handle },
+    };
+    try tests.checkFiles(&s, &files, "start", 20);
+    const data = s.committed.?.data;
+    const list = data.values()[0];
+    try testing.expectEqual(3, list.pointers.len);
+    for (list.pointers, [_][]const u8{ ":empty-slice", "root.zig:pool", "pool.zig:vtable" }, [_]u32{ 0, 16, 24 }) |ptr, target, offset| {
+        try testing.expectEqual(offset, ptr.offset);
+        try testing.expectEqual(.abs64, ptr.encoding);
+        try testing.expectEqualStrings(target, ptr.target);
+    }
+    const instance = data.get("root.zig:pool").?;
+    try testing.expectEqual(.data, instance.kind);
+    try testing.expectEqual(13, instance.bytes[0]);
+    const table = data.get("pool.zig:vtable").?;
+    try testing.expectEqual(.rodata, table.kind);
+    try testing.expectEqual(.callback64, table.pointers[0].encoding);
+    try testing.expectEqualStrings("pool.zig:add", table.pointers[0].target);
+    files[1].bytes = pool ++ " wrong };";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[1].bytes = pool ++ " twice };";
+    try tests.checkFiles(&s, &files, "start", 26);
+    try testing.expectEqualStrings("pool.zig:twice", s.committed.?.data.get("pool.zig:vtable").?.pointers[0].target);
+    files[0].bytes = root ++ "const pool: Pool = .{ .value = 13 };";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[0].bytes = root ++ "threadlocal var pool: Pool = undefined;";
+    try testing.expectError(error.RuntimeArgument, s.compileFiles(&files, "start"));
+    files[0].bytes = initial;
+    try tests.checkFiles(&s, &files, "start", 26);
+}
+
 test "a copied file constant owns its callback table across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

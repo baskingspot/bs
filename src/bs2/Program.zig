@@ -2342,6 +2342,7 @@ pub fn globalInit(p: *const Program, body: []const Inst.Index, resolver: anytype
             if (value != i.toRef()) {
                 const field = try p.globalInitField(record, value, i.toRef()) orelse return error.UnsupportedExpression;
                 if (field.ty == .scalar) continue;
+                if (field.ty == .record and kind == .field_call and p.zir.extraData(Inst.FieldCall, p.data(i).pl_node.payload_index).data.flags.args_len == 0) continue;
             }
             if (kind == .call) {
                 _ = names.inferredCall(&p.zir, i) catch return error.UnsupportedExpression;
