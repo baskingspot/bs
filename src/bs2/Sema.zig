@@ -16588,6 +16588,8 @@ const NamedParams = struct {
         }
         if (result == .factory and !param.is_comptime and !param.optional)
             return sig.setElement(index, .{ .record = try params.sema.factoryLayout(result.factory) });
+        if (result == .struct_type and result.struct_type == .record and result.struct_type.record.ty.kind == .tuple and !param.is_comptime and !param.optional)
+            return sig.setElement(index, .{ .record = result.struct_type.record.ty });
         if (result != .type_value) return error.TypeMismatch;
         const ty = result.type_value;
         sig.scalars[index] = if (!param.is_comptime and !param.optional and ty.extendedFloat())
@@ -36972,6 +36974,12 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         dims[0] = .{ .len = values.len, .stride = 1 };
         return .{ .literal_view = .{ .values = values, .dims = dims, .pointer = true } };
     }
+    if (base == .tuple_fields and (op == .slice_start or op == .slice_end or op == .slice_length)) {
+        var view = base.tuple_fields;
+        const start, const end = try s.comptimeSliceBounds(op, start_ref, depth, view.fields.len);
+        view.fields = view.fields[start..end];
+        return .{ .tuple_fields = view };
+    }
     if (base == .type_list) {
         const values = base.type_list.values;
         if (op == .elem_ptr_load) return values[try s.tupleIndex(start_ref, depth, values.len)];
@@ -39150,7 +39158,8 @@ fn concatOperand(s: *Sema, ref: Inst.Ref, depth: u32) !Local {
     // storage when possible, without turning the array value into a pointer.
     if (ref.toIndex()) |i| if (s.file.program.tag(i) == .array_init and !s.locals.contains(ref))
         return s.arrayLiteral(i, depth, null, true);
-    return s.infer(ref, depth, null);
+    const value = try s.infer(ref, depth, null);
+    return if (value == .tuple_storage) value.tuple_storage.snapshot(s) else value;
 }
 
 fn arrayCat(s: *Sema, bin: Inst.Bin, depth: u32) !Local {
@@ -51274,7 +51283,7 @@ fn comparisonOperand(s: *Sema, ref: Inst.Ref, peer: Inst.Ref, depth: u32) !Local
     if (try s.functionAddress(ref)) |value| return .{ .function = value };
     // A type comparison needs the declaration identity, not a runtime
     // representation of a record, enum or union.
-    if (peer == .void_type or peer == .noreturn_type or (peer.toIndex() != null and p.tag(peer.toIndex().?) == .field_type_ref)) {
+    if (peer == .void_type or peer == .noreturn_type or s.fieldTypePeer(peer)) {
         if (try s.nominalLocal(ref)) |ty| return ty;
     }
     if (peer.toIndex()) |i| if (isTypeQuery(&s.file.program, i)) {
@@ -51283,6 +51292,18 @@ fn comparisonOperand(s: *Sema, ref: Inst.Ref, peer: Inst.Ref, depth: u32) !Local
     const value = try s.packedOperand(ref, depth);
     if (value == .vector_arg and !value.vector_arg.ty.indirect()) return s.argumentLanes(value.vector_arg);
     return value;
+}
+
+fn fieldTypePeer(s: *const Sema, peer: Inst.Ref) bool {
+    const p = &s.file.program;
+    const i = peer.toIndex() orelse return false;
+    if (p.tag(i) == .field_type_ref) return true;
+    if (p.tag(i) != .elem_ptr_load) return false;
+    const base = s.locals.get(referenceBase(p, p.storeOperands(i).lhs)) orelse return false;
+    return switch (base) {
+        inline .tuple_fields, .record_fields, .reified_fields, .union_fields => |fields| !fields.attrs,
+        else => false,
+    };
 }
 
 // Equality needs compatible prototypes but never calls through either

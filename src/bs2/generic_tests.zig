@@ -2076,6 +2076,86 @@ test "comptime parameter address selects both argument and result types" {
     , "start", 300);
 }
 
+test "a stored tuple parameter concatenates into call arguments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn combine(a: u8, b: u32, c: u16) u32 { return a + b * 10 + c; }
+        \\fn invoke(args: struct { u32, u16 }) u32 {
+        \\    return @call(.auto, combine, .{@as(u8, 5)} ++ args);
+        \\}
+        \\export fn start() u32 { return invoke(.{3, 7}); }
+    , "start", 42);
+}
+
+test "a computed tuple parameter coerces its arguments after callback edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\fn Tail(comptime F: type) type {
+        \\    const params = @typeInfo(F).@"fn".param_types;
+        \\    var types: [params.len - 1]type = undefined;
+        \\    inline for (1..params.len) |i| types[i - 1] = params[i].?;
+        \\    return @Tuple(&types);
+        \\}
+        \\fn width(comptime f: anytype, args: Tail(@TypeOf(f))) u8 {
+        \\    return @intCast(args[0] + args[1] + @sizeOf(@TypeOf(args[0])));
+        \\}
+        \\export fn start() u8 { return width(callback,
+    ;
+    const wide = "fn callback(_: u8, _: u32, _: u16) !void {}\n";
+    const narrow = "fn callback(_: u8, _: u16, _: u16) !void {}\n";
+    const args = " .{30, 8}); }";
+    try tests.checkSource(&s, wide ++ body ++ args, "start", 42);
+    try tests.checkSource(&s, narrow ++ body ++ args, "start", 40);
+    try testing.expectError(error.ArrayLengthMismatch, s.begin(narrow ++ body ++ " .{30}); }", "start"));
+}
+
+test "a slice of reflected tuple fields feeds a new tuple in order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Tail(comptime T: type) type {
+        \\    const fields = @typeInfo(T).@"struct".field_types;
+        \\    var types: [fields.len - 1]type = undefined;
+        \\    for (&types, fields[1..]) |*arg, field| arg.* = field;
+        \\    return @Tuple(&types);
+        \\}
+        \\export fn start() u8 {
+        \\    const fields = @typeInfo(Tail(struct { u8, u32, u16 })).@"struct".field_types;
+        \\    if (fields.len != 2 or fields[0] != u32 or fields[1] != u16) return 1;
+        \\    if (fields[1..2][0] != u16 or fields[2..].len != 0) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "reflected field types compare with a reexported file type in either order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("types.zig");
+        \\fn callback(_: lib.Item, _: u32) void {}
+        \\fn Args(comptime F: type) type {
+        \\    const params = @typeInfo(F).@"fn".param_types;
+        \\    var types: [params.len]type = undefined;
+        \\    inline for (params, 0..) |param, i| types[i] = param.?;
+        \\    return @Tuple(&types);
+        \\}
+        \\export fn start() u8 {
+        \\    const fields = @typeInfo(Args(@TypeOf(callback))).@"struct".field_types;
+        \\    if (fields[0] != lib.Item) return 1;
+        \\    if (lib.Item == fields[1]) return 2;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "types.zig", .bytes = "pub const Item = @import(\"item.zig\");" },
+        .{ .path = "item.zig", .bytes = "value: u32," },
+    }, "start", 42);
+}
+
 test "a dependent parameter follows edits to the caller's callback prototype" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
