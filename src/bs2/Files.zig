@@ -1003,6 +1003,16 @@ pub fn bindScoped(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
             const selected = try files.aliasValue(scratch, p, decl, typed, reached);
             const body = selected.body;
             const ref = selected.ref;
+            // A selected `struct { ... }.f` has no file-level name to follow.
+            // The alias initializer can see private members in its own file.
+            if (kind == .call and rest == fields.len and body.ptr != decl.value_body.?.ptr) {
+                if (namespace.projection(&p.zir, ref)) |field| {
+                    if (body.len != 4 or body[0] != field.owner or body[1].toRef() != field.ptr or body[2].toRef() != ref) return error.UnsupportedExpression;
+                    const member = try names.findMember(&p.zir, .file, p.zir.typeDecls(field.owner), field.name) orelse return error.UnknownFunction;
+                    try reached.append(scratch, .init(files.by_path.getIndex(file.path).?, field.owner, name));
+                    return .{ .file = file, .index = index, .member = .{ .owner = field.owner, .index = member, .nested = null } };
+                }
+            }
             if (kind == .projection and rest + 1 == fields.len) {
                 const bound: ScalarDecl = .{ .file = file, .decl = decl, .index = index, .field = fields[rest] };
                 if (bound.isTypeId()) return bound;

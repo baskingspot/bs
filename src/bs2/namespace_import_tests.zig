@@ -780,6 +780,32 @@ test "hasDecl uses the selected struct rather than the enclosing switch" {
     , "answer", 23);
 }
 
+test "conditional function aliases reach only the selected anonymous namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const caller: Session.Source = .{ .path = "root.zig", .bytes = "export fn start() usize { return @import(\"api.zig\").lookup(6); }" };
+    const head = "pub const lookup = if (use_local) struct { ";
+    const tail =
+        \\    fn lookup(x: usize) usize { return step(x); }
+        \\    fn step(x: usize) usize { return x * 7; }
+        \\}.lookup else fallback;
+        \\fn fallback(x: usize) usize { return x + 5; }
+        \\const use_local =
+    ;
+    const bad = "comptime { @compileError(\"selected\"); } ";
+    try tests.checkFiles(&s, &.{ caller, .{ .path = "api.zig", .bytes = head ++ bad ++ tail ++ "false;" } }, "start", 11);
+    try tests.checkFiles(&s, &.{ caller, .{ .path = "api.zig", .bytes = head ++ tail ++ "true;" } }, "start", 42);
+    try testing.expectEqual(1, s.committed.?.reused);
+    try testing.expectError(error.ComptimeError, s.beginFiles(&.{ caller, .{ .path = "api.zig", .bytes = head ++ bad ++ tail ++ "true;" } }, "start"));
+    try tests.checkSource(&s,
+        \\const lookup = if (!@import("builtin").link_libc) struct {
+        \\    extern fn query(x: usize) usize;
+        \\}.query else @compileError("unused");
+        \\export fn query(x: usize) usize { return x + 17; }
+        \\export fn start() usize { return lookup(6); }
+    , "start", 23);
+}
+
 test "static calls follow re-exports, private siblings and edits without resolving fields" {
     const caller = "export fn answer() u8 { return @import(\"api.zig\").Hash.mix(6); }";
     const api = "pub const Hash = @import(\"lib.zig\").";
