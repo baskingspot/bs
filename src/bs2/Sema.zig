@@ -16530,7 +16530,7 @@ fn localCallee(s: *Sema, ref: Inst.Ref, depth: u32) !?Local {
     if (try s.findLocal(ref)) |value| return value;
     const p = &s.file.program;
     const i = ref.toIndex() orelse return null;
-    if (builtinExtern(p, ref) != null or p.tag(i) == .load or p.tag(i) == .optional_payload_safe or p.tag(i) == .elem_ptr_load or p.tag(i) == .elem_ptr_node or s.localProjection(ref) != null) {
+    if (builtinExtern(p, ref) != null or p.tag(i) == .block or p.tag(i) == .load or p.tag(i) == .optional_payload_safe or p.tag(i) == .elem_ptr_load or p.tag(i) == .elem_ptr_node or s.localProjection(ref) != null) {
         const value = try s.infer(ref, depth + 1, null);
         return value;
     }
@@ -43884,6 +43884,21 @@ fn joinValues(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: Inst.Ref, else
         try s.beginElse(split);
         const no = try s.endArm(try s.add(undefinedWord(ty)));
         return .typed(ty, try s.merge(split, yes, no, ty.storage()));
+    }
+    if (arm_value == .function_pointer) {
+        const left = arm_value.function_pointer;
+        const yes = try s.endArm(left.ptr);
+        try s.beginElse(split);
+        const other = try s.conditionalOperand(else_ref, depth + 1, null, null);
+        if (other != .function_pointer) return error.TypeMismatch;
+        const right = other.function_pointer;
+        const a = try s.callbackParams(left.signature);
+        const b = try s.callbackParams(right.signature);
+        if (!try a.matches(s, b, false) or !try b.matches(s, a, false)) return error.TypeMismatch;
+        return .{ .function_pointer = .{
+            .signature = if (left.signature.codeAlignmentBytes() <= right.signature.codeAlignmentBytes()) left.signature else right.signature,
+            .ptr = try s.merge(split, yes, try s.endArm(right.ptr), .qword),
+        } };
     }
     if (arm_value == .fallible) {
         const left = arm_value.fallible;

@@ -4495,6 +4495,27 @@ test "callback results require matching payloads and closed error sets" {
     ));
 }
 
+test "conditional callee selects once before its argument and checks both signatures" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    const source =
+        \\var trace: u8 = 0;
+        \\fn choose(x: bool) bool { trace = trace * 10 + 1; return x; }
+        \\fn arg() u8 { trace = trace * 10 + 2; return 7; }
+        \\fn add(x: u8) u8 { return trace + x; }
+        \\fn apply(x: bool) u8 { return (if (choose(x)) &add else &sub)(arg()); }
+        \\export fn start() u8 {
+        \\    if (apply(true) != 19) return 1;
+        \\    trace = 0;
+        \\    return apply(false);
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "fn sub(x: u8) u8 { return trace - x; }", "start", 5);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "fn sub(_: u16) u8 { return 5; }", "start"));
+}
+
 test "runtime callbacks forward a word, demand distinct targets and replay edits" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
