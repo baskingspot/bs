@@ -5668,6 +5668,16 @@ pub const Signature = struct {
     }
 
     fn arrayTypeValue(instance: []const Argument, p: *const Program, params: []const Inst.Index, ref: Inst.Ref) !TypeValue {
+        if (ref.toIndex()) |i| if (p.tag(i) == .typeof_builtin) {
+            const arg = instance[try generic.typeOfParameter(p.zir, i, params)];
+            const ty = switch (arg) {
+                .inferred => |scalar| scalar,
+                .value_arg => |value| value.ty,
+                else => return error.UnsupportedSignature,
+            };
+            if (ty != .integer) return error.UnsupportedSignature;
+            return if (ty.integer.isWordPair()) .{ .layout_int = ty.integer } else .{ .small = ty.integer };
+        };
         if (ref.toIndex()) |i| if (std.mem.findScalar(Inst.Index, params, i)) |index| {
             const arg = instance[index];
             if (arg != .type_arg) return error.UnsupportedSignature;
@@ -5696,13 +5706,13 @@ pub const Signature = struct {
                 const ty = try value.integer();
                 return if (p.tag(i) == .bit_size_of) ty.bits() else if (ty == zero_bit) 0 else (Scalar{ .integer = ty }).layout().size;
             },
-            .div_exact, .add, .mul => {
+            .div, .div_exact, .add, .mul => {
                 const bin = p.storeOperands(i);
                 const lhs = try dimension(instance, p, params, bin.lhs, depth + 1);
                 const rhs = try dimension(instance, p, params, bin.rhs, depth + 1);
                 if (p.tag(i) == .add) return std.math.add(u64, lhs, rhs);
                 if (p.tag(i) == .mul) return std.math.mul(u64, lhs, rhs);
-                if (rhs == 0 or lhs % rhs != 0) return error.UnsupportedSignature;
+                if (rhs == 0 or (p.tag(i) == .div_exact and lhs % rhs != 0)) return error.UnsupportedSignature;
                 return lhs / rhs;
             },
             .field_ptr_load => {

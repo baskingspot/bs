@@ -526,6 +526,16 @@ fn typeBody(zir: Zir, owner: Inst.Index, body: []const Inst.Index, params: []con
     return typeExpr(zir, body[0 .. body.len - 1], try operand(zir, owner, body[body.len - 1]), params);
 }
 
+pub fn typeOfParameter(zir: Zir, query: Inst.Index, params: []const Inst.Index) Error!usize {
+    const block = zir.extraData(Inst.Block, zir.instructions.items(.data)[@backingInt(query)].pl_node.payload_index);
+    if (block.data.body_len != 1) return error.UnsupportedSignature;
+    const ref = try operand(zir, query, zir.bodySlice(block.end, 1)[0]);
+    return switch (try direct(ref, params)) {
+        .parameter => |i| i,
+        else => error.UnsupportedSignature,
+    };
+}
+
 pub fn fixedArray(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []const Inst.Index) Error!?Array {
     if (body.len == 0) return null;
     const last = body[body.len - 1];
@@ -560,7 +570,7 @@ pub fn fixedArray(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: 
             } else if (zir.instructions.items(.tag)[@backingInt(child.toIndex() orelse return error.UnsupportedSignature)] != .field_ptr_load) return error.UnsupportedSignature;
         },
         .extended => if (captureSlot(zir, i) == null) return error.UnsupportedSignature,
-        .int, .int_type, .type_info, .ref, .field_ptr, .field_ptr_load, .div_exact, .add, .mul, .size_of, .bit_size_of => {},
+        .int, .int_type, .typeof_builtin, .type_info, .ref, .field_ptr, .field_ptr_load, .div, .div_exact, .add, .mul, .size_of, .bit_size_of => {},
         else => return error.UnsupportedSignature,
     };
     return .{
@@ -795,13 +805,7 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
         .typeof_builtin => {
             // A bare parameter or singleton literal needs no computation.
             if (singletonType(zir, last)) |ty| return .{ .ref = ty };
-            const block = zir.extraData(Inst.Block, inst.data.pl_node.payload_index);
-            if (block.data.body_len != 1) return error.UnsupportedSignature;
-            const ref = try operand(zir, body[0], zir.bodySlice(block.end, 1)[0]);
-            return switch (try direct(ref, params)) {
-                .parameter => |i| .{ .type_of = i },
-                else => error.UnsupportedSignature,
-            };
+            return .{ .type_of = try typeOfParameter(zir, last, params) };
         },
         .extended => {
             const ext = inst.data.extended;

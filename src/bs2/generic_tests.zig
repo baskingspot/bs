@@ -30,6 +30,27 @@ test "comptime integer pointer views propagate undefined until a value is requir
     , "start", 42);
 }
 
+test "an anytype result array divides the argument's bit width" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn digits(x: anytype) [@typeInfo(@TypeOf(x)).int.bits / 4]u8 {
+        \\    var out: [@typeInfo(@TypeOf(x)).int.bits / 4]u8 = undefined;
+        \\    var i: usize = 0;
+        \\    while (i < out.len) : (i += 1) {
+        \\        out[i] = @truncate(x);
+        \\    }
+        \\    return out;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = digits(@as(u15, 0x101));
+        \\    const b = digits(@as(u64, 0x129));
+        \\    if (a.len != 3 or b.len != 16) return 1;
+        \\    return a[2] + b[15];
+        \\}
+    , "start", 42);
+}
+
 test "an anytype borrow divides the caller's wide integer in place" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
