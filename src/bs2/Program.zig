@@ -1128,6 +1128,8 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
     // Direct container instructions have one identity in this ZIR. Other
     // captures need the enclosing specialization to resolve their value.
     const parent = if (@TypeOf(resolver) != @TypeOf(null) and context == null) resolver.enclosing else null;
+    const query_fields = @TypeOf(resolver) != @TypeOf(null) and context == null and name.len == 0 and
+        container.layout == .auto and p == &resolver.sema.file.program;
     const local_types = for (container.captures) |capture| {
         const item = capture.unwrap();
         if (item == .decl_val and @TypeOf(resolver) != @TypeOf(null) and container.name_strategy == .parent) continue;
@@ -1135,14 +1137,15 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         // default. Resolve that capture when evaluating the default, not here.
         if (item == .nested and (parent != null or (container.name_strategy == .anon and container.layout == .auto and container.field_default_body_lens != null))) continue;
         if (item == .instruction and p.tag(item.instruction) == .array_init and container.field_default_body_lens != null) continue;
+        // A body-local @TypeOf can use the type of a mutable capture.
+        if (query_fields and item == .instruction_load) continue;
         if (name.len != 0 and item == .instruction and p.tag(item.instruction) == .array_type) continue;
         if (item == .instruction and p.tag(item.instruction) == .vector_type) continue;
         if (item == .instruction and p.tag(item.instruction) == .extended and p.data(item.instruction).extended.opcode == .enum_decl) continue;
         if (item != .instruction or namespace.ownerIndex(&p.zir, item.instruction.toRef()) == null) break false;
     } else true;
-    const query_fields = @TypeOf(resolver) != @TypeOf(null) and context == null and name.len == 0 and
-        container.layout == .auto and p == &resolver.sema.file.program and resolver.sema.query_depth != 0;
-    const raw = aggregate.structFields(&p.zir, value, try arena.alloc(aggregate.Field, count), context != null or local_decl or local_types or query_fields) catch return null;
+    const captures = context != null or local_decl or local_types or (@TypeOf(resolver) != @TypeOf(null) and query_fields and resolver.sema.query_depth != 0);
+    const raw = aggregate.structFields(&p.zir, value, try arena.alloc(aggregate.Field, count), captures) catch return null;
     if (container.layout == .@"packed" and context == null and count != 0) {
         var carrier = false;
         for (raw) |f| {
@@ -4502,13 +4505,17 @@ pub const Argument = union(enum) {
     }
 };
 
-pub fn comptimeRecord(p: *const Program, ref: Inst.Ref) bool {
+pub fn comptimeRecord(p: *const Program, ref: Inst.Ref, enclosing: ?Enclosing) bool {
     const i = ref.toIndex() orelse return false;
-    if (p.tag(i) != .decl_val) return generic.comptimeTuple(p.zir, i);
-    return p.comptimeRecordOwner(ref) != null;
+    if (p.tag(i) != .decl_val and !names.isThis(&p.zir, ref)) return generic.comptimeTuple(p.zir, i);
+    return p.comptimeRecordOwner(ref, enclosing) != null;
 }
 
-pub fn comptimeRecordOwner(p: *const Program, ref: Inst.Ref) ?Inst.Index {
+pub fn comptimeRecordOwner(p: *const Program, ref: Inst.Ref, enclosing: ?Enclosing) ?Inst.Index {
+    if (names.isThis(&p.zir, ref)) {
+        const owner = (enclosing orelse return null).owner;
+        return if (namespace.structIndex(&p.zir, owner.toRef()) != null and p.hasComptimeField(owner)) owner else null;
+    }
     const name = p.declName(ref) catch return null;
     const decl = p.decls.get(name) orelse return null;
     const owner = if (p.thisAliasDecl(decl) catch return null) Inst.Index.main_struct_inst else p.recordDecl(decl) catch return null;
@@ -4518,9 +4525,10 @@ pub fn comptimeRecordOwner(p: *const Program, ref: Inst.Ref) ?Inst.Index {
 pub fn hasComptimeField(p: *const Program, owner: Inst.Index) bool {
     var it = p.zir.getStructDecl(owner).iterateFields();
     while (it.next()) |field| {
-        if (field.is_comptime or field.type_body.len != 1) continue;
+        if (field.is_comptime) continue;
         const ty = p.result(field.type_body) catch continue;
         if (ty == .type_type or ty == .comptime_int_type) return true;
+        if (ty.toIndex()) |i| if (p.tag(i) == .array_type and p.storeOperands(i).rhs == .type_type) return true;
     }
     return false;
 }
@@ -4555,7 +4563,8 @@ pub fn genericSignature(p: *const Program, decl: Decl, scratch: Allocator, resol
     // A comptime-only return forces expansion even without generic parameters.
     const result_ref = if (info.ret_ty_body.len == 0) info.ret_ty_ref else try p.result(info.ret_ty_body);
     const comptime_result = generic.comptimeOnly(p.zir, result_ref);
-    const folded = comptime_result or p.isPrototype(result_ref) or (info.ret_ty_body.len >= 2 and p.comptimeRecord(result_ref));
+    const enclosing = if (@TypeOf(resolver) == @TypeOf(null)) null else resolver.enclosing;
+    const folded = comptime_result or p.isPrototype(result_ref) or (info.ret_ty_body.len >= 2 and p.comptimeRecord(result_ref, enclosing));
     if (folded or (info.ret_ty_body.len == 2 and p.optionalComptimeInt(info.ret_ty_body[0].toRef()))) {
         const buf = try scratch.alloc(generic.Parameter, info.total_params_len);
         const signature = try generic.decodeAt(p.zir, func, buf, site);

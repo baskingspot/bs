@@ -5,6 +5,46 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "local field type queries a mutable capture without evaluating arithmetic" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var x: u8 = 42;
+        \\    _ = &x;
+        \\    const S = struct { n: @TypeOf(x + 250) };
+        \\    const value: S = .{ .n = x };
+        \\    return value.n;
+        \\}
+    , "start", 42);
+}
+
+test "local method returns initialized bytes alongside an undefined array of types" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        fn read() u8 {
+        \\            const item = Item.make();
+        \\            return first(item.bytes[1..4]);
+        \\        }
+        \\        fn first(bytes: anytype) u8 { return bytes[0]; }
+        \\        const Item = struct {
+        \\            types: [3]type,
+        \\            bytes: [5]u8,
+        \\            fn make() @This() {
+        \\                comptime var item: Item = undefined;
+        \\                item.bytes = @splat(42);
+        \\                return item;
+        \\            }
+        \\        };
+        \\    };
+        \\    return S.read();
+        \\}
+    , "start", 42);
+}
+
 test "constant tuple checks each function in its declaring namespace" {
     var s = Session.init(gpa);
     defer s.deinit();
