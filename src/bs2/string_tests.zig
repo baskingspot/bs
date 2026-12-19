@@ -71,6 +71,7 @@ test "static names and embedded bytes decay to sentinel pointers across edits" {
     try testing.expectError(error.MissingMember, s.begin("const E = enum { ac }; const text = @tagName(E.ab);\n" ++ body, "main"));
     try tests.checkSource(&s, "const E = enum { ac }; const text = @tagName(E.ac);\n" ++ body, "main", 'c');
     try tests.checkSource(&s, "const E = error{cd}; const text = @errorName(E.cd);\n" ++ body, "main", 'd');
+    try tests.checkSource(&s, "const text = @typeName(u8);\n" ++ body, "main", '8');
     const root: Session.Source = .{ .path = "root.zig", .bytes = "const text = @embedFile(\"bin\");\n" ++ body };
     for ([_][:0]const u8{ "\x00e", "\x00f" }) |bytes| {
         try tests.checkFiles(&s, &.{ root, .{ .path = "bin", .bytes = bytes } }, "main", bytes[1]);

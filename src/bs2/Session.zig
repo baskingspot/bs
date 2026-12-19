@@ -776,11 +776,15 @@ pub fn beginFiles(s: *Session, sources: []const Source, entry: []const u8) !void
 /// or cancel. The driver can release the bytes as soon as supply returns.
 /// A null entry requests a relocatable object rooted at exports and public main.
 pub fn request(s: *Session, root: []const u8, entry: ?[]const u8) ![]const u8 {
+    try Files.checkPath(root);
+    return s.startRequest(root, entry);
+}
+
+fn startRequest(s: *Session, root: []const u8, entry: ?[]const u8) ![]const u8 {
     if (s.state != .idle) return error.Busy;
     s.clearDiagnostic();
     // Snapshots retain static model identities. Wider CPUs also need AVX layouts.
     const cpu = if (s.cpu == backend.baseline.model) &backend.baseline else if (s.cpu == backend.v2.model) &backend.v2 else return error.UnsupportedCpu;
-    try Files.checkPath(root);
     s.state = .{ .discovering = .{ .snapshot = .{
         .arena = .init(s.gpa),
         .pending = .init(s.gpa),
@@ -813,11 +817,16 @@ pub fn requestMain(s: *Session, root: []const u8) ![]const u8 {
 }
 
 pub fn requestTests(s: *Session, root: []const u8, filters: []const []const u8) ![]const u8 {
+    try Files.checkPath(root);
     return s.requestSelectedTests(root, .{ .filters = filters });
 }
 
+/// Test discovery can start at a file inside the main module. Its ZIR
+/// still owns file zero, but imports and names use its module-relative path.
 pub fn requestSelectedTests(s: *Session, root: []const u8, selection: TestSelection) ![]const u8 {
-    const path = try s.request(root, ":tests");
+    if (!import_path.isMain(root) or !import_path.canonical(root)) return error.UnsupportedImport;
+    try Files.checkPath(std.Io.Dir.path.basename(root));
+    const path = try s.startRequest(root, ":tests");
     errdefer s.cancel();
     const d = &s.state.discovering;
     d.snapshot.startup = .with_args;

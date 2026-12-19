@@ -1,5 +1,6 @@
 //! Compile each behavior file as a separate test root. Only --execute runs code.
-//! zig build coverage-bs2 -- [--individual|--execute [--jsonl]] [behavior-directory]
+//! zig build coverage-bs2 -- [--individual|--execute [--jsonl]] [directory [subtree]]
+//! With a subtree, directory is the module directory. Otherwise each file stands alone.
 //! --jsonl replaces the summary with one JSON object per inventoried test.
 //! Compare (path relative to the sweep, runner name). If ZIR discovery fails,
 //! #N identifies the zero-based top-level test in source order instead.
@@ -8,6 +9,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 const frontend = @import("frontend");
+const import_path = @import("import_path");
 const Session = @import("session").Session;
 const runner = @import("test_runner");
 
@@ -149,6 +151,7 @@ const Root = struct {
     io: Io,
     dir: Dir,
     path: []const u8,
+    module_path: ?[]const u8 = null,
     syntax: *const Session.Syntax,
     dependencies: *DependencySyntax,
     outcomes: ?*Outcomes = null,
@@ -168,8 +171,9 @@ const Root = struct {
             if (d.span.end != 0) .{ d.file, d.location } else return null
         else
             return null;
-        // Session paths are relative to the root file, except Zig library paths.
-        const path = if (Session.library(file) != null) file else if (Dir.path.dirname(root.path)) |dir|
+        const path = if (Session.library(file) != null) file else if (root.module_path) |full|
+            std.mem.cutPrefix(u8, file, full[0 .. full.len - root.path.len]) orelse file
+        else if (Dir.path.dirname(root.path)) |dir|
             std.mem.print(buf, "{s}/{s}", .{ dir, file }) catch return null
         else
             file;
@@ -198,6 +202,8 @@ const Root = struct {
     fn dependency(root: Root, dep: []const u8) ![:0]u8 {
         const library = Session.library(dep);
         const dir = if (library != null) Dir.cwd() else root.dir;
+        if (library == null and root.module_path != null)
+            return dir.readFileAllocOptions(root.io, dep, root.gpa, .limited(1 << 28), .of(u8), 0);
         const file = try Dir.path.join(root.gpa, if (library) |lib|
             &.{ "upstream/lib", lib.directory, lib.relative }
         else
@@ -211,7 +217,9 @@ const Root = struct {
 
     fn link(root: Root, count: ?usize, selection: Session.TestSelection) !Result {
         const session = root.session;
-        _ = session.requestSelectedTests(Dir.path.basename(root.path), selection) catch |err| return .{ .blocked = err };
+        const basename = Dir.path.basename(root.path);
+        const path = root.module_path orelse basename;
+        _ = session.requestSelectedTests(path, selection) catch |err| return .{ .blocked = err };
         var next = session.supplySyntax(root.syntax) catch |err| return .{ .blocked = err };
         while (next) |dep| {
             const source = try root.dependency(dep);
@@ -236,7 +244,9 @@ const Root = struct {
             if (tests.len == 1 and tests[0].isRoot()) {
                 const outcome = try execute(root.io, image);
                 outcomes.getPtr(outcome).* += 1;
-                try root.record(tests[0].name, @tagName(outcome), null);
+                // Runner names dot each directory separator. Keep the same
+                // file-local inventory key as blocked tests and standalone runs.
+                try root.record(tests[0].name[path.len - basename.len ..], @tagName(outcome), null);
             }
         }
         return .linked;
@@ -365,6 +375,7 @@ const Mode = enum { files, individual, execute };
 
 const Report = struct {
     dependencies: DependencySyntax = .{},
+    prefix: []const u8 = "",
     mode: Mode = .files,
     jsonl: ?*Io.Writer = null,
     individual: Individual = .{},
@@ -387,8 +398,9 @@ const Report = struct {
         entry.value_ptr.tests += count;
     }
 
-    fn measure(r: *Report, arena: Allocator, gpa: Allocator, io: Io, dir: Dir, path: []const u8) !void {
-        const bytes = try dir.readFileAllocOptions(io, path, gpa, .limited(1 << 28), .of(u8), 0);
+    fn measure(r: *Report, arena: Allocator, gpa: Allocator, io: Io, dir: Dir, full: []const u8) !void {
+        const path = full[r.prefix.len..];
+        const bytes = try dir.readFileAllocOptions(io, full, gpa, .limited(1 << 28), .of(u8), 0);
         defer gpa.free(bytes);
         // An earlier root may have imported this file. Only admit dependencies.
         const cached = r.dependencies.find(bytes);
@@ -416,6 +428,7 @@ const Report = struct {
             .io = io,
             .dir = dir,
             .path = path,
+            .module_path = if (r.prefix.len == 0) null else full,
             .syntax = &.{ .tree = tree, .zir = zir },
             .dependencies = &r.dependencies,
             .outcomes = if (r.mode == .execute) &r.outcomes else null,
@@ -503,11 +516,11 @@ const Ranges = struct {
     buffered: []Io.Writer.Allocating,
 };
 
-fn measureRanges(io: Io, dir: Dir, paths: []const []const u8, mode: Mode, ranges: ?*Ranges, out: *Io.Writer) anyerror!void {
+fn measureRanges(io: Io, dir: Dir, prefix: []const u8, paths: []const []const u8, mode: Mode, ranges: ?*Ranges, out: *Io.Writer) anyerror!void {
     const gpa = std.heap.smp_allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    var report: Report = .{ .mode = mode };
+    var report: Report = .{ .mode = mode, .prefix = prefix };
     defer report.dependencies.deinit(gpa);
     if (ranges) |queue| {
         const n = queue.buffered.len + 1;
@@ -526,8 +539,8 @@ fn measureRanges(io: Io, dir: Dir, paths: []const []const u8, mode: Mode, ranges
 // Only JSONL concatenates without merging counters and blocker examples.
 // Stream the first range and buffer the rest in path order. Cap the number
 // of independent syntax caches and keep neighboring roots together for reuse.
-fn sweep(io: Io, dir: Dir, paths: []const []const u8, mode: Mode, jsonl: bool, out: *Io.Writer) !void {
-    if (!jsonl) return measureRanges(io, dir, paths, mode, null, out);
+fn sweep(io: Io, dir: Dir, prefix: []const u8, paths: []const []const u8, mode: Mode, jsonl: bool, out: *Io.Writer) !void {
+    if (!jsonl) return measureRanges(io, dir, prefix, paths, mode, null, out);
     var storage: [max_workers]Io.Future(anyerror!void) = undefined;
     const count: usize = @min(paths.len, std.Thread.getCpuCount() catch 1, storage.len);
     const per_worker = 4;
@@ -537,7 +550,7 @@ fn sweep(io: Io, dir: Dir, paths: []const []const u8, mode: Mode, jsonl: bool, o
     for (queue.buffered) |*rows| rows.* = .init(std.heap.smp_allocator);
     defer for (queue.buffered) |*rows| rows.deinit();
     const workers = storage[0..count];
-    for (workers) |*worker| worker.* = io.async(measureRanges, .{ io, dir, paths, mode, &queue, out });
+    for (workers) |*worker| worker.* = io.async(measureRanges, .{ io, dir, prefix, paths, mode, &queue, out });
     errdefer for (workers) |*worker| worker.cancel(io) catch continue;
     for (workers) |*worker| try worker.await(io);
     for (queue.buffered) |*rows| try out.writeAll(rows.written());
@@ -555,15 +568,21 @@ pub fn main(init: std.process.Init) !void {
         if (mode != .execute) return error.ExpectedExecute;
         rest = rest[1..];
     }
-    if (rest.len > 1) return error.ExpectedBehaviorDirectory;
-    const dir = try Dir.cwd().openDir(init.io, if (rest.len == 1) rest[0] else "upstream/test/behavior", .{ .iterate = true });
+    const input: []const []const u8 = if (rest.len == 0) &.{ "upstream/test", "behavior" } else rest;
+    if (input.len > 2) return error.ExpectedBehaviorDirectory;
+    const subtree = if (input.len == 2) input[1] else "";
+    if (input.len == 2 and (!import_path.isMain(subtree) or !import_path.canonical(subtree))) return error.InvalidSubtree;
+    const dir = try Dir.cwd().openDir(init.io, input[0], .{});
     defer dir.close(init.io);
+    const prefix = if (subtree.len == 0) "" else try arena.print("{s}/", .{subtree});
+    const scan = try dir.openDir(init.io, if (prefix.len == 0) "." else subtree, .{ .iterate = true });
+    defer scan.close(init.io);
     var paths: std.ArrayList([]const u8) = .empty;
-    var walker = try dir.walk(init.gpa);
+    var walker = try scan.walk(init.gpa);
     defer walker.deinit();
     while (try walker.next(init.io)) |entry| {
         if (entry.kind == .file and std.mem.endsWith(u8, entry.basename, ".zig"))
-            try paths.append(arena, try arena.dupe(u8, entry.path));
+            try paths.append(arena, try std.mem.concat(arena, u8, &.{ prefix, entry.path }));
     }
     if (paths.items.len == 0) return error.NoZigFiles;
     std.mem.sort([]const u8, paths.items, {}, lessThan);
@@ -573,7 +592,7 @@ pub fn main(init: std.process.Init) !void {
     const limit: Io.Limit = .limited(@min(std.Thread.getCpuCount() catch 1, max_workers));
     var pool = Io.Threaded.init(init.gpa, .{ .async_limit = limit, .concurrent_limit = limit });
     defer pool.deinit();
-    try sweep(pool.io(), dir, paths.items, mode, jsonl, &stdout.interface);
+    try sweep(pool.io(), dir, prefix, paths.items, mode, jsonl, &stdout.interface);
     try stdout.interface.flush();
 }
 
@@ -725,6 +744,66 @@ test "only an exact standalone status and matching exit code count" {
     try testing.expectEqual(.invalid, classify(.{ .exited = 2 }, "\x02"));
 }
 
+test "isolated type names are relative to each root's directory" {
+    if (!native) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "sub", .default_dir);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "sub/model.zig", .data =
+        \\const std = @import("std");
+        \\const file = @typeName(@This());
+        \\const name = @typeName(Outer.Inner);
+        \\const ptr: [*:0]const u8 = name;
+        \\pub const Outer = struct {
+        \\    pub const Inner = struct {};
+        \\    fn check() !void {
+        \\        try std.testing.expect(std.mem.eql(u8, "model", file));
+        \\        try std.testing.expect(std.mem.eql(u8, "model.Outer.Inner", ptr[0..name.len]));
+        \\        try std.testing.expect(std.mem.eql(u8, "model.Outer", @typeName(@This())));
+        \\    }
+        \\};
+        \\test "root" { try Outer.check(); }
+    });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "app.zig", .data =
+        \\const std = @import("std");
+        \\const name = @typeName(@import("sub/model.zig").Outer.Inner);
+        \\test "import" { try std.testing.expect(std.mem.eql(u8, "sub.model.Outer.Inner", name)); }
+    });
+    var rows = Io.Writer.Allocating.init(testing.allocator);
+    defer rows.deinit();
+    try sweep(testing.io, tmp.dir, "", &.{ "app.zig", "sub/model.zig" }, .execute, true, &rows.writer);
+    try testing.expectEqualStrings(
+        \\{"path":"app.zig","name":"app.test.import","result":"pass","blocker":null}
+        \\{"path":"sub/model.zig","name":"model.test.root","result":"pass","blocker":null}
+        \\
+    , rows.written());
+}
+
+test "exact retries keep module paths and file-local inventory names" {
+    if (!native) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "suite/sub");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "lib.zig", .data = "pub const Item = struct {}; test { unreachable; }" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "suite/sub/model.zig", .data =
+        \\const std = @import("std");
+        \\const Kind = enum { a };
+        \\test "names" {
+        \\    try std.testing.expect(std.mem.eql(u8, "suite.sub.model.Kind", @typeName(Kind)));
+        \\    try std.testing.expect(std.mem.eql(u8, "lib.Item", @typeName(@import("../../lib.zig").Item)));
+        \\}
+        \\test "names blocked" { @compileError("blocked"); }
+    });
+    var rows = Io.Writer.Allocating.init(testing.allocator);
+    defer rows.deinit();
+    try sweep(testing.io, tmp.dir, "suite/", &.{"suite/sub/model.zig"}, .execute, true, &rows.writer);
+    try testing.expectEqualStrings(
+        \\{"path":"sub/model.zig","name":"model.test.names","result":"pass","blocker":null}
+        \\{"path":"sub/model.zig","name":"model.test.names blocked","result":"blocked","blocker":"ComptimeError","site":{"path":"sub/model.zig","line":7,"column":24,"kind":"diagnostic"}}
+        \\
+    , rows.written());
+}
+
 test "execute isolates linked siblings across traps and retries blocked files" {
     if (!native) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
@@ -761,7 +840,7 @@ test "execute isolates linked siblings across traps and retries blocked files" {
         try tmp.dir.writeFile(testing.io, .{ .sub_path = case.path, .data = padded });
     }
     var out = Io.Writer.Allocating.init(arena.allocator());
-    try sweep(testing.io, tmp.dir, &.{ "single.zig", "sub/single.zig", "mixed.zig" }, .execute, true, &out.writer);
+    try sweep(testing.io, tmp.dir, "", &.{ "single.zig", "sub/single.zig", "mixed.zig" }, .execute, true, &out.writer);
     try testing.expectEqualStrings(rows.written(), out.written());
     out.clearRetainingCapacity();
     try report.write(&out.writer);
@@ -805,7 +884,7 @@ test "isolated blockers follow the failing declaration across files and reset be
     });
     var rows = Io.Writer.Allocating.init(testing.allocator);
     defer rows.deinit();
-    try sweep(testing.io, tmp.dir, &.{"sub/a.zig"}, .execute, true, &rows.writer);
+    try sweep(testing.io, tmp.dir, "", &.{"sub/a.zig"}, .execute, true, &rows.writer);
     try testing.expectEqualStrings(
         \\{"path":"sub/a.zig","name":"a.test.import","result":"blocked","blocker":"ComptimeError","site":{"path":"sub/dep.zig","line":3,"column":5,"kind":"diagnostic"}}
         \\{"path":"sub/a.zig","name":"a.test.signature","result":"blocked","blocker":"UnsupportedSignature","site":{"path":"sub/dep.zig","line":5,"column":16,"kind":"diagnostic"}}

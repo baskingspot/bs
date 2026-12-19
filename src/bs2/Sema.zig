@@ -18405,12 +18405,18 @@ fn declaredSequence(s: *Sema, index: usize, depth: u32) anyerror!?Local {
         break :blk ptr.passing;
     } else null;
     if (slice and dest != null) return null;
-    if (!slice and dest == null and p.tag(root) != .tag_name and p.tag(root) != .error_name) return null;
+    if (!slice and dest == null) switch (p.tag(root)) {
+        .tag_name, .error_name, .type_name => {},
+        else => return null,
+    };
     // Replay only pure address arithmetic. Keep literal data on bindData's path.
     for (body[0 .. body.len - 1]) |part| switch (p.tag(part)) {
         .decl_ref => {},
-        .ptr_type, .int, .ptr_from_int, .as_node, .ref, .slice_start, .slice_end => if (!slice) return null,
-        .str, .embed_file, .decl_val, .field_ptr_load, .enum_literal, .error_value, .tag_name, .error_name => if (slice) return null,
+        .import, .field_ptr => if (p.tag(root) != .type_name) return null,
+        .ref => if (!slice and p.tag(root) != .type_name) return null,
+        .extended => if (p.tag(root) != .type_name or !names.isThis(&p.zir, part.toRef())) return null,
+        .ptr_type, .int, .ptr_from_int, .as_node, .slice_start, .slice_end => if (!slice) return null,
+        .str, .embed_file, .decl_val, .field_ptr_load, .enum_literal, .error_value, .tag_name, .error_name, .type_name => if (slice) return null,
         else => return null,
     };
     if (depth >= 64) return error.ExpressionTooDeep;
@@ -18419,6 +18425,11 @@ fn declaredSequence(s: *Sema, index: usize, depth: u32) anyerror!?Local {
     const baseline = s.baseline;
     defer s.baseline = baseline;
     s.baseline = decl.src_node;
+    // A file initializer's @This() and unqualified names belong to the
+    // file even when a method reads the resulting string.
+    const enclosing = s.caller.enclosing;
+    defer s.caller.enclosing = enclosing;
+    s.caller.enclosing = null;
     if (slice) {
         const result = try s.lowerSubscript(root, depth + 1);
         if (result != .sequence or !result.sequence.array_ptr or try s.staticAddress(result.sequence.ptr) == null) return error.RuntimeArgument;
