@@ -1335,6 +1335,48 @@ test "reflected local array children bind slice parameters across files" {
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
 }
 
+test "dependent parameters preserve the nominal type of indexed records" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\export fn start() u8 {
+        \\    const A = struct { n: u8 };
+        \\    const xs = [2]A{ .{ .n = 4 }, .{ .n = 2 } };
+        \\    return @import("lib.zig").check(xs, xs);
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub inline fn check(xs: anytype, ys: anytype) u8 {
+        \\    if (!same(xs[1], ys[1])) return 1;
+        \\    if (same(xs[0], ys[1])) return 2;
+        \\    return 42;
+        \\}
+        \\fn same(a: anytype, b: @TypeOf(a)) bool { return a.n == b.n; }
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes =
+        \\const A = struct { n: u8 };
+        \\export fn start() u8 {
+        \\    const xs = [2]A{ .{ .n = 4 }, .{ .n = 2 } };
+        \\    return @import("lib.zig").check(xs, xs);
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 42);
+    try testing.expectEqual(2, s.committed.?.units.count());
+    files[0].bytes =
+        \\export fn start() u8 {
+        \\    const A = struct { n: u8 };
+        \\    const B = struct { n: u8 };
+        \\    const xs = [2]A{ .{ .n = 4 }, .{ .n = 2 } };
+        \\    const ys = [2]B{ .{ .n = 4 }, .{ .n = 2 } };
+        \\    return @import("lib.zig").check(xs, ys);
+        \\}
+    ;
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
 test "static factory aliases validate captures again after edits" {
     const make =
         \\pub fn Make(comptime k: u8) type {

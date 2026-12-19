@@ -6023,13 +6023,21 @@ pub const Signature = struct {
                 break :blk try resolver.anonymousEnum(index, param.ty.enum_decl);
             if (sig.boundType(p, param.ty)) |ty| if (ty.indirectInt()) |int| break :blk sig.indirectInteger(index, int);
             if (param.ty == .type_of) {
-                const source = sig.instance[param.ty.type_of];
+                const i = param.ty.type_of;
+                const source = sig.instance[i];
                 if (source == .inferred_single and !param.optional) {
-                    sig.passing[index] = sig.passing[param.ty.type_of];
-                    sig.alignments[index] = sig.alignments[param.ty.type_of];
-                    break :blk sig.scalars[param.ty.type_of];
+                    sig.passing[index] = sig.passing[i];
+                    sig.alignments[index] = sig.alignments[i];
+                    break :blk sig.scalars[i];
                 }
-                if (source == .inferred_vector) break :blk try sig.vectorParameter(index, param.ty.type_of, source.inferred_vector);
+                if (source == .inferred_vector) break :blk try sig.vectorParameter(index, i, source.inferred_vector);
+                if ((source == .fixed or source == .inferred_record) and sig.passing[i] == .value and !sig.callbacks.isSet(i) and !sig.named_params.isSet(i)) {
+                    const elem = sig.parameter(i).elem;
+                    if (elem == .record) {
+                        if (param.optional or sig.optional_records.isSet(i)) return error.UnsupportedSignature;
+                        return sig.setElement(index, elem);
+                    }
+                }
             }
             if (sig.constantFloatType(p, param.ty)) |ref| {
                 if (ref == .comptime_float_type or param.optional) return error.UnsupportedSignature;

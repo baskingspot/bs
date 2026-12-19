@@ -41985,7 +41985,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     if (address and r.field_alignment != null) return error.UnsupportedSignature;
                     if (!address) op.inferred = .{ .record = r };
                     break :blk .{ .inferred_record = .{
-                        .ty = try s.recordTypeArgument(r.ty) orelse return error.UnsupportedSignature,
+                        .ty = try s.recordTypeArgument(r.ty) orelse if (address) return error.UnsupportedSignature else break :blk .fixed,
                         .passing = if (address) .forSingle(r.writable(arg), false) else .value,
                     } };
                 }
@@ -42171,7 +42171,13 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 sig.aggregate_info[index] = .{ .error_type = ty };
             }
             if (param.ty != .any_type) named.records[index] = try named.packedOf(param.ty, instance);
-            if (named.records[index]) |ty| {
+            if (op.inferred == .record and instance[index] == .fixed) {
+                // An indexed local record may have no linkage name in this
+                // file. Expand the call but still pass a by-value snapshot.
+                inline_only = true;
+                sig.passing[index] = .value;
+                sig.setElement(index, .{ .record = op.inferred.record.ty });
+            } else if (named.records[index]) |ty| {
                 if (param.is_comptime or param.optional) return error.UnsupportedSignature;
                 sig.passing[index] = .value;
                 sig.scalars[index] = .{ .integer = ty.carrier() };
