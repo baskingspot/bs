@@ -16,6 +16,18 @@ pub fn widen(comptime F: type, raw: u64) u128 {
     return @as(@Int(.unsigned, @bitSizeOf(F)), @bitCast(@as(F, x)));
 }
 
+pub fn narrowSymbol(quad: bool, bits_out: u8) []const u8 {
+    return switch (bits_out) {
+        inline 16, 32, 64 => |n| if (quad) std.fmt.comptimePrint("__bs2_narrow128_{d}", .{n}) else std.fmt.comptimePrint("__bs2_narrow80_{d}", .{n}),
+        else => unreachable,
+    };
+}
+
+pub fn narrow(comptime F: type, comptime T: type, raw: u128) u64 {
+    const x: F = @bitCast(@as(@Int(.unsigned, @bitSizeOf(F)), @truncate(raw)));
+    return @as(@Int(.unsigned, @bitSizeOf(T)), @bitCast(@as(T, @floatCast(x))));
+}
+
 // The leading one is at bit 126, even for subnormals. A product therefore
 // fits in 254 bits, leaving room for a carry and at least 27 low zeros.
 const Parts = struct {

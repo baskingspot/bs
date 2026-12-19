@@ -27,6 +27,14 @@ comptime {
         };
         symbol(&Math.mulAdd, fused.symbol(F == f128));
         symbol(&Math.widen, fused.widenSymbol(F == f128));
+        for (.{ f16, f32, f64 }) |T| {
+            const Entry = struct {
+                fn apply(a: u128) callconv(.c) u64 {
+                    return fused.narrow(F, T, a);
+                }
+            };
+            symbol(&Entry.apply, fused.narrowSymbol(F == f128, @bitSizeOf(T)));
+        }
         for (std.enums.values(extended.Unary)) |op| {
             const Entry = struct {
                 fn apply(a: u128) callconv(.c) u128 {

@@ -9872,6 +9872,12 @@ fn floatFromInteger(s: *Sema, value: Local, width: ir.Width, explicit: bool) !ir
 }
 
 fn castFloat(s: *Sema, value: Local, width: ir.Width, explicit: bool) !ir.Ref {
+    if (explicit and value == .extended_pair) {
+        const pair = value.extended_pair;
+        const op: ir.ExtendedNarrow = .{ .args = .{ pair.bits.lo, pair.bits.hi }, .quad = pair.ty == .f128_type };
+        try s.bindMath(op.libcall(width));
+        return s.add(.{ .width = width, .kind = .{ .extended_narrow = op } });
+    }
     if (value == .float) {
         const input = s.values.items[value.float];
         if (input.width == width) return value.float;

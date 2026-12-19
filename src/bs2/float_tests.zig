@@ -10,6 +10,22 @@ const numeric = @import("numeric_tests.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "narrowing a runtime quad rounds once at the destination precision" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(x: f128, y: f128, z: f128) u8 {
+        \\    if (@as(f16, @floatCast(x)) != 0x1.004p0) return 1;
+        \\    if (@as(f32, @floatCast(y)) != -0x1.000002p0) return 2;
+        \\    if (@as(f64, @floatCast(z)) != 0x1.0000000000001p0) return 3;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 {
+        \\    return check(0x1.0020000000000000000000000001p0, -0x1.0000010000000000000000000001p0, 0x1.0000000000000800000000000001p0);
+        \\}
+    , "start", 42);
+}
+
 test "computed extended result preserves bits beyond f64 in folded and runtime calls" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -259,6 +259,23 @@ pub const ExtendedMulAdd = struct {
     }
 };
 
+pub const ExtendedNarrow = struct {
+    args: [2]Ref,
+    quad: bool,
+
+    pub fn libcall(m: ExtendedNarrow, width: Width) []const u8 {
+        return fused.narrowSymbol(m.quad, @backingInt(width));
+    }
+
+    fn eval(m: ExtendedNarrow, width: Width, scratch: []const u64) u64 {
+        const x = @as(u128, scratch[m.args[1]]) << 64 | scratch[m.args[0]];
+        return switch (width) {
+            inline .word, .dword, .qword => |w| if (m.quad) fused.narrow(f128, FloatType(w), x) else fused.narrow(f80, FloatType(w), x),
+            .byte => unreachable,
+        };
+    }
+};
+
 pub const ExtendedWiden = struct {
     args: [1]Ref,
     quad: bool,
@@ -685,6 +702,7 @@ pub const Value = struct {
         extended_unary: ExtendedUnary,
         extended_mul_add: ExtendedMulAdd,
         extended_widen: ExtendedWiden,
+        extended_narrow: ExtendedNarrow,
         pair_high,
         /// Fresh destination and two operands, all by address. Returns the overflow bit.
         word_math: struct { args: [3]Ref, plan: word_math.Plan },
@@ -1173,6 +1191,10 @@ pub const Function = struct {
                     const dst = f.values[d.args[0]].kind;
                     if (dst != .alloc or dst.alloc.size < d.plan.bytes()) return error.InvalidRef;
                 },
+                .extended_narrow => |n| {
+                    if (v.width == .byte) return error.WidthMismatch;
+                    for (n.args) |ref| if (try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch;
+                },
                 inline .divmod, .extended_binary, .extended_unary, .extended_mul_add, .extended_widen => |value, tag| {
                     const args = if (tag == .divmod) value else value.args;
                     if (v.width != .qword) return error.WidthMismatch;
@@ -1521,6 +1543,7 @@ pub const Function = struct {
                         break :blk try intFromFloat(v.width, c.sign, x);
                     },
                     .float_cast => |ref| floatCastBits(f.values[ref].width, v.width, scratch[ref], folded),
+                    .extended_narrow => |n| n.eval(v.width, scratch),
                     .unary => |u| u.op.eval(v.width, scratch[u.operand]),
                     .bit_count => |c| c.eval(scratch[c.operand]),
                     .shift => |s| try s.op.eval(v.width, scratch[s.operand], scratch[s.count]),

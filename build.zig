@@ -3010,8 +3010,10 @@ fn mathRuntime(b: *std.Build, bs2: *std.Build.Module) void {
         if (runtime.includes(.wide)) {
             math.addArgs(&.{ "-u", "__bs_word_math" });
             math.addArgs(&.{ "-u", "__bs2_fma16" });
-            inline for (.{ false, true }) |quad|
+            inline for (.{ false, true }) |quad| {
                 math.addArgs(&.{ "-u", fused.symbol(quad), "-u", fused.widenSymbol(quad) });
+                inline for (.{ 16, 32, 64 }) |bits| math.addArgs(&.{ "-u", fused.narrowSymbol(quad, bits) });
+            }
             inline for (std.enums.values(extended.Op)) |op|
                 math.addArgs(&.{ "-u", op.symbol(false), "-u", op.symbol(true) });
         }
