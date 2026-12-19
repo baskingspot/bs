@@ -1962,8 +1962,8 @@ test "C float arguments follow their declared slots across a reordered call" {
     try testing.expect(f.floats.?.result);
     try testing.expectEqual(0b101, f.floats.?.args.mask);
     for (f.values) |v| if (v.kind == .call) {
-        try testing.expect(v.kind.call.floats.result);
-        try testing.expectEqual(0b110, v.kind.call.floats.args.mask);
+        try testing.expect(v.kind.call.abi.floats.result);
+        try testing.expectEqual(0b110, v.kind.call.abi.floats.args.mask);
         return;
     };
     return error.MissingCall;

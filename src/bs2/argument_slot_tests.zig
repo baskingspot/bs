@@ -108,7 +108,7 @@ test "zero-bit parameters keep their types but only the byte and signed word cro
             },
             .call => |call| {
                 try testing.expectEqual(2, call.len);
-                try testing.expect(!call.signed.isSet(0) and call.signed.isSet(1));
+                try testing.expect(!call.abi.signed.isSet(0) and call.abi.signed.isSet(1));
                 calls += 1;
             },
             else => {},

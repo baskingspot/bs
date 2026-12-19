@@ -44305,12 +44305,10 @@ fn callValue(s: *Sema, target: ?ir.Ref, sig: *const Program.Signature, frame: *C
     const floats: ir.FloatAbi = .{ .args = sig.floats.args.unionWith(frame.variadic_floats), .result = sig.floats.result, .vectors = frame.layout.vectors, .x87 = frame.layout.x87 };
     const raw = try s.add(.{ .width = sig.record_result orelse sig.result.storage(), .kind = .{ .call = .{
         .target = target,
-        .extended_result = frame.extended_result,
         .variadic = sig.variadic,
         .start = start,
         .len = @intCast(inputs.len),
-        .signed = frame.signed,
-        .floats = try floats.save(s.arena),
+        .abi = try (ir.CallAbi{ .floats = floats, .signed = frame.signed, .extended_result = frame.extended_result }).save(s.arena),
     } } });
     if (sig.record_result == null) return raw;
     const dest = words[inputs.len];
@@ -45374,7 +45372,7 @@ const CallOperand = struct {
 const CallArguments = struct {
     layout: Program.CallLayout = .empty,
     variadic_floats: std.bit_set.Static(ir.max_arguments) = .empty,
-    extended_result: ?*const ir.ExtendedResult = null,
+    extended_result: ?ir.ExtendedResult = null,
     inputs: [ir.max_arguments]ir.Ref = undefined,
     signed: std.bit_set.Static(ir.max_arguments) = .empty,
     placeholders: std.bit_set.Static(Program.max_parameters) = .empty,
@@ -45855,12 +45853,10 @@ fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *Call
         _ = try frame.lower(s, sig, &op, span, depth, null);
     }
     if (sig.c_abi and sig.result == .extended) {
-        const result = try s.arena.create(ir.ExtendedResult);
-        result.* = .{
+        frame.extended_result = .{
             .ptr = try s.stackSpace(.{ .size = 16, .alignment = 16 }),
             .quad = sig.result.extended == .f128_type,
         };
-        frame.extended_result = result;
     }
     var output = try frame.finish(s, if (frame.extended_result == null) sig.result else null, ctx.payload);
     if (frame.extended_result) |result| output.result_ptr = try s.fieldPtr(result.ptr, 8);

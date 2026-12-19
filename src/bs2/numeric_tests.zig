@@ -849,9 +849,9 @@ test "C calls extend narrow arguments and exported results by declared sign" {
     const f = (try s.next(arena.allocator())).?.input;
     try testing.expectEqual(.signed, f.result_extension.?);
     const call = f.values[f.values.len - 1].kind.call;
-    try testing.expect(call.signed.isSet(0));
-    try testing.expect(!call.signed.isSet(1));
-    try testing.expect(call.signed.isSet(2));
+    try testing.expect(call.abi.signed.isSet(0));
+    try testing.expect(!call.abi.signed.isSet(1));
+    try testing.expect(call.abi.signed.isSet(2));
 }
 
 test "signed bit interpretation and unsigned magnitude agree with Zig Debug" {

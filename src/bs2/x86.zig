@@ -210,12 +210,12 @@ const Frame = struct {
                     },
                     inline .call, .syscall => |args, tag| {
                         if (tag == .call) {
-                            if (args.extended_result) |result| try f.use(result.ptr, true);
-                            if (args.floats.snapshots().count() == 0) {
-                                outgoing = @max(outgoing, sysv.stackSlots(args.len, @intCast(args.floats.args.count())));
+                            if (args.abi.extended_result) |result| try f.use(result.ptr, true);
+                            if (args.abi.floats.snapshots().count() == 0) {
+                                outgoing = @max(outgoing, sysv.stackSlots(args.len, @intCast(args.abi.floats.args.count())));
                             } else {
                                 var cursor: sysv.Arguments = .empty;
-                                for (0..args.len) |index| _ = argument(&cursor, args.floats, index);
+                                for (0..args.len) |index| _ = argument(&cursor, &args.abi.floats, index);
                                 outgoing = @max(outgoing, cursor.stack);
                             }
                             if (args.target) |ref| {
@@ -1807,11 +1807,11 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     var outgoing: sysv.Arguments = .empty;
                     for (operands, 0..) |ref, arg| {
                         const value = input.values[ref];
-                        const reg = switch (argument(&outgoing, args.floats, arg)) {
+                        const reg = switch (argument(&outgoing, &args.abi.floats, arg)) {
                             .gp => |reg| reg,
                             .xmm => |xmm| {
                                 try e.load(ref);
-                                if (args.floats.vectors.isSet(arg))
+                                if (args.abi.floats.vectors.isSet(arg))
                                     try e.loadVector(.word, @fromBackingInt(xmm))
                                 else
                                     try e.toXmm(value.width, @fromBackingInt(xmm));
@@ -1819,7 +1819,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                             },
                             .stack => |stack_index| {
                                 const offset: i32 = @intCast(e.frame.size - @as(u32, stack_index) * 8);
-                                if (args.floats.snapshots().isSet(arg)) {
+                                if (args.abi.floats.snapshots().isSet(arg)) {
                                     // Copy through RAX without disturbing live XMM arguments.
                                     for ([_]i32{ 0, 8 }) |half| {
                                         try e.load(ref);
@@ -1829,7 +1829,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                                     continue;
                                 }
                                 try e.load(ref);
-                                try e.extendAbi(value.width, args.signed.isSet(arg));
+                                try e.extendAbi(value.width, args.abi.signed.isSet(arg));
                                 try e.put(.{ .store_rax_rbp = -offset });
                                 continue;
                             },
@@ -1837,7 +1837,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         const displacement = e.frame.slots[ref];
                         switch (value.kind) {
                             .constant => |n| if (n <= std.math.maxInt(u32)) {
-                                const bits: u32 = if (args.signed.isSet(arg)) @bitCast(@as(i32, @truncate(value.width.signedValue(n)))) else @intCast(n);
+                                const bits: u32 = if (args.abi.signed.isSet(arg)) @bitCast(@as(i32, @truncate(value.width.signedValue(n)))) else @intCast(n);
                                 try e.put(.{ .mov_arg = .{ .index = reg, .value = bits } });
                             } else {
                                 try e.put(.{ .mov_rax = n });
@@ -1846,7 +1846,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                             else => switch (value.width) {
                                 .byte, .word => {
                                     try e.load(ref);
-                                    try e.extendAbi(value.width, args.signed.isSet(arg));
+                                    try e.extendAbi(value.width, args.abi.signed.isSet(arg));
                                     try e.put(.{ .mov_arg_rax = reg });
                                 },
                                 .dword => try e.put(.{ .load_arg_rbp = .{ .index = reg, .displacement = displacement } }),
@@ -1865,7 +1865,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                         rel32[relocation] = e.bytes.items.len - 4;
                         relocation += 1;
                     }
-                    if (args.extended_result) |result| {
+                    if (args.abi.extended_result) |result| {
                         try e.load(result.ptr);
                         // FSTP writes only ten bytes. Keep the pair's padding zero.
                         if (!result.quad) try e.packedOp(.pxor, .xmm0, .xmm0);
@@ -1876,7 +1876,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                             try e.put(.fstp_m80_rax);
                             try e.memory(.{ .load_rax_rax = 0 });
                         }
-                    } else if (args.floats.result) try e.fromXmm(v.width, .xmm0);
+                    } else if (args.abi.floats.result) try e.fromXmm(v.width, .xmm0);
                 },
                 .float_unary => |u| try e.floatUnary(v.width, u.op, u.operand, rel32, &relocation),
                 .mul_add => |args| {
@@ -2459,7 +2459,8 @@ fn testShuffle(abi: ir.FloatAbi, order: []const ir.Ref, callee: usize) ![]align(
     const len: u8 = @intCast(order.len);
     var values: [ir.max_arguments + 1]ir.Value = undefined;
     for (values[0..len], 0..) |*v, i| v.* = .{ .width = .qword, .kind = .{ .parameter = @intCast(i) } };
-    values[len] = .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = len, .floats = &abi } } };
+    const call_abi: ir.CallAbi = .{ .floats = abi, .signed = .empty, .extended_result = null };
+    values[len] = .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = len, .abi = &call_abi } } };
     const input: ir.Function = .{
         .values = values[0 .. len + 1],
         .arguments = order,
