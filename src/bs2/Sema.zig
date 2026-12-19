@@ -9847,6 +9847,11 @@ const LayoutQuery = struct {
             if (q.sema.locals.get(ref)) |local| if (local == .struct_type and local.struct_type == .declared) {
                 if (try q.sema.localPackedType(ref)) |record| return q.integerShape(record.carrier.bits());
                 if (error_flow.isCall(p.tag(i))) if (try q.sema.localRecord(operand)) |record| return q.recordLayout(record);
+                const t = local.struct_type.declared;
+                if (t.schema().layout == .@"extern" and t.schema().captures.len == 0) {
+                    const ns: Files.Namespace = .init(q.sema.files.by_path.getIndex(t.file.path).?, t.inst, null);
+                    return .{ .layout = try PointerLayout.nestedLayout(q.sema, ns, depth), .bits = null };
+                }
             };
             if (q.sema.locals.get(ref)) |local| if (local == .factory) {
                 const file = local.factory.factory_file.?;

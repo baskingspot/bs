@@ -1268,7 +1268,7 @@ pub fn bindScoped(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
     return error.NameTooDeep;
 }
 
-pub fn checkMainParameter(files: *Files, scratch: Allocator, ref: Inst.Ref, reached: *std.ArrayList(Namespace)) !void {
+pub fn checkMainParameter(files: *Files, scratch: Allocator, ref: Inst.Ref, reached: *std.ArrayList(Namespace)) !enum { minimal, full } {
     const root_file = files.by_path.values()[0];
     var file: *const File = root_file;
     var fields: [names.max_fields][]const u8 = undefined;
@@ -1281,8 +1281,13 @@ pub fn checkMainParameter(files: *Files, scratch: Allocator, ref: Inst.Ref, reac
         if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.UnsupportedEntry;
         const body = decl.value_body orelse return error.UnsupportedEntry;
         const value = try file.program.result(body);
-        if (namespace.structIndex(&file.program.zir, value) != null)
-            return files.checkMinimal(scratch, file, value, reached);
+        if (namespace.structIndex(&file.program.zir, value) != null) {
+            if (import_path.stdRelative(file.path) == null) return error.UnsupportedEntry;
+            const init = try files.bind(.scalar, scratch, root_file, .init(.{ .import = "std" }, &.{ "process", "Init" }), reached, &origin);
+            if (file == init.file and value == try file.program.result(init.decl.value_body orelse return error.UnsupportedEntry)) return .full;
+            try files.checkMinimal(scratch, file, value, reached);
+            return .minimal;
+        }
         path = names.read(&file.program.zir, value, null, &fields) catch return error.UnsupportedEntry;
     }
     return error.NameTooDeep;

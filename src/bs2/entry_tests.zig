@@ -86,6 +86,135 @@ fn supplyMain(s: *Session, source: [:0]const u8, alias: [:0]const u8) !void {
     try testing.expectEqual(null, try s.supply(alias));
 }
 
+test "Init startup owns the interfaces through main and unwinds on success and error" {
+    // Model the std owners, not the wrapper. Each destructor writes one byte
+    // so even a missing final cleanup changes the observed result.
+    const modules = std.StaticStringMap([:0]const u8).initComptime(.{
+        .{
+            "std:std.zig",
+            \\pub const heap = @import("heap.zig");
+            \\pub const Io = @import("Io.zig");
+            \\pub const process = @import("process.zig");
+        },
+        .{
+            "std:heap.zig",
+            \\const event = @import("root").event;
+            \\pub const page_allocator: usize = 17;
+            \\pub const Options = struct { a: u8 = 0 };
+            \\pub const SafeAllocator = struct {
+            \\    state: usize,
+            \\    pub fn init(page: usize, _: Options) SafeAllocator { return .{ .state = page + 1 }; }
+            \\    pub fn allocator(self: *SafeAllocator) usize { return self.state; }
+            \\    pub fn deinit(_: *SafeAllocator) usize { event("G"); return 1; }
+            \\};
+            \\pub const ArenaAllocator = struct {
+            \\    state: usize,
+            \\    pub fn init(page: usize) ArenaAllocator { return .{ .state = page + 3 }; }
+            \\    pub fn allocator(self: *ArenaAllocator) usize { return self.state; }
+            \\    pub fn deinit(_: *ArenaAllocator) void { event("A"); }
+            \\};
+        },
+        .{
+            "std:Io.zig",
+            \\const std = @import("std");
+            \\const Io = @This();
+            \\ptr: *Threaded,
+            \\pub const Threaded = struct {
+            \\    count: usize,
+            \\    pub fn init(g: usize, opts: Options) Threaded { return .{ .count = g + opts.argv0.n + opts.environ.block.slice.len }; }
+            \\    pub fn io(t: *Threaded) Io { return .{ .ptr = t }; }
+            \\    pub fn deinit(_: *Threaded) void { @import("root").event("I"); }
+            \\};
+            \\pub const Options = struct { argv0: Argv0, environ: std.process.Environ };
+            \\pub const Argv0 = struct { n: usize, pub fn init(args: std.process.Args) Argv0 { return .{ .n = args.vector.len }; } };
+        },
+        .{
+            "std:process.zig",
+            \\const std = @import("std");
+            \\pub const Args = @import("Args.zig");
+            \\pub const Environ = @import("Environ.zig");
+            \\pub const Init = struct {
+            \\    pub const Minimal = struct { environ: Environ, args: Args };
+            \\    minimal: Minimal, arena: *std.heap.ArenaAllocator, gpa: usize,
+            \\    io: std.Io, environ_map: *Environ.Map, preopens: Preopens,
+            \\};
+            \\pub const Preopens = struct {
+            \\    a: usize,
+            \\    pub fn init(a: usize) !Preopens { if (a == 0) return error.Bad; return .{ .a = a }; }
+            \\};
+            \\pub fn fatal(comptime _: []const u8, _: anytype) noreturn { unreachable; }
+        },
+        .{ "std:Args.zig", "vector: []const [*:0]const u8," },
+        .{
+            "std:Environ.zig",
+            \\const Environ = @This();
+            \\block: Block,
+            \\pub const Block = struct { slice: [:null]const ?[*:0]const u8 };
+            \\pub const Map = struct { n: usize, pub fn deinit(_: *Map) void { @import("root").event("E"); } };
+            \\pub fn createMap(env: Environ, g: usize) !Map { if (g != 18) return error.Bad; return .{ .n = env.block.slice.len }; }
+        },
+    });
+    const app =
+        \\pub fn event(msg: []const u8) void {
+        \\    _ = asm volatile ("syscall"
+        \\        : [ret] "={rax}" (-> u64),
+        \\        : [nr] "{rax}" (@as(usize, 1)), [fd] "{rdi}" (@as(usize, 1)),
+        \\          [buf] "{rsi}" (@intFromPtr(msg.ptr)), [len] "{rdx}" (msg.len),
+        \\        : .{ .rcx = true, .r11 = true, .memory = true });
+        \\}
+        \\pub fn main(init: Context)
+    ;
+    const root = "const Context = @import(\"std\").process.Init;" ++ app;
+    const body =
+        \\ {
+        \\    if (init.gpa != 18 or init.arena.state != 20 or init.preopens.a != 20) unreachable;
+        \\    if (init.environ_map.n != init.minimal.environ.block.slice.len) unreachable;
+        \\    if (init.io.ptr.count != 19 + init.environ_map.n) unreachable;
+        \\    if (init.minimal.args.vector[0][0] != '.') unreachable;
+        \\    event("M");
+    ;
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    for ([_]struct { [:0]const u8, u8 }{
+        .{ root ++ "!void" ++ body ++ "}", 0 },
+        .{ root ++ "!void" ++ body ++ "}", 0 },
+        .{ root ++ "!void" ++ body ++ "return error.Bad; }", 1 },
+        .{ root ++ "u8" ++ body ++ "return 251; }", 251 },
+        .{ root ++ "!u8" ++ body ++ "return 62; }", 62 },
+        .{ root ++ "!noreturn" ++ body ++ "return error.Bad; }", 1 },
+        .{ root ++ "void" ++ body ++ "}", 0 },
+    }, 0..) |edit, i| {
+        _ = try s.requestMain("app.zig");
+        var need = try s.supply(edit[0]);
+        while (need) |path| need = try s.supply(modules.get(path) orelse return error.UnexpectedInput);
+        if (i == 1) try testing.expect(s.state == .relink);
+        try s.generate();
+        const image = try s.finish();
+        defer s.gpa.free(image);
+        if (tests.native) try tests.executeOutput(image, .{ .exited = edit[1] }, "MEIAG");
+    }
+
+    // The declaration text stays identical while its alias changes ABI.
+    const read = app ++ "u8 { return @intCast(init.args.vector.len); }";
+    _ = try s.requestMain("app.zig");
+    var need = try s.supply("const Context = @import(\"std\").process.Init.Minimal;" ++ read);
+    while (need) |path| need = try s.supply(modules.get(path) orelse return error.UnexpectedInput);
+    try s.generate();
+    const minimal = try s.finish();
+    defer s.gpa.free(minimal);
+    _ = try s.requestMain("app.zig");
+    need = try s.supply("const Context = @import(\"std\").process.Init;" ++ read);
+    while (need) |path| {
+        need = s.supply(modules.get(path) orelse return error.UnexpectedInput) catch |err| {
+            try testing.expectEqual(error.MissingMember, err);
+            return;
+        };
+    }
+    return error.ReusedMinimal;
+}
+
 test "startup follows the reachable std auxv cell across replay and redirects" {
     var s = Session.init(gpa);
     defer s.deinit();

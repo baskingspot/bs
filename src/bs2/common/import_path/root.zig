@@ -19,6 +19,7 @@ pub const test_runner = compiler_prefix ++ "test_runner.zig";
 // sources in their own namespace so those imports cannot claim their slots.
 const bs2_prefix = "bs2:";
 pub const test_allocator = bs2_prefix ++ "test_allocator.zig";
+pub const process_start = bs2_prefix ++ "process_start.zig";
 
 pub fn isMain(name: []const u8) bool {
     return mem.findScalar(u8, name, ':') == null;

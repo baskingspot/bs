@@ -18,11 +18,15 @@ test "reflected field declarations retain their type in a generic call" {
     defer s.deinit();
     try tests.checkSource(&s,
         \\const Tag = enum(u8) { a, b };
-        \\const Packet = extern struct { tag: Tag, flags: packed struct(u16) { bits: u16 } };
+        \\const Packet = extern struct {
+        \\    tag: Tag,
+        \\    flags: packed struct(u16) { bits: u16 },
+        \\    header: extern struct { x: u8, bits: u16 align(1) },
+        \\};
         \\inline fn width(T: type) u8 {
         \\    return switch (@typeInfo(T)) {
         \\        .@"enum" => |e| @bitSizeOf(e.tag_type),
-        \\        .@"struct" => |st| if (st.layout == .@"packed") @bitSizeOf(T) else 0,
+        \\        .@"struct" => |st| if (st.layout == .@"packed") @bitSizeOf(T) else @sizeOf(T) * 8,
         \\        else => @compileError("unexpected type"),
         \\    };
         \\}
@@ -31,7 +35,7 @@ test "reflected field declarations retain their type in a generic call" {
         \\    inline for (@typeInfo(Packet).@"struct".field_types) |F| n += width(F) + @sizeOf(F);
         \\    return n;
         \\}
-    , "start", 27);
+    , "start", 54);
 }
 
 test "reflected enum fields expose their tag type" {

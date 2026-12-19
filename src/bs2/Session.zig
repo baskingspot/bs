@@ -437,10 +437,37 @@ const Snapshot = struct {
                 if (result == .error_scalar) s.startup.result = .error_status;
             },
         }
-        s.startup.args = queue.main != null;
         s.entry = main.symbol;
-        try queue.demand(main, 0);
+        // A parameter can name either the stack ABI or a normal Zig record.
+        // Resolve aliases before scheduling the first function.
+        if (queue.main == null) try queue.demand(main, 0);
         return true;
+    }
+
+    fn processStart(s: *Snapshot, session: *Session, queue: *Queue, result: Program.Result) !Files.Decl {
+        const source = @embedFile("process_start.zig");
+        const bytes: [:0]const u8 = switch (result) {
+            .plain_void, .never => source ++ "const fallible = false; const status = false;",
+            .scalar => source ++ "const fallible = false; const status = true;",
+            .error_void, .error_never => source ++ "const fallible = true; const status = false;",
+            .error_scalar => source ++ "const fallible = true; const status = true;",
+            else => unreachable, // checked by demandMain
+        };
+        const path = import_path.process_start;
+        if (!s.files.by_path.contains(path)) {
+            const a = s.arena.allocator();
+            try s.files.enqueue(a, path);
+            const previous = if (session.committed) |*prev| &prev.files else &Files.empty;
+            try s.files.observe(session.gpa, a, .{ .bytes = bytes }, previous, &session.diagnostic);
+        }
+        const index = s.files.by_path.getIndex(path).?;
+        try queue.reach(s, index, .main_struct_inst, null);
+        const file = s.files.by_path.values()[index];
+        // The wrapper receives Minimal and returns a plain exit status. Its
+        // call to the application uses the ordinary Zig record convention.
+        s.startup.result = .status;
+        queue.main = null;
+        return file.declaration(file.program.decls.getIndex("start").?);
     }
 
     fn prepare(s: *Snapshot, session: *Session, queue: *Queue, temporary: *std.heap.ArenaAllocator, emission: Emission) !?Files.Need {
@@ -450,13 +477,22 @@ const Snapshot = struct {
         // calls free their graphs instead of retaining every high-water mark.
         var graphs: [2]std.heap.ArenaAllocator = @splat(.init(session.gpa));
         defer for (&graphs) |*graph| graph.deinit();
-        if (queue.main) |m| {
+        if (queue.main != null and !s.startup.args) {
+            const m = queue.main.?;
             var reached: std.ArrayList(Files.Namespace) = .empty;
-            s.files.checkMainParameter(scratch, m.ty, &reached) catch |err| {
+            const parameter = s.files.checkMainParameter(scratch, m.ty, &reached) catch |err| {
                 if (err == error.MissingFile) return s.files.missing.?;
                 return err;
             };
             for (reached.items) |ns| try queue.reach(s, ns.file, ns.container, ns.name);
+            const root = s.files.by_path.values()[0];
+            const entry = switch (parameter) {
+                .minimal => root.declaration(root.program.decls.getIndex("main").?),
+                .full => try s.processStart(session, queue, m.result),
+            };
+            s.startup.args = true;
+            s.entry = entry.symbol;
+            try queue.demand(entry, 0);
         }
         while (true) {
             // The queue and copied IR live in pending. Reuse Sema's scratch
@@ -545,6 +581,11 @@ const Snapshot = struct {
             // AstGen can fold a captured constant directly into a local body.
             const source = caller.source();
             const old = if (session.committed) |*prev| blk: {
+                // Changing just a type alias can move main between the four
+                // startup words and an ordinary record parameter.
+                if (file == s.files.by_path.values()[0] and
+                    (prev.startup.args and std.mem.eql(u8, key, prev.entry.?)) !=
+                        (s.startup.args and std.mem.eql(u8, key, s.entry.?))) break :blk null;
                 const index = s.units.count();
                 if (index < prev.units.count() and std.mem.eql(u8, prev.units.keys()[index], key)) break :blk &prev.units.values()[index];
                 break :blk prev.units.getPtr(key);
@@ -1780,11 +1821,15 @@ fn supplyInput(s: *Session, input: Files.Input, emission: Emission) !?[]const u8
         // An identical prefix makes the same next demand. Freeze the eager
         // exports before observing lazy files, then resume analysis from
         // those roots only if an observation changes.
-        if (files.observed < previous.observed) {
+        while (files.observed < previous.observed) {
             if (d.queue == null) d.queue = try d.snapshot.roots(null, &s.diagnostic);
             const path = previous.by_path.keys()[files.observed];
             try files.enqueue(arena, path);
-            return path;
+            if (!std.mem.eql(u8, path, import_path.process_start)) return path;
+            // The identical prefix includes main and its parameter aliases.
+            // Replay the same specialization without requesting a host file.
+            const source = previous.by_path.values()[files.observed].program.tree.source;
+            try files.observe(s.gpa, arena, .{ .bytes = source }, previous, &s.diagnostic);
         }
         if (d.queue) |*q| q.work.deinit(q.gpa);
         d.snapshot.release(previous);
