@@ -119,6 +119,21 @@ fn returnsValue(p: *const Program, body: []const Inst.Index) bool {
     };
 }
 
+// A return slot never carries state to another iteration. Nested literals
+// validate inside out, so prove the root before ignoring any field write.
+fn returnSlot(p: *const Program, dest: Inst.Ref) bool {
+    var ref = dest;
+    while (ref.toIndex()) |i| {
+        if (p.tag(i) == .ret_ptr) return true;
+        if (p.tag(i) != .struct_init_field_ptr) return false;
+        const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+        const base = field.lhs.toIndex() orelse return false;
+        if (p.tag(base) != .opt_eu_base_ptr_init) return false;
+        ref = p.data(base).un_node.operand;
+    }
+    return false;
+}
+
 // A nested loop contributes writes and returns, but consumes its own breaks.
 fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, depth: u32) error{ UnsupportedBody, UnsupportedExpression, TooManyLoopValues, ExpressionTooDeep }!bool {
     if (depth >= 64) return error.ExpressionTooDeep;
@@ -154,11 +169,8 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
         },
         .validate_ptr_struct_init => {
             const dest = aggregate.Stores.destination(&p.zir, inst);
-            const tag = p.tag(dest.toIndex() orelse return error.UnsupportedBody);
-            // The return slot never feeds the next iteration. Writes in the
-            // field expressions still contribute to the loop summary.
-            if (tag == .ret_ptr) continue;
-            if (input.snapshot == .none and tag == .ref_deref) continue;
+            if (returnSlot(p, dest)) continue;
+            if (input.snapshot == .none and p.tag(dest.toIndex() orelse return error.UnsupportedBody) == .ref_deref) continue;
             const target = bindings.elementTarget(dest) orelse return error.UnsupportedBody;
             if (target.lhs == input.snapshot) return error.UnsupportedBody;
         },

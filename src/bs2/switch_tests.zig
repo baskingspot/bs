@@ -478,6 +478,42 @@ test "selected enum arm evaluates locals before breaking to the enclosing type s
     , "start", 42);
 }
 
+test "loop switch initializes nested return fields only on success" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { inner: struct { n: u8 }, m: u8 };
+        \\fn pick(start: u8) error{Bad}!R {
+        \\    var i = start;
+        \\    while (true) {
+        \\        switch (i) {
+        \\            0 => { i += 1; continue; },
+        \\            1 => return .{ .inner = .{ .n = i }, .m = 41 },
+        \\            else => return error.Bad,
+        \\        }
+        \\    }
+        \\}
+        \\export fn probe() u8 {
+        \\    const r = pick(0) catch return 0;
+        \\    _ = pick(2) catch return r.inner.n + r.m;
+        \\    return 1;
+        \\}
+    , "probe", 42);
+}
+
+test "loop analysis rejects an untracked record replacement" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\const R = struct { n: u8 };
+        \\export fn probe() u8 {
+        \\    var r = R{ .n = 0 };
+        \\    while (r.n == 0) { r = .{ .n = 42 }; }
+        \\    return r.n;
+        \\}
+    , "probe"));
+}
+
 test "known switch return leaves an infinite loop without taking a step" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
