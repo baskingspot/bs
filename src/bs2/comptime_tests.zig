@@ -30,6 +30,56 @@ test "comptime reports the undefined operand at its use, not its storage" {
     try tests.checkSource(&s, head ++ "x = 2; x += 1" ++ tail, "start", 7);
 }
 
+test "a returning comptime block stores and indexes slice descriptors" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn read() u8 {
+        \\    comptime {
+        \\        var keys: [2][]const u8 = undefined;
+        \\        keys[0] = "!";
+        \\        keys[1] = "ab*";
+        \\        return keys[1][2];
+        \\    }
+        \\}
+        \\export fn start() u8 { return read(); }
+    , "start", 42);
+}
+
+test "a comptime tuple length does not capture the runtime fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(n: u8) u8 {
+        \\    const rows = .{ .{ "one", n }, .{ "two", n + 1 } };
+        \\    comptime {
+        \\        if (rows.len != 2) unreachable;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return read(42); }
+    , "start", 42);
+}
+
+test "a returning comptime block mutates an inferred record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct { a: u8 = 5, b: u8 = 7 };
+        \\inline fn make() Pair {
+        \\    comptime {
+        \\        var pair = Pair{};
+        \\        pair.b += pair.a;
+        \\        return pair;
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const result = make();
+        \\    return result.a * 6 + result.b;
+        \\}
+    , "start", 42);
+}
+
 test "a sibling constant method uses its constructor's lexical scope" {
     var s = Session.init(gpa);
     defer s.deinit();

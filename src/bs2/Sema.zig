@@ -3078,6 +3078,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                     continue;
                 };
                 if (s.folded_return != null) {
+                    if (try s.bindInferredAggregate(resolved.toRef(), store.rhs)) continue;
                     const value = try s.infer(store.rhs, 0, null);
                     if (TypeCell.Value.from(value)) |ty| {
                         try s.bindComptimeType(resolved.toRef(), ty);
@@ -3147,6 +3148,11 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                         try s.bindMutableAggregate(store.lhs, .{ .sequence = seq });
                         continue;
                     }
+                    if (s.outer != null) if (try pointer.decode(&p.zir, array.elem_type)) |element| if (element.passing.isSlice()) {
+                        const seq = try s.arrayStorage(try query.element(array.elem_type), len, null);
+                        try s.bindMutableAggregate(store.lhs, .{ .sequence = seq });
+                        continue;
+                    };
                     const lane = try (try s.boundType(array.elem_type)).scalar();
                     if (lane != .float and (lane != .integer or lane.integer.bits() > 64)) return error.UnsupportedBody;
                     // A wrapper executes stores and borrows in one frame. A
@@ -64628,6 +64634,17 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (base.toIndex()) |call| if (error_flow.isCall(p.tag(call))) return s.comptimeValue(i);
     };
     const name = p.zir.nullTerminatedString(field.field_name_start);
+    // Tuple length is part of the type. A comptime child need not import
+    // the enclosing frame's values just to count its fields.
+    if (s.outer != null and std.mem.eql(u8, name, "len")) {
+        const base = referenceBase(p, field.lhs);
+        var scope: ?*const Sema = s;
+        while (scope) |frame| : (scope = frame.outer) {
+            const obj = frame.locals.get(base) orelse continue;
+            if (obj == .tuple or obj == .tuple_storage) return s.tupleMember(obj, name);
+            break;
+        }
+    }
     if (std.meta.stringToEnum(std.lang.Type.Enum.Mode, name)) |mode| qualified: {
         var scratch: [4][]const u8 = undefined;
         const path = names.read(&p.zir, field.lhs, null, &scratch) catch break :qualified;
