@@ -1256,6 +1256,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             if (container.layout != .@"extern") return null;
             switch (ty) {
                 .void_value, .many, .layout_only => {},
+                .callback => if (f.fixed or ty.callback != .known) return null,
                 .record_pointer => |ptr| if (!ptr.optional and ptr.local_child == null) return null,
                 .record => |r| if (r.kind != .@"extern") return null,
                 .tag => |t| {
@@ -4269,7 +4270,7 @@ pub const Argument = union(enum) {
     pub const Callback = struct {
         file: []const u8,
         name: []const u8,
-        factory_args: []const Argument,
+        factory_args: ?[]const Argument,
         local: ?*const Enclosing,
         view: ?*const View = null,
 
@@ -4292,8 +4293,11 @@ pub const Argument = union(enum) {
             if (x.view) |view| {
                 if (!view.same((y.view orelse return false).*)) return false;
             } else if (y.view != null) return false;
-            if (x.local != y.local or !std.mem.eql(u8, x.file, y.file) or !std.mem.eql(u8, x.name, y.name) or x.factory_args.len != y.factory_args.len) return false;
-            for (x.factory_args, y.factory_args) |left, right| if (!std.meta.eql(left, right)) return false;
+            if (x.local != y.local or !std.mem.eql(u8, x.file, y.file) or !std.mem.eql(u8, x.name, y.name)) return false;
+            const a = x.factory_args orelse return y.factory_args == null;
+            const b = y.factory_args orelse return false;
+            if (a.len != b.len) return false;
+            for (a, b) |left, right| if (!std.meta.eql(left, right)) return false;
             return true;
         }
     };
@@ -4368,7 +4372,7 @@ pub const Argument = union(enum) {
                 key.* = .{
                     .file = try arena.dupe(u8, arg.function.file),
                     .name = try arena.dupe(u8, arg.function.name),
-                    .factory_args = try arena.dupe(Argument, arg.function.factory_args),
+                    .factory_args = if (arg.function.factory_args) |bindings| try arena.dupe(Argument, bindings) else null,
                     .local = null,
                 };
                 arg.function = key;
@@ -6862,13 +6866,70 @@ pub const Signature = struct {
     }
 };
 
-fn checkCPrototype(p: *const Program, decl: Decl, i: Inst.Index) !bool {
+pub fn conventionLiteral(p: *const Program, block: Inst.Index) !Inst.Index {
+    const body = p.blockBody(block);
+    if (body.len == 0) return error.UnsupportedCallConv;
+    const arm = if (p.tag(body[body.len - 1]) == .@"break") blk: {
+        const sw = (try p.result(body)).toIndex() orelse return error.UnsupportedCallConv;
+        if (body.len < 4 or sw != body[body.len - 2] or p.tag(sw) != .switch_block or p.tag(body[body.len - 3]) != .dbg_stmt) return error.UnsupportedCallConv;
+        const cases = p.zir.getSwitchBlock(sw);
+        const key = try p.constantField(body[0 .. body.len - 3], cases.main_operand);
+        break :blk try switch_cases.selectInteger(p.zir, sw, cases, key);
+    } else blk: {
+        const cond = try p.conditional(block);
+        const i = cond.condition.toIndex() orelse return error.UnsupportedCallConv;
+        try p.checkSelector(body, i);
+        const query = backend.query(&p.zir, i) orelse return error.UnsupportedCallConv;
+        const cmp = query.bind(&p.zir, null, null) orelse return error.UnsupportedCallConv;
+        if (!p.builtinNamespace(cmp.namespace)) return error.UnsupportedCallConv;
+        break :blk if (try cmp.resolve(.builtin) orelse return error.UnsupportedCallConv) cond.yes else cond.no;
+    };
+    if (arm.len != 2 or try p.result(arm) != arm[0].toRef() or p.tag(arm[0]) != .decl_literal) return error.UnsupportedCallConv;
+    return arm[0];
+}
+
+fn constantField(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !i128 {
+    if (body.len < 6 or p.tag(body[0]) != .extended or p.data(body[0]).extended.opcode != .struct_decl or p.tag(body[1]) != .alloc) return error.UnsupportedCallConv;
+    const load = body[body.len - 1];
+    const validation = body[body.len - 3];
+    if (ref != load.toRef() or p.tag(load) != .field_ptr_load or p.tag(validation) != .validate_ptr_struct_init) return error.UnsupportedCallConv;
+    const binding = try aggregate.Stores.constantBinding(&p.zir, validation, body[body.len - 2 ..]);
+    const field = p.zir.extraData(Inst.Field, p.data(load).pl_node.payload_index).data;
+    if (binding.ty != body[0].toRef() or field.lhs != binding.ref) return error.UnsupportedCallConv;
+    var stores: aggregate.Stores = .empty;
+    for (body[2 .. body.len - 3]) |step| switch (p.tag(step)) {
+        .opt_eu_base_ptr_init, .struct_init_field_ptr, .decl_val, .int, .negate => {},
+        .store_node => if (!try stores.collect(p.local_records.arena, &p.zir, step)) return error.UnsupportedCallConv,
+        else => return error.UnsupportedCallConv,
+    };
+    const record = try p.recordType(body[0]) orelse return error.UnsupportedCallConv;
+    var buf: [1]aggregate.InitField = undefined;
+    const fields = try stores.record(&p.zir, validation, &buf);
+    if (record.fields.len != 1 or fields.len != 1 or !std.mem.eql(u8, fields[0].name, p.zir.nullTerminatedString(field.field_name_start))) return error.UnsupportedCallConv;
+    const ty = (try record.initField(fields, 0)).ty;
+    const value = try p.integer(try p.unalias(fields[0].operand, null));
+    if (ty != .scalar or ty.scalar != .integer or !ty.scalar.integer.fits(value)) return error.TypeMismatch;
+    return value;
+}
+
+fn checkPrototype(p: *const Program, decl: Decl, i: Inst.Index) !struct { c: bool, variadic: bool } {
+    const fancy = p.zir.extraData(Inst.FuncFancy, p.data(i).pl_node.payload_index);
+    var c = true;
     var buf: [1]Ast.Node.Index = undefined;
     const proto = p.tree.fullFnProto(&buf, decl.src_node).?;
     if (proto.ast.callconv_expr.unwrap()) |cc| {
-        if (p.tree.nodeTag(cc) != .enum_literal or !std.mem.eql(u8, p.tree.tokenSlice(p.tree.nodeMainToken(cc)), "c")) return error.UnsupportedSignature;
+        if (p.tree.nodeTag(cc) != .enum_literal) {
+            if (!fancy.data.bits.has_cc_body) return error.UnsupportedSignature;
+            const body = p.zir.bodySlice(fancy.end + 1, p.zir.extra[fancy.end]);
+            if (body.len != 3 or p.tag(body[1]) != .block or try p.result(body) != body[1].toRef()) return error.UnsupportedSignature;
+            const literal = try p.conventionLiteral(body[1]);
+            const field = p.zir.extraData(Inst.Field, p.data(literal).pl_node.payload_index).data;
+            const name = p.zir.nullTerminatedString(field.field_name_start);
+            c = std.mem.eql(u8, name, "c");
+            if (!c and (decl.linkage != .normal or fancy.data.bits.is_var_args or !std.mem.eql(u8, name, "auto"))) return error.UnsupportedSignature;
+        } else if (!std.mem.eql(u8, p.tree.tokenSlice(p.tree.nodeMainToken(cc)), "c")) return error.UnsupportedSignature;
     } else if (decl.linkage == .normal) return error.UnsupportedSignature;
-    return p.zir.extraData(Inst.FuncFancy, p.data(i).pl_node.payload_index).data.bits.is_var_args;
+    return .{ .c = c, .variadic = fancy.data.bits.is_var_args };
 }
 
 // AstGen puts an extern prototype in a type block rather than a value body.
@@ -6980,7 +7041,7 @@ pub fn resolveFunction(p: *const Program, decl: Decl, instance: []const Argument
     var c_convention = decl.linkage != .normal;
     const info = expansion orelse if (external) blk: {
         const func = try p.externPrototype(decl);
-        variadic = try p.checkCPrototype(decl, func);
+        variadic = (try p.checkPrototype(decl, func)).variadic;
         const info = p.zir.getFnInfo(func);
         noalias_bits = generic.noaliasBits(p.zir, func, info);
         break :blk info;
@@ -6989,8 +7050,9 @@ pub fn resolveFunction(p: *const Program, decl: Decl, instance: []const Argument
         const func = (try p.result(decl.value_body.?)).toIndex() orelse return error.ExpectedFunction;
         if (!generic.isRegular(p.zir, func)) {
             if (p.tag(func) != .func_fancy or instance.len != 0) return error.UnsupportedSignature;
-            variadic = try p.checkCPrototype(decl, func);
-            c_convention = true;
+            const proto = try p.checkPrototype(decl, func);
+            variadic = proto.variadic;
+            c_convention = proto.c;
         }
         const info = p.zir.getFnInfo(func);
         if (instance.len == 0) noalias_bits = generic.noaliasBits(p.zir, func, info);
@@ -7442,6 +7504,8 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
     if (body.len >= 2 and decl.linkage == .normal and !info.inferred_error_set and !info.ret_ty_is_generic) {
         const last = body[body.len - 2];
         if (try p.result(body) == last.toRef()) {
+            if (@TypeOf(resolver) != @TypeOf(null) and !c_abi and body.len == 2 and p.tag(last) == .extended and p.data(last).extended.opcode == .struct_decl)
+                return .{ .record = try resolver.signatureRecord(decl, last, &.{}) };
             if (p.tag(last) == .error_set_decl) return .{ .bare_error = try ErrorSet.literal(p, last) };
             if (@TypeOf(resolver) != @TypeOf(null) and p.tag(last) == .merge_error_sets) {
                 const ref = try generic.Callback.checkType(p.zir, body[0 .. body.len - 1], last.toRef(), &.{});
@@ -7454,6 +7518,8 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                     if (child.isOpaque()) return .{ .single = .init(child, ptr.passing) };
                 }
             };
+            if (@TypeOf(resolver) != @TypeOf(null) and p.tag(last) == .field_call and p.tag(body[0]) == .import)
+                return resolver.computedResult(decl, try generic.importedCall(p.zir, body[0 .. body.len - 1]), &.{});
             if (@TypeOf(resolver) != @TypeOf(null) and p.tag(last) == .call) {
                 const call = try generic.directCall(p.zir, body[0 .. body.len - 1], last.toRef(), &.{});
                 return resolver.computedResult(decl, call, &.{});
@@ -7717,7 +7783,7 @@ pub fn resolveCallback(p: *const Program, key: Inst.Index, body: ?[]const Inst.I
     const cache = p.local_records;
     if (cache.callbacks.get(key)) |sig| return sig;
     var params: [max_parameters]generic.Callback.Parameter = undefined;
-    const decoded = if (body) |b| generic.Callback.decode(p.zir, b, &params) else generic.Callback.decodePointer(p.zir, key, &params, &.{});
+    const decoded = if (body) |b| generic.Callback.decode(p, b, &params) else generic.Callback.decodePointer(p, key, &params, &.{});
     const proto = decoded catch |err| switch (err) {
         error.NoSpaceLeft => return error.UnsupportedSignature,
         else => return err,

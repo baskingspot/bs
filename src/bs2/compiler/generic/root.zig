@@ -467,6 +467,18 @@ pub const Call = struct {
     }
 };
 
+/// The receiver of @import(...).F(...) is a reference to the imported namespace.
+pub fn importedCall(zir: Zir, body: []const Inst.Index) Error!Call {
+    const tags = zir.instructions.items(.tag);
+    const data = zir.instructions.items(.data);
+    if (body.len != 4 or tags[@backingInt(body[0])] != .import or tags[@backingInt(body[1])] != .ref or
+        data[@backingInt(body[1])].un_tok.operand != body[0].toRef() or tags[@backingInt(body[2])] != .dbg_stmt or
+        tags[@backingInt(body[3])] != .field_call) return error.UnsupportedSignature;
+    const call = zir.extraData(Inst.FieldCall, data[@backingInt(body[3])].pl_node.payload_index);
+    if (call.data.obj_ptr != body[1].toRef()) return error.UnsupportedSignature;
+    return .{ .name = zir.nullTerminatedString(call.data.field_name_start), .inst = body[3], .start = call.end, .count = call.data.flags.args_len, .params = &.{} };
+}
+
 pub fn directCall(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []const Inst.Index) Error!Call {
     const tags = zir.instructions.items(.tag);
     const data = zir.instructions.items(.data);
@@ -872,6 +884,10 @@ pub fn castTarget(zir: Zir, ref: Inst.Ref) Error!Inst.Ref {
             else => return error.UnsupportedSignature,
         },
         .call, .field_call, .reify_int => {
+            if (tags[@backingInt(last)] == .field_call and tags[@backingInt(body[0])] == .import) {
+                _ = try importedCall(zir, body[0 .. body.len - 1]);
+                return inner;
+            }
             for (body[0 .. body.len - 2]) |item| {
                 const arg = zir.instructions.get(@backingInt(item));
                 switch (arg.tag) {

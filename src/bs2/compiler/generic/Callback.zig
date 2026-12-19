@@ -22,16 +22,23 @@ outer: []const Binding,
 
 pub const Parameter = union(enum) { ref: Inst.Ref, array: generic.Array, callback: []const Inst.Index };
 
+// A syntax-only caller can check literal conventions. A Program can also
+// resolve the selected arm of a target-dependent convention.
+fn sourceZir(source: anytype) Zir {
+    return if (@TypeOf(source) == Zir) source else source.zir;
+}
+
 /// Pass a parameter or field type body, including its final break. Null
 /// leaves other types to the caller. params borrows buf (unspecified on
 /// error); all refs belong to zir.
-pub fn decode(zir: Zir, body: []const Inst.Index, buf: []Parameter) !?Callback {
+pub fn decode(source: anytype, body: []const Inst.Index, buf: []Parameter) !?Callback {
+    const zir = sourceZir(source);
     const tags = zir.instructions.items(.tag);
     const data = zir.instructions.items(.data);
     const end = body[body.len - 1];
     if (tags[@backingInt(end)] != .break_inline) return error.UnsupportedSignature;
     const index = data[@backingInt(end)].@"break".operand.toIndex() orelse return null;
-    var proto = try decodePointer(zir, index, buf, &.{}) orelse return null;
+    var proto = try decodePointer(source, index, buf, &.{}) orelse return null;
     const ptr = data[@backingInt(index)].ptr_type;
     const elem = zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type;
     if (body.len < 3 or body[0].toRef() != elem or body[body.len - 2] != index) return error.UnsupportedSignature;
@@ -51,14 +58,15 @@ pub const Binding = struct {
 };
 
 /// Only direct references to preceding type parameters can be substituted.
-pub fn decodePointer(zir: Zir, index: Inst.Index, buf: []Parameter, outer: []const Binding) !?Callback {
+pub fn decodePointer(source: anytype, index: Inst.Index, buf: []Parameter, outer: []const Binding) !?Callback {
+    const zir = sourceZir(source);
     const tags = zir.instructions.items(.tag);
     const data = zir.instructions.items(.data);
     if (tags[@backingInt(index)] != .ptr_type) return null;
     const ptr = data[@backingInt(index)].ptr_type;
     const pointer = zir.extraData(Inst.PtrType, ptr.payload_index);
     const block = pointer.data.elem_type.toIndex() orelse return null;
-    var proto = try decodeFunction(zir, block, buf, outer) orelse return null;
+    var proto = try decodeFunction(source, block, buf, outer) orelse return null;
     var flags = ptr.flags;
     flags.has_align = false;
     if (ptr.size != .one or @as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
@@ -67,7 +75,8 @@ pub fn decodePointer(zir: Zir, index: Inst.Index, buf: []Parameter, outer: []con
 }
 
 /// An explicit C convention precedes the prototype's return expression.
-pub fn resultStart(zir: Zir, func: Inst.Index, inner: []const Inst.Index, n: usize) !usize {
+pub fn resultStart(source: anytype, func: Inst.Index, inner: []const Inst.Index, n: usize) !usize {
+    const zir = sourceZir(source);
     const tags = zir.instructions.items(.tag);
     const data = zir.instructions.items(.data);
     if (tags[@backingInt(func)] == .func_fancy) {
@@ -80,6 +89,7 @@ pub fn resultStart(zir: Zir, func: Inst.Index, inner: []const Inst.Index, n: usi
             const ty = zir.instructions.get(@backingInt(inner[n]));
             if (ty.tag != .extended or ty.data.extended.opcode != .std_lang_value or ty.data.extended.small != @backingInt(Inst.StdLangValue.calling_convention)) return error.UnsupportedCallConv;
             var cc = inner[n + 1];
+            if (@TypeOf(source) != Zir and tags[@backingInt(cc)] == .block) cc = try source.conventionLiteral(cc);
             if (tags[@backingInt(cc)] == .block_comptime) {
                 const b = zir.extraData(Inst.BlockComptime, data[@backingInt(cc)].pl_node.payload_index);
                 const body = zir.bodySlice(b.end, b.data.body_len);
@@ -95,7 +105,8 @@ pub fn resultStart(zir: Zir, func: Inst.Index, inner: []const Inst.Index, n: usi
     return n;
 }
 
-pub fn decodeFunction(zir: Zir, block: Inst.Index, buf: []Parameter, outer: []const Binding) !?Callback {
+pub fn decodeFunction(source: anytype, block: Inst.Index, buf: []Parameter, outer: []const Binding) !?Callback {
+    const zir = sourceZir(source);
     const tags = zir.instructions.items(.tag);
     const data = zir.instructions.items(.data);
     if (tags[@backingInt(block)] != .block_inline) return null;
@@ -105,7 +116,7 @@ pub fn decodeFunction(zir: Zir, block: Inst.Index, buf: []Parameter, outer: []co
     if (tags[@backingInt(func)] != .func and tags[@backingInt(func)] != .func_fancy) return null;
     const info = zir.getFnInfo(func);
     const n = info.total_params_len;
-    const result_start = try resultStart(zir, func, inner, n);
+    const result_start = try resultStart(source, func, inner, n);
     // fnProtoExprInner emits the return expression between the parameters
     // and the function, rather than in a separate declaration return body.
     if (info.param_body_inst != block or info.body.len != 0 or inner[inner.len - 2] != func) return error.UnsupportedSignature;

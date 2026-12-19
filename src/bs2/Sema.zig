@@ -3958,7 +3958,7 @@ fn localFunction(s: *Sema, ordinal: usize, decl: Program.Decl) !Local {
     const scope = try s.symbols.create(Program.Enclosing);
     scope.* = try s.localScope(ordinal);
     const key = try s.symbols.create(Program.Argument.Callback);
-    key.* = .{ .file = s.file.path, .name = s.file.program.zir.nullTerminatedString(decl.name), .factory_args = &.{}, .local = scope };
+    key.* = .{ .file = s.file.path, .name = s.file.program.zir.nullTerminatedString(decl.name), .factory_args = null, .local = scope };
     return .{ .function = .{ .returned = key } };
 }
 
@@ -19469,7 +19469,7 @@ fn callbackScope(s: *Sema, value: Callback) CallScope {
     // returned key's revision-owned captures in a replayable dependency.
     if (value == .returned and s.caller.enclosing == null) {
         const key = value.returned;
-        if (key.local == null and key.factory_args.len == 0 and std.mem.eql(u8, key.file, s.file.path)) return .lexical;
+        if (key.local == null and key.factory_args == null and std.mem.eql(u8, key.file, s.file.path)) return .lexical;
     }
     return .{ .callback = value };
 }
@@ -41981,6 +41981,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
         if (element.hasLanes()) continue;
         if (element.* == .sequence) {
             const seq = element.sequence;
+            if (seq.array and seq.initializer != null) continue;
             if (seq.array_ptr and seq.elem.same(.{ .scalar = .{ .integer = byte } })) continue;
             if ((try seq.sliceInfo(s)).child == byte) continue;
         }
@@ -42042,6 +42043,23 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *Call
         },
         .sequence => |seq| {
             if (seq.local_storage) frame.local.data = true;
+            if (seq.array) {
+                if (!is_comptime or seq.writer != .none or seq.initializer == null) return error.UnsupportedSignature;
+                // Only immutable scalar literals have an initializer here. Check
+                // their actual stores, including values folded from layout queries.
+                if (seq.ptr >= seq.len or s.values.items[seq.ptr].kind != .alloc) return error.RuntimeArgument;
+                if (seq.len - seq.ptr > remaining.*) return error.BudgetExceeded;
+                remaining.* -= seq.len - seq.ptr;
+                var count: usize = 0;
+                for (s.values.items[seq.ptr..seq.len]) |v| {
+                    if (v.kind != .store or v.kind.store.ptr != seq.ptr) continue;
+                    if (s.values.items[v.kind.store.value].kind != .constant) return error.RuntimeArgument;
+                    count += 1;
+                }
+                if (count != try seq.fixedLen(s) + @as(usize, @intFromBool(seq.sentinel != null))) return error.RuntimeArgument;
+                needs_expansion = true;
+                continue;
+            }
             if (!is_comptime) continue;
             const ptr = s.values.items[seq.ptr].kind;
             if (ptr != .data or s.values.items[seq.len].kind != .constant) return error.RuntimeArgument;
@@ -42481,8 +42499,7 @@ fn callback(s: *Sema, key: *const Program.Argument.Callback) !Files.Decl {
     }
     const index = p.decls.getIndex(key.name) orelse return error.UnknownFunction;
     const decl = file.declaration(index);
-    const args = key.factory_args;
-    if (args.len == 0) return decl;
+    const args = key.factory_args orelse return decl;
     // Only a single return of an anonymous struct member. Resolve each
     // capture against this revision's parameters, not its capture order.
     var site: Program.generic.Site = .declaration;
@@ -42498,7 +42515,16 @@ fn returnedMethod(s: *Sema, file: *const Files.File, index: usize, spec: Program
         if (!param.is_comptime or param.isTypeArgument() != (arg == .type_arg or arg == .record_type)) return error.UnsupportedSignature;
     }
     const info = p.zir.getFnInfo((try p.result(decl.decl.value_body.?)).toIndex().?);
-    const body = info.body;
+    var body = info.body;
+    if (body.len == 6 and p.tag(body[0]) == .ret_type and p.tag(body[1]) == .dbg_stmt and p.tag(body[2]) == .block_comptime and
+        p.tag(body[3]) == .ensure_result_used and p.data(body[3]).un_node.operand == body[2].toRef() and
+        p.tag(body[4]) == .restore_err_ret_index_unconditional and p.tag(body[5]) == .ret_implicit)
+    {
+        const node = p.data(body[2]).pl_node.src_node.toAbsolute(p.tree.nodeData(decl.decl.src_node).node_and_node[0]);
+        var returns = false;
+        body = try comptime_call.blockBody(p.tree, p.zir, node, body[2], &returns);
+        if (!returns or body.len == 0) return error.UnsupportedBody;
+    }
     const last = body[body.len - 1];
     if (p.tag(last) != .ret_node) return error.UnsupportedBody;
     const load = p.data(last).un_node.operand;
@@ -42548,7 +42574,7 @@ fn declSignature(s: *Sema, decl: Files.Decl) !Program.Signature {
 fn fileCallback(s: *Sema, decl: Files.Decl) !*const Program.Argument.Callback {
     if (decl.decl.linkage != .normal) return error.UnsupportedSignature;
     const key = try s.symbols.create(Program.Argument.Callback);
-    key.* = .{ .file = decl.file.path, .name = decl.file.program.zir.nullTerminatedString(decl.decl.name), .factory_args = &.{}, .local = null };
+    key.* = .{ .file = decl.file.path, .name = decl.file.program.zir.nullTerminatedString(decl.decl.name), .factory_args = null, .local = null };
     if (decl.enclosing) |scope| {
         const local = try s.symbols.create(Program.Enclosing);
         local.* = scope;
@@ -45166,6 +45192,12 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     op.inferred = .{ .word = try s.bareErrorWord(ty.bare_error, value) };
                     break :blk .fixed;
                 }
+                if (value == .anonymous and value.anonymous.inferred) {
+                    if (value.anonymous.ty.fields == null) return error.UnsupportedSignature;
+                    var remaining: usize = 4096;
+                    _ = try s.checkTuple(value.anonymous.values, param.is_comptime, &frame, &remaining, 0);
+                    break :blk try named.inlineLocal(index, value);
+                }
                 if (param.is_comptime and value != .tuple) {
                     if (value == .open_void or (value == .fallible and value.fallible.ty == .error_void)) {
                         const status = if (value == .open_void) value.open_void.ref else value.fallible.value;
@@ -45351,15 +45383,6 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 if (value == .empty_tuple_ptr) {
                     inline_only = true;
                     break :blk .{ .inline_tuple = value.empty_tuple_ptr };
-                }
-                if (value == .anonymous and value.anonymous.inferred) {
-                    if (value.anonymous.ty.fields == null) return error.UnsupportedSignature;
-                    var remaining: usize = 4096;
-                    _ = try s.checkTuple(value.anonymous.values, false, &frame, &remaining, 0);
-                    const local = try s.arena.create(Local);
-                    local.* = value;
-                    named.inline_locals[index] = local;
-                    break :blk .inline_local;
                 }
                 if (value == .tuple) {
                     tuples[index] = value.tuple;
@@ -45954,8 +45977,11 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         if (s.evaluations.items.len >= 1024) return error.BudgetExceeded;
         try s.evaluations.append(s.arena, .{ .order = order, .reached = reached.items });
         if (kind == .function and spec.?.result == .prototype and !returns_type_function) {
-            if (decl.enclosing != null or instance.len == 0 or instance[0] != .type_arg) return error.UnsupportedSignature;
-            for (instance[1..]) |arg| if (arg != .value_arg) return error.UnsupportedSignature;
+            if (decl.enclosing != null) return error.UnsupportedSignature;
+            if (instance.len != 0) {
+                if (instance[0] != .type_arg) return error.UnsupportedSignature;
+                for (instance[1..]) |arg| if (arg != .value_arg) return error.UnsupportedSignature;
+            }
             const key = try s.symbols.create(Program.Argument.Callback);
             key.* = .{ .file = decl.file.path, .name = callee.zir.nullTerminatedString(decl.decl.name), .factory_args = instance, .local = null };
             try sig.checkCallback(callee, spec.?.result.prototype, &try s.callbackSignature(key));

@@ -164,6 +164,73 @@ test "a factory freezes tuples built from function parameters across edits" {
     try tests.checkSource(&s, head ++ " - b.t[1]; }", "start", 313);
 }
 
+test "a zero-argument factory returns the method, not the factory" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "fn make() fn (u8) u8 { comptime { return struct { fn add(x: u8) ";
+    const tail = " { return x + 7; } }.add; } } export fn start() u8 { const f = make(); return f(35); }";
+    try tests.checkSource(&s, head ++ "u8" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "u16" ++ tail, "start"));
+}
+
+test "comptime anytype checks array elements and anonymous fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn pick(comptime a: anytype) u8 { return a[0][1]; }
+        \\fn field(comptime a: anytype) u8 { return a.n; }
+    ;
+    try tests.checkSource(&s, head ++ "export fn start() u8 { return pick(.{[_]u8{9, @sizeOf(u16)}}) + field(.{.n = @sizeOf([40]u8)}); }", "start", 42);
+    const runtime = head ++ "export fn start() u8 { return use(42); } fn use(x: u8) u8 { return ";
+    try testing.expectError(error.RuntimeArgument, s.compile(runtime ++ "pick(.{[_]u8{9, x}}); }", "start"));
+    try testing.expectError(error.RuntimeArgument, s.compile(runtime ++ "field(.{.n = x}); }", "start"));
+}
+
+test "the target selects the convention of both an extern field and its method" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const builtin = @import("builtin");
+        \\export fn start() u8 {
+        \\    const S = extern struct {
+        \\        f: *const fn () callconv(if (builtin.target.cpu.arch == .x86) .auto else .c) u8,
+        \\        fn get()
+    ;
+    const tail = " u8 { return 42; } }; var s: S = undefined; s.f = S.get; return s.f(); }";
+    try tests.checkSource(&s, head ++ " callconv(if (builtin.target.cpu.arch == .x86_64) .c else .auto)" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ tail, "start"));
+}
+
+test "a convention switch reads the current constant before laying out an anonymous result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn wrap(x: u8) callconv(blk: {
+        \\    const v: struct { key: u8 } = .{ .key = choice };
+        \\    break :blk switch (v.key) { 3 => .c, else => .auto };
+        \\}) struct { n: u8 } { return .{ .n = x + 2 }; }
+        \\export fn start() u8 { return wrap(40).n; }
+    ;
+    try tests.checkSource(&s, "const choice = 4;" ++ source, "start", 42);
+    try testing.expectError(error.UnsupportedSignature, s.compile("const choice = 3;" ++ source, "start"));
+}
+
+test "an imported factory has the same identity in a return type and a local annotation" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const lib: Session.Source = .{ .path = "lib.zig", .bytes =
+        \\pub fn Box(comptime T: type) type {
+        \\    return struct { n: T, pub const init: @This() = .{ .n = 42 }; };
+        \\}
+    };
+    const head = "fn get() @import(\"lib.zig\").Box(u8) { const x: @import(\"lib.zig\").Box(";
+    const tail = ") = .init; return x; } export fn start() u8 { return get().n; }";
+    var root: Session.Source = .{ .path = "root.zig", .bytes = head ++ "u8" ++ tail };
+    try tests.checkFiles(&s, &.{ root, lib }, "start", 42);
+    root.bytes = head ++ "u16" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&.{ root, lib }, "start"));
+}
+
 test "an anytype borrow divides the caller's wide integer in place" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

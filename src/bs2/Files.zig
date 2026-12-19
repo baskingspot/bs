@@ -283,9 +283,9 @@ pub const Decl = struct {
                     try writeType(&name.writer, view.result);
                 }
                 if (key.local) |e| try name.writer.print("L{d}:{s}", .{ e.prefix.len, e.prefix });
-                if (key.factory_args.len == 0) try name.writer.writeByte('F') else try name.writer.print("G{d}:", .{key.factory_args.len});
+                if (key.factory_args) |bindings| try name.writer.print("G{d}:", .{bindings.len}) else try name.writer.writeByte('F');
                 try name.writer.print("{d}:{s}{d}:{s}", .{ key.file.len, key.file, key.name.len, key.name });
-                for (key.factory_args) |binding| switch (binding) {
+                for (key.factory_args orelse &.{}) |binding| switch (binding) {
                     .type_arg => |ty| try writeType(&name.writer, ty),
                     .value_arg => |v| try writeValue(&name.writer, v),
                     else => unreachable,
@@ -730,7 +730,7 @@ pub fn factoryCallback(files: *Files, scratch: Allocator, caller: *const File, e
     const owner = &target.file.program;
     if (owner.decls.values()[target.index].linkage != .normal) return error.UnsupportedSignature;
     const key = try scratch.create(Program.Argument.Callback);
-    key.* = .{ .file = target.file.path, .name = owner.decls.keys()[target.index], .factory_args = &.{}, .local = null };
+    key.* = .{ .file = target.file.path, .name = owner.decls.keys()[target.index], .factory_args = null, .local = null };
     return key;
 }
 
