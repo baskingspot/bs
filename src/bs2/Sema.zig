@@ -2520,7 +2520,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                     const query: LayoutQuery = .{ .sema = s, .file = s.file };
                     const len = try query.length(array.len, 0);
                     const lane = try (try s.boundType(array.elem_type)).integer();
-                    if (lane.bits() == 0 or lane.bits() > 64 or len > max_vector_lanes) return error.UnsupportedBody;
+                    if (lane.bits() > 64 or len > max_vector_lanes) return error.UnsupportedBody;
                     const values = try s.arena.alloc(?Literal, len);
                     @memset(values, null);
                     try s.locals.put(s.arena, store.lhs, .{ .comptime_array = .{ .runtime_depth = s.runtime_depth, .slots = .{ .integers = .{ .lane = lane, .values = values } } } });
@@ -3699,22 +3699,8 @@ fn localConstant(s: *Sema, ordinal: usize, decl: Program.Decl, depth: u32) anyer
     }
     if (ref.toIndex()) |idx| switch (p.tag(idx)) {
         .as_node => if (try s.addressConstant(ordinal, decl)) |value| return value,
-        .call => factory: {
-            // A namespace is an analysis value, not a scalar the comptime
-            // interpreter can return. Expand the sibling in its own scope.
-            if (decl.type_body != null or lane != null) break :factory;
-            const callee = p.zir.extraData(Inst.Call, p.data(idx).pl_node.payload_index).data.callee;
-            if (p.tag(callee.toIndex() orelse break :factory) != .decl_val) break :factory;
-            const member = try names.findMember(&p.zir, .checked, s.namespaces.items[ordinal].decls, try p.declName(callee)) orelse break :factory;
-            const method = namespace.method(&p.zir, member) orelse break :factory;
-            if (p.zir.getFnInfo(method.function).ret_ty_ref != .type_type) break :factory;
-            if (s.inline_depth >= 16) return error.DepthExceeded;
-            const scope = try s.localScope(ordinal);
-            var child = init(s.arena, s.symbols, s.files, .{ .file = s.file, .decl = decl, .symbol = scope.prefix, .enclosing = scope, .instance = &.{} }, s.evaluation);
-            child.inline_depth = s.inline_depth + 1;
-            child.resumeOutput(s);
-            defer s.resumeOutput(&child);
-            return child.lowerCall(idx, depth + 1);
+        .call, .field_call => if (decl.type_body == null and lane == null) {
+            if (try s.localTypeCall(ordinal, decl, idx, depth)) |value| return value;
         },
         .func, .func_inferred, .func_fancy => return s.localFunction(ordinal, decl),
         .extended => if (namespace.container(&p.zir, decl) != null) switch (p.data(idx).extended.opcode) {
@@ -3731,6 +3717,45 @@ fn localConstant(s: *Sema, ordinal: usize, decl: Program.Decl, depth: u32) anyer
     try s.scalars.append(s.arena, observation);
     s.next_order += 1;
     return s.scalarLocal(observation.read.value);
+}
+
+// Type results belong to the lowering, not to the scalar observation log.
+// Resolve the initializer in the member's scope, including imported factories.
+fn localTypeCall(s: *Sema, ordinal: usize, decl: Program.Decl, idx: Inst.Index, depth: u32) !?Local {
+    if (s.locals.get(idx.toRef())) |local| return local;
+    if (s.inline_depth >= 16) return error.DepthExceeded;
+    const p = &s.file.program;
+    const payload = p.data(idx).pl_node.payload_index;
+    var fields: [names.max_fields][]const u8 = undefined;
+    const target = if (p.tag(idx) == .call) blk: {
+        const callee = p.zir.extraData(Inst.Call, payload).data.callee;
+        if (p.tag(callee.toIndex() orelse return null) != .decl_val) return null;
+        break :blk names.Path.decl(try p.declName(callee));
+    } else blk: {
+        const call = p.zir.extraData(Inst.FieldCall, payload).data;
+        break :blk names.readLexical(&p.zir, call.obj_ptr, p.zir.nullTerminatedString(call.field_name_start), &fields) catch return null;
+    };
+    const scope = try s.localScope(ordinal);
+    var child = init(s.arena, s.symbols, s.files, .{ .file = s.file, .decl = decl, .symbol = scope.prefix, .enclosing = scope, .instance = &.{} }, s.evaluation);
+    child.baseline = decl.src_node;
+    child.inline_depth = s.inline_depth + 1;
+    var reached: std.ArrayList(Files.Namespace) = .empty;
+    var origin: Files.Origin = .empty;
+    const bound = child.resolve(target, .lexical, &reached, &origin, null) catch |err| switch (err) {
+        error.OutOfMemory, error.MissingFile => return err,
+        else => return null,
+    };
+    const file = &bound.file.program;
+    if (file.tree.nodeTag(bound.decl.src_node) != .fn_decl) return null;
+    const func = (try file.result(bound.decl.value_body.?)).toIndex().?;
+    if (file.zir.getFnInfo(func).ret_ty_ref != .type_type) return null;
+    child.resumeOutput(s);
+    defer s.resumeOutput(&child);
+    const value = try child.lowerCall(idx, depth + 1);
+    // A repeated reference, including inside an inline loop, must not spend
+    // the branch quota on the same constant again.
+    if (value == .enum_type) try s.locals.put(s.arena, idx.toRef(), value);
+    return value;
 }
 
 fn localVector(s: *Sema, lane: ?Program.TypeValue, value: Local) !Local {
@@ -10689,6 +10714,13 @@ const NamedParams = struct {
         return local;
     }
 
+    // A member name alone cannot reconstruct a computed enum in the callee.
+    fn inlineEnum(params: *NamedParams, index: usize, call: Inst.Index, ty: *const Enum, input: Local) !Program.Argument {
+        const value = try params.sema.enumValue(call, ty, input);
+        if (params.sema.knownEnumTag(value) == null) return error.RuntimeArgument;
+        return params.inlineLocal(index, value);
+    }
+
     // Direct calls can keep the known tag in the expansion. Callbacks and
     // optionals use a pointer to a private snapshot including the runtime tag.
     const UnionArg = struct {
@@ -10712,6 +10744,9 @@ const NamedParams = struct {
         var fields: [names.max_fields][]const u8 = undefined;
         const p = &params.file.program;
         const path = try names.read(&p.zir, ref, null, &fields);
+        if (params.enclosing) |e| if (e.source != null and e.factory == null and params.file == s.file and path.start == .decl and path.fields.len == 0) {
+            if (try s.localReifiedEnum(e.owner, path.start.decl)) |ty| return .{ .value = .{ .enum_type = ty } };
+        };
         var reached: std.ArrayList(Files.Namespace) = .empty;
         const sibling = if (params.enclosing != null and path.start == .decl and path.fields.len == 0) blk: {
             const scope = params.enclosing.?.container();
@@ -12287,18 +12322,10 @@ fn reifyEnum(s: *Sema, i: Inst.Index) !*const Enum {
     const tag = if (empty) Program.zero_bit else if (backing == .layout_int) backing.layout_int else try backing.integer();
     if (tag.bits() > 64) return error.UnsupportedEnum;
     const mode = std.meta.stringToEnum(std.lang.Type.Enum.Mode, try literalName(p, args.mode)) orelse return error.TypeMismatch;
-    const name_refs = try s.enumOperands(args.field_names, null);
-    const value_refs = try s.enumOperands(args.field_values, tag);
-    if (empty and (mode != .exhaustive or name_refs.len != 0 or value_refs.len != 0)) return error.TypeMismatch;
+    const labels = try s.reifiedLabels(args.field_names);
+    const values = try s.reifiedTags(args.field_values, tag);
+    if (empty and (mode != .exhaustive or labels.len != 0 or values.len != 0)) return error.TypeMismatch;
     const key: Enum.Key = .{ .file = s.file, .index = i, .capture = if (empty) null else tag };
-    const labels = try s.reifiedNames(name_refs);
-    const values = try s.arena.alloc(Int.Literal, value_refs.len);
-    for (values, value_refs) |*value, ref| {
-        if (s.locals.get(ref)) |local| {
-            if (local != .integer) return error.TypeMismatch;
-            value.* = s.knownInt(local.integer) orelse return error.RuntimeArgument;
-        } else value.* = try p.integer(ref);
-    }
     const input: Enum.Reification = .{ .site = key, .nonexhaustive = mode == .nonexhaustive, .labels = labels, .values = values };
     const pool = &s.evaluation.reified_enums;
     if (pool.get(input)) |ty| return ty;
@@ -12609,19 +12636,46 @@ fn inlineArrayOperand(s: *Sema, ref: Inst.Ref) ?InlineArray {
     return if (local == .comptime_array) local.comptime_array else null;
 }
 
-fn reifyUnion(s: *Sema, i: Inst.Index) !Local {
+fn reifiedTags(s: *Sema, operand: Inst.Ref, tag: Int) ![]const Int.Literal {
     const p = &s.file.program;
-    const args = p.zir.extraData(Inst.ReifyUnion, p.data(i).extended.operand).data;
-    const layout = std.meta.stringToEnum(std.lang.Type.ContainerLayout, try literalName(p, args.layout)) orelse return error.TypeMismatch;
-    const labels = if (s.inlineArrayOperand(args.field_names)) |a| blk: {
+    const ptr = try p.typeOperand(operand);
+    if (ptr.toIndex()) |index| if (p.tag(index) == .ref) {
+        const root = referenceBase(p, ptr).toIndex() orelse return error.TypeMismatch;
+        if (!error_flow.isCall(p.tag(root))) return error.UnsupportedEnum;
+        // The contextual slice coerces each comptime lane to the backing
+        // integer. enum_tags.reify checks representability and uniqueness.
+        const result = (try s.evaluate(s.caller, root, p.data(root).pl_node.src_node.toAbsolute(s.baseline))).result;
+        if (result != .vector or result.vector != .words) return error.TypeMismatch;
+        return result.vector.words.values;
+    };
+    const value_refs = try s.enumOperands(operand, tag);
+    const values = try s.arena.alloc(Int.Literal, value_refs.len);
+    for (values, value_refs) |*value, ref| {
+        if (s.locals.get(ref)) |local| {
+            if (local != .integer) return error.TypeMismatch;
+            value.* = s.knownInt(local.integer) orelse return error.RuntimeArgument;
+        } else value.* = try p.integer(ref);
+    }
+    return values;
+}
+
+fn reifiedLabels(s: *Sema, operand: Inst.Ref) ![]const []const u8 {
+    return if (s.inlineArrayOperand(operand)) |a| blk: {
         if (a.slots != .names) return error.TypeMismatch;
         break :blk try InlineArray.freeze([]const u8, s.arena, a.slots.names);
-    } else if (try s.reflectedOperand(args.field_names)) |list| blk: {
+    } else if (try s.reflectedOperand(operand)) |list| blk: {
         if (list != .field_names) return error.TypeMismatch;
         const names_list = try s.arena.alloc([]const u8, list.len());
         for (names_list, 0..) |*name, index| name.* = try s.fieldName(list.field_names, index);
         break :blk names_list;
-    } else try s.reifiedNames(try s.enumOperands(args.field_names, null));
+    } else try s.reifiedNames(try s.enumOperands(operand, null));
+}
+
+fn reifyUnion(s: *Sema, i: Inst.Index) !Local {
+    const p = &s.file.program;
+    const args = p.zir.extraData(Inst.ReifyUnion, p.data(i).extended.operand).data;
+    const layout = std.meta.stringToEnum(std.lang.Type.ContainerLayout, try literalName(p, args.layout)) orelse return error.TypeMismatch;
+    const labels = try s.reifiedLabels(args.field_names);
     var scopes: []const ?names.Container = &.{};
     const types = if (s.inlineArrayOperand(args.field_types)) |a| blk: {
         if (a.slots != .types) return error.TypeMismatch;
@@ -13280,6 +13334,20 @@ fn errorField(s: *Sema, target: Inst.Ref, name: []const u8, depth: u32) !?Local 
     return .{ .error_literal = try .field(set, name) };
 }
 
+fn localReifiedEnum(s: *Sema, owner: Inst.Index, name: []const u8) !?*const Enum {
+    const p = &s.file.program;
+    const ordinal = s.localOrdinal(owner) catch return null;
+    const decl = s.localMember(ordinal, name) catch |err| switch (err) {
+        error.MissingMember => return null,
+        else => return err,
+    };
+    if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
+    const root = (try p.result(decl.value_body.?)).toIndex() orelse return null;
+    if (p.tag(root) != .call and p.tag(root) != .field_call) return null;
+    const local = try s.localTypeCall(ordinal, decl, root, 0) orelse return null;
+    return if (local == .enum_type) local.enum_type else null;
+}
+
 fn enumTarget(s: *Sema, target: Inst.Ref) anyerror!?*const Enum {
     const p = &s.file.program;
     const ref = Program.generic.castTarget(p.zir, target) catch return null;
@@ -13303,8 +13371,8 @@ fn enumTarget(s: *Sema, target: Inst.Ref) anyerror!?*const Enum {
     if (ref.toIndex()) |i| if (p.tag(i) == .extended and p.data(i).extended.opcode == .enum_decl)
         return s.fileEnum(s.file, i, null);
     if (ref.toIndex()) |i| if (p.tag(i) == .field_ptr_load) {
-        if (namespace.projection(&p.zir, ref) != null) {
-            const child = try s.localContainer(ref) orelse return null;
+        if (namespace.projection(&p.zir, ref)) |field| {
+            const child = try s.localContainer(ref) orelse return s.localReifiedEnum(field.owner, field.name);
             return if (p.data(child).extended.opcode == .enum_decl) try s.fileEnum(s.file, child, null) else null;
         }
         return s.namedEnum(try s.importPath(ref) orelse return null, false);
@@ -40482,9 +40550,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 break :blk try named.inlineLocal(index, value);
             } else if (param.is_comptime and !param.optional and param.ty == .parameter and instance[param.ty.parameter] == .inline_enum) blk: {
                 const e = instance[param.ty.parameter].inline_enum;
-                const value = try s.enumValue(i, e, try s.enumArgument(i, arg, depth + 1, e));
-                if (s.knownEnumTag(value) == null) return error.RuntimeArgument;
-                break :blk try named.inlineLocal(index, value);
+                break :blk try named.inlineEnum(index, i, e, try s.enumArgument(i, arg, depth + 1, e));
             } else if (Program.Signature.namedComptime(callee, param)) blk: {
                 const resolved = try named.namedComptimeType(param.ty.ref);
                 if (resolved == .source_location) {
@@ -40506,6 +40572,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 defer s.comptime_argument = previous;
                 s.comptime_argument = true;
                 var value = try s.enumArgument(i, arg, depth + 1, expected.enum_type);
+                const key = expected.enum_type.key;
+                if (!param.optional and key.file.program.data(key.index).extended.opcode == .reify_enum)
+                    break :blk try named.inlineEnum(index, i, expected.enum_type, value);
                 if (param.optional and value == .optional_enum) {
                     const opt = value.optional_enum;
                     if (opt.ty != expected.enum_type) return error.TypeMismatch;
@@ -40631,7 +40700,12 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 const start = s.values.items.len;
                 var captured: ErrorNames = .empty;
                 const direct = if (!param.is_comptime and op.value == null) try s.inferredCall(arg, depth + 1, &captured) else null;
-                const value = if (op.value) |v| v.* else direct orelse try s.inferArgument(i, arg, depth + 1);
+                var value = if (op.value) |v| v.* else direct orelse try s.inferArgument(i, arg, depth + 1);
+                if (value == .enum_mode) {
+                    const ty = try s.resolveType(s.file, .init(.{ .import = "std" }, &.{ "lang", "Type", "Enum", "Mode" }), null);
+                    if (ty != .enum_type) return error.TypeMismatch;
+                    value = try s.enumValue(i, ty.enum_type, .{ .enum_literal = @tagName(value.enum_mode) });
+                }
                 if (param.ty == .type_of and value != .tuple) return error.TypeMismatch;
                 if (value == .enum_literal) break :blk try named.inlineLocal(index, value);
                 if (value == .source_location) break :blk .{ .source_location = value.source_location };

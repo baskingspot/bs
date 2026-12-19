@@ -358,6 +358,77 @@ test "an anonymous enum parameter resolves a computed tag in its backing type" {
     , "start", 1);
 }
 
+test "@Enum consumes reflected names and computed tags in a sibling comptime parameter" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const lib =
+        \\inline fn tags() @Vector(2, u16) { return @as(@Vector(2, u16), .{9, 2}); }
+        \\pub fn make(comptime T: type) type {
+        \\    const names = @typeInfo(T).@"struct".field_names;
+        \\    return @Enum(u8, .exhaustive, names, &tags());
+        \\}
+    ;
+    const prefix =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        const E = lib.make(struct { z: bool, a: bool });
+        \\        fn get(comptime tag: E, n: u8) u8 { return @backingInt(tag) + n; }
+        \\    };
+        \\    const A = S.E;
+        \\    const B = @Enum(u8, .exhaustive, &.{"z", "a"}, &.{9, 2});
+        \\    if (A == B or @backingInt(A.z) != 9) return 1;
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = prefix ++ "return S.get(@as(S.E, @fromBackingInt(2)), 40); }" },
+        .{ .path = "lib.zig", .bytes = lib },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = prefix ++ "return S.get(B.a, 40); }";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
+test "@Enum accepts a computed singleton vector with zero-bit lanes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn tags(comptime T: type) @Vector(1, T) {
+        \\    comptime {
+        \\        var out: [1]T = undefined;
+        \\        for (&out, 0..) |*element, i| element.* = @as(T, @intCast(i));
+        \\        return @as(@Vector(1, T), out);
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const E = @Enum(u0, .exhaustive, &.{"one"}, &tags(u0));
+        \\    return @backingInt(E.one);
+        \\}
+    , "start", 0);
+}
+
+test "reflected enum modes retain the language enum type through anytype" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const std = @import("std");
+        \\fn equal(a: anytype, b: anytype) bool {
+        \\    if (@TypeOf(a) != @TypeOf(b)) return false;
+        \\    return a == b;
+        \\}
+        \\export fn start() u8 {
+        \\    const E = @Enum(u8, .exhaustive, &.{"a"}, &.{2});
+        \\    if (!equal(std.builtin.Type.Enum.Mode.exhaustive, @typeInfo(E).@"enum".mode)) return 1;
+        \\    if (equal(std.builtin.Type.Enum.Mode.nonexhaustive, @typeInfo(E).@"enum".mode)) return 2;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes = "pub const Type = union(enum) { pub const Enum = struct { pub const Mode = enum { exhaustive, nonexhaustive }; }; };" },
+    }, "start", 42);
+}
+
 test "@Enum factory identity depends on the evaluated backing and tags" {
     var s = Session.init(gpa);
     defer s.deinit();
