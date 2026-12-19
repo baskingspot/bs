@@ -911,6 +911,26 @@ test "try unwraps the optional before propagating the error" {
     try tests.checkSource(&s, source ++ "0" ++ tail, "start", error.ReachedUnreachable);
 }
 
+test "local methods return optional captured error sets" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const E = error{ Z, A };
+        \\    const S = struct {
+        \\        fn choose(n: u8) ?E {
+        \\            if (n == 2) return E.A;
+        \\            return if (n == 0) null else E.Z;
+        \\        }
+        \\    };
+        \\    if (null != S.choose(0)) return 1;
+        \\    if (error.Z != S.choose(1).?) return 2;
+        \\    if (error.A != S.choose(2).?) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "optional errors preserve null and names across private calls" {
     var s = Session.init(gpa);
     defer s.deinit();

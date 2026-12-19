@@ -37920,7 +37920,7 @@ fn freezeCaptures(s: *Sema, factory: *Program.Factory) !void {
         if (std.mem.findScalar(Inst.Index, params, item.instruction) != null) continue;
         if (factory.origin == .file or params.len != 0) break;
         switch (p.tag(item.instruction)) {
-            .decl_val, .extended, .optional_payload_unsafe => continue,
+            .decl_val, .extended, .error_set_decl, .optional_payload_unsafe => continue,
             else => if (!directLiteral(p, item.instruction)) break,
         }
     } else return;
