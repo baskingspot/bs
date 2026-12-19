@@ -1079,6 +1079,26 @@ test "optional enum returns reject another declaration with the same tags" {
     try testing.expectError(error.TypeMismatch, s.begin(fallible ++ "fn forward() !?B { return pick(); }", "start"));
 }
 
+test "generic optional enum returns keep the reification site" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn pick(comptime T: type, present: bool) ?T {
+        \\    if (present) return .ok;
+        \\    return null;
+        \\}
+        \\export fn start() u8 {
+        \\    const A = @Enum(u8, .exhaustive, &.{"ok"}, &.{42});
+        \\    const B = @Enum(u8, .exhaustive, &.{"ok"}, &.{42});
+        \\    if (pick(A, false) != null) return 1;
+        \\    if (pick(B, false) != null) return 2;
+        \\    const value:
+    ;
+    const end = " = pick(A, true).?; return @backingInt(value); }";
+    try tests.checkSource(&s, source ++ "A" ++ end, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "B" ++ end, "start"));
+}
+
 test "nested enum methods borrow the caller's tag at runtime and comptime" {
     var s = Session.init(gpa);
     defer s.deinit();

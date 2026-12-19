@@ -11501,18 +11501,21 @@ const NamedParams = struct {
             var reached: std.ArrayList(Files.Namespace) = .empty;
             return .{ .tagged = try params.taggedStorage(u.file, u.owner, try fileContainerName(u.file, u.owner), &reached) };
         }
-        const int = if (value == .integer) value.integer else blk: {
-            if (value != .enum_type) return error.UnsupportedSignature;
-            const tag = try value.enum_type.runtimeTag();
-            if (optional and Program.storageWidth(tag) == .qword) return error.UnsupportedEnum;
-            params.result = value.enum_type;
-            break :blk tag;
-        };
+        if (value == .enum_type) return params.enumResult(value.enum_type, optional);
+        if (value != .integer) return error.UnsupportedSignature;
+        const int = value.integer;
         if (int.bits() > 64) {
             if (optional) return error.UnsupportedSignature;
             return .{ .wide = int };
         }
         return .{ .scalar = if (optional) .{ .optional = .{ .integer = int } } else .{ .integer = int } };
+    }
+
+    pub fn enumResult(params: *NamedParams, ty: *const Enum, optional: bool) !Program.Result {
+        const tag = try ty.runtimeTag();
+        if (optional and Program.storageWidth(tag) == .qword) return error.UnsupportedEnum;
+        params.result = ty;
+        return .{ .scalar = if (optional) .{ .optional = .{ .integer = tag } } else .{ .integer = tag } };
     }
 
     fn selfEnum(params: *NamedParams, scope: Program.Enclosing) !*const Enum {

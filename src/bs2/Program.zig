@@ -6120,8 +6120,9 @@ pub const Signature = struct {
             return;
         }
         if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.enumOf(spec.result, sig.instance)) |e| {
-            if (spec.wrapper != .plain) return error.UnsupportedSignature;
-            resolver.result = e;
+            if (spec.wrapper == .fallible) return error.UnsupportedSignature;
+            sig.result = try resolver.enumResult(e, spec.wrapper == .optional);
+            return;
         };
         if (spec.result == .ref) {
             if (spec.result.ref.toIndex()) |i| if (p.tag(i) == .typeof_builtin) {
