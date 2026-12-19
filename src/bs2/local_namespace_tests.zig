@@ -5,6 +5,30 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "array elements keep local factory defaults across specializations and edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        fn A() type { return struct { a: u8 =
+    ;
+    const tail =
+        \\        }; }
+        \\        fn B(comptime n: u8) type { return struct { a: u8 = n }; }
+        \\    };
+        \\    const x = [_]S.A(){.{}};
+        \\    const y = [_]S.B(3){.{}};
+        \\    const z = [_]S.B(7){.{}};
+        \\    if (@TypeOf(y[0]) != S.B(3)) return 1;
+        \\    if (@TypeOf(y[0]) == @TypeOf(z[0])) return 0;
+        \\    return x[0].a + y[0].a * 10 + z[0].a;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "0" ++ tail, "start", 37);
+    try tests.checkSource(&s, head ++ "5" ++ tail, "start", 42);
+}
+
 test "callback parameters distinguish equal-shaped owners without laying out their wide fields" {
     var s = Session.init(gpa);
     defer s.deinit();

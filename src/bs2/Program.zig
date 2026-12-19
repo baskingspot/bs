@@ -2084,6 +2084,8 @@ fn plainElement(p: *const Program, ty: Inst.Ref) !Element {
 
 pub const Array = struct {
     elem: Element,
+    // Explicit row initializers resolve their type in the array's namespace.
+    owner: ?Inst.Index = null,
     /// Evaluated bytes include any sentinel. Undefined static arrays need
     /// only an extent, never one synthetic operand per element.
     storage: union(enum) { operands: []const Inst.Ref, evaluated: []const u8, snapshot: []const ?u8, uninitialized: u32 },
@@ -2810,6 +2812,13 @@ pub fn arrayType(p: *const Program, ref: Inst.Ref) !Inst.ArrayTypeSentinel {
     return .{ .len = ty.lhs, .elem_type = ty.rhs, .sentinel = .none };
 }
 
+pub fn siblingRecord(p: *const Program, owner: Inst.Index, ref: Inst.Ref) !?*const Record {
+    if (p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
+    const member = try namespace.typeMember(&p.zir, ref, &.{}, owner) orelse return null;
+    const decl = p.zir.getDeclaration(member.index);
+    return try p.recordType(try p.recordDecl(decl)) orelse error.UnsupportedSignature;
+}
+
 pub fn recordFields(p: *const Program, elem: Element, operand: Inst.Ref, fields: []aggregate.InitField, default_owner: ?Inst.Index) ![]const aggregate.InitField {
     const value = operand.toIndex() orelse return error.UnsupportedExpression;
     const record: aggregate.StructInit = switch (p.tag(value)) {
@@ -2829,6 +2838,10 @@ pub fn recordFields(p: *const Program, elem: Element, operand: Inst.Ref, fields:
         // AstGen uses the containing struct as the result location of a field default.
         if (ty == default_owner) return record.fields;
         if (p.tag(ty) == .array_init_elem_type or p.tag(ty) == .struct_init_field_type or p.tag(ty) == .declaration) return record.fields;
+        if (default_owner) |owner| if (try p.siblingRecord(owner, record.ty)) |actual| {
+            if (elem != .record or !actual.sameType(elem.record)) return error.TypeMismatch;
+            return record.fields;
+        };
     }
     if (record.ty != .none and !std.meta.eql(try p.element(record.ty), elem)) return error.TypeMismatch;
     return record.fields;

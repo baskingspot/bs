@@ -83,6 +83,33 @@ test "comptime sees the extent of an undefined sibling array" {
     }
 }
 
+test "runtime field addresses in a container constant array follow row edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() i32 {
+        \\    const S = struct {
+        \\        const Row = struct { x: i32, y: i32 };
+        \\        const rows = [_]Row{ Row{ .x = 41, .y = 3 }, Row{ .x = 52, .y =
+    ;
+    const body =
+        \\} };
+        \\        fn read(i: usize) i32 {
+        \\            const ptr = &rows[i].y;
+    ;
+    const end =
+        \\            if (@intFromPtr(ptr) - @intFromPtr(&rows[0].x) != i * 8 + 4) return 0;
+        \\            return ptr.*;
+        \\        }
+        \\    };
+    ;
+    inline for (.{ "7", "9" }, .{ 37, 39 }) |y, expected| {
+        try tests.checkSource(&s, prefix ++ y ++ body ++ end ++ "return S.read(0) * 10 + S.read(1); }", "start", expected);
+    }
+    try tests.checkSource(&s, prefix ++ "9" ++ body ++ end ++ "return S.read(2); }", "start", error.OutOfBounds);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "9" ++ body ++ "ptr.* = 4;" ++ end ++ "return S.read(0); }", "start"));
+}
+
 test "constant record arrays track constructor edits and nominal element types" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -303,7 +303,7 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
             .scalar => |ty| try write(p, row, ty, operand),
             .union_storage => |u| try writeTagged(p, row, u.tagged orelse return error.UnsupportedSignature, operand, null),
             .record => |record| {
-                const init = try p.recordFields(elem, operand, fields, null);
+                const init = try p.recordFields(elem, operand, fields, array.owner);
                 try writeRecord(scratch, p, p, row, record, init, null);
             },
         }

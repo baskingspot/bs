@@ -4264,6 +4264,9 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
     }
     const data = if (initializer) |literal| blk: {
         var array = try query.array(literal.init, if (decl.type_body) |body| try p.result(body) else null);
+        if (array.elem == .record) if (bound.enclosing) |scope_info| {
+            array.owner = scope_info.owner;
+        };
         if (array.len() == 0 or !needsEvaluation(p, array)) break :blk array;
         // A literal edited into a call needs fresh analysis in source order.
         if (array.elem == .record and s.replaying) return error.UnsupportedExpression;
@@ -6617,8 +6620,12 @@ const LayoutQuery = struct {
                 if (local == .record_type) return .{ .record = local.record_type.record };
                 if (local == .type_value and local.type_value.is(.void_type)) return .{ .scalar = .void_value };
             }
-            if (q.scalar == null and q.file == q.sema.file and namespace.structIndex(&p.zir, ref) != null)
-                return q.sema.recordElement(ref);
+            if (q.scalar == null and q.file == q.sema.file) {
+                if (p.tag(i) == .call or p.tag(i) == .field_call) {
+                    if (try q.sema.localRecord(operand)) |record| return .{ .record = record };
+                }
+                if (namespace.structIndex(&p.zir, ref) != null) return q.sema.recordElement(ref);
+            }
             const local = if (q.scalar == null and q.file == q.sema.file) q.sema.locals.getPtr(ref) else null;
             if (local) |binding| if (binding.* == .enum_type) {
                 _ = try binding.enum_type.runtimeTag();
@@ -6827,6 +6834,10 @@ const LayoutQuery = struct {
         const ty = try p.arrayType(operand);
         const len = try q.length(ty.len, 0);
         if (q.scalar) |ctx| if (ctx.owner) |source| {
+            if (source.decl.kind == .@"const" and ty.sentinel == .none) if (source.enclosing) |scope| {
+                if (try p.siblingRecord(scope.owner, ty.elem_type)) |record|
+                    return .{ .elem = .{ .record = record }, .len = len, .sentinel = null };
+            };
             if (source.decl.kind == .@"var" and ty.sentinel == .none) {
                 if (try q.staticContainer(ty.elem_type, null)) |elem| return .{ .elem = elem, .len = len, .sentinel = null };
             }
@@ -9002,7 +9013,10 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
     };
     const default = field.default_body.?;
     const initializer = try p.scalarBody(if (field.ty == .tag or field.ty == .optional_tag or field.ty == .tagged) try p.invariantBody(default) else default);
-    var walk: ScalarWalk = .{ .container = if (record.inst == .main_struct_inst) null else .{ .owner = record.inst, .scope = .file }, .default_record = record };
+    var walk: ScalarWalk = if (record.factory) |f| .specialization(file, f) else .{
+        .container = if (record.inst == .main_struct_inst) null else .{ .owner = record.inst, .scope = .file },
+    };
+    walk.default_record = record;
     // Zig checks the default even when an explicit value replaces it.
     const value: ScalarValue = switch (field.ty) {
         .scalar => |ty| blk: {
