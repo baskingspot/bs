@@ -1728,6 +1728,7 @@ pub const Element = union(enum) {
     pub const UnionStorage = struct { inst: Inst.Index, storage: Layout.Union, tagged: ?*const Record.Tagged };
 
     scalar: Scalar,
+    enumeration: *const Enum,
     extended: Inst.Ref,
     row: Row,
     vector_row: VectorRow,
@@ -1842,6 +1843,7 @@ pub const Element = union(enum) {
 
     pub fn layout(e: Element) Layout {
         assert(e != .incomplete);
+        if (e == .enumeration) return (Scalar{ .integer = e.enumeration.tag }).layout();
         if (e == .union_storage) return e.union_storage.storage.layout;
         if (e == .row) return e.row.leaf.elem.layout().array(e.row.count()) catch unreachable;
         if (e == .vector_row) return (e.vector_row.vector.layout() catch unreachable).array(e.vector_row.len) catch unreachable;

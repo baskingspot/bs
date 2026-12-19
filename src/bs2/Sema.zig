@@ -4245,7 +4245,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         else if (ty.passing.isSlice() or ty.passing.isArray())
             .sequenceParameter(ty, param, try s.parameter(slot, .qword), if (span.len == 2) try s.parameter(slot + 1, .qword) else undefined, info.signature.sharedTable(index))
         else switch (ty.elem) {
-            .type_value, .slice, .incomplete, .row, .vector_row, .vector, .callback, .address, .record_address, .extended, .union_storage => return error.UnsupportedSignature,
+            .type_value, .slice, .incomplete, .row, .vector_row, .vector, .callback, .address, .record_address, .extended, .union_storage, .enumeration => return error.UnsupportedSignature,
             .scalar => |scalar| if (scalar.wideOptional()) .{ .optional = .{
                 .ty = scalar.optional,
                 .ref = try s.parameter(slot, .qword),
@@ -5861,8 +5861,13 @@ const LayoutQuery = struct {
             }
             if (q.scalar == null and q.file == q.sema.file and namespace.structIndex(&p.zir, ref) != null)
                 return q.sema.recordElement(ref);
+            const local = if (q.scalar == null and q.file == q.sema.file) q.sema.locals.getPtr(ref) else null;
+            if (local) |binding| if (binding.* == .enum_type) {
+                _ = try binding.enum_type.runtimeTag();
+                return .{ .enumeration = binding.enum_type };
+            };
             if (p.tag(i) == .array_type or p.tag(i) == .vector_type or p.tag(i) == .param_comptime or Program.generic.captureSlot(p.zir, i) != null or
-                (q.scalar == null and q.file == q.sema.file and (p.tag(i) == .field_ptr_load or q.sema.locals.contains(ref))))
+                local != null or (q.scalar == null and q.file == q.sema.file and p.tag(i) == .field_ptr_load))
             {
                 // TypeValue holds the innermost scalar array. Keep each
                 // outer bound for subscripts before flattening the storage.
@@ -22140,6 +22145,7 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
         switch (elem) {
             .incomplete, .union_storage => unreachable,
             .record_address => return error.UnsupportedBody,
+            .enumeration => |ty| try s.storeTag(ptr, offset, ty, operand, depth),
             .row => |row| try s.copyArray(try s.fieldPtr(ptr, offset), row.element(), row.len(), null, operand, depth + 1),
             .vector_row => |row| try s.copyArray(try s.fieldPtr(ptr, offset), .{ .vector = row.vector }, row.len, null, operand, depth + 1),
             .vector => |v| try s.assignVector(try s.vectorSlots(try s.fieldPtr(ptr, offset), v), operand, depth + 1),
@@ -23147,6 +23153,7 @@ fn elementValue(s: *Sema, seq: Sequence, index: ir.Ref, owner: Inst.Ref) !Local 
     return switch (seq.elem) {
         .incomplete => unreachable,
         .row, .vector_row, .union_storage => return error.UnsupportedBody,
+        .enumeration => |ty| s.loadTag(ptr, 0, ty),
         .vector => |v| s.loadLanes(ptr, try vectorScalar(v), v.len, false),
         .address => |ty| s.loadCursor(owner, &.element(ptr, ty, seq.local_storage)),
         .record_address => |ty| s.loadRecordSlot(.{ .ty = ty, .ptr = ptr, .borrow = .writable, .local_projection = seq.local_storage, .borrows_local = seq.local_storage }),

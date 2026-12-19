@@ -262,7 +262,7 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
     for (operands, 0..) |operand, i| {
         const row = bytes[i * stride.size ..][0..stride.size];
         switch (elem) {
-            .type_value, .slice, .incomplete, .row, .vector_row, .vector, .callback, .address, .record_address, .extended => return error.UnsupportedSignature,
+            .type_value, .slice, .incomplete, .row, .vector_row, .vector, .callback, .address, .record_address, .extended, .enumeration => return error.UnsupportedSignature,
             .scalar => |ty| try write(p, row, ty, operand),
             .union_storage => |u| try writeTagged(p, row, u.tagged orelse return error.UnsupportedSignature, operand, null),
             .record => |record| {

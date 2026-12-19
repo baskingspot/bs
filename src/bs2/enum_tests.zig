@@ -26,6 +26,36 @@ test "computed enum tags reach namespace checks again after edits" {
     try tests.checkSource(&s, valid, "start", 42);
 }
 
+test "local enum array stores backing values and preserves declaration identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\export fn start() u8 {
+        \\    const Items = enum(i16) { one = -513, two = 1025 };
+        \\    const array = [_]Items{ .one, .two, .one };
+    ;
+    try tests.checkSource(&s, source ++
+        \\    var index: usize = 1;
+        \\    _ = &index;
+        \\    if (@sizeOf([3]Items) != 6) return 1;
+        \\    if (@backingInt(array[index]) != 1025) return 2;
+        \\    if (@backingInt(array[2]) != -513) return 3;
+        \\    return if (array[0] == Items.one) 42 else 4;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++
+        \\    const Other = enum(i16) { one = -513, two = 1025 };
+        \\    return if (array[0] == Other.one) 42 else 1;
+        \\}
+    , "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(source ++
+        \\    const Other = enum(i16) { one = -513, two = 1025 };
+        \\    const wrong = [_]Other{ array[0] };
+        \\    return if (wrong[0] == .one) 42 else 1;
+        \\}
+    , "start"));
+}
+
 test "local enum field supplies the result type through a conditional call argument" {
     var s = Session.init(gpa);
     defer s.deinit();
