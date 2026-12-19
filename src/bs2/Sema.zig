@@ -28982,6 +28982,7 @@ fn snapshotElements(s: *Sema, dst: ir.Ref, src: ir.Ref, elem: Program.Element, l
 }
 
 fn initArrayScalar(s: *Sema, ptr: ir.Ref, offset: u32, elem: Program.Scalar, value: Local) !void {
+    if (value == .undefined_value) return;
     if (value == .undef) {
         const src = try value.undef.scalar();
         const dest = if (elem == .optional and src != .optional) elem.optional.scalar() else elem;
@@ -40426,6 +40427,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
             if ((try seq.sliceInfo(s)).child == byte) continue;
         }
         switch (element.*) {
+            .undefined_value, .undef => {},
             .union_value => |v| element.* = try v.snapshot(s),
             .union_slot, .captured_error => {},
             .packed_words => if (multiwordType(element.*) == null) return error.UnsupportedExpression,
@@ -40811,6 +40813,8 @@ fn inferArgument(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, depth: u32) anyerro
         const ty = array.ty.toIndex() orelse break :literal;
         if (if (call) |c| ty == c else p.tag(ty) == .array_init_elem_type) return s.tupleInit(array.operands, depth);
     }
+    // Tuple fields bind values before an array peer supplies their destination type.
+    if (call == null) return s.bindingValue(arg, depth);
     return s.infer(arg, depth, null);
 }
 

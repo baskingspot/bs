@@ -2610,6 +2610,16 @@ test "array peers widen undefined tuple fields without reading them" {
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s,
+        \\fn read() u16 {
+        \\    const prefix = .{ undefined, 3 };
+        \\    var a = prefix ++ [1]u16{7} ++ .{ @as(u8, undefined), 5 };
+        \\    a[0] = 2;
+        \\    a[3] = 4;
+        \\    return a[0] + a[1]*2 + a[2]*3 + a[3]*4 + a[4]*5;
+        \\}
+        \\export fn main() u16 { return read() + comptime read(); }
+    , "main", 140);
+    try tests.checkSource(&s,
         \\fn read() u64 {
         \\    var a = @as(struct { u16, u32 }, undefined) ++ [1]u64{7} ++ @as(struct { u8 }, undefined);
         \\    a[0] = 1;
