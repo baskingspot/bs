@@ -30192,9 +30192,13 @@ fn checkCopy(s: *Sema, dst: Sequence, src: Sequence, allow_overlap: bool) !void 
     const forward = try s.binary(.sub_sat, usize_type, a, b);
     const backward = try s.binary(.sub_sat, usize_type, b, a);
     const distance = try s.binary(.bit_or, usize_type, forward, backward);
-    const overlap = (try s.compare(.lt, distance.value.ref, bytes, usize_type)).runtime;
-    try s.endTrap();
-    try s.beginElse(overlap);
+    switch (try s.compare(.lt, distance.value.ref, bytes, usize_type)) {
+        .known => |overlap| if (overlap) return error.ReachedUnreachable,
+        .runtime => |overlap| {
+            try s.endTrap();
+            try s.beginElse(overlap);
+        },
+    }
 }
 
 const MemoryInput = union(enum) { fill: ir.Ref, copy: Sequence };
@@ -30898,7 +30902,10 @@ fn lowerMemory(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
     if (!move) return s.memoryLoop(seq, input, false);
 
     // When the destination starts higher, consume the tail before overwriting it.
-    const split = (try s.compare(.gt, seq.ptr, src.ptr, usize_type)).runtime;
+    const split = switch (try s.compare(.gt, seq.ptr, src.ptr, usize_type)) {
+        .known => |reverse| return s.memoryLoop(seq, input, reverse),
+        .runtime => |branch_ref| branch_ref,
+    };
     try s.memoryLoop(seq, input, true);
     const yes = try s.endArm(seq.ptr);
     try s.beginElse(split);
@@ -38930,22 +38937,26 @@ fn commonType(lhs: Operand, rhs: Operand) !?Int {
     return peer;
 }
 
+fn directTrap(p: *const Program, body: []const Inst.Index) bool {
+    const last = body[body.len - 1];
+    return switch (p.tag(last)) {
+        .@"unreachable" => switch_cases.directExit(p.zir, body, .@"unreachable") != null,
+        .panic => blk: {
+            // Don't discard effects or checks needed to compute a message.
+            const message = switch_cases.directExit(p.zir, body[0 .. body.len - 1], .str) orelse return false;
+            break :blk p.data(last).un_node.operand == message.toRef();
+        },
+        else => false,
+    };
+}
+
 // Lay out a failing arm first so the other arm can continue without a join.
 fn errorArm(s: *Sema, edge: Edge, body: []const Inst.Index, on_true: bool) !bool {
     if (edge == .known and edge.known != on_true) return false;
     const p = &s.file.program;
     const last = body[body.len - 1];
-    switch (p.tag(last)) {
-        .@"unreachable" => _ = switch_cases.directExit(p.zir, body, .@"unreachable") orelse return false,
-        .panic => {
-            // Don't discard effects or checks needed to compute a message.
-            const message = switch_cases.directExit(p.zir, body[0 .. body.len - 1], .str) orelse return false;
-            if (p.data(last).un_node.operand != message.toRef()) return false;
-        },
-        .compile_error => {},
-        else => return false,
-    }
     const trap = p.tag(last) != .compile_error;
+    if (trap and !directTrap(p, body)) return false;
     if (edge == .known) return if (trap) error.ReachedUnreachable else s.compileError(last);
     if (!on_true) s.invertBranch(edge.runtime);
     if (trap) try s.endTrap() else try s.endCompileError(last);
@@ -45425,6 +45436,31 @@ const CallOperand = struct {
         return nodes[op.index - op.skip];
     }
 
+    // AstGen breaks with canonical void after emitting the builtin in the
+    // argument body. Lower that statement at its turn, before ABI erasure.
+    fn voidEffect(op: *const CallOperand, s: *Sema, depth: u32) !void {
+        if (op.ref != .void_value or s.query_depth != 0) return;
+        const p = &s.file.program;
+        const payload = p.data(op.call).pl_node.payload_index;
+        const index = op.index - op.skip;
+        const body = switch (p.tag(op.call)) {
+            .call => blk: {
+                const call = p.zir.extraData(Inst.Call, payload);
+                break :blk p.argumentBody(call.end, call.data.flags.args_len, index);
+            },
+            .field_call => blk: {
+                const call = p.zir.extraData(Inst.FieldCall, payload);
+                break :blk p.argumentBody(call.end, call.data.flags.args_len, index);
+            },
+            else => return,
+        };
+        if (body.len == 1) return;
+        const stmt = ungroup(p.tree, op.node(s));
+        const location = s.location;
+        defer s.location = location;
+        if (try s.statementsBeforeReturn(&.{stmt}, body[0 .. body.len - 1], .plain_void, depth + 1, null)) return error.UnsupportedBody;
+    }
+
     fn vectorInput(op: *const CallOperand, s: *Sema, ty: Program.Vector, depth: u32) !Local {
         if (op.value) |value| return value.*;
         const p = &s.file.program;
@@ -45950,6 +45986,7 @@ fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *Call
     for (0..sig.count) |index| {
         const span = try sig.place(&frame.layout, index);
         var op = args.operand(call, index, 0);
+        try op.voidEffect(s, depth);
         if (params.records[index]) |record| {
             if (op.value != null) return error.UnsupportedSignature;
             frame.putWord(span, try s.packedArgument(call, op.ref, record.*, depth + 1), false);
@@ -46591,6 +46628,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     }
     for (skip..sig.count) |index| {
         var op = args.operand(i, index, skip);
+        try op.voidEffect(s, depth);
         const arg = op.ref;
         if (spec) |g| {
             var param = g.params[index];
@@ -55402,6 +55440,9 @@ fn conditionalArms(s: *Sema, i: Inst.Index, result: ?Program.Result, cond: itera
         .none => {
             if (edge != .known) return error.UnsupportedExpression;
             const body = if (edge.known) cond.yes else cond.no;
+            // A selected trap has a type but no value to evaluate in @TypeOf.
+            if (s.query_depth != 0 and result == null and directTrap(p, body))
+                return .{ .undef = .{ .ref = .noreturn_type } };
             _ = try s.errorArm(edge, body, edge.known);
             // A selected return ends the statement list before the binding has a type.
             const ty = result orelse return error.UnsupportedExpression;

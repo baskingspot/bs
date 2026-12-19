@@ -13,6 +13,48 @@ const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
+test "type queries distinguish selected panic and void without executing either" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    if (@TypeOf(if (true) @panic("stop") else {}) != noreturn) return 1;
+        \\    if (@TypeOf(if (false) @panic("stop") else {}) != void) return 2;
+        \\    if (@TypeOf(@breakpoint()) != void) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "void arguments perform stores once outside type queries" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn consume(_: void) void {}
+        \\export fn start() u8 {
+        \\    var x: u8 = 5;
+        \\    if (@TypeOf(@atomicStore(u8, &x, 9, .unordered)) != void) return 1;
+        \\    if (@TypeOf(consume(@atomicStore(u8, &x, 17, .unordered))) != void) return 2;
+        \\    consume(@atomicStore(u8, &x, x + 7, .unordered));
+        \\    return x;
+        \\}
+    , "start", 12);
+}
+
+test "void arguments perform memory operations in argument order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn consume(_: void, _: void, _: void) void {}
+        \\export fn start() u8 {
+        \\    var a = [4]u8{ 1, 2, 3, 4 };
+        \\    var b = [4]u8{ 10, 20, 30, 40 };
+        \\    consume(@memset(a[1..3], 7), @memcpy(&b, &a), @memmove(b[1..4], b[0..3]));
+        \\    return b[0] + 2 * b[1] + 3 * b[2] + 4 * b[3];
+        \\}
+    , "start", 52);
+}
+
 test "tagName reads the active type info field" {
     var s = Session.init(gpa);
     defer s.deinit();
