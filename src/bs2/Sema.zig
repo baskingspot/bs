@@ -27430,7 +27430,7 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             if (body.len == 1 or field.ty == .void_value) continue;
             const a = field.ty.array;
             if (a.sentinel == null) {
-                if (a.len == 0) continue;
+                if (a.len == 0 or (a.elem == .scalar and a.elem.scalar == .void_value)) continue;
                 for (try s.fixedComponents(record, field), 0..) |value, i| {
                     const pos = offset + field.offset + @as(u32, @intCast(i)) * a.elem.layout().size;
                     _ = try s.add(.{ .width = value.width, .kind = .{ .store = .{ .ptr = ptr, .offset = pos, .value = try s.add(value) } } });
@@ -31232,6 +31232,13 @@ const PointerLayout = struct {
                     }
                 }
                 if (order == .@"extern") {
+                    if (namespace.structIndex(&p.zir, f.ty)) |idx| {
+                        const child = p.zir.getStructDecl(idx);
+                        if (child.layout == .auto) {
+                            s.report(file, p.tree.nodeToSpan(child.src_node), .{ .lowering = "extern structs cannot contain a struct with automatic layout" });
+                            return error.TypeMismatch;
+                        }
+                    }
                     if (f.type_body.len != 1 and field.value != .callback) return error.UnsupportedDeclaration;
                     try checkExternField(p, f.ty);
                 }

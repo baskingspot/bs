@@ -792,6 +792,32 @@ test "record field alignment changes borrow type even when offsets and stride st
     try tests.checkSource(&s, head ++ " align(2)" ++ body, "start", 42);
 }
 
+test "zero-bit extern defaults keep ABI offsets and logical array lengths" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "const R = extern struct { a: u8, b: void = {}, c: u0 = 0, pad: [0]u32 = .{}, e: [";
+    const suffix =
+        \\]void = @splat({}), f: u16 };
+        \\export fn start() usize {
+        \\    var r: R = .{ .a = 1, .f = 3 };
+        \\    if (@sizeOf(R) != 8 or @alignOf(R) != 4) return 1;
+        \\    if (@offsetOf(R, "b") != 1 or @offsetOf(R, "c") != 1) return 2;
+        \\    if (@offsetOf(R, "pad") != 4 or @offsetOf(R, "f") != 4) return 3;
+        \\    if (@intFromPtr(&r.e) - @intFromPtr(&r) != 4) return 4;
+        \\    return r.e.len;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "12" ++ suffix, "start", 12);
+    try tests.checkSource(&s, prefix ++ "128" ++ suffix, "start", 128);
+    const bad =
+        \\const R = extern struct { bad: struct {} = .{} };
+        \\export fn start() u8 { var r: R = .{}; _ = &r; return 0; }
+    ;
+    try testing.expectError(error.TypeMismatch, s.begin(bad, "start"));
+    const span = s.diagnostic.?.span;
+    try testing.expectEqualStrings("struct {}", bad[span.start..span.end]);
+}
+
 test "a defaulted empty array shares its padded extern offset with the next field" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

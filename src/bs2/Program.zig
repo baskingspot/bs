@@ -1204,8 +1204,12 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             const len = try p.fieldDimension(value, leaf.len, resolver) orelse return null;
             if (!f.fixed) if (f.default_body) |body| {
                 const init = try p.result(body);
+                const void_splat = rows == null and leaf.elem == .void_type and body.len == 4 and
+                    p.tag(body[0]) == .splat_op_result_ty and p.tag(body[1]) == .as_node and
+                    p.tag(body[2]) == .splat and init == body[2].toRef() and p.storeOperands(body[2]).rhs == body[1].toRef() and
+                    p.zir.extraData(Inst.As, p.data(body[1]).pl_node.payload_index).data.operand == .void_value;
                 const empty = (rows orelse len) == 0 and body.len == 2 and init == body[0].toRef() and p.tag(body[0]) == .struct_init_empty_result;
-                if (!empty and (body.len != 1 or init != .undef)) return null;
+                if (!empty and !void_splat and (body.len != 1 or init != .undef)) return null;
             };
             if (rows == null) if (try p.capturedRecord(value, leaf.elem, parent)) |child|
                 break :blk .{ .array = .{ .elem = .{ .record = child }, .len = len } };
