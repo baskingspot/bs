@@ -1740,7 +1740,8 @@ address_bits: Inst.Ref,
 projection_depth: u8,
 inline_depth: u8,
 inline_parent: ?*const Sema = null,
-discard_slice: bool,
+discard_result: bool,
+discarded_binding: Inst.Ref,
 // Only enclosing runtime decisions restrict comptime writes. An inline
 // loop step is back at the body's entry depth even if it emitted joins.
 runtime_depth: u32,
@@ -1930,7 +1931,8 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .address_bits = .none,
         .projection_depth = 0,
         .inline_depth = 0,
-        .discard_slice = false,
+        .discard_result = false,
+        .discarded_binding = .none,
         .runtime_depth = 0,
         .in_loop = false,
         .snapshot_loop = false,
@@ -6562,6 +6564,17 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
         if (body.ptr == s.trace_scope.body.ptr and index + 1 < body.len and p.tag(body[index + 1]) == .save_err_ret_index)
             s.trace_scope.initializer = p.data(body[index + 1]).save_err_ret_index.operand;
         defer s.trace_scope.initializer = .none;
+        // AstGen reuses a const's initializer ref in its discard. Mark only
+        // that call, never calls computing its arguments or later uses of f.
+        if (ref.toIndex()) |call| if (error_flow.isCall(p.tag(call)) and !s.locals.contains(ref)) {
+            for (body[index + 1 ..]) |next| {
+                if (p.tag(next) == .dbg_stmt or p.tag(next) == .save_err_ret_index) continue;
+                if (p.tag(next) == .ensure_result_non_error and p.data(next).un_node.operand == ref)
+                    s.discarded_binding = ref;
+                break;
+            }
+        };
+        defer s.discarded_binding = .none;
         s.bindLocal(ref) catch |err| {
             if (ref.toIndex()) |i| if (p.tag(i) == .as_node) {
                 const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
@@ -39461,6 +39474,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         return s.endReturn(slot.ptr);
     }
     if (result.singlePayload()) |single| {
+        if (s.discard_result and ref == .undef) return s.returnUndefinedPointer(null);
         const address = if (single.array_len) |len| blk: {
             const seq = if (PointerCast.read(p, ref)) |cast| casted: {
                 const source = try cast.operand(s, depth);
@@ -39501,7 +39515,14 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
             }
             const source = if (value.isC()) try s.cSingle(value.slice_ptr, single.allow_zero) else if (value == .pointer) value.pointer else return error.TypeMismatch;
             const ptr = try source.coerceTo(single);
-            if (ptr.local_storage) return error.UnsupportedBody;
+            if (ptr.local_storage) {
+                // An alias of &var retains the allocation's ZIR ref. A cast,
+                // projection or forwarded borrow is not proof of ownership.
+                const origin = ref.toIndex() orelse return error.UnsupportedBody;
+                if (s.discard_result and p.tag(origin) == .alloc_mut and s.values.items[ptr.ptr].kind == .alloc)
+                    return s.returnUndefinedPointer(ptr.ptr);
+                return error.UnsupportedBody;
+            }
             break :blk ptr.ptr;
         };
         if (result == .single) return s.endReturn(address);
@@ -39533,7 +39554,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
             try s.optionalSliceValue(slice, ref, depth + 1)
         else
             try s.sequenceAs(ref, slice, depth + 1);
-        if (s.discard_slice) return s.endReturn(seq.ptr);
+        if (s.discard_result) return s.endReturn(seq.ptr);
         if (seq.local_storage) return error.UnsupportedBody;
         if (result == .error_slice) {
             try s.storePair(s.return_ptr.?, 0, seq.ptr, seq.len);
@@ -39644,6 +39665,25 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
     } else try s.scalarValue(ty, ref, depth);
     if (result == .scalar) return s.endReturn(value);
     try s.endReturn(try s.successWord(s.return_ptr, value, byte));
+}
+
+fn returnUndefinedPointer(s: *Sema, allocation: ?ir.Ref) !void {
+    // Never put the expired address on a return edge. The expanded call
+    // carries a typed undefined binding, so findLocal rejects reads.
+    s.inline_undefined = try s.undefinedLane(.{ .integer = usize_type });
+    try s.endReturn(s.inline_undefined.?);
+
+    // Check through deferred actions. Within one block all uses follow
+    // the allocation; allow memory access but no publication or derivation
+    // of its address, including as an integer or a call argument.
+    const ptr = allocation orelse return;
+    if (s.blocks.getLastOrNull()) |block| if (ptr < block.end) return error.UnsupportedBody;
+    for (s.values.items[ptr + 1 ..]) |v| switch (v.kind) {
+        .constant, .data, .tls_address, .load, .overflow => {},
+        .store => |store| if (store.value == ptr) return error.UnsupportedBody,
+        .binary => |op| if (op.lhs == ptr or op.rhs == ptr) return error.UnsupportedBody,
+        else => return error.UnsupportedBody,
+    };
 }
 
 fn returnIndirectWord(s: *Sema, value: ir.Ref) !void {
@@ -43069,7 +43109,7 @@ fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) any
     if (result == .enum_value) return .{ .enum_value = result.enum_value };
     if (result == .optional_enum) return .{ .optional_enum = result.optional_enum };
     const call = result.emitted;
-    if (call.undefined_scalar) return .{ .undef = try scalarTypeValue(call.ty.scalar) };
+    if (call.undefined_result) return .{ .undef = if (call.ty == .single) call.ty.single.typeValue() else try scalarTypeValue(call.ty.scalar) };
     if (call.ty == .plain_void) return .void_value;
     // A status consumer must retain the union, even when the payload is
     // indirect. Only the success edge may read that storage.
@@ -44079,7 +44119,7 @@ const Emitted = struct {
     value: ir.Ref,
     argument_codes: ?*ErrorNames = null,
     identity_in_slot: bool = false,
-    undefined_scalar: bool = false,
+    undefined_result: bool = false,
     array_writer: ?Inst.Ref = null,
     payload_enum: ?*const Enum = null,
     frozen: ?*const Comptime.RecordOutput = null,
@@ -47790,9 +47830,14 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         expansion = null;
         infer_frame = s.inline_depth != 0;
     }
-    // Expand discarded slice results in the caller's frame. An arm can
-    // borrow a temporary array here because the descriptor never escapes.
-    const discard_slice = call_context.discard and kind == .emitted and sig.result == .slice and sig.result.slice.passing.isSlice();
+    // Expand only this discard. An independently emitted body must still
+    // reject local borrows for every caller that can observe its result.
+    const discard_result = kind == .emitted and computed == null and switch (sig.result) {
+        .slice => |slice| call_context.discard and slice.passing.isSlice(),
+        .single => |ptr| (call_context.discard or s.discarded_binding == i.toRef()) and
+            ptr.array_len == null and ptr.child == .scalar and ptr.child.scalar == .integer,
+        else => false,
+    };
     const can_expand = decl.decl.linkage == .normal and action != .keep_frame and !std.mem.eql(u8, decl.symbol, s.caller.symbol);
     // Independent parameters lose the common base and offset that let
     // lowerComparison prove equality in the caller's frame.
@@ -47804,7 +47849,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         if (arg == .inferred_record and arg.inferred_record.passing == .value and arg.inferred_record.ty.record.hasInlineArray()) break true;
     } else false;
     if ((local_arrays or aliased) and expansion != null) inline_only = true;
-    if ((inline_only or (can_expand and discard_slice) or local_arrays or aliased) and expansion == null) {
+    if ((inline_only or (can_expand and discard_result) or local_arrays or aliased) and expansion == null) {
         const func = (try callee.result(decl.decl.value_body.?)).toIndex().?;
         if (Program.generic.isNoInline(callee.zir, func)) {
             if (inline_only) return error.UnsupportedSignature;
@@ -47947,7 +47992,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         }
         if (forward_error) sig.result = .bare_status;
         const saved = if (runtime_result) try s.callTrace(i, &args, sig.result) else null;
-        var expanded = try s.expand(decl, expansion.?, &sig, &named, frame.words(), kind, tuples, codes, payload, inline_result, discard_slice);
+        var expanded = try s.expand(decl, expansion.?, &sig, &named, frame.words(), kind, tuples, codes, payload, inline_result, discard_result);
         if (saved) |trace| if (expanded == .emitted) try trace.finish(s, expanded.emitted.value);
         // An inferred caller also propagates declared errors that the expanded
         // body never emits. Explicit anyerror cannot be exhausted by name.
@@ -48213,10 +48258,10 @@ fn checkFactoryArgs(instance: []const Program.Argument) !void {
     };
 }
 
-fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.Signature, named: *const NamedParams, inputs: []const ir.Ref, result_kind: std.meta.Tag(CallResult), tuples: []const TupleValue, codes: ?*ErrorNames, payload: ?*const Program.generic.Signature, inline_result: bool, discard_slice: bool) !CallResult {
+fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.Signature, named: *const NamedParams, inputs: []const ir.Ref, result_kind: std.meta.Tag(CallResult), tuples: []const TupleValue, codes: ?*ErrorNames, payload: ?*const Program.generic.Signature, inline_result: bool, discard_result: bool) !CallResult {
     var kind = result_kind;
     var child = init(s.arena, s.symbols, s.files, decl, s.evaluation);
-    child.discard_slice = discard_slice;
+    child.discard_result = discard_result;
     child.error_names = codes;
     child.inline_depth = s.inline_depth + 1;
     child.inline_parent = s;
@@ -48723,7 +48768,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
     if (sig.result == .never or (child.inline_result == null and child.failures.items.len > s.failures.items.len)) return .terminated;
     const result = child.inline_result orelse return error.UnsupportedBody;
     if (child.inline_undefined != null and child.inline_undefined != result) return error.Uninitialized;
-    return .{ .emitted = .{ .ty = sig.result, .value = result, .undefined_scalar = child.inline_undefined != null, .result_ptr = child.return_ptr } };
+    return .{ .emitted = .{ .ty = sig.result, .value = result, .undefined_result = child.inline_undefined != null, .result_ptr = child.return_ptr } };
 }
 
 fn checkFold(child: *const Sema, parent: *const Sema, body_start: usize) !void {

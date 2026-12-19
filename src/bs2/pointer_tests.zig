@@ -8914,7 +8914,42 @@ test "private pointers cannot write through const or escape a frame" {
     try testing.expectError(error.TypeMismatch, s.begin("fn f(p: *const u8) void { p.* = 9; }" ++ body, "start"));
     try testing.expectError(error.TypeMismatch, s.begin("fn f(p: *u8) void { const view: *const u8 = p; view.* += 1; }" ++ body, "start"));
     try testing.expectError(error.TypeMismatch, s.begin("fn f(p: *const u8) void { g(p); } fn g(p: *u8) void { p.* = 9; }" ++ body, "start"));
-    try testing.expectError(error.UnsupportedBody, s.begin("fn f() *u8 { var x: u8 = 1; const ptr = &x; return ptr; } export fn start() u8 { _ = f(); return 0; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin("fn f() *u8 { var x: u8 = 1; const ptr = &x; return ptr; } export fn start() u8 { return f().*; }", "start"));
+}
+
+test "discarding an expired pointer runs the call without making its result observable" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\var count: u8 = 1;
+        \\fn f() *u8 {
+        \\    var x: u8 = 42;
+        \\    const ptr = &x;
+        \\    count = count * 2 + 1;
+        \\    return ptr;
+        \\}
+        \\fn discard() void { _ = f(); }
+    ;
+    const valid = prefix ++ "export fn start() u8 { discard(); const p = f(); _ = p; return count; }";
+    try tests.checkSource(&s, valid, "start", 7);
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "export fn start() u8 { discard(); return f().*; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "export fn start() u8 { const p = f(); discard(); return @truncate(@intFromPtr(p)); }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "fn escape() *u8 { return f(); } export fn start() u8 { _ = escape(); return 0; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn f() *u8 {
+        \\    const S = struct { var saved: *u8 = undefined; };
+        \\    var x: u8 = 42;
+        \\    const ptr = &x;
+        \\    S.saved = ptr;
+        \\    return ptr;
+        \\}
+        \\export fn start() u8 { _ = f(); return 0; }
+    , "start"));
+    try testing.expectError(error.Lowering, s.begin("fn f() *u8 { var x: u8 = 1; return &x; } export fn start() u8 { _ = f(); return 0; }", "start"));
+    try tests.checkSource(&s, valid, "start", 7);
+    const undef = "fn f() *u8 { return undefined; } export fn start() u8 { const p = f(); ";
+    try tests.checkSource(&s, undef ++ "_ = p; return 3; }", "start", 3);
+    try testing.expectError(error.UnsupportedExpression, s.begin(undef ++ "return p.*; }", "start"));
 }
 
 test "extern calls borrow the same live object in a register and a stack slot" {
