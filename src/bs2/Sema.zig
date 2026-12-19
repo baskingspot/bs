@@ -13226,8 +13226,15 @@ fn unionScalar(p: *const Program, ty: Inst.Ref) !Program.Scalar {
 
 fn pointedUnion(s: *Sema, ptr: @FieldType(Local, "incomplete_pointer")) !?UnionSlot {
     const ns = s.incomplete_types.get(ptr.identity orelse return null) orelse return null;
-    if (s.files.by_path.values()[ns.file] != s.file or s.file.program.data(ns.container).extended.opcode != .union_decl) return null;
+    const file = s.files.by_path.values()[ns.file];
+    if (file.program.data(ns.container).extended.opcode != .union_decl) return null;
     if (ptr.optional) return error.TypeMismatch;
+    if (file != s.file) {
+        if (isPacked(&file.program, ns.container.toRef())) return null;
+        try s.visit(try s.arena.dupe(Files.Namespace, &.{ns}));
+        const slot = try s.unionSlot(try s.namedUnion(file, ns.container), ptr.ptr);
+        return slot;
+    }
     const u = try s.rootContainer(ns.name orelse return error.UnsupportedBody) orelse return error.UnsupportedBody;
     if (u != .union_type or u.union_type.owner != ns.container) return error.TypeMismatch;
     const slot = try s.unionSlot(u.union_type, ptr.ptr);
@@ -15853,7 +15860,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
             }
             if (p.tag(i) == .switch_block_ref) return error.UnsupportedExpression;
             const block = p.zir.getSwitchBlock(i);
-            const operand = try s.infer(block.main_operand, depth + 1, null);
+            const operand: Local = if (try s.switchPointee(block.main_operand)) |slot| .{ .union_slot = slot } else try s.infer(block.main_operand, depth + 1, null);
             if (operand == .union_slot and switch_cases.hasCapture(block))
                 return s.unionExpression(i, operand.union_slot, depth, expected);
             const key, const sw = try s.typedSwitch(i, depth, if (expected == null) .inferred else .expression, operand);
@@ -40139,10 +40146,11 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
         else => return error.TypeMismatch,
     };
     if (p.tag(address) == .elem_ptr_load and obj != .incomplete_pointer) return error.TypeMismatch;
-    if (obj == .union_slot) {
-        if (writable and !obj.union_slot.writable) return error.TypeMismatch;
-        if (base != arg or elem != .incomplete or elem.incomplete != &p.zir.instructions.items(.data)[@backingInt(obj.union_slot.ty.owner)]) return error.TypeMismatch;
-        return .{ .ptr = obj.union_slot.ptr, .local = true };
+    if (obj == .union_slot or obj == .union_value) {
+        const slot = if (obj == .union_slot) obj.union_slot else obj.union_value.address orelse return error.TypeMismatch;
+        if (writable and (obj == .union_value or !slot.writable)) return error.TypeMismatch;
+        if (base != arg or elem != .incomplete or elem.incomplete != slot.ty.identity()) return error.TypeMismatch;
+        return .{ .ptr = slot.ptr, .local = true };
     }
     if (obj == .incomplete_pointer) {
         const ctx = obj.incomplete_pointer;
@@ -47313,10 +47321,24 @@ fn decodeLabels(labels: anytype, depth: u32, mode: switch_cases.Mode) !switch_ca
     };
 }
 
+fn switchPointee(s: *Sema, ref: Inst.Ref) !?UnionSlot {
+    const p = &s.file.program;
+    const idx = ref.toIndex() orelse return null;
+    if (p.tag(idx) != .deref) return null;
+    const ptr = s.locals.get(p.data(idx).un_node.operand) orelse return null;
+    if (ptr != .incomplete_pointer) return null;
+    return s.pointedUnion(ptr.incomplete_pointer);
+}
+
 fn decodeSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode) !struct { Operand, switch_cases.Switch } {
-    const zir = s.file.program.zir;
-    const operand = try s.infer(zir.getSwitchBlock(i).main_operand, depth + 1, null);
-    return s.typedSwitch(i, depth, mode, operand);
+    const ref = s.file.program.zir.getSwitchBlock(i).main_operand;
+    // Without a payload capture only the discriminant needs a load.
+    const slot = try s.switchPointee(ref) orelse return s.typedSwitch(i, depth, mode, try s.infer(ref, depth + 1, null));
+    const tag = slot.ty.tag orelse return error.UnsupportedUnionTag;
+    const value = try s.enumValue(i, tag, .{ .union_slot = slot });
+    const key, const sw = try s.typedSwitch(i, depth, mode, value);
+    if (sw.capture != null) return error.UnsupportedUnionType;
+    return .{ key, sw };
 }
 
 fn typedSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode, input: Local) !struct { Operand, switch_cases.Switch } {

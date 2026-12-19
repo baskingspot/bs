@@ -2785,6 +2785,34 @@ test "ordinary union assignment replaces the active field and preserves earlier 
     , "start", 42);
 }
 
+test "switch on a dereferenced union uses the pointee's nominal tag" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head =
+        \\const U = @import("root.zig").U;
+        \\const Other = enum { a, b };
+        \\pub fn read(u: *const U) u8 {
+        \\    return switch (u.*) {
+    ;
+    const tail = ".a => 13, .b => 29 }; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\pub const U = union(enum) { a: u32, b: u64 };
+        \\const api = @import("api.zig");
+        \\export fn start() u8 {
+        \\    var u: U = .{ .a = 1 };
+        \\    const first = api.read(&u);
+        \\    u = U{ .b = 0 };
+        \\    return first * 2 + api.read(&u);
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = head ++ tail },
+    };
+    try tests.checkFiles(&session, &files, "start", 55);
+    files[1].bytes = head ++ "Other" ++ tail;
+    try testing.expectError(error.TypeMismatch, session.beginFiles(&files, "start"));
+}
+
 test "ordinary union snapshots keep the old tag and pointer replacement changes the live one" {
     var session = Session.init(gpa);
     defer session.deinit();
