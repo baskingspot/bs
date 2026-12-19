@@ -66,6 +66,7 @@ const LocalRecords = struct {
     sets: std.AutoHashMapUnmanaged(Inst.Index, ErrorSet) = .empty,
     error_params: std.AutoHashMapUnmanaged(Inst.Index, *const Result) = .empty,
     callbacks: std.AutoHashMapUnmanaged(Inst.Index, *const Signature) = .empty,
+    arrays: std.AutoHashMapUnmanaged(Signature.NestedArray, *const Signature.NestedArray) = .empty,
 };
 
 /// Let the frontend free temporary buffers as it goes. The declaration and
@@ -1775,16 +1776,24 @@ pub const Element = union(enum) {
     pub const Row = struct {
         leaf: FixedArray,
         rows: ?u32,
+        planes: ?u32 = null,
+
+        pub fn validate(a: Row) !void {
+            const rows = try std.math.mul(u32, a.leaf.len, a.rows orelse 1);
+            const total = try std.math.mul(u32, rows, a.planes orelse 1);
+            _ = try a.leaf.elem.layout().array(total);
+        }
 
         pub fn count(a: Row) u32 {
-            return (a.rows orelse 1) * a.leaf.len;
+            return a.leaf.len * (a.rows orelse 1) * (a.planes orelse 1);
         }
 
         pub fn len(a: Row) u32 {
-            return a.rows orelse a.leaf.len;
+            return a.planes orelse a.rows orelse a.leaf.len;
         }
 
         pub fn element(a: Row) Element {
+            if (a.planes != null) return .{ .row = .{ .leaf = a.leaf, .rows = a.rows } };
             return if (a.rows != null) .{ .row = .{ .leaf = a.leaf, .rows = null } } else .{ .scalar = a.leaf.elem };
         }
     };
@@ -1841,7 +1850,7 @@ pub const Element = union(enum) {
     pub fn layout(e: Element) Layout {
         assert(e != .incomplete);
         if (e == .union_storage) return e.union_storage.storage.layout;
-        if (e == .row) return e.row.leaf.layout().array(e.row.rows orelse 1) catch unreachable;
+        if (e == .row) return e.row.leaf.elem.layout().array(e.row.count()) catch unreachable;
         if (e == .extended) return .{ .size = 16, .alignment = 16 };
         if (e == .vector) return e.vector.layout() catch unreachable;
         if (e == .slice) return .{ .size = 16, .alignment = 8 };
@@ -4884,7 +4893,23 @@ pub const Signature = struct {
             return named;
         }
     };
-    aggregate_info: [max_parameters]extern union { record: ?*const Record, incomplete: ?*const Inst.Data, array: extern struct { len: u32, row_len: u32 }, sentinel: u64, callback: *const Signature, named: *const Named, error_type: ?*const Result },
+    // Share resolved shapes across calls and retries without widening every slot.
+    const NestedArray = struct {
+        len: u32,
+        row: Element.Row,
+
+        fn intern(shape: NestedArray, cache: *LocalRecords) !*const NestedArray {
+            if (cache.arrays.get(shape)) |saved| return saved;
+            try shape.row.validate();
+            _ = try (Element{ .row = shape.row }).layout().array(shape.len);
+            const saved = try cache.arena.create(NestedArray);
+            saved.* = shape;
+            try cache.arrays.put(cache.arena, shape, saved);
+            return saved;
+        }
+    };
+    aggregate_info: [max_parameters]extern union { record: ?*const Record, incomplete: ?*const Inst.Data, array_len: u32, nested_array: *const NestedArray, sentinel: u64, callback: *const Signature, named: *const Named, error_type: ?*const Result },
+    nested_arrays: std.bit_set.Static(max_parameters),
     sentinel_slices: std.bit_set.Static(max_parameters),
     incomplete: std.bit_set.Static(max_parameters),
     address_params: std.bit_set.Static(max_parameters),
@@ -4967,6 +4992,7 @@ pub const Signature = struct {
     pub fn init(count: usize, result_type: Result, instance: []const Argument) Signature {
         return .{
             .aggregate_info = undefined,
+            .nested_arrays = .empty,
             .sentinel_slices = .empty,
             .incomplete = .empty,
             .address_params = .empty,
@@ -5174,31 +5200,42 @@ pub const Signature = struct {
     }
 
     fn fixedArrayParameter(sig: *Signature, index: usize, p: *const Program, array: generic.Array, resolver: anytype) !void {
-        const len = if (array.qualified_len) blk: {
+        const count = if (array.qualified_len) blk: {
             if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
             break :blk try resolver.arrayLength(array.len);
         } else try dimension(sig.instance, p, array.params, array.len, 0);
-        if (array.mode != .value) return sig.arrayParameter(index, try fixedArrayLen(sig.instance, p, array, len), array.mode);
+        if (array.mode != .value) return sig.arrayParameter(index, try fixedArrayLen(sig.instance, p, array, count), array.mode);
+        const len = std.math.cast(u32, count) orelse return error.UnsupportedSignature;
         var child = array.elem;
-        // A zero row length denotes a one-dimensional parameter in the cached signature.
-        var row_len: u32 = 0;
-        if (child.toIndex()) |i| if (p.tag(i) == .array_type) {
+        var leaf: ?u32 = null;
+        var rows: ?u32 = null;
+        var planes: ?u32 = null;
+        while (child.toIndex()) |i| {
+            if (p.tag(i) != .array_type) break;
             const row = try p.arrayType(child);
-            row_len = std.math.cast(u32, try dimension(sig.instance, p, array.params, row.len, 0)) orelse return error.UnsupportedSignature;
-            if (row_len == 0) return error.UnsupportedSignature;
+            if (planes != null) return error.UnsupportedSignature;
+            planes = rows;
+            rows = leaf;
+            leaf = std.math.cast(u32, try dimension(sig.instance, p, array.params, row.len, 0)) orelse return error.UnsupportedSignature;
+            if (leaf == 0) return error.UnsupportedSignature;
             child = row.elem_type;
-        };
+        }
         const elem = try arrayTypeValue(sig.instance, p, array.params, child);
         const scalar: Scalar = if (elem.is(.void_type)) .void_value else try elem.scalar();
         if (scalar == .optional) return error.UnsupportedSignature;
-        if (scalar == .integer and !scalar.zeroBit() and scalar.integer.bits() != @backingInt(scalar.storage())) return error.UnsupportedSignature;
-        _ = try (try scalar.layout().array(@max(1, row_len))).array(len);
-        sig.arrayParameter(index, .{ .elem = scalar, .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature }, .value);
-        sig.aggregate_info[index].array.row_len = row_len;
+        sig.arrayParameter(index, .{ .elem = scalar, .len = len }, .value);
+        if (leaf) |n| {
+            const shape: NestedArray = .{
+                .len = len,
+                .row = .{ .leaf = .{ .elem = scalar, .len = n }, .rows = rows, .planes = planes },
+            };
+            sig.nested_arrays.set(index);
+            sig.aggregate_info[index] = .{ .nested_array = try shape.intern(p.local_records) };
+        } else _ = try scalar.layout().array(len);
     }
 
     fn arrayParameter(sig: *Signature, index: usize, ty: FixedArray, mode: generic.Array.Mode) void {
-        sig.aggregate_info[index] = .{ .array = .{ .len = ty.len, .row_len = 0 } };
+        sig.aggregate_info[index] = .{ .array_len = ty.len };
         sig.passing[index] = switch (mode) {
             .value => .array_value,
             .read_only => .const_array,
@@ -5982,14 +6019,17 @@ pub const Signature = struct {
             .sentinel_bits = info.sentinel,
             .alignment = sig.alignments[index],
         };
+        if (sig.nested_arrays.isSet(index)) return .{
+            .elem = .{ .row = info.nested_array.row },
+            .passing = .array_value,
+            .tagged_optional = false,
+            .array_len = info.nested_array.len,
+        };
         if (sig.passing[index].isArray()) return .{
-            .elem = if (info.array.row_len == 0) .{ .scalar = sig.scalars[index] } else .{ .row = .{
-                .leaf = .{ .elem = sig.scalars[index], .len = info.array.row_len },
-                .rows = null,
-            } },
+            .elem = .{ .scalar = sig.scalars[index] },
             .passing = sig.passing[index],
             .tagged_optional = false,
-            .array_len = info.array.len,
+            .array_len = info.array_len,
             .alignment = sig.alignments[index],
             .sentinel_bits = if (sig.instance.len != 0 and sig.instance[index] == .inferred_array) sig.instance[index].inferred_array.sentinel else null,
         };

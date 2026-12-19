@@ -497,15 +497,20 @@ pub fn fixedArray(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: 
     if (array.tag != .array_type) return null;
     const bin = zir.extraData(Inst.Bin, array.data.pl_node.payload_index).data;
     var qualified_len = false;
-    for (body[0..index]) |i| switch (zir.instructions.items(.tag)[@backingInt(i)]) {
-        .array_type => if (i.toRef() != bin.rhs) return error.UnsupportedSignature,
-        .decl_val => if (i.toRef() != bin.lhs and i.toRef() != bin.rhs) return error.UnsupportedSignature,
+    var child = bin.rhs;
+    var it = std.mem.reverseIterator(body[0..index]);
+    while (it.next()) |i| switch (zir.instructions.items(.tag)[@backingInt(i)]) {
+        .array_type => {
+            if (i.toRef() != child) return error.UnsupportedSignature;
+            child = zir.extraData(Inst.Bin, zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index).data.rhs;
+        },
+        .decl_val => if (i.toRef() != bin.lhs and i.toRef() != child) return error.UnsupportedSignature,
         .decl_ref, .import => {
             if (i == body[0] and index >= 2 and body[index - 1].toRef() == bin.lhs and
                 zir.instructions.items(.tag)[@backingInt(body[index - 1])] == .field_ptr_load)
             {
                 qualified_len = true;
-            } else if (zir.instructions.items(.tag)[@backingInt(bin.rhs.toIndex() orelse return error.UnsupportedSignature)] != .field_ptr_load) return error.UnsupportedSignature;
+            } else if (zir.instructions.items(.tag)[@backingInt(child.toIndex() orelse return error.UnsupportedSignature)] != .field_ptr_load) return error.UnsupportedSignature;
         },
         .extended => if (captureSlot(zir, i) == null) return error.UnsupportedSignature,
         .int, .int_type, .type_info, .ref, .field_ptr, .field_ptr_load, .div_exact, .add, .mul, .size_of, .bit_size_of => {},

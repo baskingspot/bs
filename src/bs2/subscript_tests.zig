@@ -578,12 +578,36 @@ test "nested scalar arrays check each dimension and copy planes by value" {
         \\    return a[0][0][0];
         \\}
     , "main"));
-    try testing.expectError(error.UnsupportedSignature, s.begin(
+    try tests.checkSource(&s,
         \\export fn main() u8 {
         \\    const a = [_][1][1][1]u8{.{.{.{9}}}};
         \\    return a[0][0][0][0];
         \\}
-    , "main"));
+    , "main", 9);
+}
+
+test "deep array bitcasts pack logical lanes across the word boundary" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn pack(a: [2][1][2][5]u4) u80 { return @bitCast(a); }
+        \\export fn main() u8 {
+        \\    const a: [2][1][2][5]u4 = .{
+        \\        .{.{ .{ 0, 1, 2, 3, 4 }, .{ 5, 6, 7, 8, 9 } }},
+        \\        .{.{ .{ 10, 11, 12, 13, 14 }, .{ 15, 3, 1, 7, 9 } }},
+        \\    };
+    ;
+    try tests.checkSource(&s, prefix ++
+        \\    if (pack(a) != 0x9713_fedc_ba98_7654_3210) return 3;
+        \\    if (comptime pack(a) != 0x9713_fedc_ba98_7654_3210) return 2;
+        \\    return a[1][0][1][2];
+        \\}
+    , "main", 1);
+    try testing.expectError(error.InvalidBitCast, s.begin(prefix ++ "return @truncate(@as(u81, @bitCast(a))); }", "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(
+        "fn other(a: [2][2][1][5]u4) u8 { return a[0][0][0][0]; }" ++ prefix ++ "return other(a); }",
+        "main",
+    ));
 }
 
 test "nested slice arrays load each descriptor at runtime and comptime" {

@@ -5859,16 +5859,19 @@ const LayoutQuery = struct {
             if (p.tag(i) == .array_type or p.tag(i) == .vector_type or p.tag(i) == .param_comptime or Program.generic.captureSlot(p.zir, i) != null or
                 (q.scalar == null and q.file == q.sema.file and (p.tag(i) == .field_ptr_load or q.sema.locals.contains(ref))))
             {
-                // TypeValue holds a scalar array. Keep the plane dimension
-                // separately so each subscript still checks its own bound.
+                // TypeValue holds the innermost scalar array. Keep each
+                // outer bound for subscripts before flattening the storage.
+                var planes: ?u32 = null;
                 var rows: ?u32 = null;
                 var child = ref;
-                if (p.tag(i) == .array_type) {
-                    const outer = try p.arrayType(ref);
-                    if (outer.elem_type.toIndex()) |inner| if (p.tag(inner) == .array_type) {
-                        rows = std.math.cast(u32, try q.length(outer.len, 0)) orelse return error.Overflow;
-                        child = outer.elem_type;
-                    };
+                while (p.tag(child.toIndex().?) == .array_type) {
+                    const outer = try p.arrayType(child);
+                    const inner = outer.elem_type.toIndex() orelse break;
+                    if (p.tag(inner) != .array_type) break;
+                    if (planes != null) return error.UnsupportedSignature;
+                    planes = rows;
+                    rows = std.math.cast(u32, try q.length(outer.len, 0)) orelse return error.Overflow;
+                    child = outer.elem_type;
                 }
                 const ty = try q.resolveType(child, 0);
                 if (ty.extendedFloat()) return .{ .extended = ty.ref };
@@ -5880,11 +5883,9 @@ const LayoutQuery = struct {
                     return .{ .vector = ty.vector };
                 }
                 if (ty == .array and ty.array.sentinel == null) {
-                    const row = ty.array.ty;
-                    const layout = try row.elem.layout().array(row.len);
-                    _ = try layout.array(rows orelse 1);
-                    _ = try std.math.mul(u32, rows orelse 1, row.len);
-                    return .{ .row = .{ .leaf = row, .rows = rows } };
+                    const row: Program.Element.Row = .{ .leaf = ty.array.ty, .rows = rows, .planes = planes };
+                    try row.validate();
+                    return .{ .row = row };
                 }
                 return .{ .scalar = try ty.scalar() };
             }
