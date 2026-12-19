@@ -1136,7 +1136,7 @@ const Local = union(enum) {
     extended_float: Program.ExtendedFloat,
     // Unsigned payload. For f80 the padding above bit 79 is always zero.
     extended_pair: struct { ty: Inst.Ref, bits: Wide, integral: bool = false },
-    extended_slot: struct { ptr: ir.Ref, ty: Inst.Ref },
+    extended_slot: struct { ptr: ir.Ref, ty: Inst.Ref, writable: bool = true, alignment: ?std.mem.Alignment = null },
     float: ir.Ref,
     pointer: Pointer,
     descriptor: Descriptor,
@@ -15650,8 +15650,12 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
             if (s.sliceAliasAddress(operand)) |addr| return addr.load(s);
             if (try s.comptimeAddress(operand)) |addr| return addr.load(s);
             if (s.referencedInteger(operand)) |value| return .{ .integer = value };
-            if (s.pointerLocal(operand)) |v| if (v == .scalar_ptr) return s.loadScalar(v.scalar_ptr.ptr, v.scalar_ptr.ty);
-            if (s.pointerAt(operand) != null) break :blk false;
+            if (s.pointerLocal(operand)) |v| switch (v) {
+                .extended_slot => |slot| return s.loadExtended(slot.ptr, slot.ty),
+                .scalar_ptr => |ptr| return s.loadScalar(ptr.ptr, ptr.ty),
+                .pointer => break :blk false,
+                else => {},
+            };
             const base = try s.derefBase(operand, depth + 1) orelse return error.TypeMismatch;
             if (base == .type_address) return .{ .record_type = base.type_address };
             if (base == .record_slot_ptr) return s.loadRecordSlot(base.record_slot_ptr.slot);
@@ -15711,6 +15715,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
             if (s.outer) |outer| if (outer.locals.get(ptr)) |local| {
                 if (local == .packed_value or local == .int_vector or (s.query_depth != 0 and (local == .cursor or local == .tuple_pointer or local == .empty_tuple_ptr))) return (try s.findLocal(ptr)).?;
             };
+            if (s.extendedSlot(ptr)) |slot| return s.loadExtended(slot.ptr, slot.ty);
             if (s.locals.get(ptr)) |local| {
                 if (local == .function_slot) return .{ .function_pointer = .{
                     .signature = local.function_slot.signature,
@@ -15738,10 +15743,6 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                     return .{ .captured_error = .{ .names = slot.codes, .ref = code } };
                 }
                 if (local == .integer_slot) return s.loadWide(local.integer_slot.ptr, local.integer_slot.ty);
-                if (local == .extended_slot) {
-                    const slot = local.extended_slot;
-                    return s.loadExtended(slot.ptr, slot.ty);
-                }
                 if (local == .enum_slot) {
                     const slot = local.enum_slot;
                     if (slot.ty.tag.bits() <= 64) return s.loadTag(slot.ptr, 0, slot.ty);
@@ -15936,6 +15937,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 }
                 if (try s.targetCpu(ref, .value)) return .target_cpu;
                 if (try s.rootContainer(name)) |ty| return ty;
+                if (try PointerCast.rootConstant(types, found.file, decl, depth)) |value| return value;
                 if (decl.kind == .@"const" and decl.type_body != null and decl.value_body != null) {
                     const body = decl.value_body.?;
                     if ((try p.result(body)).toIndex()) |root| if (p.tag(root) == .splat) {
@@ -16200,6 +16202,16 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 if (target.optional) return .{ .optional_single = try s.optionalSingleValue(target.ty, cast.operand, depth) };
                 return s.opaqueValue(target.ty, cast.operand, depth);
             }
+            if (s.locals.get(cast.operand)) |source| if (source == .extended_slot) {
+                const one = try types.singlePointer(cast.dest_type, depth) orelse return error.TypeMismatch;
+                if (p.typeValue(one.child).extendedFloat()) {
+                    const slot = source.extended_slot;
+                    if (one.is_volatile or one.allow_zero) return error.UnsupportedSignature;
+                    if (extendedCarrier(one.child) != extendedCarrier(slot.ty) or (one.writable and !slot.writable)) return error.TypeMismatch;
+                    try checkAlignment(.{ .extended = slot.ty }, slot.alignment, one.alignment);
+                    return .{ .extended_slot = .{ .ptr = slot.ptr, .ty = one.child, .writable = one.writable, .alignment = one.alignment } };
+                }
+            };
             if (PointerCast.read(p, cast.operand)) |ptr| {
                 if (ptr.dest != cast.dest_type) return error.UnsupportedExpression;
                 const source = try ptr.unwrapContext(s, try ptr.operand(s, depth));
@@ -18581,7 +18593,10 @@ fn staticPointerBinding(s: *Sema, target: names.Path, order: u32, bound: Files.S
     walk.container = if (bound.owner) |owner| .{ .owner = owner, .scope = .file } else null;
     const storage = try s.bindConstant(bound.file, path, walk, null);
     if (storage.decl.is_threadlocal) return error.RuntimeArgument;
-    if (!storage.file.program.hasStorage(storage.decl)) return error.TypeMismatch;
+    if (!storage.file.program.hasStorage(storage.decl)) {
+        const annotation = storage.decl.type_body orelse return error.TypeMismatch;
+        _ = Program.intType(try storage.file.program.result(annotation)) catch return error.TypeMismatch;
+    }
     var binding = try s.globalData(target, order, storage, walk.reached);
     const global = binding.dependency.kind.global;
     const ty = global.ty;
@@ -20560,6 +20575,11 @@ fn pointerAt(s: *const Sema, ref: Inst.Ref) ?Pointer {
     return if (local == .pointer) local.pointer else null;
 }
 
+fn extendedSlot(s: *const Sema, ref: Inst.Ref) ?@FieldType(Local, "extended_slot") {
+    const local = s.locals.get(s.pointerBase(ref)) orelse return null;
+    return if (local == .extended_slot) local.extended_slot else null;
+}
+
 const ElementAddress = union(enum) {
     row: Sequence,
     literal_view: LiteralView,
@@ -20936,6 +20956,34 @@ const PointerCast = struct {
     source: Inst.Ref,
     flags: Inst.FullPtrCastFlags,
 
+    // Keep the relocation on the original storage. The cast changes only
+    // the view, so replay also needs to observe the view declaration.
+    fn rootConstant(q: LayoutQuery, index: usize, decl: Program.Decl, depth: u32) !?Local {
+        const p = &q.file.program;
+        if (decl.kind != .@"const" or p.hasStorage(decl)) return null;
+        const body = decl.value_body orelse return null;
+        const root = (p.result(body) catch return null).toIndex() orelse return null;
+        const as = if (p.tag(root) == .as_node) p.zir.extraData(Inst.As, p.data(root).pl_node.payload_index).data else null;
+        const cast = read(p, if (as) |a| a.operand else root.toRef()) orelse return null;
+        const target = if (as) |a| a.dest_type else try p.result(decl.type_body orelse return null);
+        const one = try q.singlePointer(target, depth) orelse return null;
+        try p.checkDecl(decl);
+        for (body[0 .. body.len - 1]) |part| switch (p.tag(part)) {
+            .ptr_type, .decl_val, .decl_ref, .ptr_cast, .as_node => {},
+            else => return error.UnsupportedExpression,
+        };
+        if (as != null) if (decl.type_body) |annotation| {
+            const dest = try q.singlePointer(try p.result(annotation), depth) orelse return error.TypeMismatch;
+            if (!std.meta.eql(one, dest)) return error.TypeMismatch;
+        };
+        const s = q.sema;
+        try s.reads.append(s.arena, .declSource(p, index));
+        const previous = s.baseline;
+        defer s.baseline = previous;
+        s.baseline = decl.src_node;
+        return try cast.single(s, root.toRef(), try cast.operand(s, depth), try q.singlePointerType(one, depth));
+    }
+
     fn checkOptional(cast: PointerCast, src: Program.Result.OptionalSingle, dest: Program.Result.OptionalSingle) !void {
         if (src.nested or dest.nested or src.tagged() or dest.tagged()) return error.TypeMismatch;
         if (!src.passing.isSingle() or !dest.passing.isSingle() or src.child != .scalar or dest.child != .scalar) return error.TypeMismatch;
@@ -21183,7 +21231,7 @@ const PointerCast = struct {
             for ([_]Program.Scalar{ addr.elem.scalar, child }) |ty| {
                 if (ty != .float and (ty != .integer or ty.integer.bits() != ty.layout().size * 8)) return error.TypeMismatch;
             }
-            if (addr.elem.layout().size != child.layout().size) return error.TypeMismatch;
+            if (addr.elem.layout().size < child.layout().size) return error.TypeMismatch;
             const info: Program.Result.Slice = .{ .elem = .{ .scalar = child }, .passing = .forMany(!writable, false), .alignment = alignment };
             const view = (try s.pointerCast(owner, info, source, cast.flags)).slice_ptr;
             return (FieldAddress{ .elem = view.elem, .ptr = view.ptr, .alignment = view.alignment, .writable = view.writable, .local = view.local_storage }).value();
@@ -30263,10 +30311,10 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         };
     };
     if (s.cursorAt(store.lhs)) |cursor| return s.storePointer(cursor, store.rhs, 0);
-    if (s.locals.get(store.lhs)) |dest| if (dest == .extended_slot) {
-        const slot = dest.extended_slot;
+    if (s.extendedSlot(store.lhs)) |slot| {
+        if (!slot.writable) return error.TypeMismatch;
         return s.storeExtended(slot.ptr, slot.ty, try s.infer(store.rhs, 0, null));
-    };
+    }
     if (s.pointerLocal(store.lhs)) |dest| if (dest == .enum_slot) {
         const slot = dest.enum_slot;
         if (!slot.writable) return error.TypeMismatch;
@@ -36407,6 +36455,12 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         if (!std.meta.eql(left.lane_ptr.slot.ty, right.lane_ptr.slot.ty)) return error.TypeMismatch;
         return s.compare(op, left.lane_ptr.base, right.lane_ptr.base, usize_type);
     }
+    if ((op == .eq or op == .neq) and left == .extended_slot and right == .extended_slot) {
+        const a = left.extended_slot;
+        const b = right.extended_slot;
+        if (extendedCarrier(a.ty) != extendedCarrier(b.ty)) return error.TypeMismatch;
+        return s.compare(op, a.ptr, b.ptr, usize_type);
+    }
     if ((op == .eq or op == .neq) and (left == .field_address or left == .scalar_ptr) and (right == .field_address or right == .scalar_ptr)) {
         const a = try FieldAddress.fromLocal(left);
         const b = try FieldAddress.fromLocal(right);
@@ -38384,10 +38438,10 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
                         if (ty.toIndex()) |target_inst| if (p.tag(target_inst) == .optional_type) return s.typeBinding(ty);
                     }
                 };
+                if (s.extendedSlot(ptr)) |slot| return .{ .type_value = .{ .ref = slot.ty } };
                 if (s.locals.get(ptr)) |local| switch (local) {
                     .comptime_integer => return .{ .type_value = .{ .ref = .comptime_int_type } },
                     .comptime_float_cell => return .{ .type_value = .{ .ref = .comptime_float_type } },
-                    .extended_slot => |slot| return .{ .type_value = .{ .ref = slot.ty } },
                     .vector_storage, .indirect_vector_slot => if (p.tag(i) == .typeof or p.tag(i) == .extended)
                         return .{ .type_value = (try s.aggregateLoadType(local)).? },
                     .integer_slot => |slot| return .{ .type_value = if (p.tag(i) == .typeof_log2_int_type)
@@ -46781,6 +46835,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
                     if (local == .union_value) return Operand.typed(usize_type, (local.union_value.address orelse return error.TypeMismatch).ptr);
                     if (local == .field_address) return Operand.typed(usize_type, local.field_address.ptr);
                     if (local == .scalar_ptr) return Operand.typed(usize_type, local.scalar_ptr.ptr);
+                    if (local == .extended_slot) return Operand.typed(usize_type, local.extended_slot.ptr);
                 }
                 return Operand.typed(usize_type, (try s.pointerValue(operand, depth + 1, false)).ptr);
             };
@@ -46939,6 +46994,7 @@ fn pointerInteger(s: *Sema, value: Local) !Operand {
         .slice_ptr => |ptr| ptr.ptr,
         .field_address => |address| address.ptr,
         .scalar_ptr => |address| address.ptr,
+        .extended_slot => |slot| slot.ptr,
         .vector_ptr => |address| address.slots.ptr,
         .packed_ptr => |ptr| ptr.ptr,
         .pointer => |ptr| ptr.ptr,

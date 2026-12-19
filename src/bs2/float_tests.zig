@@ -10,6 +10,45 @@ const numeric = @import("numeric_tests.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "float pointer views preserve backing bytes and alias compatible storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const bits: u32 = 0x81234567;
+        \\const p: *const u32 = &bits;
+        \\const view: *const f32 = @as(*const f32, @ptrCast(p));
+        \\export fn start() u8 {
+        \\    const x: f64 = 0x1.2345689abcdefp0;
+        \\    const low = @as(*const u32, @ptrCast(&x));
+        \\    if (low.* != 0x89abcdef) return 1;
+        \\    const back = @as(*const u32, @ptrCast(view));
+        \\    if (back.* != 0x81234567 or back != p) return 2;
+        \\    var y: f80 = 1.25;
+        \\    const alias: *c_longdouble = &y;
+        \\    alias.* += 2;
+        \\    const ro: *align(1) const f80 = alias;
+        \\    if (y != 3.25 or ro.* != 3.25) return 3;
+        \\    if (alias != &y or @intFromPtr(ro) != @intFromPtr(&y)) return 4;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn start() u8 {
+        \\    var x: f80 = 1;
+        \\    const ro: *const f80 = &x;
+        \\    const p: *c_longdouble = ro;
+        \\    return @intFromBool(p.* == 1);
+        \\}
+    , "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn start() u8 {
+        \\    var x: f128 = 1;
+        \\    const p: *c_longdouble = &x;
+        \\    return @intFromBool(p.* == 1);
+        \\}
+    , "start"));
+}
+
 test "narrowing a runtime quad rounds once at the destination precision" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
