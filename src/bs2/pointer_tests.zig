@@ -4916,6 +4916,40 @@ test "layout queries demand callback defaults even when a scalar keeps the same 
     try testing.expectError(error.ComptimeError, s.begin(record ++ invalid ++ "export fn start() u8 { return @sizeOf(T); }", "start"));
 }
 
+test "factory methods forward slices of the same captured tagged union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Inner = union(enum) { ok: u32, err: u8 };
+        \\const Other = union(enum) { ok: u32, err: u8 };
+        \\const Name = struct { bytes: []const u8 };
+        \\const Result = union(enum) { address: Inner, name: Name };
+        \\fn Queue(T: type) type {
+        \\    return struct {
+        \\        id: u8,
+        \\        pub fn putAll(q: *@This(), items: []const T) void { q.put(items); }
+        \\        pub fn put(q: *@This(), items: []const T) void {
+        \\            q.id = items[0].address.err + items[1].name.bytes[1];
+        \\        }
+        \\    };
+        \\}
+        \\const Alias = Result;
+        \\const Table = struct { cb: *const fn (*Queue(Result)) void };
+        \\fn inner() error{Bad}!
+    ;
+    const tail =
+        \\ { return .{ .err = 2 }; }
+        \\fn name() ?Name { return .{ .bytes = "ab" }; }
+        \\fn lookup(q: *Queue(Alias)) void {
+        \\    const addr = inner() catch return;
+        \\    if (name()) |n| q.putAll(&.{ .{ .address = addr }, .{ .name = n } });
+        \\}
+        \\export fn start() u8 { const table = Table{ .cb = lookup }; _ = table; return 37; }
+    ;
+    try tests.checkSource(&s, head ++ "Inner" ++ tail, "start", 37);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
+}
+
 test "deferred methods resolve the callback parameter's factory specialization" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -11529,6 +11529,7 @@ const NamedParams = struct {
     const Variants = struct {
         sema: *Sema,
         file: *const Files.File,
+        slice_element: bool = false,
 
         pub fn siblingPayload(v: Variants, owner: Inst.Index, ref: Inst.Ref) !Inst.Ref {
             return v.sema.unionPayloadType(v.file, owner, ref);
@@ -11539,10 +11540,16 @@ const NamedParams = struct {
             const path = try names.read(&v.file.program.zir, ref, null, &fields);
             var reached: std.ArrayList(Files.Namespace) = .empty;
             const def = try v.sema.typeDefinition(v.file, path, &reached);
-            if (namespace.structIndex(&def.file.program.zir, def.ref) != null) {
-                var params: NamedParams = .{ .sema = v.sema, .file = v.file, .enclosing = null, .call = &reached };
+            var params: NamedParams = .{ .sema = v.sema, .file = v.file, .enclosing = null, .call = &reached };
+            if (v.slice_element) if (def.union_name) |name| {
+                const tagged = try params.declaredTagged(def.file, name, def.extended().?);
+                try v.sema.visit(reached.items);
+                return .{ .tagged = tagged };
+            };
+            const zir = &def.file.program.zir;
+            if (namespace.structIndex(zir, def.ref) != null or names.isThis(zir, def.ref)) {
                 const record = try params.fileRecord(ref, .value) orelse return error.UnsupportedSignature;
-                if (record.hasBorrow(.any)) return error.UnsupportedSignature;
+                if (record.hasBorrow(.any) and (!v.slice_element or record.hasBorrow(.writable) or record.hasBorrow(.context) or record.hasBorrow(.scalar_pointer))) return error.UnsupportedSignature;
                 try v.sema.visit(reached.items);
                 return .{ .record = record };
             }
@@ -11553,6 +11560,16 @@ const NamedParams = struct {
             return .{ .tag = .{ .file = def.file.path, .inst = inst, .name = try arena.dupe(u8, name), .ty = try e.runtimeTag() } };
         }
     };
+
+    pub fn unionElementType(params: *NamedParams, file: *const Files.File, inst: Inst.Index) !Program.Element {
+        const s = params.sema;
+        const arena = s.evaluation.symbols;
+        const tagged = try file.program.declaredVariants(arena, fileContainerName(file, inst) catch "", inst, Variants{ .sema = s, .file = file, .slice_element = true });
+        const u = try arena.create(Program.Element.UnionStorage);
+        u.* = .{ .inst = inst, .tagged = tagged, .storage = .{ .layout = tagged.layout, .payload_offset = tagged.payloadOffset(), .tag_offset = tagged.tag_offset } };
+        try s.visit(&.{});
+        return .{ .union_storage = u };
+    }
 
     pub fn declaredTagged(params: *NamedParams, file: *const Files.File, name: []const u8, inst: Inst.Index) !*const Program.Record.Tagged {
         return file.program.taggedField(name, inst) catch |err| switch (err) {
@@ -24475,7 +24492,7 @@ fn typeSlice(s: *Sema, operand: Inst.Ref, depth: u32) !Local {
 fn initRecordElement(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, operand: Inst.Ref, fields: []aggregate.InitField, stores: ?*aggregate.Stores, depth: u32) !bool {
     const p = &s.file.program;
     const i = operand.toIndex() orelse return error.UnsupportedExpression;
-    if (error_flow.isCall(p.tag(i)) or s.locals.contains(operand) or p.tag(i) == .block or p.tag(i) == .@"try" or p.tag(i) == .try_ptr) {
+    if (error_flow.isCall(p.tag(i)) or s.locals.contains(operand) or p.tag(i) == .block or p.tag(i) == .@"try" or p.tag(i) == .try_ptr or p.tag(i) == .optional_payload_unsafe) {
         const value = try s.recordOperand(operand, record, depth + 1);
         try s.copyRecordFields(try s.fieldPtr(ptr, offset), value);
         return value.borrows_local;
@@ -24567,7 +24584,8 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
     for (operands, 0..) |operand, index| {
         const offset: u32 = @intCast(layout.size * index);
         switch (elem) {
-            .incomplete, .union_storage => unreachable,
+            .incomplete => unreachable,
+            .union_storage => |u| _ = try s.initVariant(ptr, offset, u.tagged orelse return error.UnsupportedBody, operand, stores, depth + 1, null),
             .record_address => return error.UnsupportedBody,
             .enumeration => |ty| try s.storeTag(ptr, offset, ty, operand, depth),
             .row => |row| try s.copyArray(try s.fieldPtr(ptr, offset), row.element(), row.len(), null, operand, depth + 1),
@@ -25182,7 +25200,10 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
         try (stores orelse return error.UnsupportedBody).record(&p.zir, i, &fields)
     else blk: {
         const literal = try aggregate.structInit(&p.zir, i, &fields);
-        if (literal.ty != .none and p.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .struct_init_field_type) return error.TypeMismatch;
+        if (literal.ty != .none) switch (p.tag(literal.ty.toIndex() orelse return error.TypeMismatch)) {
+            .struct_init_field_type, .array_init_elem_type => {},
+            else => return error.TypeMismatch,
+        };
         break :blk literal.fields;
     };
     if (items.len != 1) return error.TypeMismatch;
@@ -25229,6 +25250,7 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
         .void_value => try s.checkVoidPayload(item.operand, depth),
         .tag => |tag| try s.storeTag(ptr, base, try s.fileEnum(s.files.by_path.get(tag.file).?, tag.inst, tag.name), item.operand, depth + 1),
         .scalar => |scalar| try s.storeScalar(ptr, base, scalar, item.operand, depth + 1),
+        .tagged => |nested| return s.initVariant(ptr, base, nested, item.operand, stores, depth + 1, null),
         .error_union => |eu| {
             // clearVariant already wrote success. Use the callback's ranked
             // status codes so a reader in another file sees the same errors.
@@ -25853,7 +25875,8 @@ fn elementValue(s: *Sema, seq: Sequence, index: ir.Ref, owner: Inst.Ref) !Local 
     const ptr = try s.elementPtr(seq, index);
     return switch (seq.elem) {
         .incomplete => unreachable,
-        .row, .vector_row, .union_storage => return error.UnsupportedBody,
+        .row, .vector_row => return error.UnsupportedBody,
+        .union_storage => |u| s.snapshotVariant(ptr, 0, u.tagged orelse return error.UnsupportedBody, seq.local_storage),
         .enumeration => |ty| s.loadTag(ptr, 0, ty),
         .vector => |v| s.loadLanes(ptr, try vectorScalar(v), v.len, false),
         .address => |ty| s.loadCursor(owner, &.element(ptr, ty, seq.local_storage)),
@@ -43212,6 +43235,8 @@ fn rejectAddress(s: *Sema, op: std.math.CompareOperator, bits: ir.Ref) !void {
 }
 
 fn checkSlice(src: Program.Element, mutable: bool, elem: Program.Element, writable: bool) !void {
+    // Substituting the same declaration in two methods can allocate two layouts.
+    if (!writable and src == .union_storage and src.same(elem)) return;
     // Only a read-only outer view can add const or drop a child sentinel:
     // a store through a writable view must preserve the original slot type.
     if (!writable and src == .slice and elem == .slice and (!elem.slice.writable or src.slice.writable) and
@@ -45123,6 +45148,10 @@ fn variantPayload(s: *Sema, obj: Local, index: usize) !Local {
     const tagged = field.ty;
     const pos = field.offset + tagged.payloadOffset();
     const payload = try s.variantType(tagged, index);
+    if (payload == .tagged) {
+        if (field.frozen != null) return error.UnsupportedBody;
+        return s.snapshotVariant(field.ptr, pos, payload.tagged, field.borrows_local);
+    }
     if (payload == .record) {
         if (field.frozen != null) return error.UnsupportedBody;
         return s.recordCopy(.{ .ty = payload.record, .ptr = try s.fieldPtr(field.ptr, pos), .borrows_local = field.borrows_local });

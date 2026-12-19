@@ -798,7 +798,14 @@ pub fn unionVariants(p: *const Program, arena: Allocator, name: []const u8, inst
             break :blk .{ .size = 16, .alignment = 8 };
         } else if (variant.resolved) |ty| switch (ty.*) {
             .tag => |t| (Scalar{ .integer = t.ty }).layout(),
-            .record => |r| r.layout,
+            .record => |r| blk: {
+                has_slice = has_slice or r.hasBorrow(.any);
+                break :blk r.layout;
+            },
+            .tagged => |t| blk: {
+                has_slice = has_slice or t.has_slice;
+                break :blk t.layout;
+            },
             .error_union => |eu| eu.layout,
             else => unreachable,
         } else (try Scalar.fromElementRef(variant.ty)).layout();
@@ -1928,7 +1935,7 @@ pub const Element = union(enum) {
         if (a == .union_storage and b == .union_storage) {
             const x = a.union_storage.tagged orelse return false;
             const y = b.union_storage.tagged orelse return false;
-            return Record.FieldType.same(.{ .tagged = x }, .{ .tagged = y });
+            return x.sameType(y) and Record.FieldType.same(.{ .tagged = x }, .{ .tagged = y });
         }
         return std.meta.eql(a, b);
     }
@@ -5210,7 +5217,7 @@ pub const Signature = struct {
             return saved;
         }
     };
-    const AggregateInfo = extern union { record: ?*const Record, incomplete: ?*const Inst.Data, array_len: u32, nested_array: *const NestedArray, sentinel: u64, callback: *const Signature, named: *const Named, error_type: ?*const Result };
+    const AggregateInfo = extern union { record: ?*const Record, union_storage: *const Element.UnionStorage, incomplete: ?*const Inst.Data, array_len: u32, nested_array: *const NestedArray, sentinel: u64, callback: *const Signature, named: *const Named, error_type: ?*const Result };
     aggregate_info: []AggregateInfo,
     nested_arrays: std.bit_set.Static(max_parameters),
     sentinel_slices: std.bit_set.Static(max_parameters),
@@ -5230,6 +5237,7 @@ pub const Signature = struct {
     optional_records: std.bit_set.Static(max_parameters),
     discarded: std.bit_set.Static(max_parameters),
     type_slices: std.bit_set.Static(max_parameters),
+    union_slices: std.bit_set.Static(max_parameters),
     nested_slices: std.bit_set.Static(max_parameters),
     slice_tables: std.bit_set.Static(max_parameters),
     writable_children: std.bit_set.Static(max_parameters),
@@ -5317,6 +5325,7 @@ pub const Signature = struct {
             .optional_records = .empty,
             .discarded = .empty,
             .type_slices = .empty,
+            .union_slices = .empty,
             .nested_slices = .empty,
             .slice_tables = .empty,
             .writable_children = .empty,
@@ -6288,6 +6297,11 @@ pub const Signature = struct {
             sig.aggregate_info[index] = .{ .incomplete = elem.incomplete };
             return;
         }
+        if (elem == .union_storage) {
+            sig.union_slices.set(index);
+            sig.aggregate_info[index] = .{ .union_storage = elem.union_storage };
+            return;
+        }
         sig.aggregate_info[index] = .{ .record = if (elem == .record) elem.record else null };
         if (elem == .address) {
             sig.address_params.set(index);
@@ -6353,6 +6367,7 @@ pub const Signature = struct {
         assert(!sig.callbacks.isSet(index));
         assert(!sig.named_params.isSet(index));
         if (sig.type_slices.isSet(index)) return .{ .elem = .type_value, .passing = .slice, .array_len = 0, .tagged_optional = false };
+        if (sig.union_slices.isSet(index)) return .{ .elem = .{ .union_storage = sig.aggregate_info[index].union_storage }, .passing = sig.passing[index], .array_len = 0, .tagged_optional = false };
         if (sig.nested_slices.isSet(index)) return .{
             .elem = .{ .slice = .{
                 .child = if (sig.slice_tables.isSet(index))
@@ -7680,7 +7695,12 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             };
             if (passing == .slice_z and decl.linkage == .normal) nested = try p.optionalElement(ref);
             if (context) |c| if (passing.isSlice() and param_body.len == 3 and ref == param_body[0].toRef()) {
-                nested = (try c.factory.capturedSlice(p, param_body[0], param_body[1].toRef())).elem;
+                if (@TypeOf(resolver) != @TypeOf(null) and passing == .slice) {
+                    const slot = generic.captureSlot(p.zir, param_body[0]) orelse return error.UnsupportedSignature;
+                    const arg = try c.factory.capture(p, slot);
+                    if (arg == .inline_union) nested = try resolver.unionElementType(arg.inline_union.file, arg.inline_union.index);
+                }
+                if (nested == null) nested = (try c.factory.capturedSlice(p, param_body[0], param_body[1].toRef())).elem;
             };
         }
         if ((passing == .many or passing == .slice or passing == .mutable_slice) and !external) {
