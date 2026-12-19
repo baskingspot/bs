@@ -9,6 +9,45 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional many pointers require and retain the zero sentinel" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(p: [*:0]const u8) u8 { return p[0] + p[1]; }
+        \\fn path(p: ?[*:0]const u8) u8 {
+        \\    const bytes = p orelse return if (@intFromPtr(p) == 0) 3 else 9;
+        \\    return read(bytes);
+        \\}
+        \\fn forward(p: ?[*:0]const u8) u8 { return path(p); }
+        \\fn fromSlice(p: [:0]u8) u8 { return forward(p); }
+        \\export fn start() u8 {
+        \\    var buf = [1:0]u8{ 6 };
+        \\    return fromSlice(&buf) + forward("!") + forward(null);
+        \\}
+    , "start", 42);
+    const prefix = "fn path(p: ?[*:0]const u8) u8 { return if (p == null) 0 else 1; }";
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++
+        \\fn forward(p: []const u8) u8 { return path(p); }
+        \\export fn start() u8 { return forward("!"); }
+    , "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++
+        \\fn forward(p: [*]const u8) u8 { return path(p); }
+        \\export fn start() u8 { return forward("!"); }
+    , "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++
+        \\fn forward(p: ?[*]const u8) u8 { return path(p); }
+        \\export fn start() u8 { return forward(null); }
+    , "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++
+        \\export fn start() u8 { const buf = [1:7]u8{ 6 }; return path(&buf); }
+    , "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn write(p: ?[*:0]u8) u8 { const bytes = p orelse return 0; bytes[0] = 1; return bytes[0]; }
+        \\fn forward(p: ?[*:0]const u8) u8 { return write(p); }
+        \\export fn start() u8 { return forward("!"); }
+    , "start"));
+}
+
 test "optional array parameters forward a nullable address with its record type and bound" {
     var s = Session.init(gpa);
     defer s.deinit();

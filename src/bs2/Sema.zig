@@ -17866,7 +17866,11 @@ fn coerceOptionalPointer(s: *Sema, ty: Program.Result.OptionalSingle, value: Loc
         try checkAlignment(ty.child, r.field_alignment, ty.alignment);
         return .{ .ty = ty, .ptr = r.ptr, .local_storage = r.local_projection };
     }
-    if (ty.passing.isMany() and (value == .slice_ptr or (value == .sequence and value.sequence.array_ptr and !aligned))) {
+    if (ty.passing.isMany() and (value == .slice_ptr or value == .sequence)) {
+        if (value == .sequence) {
+            if (aligned or value.arrayValue()) return error.TypeMismatch;
+            if (!value.sequence.array_ptr and !ty.passing.terminated()) return error.TypeMismatch;
+        }
         const ptr = if (value == .sequence) value.sequence.many(s) else value.slice_ptr;
         if (ty.passing.terminated() and ptr.sentinel != 0) return error.TypeMismatch;
         if (!ptr.elem.same(ty.child) or (ty.writable() and !ptr.writable)) return error.TypeMismatch;
