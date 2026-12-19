@@ -34289,6 +34289,14 @@ fn inferredTupleFields(s: *Sema, elements: []const Local) !?[]const TupleField {
             },
             .type_value => .{ .ref = .type_type },
             .void_value => .{ .ref = .void_type },
+            .pointer, .scalar_ptr, .optional_single, .slice_ptr => {
+                // Keep the address and its borrow in the value, never in a type default.
+                field.* = .{ .ty = if (element == .slice_ptr)
+                    .{ .pointer = try element.slice_ptr.info() }
+                else
+                    (try s.localShape(element) orelse return null).type_value };
+                continue;
+            },
             .sequence => |seq| {
                 if (!seq.array and !seq.array_ptr and seq.elem.same(.{ .scalar = .{ .integer = byte } })) {
                     field.* = .{ .ty = .{ .pointer = try seq.sliceInfo(s) } };
@@ -34349,6 +34357,8 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
             .union_value => |v| element.* = try v.snapshot(s),
             .union_slot, .captured_error => {},
             .packed_words => if (multiwordType(element.*) == null) return error.UnsupportedExpression,
+            .pointer => |ptr| if (ptr.record_writer != null) return error.UnsupportedExpression,
+            .scalar_ptr, .slice_ptr, .optional_single => {},
             .integer, .wide, .wide_int, .spill, .boolean, .float, .float_literal, .type_value, .nominal_type, .source_location, .enum_value, .tuple, .void_value, .anonymous, .null_value, .enum_literal, .optional_slice => {},
             .record => |r| if (r.borrow != .none or r.ty.hasBorrow(.any)) return error.UnsupportedExpression,
             else => return error.UnsupportedExpression,
@@ -34372,9 +34382,9 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, borrows_loca
             needs_expansion = true;
             _ = try s.checkTuple(tuple.values, is_comptime, borrows_local, remaining, depth + 1);
         },
-        .optional_slice => |seq| {
+        inline .pointer, .scalar_ptr, .slice_ptr, .optional_single, .optional_slice => |ptr| {
             if (is_comptime) return error.RuntimeArgument;
-            if (seq.local_storage) borrows_local.* = true;
+            if (ptr.local_storage) borrows_local.* = true;
             needs_expansion = true;
         },
         .sequence => |seq| {

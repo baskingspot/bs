@@ -4053,6 +4053,35 @@ test "inline tuple forwarding keeps mutable and const slice instances distinct" 
     }});
 }
 
+test "forwarded tuples preserve pointer types, nulls and caller borrows" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(xs: anytype) u8 {
+        \\    if (@FieldType(@TypeOf(xs), "1") != [*c]u8 or @FieldType(@TypeOf(xs), "2") != ?*u8) return 1;
+        \\    if (xs[0] != xs[2].? or xs[1] != null or xs[3] != null) return 0;
+        \\    return xs[0].*;
+        \\}
+        \\fn pass(xs: anytype) u8 { return read(xs); }
+        \\fn check(p: *u8, c: [*c]u8, q: ?*u8, absent: ?*u8) u8 {
+        \\    const xs = .{ p, c, q, absent };
+        \\    return pass(xs);
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 42;
+        \\    return check(&n, null, &n, null);
+        \\}
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn read(xs: anytype) []const u8 { const p = xs[0]; return p[0..1]; }
+        \\fn pass(xs: anytype) []const u8 { return read(xs); }
+        \\fn escape() []const u8 { const n = [_]u8{42}; const a: []const u8 = &n; return pass(.{a.ptr}); }
+        \\export fn start() usize { return escape().len; }
+    , "start"));
+}
+
 test "tuple slices count both words and preserve caller borrows through forwarding" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
