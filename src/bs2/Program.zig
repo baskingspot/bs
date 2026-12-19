@@ -3640,7 +3640,7 @@ pub const TupleField = struct {
         if (field.fixed != null or field.ty.is(.void_type) or field.ty == .zero_enum or (field.ty == .small and field.ty.small == zero_bit)) return .{ .size = 0, .alignment = 1 };
         if (field.ty == .tuple_record) return field.ty.tuple_record.layout;
         if (field.ty == .pointer and field.ty.pointer.size == .slice) return .{ .size = 16, .alignment = 8 };
-        if (field.ty == .pointer or field.ty == .single_pointer) return .{ .size = 8, .alignment = 8 };
+        if (field.ty == .pointer or field.ty == .single_pointer or field.ty == .array_pointer) return .{ .size = 8, .alignment = 8 };
         return (try field.ty.scalar()).layout();
     }
 };

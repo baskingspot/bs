@@ -4148,6 +4148,33 @@ test "many pointer peers select the address from the taken arm" {
     , "start", 42);
 }
 
+test "indexed pointer peers select one address and keep only common guarantees" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn pick(i: u8) u8 {
+        \\    var buf align(4) = "ab".*;
+        \\    const p: [*:0]align(4) u8 = &buf;
+        \\    var values = .{ p, @as(*const [2]u8, "cd"), @as([*:0]const u8, "ef") };
+        \\    _ = &values;
+        \\    comptime {
+        \\        if (@TypeOf(values[2], values[0]) != [*:0]align(1) const u8) unreachable;
+        \\        if (@TypeOf(values[1], values[0], values[2]) != [*]align(1) const u8) unreachable;
+        \\    }
+        \\    const r = switch (i) { 0 => values[0], 1 => values[1], else => values[2] };
+        \\    if (@TypeOf(r) != [*]align(1) const u8) return 0;
+    ;
+    const suffix =
+        \\    return r[1];
+        \\}
+        \\export fn start() u8 {
+        \\    return if (pick(0) == 'b' and pick(1) == 'd' and pick(2) == 'f') 42 else 0;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ suffix, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "r[0] = 0;" ++ suffix, "start"));
+}
+
 test "a read-only peer prevents writes in either arm order" {
     var s = Session.init(gpa);
     defer s.deinit();
