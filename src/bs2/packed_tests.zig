@@ -239,6 +239,30 @@ test "nested packed defaults share the outer bit image across a word boundary" {
     , "probe", 19);
 }
 
+test "target switch initializes imported packed flags in the local result slot" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const flags = @import("flags.zig");
+        \\const os = @import("builtin").os.tag;
+        \\fn bits(populate: bool) u8 {
+        \\    const value: flags.Map = switch (os) {
+        \\        .linux => .{ .kind = .checked, .populate = populate },
+        \\        else => .{ .kind = .shared },
+        \\    };
+        \\    return @as(u4, @bitCast(value));
+        \\}
+        \\export fn probe() u8 { return bits(false) * 10 + bits(true); }
+        },
+        .{ .path = "flags.zig", .bytes =
+        \\const Kind = enum(u2) { shared = 1, checked = 3 };
+        \\pub const Map = packed struct(u4) { kind: Kind, reserved: bool = false, populate: bool = false };
+        },
+    };
+    try tests.checkFiles(&s, &files, "probe", 41);
+}
+
 test "packed literals read narrow mutable globals at runtime" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
