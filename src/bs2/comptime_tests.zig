@@ -46,6 +46,34 @@ test "folded loops carry wrapped pairs and count bits across the word boundary" 
     , "start", 66);
 }
 
+fn checkConvention(comptime declaration: []const u8, column: u32, message: []const u8) !void {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source = declaration ++ "\nexport fn start() u8 { return 42; }";
+    try tests.checkSource(&s, source, "start", 42);
+    try testing.expectError(error.UnsupportedCallConv, s.begin(source ++ "\ncomptime { _ = foo; }", "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqual(1, d.location.line);
+    try testing.expectEqual(column, d.location.column);
+    try testing.expectEqualStrings(message, d.reason.lowering);
+}
+
+test "variadic function values require a compatible convention on demand" {
+    try checkConvention("fn foo(...) void {}", 8, "variadic function does not support 'auto' calling convention");
+    try checkConvention("inline fn foo(...) void {}", 15, "variadic function does not support 'inline' calling convention");
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn foo(...) callconv(.c) void {}
+        \\comptime { _ = foo; }
+        \\export fn start() u8 { return 42; }
+    , "start", 42);
+}
+
+test "noinline function values reject the inline convention on demand" {
+    try checkConvention("noinline fn foo() callconv(.@\"inline\") void {}", 29, "'noinline' function cannot have calling convention 'inline'");
+}
+
 test "a sibling table checks every comptime index against the parameter width" {
     var s = Session.init(gpa);
     defer s.deinit();

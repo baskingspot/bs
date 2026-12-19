@@ -4504,6 +4504,7 @@ fn bindLocalStorage(s: *Sema, ordinal: usize, decl: Program.Decl, order: u32) !s
 }
 
 fn localFunction(s: *Sema, ordinal: usize, decl: Program.Decl) !Local {
+    try s.checkFunctionConvention(s.file, decl);
     const scope = try s.symbols.create(Program.Enclosing);
     scope.* = try s.localScope(ordinal);
     const key = try s.symbols.create(Program.Argument.Callback);
@@ -12547,12 +12548,18 @@ fn scalarLocal(s: *Sema, value: ScalarValue) !Local {
 
 fn observeImport(s: *Sema, target: names.Path, order: u32, query: ImportRead.Query, origin: *Files.Origin) !bool {
     var reached: std.ArrayList(Files.Namespace) = .empty;
-    const ns = try s.files.bind(.alias, s.arena, s.file, target, &reached, origin);
+    const alias = try s.files.bindTarget(.alias, s.arena, s.file, null, target, &reached, origin);
     const result = switch (query) {
         .layout, .enum_constant, .error_set, .zon, .type_name => unreachable,
-        .bind => ns == null,
+        .bind => switch (alias) {
+            .ns => false,
+            .function => |f| blk: {
+                try s.checkFunctionConvention(f.file, f.file.program.decls.values()[f.index]);
+                break :blk true;
+            },
+        },
         .equal => |other| blk: {
-            const lhs = ns orelse return error.ExpectedNamespace;
+            const lhs = if (alias == .ns) alias.ns else return error.ExpectedNamespace;
             const rhs = try s.files.bind(.alias, s.arena, s.file, other, &reached, origin) orelse return error.ExpectedNamespace;
             break :blk lhs.file == rhs.file and lhs.container == rhs.container;
         },
@@ -12588,7 +12595,7 @@ fn tryImportPath(s: *Sema, target: names.Path, other: ?Inst.Ref) !?bool {
     const query: ImportRead.Query = if (other) |rhs| .{ .equal = try s.importPath(rhs) orelse return null } else .bind;
     var origin: Files.Origin = .empty;
     const result = s.observeImport(target, s.next_order, query, &origin) catch |err| switch (err) {
-        error.OutOfMemory, error.MissingFile => return err,
+        error.OutOfMemory, error.MissingFile, error.UnsupportedCallConv => return err,
         // A name can also denote data or a scalar. Let ordinary lowering
         // check it and diagnose invalid uses at their defining expressions.
         else => return null,
@@ -55380,8 +55387,44 @@ fn namedDeclSignature(s: *Sema, decl: Files.Decl) !struct { signature: Program.S
     return .{ .signature = actual.signature, .result_enum = named.result };
 }
 
+// A function value needs a legal convention even when no call ever
+// specializes its parameters or lowers its body.
+fn checkFunctionConvention(s: *Sema, file: *const Files.File, decl: Program.Decl) !void {
+    if (decl.linkage != .normal) return;
+    const p = &file.program;
+    const func = (try p.result(decl.value_body.?)).toIndex() orelse return error.ExpectedFunction;
+    if (p.tag(func) != .func_fancy) return;
+    const extra = p.zir.extraData(Inst.FuncFancy, p.data(func).pl_node.payload_index);
+    const bits = extra.data.bits;
+    if (!bits.is_var_args and !bits.is_noinline) return;
+
+    const cc: FunctionType.Convention = if (bits.has_cc_body or bits.has_cc_ref) blk: {
+        const ref = if (bits.has_cc_body) try p.result(p.zir.bodySlice(extra.end + 1, p.zir.extra[extra.end])) else p.zir.refSlice(extra.end, 1)[0];
+        const value = ref.toIndex() orelse return;
+        const literal = if (p.tag(value) == .block) p.conventionLiteral(value) catch return else value;
+        break :blk convention(p, literal.toRef()) catch return;
+    } else .auto;
+    if (cc == .c or (!bits.is_var_args and cc != .@"inline")) return;
+    var buf: [1]Ast.Node.Index = undefined;
+    const proto = p.tree.fullFnProto(&buf, decl.src_node).?;
+    if (bits.is_var_args) {
+        var it = proto.iterate(&p.tree);
+        while (it.next()) |param| {
+            const token = param.anytype_ellipsis3 orelse continue;
+            if (p.tree.tokenTag(token) != .ellipsis3) continue;
+            const message = try s.evaluation.scratch.print("variadic function does not support '{s}' calling convention", .{@tagName(cc)});
+            s.report(file, p.tree.tokenToSpan(token), .{ .lowering = message });
+            return error.UnsupportedCallConv;
+        }
+        unreachable;
+    }
+    s.report(file, p.tree.nodeToSpan(proto.ast.callconv_expr.unwrap().?), .{ .lowering = "'noinline' function cannot have calling convention 'inline'" });
+    return error.UnsupportedCallConv;
+}
+
 fn fileCallback(s: *Sema, decl: Files.Decl) !*const Program.Argument.Callback {
     if (decl.decl.linkage != .normal) return error.UnsupportedSignature;
+    try s.checkFunctionConvention(decl.file, decl.decl);
     const key = try s.symbols.create(Program.Argument.Callback);
     key.* = .{ .file = decl.file.path, .name = decl.file.program.zir.nullTerminatedString(decl.decl.name), .factory_args = null, .local = null };
     if (decl.enclosing) |scope| {
@@ -62884,7 +62927,11 @@ fn typeSlot(s: *Sema, ty: Program.TypeValue) !*const Local {
 
 fn convention(p: *const Program, ref: Inst.Ref) !FunctionType.Convention {
     const cc = ref.toIndex() orelse return error.UnsupportedCallConv;
-    if (p.tag(cc) == .extended and p.data(cc).extended.opcode == .std_lang_value and p.data(cc).extended.small == @backingInt(Inst.StdLangValue.calling_convention_c)) return .c;
+    if (p.tag(cc) == .extended and p.data(cc).extended.opcode == .std_lang_value) switch (p.data(cc).extended.small) {
+        @backingInt(Inst.StdLangValue.calling_convention_c) => return .c,
+        @backingInt(Inst.StdLangValue.calling_convention_inline) => return .@"inline",
+        else => return error.UnsupportedCallConv,
+    };
     const name = literalName(p, ref) catch return error.UnsupportedCallConv;
     return std.meta.stringToEnum(FunctionType.Convention, name) orelse error.UnsupportedCallConv;
 }

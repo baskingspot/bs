@@ -996,6 +996,14 @@ pub fn bind(files: *Files, comptime kind: BindKind, scratch: Allocator, caller: 
 }
 
 pub fn bindScoped(files: *Files, comptime kind: BindKind, scratch: Allocator, caller: *const File, enclosing: ?names.Container, target: names.Path, reached: *std.ArrayList(Namespace), origin: *Origin) !Bound(kind) {
+    const result = try files.bindTarget(kind, scratch, caller, enclosing, target, reached, origin);
+    if (kind != .alias) return result;
+    return if (result == .ns) result.ns else null;
+}
+
+const AliasTarget = union(enum) { ns: Namespace, function: struct { file: *const File, index: usize } };
+
+pub fn bindTarget(files: *Files, comptime kind: BindKind, scratch: Allocator, caller: *const File, enclosing: ?names.Container, target: names.Path, reached: *std.ArrayList(Namespace), origin: *Origin) !(if (kind == .alias) AliasTarget else Bound(kind)) {
     var file = caller;
     var start = target.start;
     var fields: [names.max_fields][]const u8 = undefined;
@@ -1028,7 +1036,7 @@ pub fn bindScoped(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
             const ns: Namespace = .init(index, .main_struct_inst, null);
             if (public) try reached.append(scratch, ns);
             file = imported;
-            if (kind == .alias and rest == fields.len) return ns;
+            if (kind == .alias and rest == fields.len) return .{ .ns = ns };
             if (rest == fields.len) return error.ExpectedFunction;
             start = .{ .decl = fields[rest] };
             origin.* = origins[rest];
@@ -1090,7 +1098,7 @@ pub fn bindScoped(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
                 if (kind == .scalar or kind == .projection) return .{ .file = file, .decl = decl, .index = index };
                 if (decl.linkage == .@"extern" or p.tree.nodeTag(decl.src_node) == .fn_decl) {
                     if (type_end != null) return error.ExpectedNamespace;
-                    if (kind == .alias) return null;
+                    if (kind == .alias) return .{ .function = .{ .file = file, .index = index } };
                     return .{ .file = file, .index = index, .member = null };
                 }
             }
@@ -1173,7 +1181,7 @@ pub fn bindScoped(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
             {
                 // A file-level @This() denotes the declaring file, even through a re-export.
                 if (rest == fields.len) {
-                    if (kind == .alias) return Namespace.init(files.by_path.getIndex(file.path).?, .main_struct_inst, null);
+                    if (kind == .alias) return .{ .ns = Namespace.init(files.by_path.getIndex(file.path).?, .main_struct_inst, null) };
                     return error.ExpectedFunction;
                 }
                 start = .{ .decl = fields[rest] };
@@ -1198,7 +1206,7 @@ pub fn bindScoped(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
                 while (container) |i| {
                     const ns: Namespace = .{ .file = files.by_path.getIndex(file.path).?, .container = i, .parent = parent, .name = prefix };
                     try reached.append(scratch, ns);
-                    if (kind == .alias and rest == fields.len) return ns;
+                    if (kind == .alias and rest == fields.len) return .{ .ns = ns };
                     origin.* = origins[rest];
                     const member = try names.findMember(&p.zir, .file, p.zir.typeDecls(i), fields[rest]) orelse
                         return if (kind == .call) error.UnknownFunction else error.MissingMember;
