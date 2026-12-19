@@ -38537,6 +38537,7 @@ fn inferredCall(s: *Sema, arg: Inst.Ref, depth: u32, codes: *ErrorNames) !?Local
         .error_scalar => |*r| r.errors = set,
         .error_slice => |*r| r.errors = set,
         .error_record => |*r| r.errors = set,
+        .error_tagged => |*r| r.errors = set,
         .error_vector => |*r| r.errors = set,
         .error_single => |*r| r.errors = set,
         else => return error.UnsupportedSignature,
@@ -43872,7 +43873,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 if (value == .fallible) {
                     const call = value.fallible;
                     // An open set needs its identity beside the status, just as at a branch join.
-                    if (captured.open or ((call.ty == .error_slice or call.ty == .error_record or call.ty == .error_optional_single) and call.ty.errors() != null)) {
+                    if (captured.open or ((call.ty == .error_slice or call.ty == .error_record or call.ty == .error_tagged or call.ty == .error_optional_single) and call.ty.errors() != null)) {
                         if (call.borrows_local) frame.local.data = true;
                         const saved = try s.arena.create(Local);
                         saved.* = if (captured.open) try s.identityUnion(call, &captured) else value;
@@ -44582,8 +44583,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         }
         // Expansion must not make ordinary runtime arguments comptime-known.
         const runtime_call = ordinary and (kind == .emitted or kind == .widened_bytes or kind == .inline_vector or kind == .packed_value);
-        if (runtime_call) {
-            s.traceCall(&sig);
+        if (runtime_call) s.traceCall(&sig);
+        // Inferred error sets belong to the function, even when a comptime
+        // caller supplies a constant that selects only a successful prong.
+        if (runtime_call or (codes != null and expansion.?.inferred_error_set and kind == .emitted)) {
             for (frame.words()) |*input| input.* = try s.runtimeValue(input.*);
         }
         const payload = if (kind == .function or kind == .optional_int or kind == .extended_float or kind == .float_literal or kind == .vector or kind == .inline_optional or kind == .packed_value) &spec.? else computed;

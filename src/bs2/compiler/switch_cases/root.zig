@@ -947,6 +947,11 @@ const Reader = struct {
                 if (tag == .block) {
                     const block = r.zir.extraData(Inst.Block, r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index);
                     const nested = r.zir.bodySlice(block.end, block.data.body_len);
+                    // A void initializer can leave an empty block beside its constant result.
+                    if (directExit(r.zir, nested, .@"break")) |exit| {
+                        const br = r.zir.instructions.items(.data)[@backingInt(exit)].@"break";
+                        if (br.operand == .void_value and r.zir.extraData(Inst.Break, br.payload_index).data.block_inst == i) continue;
+                    }
                     if (nested.len == 0 or r.zir.instructions.items(.tag)[@backingInt(nested[nested.len - 1])] != .condbr) return error.UnsupportedExpression;
                 }
                 var ref = i.toRef();

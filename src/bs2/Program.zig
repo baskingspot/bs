@@ -6938,6 +6938,13 @@ fn taggedResult(p: *const Program, ref: Inst.Ref, resolver: anytype) !?*const Re
     var i = ref.toIndex() orelse return null;
     if (p.tag(i) == .decl_val) {
         const name = try p.declName(ref);
+        if (@TypeOf(resolver) != @TypeOf(null)) if (resolver.enclosing) |e| {
+            if (try names.findMember(&p.zir, e.container().scope, p.zir.typeDecls(e.owner), name)) |member| {
+                const child = namespace.container(&p.zir, p.zir.getDeclaration(member)) orelse return null;
+                if (p.data(child).extended.opcode != .union_decl) return null;
+                return try resolver.declaredTagged(resolver.file, name, child);
+            }
+        };
         const index = p.decls.getIndex(name) orelse return null;
         const decl = p.decls.values()[index];
         const body = decl.value_body orelse return null;

@@ -4269,6 +4269,32 @@ test "a conditional tagged constructor fills a fallible caller's success slot" {
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "a peer switch returns a sibling union and keeps inferred errors at comptime" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn check(value: anytype) u8 {
+        \\    const v = value catch |e| return if (e == error.Bad) 5 else 0;
+        \\    return v.code;
+        \\}
+        \\fn run() u8 {
+        \\    const S = struct {
+        \\        const U = union(enum) { empty: void, code: u8 };
+        \\        fn choose(i: u8) !U {
+        \\            return switch (i) {
+        \\                1 => U{ .empty = {} },
+        \\                2 => U{ .code = 17 },
+        \\                else => return error.Bad,
+        \\            };
+        \\        }
+        \\    };
+        \\    if (S.choose(1)) |v| { _ = v.empty; } else |e| switch (e) { error.Bad => return 0, }
+        \\    return check(S.choose(2)) + check(S.choose(3));
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return run() + (comptime run()); }", "start", 44);
+}
+
 test "fallible tagged returns separate status from the active field" {
     var s = Session.init(gpa);
     defer s.deinit();
