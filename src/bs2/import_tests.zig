@@ -1927,6 +1927,37 @@ test "testing std shares its import identity and discovers only its own tests" {
     }
 }
 
+test "the std test root runs file checks but uses the test runner's startup" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\pub const start = @import("start.zig");
+        \\comptime { _ = start; }
+        \\test "main" {}
+    ;
+    const startup =
+        \\fn _start() callconv(.naked) noreturn { @compileError("second startup"); }
+        \\comptime { if (@import("builtin").is_test) @export(&_start, .{ .name = "_start" }); }
+        \\test "startup" {}
+    ;
+    for ([_]bool{ false, true, false }) |broken| {
+        _ = try s.requestSelectedTests("std:std.zig", .{ .filters = &.{} });
+        try testing.expectEqualStrings("std:start.zig", (try s.supply(root)) orelse return error.MissingStartup);
+        if (broken) {
+            try testing.expectError(error.ComptimeError, s.supply(startup ++ "\ncomptime { @compileError(\"other check\"); }"));
+            try testing.expectEqualStrings("other check", s.diagnostic.?.reason.lowering);
+            continue;
+        }
+        try testing.expectEqual(null, try s.supply(startup));
+        try s.generate();
+        gpa.free(try s.finish());
+        try testing.expectEqual(2, s.committed.?.tests.?.len);
+    }
+    _ = try s.requestSelectedTests("std:std.zig", .{ .filters = &.{} });
+    try testing.expectError(error.ComptimeError, s.supply("comptime { @compileError(\"root check\"); }"));
+    try testing.expectEqualStrings("root check", s.diagnostic.?.reason.lowering);
+}
+
 test "runner hooks follow the selected allocator cell across revisions" {
     const plain = "test { try @import(\"std\").testing.expect(true); }";
     const user =

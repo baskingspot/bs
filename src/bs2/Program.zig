@@ -190,10 +190,8 @@ pub fn borrow(gpa: Allocator, arena: Allocator, file_path: []const u8, parsed: *
         const decl = zir.getDeclaration(i);
         switch (decl.kind) {
             .unnamed_test, .@"test", .decltest => continue,
-            // bs2 owns startup. Loading a library namespace does not run
-            // the standard library's startup or test registration blocks.
             .@"comptime" => {
-                if (!std.mem.eql(u8, file_path, import_path.std_prefix ++ "std.zig")) try checks.append(arena, i);
+                try checks.append(arena, i);
                 continue;
             },
             .@"var", .@"const" => {},

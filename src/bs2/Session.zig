@@ -255,7 +255,11 @@ const Snapshot = struct {
             const file = s.files.by_path.values()[index];
             const zir = &file.program.zir;
             if (owner == null) {
-                for (file.program.checks) |i| try q.checks.append(q.scratch, .{ .file = file, .index = i });
+                // Importing std as a dependency does not start a second runtime.
+                // When std itself is under test, its file checks are roots too.
+                if (index == 0 or !std.mem.eql(u8, file.path, import_path.std_prefix ++ "std.zig")) {
+                    for (file.program.checks) |i| try q.checks.append(q.scratch, .{ .file = file, .index = i });
+                }
             } else {
                 for (zir.typeDecls(container)) |i| {
                     const decl = zir.getDeclaration(i);

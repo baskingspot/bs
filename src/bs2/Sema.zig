@@ -24002,6 +24002,10 @@ fn exportFunction(s: *Sema, inst: Inst.Index, depth: u32) !void {
 
 fn queueFunctionExport(s: *Sema, bound: *Files.Decl, options: SymbolOptions) !void {
     const ctx = s.evaluation;
+    // Test executables enter through test_start. Reaching std.start via
+    // reflection still runs its checks, but its process entry is redundant.
+    if (s.files.is_test and std.mem.eql(u8, bound.symbol, import_path.std_prefix ++ "start.zig:_start") and
+        std.mem.eql(u8, options.name, "_start")) return;
     // The queued declaration checks the C prototype and lowers the body.
     try ctx.demand(bound, &s.file.program);
     try ctx.function_exports.?.append(ctx.scratch, .{
