@@ -20979,8 +20979,28 @@ fn vaArg(s: *Sema, i: Inst.Index) !Local {
     const p = &s.file.program;
     const arg = p.zir.extraData(Inst.BinNode, p.data(i).extended.operand).data;
     const cursor = try s.vaList(arg.lhs);
+    if (arg.rhs == .f32_type or arg.rhs == .f64_type) {
+        const promoted = try s.add(.{ .width = .qword, .kind = .{ .va_arg_float = cursor } });
+        return .{ .float = try s.castFloat(.{ .float = promoted }, Program.floatWidth(arg.rhs).?, true) };
+    }
     if (try pointer.decode(&p.zir, arg.rhs)) |ptr| {
         if (!ptr.passing.isSingle() and !ptr.passing.isMany()) return error.UnsupportedSignature;
+        if (ptr.passing == .writable or ptr.passing == .read_only) {
+            if (ptr.elem.toIndex()) |child| if (try s.isArrayType(child)) {
+                const query: LayoutQuery = .{ .sema = s, .file = s.file };
+                const array = try query.arraySpec(ptr.elem);
+                if (array.elem != .scalar) return error.UnsupportedSignature;
+                return .{ .sequence = .{
+                    .elem = array.elem,
+                    .ptr = try s.add(.{ .width = .qword, .kind = .{ .va_arg = cursor } }),
+                    .len = try s.coerce(.{ .literal = array.len }, usize_type),
+                    .array = false,
+                    .array_ptr = true,
+                    .sentinel = array.sentinel,
+                    .writer = if (ptr.passing == .writable) i.toRef() else .none,
+                } };
+            };
+        }
         const child: Program.Element = .{ .scalar = .{ .integer = try Program.intType(ptr.elem) } };
         return (OptionalSingle{
             .ty = .{ .child = child, .passing = ptr.passing, .nested = false },
@@ -43373,7 +43393,7 @@ fn callValue(s: *Sema, target: ?ir.Ref, sig: *const Program.Signature, frame: *C
     const start = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
     try s.arguments.appendSlice(s.arena, inputs);
     s.traceCall(sig);
-    const floats: ir.FloatAbi = .{ .args = sig.floats.args, .result = sig.floats.result, .vectors = frame.layout.vectors, .x87 = frame.layout.x87 };
+    const floats: ir.FloatAbi = .{ .args = sig.floats.args.unionWith(frame.variadic_floats), .result = sig.floats.result, .vectors = frame.layout.vectors, .x87 = frame.layout.x87 };
     const raw = try s.add(.{ .width = sig.record_result orelse sig.result.storage(), .kind = .{ .call = .{
         .target = target,
         .extended_result = frame.extended_result,
@@ -44402,6 +44422,7 @@ const CallOperand = struct {
 // has run. A nested call can change the contents of earlier pointer arguments.
 const CallArguments = struct {
     layout: Program.CallLayout = .empty,
+    variadic_floats: std.bit_set.Static(ir.max_arguments) = .empty,
     extended_result: ?*const ir.ExtendedResult = null,
     inputs: [ir.max_arguments]ir.Ref = undefined,
     signed: std.bit_set.Static(ir.max_arguments) = .empty,
@@ -46417,6 +46438,12 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 _ = try Program.varArgInt(operand.value.ty);
                 break :blk operand.value.ref;
             },
+            .float => |ref_value| blk: {
+                if (s.values.items[ref_value].width == .word) return error.UnsupportedSignature;
+                frame.variadic_floats.set(slot);
+                break :blk try s.coerceFloat(value, .qword);
+            },
+            .sequence => |seq| if (!seq.array_ptr) return error.UnsupportedSignature else if (s.snapshot_loop) return error.UnsupportedBody else seq.ptr,
             .pointer => |ptr| if (s.snapshot_loop) return error.UnsupportedBody else ptr.ptr,
             .slice_ptr => |ptr| if (s.snapshot_loop) return error.UnsupportedBody else ptr.ptr,
             else => return error.UnsupportedSignature,

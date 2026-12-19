@@ -8018,7 +8018,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
     if (variadic) {
         errdefer site.* = .result;
         if (info.inferred_error_set or info.ret_ty_body.len != 0) return error.UnsupportedSignature;
-        if (info.ret_ty_ref != .void_type) _ = try varArgInt(try intType(info.ret_ty_ref));
+        if (info.ret_ty_ref != .void_type and info.ret_ty_ref != .f32_type and info.ret_ty_ref != .f64_type) _ = try varArgInt(try intType(info.ret_ty_ref));
         sig.variadic = true;
     }
     if (c_abi) sig.useCConvention();
@@ -8036,7 +8036,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
         if (variadic) {
             if (try pointer.decode(&p.zir, ref)) |ptr| {
                 if (!ptr.passing.isSingle() and !ptr.passing.isMany()) return error.UnsupportedSignature;
-            } else _ = try varArgInt(try intType(ref));
+            } else if (ref != .f32_type and ref != .f64_type) _ = try varArgInt(try intType(ref));
         }
         if (context) |c| if (try c.factory.capturedParameter(p, param_body)) |arg| {
             if (arg == .void_value or (arg == .type_arg and arg.type_arg.is(.void_type))) {

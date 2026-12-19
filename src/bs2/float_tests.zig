@@ -1999,7 +1999,7 @@ test "unsupported float signatures and implicit reinterpretation stay rejected" 
         try testing.expectError(error.TypeMismatch, s.begin("export fn start() u16 { const x: f16 = " ++ value ++ "; return @bitCast(x); }", "start"));
     }
     try testing.expectError(error.UnsupportedSignature, s.begin("export fn f() f80 { return 1.0; }" ++ start, "start"));
-    try testing.expectError(error.UnsupportedSignature, s.begin("extern fn f(f32, ...) f64; export fn g() f64 { return f(1.0); }" ++ start, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("extern fn f(f16, ...) f64; export fn g() f64 { return f(1.0); }" ++ start, "start"));
     const prefix = "export fn start() u8 { const x: f32 = ";
     const suffix = "; return @intFromBool(x == 0); }";
     try testing.expectError(error.InvalidBitCast, s.begin(prefix ++ "@bitCast(@as(u64, 0))" ++ suffix, "start"));

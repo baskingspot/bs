@@ -48,7 +48,7 @@ const Frame = struct {
     trace_base: i32 = 0,
     relocations: usize = 0,
     args_intact: bool = true,
-    first_unnamed: u8 = sysv.gp_count,
+    variadic: ?sysv.Arguments = null,
     rax: ?ir.Ref = null,
 
     fn reserve(f: *Frame, ref: ir.Ref) !void {
@@ -102,13 +102,13 @@ const Frame = struct {
                     .constant => continue,
                     .va_start, .va_copy => {
                         if (v.kind == .va_start) {
-                            f.first_unnamed = incoming.gp;
-                            f.size = (sysv.gp_count - incoming.gp) * 8;
+                            f.variadic = incoming;
+                            f.size = sysv.save_size;
                         } else try f.use(v.kind.va_copy, false);
                         f.size = std.mem.alignForward(u32, f.size, 8) + @sizeOf(std.lang.VaListX86_64);
                         try f.reserve(@intCast(i));
                     },
-                    .va_arg => |cursor| try f.use(cursor, false),
+                    .va_arg, .va_arg_float => |cursor| try f.use(cursor, false),
                     .error_trace, .trace_save => {},
                     .trace_push, .trace_restore => |ref| try f.use(ref, false),
                     .return_address => {
@@ -1413,9 +1413,15 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
             try e.put(.{ .mov_eax = Trace.capacity });
             try e.put(.{ .store_rax_r15 = Trace.len });
         }
-        for (e.frame.first_unnamed..sysv.gp_count) |index| {
-            try e.put(.{ .mov_rax_arg = @intCast(index) });
-            try e.put(.{ .store_rax_rbp = sysv.gpOffset(@intCast(index)) });
+        if (e.frame.variadic) |named| {
+            for (named.gp..sysv.gp_count) |index| {
+                try e.put(.{ .mov_rax_arg = @intCast(index) });
+                try e.put(.{ .store_rax_rbp = @as(i32, @intCast(index * 8)) - sysv.save_size });
+            }
+            for (named.xmm..sysv.xmm_count) |index| {
+                try e.memory(.{ .lea_rax_rbp = sysv.fp_base + @as(i32, @intCast(index * 16)) - sysv.save_size });
+                try e.put(.{ .movdqu_m128_rax_xmm = @fromBackingInt(@intCast(index)) });
+            }
         }
         // Save incoming arguments before any register shuffles or arithmetic.
         for (input.values, e.frame.slots, 0..) |v, slot, i| {
@@ -1462,15 +1468,13 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.put(.{ .mov_eax = 0 });
                 },
                 .trace_push => |ref| try e.tracePush(ref),
-                .va_start => |prefix| {
-                    // SysV gp_offset and fp_offset share the first word. Only
-                    // GP arguments are supported, so the SSE bank starts unused.
-                    const gp_bytes = sysv.gp_count * 8;
-                    try e.put(.{ .mov_rax = (gp_bytes << 32) | @as(u64, @min(prefix, sysv.gp_count)) * 8 });
+                .va_start => {
+                    const named = e.frame.variadic.?;
+                    try e.put(.{ .mov_rax = named.vaOffsets() });
                     try e.put(.{ .store_rax_rbp = slot + 8 });
-                    try e.memory(.{ .lea_rax_rbp = sysv.gpOffset(@max(prefix, sysv.gp_count)) });
+                    try e.memory(.{ .lea_rax_rbp = 16 + @as(i32, named.stack) * 8 });
                     try e.put(.{ .store_rax_rbp = slot + 16 });
-                    try e.memory(.{ .lea_rax_rbp = sysv.gpOffset(0) });
+                    try e.memory(.{ .lea_rax_rbp = -sysv.save_size });
                     try e.put(.{ .store_rax_rbp = slot + 24 });
                     try e.memory(.{ .lea_rax_rbp = slot + 8 });
                 },
@@ -1484,15 +1488,19 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     }
                     try e.memory(.{ .lea_rax_rbp = slot + 8 });
                 },
-                .va_arg => |cursor| {
+                inline .va_arg, .va_arg_float => |cursor, tag| {
+                    const fp = tag == .va_arg_float;
+                    const field = if (fp) 4 else 0;
                     try e.load(cursor);
                     try e.put(.mov_rcx_rax);
-                    try e.loadScalar(.dword, 0);
-                    try e.put(.{ .cmp_eax = sysv.gp_count * 8 });
+                    try e.loadScalar(.dword, field);
+                    try e.put(.{ .cmp_eax = if (fp) sysv.save_size else sysv.fp_base });
                     try e.put(.{ .jcc_rel32 = .{ .condition = .above_equal, .displacement = 0 } });
                     const stack = e.bytes.items.len;
-                    try e.put(.{ .add_rax_imm8 = 8 });
-                    try e.storeScalar(.dword, 0);
+                    try e.put(.{ .add_rax_imm8 = if (fp) 16 else 8 });
+                    try e.storeScalar(.dword, field);
+                    // Both paths join with RAX one eightbyte past the value.
+                    if (fp) try e.put(.{ .add_rax_imm8 = -8 });
                     try e.memory(.{ .add_rax_m64_rcx = 16 });
                     try e.put(.{ .jmp_rel32 = 0 });
                     const next = e.bytes.items.len;
@@ -2461,6 +2469,39 @@ fn testShuffle(abi: ir.FloatAbi, order: []const ir.Ref, callee: usize) ![]align(
     };
     try input.validate();
     return testWrapper(try emit(arena.allocator(), input), callee);
+}
+
+test "Debug Zig and bs2 advance the same VaList across both register boundaries" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const testing = std.testing;
+    const Callee = struct {
+        fn check(ap: *std.lang.VaList, reg: u64, last: u64) callconv(.c) u64 {
+            if (@as(f64, @bitCast(reg)) != 7 or @as(f64, @bitCast(last)) != 9.25) return 1;
+            if (@cVaArg(ap, u64) != 17) return 2;
+            return @cVaArg(ap, u64);
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var abi: ir.FloatAbi = .empty;
+    abi.setScalar(0);
+    var values: [17]ir.Value = undefined;
+    for (values[0..6], 0..) |*v, i| v.* = .{ .width = .qword, .kind = .{ .parameter = @intCast(i) } };
+    values[6] = .{ .width = .qword, .kind = .{ .va_start = 6 } };
+    for (values[7..16]) |*v| v.* = .{ .width = .qword, .kind = .{ .va_arg_float = 6 } };
+    values[16] = .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 3 } } };
+    const input: ir.Function = .{
+        .values = &values,
+        .arguments = &.{ 6, 13, 15 },
+        .blocks = &.{.{ .end = 17, .exit = .{ .ret = 16 } }},
+        .result = .qword,
+        .floats = abi,
+    };
+    try input.validate();
+    const page = try testWrapper(try emit(arena.allocator(), input), @intFromPtr(&Callee.check));
+    defer std.posix.munmap(page);
+    const run: *const fn (f64, u64, u64, u64, u64, u64, ...) callconv(.c) u64 = @ptrCast(page.ptr);
+    try testing.expectEqual(42, run(0, 1, 2, 3, 4, 5, @as(f64, 1), @as(f64, 2), @as(f64, 3), @as(f64, 4), @as(f64, 5), @as(f64, 6), @as(f64, 7), @as(f64, 8), @as(f32, 9.25), @as(u64, 17), @as(u64, 42)));
 }
 
 test "Debug Zig exchanges late stack arguments with GP registers before a high SSE slot" {

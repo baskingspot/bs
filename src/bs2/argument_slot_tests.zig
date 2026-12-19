@@ -360,7 +360,30 @@ test "C variadic calls infer both arms without a formal argument type" {
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
 }
 
-test "C variadic calls reject non-GP arguments and replay the fixed prefix" {
+test "C variadic floats promote before the call and narrow only on request" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn fill(_: f32, ...) callconv(.c) f64 {
+        \\    var ap = @cVaStart();
+        \\    defer @cVaEnd(&ap);
+        \\    const x = @cVaArg(&ap, f64);
+        \\    const y = @cVaArg(&ap, f32);
+        \\    @cVaArg(&ap, *[1]f32).* = .{y};
+        \\    return x;
+        \\}
+        \\export fn start() u8 {
+        \\    var out: [1]f32 = undefined;
+        \\    if (fill(1, @as(f32, -2.25), @as(f64, 3.5), &out) != -2.25) return 1;
+        \\    if (out[0] != 3.5) return 2;
+        \\    return 42;
+        \\}
+    , "start");
+    defer s.gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
+test "C variadic calls reject unsupported scalars and replay the fixed prefix" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const caller = "export fn start() c_int { return pick(1, @as(c_int, 42)); }";
@@ -370,10 +393,10 @@ test "C variadic calls reject non-GP arguments and replay the fixed prefix" {
     try testing.expectError(error.ArgumentCount, s.begin("fn pick(_: c_int) c_int { return 42; }" ++ caller, "start"));
     try testing.expectError(error.ArgumentCount, s.begin(prefix ++ "export fn start() c_int { return pick(); }", "start"));
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "export fn start() c_int { return pick(1, 2); }", "start"));
-    inline for (.{ "@as(f64, 1.5)", "@as(u8, 2)", "true" }) |arg| {
+    inline for (.{ "@as(f16, 1.5)", "@as(u8, 2)", "true" }) |arg| {
         try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ "export fn start() c_int { return pick(1, " ++ arg ++ "); }", "start"));
     }
-    try testing.expectError(error.UnsupportedSignature, s.begin("fn pick(_: c_int, ...) callconv(.c) c_int { var ap = @cVaStart(); _ = @cVaArg(&ap, f64); return 42; }" ++ caller, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("fn pick(_: c_int, ...) callconv(.c) c_int { var ap = @cVaStart(); _ = @cVaArg(&ap, f16); return 42; }" ++ caller, "start"));
 }
 
 test "private argument slots include the final status pointer and recover after overflow" {

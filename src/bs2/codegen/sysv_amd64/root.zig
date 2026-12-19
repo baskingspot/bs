@@ -5,7 +5,9 @@ const std = @import("std");
 const testing = std.testing;
 
 pub const gp_count = 6;
-const xmm_count = 8;
+pub const xmm_count = 8;
+pub const fp_base = gp_count * 8;
+pub const save_size = fp_base + xmm_count * 16;
 
 pub fn integerSlot(bits: u16) bool {
     return switch (bits) {
@@ -34,25 +36,6 @@ test "only the supported padding-free integer record uses a scalar slot" {
     try testing.expect(!integerRecord(4, 4, 1, 32));
 }
 
-/// Home the unused GP registers just below RBP, in argument order.
-/// The cursor skips saved RBP and RIP on reaching the stack arguments.
-pub fn gpOffset(index: u8) i32 {
-    const offset = (@as(i32, index) - gp_count) * 8;
-    return if (offset < 0) offset else offset + 16;
-}
-
-test "GP cursor matches register homes and incoming stack slots" {
-    var args: Arguments = .empty;
-    for (0..255) |i| {
-        const expected = switch (args.next(false)) {
-            .gp => |reg| @as(i32, reg) * 8 - 48,
-            .stack => |slot| 16 + @as(i32, slot) * 8,
-            .xmm => unreachable,
-        };
-        try testing.expectEqual(expected, gpOffset(@intCast(i)));
-    }
-}
-
 /// Bank-relative register index, or eight-byte slot above the return address.
 pub const Location = union(enum) { gp: u8, xmm: u8, stack: u8 };
 
@@ -62,6 +45,11 @@ pub const Arguments = struct {
     stack: u8,
 
     pub const empty: Arguments = .{ .gp = 0, .xmm = 0, .stack = 0 };
+
+    /// First word of va_list: two byte offsets into the same register save area.
+    pub fn vaOffsets(a: Arguments) u64 {
+        return ((fp_base + @as(u64, a.xmm) * 16) << 32) | @as(u64, a.gp) * 8;
+    }
 
     /// A native vector occupies one SSE register or two aligned stack slots.
     pub fn vector(a: *Arguments) Location {
@@ -136,6 +124,8 @@ test "every reachable prefix assigns the next scalar to the first unoccupied slo
             const used = @min(f, 8) + @min(g, 6);
             const stack: u8 = @intCast(n - used);
             try testing.expectEqual(stack, prefix.stack);
+            try testing.expectEqual(@as(u32, @min(g, 6)) * 8, @as(u32, @truncate(prefix.vaOffsets())));
+            try testing.expectEqual(48 + @as(u64, @min(f, 8)) * 16, prefix.vaOffsets() >> 32);
             for ([_]bool{ false, true }) |float| {
                 var args = prefix;
                 const expected: Location = if (float and f < 8)
