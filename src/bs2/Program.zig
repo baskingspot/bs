@@ -7733,9 +7733,15 @@ pub const Signature = struct {
             };
             return;
         }
-        if (spec.wrapper == .plain) if (sig.boundType(p, spec.result)) |bound| if (bound.indirectInt()) |int| {
-            sig.result = .{ .wide = int };
-            return;
+        if (spec.wrapper == .plain) if (sig.boundType(p, spec.result)) |bound| {
+            if (bound == .array and bound.array.sentinel == null) {
+                sig.result = .{ .array = .fixed(bound.array.ty) };
+                return;
+            }
+            if (bound.indirectInt()) |int| {
+                sig.result = .{ .wide = int };
+                return;
+            }
         };
         if (spec.wrapper == .plain and spec.result == .reify_int) {
             const int = try p.reifiedInt(spec.result, sig);

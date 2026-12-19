@@ -1624,6 +1624,29 @@ test "record reflection preserves declared alignment independently of field poin
     try tests.checkSource(&s, "const R = struct { a: u8, b: u16 align(2) };\n" ++ probe, "start", 2);
 }
 
+test "reflected defaults skip explicit fields and distinguish absent arrays from scalar defaults" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Params = extern struct { reserved: [3]u32, missing: u32, preset: u32 = 23, flags: u32 = 7 };
+        \\fn score(init: anytype) u32 {
+        \\    const info = @typeInfo(Params).@"struct";
+        \\    var n: u32 = 0;
+        \\    inline for (info.field_names, info.field_types, info.field_attrs) |name, T, attr| {
+        \\        if (@hasField(@TypeOf(init), name)) {
+        \\            n += @field(init, name);
+        \\        } else if (attr.defaultValue(T)) |val| {
+        \\            n += val;
+        \\        } else {
+        \\            n += 1;
+        \\        }
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return @intCast(score(.{ .flags = @as(u32, 17) })); }
+    , "start", 42);
+}
+
 test "a tuple slice field has no default" {
     var s = Session.init(gpa);
     defer s.deinit();

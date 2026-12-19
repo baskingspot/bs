@@ -377,6 +377,19 @@ pub fn arrayInit(zir: *const Zir, i: Inst.Index) !ArrayInit {
     return .{ .ty = refs[0], .operands = refs[1..] };
 }
 
+/// AstGen pushes a typed initializer's coercion into each if arm. Only
+/// the exact destination can reapply that coercion to the selected value.
+pub fn initializerOperand(zir: *const Zir, dest: Inst.Ref, ref: Inst.Ref) Inst.Ref {
+    const i = ref.toIndex() orelse return ref;
+    const inst = zir.instructions.get(@backingInt(i));
+    if (inst.tag != .as_node) return ref;
+    const cast = zir.extraData(Inst.As, inst.data.pl_node.payload_index).data;
+    const elem = zir.instructions.get(@backingInt(cast.dest_type.toIndex() orelse return ref));
+    if (elem.tag != .elem_type) return ref;
+    const ptr = zir.instructions.get(@backingInt(elem.data.un_node.operand.toIndex() orelse return ref));
+    return if (ptr.tag == .typeof and ptr.data.un_node.operand == dest) cast.operand else ref;
+}
+
 /// Only a contextual &.{ ... } gets its array type from the destination.
 /// An explicit &[N]T{ ... } must keep its own type for coercion. AstGen
 /// uses the empty struct instruction for &.{} regardless of its context.
@@ -439,6 +452,29 @@ fn lower(source: [:0]const u8) !Zir {
 fn value(zir: *const Zir, decl: Inst.Index) Inst.Index {
     const body = zir.getDeclaration(decl).value_body.?;
     return zir.instructions.get(@backingInt(body[body.len - 1])).data.@"break".operand.toIndex().?;
+}
+
+test "only the owning local can consume an arm's result coercion" {
+    var zir = try lower(
+        \\fn f(comptime T: type, comptime yes: bool, x: T) T {
+        \\    var a: T = if (yes) x else undefined;
+        \\    a = x;
+        \\    return a;
+        \\}
+    );
+    defer zir.deinit(testing.allocator);
+    const tags = zir.instructions.items(.tag);
+    const dest: Inst.Index = @fromBackingInt(@as(u32, @intCast(std.mem.findScalar(Inst.Tag, tags, .alloc_mut).?)));
+    for (tags, 0..) |tag, n| {
+        if (tag != .as_node) continue;
+        const i: Inst.Index = @fromBackingInt(@as(u32, @intCast(n)));
+        const cast = zir.extraData(Inst.As, zir.instructions.get(n).data.pl_node.payload_index).data;
+        if (cast.operand != .undef) continue;
+        try testing.expectEqual(Inst.Ref.undef, initializerOperand(&zir, dest.toRef(), i.toRef()));
+        try testing.expectEqual(i.toRef(), initializerOperand(&zir, .none, i.toRef()));
+        return;
+    }
+    return error.MissingCoercion;
 }
 
 test "constant result locations require their own binding" {

@@ -7882,7 +7882,14 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     store = null;
                     continue;
                 }
-                const initial_value = s.typedAggregate(ty, rhs, &components) catch |err| return s.localTypeFailure(local, err);
+                const operand = if (rhs.toIndex()) |i| blk: {
+                    if (p.tag(i) != .block or s.locals.contains(rhs)) break :blk rhs;
+                    const target = s.locals.get(try p.typeOperand(ty)) orelse break :blk rhs;
+                    if (target != .record_type) break :blk rhs;
+                    const selected, _ = try s.comptimeIfOperand(rhs, depth);
+                    break :blk aggregate.initializerOperand(&p.zir, alloc.toRef(), selected);
+                } else rhs;
+                const initial_value = s.typedAggregate(ty, operand, &components) catch |err| return s.localTypeFailure(local, err);
                 if (initial_value) |initial| {
                     var value = initial;
                     if (mutable and (value == .type_list or value == .literal_view)) return error.RuntimeArgument;
@@ -30103,15 +30110,19 @@ const OptionalArraySlot = struct {
     }
 };
 
+fn nullArray(s: *Sema, ty: Inst.Ref, spec: LayoutQuery.ArraySpec) !Local {
+    return .{ .optional_array = .{
+        .ty = ty,
+        .payload = try s.arrayStorage(spec.elem, spec.len, spec.sentinel),
+        .present = try s.coerce(.{ .literal = 0 }, byte),
+    } };
+}
+
 fn optionalArrayValue(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: ?*aggregate.Stores) anyerror!Local {
     const query: LayoutQuery = .{ .sema = s, .file = s.file };
     const spec = try query.arraySpec(ty);
     if (spec.elem != .scalar or spec.sentinel != null) return error.UnsupportedBody;
-    if (rhs == .null_value) return .{ .optional_array = .{
-        .ty = ty,
-        .payload = try s.arrayStorage(spec.elem, spec.len, null),
-        .present = try s.coerce(.{ .literal = 0 }, byte),
-    } };
+    if (rhs == .null_value) return s.nullArray(ty, spec);
     var empty: aggregate.Stores = .empty;
     const value = s.locals.get(rhs) orelse switch (s.file.program.tag(rhs.toIndex() orelse return error.TypeMismatch)) {
         .splat, .validate_ptr_array_init, .array_init, .struct_init_empty => try s.typedAggregate(ty, rhs, stores orelse &empty) orelse return error.TypeMismatch,
@@ -43218,7 +43229,9 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = field.ptr, .offset = field.offset, .value = callback_ptr } } });
             return;
         }
-        if (field.ty == .array and s.locals.get(field.base).? == .incomplete_pointer) {
+        // assignIndirect can project a static field pointer. For @field the
+        // resolved name and writable storage are available here instead.
+        if (field.ty == .array and (s.locals.get(field.base).? == .incomplete_pointer or p.tag(store.lhs.toIndex().?) == .field_ptr_named)) {
             const a = field.ty.array;
             const dst = try s.fieldPtr(field.ptr, field.offset);
             if (store.rhs == .undef) return s.poison(dst, try s.coerce(.{ .literal = a.elem.layout().size * a.len }, usize_type));
@@ -64792,6 +64805,11 @@ const RecordAttributes = struct {
         if (expected != .type_value or !std.meta.eql(expected.type_value, ty)) return error.TypeMismatch;
         const p = &a.owner.file.program;
         const body = a.field().default_body;
+        if (ty == .array and body == null) return .{ .inline_optional = try s.nullArray(.none, .{
+            .elem = .{ .scalar = ty.array.ty.elem },
+            .len = ty.array.ty.len,
+            .sentinel = ty.array.sentinel,
+        }) };
         if (ty == .array_pointer) {
             const ptr = ty.array_pointer;
             if (ptr.mode != .read_only or ptr.sentinel != 0 or ptr.alignment != null or !std.meta.eql(ptr.ty.elem, Program.Scalar{ .integer = byte })) return error.UnsupportedExpression;

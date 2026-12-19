@@ -8,6 +8,32 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a generic record initializer coerces only the selected arm to the local type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = extern struct { x: u8, y: u8 };
+        \\const B = struct { x: u8, y: u8 };
+        \\fn seed() A { return .{ .x = 1, .y = 30 }; }
+        \\fn make(comptime T: type) T {
+        \\    switch (@typeInfo(T)) {
+        \\        .@"struct" => |info| {
+        \\            var v: T = if (info.layout == .@"extern") seed() else undefined;
+        \\            v.x = 6;
+        \\            if (info.layout != .@"extern") v.y = 0;
+        \\            return v;
+        \\        },
+        \\        else => unreachable,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const a = make(A);
+        \\    const b = make(B);
+        \\    return a.x + a.y + b.x + b.y;
+        \\}
+    , "start", 42);
+}
+
 test "a comptime callback checks a qualified error set" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -4523,6 +4549,30 @@ test "reflected record fields store into slices by value" {
         \\    return items[0].bytes[0];
         \\}
     , "start"));
+}
+
+test "a generic array result writes exactly the reflected field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const S = extern struct { before: u32, data: [3]u32, after: u32 };
+        \\fn fill(comptime T: type, n: u32) T { return @splat(n); }
+        \\fn set(n: u32) S {
+        \\    var s: S = .{ .before = 3, .data = .{ 1, 2, 3 }, .after = 6 };
+        \\    const name = @typeInfo(S).@"struct".field_names[1];
+        \\    @field(s, name) = fill(
+    ;
+    const tail =
+        \\, n);
+        \\    return s;
+        \\}
+        \\export fn start() u8 {
+        \\    const s = set(11);
+        \\    return @intCast(s.before + s.data[0] + s.data[1] + s.data[2] + s.after);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "@TypeOf(@field(s, name))" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "[2]u32" ++ tail, "start"));
 }
 
 test "reflected record array fields pass by value to generic functions" {
