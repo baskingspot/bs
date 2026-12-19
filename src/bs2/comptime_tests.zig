@@ -1765,6 +1765,17 @@ test "comptime ranges check discarded prototypes and charge each repeat" {
     try testing.expectEqual(prefix.len + 4, s.diagnostic.?.span.start);
 }
 
+test "quota operands fold calls inside comptime blocks only" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const entry = "fn budget(n: u32) u32 { return n + 10; } export fn start() u8 { ";
+    const prefix = entry ++ "comptime { @setEvalBranchQuota(2 * budget(";
+    const suffix = ")); var n: u32 = 0; while (n < 1001) : (n += 1) {} } return 17; }";
+    try tests.checkSource(&s, prefix ++ "500" ++ suffix, "start", 17);
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(prefix ++ "400" ++ suffix, "start"));
+    try testing.expectError(error.RuntimeArgument, s.begin(entry ++ "@setEvalBranchQuota(2 * budget(500)); return 17; }", "start"));
+}
+
 test "generic format calls compute the branch quota from the specialized slice" {
     const prefix =
         \\fn render(comptime fmt: []const u8, args: anytype) u8 {

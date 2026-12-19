@@ -2636,6 +2636,9 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
             .set_eval_branch_quota => {
                 const data = p.data(i).un_node;
                 if (data.src_node.toAbsolute(s.baseline) != stmt) return error.UnsupportedBody;
+                const previous = s.comptime_argument;
+                s.comptime_argument = true;
+                defer s.comptime_argument = previous;
                 try s.raiseQuota(data.operand, count != 1);
             },
             .store_node => {
