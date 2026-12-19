@@ -28558,8 +28558,10 @@ fn payloadShift(s: *Sema, op: ir.Shift, value: ir.Ref) !ir.Ref {
 
 fn lowerIf(s: *Sema, inst: Inst.Index, cond: Program.IfStatement, result: Program.Result) !bool {
     const p = &s.file.program;
-    // The last action alone loses cleanups or stores into the return slot.
-    if (s.deferred.items.len != 0 or p.tag(cond.action) == .ret_load) {
+    // A single store can still propagate an error from its RHS. The full
+    // statement path joins that inline return before the skipped edge.
+    const guarded_store = s.inline_depth != 0 and result.fallible() and p.tag(cond.action) == .store_node;
+    if (s.deferred.items.len != 0 or p.tag(cond.action) == .ret_load or guarded_store) {
         const guard = p.data(inst).un_node;
         return s.statementIf(guard.operand.toIndex().?, guard.src_node.toAbsolute(s.baseline), result, 0);
     }
@@ -30215,30 +30217,44 @@ fn mergeSequence(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, a: PointerPee
 }
 
 fn mergePair(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, lhs: [2]ir.Ref, rhs: [2]ir.Ref) ![2]ir.Ref {
+    return s.mergeWords(split, yes, no, 2, lhs, rhs);
+}
+
+fn mergeWords(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, comptime n: usize, lhs: [n]ir.Ref, rhs: [n]ir.Ref) ![n]ir.Ref {
     try s.joinOperands(yes, no, &lhs, &rhs);
-    return .{
-        try s.merge(split, yes, no, s.values.items[lhs[0]].width),
-        try s.merge(split, yes, no, s.values.items[lhs[1]].width),
-    };
+    var refs: [n]ir.Ref = undefined;
+    for (&refs, lhs) |*ref, value| ref.* = try s.merge(split, yes, no, s.values.items[value].width);
+    return refs;
 }
 
 // A return inside a conditional arm must bypass the rest of the expanded
 // function even when the arm also falls through. Carry a separate flag:
-// zero can itself be a successful return.
-fn joinGuardedReturns(s: *Sema, split: ir.Ref, pending: usize, taken: ir.Ref, width: ir.Width) !void {
-    var pair = [2]ir.Ref{ try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, width.integer()) };
+// zero can itself be a successful return. A value arm also carries its
+// fallthrough operand after the flag and result.
+fn joinReturnArms(s: *Sema, pending: usize, comptime n: usize, returning: [n]ir.Ref, continuing: [n]ir.Ref) ![n]ir.Ref {
+    var lhs = returning;
+    var rhs = continuing;
     while (s.early_returns.items.len > pending) {
         const arm = s.early_returns.pop().?;
-        const result = s.blocks.items[arm.yes].exit.jump.value;
-        pair = try s.mergePair(arm.split, arm.yes, try s.endArm(pair[0]), .{ taken, result }, pair);
+        lhs[1] = s.blocks.items[arm.yes].exit.jump.value;
+        rhs = try s.mergeWords(arm.split, arm.yes, try s.endArm(rhs[0]), n, lhs, rhs);
     }
+    return rhs;
+}
+
+fn resumeGuardedReturn(s: *Sema, flag: ir.Ref, result: ir.Ref) !void {
+    const returned = try s.compare(.neq, flag, try s.coerce(.{ .literal = 0 }, byte), byte);
+    try s.finishExit(result);
+    try s.afterGuard(returned.runtime);
+}
+
+fn joinGuardedReturns(s: *Sema, split: ir.Ref, pending: usize, taken: ir.Ref, width: ir.Width) !void {
+    var pair = try s.joinReturnArms(pending, 2, .{ taken, undefined }, .{ try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, width.integer()) });
     const yes = try s.endArm(pair[0]);
     try s.beginElse(split);
     const skip = [2]ir.Ref{ try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, width.integer()) };
     pair = try s.mergePair(split, yes, try s.endArm(skip[0]), pair, skip);
-    const returned = try s.compare(.neq, pair[0], try s.coerce(.{ .literal = 0 }, byte), byte);
-    try s.finishExit(pair[1]);
-    try s.afterGuard(returned.runtime);
+    try s.resumeGuardedReturn(pair[0], pair[1]);
 }
 
 fn joinAssignments(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, left: Variables, right: Variables) !void {
@@ -44525,20 +44541,36 @@ fn joinValues(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: Inst.Ref, else
         if (ty.kind != .tagged) return error.UnsupportedExpression;
         var slot = try s.unionSlot(ty, null);
         try s.storeUnion(slot, arm_value);
+        const pending = s.early_returns.items.len;
+        const width = if (s.inline_depth != 0 and s.body_result != null) s.body_result.?.storage().integer() else null;
+        const supplied: [3]ir.Ref = if (width) |w| .{ try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, w), slot.ptr } else undefined;
         const yes = try s.endArm(slot.ptr);
         try s.beginElse(split);
+        const taken = if (width != null) try s.coerce(.{ .literal = 1 }, byte) else undefined;
+        const unused = if (width != null) try s.coerce(.{ .literal = 0 }, usize_type) else undefined;
         const other = try s.conditionalOperand(else_ref, depth + 1, null, null);
-        if (other == .tagged_field) {
+        const ptr = if (other == .tagged_field) blk: {
             const field = other.tagged_field;
             if (!field.ty.declaredBy(ty.file.path, ty.owner)) return error.TypeMismatch;
             if (field.ty.has_slice or !std.meta.eql(field.ty.layout, slot.storage.layout)) return error.UnsupportedUnionLayout;
-            const no = try s.endArm(try s.fieldPtr(field.ptr, field.offset));
-            return s.snapshotVariant(try s.merge(split, yes, no, .qword), 0, field.ty, false);
+            break :blk try s.fieldPtr(field.ptr, field.offset);
+        } else blk: {
+            const second = try s.unionSlot(ty, null);
+            try s.storeUnion(second, if (other == .enum_literal) try s.unionFromTag(ty, other, depth) else other);
+            break :blk second.ptr;
+        };
+        if (pending == s.early_returns.items.len) {
+            slot.ptr = try s.merge(split, yes, try s.endArm(ptr), .qword);
+        } else {
+            // Carry an expanded return through the join and exit before reading the pointer.
+            const w = width orelse return error.UnsupportedExpression;
+            const recovered = [3]ir.Ref{ try s.coerce(.{ .literal = 0 }, byte), try s.coerce(.{ .literal = 0 }, w), ptr };
+            var words = try s.joinReturnArms(pending, 3, .{ taken, undefined, unused }, recovered);
+            words = try s.mergeWords(split, yes, try s.endArm(words[0]), 3, supplied, words);
+            try s.resumeGuardedReturn(words[0], words[1]);
+            slot.ptr = words[2];
         }
-        const second = try s.unionSlot(ty, null);
-        try s.storeUnion(second, if (other == .enum_literal) try s.unionFromTag(ty, other, depth) else other);
-        const no = try s.endArm(second.ptr);
-        slot.ptr = try s.merge(split, yes, no, .qword);
+        if (other == .tagged_field) return s.snapshotVariant(slot.ptr, 0, other.tagged_field.ty, false);
         return .{ .union_slot = slot };
     }
     if (arm_value == .void_value) {

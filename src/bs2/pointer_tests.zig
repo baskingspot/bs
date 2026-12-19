@@ -76,8 +76,14 @@ test "tagged union field orelse tries recovery only on absence" {
         \\    }
         \\};
         \\const State = struct { pad: i96, mode: Mode, calls: u8 };
+        \\inline fn update(p: *State, m: ?Mode) error{Failed}!void {
+        \\    if (p.calls != 3) {
+        \\        p.mode = m orelse try .detect(p);
+        \\    }
+        \\}
         \\fn edit(p: *State, m: ?Mode) error{Failed}!void {
-        \\    p.mode = m orelse try .detect(p);
+        \\    try update(p, m);
+        \\    p.calls += 4;
         \\}
         \\const Ops = struct { f: *const fn (*State, ?Mode) error{Failed}!void };
         \\export fn start() u8 { const o = Ops{ .f = edit }; _ = o; return 0; }
@@ -100,13 +106,19 @@ test "tagged union field orelse tries recovery only on absence" {
     var scratch: [128]u64 = undefined;
     try testing.expectEqual(0, try graph.execute(&.{ ptr, 0 }, &frames, &scratch, .{ .blocks = 32 }, &mem));
     try testing.expectEqual(1, try mem.load(mode, 1));
-    try testing.expectEqual(1, try mem.load(calls, 1));
+    try testing.expectEqual(5, try mem.load(calls, 1));
+    try mem.store(calls, 1, 1);
     try testing.expectEqual(0, try graph.execute(&.{ ptr, supplied }, &frames, &scratch, .{ .blocks = 32 }, &mem));
     try testing.expectEqual(0, try mem.load(mode, 1));
-    try testing.expectEqual(1, try mem.load(calls, 1));
+    try testing.expectEqual(5, try mem.load(calls, 1));
+    try mem.store(calls, 1, 1);
     try testing.expectEqual(1, try graph.execute(&.{ ptr, 0 }, &frames, &scratch, .{ .blocks = 32 }, &mem));
     try testing.expectEqual(0, try mem.load(mode, 1));
     try testing.expectEqual(2, try mem.load(calls, 1));
+    try mem.store(calls, 1, 3);
+    try testing.expectEqual(0, try graph.execute(&.{ ptr, 0 }, &frames, &scratch, .{ .blocks = 32 }, &mem));
+    try testing.expectEqual(0, try mem.load(mode, 1));
+    try testing.expectEqual(7, try mem.load(calls, 1));
 }
 
 test "erased contexts cast to aligned many pointers to imported records" {
