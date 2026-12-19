@@ -3159,6 +3159,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                     try s.locals.put(s.arena, store.lhs, .{ .comptime_record = record });
                     continue;
                 };
+                if (store.rhs == .undef and try s.bindRecordArray(store.lhs, target)) continue;
                 if (s.folded_return != null and store.rhs == .undef) if (target.toIndex()) |t| if (p.tag(t) == .array_type or p.tag(t) == .array_type_sentinel) {
                     const array = try p.arrayType(target);
                     if (array.sentinel != .none) return error.UnsupportedBody;
@@ -21095,6 +21096,11 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar) any
             if (s.extendedSlot(ptr)) |slot| return s.loadExtended(slot.ptr, slot.ty);
             if (s.integerSlot(ptr)) |slot| return s.loadWide(slot.ptr, slot.ty);
             if (s.locals.get(ptr)) |local| {
+                if (local == .comptime_array and local.comptime_array.slots == .records and !local.comptime_array.slice) {
+                    var copy = local.comptime_array;
+                    copy.slots.records.values = try s.arena.dupe(?Local, copy.slots.records.values);
+                    return .{ .comptime_array = copy };
+                }
                 if (local == .comptime_array and local.comptime_array.slots == .numbers and !local.comptime_array.slice) {
                     // Element stores replace immutable numbers. Only the slots need copying.
                     const values = try s.arena.dupe(Number, local.comptime_array.slots.numbers);
@@ -25686,6 +25692,13 @@ fn inferVariable(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref) !?Variable {
 fn inferredValue(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, initial: Local, captured: ErrorNames) !?Variable {
     const p = &s.file.program;
     var value = initial;
+    if (value == .comptime_array and value.comptime_array.slots == .records and !value.comptime_array.slice) {
+        const rows = &value.comptime_array.slots.records;
+        rows.values = try s.arena.dupe(?Local, rows.values);
+        value.comptime_array.runtime_depth = s.runtime_depth;
+        try s.bindMutableAggregate(dest, value);
+        return null;
+    }
     if (value == .record_states) {
         const records = value.record_states;
         for (records.items) |item| {
@@ -36923,6 +36936,11 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         return .typed(.{ .integer = byte }, try s.coerce(.{ .literal = value }, byte));
     }
     if (base == .literal_view) return base.literal_view.subscriptValue(s, op, start_ref, depth);
+    if (base == .comptime_array and base.comptime_array.slots == .records) {
+        if (op != .elem_ptr_load and op != .elem_ptr_node) return error.UnsupportedExpression;
+        const values = base.comptime_array.slots.records.values;
+        return values[try s.tupleIndex(start_ref, depth, values.len)] orelse error.Uninitialized;
+    }
     if (base == .comptime_array and base.comptime_array.slots == .numbers) {
         var view = base.comptime_array;
         const values = view.slots.numbers;
@@ -37864,6 +37882,29 @@ const LiteralView = struct {
     }
 };
 
+fn bindRecordArray(s: *Sema, dest: Inst.Ref, target: Inst.Ref) !bool {
+    const p = &s.file.program;
+    if (p.tag(target.toIndex() orelse return false) != .array_type) return false;
+    const array = try p.arrayType(target);
+    const elem = try p.typeOperand(array.elem_type);
+    var decl_index: ?usize = null;
+    const owner = namespace.structIndex(&p.zir, elem) orelse blk: {
+        if (p.tag(elem.toIndex() orelse return false) != .decl_val) return false;
+        const index = p.decls.getIndex(try p.declName(elem)) orelse return false;
+        decl_index = index;
+        break :blk namespace.container(&p.zir, p.decls.values()[index]) orelse return false;
+    };
+    if (!comptimeField(p, owner.toRef())) return false;
+    if (decl_index) |index| try s.reads.append(s.arena, Program.Read.declSource(p, index));
+    const query: LayoutQuery = .{ .sema = s, .file = s.file };
+    const len = try query.length(array.len, 0);
+    if (len > Comptime.max_values) return error.NoSpaceLeft;
+    const values = try s.arena.alloc(?Local, len);
+    @memset(values, null);
+    try s.locals.put(s.arena, dest, .{ .comptime_array = .{ .runtime_depth = s.runtime_depth, .slots = .{ .records = .{ .owner = owner, .values = values } } } });
+    return true;
+}
+
 // Captures alias these slots through successive unrolled iterations. A type
 // built from the finished array snapshots the values, never the pointers.
 const InlineArray = struct {
@@ -37875,7 +37916,13 @@ const InlineArray = struct {
     runtime_depth: u32,
     slice: bool = false,
     writable: bool = true,
-    slots: union(enum) { scalars: struct { lane: Program.Scalar, values: []?u64 }, names: []?[]const u8, types: []?Type, numbers: []Number },
+    slots: union(enum) {
+        scalars: struct { lane: Program.Scalar, values: []?u64 },
+        names: []?[]const u8,
+        types: []?Type,
+        numbers: []Number,
+        records: struct { owner: Inst.Index, values: []?Local },
+    },
 
     fn numberSlice(s: *Sema, arg: Inst.Ref, depth: u32, writable: bool) !Local {
         if (s.evaluation.depth == 0 or s.query_depth != 0 or s.runtime_depth != 0) return error.RuntimeArgument;
@@ -37891,6 +37938,7 @@ const InlineArray = struct {
 
     fn len(a: InlineArray) usize {
         return switch (a.slots) {
+            .records => |items| items.values.len,
             .scalars => |items| items.values.len,
             .numbers => |items| items.len,
             .names => |items| items.len,
@@ -38710,6 +38758,15 @@ fn collectNested(s: *Sema, stores: *aggregate.Stores, inst: Inst.Index) !bool {
     return stores.collect(s.arena, &p.zir, inst);
 }
 
+fn inlineElement(s: *Sema, ref: Inst.Ref) !?@FieldType(Local, "comptime_element") {
+    if (s.pointerLocal(ref)) |local| if (local == .comptime_element) return local.comptime_element;
+    const target = s.elementTarget(ref) orelse return null;
+    const value = s.locals.get(target.lhs) orelse return null;
+    if (value != .comptime_array) return null;
+    const array = value.comptime_array;
+    return .{ .array = array, .index = try s.tupleIndex(target.rhs, 0, array.len()) };
+}
+
 fn assignAggregate(s: *Sema, inst: Inst.Index, stores: *aggregate.Stores) !void {
     const p = &s.file.program;
     const dest = aggregate.Stores.destination(&p.zir, inst);
@@ -38727,6 +38784,14 @@ fn assignAggregate(s: *Sema, inst: Inst.Index, stores: *aggregate.Stores) !void 
         return;
     };
     if (p.tag(inst) == .validate_ptr_struct_init) {
+        if (try s.inlineElement(dest)) |elem| {
+            if (!elem.array.writable or elem.array.slots != .records) return error.TypeMismatch;
+            if (s.query_depth != 0 or s.runtime_depth != elem.array.runtime_depth) return error.RuntimeArgument;
+            const rows = elem.array.slots.records;
+            const fields = try s.arena.alloc(aggregate.InitField, p.zir.getStructDecl(rows.owner).field_names.len);
+            rows.values[elem.index] = try s.typeRecord(p, rows.owner, try stores.record(&p.zir, inst, fields), 0);
+            return;
+        }
         if (try s.packedTarget(dest, 0)) |target| {
             // A later initializer can read an earlier field through the
             // destination. Never satisfy that read from a stale carrier.
@@ -43911,18 +43976,11 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
             v.lanes[index] = try s.constantLaneBits(v.ty, store.rhs, 0);
             return;
         };
-        const element: ?@FieldType(Local, "comptime_element") = blk: {
-            if (s.pointerLocal(store.lhs)) |local| if (local == .comptime_element) break :blk local.comptime_element;
-            const target = s.elementTarget(store.lhs) orelse break :blk null;
-            const value = s.locals.get(target.lhs) orelse break :blk null;
-            if (value != .comptime_array) break :blk null;
-            const array = value.comptime_array;
-            break :blk .{ .array = array, .index = try s.tupleIndex(target.rhs, 0, array.len()) };
-        };
-        if (element) |elem| {
+        if (try s.inlineElement(store.lhs)) |elem| {
             if (!elem.array.writable) return error.TypeMismatch;
             if (conditional != null or s.query_depth != 0 or s.runtime_depth != elem.array.runtime_depth) return error.RuntimeArgument;
             switch (elem.array.slots) {
+                .records => return error.UnsupportedBody,
                 .scalars => |items| {
                     const ref = try s.scalarValue(items.lane, store.rhs, 0);
                     const value = s.values.items[ref].kind;
@@ -46150,7 +46208,7 @@ const ForInputs = struct {
             const iterable = if (f.unroll) try s.infer(elem.iterable, 0, null) else try s.loopInput(base);
             if (elem.by_ref) item.borrow = elem.iterable;
             if (ReflectedList.from(iterable)) |list| {
-                if (s.evaluation.depth != 0 or s.type_result or s.folded_return != null) f.unroll = true;
+                if (s.evaluation.depth != 0 or s.type_result or s.folded_return != null or s.comptime_argument) f.unroll = true;
                 if (!f.unroll or elem.by_ref) return error.UnsupportedBody;
                 item.len = try s.coerce(.{ .literal = list.len() }, usize_type);
                 item.value = .{ .reflected = list };
@@ -63823,7 +63881,7 @@ fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const ag
             value.* = .undefined_value;
             continue;
         }
-        if (s.return_aggregate == owner.toRef() and field.type_body.len == 2 and field.ty == field.type_body[0].toRef() and p.tag(field.type_body[0]) == .ptr_type) {
+        if (field.type_body.len == 2 and field.ty == field.type_body[0].toRef() and p.tag(field.type_body[0]) == .ptr_type) {
             const ptr = try pointer.decode(&p.zir, field.ty) orelse return error.UnsupportedDeclaration;
             if (ptr.passing != .slice_z or ptr.elem != .u8_type) return error.UnsupportedDeclaration;
             value.* = try s.infer(ref, depth + 1, null);

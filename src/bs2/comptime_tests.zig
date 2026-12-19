@@ -297,6 +297,29 @@ test "explicit comptime conditions short circuit nested boolean operands" {
     , "start", 42);
 }
 
+test "comptime arrays store records with string and arbitrary precision fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Field = struct { name: [:0]const u8, value: comptime_int };
+        \\export fn start() u8 {
+        \\    comptime {
+        \\        var a: [2]Field = undefined;
+        \\        const e = @typeInfo(enum(i8) { xyz = 11, q = -3 }).@"enum";
+        \\        for (e.field_names, e.field_values, &a) |name, value, *row| {
+        \\            row.* = .{ .value = value, .name = name };
+        \\        }
+        \\        const b = a;
+        \\        a[1] = .{ .name = "ab", .value = 1 << 90 };
+        \\        a[0] = .{ .value = -7, .name = "x" };
+        \\        if (b[1].value != -3 or b[0].name.len != 3) @compileError("bad copy");
+        \\        if (a[1].value != 1 << 90 or a[0].name.len != 1) @compileError("bad row");
+        \\    }
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "comptime record arrays copy fields without rebasing pointers" {
     var s = Session.init(gpa);
     defer s.deinit();
