@@ -5188,12 +5188,12 @@ pub const Signature = struct {
         return if (sig.code_alignment) |a| a.toByteUnits() else 1;
     }
 
-    fn checkCSlot(ty: Scalar) !void {
+    pub fn checkCSlot(ty: Scalar) !void {
         if (ty == .boolean or ty == .float) return;
         if (ty != .integer or !sysv.integerSlot(ty.integer.bits())) return error.UnsupportedSignature;
     }
 
-    fn cRecordScalar(record: *const Record) !Scalar {
+    pub fn cRecordScalar(record: *const Record) !Scalar {
         if (record.kind != .@"extern" or record.fields.len != 1) return error.UnsupportedSignature;
         const field = record.fields[0];
         if (field.ty != .scalar or field.ty.scalar != .integer or
@@ -6625,7 +6625,7 @@ pub fn mainParameter(p: *const Program, decl: Decl) !?Main {
     if (p.tag(param) != .param) return error.UnsupportedEntry;
     const ty = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
     const body = p.zir.bodySlice(ty.end, ty.data.type.body_len);
-    return .{ .param = param, .ty = try p.result(body), .result = try p.functionResult(decl, info, null, null), .body = info.body };
+    return .{ .param = param, .ty = try p.result(body), .result = try p.functionResult(decl, info, null, null, false), .body = info.body };
 }
 
 fn taggedResult(p: *const Program, ref: Inst.Ref, resolver: anytype) !?*const Record.Tagged {
@@ -6880,7 +6880,7 @@ fn arrayPointerSignature(p: *const Program, body: []const Inst.Index, ref: Inst.
     return .{ .payload = try p.arrayPayload(array, record), .passing = passing, .alignment = alignment };
 }
 
-fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver: anytype, context: ?Context) !Result {
+fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver: anytype, context: ?Context, c_abi: bool) !Result {
     var info = original;
     if (context) |c| if (try c.factory.capturedType(p, info.ret_ty_body)) |ref| {
         info.ret_ty_ref = ref;
@@ -7017,8 +7017,8 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             if (@TypeOf(resolver) != @TypeOf(null) and body.len == 2 and
                 (p.tag(last) == .typeof_builtin or (p.tag(last) == .extended and p.data(last).extended.opcode == .typeof_peer)))
                 return resolver.queryResult(decl, last, &.{}, &.{});
-            // A known-tag result stays in the expansion. It has no ABI word.
-            if (@TypeOf(resolver) != @TypeOf(null) and body.len == 2 and p.tag(last) == .decl_val and try resolver.unionResult(last.toRef())) return .plain_void;
+            // Direct union results stay in the expansion, never in an external signature.
+            if (@TypeOf(resolver) != @TypeOf(null) and decl.linkage == .normal and body.len == 2 and p.tag(last) == .decl_val and try resolver.unionResult(last.toRef(), c_abi)) return .plain_void;
             if (try p.namedResult(last.toRef(), .plain, resolver, context)) |ty| return ty;
         }
     }
@@ -7404,7 +7404,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
     const external = decl.linkage == .@"extern";
     var noalias_bits = bits;
     const params = info.param_body[0..info.total_params_len];
-    const result_type = p.functionResult(decl, info, resolver, context) catch |err| {
+    const result_type = p.functionResult(decl, info, resolver, context, c_abi) catch |err| {
         site.* = .result;
         return err;
     };
@@ -7676,6 +7676,8 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             if (p.tag(i) == .vector_type) break :blk .{ .scalar = try sig.vectorLane(index, try p.literalVector(i)) };
             if (p.tag(i) == .extended and p.data(i).extended.opcode == .enum_decl)
                 break :blk .{ .scalar = try resolver.anonymousEnum(index, i) };
+            if (!c_abi and p.tag(i) == .extended and p.data(i).extended.opcode == .union_decl)
+                break :blk try resolver.resolve(&sig, index, ref, &passing);
             if (!p.namedSignatureType(i) and !(p.tag(i) == .extended and p.data(i).extended.opcode == .closure_get) and p.backingQuery(i) == null) return err;
             break :blk try resolver.resolve(&sig, index, ref, &passing);
         };

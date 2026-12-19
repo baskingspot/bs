@@ -2086,6 +2086,59 @@ test "integer concatenation widens each side and owns the converted sentinel" {
     , "main"));
 }
 
+test "optional extern union keeps its final byte beyond the most aligned member" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    const U = extern union { head: extern struct { n: u32 }, bytes: [11]u8 };
+        \\    var a: ?U = .{ .bytes = @splat(37) };
+        \\    _ = &a;
+        \\    if (a == null) return 1;
+        \\    return a.?.bytes[10];
+        \\}
+    , "main", 37);
+}
+
+test "direct C union expansion preserves the double and checks inactive fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\export fn main() u8 {
+        \\    const N = struct {
+        \\        const Header = extern struct { n: c_int };
+        \\        const U = extern union { d: f64, header: Header, other:
+    ;
+    const tail =
+        \\        };
+        \\        fn copy(arg: U) callconv(.c) U { var u = arg; _ = &u; return u; }
+        \\    };
+        \\    var v = N.U{ .d = 1.25 };
+        \\    v = N.copy(N.U{ .d = -9.75 });
+        \\    return if (v.d == -9.75) 41 else 0;
+        \\}
+    ;
+    try run(&s, head ++ "c_long" ++ tail, .{ .exited = 41 });
+    inline for (.{ "f32", "u128", "[8]u8" }) |field| {
+        try testing.expectError(error.UnsupportedSignature, s.begin(head ++ field ++ tail, "main"));
+    }
+}
+
+test "anonymous union parameters take a register-sized field by value" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() usize {
+        \\    const S = struct {
+        \\        fn read(u: extern union { x: usize, y: [2]usize }) usize { return u.x; }
+        \\    };
+        \\    var x: usize = 73;
+        \\    _ = &x;
+        \\    return S.read(.{ .x = x });
+        \\}
+    , "main", 73);
+}
+
 test "union array literals preserve padded payloads and nominal element types" {
     var s = Session.init(gpa);
     defer s.deinit();

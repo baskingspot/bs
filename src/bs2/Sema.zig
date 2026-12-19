@@ -11026,6 +11026,8 @@ const NamedParams = struct {
         const index = try names.findMember(&p.zir, e.container().scope, p.zir.typeDecls(e.owner), try p.declName(ref)) orelse return null;
         if (try p.isThisAlias(index)) return .{ .record = try p.recordType(e.owner) orelse return null };
         if (namespace.container(&p.zir, p.zir.getDeclaration(index))) |child| {
+            if (params.call != null and params.file == params.sema.file and p.data(child).extended.opcode == .union_decl and p.zir.getUnionDecl(child).kind == .@"extern")
+                return .{ .union_type = try params.sema.localUnionDecl(child) };
             if (isPacked(p, child.toRef())) {
                 var walk: ScalarWalk = .{};
                 return .{ .packed_type = try params.sema.packedType(.{ .file = params.file, .ref = child.toRef() }, &walk) };
@@ -11054,6 +11056,10 @@ const NamedParams = struct {
     fn signatureType(params: *NamedParams, ref: Inst.Ref) !NamedType {
         const p = &params.file.program;
         const s = params.sema;
+        if (ref.toIndex()) |i| if (p.tag(i) == .extended and p.data(i).extended.opcode == .union_decl) {
+            if (params.call == null or params.file != s.file or isPacked(p, ref)) return error.UnsupportedSignature;
+            return .{ .union_type = try s.localUnionDecl(i) };
+        };
         if (ref.toIndex()) |i| if (Program.generic.typeInfoMember(p.zir, i, "enum", "tag_type")) |target| {
             const ty = try s.namedType(params.file, target, params.call);
             if (ty != .enum_type) return error.TypeMismatch;
@@ -11119,12 +11125,36 @@ const NamedParams = struct {
         return int;
     }
 
-    pub fn unionResult(params: *NamedParams, ref: Inst.Ref) !bool {
+    // Direct expansions only. A full-width integer forces the sole SysV
+    // eightbyte to INTEGER even when another member is a double.
+    fn checkCUnion(params: *NamedParams, ty: *const UnionType) !void {
+        if (params.call == null or ty.file != params.sema.file or ty.kind != .@"extern") return error.UnsupportedSignature;
+        const layout = (try params.sema.unionStorage(ty)).layout;
+        if (layout.size != 8 or layout.alignment != 8) return error.UnsupportedSignature;
+        var full = false;
+        for (ty.fields.keys()) |name| {
+            const member = try params.sema.unionMemberType(ty, name);
+            const scalar = switch (member) {
+                .scalar => member.scalar,
+                .record => try Program.Signature.cRecordScalar(member.record),
+                else => return error.UnsupportedSignature,
+            };
+            try Program.Signature.checkCSlot(scalar);
+            full = full or (scalar == .integer and scalar.integer.bits() == 64);
+        }
+        if (!full) return error.UnsupportedSignature;
+    }
+
+    pub fn unionResult(params: *NamedParams, ref: Inst.Ref, c_abi: bool) !bool {
         const scope = params.enclosing orelse return false;
         if (params.call == null or params.file != params.sema.file or scope.source == null or scope.factory != null) return false;
         const p = &params.file.program;
         const member = try namespace.typeMember(&p.zir, ref, &.{}, scope.owner) orelse return false;
-        _ = taggedSibling(p, member.index) orelse return false;
+        if (c_abi) {
+            const child = namespace.container(&p.zir, p.zir.getDeclaration(member.index)) orelse return false;
+            if (p.data(child).extended.opcode != .union_decl) return false;
+            try params.checkCUnion(try params.sema.localUnionDecl(child));
+        } else _ = taggedSibling(p, member.index) orelse return false;
         params.union_result = ref;
         return true;
     }
@@ -11134,7 +11164,7 @@ const NamedParams = struct {
         return params.siblingStructAt(owner, slot);
     }
 
-    fn siblingStructAt(params: *NamedParams, owner: Inst.Index, slot: u16) !?Inst.Index {
+    fn siblingStructAt(params: *const NamedParams, owner: Inst.Index, slot: u16) !?Inst.Index {
         const s = params.sema;
         const p = &params.file.program;
         if (params.file != s.file) return null;
@@ -11628,7 +11658,8 @@ const NamedParams = struct {
                 break :blk params.records[index].?.carrier();
             },
             .union_type => |fields| {
-                if ((passing.* != .value and passing.* != .read_only) or sig.c_abi) return error.UnsupportedSignature;
+                if (passing.* != .value and (passing.* != .read_only or sig.c_abi)) return error.UnsupportedSignature;
+                if (sig.c_abi) try params.checkCUnion(fields);
                 return params.unionParameter(index, fields, false);
             },
             .enum_type => |ty| blk: {
@@ -12243,7 +12274,11 @@ fn unionPayloadType(s: *Sema, file: *const Files.File, owner: Inst.Index, ref: I
     if (ref.toIndex()) |i| if (Program.generic.captureSlot(p.zir, i)) |slot| {
         if (file != s.file) return error.UnsupportedUnionCapture;
         const capture = namespace.captures(&p.zir, owner)[slot].unwrap();
-        if (capture == .decl_val) return (try s.capturedContainer(p.zir.nullTerminatedString(capture.decl_val))).toRef();
+        if (capture == .decl_val) {
+            const params: NamedParams = .{ .sema = s, .file = file, .enclosing = s.caller.enclosing };
+            if (try params.siblingStructAt(owner, slot)) |child| return child.toRef();
+            return (try s.capturedContainer(p.zir.nullTerminatedString(capture.decl_val))).toRef();
+        }
         if (capture != .instruction) return error.UnsupportedUnionCapture;
         // Container bindings can be lazy namespaces without a Local. A
         // computed type must already have been evaluated in this frame.
@@ -12575,6 +12610,10 @@ fn unionOperand(s: *Sema, owner: Inst.Index, ref: Inst.Ref, fields: *const Union
         if (argumentType(p, owner, literal.ty)) return s.unionInit(fields, literal.fields, null, depth);
         const target = try Program.generic.castTarget(p.zir, literal.ty);
         if (target.toIndex()) |t| if (p.tag(t) == .field_ptr_load) {
+            if (try s.localContainer(target)) |child| {
+                if (child != fields.owner or fields.file != s.file) return error.TypeMismatch;
+                return s.unionInit(fields, literal.fields, null, depth);
+            }
             const ty = try s.namedType(s.file, target, null);
             if (ty != .union_type or ty.union_type != fields) return error.TypeMismatch;
             return s.unionInit(fields, literal.fields, null, depth);
@@ -12933,6 +12972,7 @@ fn unionRhs(s: *Sema, ty: *const UnionType, rhs: Inst.Ref) !Local {
     const i = rhs.toIndex() orelse return error.UnsupportedUnionValue;
     return s.locals.get(s.recordSource(rhs)) orelse switch (p.tag(i)) {
         .struct_init, .union_init => try s.aggregateInit(i, 0, null),
+        .call, .field_call => try s.lowerCall(i, 0),
         .deref => try s.infer(rhs, 0, null),
         .field_ptr_load, .enum_literal, .load => if (ty.tag_only) try s.infer(rhs, 0, null) else try s.unionFromTag(ty, try s.infer(rhs, 0, null), 0),
         else => return error.UnsupportedUnionValue,
@@ -15089,7 +15129,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 if (local == .optional_array) return local;
                 if (local == .optional_record_slot) return local.optional_record_slot.load(s);
                 if (local == .record_pointer_slot) return s.loadRecordSlot(local.record_pointer_slot);
-                if (local == .optional_noreturn or local == .optional_record) return local;
+                if (local == .optional_noreturn or local == .optional_record or local == .optional_union_slot) return local;
                 if (local == .optional_slot) return s.loadOptional(local.optional_slot.ptr, 0, local.optional_slot.ty);
                 if (local == .optional_error_slot) return local.optional_error_slot.load(s);
                 if (local == .error_slot) {
@@ -21930,6 +21970,13 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
             return value;
         }
         if (try s.optionalAggregateType(child)) |binding| return s.optionalAggregateValue(binding, rhs, stores);
+        if (try s.localUnion(child)) |u| if (u.kind == .@"extern") {
+            if (rhs == .null_value) return .{ .optional_union_slot = try s.unionSlot(u, try s.coerce(.{ .literal = 0 }, usize_type)) };
+            const value = try s.typedAggregate(child, rhs, stores) orelse return error.TypeMismatch;
+            const slot = try s.unionSlot(u, null);
+            try s.storeUnion(slot, value);
+            return .{ .optional_union_slot = slot };
+        };
         if (try s.literalVector(child)) |v| {
             const dest: Program.TypeValue = .{ .vector = v };
             const result = if (rhs == .null_value)
@@ -37024,6 +37071,7 @@ fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) any
     if (result == .packed_value) return .{ .packed_value = result.packed_value };
     if (result == .null_value) return .null_value;
     if (result == .undefined_value) return .undefined_value;
+    if (result == .union_slot) return .{ .union_slot = result.union_slot };
     if (result == .union_value) return .{ .union_value = result.union_value };
     if (result == .field_names) return .{ .field_names = result.field_names };
     if (result == .widened_bytes) return .{ .widened_bytes = result.widened_bytes };
@@ -41053,7 +41101,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         } else if (runtime_call and expanded == .inline_vector and expanded.inline_vector.integerVector()) {
             const result = try s.inlineVector(expanded.inline_vector, true);
             expanded.inline_vector = .{ .int_vector = result.inline_vector.small };
-        } else if (!inline_result and expanded != .descriptor_symbol and expanded != .widened_bytes and expanded != .inline_vector and expanded != .inline_tuple and expanded != .inline_optional and expanded != .union_value) s.values.shrinkRetainingCapacity(argument_start);
+        } else if (!inline_result and expanded != .descriptor_symbol and expanded != .widened_bytes and expanded != .inline_vector and expanded != .inline_tuple and expanded != .inline_optional and expanded != .union_value and expanded != .union_slot) s.values.shrinkRetainingCapacity(argument_start);
         return expanded;
     }
     sig.discarded = frame.placeholders;
@@ -41381,6 +41429,10 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
         const last = (returned orelse return error.UnsupportedBody).toIndex().?;
         const operand = if (p.tag(last) == .ret_load) last.toRef() else p.data(last).un_node.operand;
         const value = try child.infer(operand, 0, null);
+        if (value == .union_slot and ty.kind == .@"extern") {
+            if (value.union_slot.ty != ty) return error.TypeMismatch;
+            return .{ .union_slot = (try child.unionCopy(value.union_slot)).union_slot };
+        }
         if (value != .union_value or value.union_value.ty != ty) return error.TypeMismatch;
         var leaf = value.union_value.payload;
         while (leaf.* == .union_value) leaf = leaf.union_value.payload;
