@@ -458,7 +458,7 @@ fn fallibleResult(zir: Zir, body: []const Inst.Index, ref: Inst.Ref, set: Inst.R
         if (ref != last.toRef()) return error.UnsupportedSignature;
         const child = zir.instructions.items(.data)[@backingInt(last)].un_node.operand;
         const ty = try typeExpr(zir, body[0 .. body.len - 1], child, params);
-        if (ty != .slice) return error.UnsupportedSignature;
+        if (ty != .slice and ty != .parameter) return error.UnsupportedSignature;
         break :blk ty;
     } else try typeExpr(zir, body, ref, params);
     return .{ .params = args, .result = result, .wrapper = .fallible, .error_set = set, .optional_payload = optional };

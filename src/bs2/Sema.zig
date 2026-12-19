@@ -17566,7 +17566,11 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                         if (r.wrapper == .optional) return .{ .record = inner.recordValue() };
                         inner.ty = .{ .error_record = .{ .payload = r.payload, .errors = null } };
                     },
-                    .error_array => inner.ty.error_array.optional = false,
+                    .error_array => |a| {
+                        if (a.wrapper == .optional) return inner.arrayValue(s);
+                        inner.ty.error_array.wrapper = .plain;
+                    },
+                    .error_vector => |v| return s.loadVector(try s.vectorSlots(inner.result_ptr.?, v.payload)),
                     .optional_union => |scalar| inner.ty = .{ .error_scalar = scalar },
                     else => unreachable,
                 }
@@ -34776,21 +34780,30 @@ fn tryPointer(s: *Sema, inst: Inst.Index) ?@FieldType(Local, "error_union_pointe
     return if (local == .error_union_pointer) local.error_union_pointer else null;
 }
 
+fn wrappedAggregate(ty: Program.Result) bool {
+    return switch (ty) {
+        .error_vector => |v| v.optional,
+        .error_array => |a| a.wrapper == .optional,
+        .error_record => |r| r.wrapper != .plain,
+        else => false,
+    };
+}
+
 fn bindPayload(s: *Sema, ref: Inst.Ref, call: Emitted) !void {
     if (call.ty == .error_void) return s.bindConst(ref, .void_value);
     if (call.ty == .error_tagged) return s.bindConst(ref, try s.taggedCallValue(call));
+    if (wrappedAggregate(call.ty)) {
+        var inner = call;
+        if (call.binding == null) {
+            inner.result_ptr = try s.stackSpace(call.ty.indirectLayout().?);
+            try s.copyPresentPayload(inner.result_ptr.?, call);
+        }
+        inner.value = try s.unpackPayload(call.value, .qword);
+        return s.bindConst(ref, .{ .optional_union = inner });
+    }
     if (call.ty == .error_array) return s.bindConst(ref, try call.arrayValue(s));
     if (call.ty == .error_vector) return s.bindConst(ref, try s.loadVector(try s.vectorSlots(call.result_ptr.?, call.ty.error_vector.payload)));
     if (call.ty == .error_record) {
-        if (call.ty.error_record.wrapper != .plain) {
-            var inner = call;
-            if (call.binding == null) {
-                inner.result_ptr = try s.stackSpace(call.ty.error_record.payload.layout);
-                try s.copyPresentPayload(inner.result_ptr.?, call);
-            }
-            inner.value = try s.unpackPayload(call.value, .qword);
-            return s.bindConst(ref, .{ .optional_union = inner });
-        }
         const record = call.recordValue();
         if (record.ty.kind == .tuple) {
             const values = try s.arena.alloc(Local, record.ty.fields.len);
@@ -38752,7 +38765,7 @@ fn returnError(s: *Sema, inst: Inst.Index, result: Program.Result) !void {
 fn returnNamedError(s: *Sema, name: []const u8, result: Program.Result, span: Ast.Span) !void {
     if (result == .bare_status) return s.endReturn(try s.coerce(.{ .literal = try s.returnStatus(name, result) }, byte));
     if (result == .bare_error) return s.endReturn(try s.bareErrorWord(result.bare_error, .{ .error_literal = .{ .name = name } }));
-    if (result == .optional_union or (result == .error_array and result.error_array.optional)) {
+    if (result == .optional_union or (result == .error_array and result.error_array.wrapper == .optional_union)) {
         const set = result.errors() orelse return error.UnsupportedExpression;
         if (!set.contains(name)) return s.missingError(span, name);
         return s.endReturn(try s.packPayload(try s.coerce(.{ .literal = try set.status(name) }, byte)));
@@ -38818,7 +38831,7 @@ fn checkStoredPayload(result: Program.Result, enumeration: ?*const Enum, call: E
         if (result.error_record.wrapper != call.ty.error_record.wrapper or !result.error_record.payload.sameType(call.ty.error_record.payload)) return error.TypeMismatch;
         if (call.recordValue().borrows_local) return error.UnsupportedBody;
     } else if (result == .error_vector) {
-        if (!std.meta.eql(result.error_vector.payload, call.ty.error_vector.payload)) return error.TypeMismatch;
+        if (result.error_vector.optional != call.ty.error_vector.optional or !std.meta.eql(result.error_vector.payload, call.ty.error_vector.payload)) return error.TypeMismatch;
     } else if (result == .error_scalar) {
         if (!std.meta.eql(result.error_scalar.payload, call.ty.error_scalar.payload)) return error.TypeMismatch;
         if (call.result_ptr != null and result.indirectLayout() == null) return error.UnsupportedExpression;
@@ -39257,7 +39270,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                     if (result == .error_record or result == .error_vector or result == .error_scalar) {
                         try checkStoredPayload(result, s.return_enum, call);
                     } else if (result == .error_array) {
-                        if (!result.error_array.payload.same(call.ty.error_array.payload)) return error.TypeMismatch;
+                        if (result.error_array.wrapper != call.ty.error_array.wrapper or !result.error_array.payload.same(call.ty.error_array.payload)) return error.TypeMismatch;
                     } else if (result == .error_tagged) {
                         if (!call.ty.error_tagged.payload.sameType(result.error_tagged.payload)) return error.TypeMismatch;
                         if (call.borrows_local and result.error_tagged.payload.has_slice) return error.UnsupportedBody;
@@ -39518,6 +39531,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = s.return_ptr.?, .offset = 0, .value = seq.len } } });
         return s.endReturn(seq.ptr);
     }
+    if (wrappedAggregate(result) and ref == .null_value) return s.endReturn(try s.packPayload(try s.coerce(.{ .literal = 1 }, byte)));
     if (result == .error_vector) {
         try s.assignVector(try s.vectorSlots(s.return_ptr.?, result.error_vector.payload), ref, depth + 1);
         return s.endAggregateReturn(result);
@@ -39543,7 +39557,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         return s.endReturn(value.lo);
     }
     if (result.arrayPayload()) |array| {
-        if (result == .error_array and result.error_array.optional and ref == .null_value) return s.endReturn(try s.coerce(.{ .literal = 1 }, usize_type));
+        if (result == .error_array and result.error_array.wrapper == .optional_union and ref == .null_value) return s.endReturn(try s.coerce(.{ .literal = 1 }, usize_type));
         try s.copyArray(s.return_ptr.?, array.elem, array.len, null, ref, depth + 1);
         return s.endAggregateReturn(result);
     }
@@ -39553,7 +39567,6 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         return s.endAggregateReturn(result);
     }
     if (result.recordPayload()) |ty| {
-        if (result == .error_record and result.error_record.wrapper != .plain and ref == .null_value) return s.endReturn(try s.packPayload(try s.coerce(.{ .literal = 1 }, byte)));
         if (result == .optional_record and ref == .null_value) return s.endReturn(try s.coerce(.{ .literal = 0 }, usize_type));
         if (result == .optional_record) if (s.locals.get(ref)) |value| if (value == .optional_record) {
             const r = value.optional_record;
@@ -43042,7 +43055,7 @@ fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) any
     // A status consumer must retain the union, even when the payload is
     // indirect. Only the success edge may read that storage.
     if (context.names != null and call.ty.fallible()) return .{ .fallible = call };
-    if (call.ty == .optional_union or (call.ty == .error_array and call.ty.error_array.optional)) return .{ .optional_union = call };
+    if (call.ty == .optional_union or (call.ty == .error_array and call.ty.error_array.wrapper == .optional_union)) return .{ .optional_union = call };
     if (call.ty == .bare_error or call.ty == .optional_error) return s.decodeErrorWord(call.ty, call.value);
     if (call.ty == .error_single or call.ty == .error_optional_single or call.ty == .error_vector) return .{ .fallible = call };
     if ((call.ty == .error_scalar or call.ty == .error_void or call.ty == .error_never) and call.result_ptr == null) return .{ .fallible = call };

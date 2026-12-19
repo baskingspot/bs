@@ -3469,12 +3469,13 @@ pub const Result = union(enum) {
     // Expanded directly into the failure arm of an open error union.
     bare_status,
     error_wide: struct { payload: Int, errors: ?ErrorSet },
-    error_vector: struct { payload: Vector, errors: ?ErrorSet },
+    error_vector: struct { payload: Vector, errors: ?ErrorSet, optional: bool = false },
     error_slice: struct { payload: Slice, errors: ?ErrorSet, optional: bool = false },
-    error_record: struct { payload: *const Record, errors: ?ErrorSet, wrapper: enum { plain, optional, optional_union } = .plain },
-    error_array: struct { payload: ArrayPayload, errors: ?ErrorSet, optional: bool },
+    error_record: struct { payload: *const Record, errors: ?ErrorSet, wrapper: Wrapper = .plain },
+    error_array: struct { payload: ArrayPayload, errors: ?ErrorSet, wrapper: Wrapper },
     error_tagged: struct { payload: *const Record.Tagged, errors: ?ErrorSet },
 
+    const Wrapper = enum { plain, optional, optional_union };
     const ErrorScalar = struct { payload: Scalar, errors: ?ErrorSet };
 
     pub const Single = struct {
@@ -3601,7 +3602,7 @@ pub const Result = union(enum) {
     }
 
     pub fn hasErrorPayload(r: Result) bool {
-        if (r == .error_array) return !r.error_array.optional;
+        if (r == .error_array) return r.error_array.wrapper != .optional_union;
         return r == .error_scalar or r == .error_wide or r == .error_vector or r == .error_single or r == .error_optional_single or r == .error_slice or r == .error_record or r == .error_tagged;
     }
 
@@ -3663,9 +3664,9 @@ pub const Result = union(enum) {
         if (a == .wide) return a.wide == b.wide;
         if (a == .extended) return a.extended == b.extended;
         if (a == .error_wide and a.error_wide.payload != b.error_wide.payload) return false;
-        if (a == .error_vector and !std.meta.eql(a.error_vector.payload, b.error_vector.payload)) return false;
+        if (a == .error_vector and (a.error_vector.optional != b.error_vector.optional or !std.meta.eql(a.error_vector.payload, b.error_vector.payload))) return false;
         if (a == .array) return std.meta.eql(a.array, b.array);
-        if (a == .error_array and (a.error_array.optional != b.error_array.optional or !a.error_array.payload.same(b.error_array.payload))) return false;
+        if (a == .error_array and (a.error_array.wrapper != b.error_array.wrapper or !a.error_array.payload.same(b.error_array.payload))) return false;
         if (a == .error_record and a.error_record.wrapper != b.error_record.wrapper) return false;
         if (a.singlePayload()) |ty| if (!std.meta.eql(ty, b.singlePayload().?)) return false;
         if (a == .descriptor_ptr) return std.meta.eql(a.descriptor_ptr, b.descriptor_ptr);
@@ -3728,9 +3729,10 @@ pub const Result = union(enum) {
 
     pub fn storage(r: Result) ir.Width {
         return switch (r) {
-            .never, .plain_void, .bare_status, .error_void, .error_never, .error_wide, .error_vector, .error_single, .error_optional_single, .error_slice, .error_tagged => .byte,
+            .never, .plain_void, .bare_status, .error_void, .error_never, .error_wide, .error_single, .error_optional_single, .error_slice, .error_tagged => .byte,
+            .error_vector => |v| if (v.optional) .qword else .byte,
             .error_record => |rty| if (rty.wrapper == .plain) .byte else .qword,
-            .error_array => |a| if (a.optional) .qword else .byte,
+            .error_array => |a| if (a.wrapper == .plain) .byte else .qword,
             .scalar => |ty| ty.storage(),
             // Records, unions and arrays return the caller's address, slices the borrowed pointer.
             // An absent optional returns zero without initializing the payload.
@@ -6770,6 +6772,25 @@ pub const Signature = struct {
             return;
         }
         const set = try p.errorSet(spec.error_set, resolver);
+        if (spec.optional_payload and spec.result == .parameter) {
+            const ty = sig.boundType(p, spec.result) orelse return error.UnsupportedSignature;
+            switch (ty) {
+                .vector => |v| {
+                    sig.result = try Result.errorVector(v, set);
+                    sig.result.error_vector.optional = true;
+                },
+                .array => |a| {
+                    if (a.sentinel != null) return error.UnsupportedSignature;
+                    sig.result = .{ .error_array = .{
+                        .payload = .{ .elem = .{ .scalar = a.ty.elem }, .len = a.ty.len },
+                        .errors = set,
+                        .wrapper = .optional,
+                    } };
+                },
+                else => return error.UnsupportedSignature,
+            }
+            return;
+        }
         if (spec.result == .type_call or (spec.result == .type_of and sig.instance[spec.result.type_of] == .inferred_pointer)) {
             const payload: Result = if (spec.result == .type_call) blk: {
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
@@ -8018,7 +8039,7 @@ fn arrayPayload(p: *const Program, array: generic.Array, record: ?*const Record)
 }
 
 fn errorArray(p: *const Program, array: generic.Array, record: ?*const Record, set: ?ErrorSet, optional: bool) !Result {
-    return .{ .error_array = .{ .payload = try p.arrayPayload(array, record), .errors = set, .optional = optional } };
+    return .{ .error_array = .{ .payload = try p.arrayPayload(array, record), .errors = set, .wrapper = if (optional) .optional_union else .plain } };
 }
 
 fn selfUnionResult(p: *const Program, owner: Inst.Index, ref: Inst.Ref) !?Result {

@@ -6048,6 +6048,34 @@ test "fallible floats preserve payload bits through try and catch" {
     , "start", 83);
 }
 
+test "generic fallible optional splats distinguish failure, null and every lane" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    inline for (.{ "@Vector(4, u32)", "[4]u32" }) |ty| {
+        const source =
+            \\fn get(T: type, mode: u8) !?T {
+            \\    if (mode == 0) return error.Bad;
+            \\    if (mode == 1) return null;
+            \\    return @splat(7);
+            \\}
+            \\fn read(mode: u8) u32 {
+            \\    const opt = get(
+        ++ ty ++
+            \\, mode) catch return 11;
+            \\    if (opt == null) return 17;
+            \\    const a = opt.?;
+            \\    return a[0] + a[1] + a[2] + a[3];
+            \\}
+            \\export fn start() u32 {
+            \\    if (read(0) != 11) return 1;
+            \\    if (read(1) != 17) return 2;
+            \\    return read(2);
+            \\}
+        ;
+        try tests.checkSource(&s, source, "start", 28);
+    }
+}
+
 test "fallible optionals distinguish failure, null and present values across calls" {
     var s = Session.init(gpa);
     defer s.deinit();
