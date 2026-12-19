@@ -2076,6 +2076,31 @@ test "comptime parameter address selects both argument and result types" {
     , "start", 300);
 }
 
+test "a dependent parameter follows edits to the caller's callback prototype" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 { return lib.width(callback, 42); }
+        \\fn callback(_: lib.Context, _:
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ " u16) !void {}" },
+        .{ .path = "lib.zig", .bytes =
+        \\pub const Context = struct { n: u32 };
+        \\fn Arg(comptime F: type) type {
+        \\    return @typeInfo(F).@"fn".param_types[1].?;
+        \\}
+        \\pub fn width(comptime f: anytype, x: Arg(@TypeOf(f))) u8 {
+        \\    return @sizeOf(@TypeOf(x));
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 2);
+    files[0].bytes = root ++ " u64) !void {}";
+    try tests.checkFiles(&s, &files, "start", 8);
+}
+
 test "a reflected argument tuple evaluates record fields once in source order" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

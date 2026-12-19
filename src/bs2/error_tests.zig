@@ -3082,6 +3082,21 @@ test "error coercions check the source set, even for a known member" {
     try testing.expectError(error.Uninitialized, s.begin("export fn start() u8 { const x: anyerror = undefined; if (x == error.A) return 1; return 0; }", "start"));
 }
 
+test "a reflected return type switch captures the error union payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn callback() !void {}
+        \\fn size(comptime F: type) u8 {
+        \\    switch (@typeInfo(@typeInfo(F).@"fn".return_type.?)) {
+        \\        .error_union => |info| return @sizeOf(info.payload),
+        \\        else => return 9,
+        \\    }
+        \\}
+        \\export fn start() u8 { return size(@TypeOf(callback)) + size(fn () error{Oops}!u32) + size(fn () u16); }
+    , "start", 13);
+}
+
 test "error reflection preserves merge order and distinguishes empty from open" {
     var s = Session.init(gpa);
     defer s.deinit();

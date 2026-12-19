@@ -16485,7 +16485,7 @@ const NamedParams = struct {
         return result;
     }
 
-    fn inferredType(params: *const NamedParams, instance: []const Program.Argument, index: usize) !Local {
+    fn inferredType(params: *const NamedParams, child: *Sema, instance: []const Program.Argument, index: usize) !Local {
         if (params.record_slices[index]) |slice| return aggregatePointerType(slice.elem, .slice, null, .{
             .is_const = !slice.passing.isMutableSlice(),
             .is_volatile = false,
@@ -16494,6 +16494,7 @@ const NamedParams = struct {
         });
         const arg = instance[index];
         return switch (arg) {
+            .function => |key| .{ .function_type = try child.functionType(.{ .returned = key }) },
             .inline_local => blk: {
                 const value = params.inline_locals[index].*;
                 if (value == .sequence) return (try PointerPeer.from(params.sema, value)).typeValue();
@@ -16543,7 +16544,7 @@ const NamedParams = struct {
         const p = &child.file.program;
         if (call.receiver_type_of) |slot| {
             const field = p.zir.extraData(Inst.FieldCall, p.data(call.inst).pl_node.payload_index).data;
-            try child.locals.put(child.arena, field.obj_ptr, try params.inferredType(instance, slot));
+            try child.locals.put(child.arena, field.obj_ptr, try params.inferredType(child, instance, slot));
         }
         for (0..call.count) |i| {
             const body = call.argument(p.zir, i);
@@ -16558,7 +16559,7 @@ const NamedParams = struct {
                 .typeof_builtin => {
                     const ty = try call.typeArgument(p.zir, i);
                     if (ty != .type_of) return error.UnsupportedSignature;
-                    try child.locals.put(child.arena, last.toRef(), try params.inferredType(instance, ty.type_of));
+                    try child.locals.put(child.arena, last.toRef(), try params.inferredType(child, instance, ty.type_of));
                 },
                 else => {},
             }
@@ -64350,7 +64351,7 @@ fn reflectionBinding(s: *Sema, target: Inst.Ref) anyerror!Local {
         try s.visit(reached.items);
         return ty;
     };
-    if (ref.toIndex()) |i| if (p.tag(i) == .extended or p.tag(i) == .decl_val) {
+    if (ref.toIndex()) |i| if (p.tag(i) == .extended or p.tag(i) == .decl_val or p.tag(i) == .field_ptr_load) {
         var walk: ScalarWalk = .lexical(s);
         if (try s.nominalType(s.file, ref, &walk)) |ty| {
             if (ty.file != s.file and ty.file.program.data(ty.index).extended.opcode == .union_decl) {
