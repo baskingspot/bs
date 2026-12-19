@@ -111,6 +111,7 @@ const Unit = struct {
     evaluated: bool,
     reads_error_codes: bool,
     reads_output_mode: bool,
+    panic_use: Sema.PanicUse,
     state: Scheduler.State,
     may_io: bool = true,
 
@@ -197,6 +198,30 @@ const Snapshot = struct {
         weak_exports: std.array_hash_map.String([]const u8) = .empty,
         needs_error_table: bool = false,
         needs_error_names: bool = false,
+        panic_use: Sema.PanicUse = .none,
+
+        fn addUnit(q: *Queue, s: *Snapshot, key: []const u8, unit: Unit) !void {
+            try s.units.put(q.gpa, key, unit);
+            // A replayed leaf still demands this revision's root handler.
+            if (unit.panic_use != .none and q.panic_use != .call) q.panic_use = unit.panic_use;
+        }
+
+        fn demandPanic(q: *Queue, s: *Snapshot, session: *Session, scratch: Allocator) !bool {
+            if (q.panic_use == .none or s.files.is_test) return false;
+            const root = s.files.by_path.values()[0];
+            const decl = root.declaration(root.program.decls.getIndex("panic") orelse return false);
+            if (!decl.decl.is_pub) return false;
+            const a = s.arena.allocator();
+            var evaluation = Comptime.init(session.gpa, scratch, a);
+            var sema = Sema.init(scratch, a, &s.files, decl, &evaluation);
+            const handler = sema.panicHandler(q.panic_use) catch |err| {
+                if (err != error.MissingFile) try session.saveFailure(&sema, err);
+                return err;
+            };
+            try q.demand(handler orelse return false, 0);
+            q.panic_use = .none;
+            return true;
+        }
 
         fn addExport(q: *Queue, s: *Snapshot, root: Files.Decl) !void {
             if (s.data.contains(root.symbol)) return error.DuplicateSymbol;
@@ -555,6 +580,10 @@ const Snapshot = struct {
                 continue;
             }
             const i = queue.next(s.units.count()) orelse {
+                if (queue.demandPanic(s, session, scratch) catch |err| {
+                    if (err == error.MissingFile) return s.files.missing.?;
+                    return err;
+                }) continue;
                 // Wait for the full data closure, including replayed globals.
                 // Tests that never use this cell need no allocator or extra imports.
                 if (queue.tests.items.len == 0 or s.test_allocator != null or
@@ -612,7 +641,7 @@ const Snapshot = struct {
                 unit.rows = try a.dupe(Atom.Row, unit.rows);
                 unit.retention = try old.?.retention.clone(a);
                 if (unit.frame) |frame| unit.frame = try frame.clone(a);
-                try s.units.put(queue.gpa, key, unit);
+                try queue.addUnit(s, key, unit);
                 s.reused += 1;
                 continue;
             }
@@ -822,6 +851,7 @@ const Snapshot = struct {
                 .evaluated = evaluated,
                 .reads_error_codes = if (reuse) old.?.reads_error_codes else evaluation.reads_error_codes,
                 .reads_output_mode = s.files.reads_output_mode or (reuse and old.?.reads_output_mode),
+                .panic_use = if (reuse) old.?.panic_use else sema.panic_use,
                 .state = undefined,
             };
             if (reuse) {
@@ -839,7 +869,7 @@ const Snapshot = struct {
                     try unit.saveCode(a, try x86.emit(scratch, lowered));
                 },
             }
-            try s.units.put(queue.gpa, key, unit);
+            try queue.addUnit(s, key, unit);
         }
         if (queue.needs_error_table) {
             const codes = try s.files.errorCodes(a);

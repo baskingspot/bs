@@ -10,6 +10,53 @@ const objects = @import("objects");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "checked arithmetic demands the root panic call signature" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const bad = "pub const panic = struct { pub fn call(_: []const u8, _: usize) noreturn { @trap(); } };";
+    const checked = "export fn foo(a: u8) void { _ = a + 1; }";
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(bad ++ checked));
+    try testing.expectEqualStrings("expected type 'fn ([]const u8, ?usize) noreturn', found 'fn ([]const u8, usize) noreturn'", s.diagnostic.?.reason.lowering);
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(bad ++ "export fn foo(a: u8) void { _ = a +% 1; }"));
+    s.cancel();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(bad ++ "export fn foo(a: u8) void { @setRuntimeSafety(false); _ = a + 1; }"));
+    s.cancel();
+    const valid = "pub const panic = struct { pub fn call(_: []const u8, _: ?usize) noreturn { @compileError(\"call reached\"); } };";
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(valid ++ checked));
+    try s.generate();
+    gpa.free(try s.finish());
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.TypeMismatch, s.supply(bad ++ checked));
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.ComptimeError, s.supply(valid ++ "export fn foo() void { @panic(\"stop\"); }"));
+    try testing.expectEqualStrings("call reached", s.diagnostic.?.reason.lowering);
+}
+
+test "explicit panic reaches the legacy handler at its own source location" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const handler =
+        \\pub fn panic(_: []const u8, _: ?*anyopaque, _: ?usize) noreturn {
+        \\    @compileError("handler reached");
+        \\}
+        \\
+    ;
+    const trigger = "export fn foo() void { @panic(\"stop\"); }";
+    _ = try s.request("root.zig", null);
+    try testing.expectError(error.ComptimeError, s.supply(handler ++ trigger));
+    try testing.expectEqualStrings("handler reached", s.diagnostic.?.reason.lowering);
+    try testing.expectEqual(2, s.diagnostic.?.location.line);
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(handler ++ "fn unused() void { @panic(\"stop\"); } export fn foo() void {}"));
+    s.cancel();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply("pub fn panic(_: []const u8, _: ?*anyopaque, _: ?usize) noreturn { @trap(); }" ++ trigger));
+}
+
 fn executable(s: *Session, source: [:0]const u8) ![]u8 {
     _ = try s.requestMain("root.zig");
     try testing.expectEqual(null, try s.supply(source));

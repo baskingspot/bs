@@ -2181,6 +2181,8 @@ resolved_unions: std.AutoHashMapUnmanaged(UnionType.Key, *const UnionType),
 variables: Variables,
 location: Location,
 observed_position: bool,
+panic_use: PanicUse = .none,
+runtime_safety: bool = true,
 test_name: ?[]const u8,
 reason: ?Reason,
 baseline: Ast.Node.Index,
@@ -6341,10 +6343,12 @@ fn checkRuntimeSafety(s: *Sema, inst: Inst.Index, stmt: Ast.Node.Index) !void {
         s.report(s.file, p.tree.nodeToSpan(arg), .{ .lowering = "use of undefined value here causes illegal behavior" });
         return error.ComptimeError;
     }
-    if (try s.conditionBranch(inst, data.operand, 0) == .runtime) {
+    const setting = try s.conditionBranch(inst, data.operand, 0);
+    if (setting == .runtime) {
         s.report(s.file, p.tree.nodeToSpan(arg), .{ .lowering = "operand to '@setRuntimeSafety' must be comptime-known" });
         return error.RuntimeArgument;
     }
+    s.runtime_safety = setting.known;
 }
 
 const BreakScope = struct {
@@ -6836,6 +6840,10 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             },
             .compile_error => {
                 try s.endCompileError(inst);
+                return true;
+            },
+            .trap => {
+                try s.endTrap();
                 return true;
             },
             .validate_array_init_ty => {
@@ -46986,7 +46994,7 @@ const InlineLoop = struct {
         const pending = s.early_returns.items.len;
         if (returned_void) {
             try s.endReturn(try s.coerce(.{ .literal = 0 }, byte));
-        } else if (tag == .@"unreachable" or tag == .panic) try s.endTrap() else try s.lowerReturn(last.?, result);
+        } else if (tag == .@"unreachable" or tag == .panic) try s.endPanic(tag) else try s.lowerReturn(last.?, result);
         try s.joinReturns(pending);
         try s.afterGuard(split);
     }
@@ -47584,6 +47592,34 @@ fn finishExit(s: *Sema, result: ir.Ref) anyerror!void {
     const value = if (s.record_result) |width| try s.loadRecordBits(result, width) else result;
     const end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
     try s.blocks.append(s.arena, .{ .line = s.debugLine(), .end = end, .exit = .{ .ret = value } });
+}
+
+pub const PanicUse = enum { none, safety, call };
+
+// std.lang routes safety failures through the legacy root function. A
+// namespace has separate safety methods: validate call's signature but
+// don't demand its body unless the program actually uses @panic.
+pub fn panicHandler(s: *Sema, use: PanicUse) !?Files.Decl {
+    const p = &s.file.program;
+    if (p.isFunctionDecl(s.caller.decl)) return s.caller;
+    const body = s.caller.decl.value_body orelse return null;
+    const owner = namespace.structIndex(&p.zir, try p.result(body)) orelse return null;
+    const member = try names.findMember(&p.zir, .file, p.zir.typeDecls(owner), "call") orelse return error.MissingMember;
+    const method = namespace.method(&p.zir, member) orelse return null;
+    const handler = try s.bindMethod(s.file, .{ .source = null, .prefix = s.caller.symbol, .owner = owner, .parent = null, .factory = null }, member);
+    const sig = try s.declSignature(handler);
+    if (sig.count == 2 and !sig.c_abi and !sig.variadic and sig.result == .never and
+        sig.passing[0] == .slice and std.meta.eql(sig.scalars[0], Program.Scalar{ .integer = byte }) and
+        sig.passing[1] == .value and std.meta.eql(sig.scalars[1], Program.Scalar{ .optional = .{ .integer = usize_type } })) return if (use == .call) handler else null;
+    const found = try s.functionName(try s.prototype(method.function));
+    const message = try s.arena.print("expected type 'fn ([]const u8, ?usize) noreturn', found '{s}'", .{found});
+    s.report(s.file, p.tree.nodeToSpan(handler.decl.src_node), .{ .lowering = message });
+    return error.TypeMismatch;
+}
+
+fn endPanic(s: *Sema, tag: Inst.Tag) !void {
+    if (tag == .panic) s.panic_use = .call else if (s.runtime_safety and s.panic_use == .none) s.panic_use = .safety;
+    try s.endTrap();
 }
 
 fn endTrap(s: *Sema) !void {
@@ -48821,6 +48857,8 @@ fn lowerStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const I
 }
 
 fn scopedStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32, label: ?*BreakScope) anyerror!bool {
+    const safety = s.runtime_safety;
+    defer s.runtime_safety = safety;
     const outer = s.trace_targets;
     const scope = s.trace_scope;
     defer s.trace_scope = scope;
@@ -48857,11 +48895,11 @@ fn scopedStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const 
             try s.leaveScope(s.value_base);
         } else if (p.tree.nodeTag(tail.?) == .unreachable_literal) {
             if (p.tag(last) != .@"unreachable") return error.UnsupportedTest;
-            try s.endTrap();
+            try s.endPanic(.@"unreachable");
         } else if (p.tag(last) == .panic) {
             const message = p.data(last).un_node.operand.toIndex() orelse return error.UnsupportedBody;
             if (p.tag(message) != .str) return error.UnsupportedBody;
-            try s.endTrap();
+            try s.endPanic(.panic);
         } else try s.lowerReturn(last, result);
     }
     if (!explicit and depth != 0) {
@@ -49501,7 +49539,7 @@ fn errorArm(s: *Sema, edge: Edge, body: []const Inst.Index, on_true: bool) !bool
     if (trap and !directTrap(p, body)) return false;
     if (edge == .known) return if (trap) error.ReachedUnreachable else s.compileError(last);
     if (!on_true) s.invertBranch(edge.runtime);
-    if (trap) try s.endTrap() else try s.endCompileError(last);
+    if (trap) try s.endPanic(p.tag(last)) else try s.endCompileError(last);
     try s.beginElse(edge.runtime);
     return true;
 }
@@ -66853,7 +66891,10 @@ fn arithmetic(s: *Sema, source: ?Inst.Index, tag: Inst.Tag, lhs: Operand, rhs: O
         return .{ .literal = n };
     };
     const site = if (s.evaluation.depth != 0 and (op == .add or op == .mul)) source else null;
-    return s.binaryRefs(op, ty, try s.coerce(lhs, ty), try s.coerce(rhs, ty), null, site);
+    const result = try s.binaryRefs(op, ty, try s.coerce(lhs, ty), try s.coerce(rhs, ty), null, site);
+    if (s.runtime_safety and s.panic_use == .none and source != null and (op == .add or op == .sub or op == .mul) and s.values.items[result.value.ref].kind != .constant)
+        s.panic_use = .safety;
+    return result;
 }
 
 fn platformOperand(s: *Sema, ref: Inst.Ref) !?backend.Operand {
