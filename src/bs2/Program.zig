@@ -1320,7 +1320,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         layout.* = if (f.fixed) .{ .size = 0, .alignment = 1 } else switch (ty) {
             .record => |r| r.layout,
             .packed_record => |r| (Scalar{ .integer = r.int }).layout(),
-            .record_pointer, .indirect_optional, .context, .optional_context, .callback, .optional_single, .optional_many, .many, .layout_only => .{ .size = 8, .alignment = 8 },
+            .record_pointer, .indirect_optional, .context, .optional_context, .callback, .optional_single, .optional_many, .many, .layout_only, .single => .{ .size = 8, .alignment = 8 },
             .tagged => |t| t.layout,
             .wide => Record.wide_layout,
             .scalar => |scalar| scalar.layout(),
@@ -1663,6 +1663,7 @@ pub const Record = struct {
         optional: Payload,
         optional_record: *const Record,
         empty_error_record: *const Record,
+        single: Element.Address,
         optional_single: Result.OptionalSingle,
         // Copy and null initialization only. A null offset means the pointer itself encodes null.
         optional_storage: struct { layout: Layout, presence: ?u32 },
@@ -1776,6 +1777,7 @@ pub const Record = struct {
             return switch (ty) {
                 .void_value => .{ .scalar = .void_value },
                 .scalar => |scalar| .{ .scalar = scalar },
+                .single => |ptr| .{ .address = ptr },
                 .record => |record| .{ .record = record },
                 else => null,
             };
@@ -1786,7 +1788,7 @@ pub const Record = struct {
                 .callback => .qword,
                 .packed_record => |r| storageWidth(r.int),
                 .scalar => |scalar| scalar.storage(),
-                .record_pointer, .indirect_optional, .context, .optional_context, .optional_single, .optional_many, .many => .qword,
+                .record_pointer, .indirect_optional, .context, .optional_context, .optional_single, .optional_many, .many, .single => .qword,
                 .optional_error, .empty_error_record => .word,
                 .tag => |backing| storageWidth(backing.ty),
                 .optional_storage, .optional_tag, .type_fields => error.UnsupportedBody,
@@ -1802,6 +1804,8 @@ pub const Record = struct {
             .record => |child| if (child.hasBorrow(access)) return true,
             .many => if (access == .descriptor) return true,
             .scalar => |ty| if (access == .address_word and ty == .integer and ty.integer.bits() >= 64) return true,
+            // The pointee can also be a field of a borrowed receiver.
+            .single => |ptr| if (access == .any or access == .scalar_pointer or access == .record_address or (access == .writable and ptr.passing == .writable)) return true,
             .optional_single => |ptr| if (access == .any or access == .scalar_pointer or (access == .writable and ptr.writable())) return true,
             .indirect_optional => if (access == .any or access == .record_address) return true,
             .record_pointer => |ptr| if ((ptr.array_len != null or !ptr.optional) and
@@ -4852,6 +4856,8 @@ pub const Factory = struct {
                 if (arg == .record_type and field.ty == body[0].toRef()) return .{ .record = arg.record_type.record };
                 if (arg == .type_arg and field.ty == body[0].toRef() and field.default_body == null) {
                     if (arg.type_arg.wordPair()) |int| return .{ .wide = int };
+                    if (arg.type_arg == .single_pointer and arg.type_arg.single_pointer.child == .scalar)
+                        return .{ .single = try arg.type_arg.single_pointer.address() };
                 }
                 if (arg == .inline_enum and arg.inline_enum.tag == zero_bit and field.ty == body[0].toRef()) {
                     const e = arg.inline_enum;
@@ -5718,6 +5724,13 @@ pub const Signature = struct {
             if (sig.isVoid(ty) != actual.void_params.isSet(i)) return error.TypeMismatch;
             if (actual.void_params.isSet(i)) continue;
             if (actual.callbacks.isSet(i)) return error.TypeMismatch;
+            if (ty == .parameter and sig.instance[ty.parameter] == .type_arg and sig.instance[ty.parameter].type_arg == .single_pointer) {
+                const expected = try sig.instance[ty.parameter].type_arg.single_pointer.address();
+                const got = actual.parameter(i);
+                if (actual.optional_pointers.isSet(i) or got.passing != expected.passing or got.alignment != null or
+                    !got.elem.same(expected.pointee())) return error.TypeMismatch;
+                continue;
+            }
             if (ty == .parameter and sig.instance[ty.parameter] == .record_type) {
                 const expected = sig.instance[ty.parameter].record_type.record;
                 if (actual.passing[i] != .value or actual.optional_records.isSet(i) or

@@ -390,6 +390,52 @@ test "anytype retains the reflected type of each argument" {
     , "start", 14);
 }
 
+test "a sibling factory result carries the address of the caller's field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn Handle(comptime T: type, comptime op: fn (T, u32) void) type {
+        \\    return struct {
+        \\        ptr: T,
+        \\        inline fn erase(self: *const @This()) Action {
+        \\            return .{ .ctx = @ptrCast(&self.ptr), .call = invoke };
+        \\        }
+        \\        fn invoke(ctx: *const anyopaque, x: u32) void {
+        \\            const slot: *const T = @ptrCast(@alignCast(ctx));
+        \\            op(slot.*, x);
+        \\        }
+        \\    };
+        \\}
+        \\const Action = struct {
+        \\    ctx: *const anyopaque,
+        \\    call: *const fn (*const anyopaque, u32) void,
+        \\    fn apply(a: Action, x: u32) void { a.call(a.ctx, x); }
+        \\};
+        \\const Cell = struct {
+        \\    x: u32,
+        \\    const H = Handle(*u32, add);
+        \\    fn handle(c: *Cell) H {
+    ;
+    const tail =
+        \\    }
+        \\    fn add(p: *u32, x: u32) void { p.* += x; }
+        \\};
+        \\fn run() u32 {
+        \\    var c: Cell = .{ .x = 5 };
+        \\    const h = c.handle();
+        \\    h.erase().apply(3);
+        \\    h.erase().apply(11);
+        \\    return c.x;
+        \\}
+        \\export fn start() u32 { return comptime run(); }
+    ;
+    const valid = head ++ "return .{ .ptr = &c.x };" ++ tail;
+    try tests.checkSource(&s, valid, "start", 19);
+    try testing.expectError(error.Uninitialized, s.begin(head ++ "c.x = undefined; return .{ .ptr = &c.x };" ++ tail, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var copy = c.x; return .{ .ptr = &copy };" ++ tail, "start"));
+    try tests.checkSource(&s, valid, "start", 19);
+}
+
 test "an anytype borrow divides the caller's wide integer in place" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
