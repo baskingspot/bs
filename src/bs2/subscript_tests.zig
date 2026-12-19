@@ -206,6 +206,39 @@ test "inferred arrays of record slices keep separate lengths and access" {
     , "main"));
 }
 
+test "whole record element stores publish incoming slices but reject stack views" {
+    const head =
+        \\const Entry = struct { name: []const u8, inode: u64 };
+        \\const Ops = struct { put: *const fn ([]Entry, usize, []const u8) void = put };
+        \\export fn start() u8 { const ops = Ops{}; _ = ops; return 0; }
+        \\fn put(out: []Entry, i: usize, bytes: []const u8) void {
+    ;
+    const store = "out[i] = .{ .name = bytes[1..], .inode = 73 }; }";
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.begin(head ++ store, "start");
+    const unit = s.state.building.units.get("root.zig:put").?;
+    try testing.expect(unit.retention.stores_descriptor);
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const out = try mem.alloc(48, 8);
+    try mem.store(out + 16, 8, 29);
+    var scratch: [64]u64 = undefined;
+    _ = try unit.state.ready.executeMemory(&.{ out, 2, 1, 101, 7 }, &.{}, &scratch, 32, &mem, &.{});
+    try testing.expectEqual(29, try mem.load(out + 16, 8));
+    try testing.expectEqual(102, try mem.load(out + 24, 8));
+    try testing.expectEqual(6, try mem.load(out + 32, 8));
+    try testing.expectEqual(73, try mem.load(out + 40, 8));
+    s.cancel();
+    const relay = "save(out, i, view); } fn save(out: []Entry, i: usize, bytes: []const u8) void {" ++ store;
+    try s.begin(head ++ "const view = bytes[1..]; " ++ relay, "start");
+    s.cancel();
+    const local = "var tmp = [_]u8{ bytes[0], bytes[1], bytes[2] }; const view: []const u8 = tmp[1..]; ";
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ local ++ "out[i] = .{ .name = view, .inode = 73 }; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ local ++ relay, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "out[i].name = bytes; }", "start"));
+}
+
 test "only the C pointer in a mixed extern record accepts null" {
     var s = Session.init(gpa);
     defer s.deinit();

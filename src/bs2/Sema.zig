@@ -20273,7 +20273,7 @@ const ElementAddress = union(enum) {
 };
 
 // A store can use an unaligned address. A *T borrow promises natural alignment.
-const ElementUse = enum { store, borrow };
+const ElementUse = enum { store, borrow, init_record };
 
 fn unionElement(s: *Sema, array: @FieldType(Local, "union_array"), ref: Inst.Ref, depth: u32) !UnionSlot {
     const index = try s.coerce(try s.expression(ref, depth + 1, usize_type), usize_type);
@@ -20361,6 +20361,19 @@ fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !Elem
         return .{ .address = .element(try s.elementPtr(seq, index), seq.elem.address, seq.local_storage) };
     }
     if (seq.elem == .record) {
+        // Only a complete initializer checks every incoming borrow in
+        // initRecordAt. Never expose this address to a projection or alias.
+        if (use == .init_record and !seq.local_storage and seq.elem.record.hasBorrow(.any)) {
+            if (base != .sequence or seq.array) return error.UnsupportedBody;
+            if (!writableElement(seq, target.lhs) or underaligned(seq.elem, seq.alignment)) return error.TypeMismatch;
+            for (seq.elem.record.fields) |field| switch (field.ty) {
+                .scalar, .tag => {},
+                .slice => |slice| if (slice.elem != .scalar) return error.UnsupportedBody,
+                else => return error.UnsupportedBody,
+            };
+            s.retention.stores_descriptor = true;
+            return .{ .record = .{ .ptr = try s.elementPtr(seq, index), .ty = seq.elem.record } };
+        }
         const address = try s.recordElementAddress(seq, target.lhs, index);
         if (use == .borrow) return .{ .field = address };
         if (!address.writable) return error.TypeMismatch;
@@ -29133,7 +29146,7 @@ fn bindFieldElement(s: *Sema, ref: Inst.Ref) !?Inst.Ref {
         try dest.optional_record_slot.store(s, copy);
         copy.writer = root;
         break :blk copy;
-    } else try s.writableRecord(root) orelse return null;
+    } else try s.writableRecord(root, .store) orelse return null;
     try s.locals.put(s.arena, root, .{ .record = record });
     return root;
 }
@@ -29168,9 +29181,9 @@ fn staticReceiver(s: *Sema, ref: Inst.Ref) !?Local {
     return receiver;
 }
 
-fn writableRecord(s: *Sema, ref: Inst.Ref) !?RecordValue {
+fn writableRecord(s: *Sema, ref: Inst.Ref, use: ElementUse) !?RecordValue {
     if (s.elementTarget(ref)) |target| {
-        const addr = try s.checkedElement(target, 0, .store);
+        const addr = try s.checkedElement(target, 0, use);
         if (addr != .record) return error.TypeMismatch;
         return .{ .ptr = addr.record.ptr, .ty = addr.record.ty, .borrow = .writable };
     }
@@ -29429,7 +29442,7 @@ fn assignRecordElement(s: *Sema, inst: Inst.Index, components: *aggregate.Stores
         if (obj != .record or obj.record.borrow != .none or !obj.record.writable(base)) return error.TypeMismatch;
         s.locals.getPtr(base).?.record.owns_table = false;
         break :blk obj.record;
-    } else try s.writableRecord(base) orelse return error.UnsupportedBody;
+    } else try s.writableRecord(base, .init_record) orelse return error.UnsupportedBody;
     try s.initRecordAt(dest, inst, components);
 }
 
@@ -39560,6 +39573,8 @@ const LocalArguments = call_borrow.LocalArguments;
 
 fn includeSequence(s: *const Sema, local: *LocalArguments, arg: Inst.Ref, seq: Sequence) void {
     if (seq.elem == .slice and seq.writer != .none) local.writable_table = true;
+    // A borrowed record slice can publish a caller's stack view just like [][]T.
+    if (seq.elem == .record and seq.writer != .none and !seq.local_storage and seq.elem.record.hasBorrow(.descriptor)) local.writable_table = true;
     const table = seq.local_storage and seq.nonlocal_children;
     const named = table and s.locals.contains(arg);
     local.include(.{
