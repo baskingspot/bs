@@ -393,6 +393,28 @@ test "try destructures tuple results only on success" {
     , "start", 42);
 }
 
+test "switch arms inherit the scalar type of each returned tuple element" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum { first, second };
+        \\fn pair(mode: Mode) error{Bad}!struct { u8, u32 } {
+        \\    return .{
+        \\        switch (mode) { .first => 7, .second => 11 },
+        \\        switch (mode) { .first => 65537, .second => 513 },
+        \\    };
+        \\}
+        \\fn read(mode: Mode) error{Bad}!u32 {
+        \\    const a, const b = try pair(mode);
+        \\    return a + b;
+        \\}
+        \\export fn start() u32 {
+        \\    const first = read(.first) catch return 0;
+        \\    return first + (read(.second) catch return 0);
+        \\}
+    , "start", 66068);
+}
+
 test "field result evaluates the fallible input once even when the payload is unused" {
     var s = Session.init(gpa);
     defer s.deinit();
