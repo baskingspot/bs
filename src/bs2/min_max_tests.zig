@@ -6,6 +6,39 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "typed comptime integer locals refine variadic bounds across a power of two" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(comptime T: type) u8 {
+        \\    var cap: T = 31;
+        \\    const a = @min(@as(u16, 256), cap, 65535);
+        \\    cap = 32;
+        \\    const b = @min(65535, @as(u16, 256), cap);
+        \\    if (@TypeOf(a) != u5 or @TypeOf(b) != u6) return 1;
+        \\    if (a != 31 or b != 32) return 2;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return comptime check(comptime_int); }
+    , "start", 42);
+}
+
+test "generic comptime float locals keep precision and snapshot extrema before a store" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(comptime T: type) u8 {
+        \\    var x: T = 0x1.0000000000000001p0;
+        \\    const before = @max(1.0, x, -1.0);
+        \\    x = -2.5;
+        \\    if (@TypeOf(before) != comptime_float or before <= 1.0) return 1;
+        \\    if (@min(x, before) != -2.5) return 2;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return comptime check(comptime_float); }
+    , "start", 42);
+}
+
 test "a trailing half never narrows scalar, interpreted or native extrema" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

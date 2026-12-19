@@ -1097,6 +1097,7 @@ const Local = union(enum) {
     comptime_slice: struct { value: *Sequence, runtime_depth: u32 },
     comptime_strings: struct { value: *std.ArrayList([]const u8), runtime_depth: u32 },
     comptime_integer: struct { value: *Number, runtime_depth: u32 },
+    comptime_float_cell: struct { value: *f128, runtime_depth: u32 },
     comptime_optional: struct { value: *?Number, runtime_depth: u32 },
     target_cpu,
     options: []const Program.Option,
@@ -1144,6 +1145,10 @@ const Local = union(enum) {
 
     fn isC(local: Local) bool {
         return local == .slice_ptr and local.slice_ptr.is_c;
+    }
+
+    fn comptimeScalarCell(local: Local) bool {
+        return local == .comptime_integer or local == .comptime_float_cell or local == .comptime_optional;
     }
 
     fn peerSequence(local: Local) ?Sequence {
@@ -5419,6 +5424,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     if (init_store.lhs != ref) return unsupported;
                     const target = p.data(ptr).un_node.operand;
                     if (try s.bindComptimeArray(ref, target, init_store.rhs)) continue;
+                    if (try s.bindComptimeNumber(.{ .ref = target }, init_store)) continue;
                     if (target == .type_type) {
                         try s.bindComptimeType(ref, try s.typeInitializer(init_store.rhs));
                         continue;
@@ -5451,6 +5457,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                         continue;
                     }
                     const bound = (s.bindTypedLocal(type_ref, init_store) catch |err| return s.localTypeFailure(local, err)) orelse continue;
+                    if (s.evaluation.depth != 0 and try s.bindComptimeNumber(bound, init_store)) continue;
                     if (bound.wordPair()) |int| {
                         try s.bindWide(ref, int, init_store.rhs);
                         continue;
@@ -9277,7 +9284,7 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
             if (body.len == 2 and body[0].toRef() == result and p.tag(body[0]) == .load) {
                 const ptr = p.data(body[0]).un_node.operand;
                 if (s.typeCellAt(ptr)) |cell| return cell.load();
-                if (s.locals.get(ptr)) |local| if (local == .comptime_integer or local == .comptime_optional) return s.loadVariable(ptr);
+                if (s.locals.get(ptr)) |local| if (local.comptimeScalarCell()) return s.loadVariable(ptr);
                 if (s.variables.get(ptr)) |v| if (v.comptime_depth != null) return s.loadVariable(ptr);
             }
             if (result.toIndex()) |root| if (p.tag(root) == .array_cat) return s.comptimeConcat(body[0 .. body.len - 1], result);
@@ -14476,7 +14483,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 if (local == .tuple_pointer or local == .empty_tuple_ptr) return local;
                 if (local == .tuple_storage) return local.tuple_storage.snapshot(s);
                 if (local == .tuple or destructurable(local) or local == .packed_words or local == .packed_value or local == .pointer_attrs or local.vectorValue()) return local;
-                if (local == .comptime_integer or local == .comptime_optional) return s.loadVariable(ptr);
+                if (local.comptimeScalarCell()) return s.loadVariable(ptr);
                 if (local == .comptime_slice) return .{ .sequence = local.comptime_slice.value.* };
                 if (local == .slice_address) return local;
                 if (local == .union_value) return local;
@@ -14490,7 +14497,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             } else if (s.outer) |outer| {
                 if (outer.locals.get(ptr)) |local| {
                     if (local.hasLanes() or local.arrayValue()) return (try s.findLocal(ptr)).?;
-                    if (destructurable(local) or local == .comptime_integer or local == .comptime_optional) return s.loadVariable(ptr);
+                    if (destructurable(local) or local.comptimeScalarCell()) return s.loadVariable(ptr);
                 }
                 if (outer.variables.get(ptr)) |v| if (v.comptime_depth != null) return s.loadVariable(ptr);
             }
@@ -17549,6 +17556,18 @@ fn bindComptimeInteger(s: *Sema, ref: Inst.Ref, literal: Number) !void {
     const cell = try s.arena.create(Number);
     cell.* = literal;
     try s.locals.put(s.arena, ref, .{ .comptime_integer = .{ .value = cell, .runtime_depth = s.runtime_depth } });
+}
+
+fn bindComptimeNumber(s: *Sema, ty: Program.TypeValue, store: Inst.Bin) !bool {
+    if (ty.is(.comptime_int_type)) {
+        try s.bindComptimeInteger(store.lhs, try s.comptimeInteger(try s.infer(store.rhs, 0, null)));
+        return true;
+    }
+    if (!ty.is(.comptime_float_type)) return false;
+    const cell = try s.arena.create(f128);
+    cell.* = try s.constantFloat(try s.infer(store.rhs, 0, null), f128, false);
+    try s.locals.put(s.arena, store.lhs, .{ .comptime_float_cell = .{ .value = cell, .runtime_depth = s.runtime_depth } });
+    return true;
 }
 
 fn typeInitializer(s: *Sema, rhs: Inst.Ref) !?TypeCell.Value {
@@ -25286,6 +25305,7 @@ fn loadVariable(s: *Sema, ptr: Inst.Ref) !Local {
     const binding = s.locals.get(ptr) orelse if (s.outer) |outer| outer.locals.get(ptr) else null;
     if (binding) |local| {
         if (local == .comptime_integer) return numberLocal(local.comptime_integer.value.*);
+        if (local == .comptime_float_cell) return .{ .float_literal = local.comptime_float_cell.value.* };
         if (local == .comptime_optional) return .{ .optional_literal = local.comptime_optional.value.* };
         // A typed destructured const is read through its result pointer.
         // Copy the constant into this frame before using its IR reference.
@@ -27870,6 +27890,11 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
                 cell.value.* = try s.comptimeInteger(try s.infer(store.rhs, 0, null));
                 return;
             },
+            .comptime_float_cell => |cell| {
+                if (conditional != null or cell.runtime_depth != s.runtime_depth) return error.UnsupportedBody;
+                cell.value.* = try s.constantFloat(try s.infer(store.rhs, 0, null), f128, false);
+                return;
+            },
             else => {},
         };
         try s.assignMemory(store);
@@ -29477,7 +29502,7 @@ fn writesComptimeValue(s: *Sema, updates: Program.LoopUpdates) bool {
     for (updates.parts) |part| for (part) |i| {
         if (p.tag(i) != .store_node) continue;
         const local = s.locals.get(p.storeOperands(i).lhs) orelse continue;
-        if (local == .comptime_integer or local == .comptime_strings) return true;
+        if (local == .comptime_integer or local == .comptime_float_cell or local == .comptime_strings) return true;
     };
     return false;
 }
@@ -34826,6 +34851,7 @@ fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
                 };
                 if (s.locals.get(ptr)) |local| switch (local) {
                     .comptime_integer => return .{ .type_value = .{ .ref = .comptime_int_type } },
+                    .comptime_float_cell => return .{ .type_value = .{ .ref = .comptime_float_type } },
                     .extended_slot => |slot| return .{ .type_value = .{ .ref = slot.ty } },
                     .vector_storage, .indirect_vector_slot => if (p.tag(i) == .typeof or p.tag(i) == .extended)
                         return .{ .type_value = (try s.aggregateLoadType(local)).? },
