@@ -2414,27 +2414,29 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
         return s.finish(if (optional) .qword else Program.storageWidth(ty.tag));
     }
     if (call != .emitted) {
-        result.* = .{ .direct = switch (call) {
-            .null_value => .null_value,
-            .undefined_value => .undefined_value,
-            .literal => |x| .{ .literal = try x.clone(parent.arena) },
-            .float_literal => |x| .{ .float_literal = x },
-            .extended_float => |x| .{ .extended_float = x },
-            .optional_literal => |x| .{ .optional_literal = if (x) |n| try n.clone(parent.arena) else null },
-            .optional_int => |n| .{ .optional_int = n },
-            .type_value => |ty| .{ .type_value = ty },
-            .reflected_pointer => |ptr| .{ .reflected_pointer = ptr },
-            // Only the names escape the evaluator, not the temporary layout.
-            .field_names => |fields| blk: {
-                if (fields == .tuple) break :blk .{ .field_names = .{ .tuple = .{ .count = fields.len() } } };
-                const labels = try parent.arena.alloc([]const u8, fields.len());
-                for (labels, 0..) |*label, index| label.* = try parent.arena.dupe(u8, try s.fieldName(fields, index));
-                break :blk .{ .field_names = .{ .anonymous = .{ .labels = labels } } };
+        result.* = .{
+            .direct = switch (call) {
+                .null_value => .null_value,
+                .undefined_value => .undefined_value,
+                .literal => |x| .{ .literal = try x.clone(parent.arena) },
+                .float_literal => |x| .{ .float_literal = x },
+                .extended_float => |x| .{ .extended_float = x },
+                .optional_literal => |x| .{ .optional_literal = if (x) |n| try n.clone(parent.arena) else null },
+                .optional_int => |n| .{ .optional_int = n },
+                .type_value => |ty| .{ .type_value = ty },
+                .reflected_pointer => |ptr| .{ .reflected_pointer = ptr },
+                // Only the names escape the evaluator, not the temporary layout.
+                .field_names => |fields| blk: {
+                    if (fields == .tuple) break :blk .{ .field_names = .{ .tuple = .{ .count = fields.len() } } };
+                    const labels = try parent.arena.alloc([]const u8, fields.len());
+                    for (labels, 0..) |*label, index| label.* = try parent.arena.dupe(u8, try s.fieldName(fields, index));
+                    break :blk .{ .field_names = .{ .anonymous = .{ .labels = labels } } };
+                },
+                .vector => |v| .{ .vector = try v.clone(parent.arena) },
+                .inline_vector => |v| .{ .vector = try Comptime.Vector.clone(.{ .numbers = v.vector_arg }, parent.arena) },
+                else => return error.UnsupportedSignature,
             },
-            .vector => |v| .{ .vector = try v.clone(parent.arena) },
-            .inline_vector => |v| .{ .vector = try Comptime.Vector.clone(.{ .numbers = v.vector_arg }, parent.arena) },
-            else => return error.UnsupportedSignature,
-        } };
+        };
         try s.endReturn(try s.coerce(.{ .literal = 0 }, byte));
         return s.finish(.byte);
     }
@@ -27242,6 +27244,10 @@ fn recordTable(s: *Sema, p: *const Program, child: *const Program.Record, litera
 // Runtime copies read whole words, including the unused part of a short variant.
 fn clearVariant(s: *Sema, ptr: ir.Ref, offset: u32, layout: Layout) !void {
     if (s.evaluation.depth != 0) return;
+    try s.zeroStorage(ptr, offset, layout);
+}
+
+fn zeroStorage(s: *Sema, ptr: ir.Ref, offset: u32, layout: Layout) !void {
     const stride: u32 = @min(layout.alignment, 8);
     if (layout.size / stride >= Comptime.max_values -| s.values.items.len) return error.NoSpaceLeft;
     const width = ir.Width.forBits(@intCast(stride * 8)).?;
@@ -27753,9 +27759,8 @@ fn factoryPointerDefault(s: *Sema, record: *const Program.Record, field: Program
     return binding;
 }
 
-// std.mem.zeroes(U) initializes the shared bytes of an extern union.
 // Check both the callee and the captured type before clearing storage.
-fn checkUnionZeroes(s: *Sema, record: *const Program.Record, field: Program.Record.Field) !void {
+fn checkZeroes(s: *Sema, record: *const Program.Record, field: Program.Record.Field) !void {
     if (s.files.by_path.get(record.file).? != s.file) return error.UnsupportedSignature;
     const p = &s.file.program;
     const body = field.default_body.?;
@@ -27767,6 +27772,19 @@ fn checkUnionZeroes(s: *Sema, record: *const Program.Record, field: Program.Reco
     const path = try names.read(&p.zir, extra.data.obj_ptr, null, &scratch);
     if (!p.stdNamespace(path.start) or path.fields.len != 1 or !std.mem.eql(u8, path.fields[0], "mem")) return error.UnsupportedSignature;
     const argument = p.zir.bodySlice(extra.end + 1, p.zir.extra[extra.end] - 1);
+    if (field.ty == .array) {
+        const a = field.ty.array;
+        const spec = try Program.generic.fixedArray(p.zir, argument[0 .. argument.len - 1], try p.result(argument), &.{}) orelse return error.UnsupportedSignature;
+        if (spec.mode != .value or try p.integer(spec.len) != a.len) return error.TypeMismatch;
+        if (a.elem == .scalar and a.elem.scalar == .integer) {
+            if (try Program.intType(spec.elem) != a.elem.scalar.integer) return error.TypeMismatch;
+        } else if (a.elem == .record) {
+            const child = try p.capturedRecord(record.inst, spec.elem, null) orelse return error.UnsupportedSignature;
+            if (!child.sameType(a.elem.record)) return error.TypeMismatch;
+            for (child.fields) |member| if (member.fixed or member.ty != .array or member.ty.array.sentinel != null or member.ty.array.elem != .scalar or member.ty.array.elem.scalar != .integer) return error.UnsupportedSignature;
+        } else return error.UnsupportedSignature;
+        return;
+    }
     if (argument.len != 2 or try p.result(argument) != argument[0].toRef()) return error.UnsupportedSignature;
     const params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
     const slot = Program.generic.captureSlot(p.zir, argument[0]) orelse return error.UnsupportedSignature;
@@ -27784,7 +27802,7 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             if (std.mem.eql(u8, field.name, explicit.name)) break true;
         } else false;
         if (field.ty == .tagged and field.ty.tagged.tag_offset == null and field.default_body != null) {
-            try s.checkUnionZeroes(record, field);
+            try s.checkZeroes(record, field);
             if (!overridden) {
                 try s.clearVariant(ptr, offset + field.offset, field.ty.tagged.layout);
                 initialized += 1;
@@ -27826,9 +27844,21 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             continue;
         }
         if (field.ty == .array or field.ty == .void_value) {
+            const body = field.default_body.?;
+            if (field.ty == .array and field.ty.array.sentinel == null and body.len > 1) {
+                const p = &s.files.by_path.get(record.file).?.program;
+                if (p.tag(body[body.len - 2]) == .field_call) {
+                    try s.checkZeroes(record, field);
+                    if (!overridden) {
+                        const a = field.ty.array;
+                        try s.zeroStorage(ptr, offset + field.offset, try a.elem.layout().array(a.len));
+                        initialized += 1;
+                    }
+                    continue;
+                }
+            }
             if (overridden) continue;
             initialized += 1;
-            const body = field.default_body.?;
             // Undefined, void and the empty initializer have no stores.
             if (body.len == 1 or field.ty == .void_value) continue;
             const a = field.ty.array;
@@ -28959,7 +28989,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             const row = try s.rowElement(seq, lhs, start, i.toRef());
             return if (op == .elem_ptr_load) s.arrayCopy(row) else .{ .sequence = row };
         }
-        if (seq.elem == .record and !seq.array and op == .elem_ptr_node)
+        if (seq.elem == .record and (!seq.array or seq.elem.record.kind != .tuple) and op == .elem_ptr_node)
             return (try s.recordElementAddress(seq, lhs, start)).value();
         if (seq.elem == .packed_record and op == .elem_ptr_node) return .{ .packed_ptr = try s.packedElement(seq, lhs, start) };
         return s.elementValue(seq, start, i.toRef());
@@ -34959,6 +34989,7 @@ const ForInputs = struct {
                     item.value = .{ .strings = .{ .ptr = table.ptr, .nullable = nullable } };
                 },
                 inline .tuple, .type_list, .record_list => |tuple| {
+                    if (s.evaluation.depth != 0) f.unroll = true;
                     if (!f.unroll or elem.by_ref) return error.UnsupportedBody;
                     item.len = try s.coerce(.{ .literal = tuple.values.len }, usize_type);
                     item.value = .{ .tuple = tuple.values };
@@ -35746,7 +35777,25 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             try s.joinAssignments(split, yes, try s.endArm(active), left, s.variables);
         } else try s.afterGuard(split);
     }
-    if (value) |v| try v.finish(s, seed, active, updates.fallback);
+    if (value) |v| {
+        // A comptime loop may return on exhaustion. Query the closed loop
+        // before demanding a value. Parameters occupy the first IR slots
+        // and need the caller's frame, so leave those loops to normal replay.
+        if (!outer_loop and s.evaluation.depth != 0 and v.ty != null and s.values.items[0].kind != .parameter) if (updates.fallback) |fallback| {
+            if (try s.returningIf(fallback)) |cond| {
+                try v.finish(s, seed, active, null);
+                const exhausted = try s.evaluation.dimension(s, try s.coerce(.typed(byte, active), usize_type));
+                if (exhausted == 0) return false;
+                s.in_loop = false;
+                s.loop_continue = enclosing;
+                const local = try s.conditionalArms(fallback.toIndex().?, result, cond, v.depth + 1, v.arg_type, null) orelse return true;
+                v.ref = try v.join(s, local);
+                _ = try v.resolveLiterals(s);
+                return false;
+            }
+        };
+        try v.finish(s, seed, active, updates.fallback);
+    }
     return false;
 }
 
@@ -46083,7 +46132,14 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     // borrow a temporary array here because the descriptor never escapes.
     const discard_slice = call_context.discard and kind == .emitted and sig.result == .slice and sig.result.slice.passing.isSlice();
     const can_discard = discard_slice and decl.decl.linkage == .normal and action != .keep_frame and !std.mem.eql(u8, decl.symbol, s.caller.symbol);
-    if ((inline_only or can_discard) and expansion == null) {
+    // A prefix query in the callee needs the caller's initialized array
+    // bytes, not a parameter pointing into a different interpreter frame.
+    const local_arrays = s.evaluation.depth != 0 and action != .keep_frame and decl.decl.linkage == .normal and !std.mem.eql(u8, decl.symbol, s.caller.symbol) and for (instance) |arg| {
+        if (arg == .record_type and arg.record_type.record.hasInlineArray()) break true;
+        if (arg == .inferred_record and arg.inferred_record.passing == .value and arg.inferred_record.ty.record.hasInlineArray()) break true;
+    } else false;
+    if (local_arrays and expansion != null) inline_only = true;
+    if ((inline_only or can_discard or local_arrays) and expansion == null) {
         const func = (try callee.result(decl.decl.value_body.?)).toIndex().?;
         if (Program.generic.isNoInline(callee.zir, func)) {
             if (inline_only) return error.UnsupportedSignature;

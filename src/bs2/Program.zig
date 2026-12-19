@@ -1209,7 +1209,10 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
                     p.tag(body[2]) == .splat and init == body[2].toRef() and p.storeOperands(body[2]).rhs == body[1].toRef() and
                     p.zir.extraData(Inst.As, p.data(body[1]).pl_node.payload_index).data.operand == .void_value;
                 const empty = (rows orelse len) == 0 and body.len == 2 and init == body[0].toRef() and p.tag(body[0]) == .struct_init_empty_result;
-                if (!empty and !void_splat and (body.len != 1 or init != .undef)) return null;
+                if (!empty and !void_splat and (body.len != 1 or init != .undef)) {
+                    if (rows != null or p.tag(init.toIndex() orelse return null) != .field_call) return null;
+                    observe_source = true;
+                }
             };
             if (rows == null) if (try p.capturedRecord(value, leaf.elem, parent)) |child|
                 break :blk .{ .array = .{ .elem = .{ .record = child }, .len = len } };
@@ -5984,7 +5987,12 @@ pub const Signature = struct {
     }
 
     pub fn boundArray(sig: *const Signature, param: generic.Parameter) ?ArrayInfo {
-        if (param.ty != .parameter or param.is_comptime or param.optional) return null;
+        if (param.is_comptime or param.optional) return null;
+        if (param.ty == .type_of) {
+            const source = sig.instance[param.ty.type_of];
+            return if (source == .inferred_array) source.inferred_array else null;
+        }
+        if (param.ty != .parameter) return null;
         const arg = sig.instance[param.ty.parameter];
         if (arg != .type_arg or arg.type_arg != .array) return null;
         const array = arg.type_arg.array;

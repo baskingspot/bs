@@ -92,6 +92,65 @@ test "a returned comptime enum slice keeps its signed tags after the helper exit
     try testing.expectError(error.InvalidEnumTag, s.begin(head ++ "10" ++ tail, "start"));
 }
 
+test "tuple iterations write independent rows of a zero-initialized record array" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const std = @import("std");
+        \\export fn start() u8 {
+        \\    const Row = struct { cells: [4]u8 = std.mem.zeroes([4]u8) };
+        \\    const Grid = struct { rows: [3]Row = std.mem.zeroes([3]Row) };
+        \\    return comptime blk: {
+        \\        var grid = Grid{};
+        \\        for (.{ 2, 1 }) |i| grid.rows[i].cells[i + 1] = i;
+        \\        break :blk grid.rows[1].cells[2] * 10 + grid.rows[2].cells[3] + grid.rows[2].cells[2] * 30 + grid.rows[0].cells[3];
+        \\    };
+        \\}
+    , "start", 12);
+}
+
+test "comptime loop exhaustion returns while a labeled break supplies its index" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\inline fn find(a: anytype, b: @TypeOf(a)) usize {
+        \\    const pos: usize = pos: {
+        \\        var i: usize = 0;
+        \\        while (i < a.x.len) : (i += 1) {
+        \\            if (a.x[i] != b.x[i]) break :pos i;
+        \\        }
+        \\        break :pos if (a.x.len == b.x.len) return 17 else i;
+        \\    };
+        \\    return pos;
+        \\}
+        \\const R = struct { x: [3]u8 };
+        \\export fn start() usize {
+        \\    return comptime find(R{ .x = .{ 3, 4, 5 } }, R{ .x = .{ 3,
+    ;
+    try tests.checkSource(&s, body ++ "4,5 } }); }", "start", 17);
+    try tests.checkSource(&s, body ++ "6,5 } }); }", "start", 1);
+}
+
+test "comptime loop exhaustion in a callee reads the caller's slices" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\fn find(a: []const u8, b: []const u8) usize {
+        \\    const pos: usize = pos: {
+        \\        var i: usize = 0;
+        \\        while (i < a.len) : (i += 1) {
+        \\            if (a[i] != b[i]) break :pos i;
+        \\        }
+        \\        break :pos if (a.len == b.len) return 17 else i;
+        \\    };
+        \\    return pos;
+        \\}
+        \\export fn start() usize { return comptime find("ab",
+    ;
+    try tests.checkSource(&s, body ++ "\"ab\"); }", "start", 17);
+    try tests.checkSource(&s, body ++ "\"ac\"); }", "start", 1);
+}
+
 test "comptime array rows survive subsequent calls and preserve name order" {
     var s = Session.init(gpa);
     defer s.deinit();
