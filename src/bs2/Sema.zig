@@ -27998,6 +27998,9 @@ const PointerLayout = struct {
                 // unsupported defaults opaque until an initializer needs them.
                 switch (ty) {
                     .tag, .optional_tag, .tagged, .scalar, .optional, .packed_record => {},
+                    .record => if (body.len != 2 or p.tag(body[0]) != .struct_init_empty_result or try p.result(body) != body[0].toRef()) {
+                        ty = .layout_only;
+                    },
                     .optional_error, .optional_storage => if (body.len != 1 or try p.result(body) != .null_value) {
                         ty = .layout_only;
                     },

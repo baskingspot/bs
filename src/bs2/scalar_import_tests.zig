@@ -597,6 +597,27 @@ test "fallible file record keeps a guarded field and validates each captured sli
     try testing.expectEqual(5, s.committed.?.reused);
 }
 
+test "an imported record default initializes omitted children without replacing overrides" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Options = @import("options.zig");
+        \\fn read(opts: Options) u32 { return opts.child.value + opts.extra; }
+        \\export fn start() u32 {
+        \\    const a = read(.{});
+        \\    const b = read(.{ .child = .{ .value = 17 } });
+        \\    return a * 100 + b;
+        \\}
+        },
+        .{ .path = "options.zig", .bytes = "child: @import(\"child.zig\") = .{}, extra: u32 = 3," },
+        .{ .path = "child.zig", .bytes = "value: u32 = 9," },
+    };
+    try tests.checkFiles(&s, &files, "start", 1220);
+    files[2].bytes = "value: u32 = 23,";
+    try tests.checkFiles(&s, &files, "start", 2620);
+}
+
 test "by-value file parameters replay imported handle layouts" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
