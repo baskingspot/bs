@@ -22333,25 +22333,28 @@ const PointerCast = struct {
             }
             return .{ .pointer = .{ .ptr = view.ptr, .ty = child.integer, .writable = writable, .field_alignment = alignment, .local_storage = view.local_storage, .is_volatile = is_volatile } };
         }
-        if (target == .array_pointer and (alignment != null or target.array_pointer.ty.len != 1)) return error.UnsupportedExpression;
+        if (target == .array_pointer and target.array_pointer.ty.len != 1) return error.UnsupportedExpression;
         var ptr: Pointer = switch (source) {
             .pointer => |v| v,
             .enum_slot => |slot| try .enumStorage(slot),
             .packed_ptr => |v| blk: {
-                if (v.slot.ty != .record or v.slot.ty.record.carrier != v.carrier or v.carrier.bits() > 64 or v.carrier.bits() != @backingInt(Program.storageWidth(v.carrier))) return error.UnsupportedExpression;
+                if (v.slot.ty != .record or v.slot.in_host or v.slot.ty.record.carrier != v.carrier or v.carrier.bits() > 64) return error.UnsupportedExpression;
+                if (child.integer.bits() > v.carrier.bits() or child.integer.bits() == 0) return error.TypeMismatch;
                 try v.checkInitialized();
-                break :blk .{ .ptr = v.ptr, .ty = v.carrier, .writable = v.writable, .local_storage = true, .field_alignment = v.alignment };
+                break :blk .{ .ptr = v.ptr, .ty = v.carrier, .writable = v.writable, .local_storage = !v.borrowed, .field_alignment = v.alignment };
             },
             else => return error.UnsupportedExpression,
         };
-        if (child.integer.bits() != ptr.ty.bits() and !(target == .single_pointer and child.integer == byte)) {
-            if (target != .single_pointer or source != .pointer or child.layout().size <= ptr.element().layout().size or
-                ptr.ty.bits() != ptr.element().layout().size * 8) return error.TypeMismatch;
-            const addr = try s.baseAddress(ptr.ptr) orelse return error.TypeMismatch;
-            const storage = s.values.items[addr.base].kind;
-            if (storage != .alloc or child.layout().size > storage.alloc.size -| addr.offset) return error.TypeMismatch;
+        if (source != .packed_ptr) {
+            if (child.integer.bits() != ptr.ty.bits() and !(target == .single_pointer and child.integer == byte)) {
+                if (target != .single_pointer or source != .pointer or child.layout().size <= ptr.element().layout().size or
+                    ptr.ty.bits() != ptr.element().layout().size * 8) return error.TypeMismatch;
+                const addr = try s.baseAddress(ptr.ptr) orelse return error.TypeMismatch;
+                const storage = s.values.items[addr.base].kind;
+                if (storage != .alloc or child.layout().size > storage.alloc.size -| addr.offset) return error.TypeMismatch;
+            }
+            if (child.integer.bits() != child.layout().size * 8) return error.UnsupportedExpression;
         }
-        if (child.integer.bits() != child.layout().size * 8) return error.UnsupportedExpression;
         if (writable and !ptr.writable and !cast.flags.const_cast) return error.TypeMismatch;
         if (ptr.is_volatile and !is_volatile and !cast.flags.volatile_cast) return error.TypeMismatch;
         const required = alignmentBytes(.{ .scalar = child }, alignment);
@@ -22361,7 +22364,7 @@ const PointerCast = struct {
         }
         ptr.field_alignment = alignment;
         ptr.is_volatile = is_volatile;
-        const allow_zero = target == .single_pointer and target.single_pointer.allow_zero;
+        const allow_zero = if (target == .single_pointer) target.single_pointer.allow_zero else target.array_pointer.allow_zero;
         if (ptr.allow_zero and !allow_zero) try s.rejectAddress(.eq, ptr.ptr);
         ptr.allow_zero = allow_zero;
         ptr.ty = child.integer;

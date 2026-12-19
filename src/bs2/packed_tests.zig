@@ -57,6 +57,30 @@ test "qualified enum constants preserve packed field identity and neighboring bi
     try testing.expectError(error.TypeMismatch, s.begin(head ++ " A" ++ tail, "probe"));
 }
 
+test "a packed carrier view uses its bit width and preserves the original fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\export fn start() u8 {
+        \\    const Bits = packed struct { lo: u2, hi: u3 };
+        \\    const bits = Bits{ .lo = 1, .hi = 6 };
+        \\    const view:
+    ;
+    const tail = " = @ptrCast(&bits); return @as(u8, view.*[0]) + bits.hi; }";
+    try tests.checkSource(&s, head ++ "*const [1]u5" ++ tail, "start", 31);
+    try tests.checkSource(&s, head ++ "*const [1]u4" ++ tail, "start", 15);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "*[1]u5" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "*align(2) const [1]u5" ++ tail, "start"));
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var bits = packed struct { lo: u2, hi: u3 }{ .lo = 1, .hi = 6 };
+        \\    const view: *[1]u5 = @ptrCast(&bits);
+        \\    view.*[0] = 17;
+        \\    return bits.hi;
+        \\}
+    , "start", 4);
+}
+
 test "packed Self returns a nested union between nonzero neighbors" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
