@@ -5883,7 +5883,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     }
     var input = try s.functionBody(info.body, result);
     if (known == null and !info.signature.variadic and !info.signature.c_abi) {
-        s.retention.callback_shape = callbackShape(&info.signature, layout.count);
+        s.retention.callback_shape = s.callbackShape(&info.signature, layout.count);
         if (check_unused or loans.count() != 0) s.retention.loans = try call_borrow.Loans.analyze(s.symbols, input, s.bindings.items, loans, check_unused);
         if (handles.isSet(1)) s.retention.receiver_dispatch = call_borrow.receiverDispatch(input, layout.count);
         for (s.bindings.items) |*binding| {
@@ -57212,11 +57212,33 @@ fn callbackBacking(s: *const Sema, sig: *const Program.Signature, args: *const C
     return local;
 }
 
-// acceptsCallback permits error widening and representation-identical
-// scalars but preserves parameter count and the resolved result tag.
-fn callbackShape(sig: *const Program.Signature, words: u8) ?call_borrow.Callbacks.Shape {
+// acceptsCallback can widen errors and relax constness, but it keeps
+// slices in place. A record receiver's defining file survives aliases
+// and edits, unlike a ZIR address. Same-file types, specializations and
+// hash collisions simply share candidates. Unknown identities overlap all.
+fn callbackShape(s: *const Sema, sig: *const Program.Signature, words: u8) ?call_borrow.Callbacks.Shape {
     if (sig.c_abi or sig.variadic or sig.naked) return null;
-    return .{ .words = words, .params = sig.count, .result = @backingInt(sig.result) };
+    var shape: call_borrow.Callbacks.Shape = .{ .words = words, .params = sig.count, .result = @backingInt(sig.result), .receiver = 0, .first_slice = 0 };
+    for (0..sig.count) |i| {
+        if (!sig.runtime(i) or sig.callbacks.isSet(i) or sig.error_params.isSet(i)) continue;
+        if (sig.named_params.isSet(i)) return null;
+        const param = sig.parameter(i);
+        if (param.passing.isSlice()) {
+            shape.first_slice = @intCast(i + 1);
+            break;
+        }
+        if (i != 0 or !param.passing.isSingle()) continue;
+        const file = switch (param.elem) {
+            .record => |r| r.file,
+            .incomplete => |id| blk: {
+                const ns = s.incomplete_types.get(id orelse continue) orelse return null;
+                break :blk s.files.by_path.keys()[ns.file];
+            },
+            else => continue,
+        };
+        shape.receiver = @truncate(std.hash.Wyhash.hash(0, file));
+    }
+    return shape;
 }
 
 fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *CallOperands, depth: u32, ctx: CallContext) !CallResult {
@@ -57284,7 +57306,7 @@ fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *Call
     if (frame.extended_result) |result| output.result_ptr = try s.fieldPtr(result.ptr, 8);
     if (s.query_depth == 0) {
         try s.retention.calls_indirect.append(s.symbols, .{
-            .shape = callbackShape(sig, frame.layout.count),
+            .shape = s.callbackShape(sig, frame.layout.count),
             .guarded = output.borrow.check != null,
         });
         if (s.retention.check_indirect == null) s.retention.check_indirect = output.borrow.check;

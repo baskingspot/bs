@@ -9012,6 +9012,42 @@ test "a callback loan reaches only compatible targets on each revision" {
     try tests.checkSource(&s, safe, "start", 42);
 }
 
+test "callback loans distinguish defining files and follow receiver aliases across edits" {
+    const root =
+        \\const View = @import("a.zig").View;
+        \\const Other = @import("alias.zig").View;
+        \\const Table = struct {
+        \\    read: *const fn (*View, []const u8, u8) u8,
+        \\    save: *const fn (*Other, []const u8, u8) u8,
+        \\    swap: *const fn (*View, u8, []const u8) u8,
+        \\};
+        \\fn read(v: *const View, bytes: []const u8, i: u8) u8 { return v.saved[0] + bytes[i]; }
+        \\fn save(v: *Other, bytes: []const u8, i: u8) u8 { v.saved = bytes; return bytes[i]; }
+        \\fn swap(v: *View, i: u8, bytes: []const u8) u8 { v.saved = bytes; return bytes[i]; }
+        \\fn lend(v: *View, table: *const Table, comptime i: u8) u8 { return table.read(v, &.{ v.saved[0], 7 }, i); }
+        \\export fn start() u8 {
+        \\    const table: *const Table = &.{ .read = read, .save = save, .swap = swap };
+        \\    var v = View{ .saved = "#" };
+        \\    return lend(&v, table, 1);
+        \\}
+    ;
+    const decl = "pub const View = struct { saved: []const u8 };";
+    const distinct = "pub const View = @import(\"b.zig\").View;";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "a.zig", .bytes = decl },
+        .{ .path = "b.zig", .bytes = decl },
+        .{ .path = "alias.zig", .bytes = distinct },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[3].bytes = "pub const View = @import(\"a.zig\").View;";
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    files[3].bytes = distinct;
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "retention follows the installed callback rather than an overridden default" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
