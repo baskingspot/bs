@@ -3112,22 +3112,26 @@ fn frozenReceiver(s: *Sema, root: Files.Decl, value: Inst.Index, ty: ?*const Pro
     return init_value.result.record;
 }
 
+fn constructedRecord(s: *Sema, root: Files.Decl, initializer: Inst.Index) !Local {
+    const file = root.file;
+    const p = &file.program;
+    errdefer s.expressionFailure(file, root.decl.src_node, initializer.toRef());
+    const expected = if (root.decl.type_body) |body| blk: {
+        if (body.len != 2 or try p.result(body) != body[0].toRef() or p.tag(body[0]) != .decl_val) return error.UnsupportedSignature;
+        const ty = try p.recordType(body[0]) orelse return error.TypeMismatch;
+        if (ty.hasBorrow(.any)) return error.UnsupportedSignature;
+        break :blk ty;
+    } else null;
+    const frozen = try s.frozenReceiver(root, initializer, expected);
+    return .{ .record = .{ .ptr = try s.materializeRecord(frozen), .ty = frozen.ty } };
+}
+
 // Walk the declared fields without requiring a runtime layout for the
 // enclosing constants. Only the receiver or final field's owner needs storage.
 fn constantRecord(s: *Sema, root: Files.Decl, initializer: Inst.Index, path: []const []const u8, reached: *std.ArrayList(Files.Namespace), origin: *Files.Origin) !Local {
     const file = root.file;
     const p = &file.program;
-    if (p.tag(initializer) != .struct_init) {
-        errdefer s.expressionFailure(file, root.decl.src_node, initializer.toRef());
-        const expected = if (root.decl.type_body) |body| blk: {
-            if (body.len != 2 or try p.result(body) != body[0].toRef() or p.tag(body[0]) != .decl_val) return error.UnsupportedSignature;
-            const ty = try p.recordType(body[0]) orelse return error.TypeMismatch;
-            if (ty.hasBorrow(.any)) return error.UnsupportedSignature;
-            break :blk ty;
-        } else null;
-        const frozen = try s.frozenReceiver(root, initializer, expected);
-        return .{ .record = .{ .ptr = try s.materializeRecord(frozen), .ty = frozen.ty } };
-    }
+    if (p.tag(initializer) != .struct_init) return s.constructedRecord(root, initializer);
     var value = initializer;
     const first = try s.readStruct(p, initializer);
     var name = try p.declName(first.ty);
@@ -3183,7 +3187,7 @@ pub fn wrapRecord(s: *Sema, parent: ?*Sema, value: Inst.Index, expected: ?*const
             const t = literal.ty.toIndex() orelse return error.TypeMismatch;
             // Anonymous initializers take their type from the field or declaration.
             if (parent == null) switch (p.tag(t)) {
-                .struct_init_field_type, .declaration => {},
+                .struct_init_field_type, .array_init_elem_type, .declaration => {},
                 else => if (try p.recordType(t) != ty) return error.TypeMismatch,
             };
             break :blk (try s.recordInit(.{ .record = ty }, literal.fields, null, 0)).record;
@@ -3812,6 +3816,15 @@ fn elementPointerGlobal(query: LayoutQuery, decl: Program.Decl) anyerror!?Progra
     };
 }
 
+fn needsEvaluation(p: *const Program, array: Program.Array) bool {
+    if (array.elem == .scalar) return array.elem.scalar == .float;
+    if (array.elem != .record or array.elem.record.layout.size == 0) return false;
+    for (array.storage.operands) |operand| {
+        if (operand.toIndex()) |i| if (error_flow.isCall(p.tag(i))) return true;
+    }
+    return false;
+}
+
 fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound: Files.Decl, reached: std.ArrayList(Files.Namespace), owner: ?Inst.Index) !?Binding {
     // Replay rebinds the data, so its length reads belong to this binding,
     // not to separate observations in the caller's instruction stream.
@@ -3855,14 +3868,25 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
     }
     const data = if (initializer) |literal| blk: {
         var array = try query.array(literal.init, if (decl.type_body) |body| try p.result(body) else null);
-        if (array.elem != .scalar or array.elem.scalar != .float or array.len() == 0) break :blk array;
-        // Round each lane in the declaring scope, once per caller and revision.
+        if (array.len() == 0 or !needsEvaluation(p, array)) break :blk array;
+        // A literal edited into a call needs fresh analysis in source order.
+        if (array.elem == .record and s.replaying) return error.UnsupportedExpression;
+        // Evaluate in the declaring scope, once per caller and revision.
         const key = .{ bound.file, (try p.result(decl.value_body.?)).toIndex().? };
         if (s.arrays.get(key)) |cached| break :blk cached;
         const stride = array.elem.layout().size;
         const bytes = try s.symbols.alloc(u8, (try array.layout()).size);
         for (array.storage.operands, 0..) |operand, index| {
             const lane = bytes[index * stride ..][0..stride];
+            if (array.elem == .record) {
+                const frozen = try s.frozenReceiver(bound, operand.toIndex() orelse return error.UnsupportedExpression, array.elem.record);
+                @memset(lane, 0);
+                for (frozen.words.items) |word| {
+                    if (word.global != null or word.bytes != null) return error.UnsupportedSignature;
+                    constant_data.writeBits(lane[word.offset..][0 .. @backingInt(word.width) / 8], word.bits);
+                }
+                continue;
+            }
             if (operand == .undef) {
                 @memset(lane, 0xaa);
                 continue;
@@ -7293,6 +7317,7 @@ pub fn globalScalarBits(s: *Sema, decl: Files.Decl, record: ?*const Program.Reco
     return switch (try s.coerceScalar(value, ty)) {
         .integer => |n| @intCast(n.number & ty.storage().mask()),
         .boolean => |b| @intFromBool(b),
+        .float => |f| f.bits,
         else => unreachable,
     };
 }
@@ -7456,8 +7481,7 @@ fn scalarExpr(s: *Sema, file: *const Files.File, ref: Inst.Ref, walk: *ScalarWal
             const bits = std.math.cast(u16, n.integer.number) orelse return error.OutOfRange;
             return .{ .type_value = try reifyInt(signedness, bits) };
         },
-        .float => return .literal(p.data(i).float),
-        .float128 => return .literal(p.zir.extraData(Inst.Float128, p.data(i).pl_node.payload_index).data.get()),
+        .float, .float128 => return .literal(try floatMagnitude(p, i)),
         .bitcast, .float_cast, .float_from_int, .int_from_float => |tag| {
             const cast = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
             const target = try p.castTargetType(cast.lhs);
@@ -9907,6 +9931,26 @@ fn castFloat(s: *Sema, value: Local, width: ir.Width, explicit: bool) !ir.Ref {
         return s.add(.{ .width = width, .kind = .{ .float_cast = value.float } });
     }
     return s.add(.{ .width = width, .kind = .{ .constant = try literalBits(value, width, explicit) } });
+}
+
+fn floatMagnitude(p: *const Program, i: Inst.Index) !f128 {
+    return switch (p.tag(i)) {
+        .float => p.data(i).float,
+        .float128 => p.zir.extraData(Inst.Float128, p.data(i).pl_node.payload_index).data.get(),
+        else => error.UnsupportedExpression,
+    };
+}
+
+pub fn floatDataBits(p: *const Program, operand: Inst.Ref, width: ir.Width) !u64 {
+    if (operand.toIndex()) |i| {
+        const negative = p.tag(i) == .negate;
+        const magnitude = if (negative) p.data(i).un_node.operand.toIndex() orelse return error.UnsupportedExpression else i;
+        if (p.tag(magnitude) != .int) {
+            const value = try floatMagnitude(p, magnitude);
+            return literalBits(.{ .float_literal = if (negative) -value else value }, width, false);
+        }
+    }
+    return literalBits(.{ .integer = .{ .literal = try p.integer(operand) } }, width, false);
 }
 
 fn literalBits(value: Local, width: ir.Width, explicit: bool) !u64 {
@@ -13940,8 +13984,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             return .{ .type_value = try reifyInt(signedness, bits) };
         },
         .array_type, .array_type_sentinel, .vector_type => return .{ .type_value = try types.sequenceType(i, depth) },
-        .float => return .{ .float_literal = p.data(i).float },
-        .float128 => return .{ .float_literal = p.zir.extraData(Inst.Float128, p.data(i).pl_node.payload_index).data.get() },
+        .float, .float128 => return .{ .float_literal = try floatMagnitude(p, i) },
         .bitcast, .float_cast, .float_from_int => |tag| blk: {
             const cast = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
             const target = try s.boundType(cast.lhs);
@@ -17390,7 +17433,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
                     break :blk try info.pointerAttrs();
                 }
             }
-            const obj = if (s.variables.contains(field.lhs)) try s.loadVariable(field.lhs) else try s.localAt(field.lhs, depth + 1) orelse break :blk try s.importedData(base, .value);
+            const obj = if (s.variables.contains(field.lhs)) try s.loadVariable(field.lhs) else try s.localAt(field.lhs, depth + 1) orelse try s.constructorReceiver(field.lhs) orelse break :blk try s.importedData(base, .value);
             if (obj == .function_attrs and std.mem.eql(u8, name, "callconv")) return .{ .convention = obj.function_attrs.convention };
             if (p.tag(inst) == .field_ptr) if (PackedPointer.constant(obj)) |ptr| return .{ .packed_ptr = try ptr.member(name) };
             if (obj == .anonymous) return obj.anonymous.values[try obj.anonymous.ty.index(name)];
@@ -27009,6 +27052,22 @@ fn bindFieldElement(s: *Sema, ref: Inst.Ref) !?Inst.Ref {
     } else try s.writableRecord(root) orelse return null;
     try s.locals.put(s.arena, root, .{ .record = record });
     return root;
+}
+
+fn constructorReceiver(s: *Sema, ref: Inst.Ref) !?Local {
+    const p = &s.file.program;
+    if (p.tag(ref.toIndex() orelse return null) != .decl_ref) return null;
+    const found = try s.caller.lookup(try p.declName(ref));
+    if (found != .file) return null;
+    const root = s.file.declaration(found.file);
+    if (root.decl.kind != .@"const" or root.decl.linkage != .normal) return null;
+    const body = root.decl.value_body orelse return null;
+    const value = (try p.result(body)).toIndex() orelse return null;
+    if (p.tag(value) != .call and p.tag(value) != .field_call) return null;
+    try p.checkDecl(root.decl);
+    _ = try p.scalarResult(body, value.toRef());
+    const record = try s.constructedRecord(root, value);
+    return record;
 }
 
 fn staticReceiver(s: *Sema, ref: Inst.Ref) !?Local {

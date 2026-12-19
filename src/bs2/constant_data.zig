@@ -681,7 +681,7 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
         // Only materialized records need field encoders. An undefined child
         // consumes its whole layout without visiting any of its fields.
         switch (field.ty) {
-            .scalar => |ty| if (ty != .integer and ty != .boolean) return error.UnsupportedSignature,
+            .scalar => |ty| if (ty != .integer and ty != .boolean and ty != .float) return error.UnsupportedSignature,
             .many => |ptr| if (!ptr.passing.isC()) return error.UnsupportedSignature,
             .wide => {},
             .array, .record, .record_pointer, .context, .optional_context, .slice, .sentinel_slice => if (global == null) return error.UnsupportedSignature,
@@ -813,6 +813,7 @@ pub fn write(p: *const Program, dest: []u8, ty: Program.Scalar, operand: Ref) !v
         };
         return;
     }
+    if (ty == .float) return writeBits(dest[0..ty.layout().size], try Sema.floatDataBits(p, operand, ty.float));
     if (ty != .integer) return error.UnsupportedSignature;
     const n = try p.integer(operand);
     if (!ty.integer.fits(n)) return error.OutOfRange;

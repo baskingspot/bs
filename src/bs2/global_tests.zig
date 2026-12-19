@@ -47,6 +47,44 @@ test "comptime sees the extent of an undefined sibling array" {
     }
 }
 
+test "constant record arrays track constructor edits and nominal element types" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const P = struct { x: i32, y: i32 };
+        \\const Q = struct { x: i32, y: i32 };
+        \\const points = [_]P{ make(1, 2), .{ .y = 5, .x = 6 }, make(3, 4) };
+        \\export fn start() u8 { return @intCast(points[0].y * 100 + points[1].y * 10 + points[2].x); }
+        \\fn make(x: i32, y: i32)
+    ;
+    try tests.checkSource(&s, prefix ++ " P { return P{ .x = x, .y = y }; }", "start", 253);
+    try tests.checkSource(&s, prefix ++ " P { return P{ .x = y, .y = x }; }", "start", 154);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ " Q { return Q{ .x = x, .y = y }; }", "start"));
+}
+
+test "constant record arrays round negative float fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix = "const V = struct { x: f32 }; const W = struct { x: f32 }; const vs = [_]V{ ";
+    const body = " }; export fn start() u8 { return @intFromBool(vs[0].x == @as(f32, -0.6)); }";
+    inline for (.{ "-0.6", "0.6" }, .{ 1, 0 }) |x, expected| {
+        try tests.checkSource(&s, prefix ++ "V{ .x = " ++ x ++ " }" ++ body, "start", expected);
+    }
+    try testing.expectEqual(1, s.committed.?.reused);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "W{ .x = 0.6 }" ++ body, "start"));
+}
+
+test "constant record constructors preserve inline float arrays" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const V = struct { data: [3]f32 };
+        \\fn vec(x: f32) V { return V{ .data = [_]f32{ 0.0, 1.0, x } }; }
+        \\const v = vec(2.0);
+        \\export fn start() u8 { return @intFromBool(v.data[2] == 2.0); }
+    , "start", 1);
+}
+
 test "declared storage identity keeps a record initializer separate from its mutable copy" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
