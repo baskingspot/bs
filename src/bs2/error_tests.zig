@@ -2142,6 +2142,29 @@ test "error record locals propagate reassigned errors without reading the payloa
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "null" ++ suffix, "start"));
 }
 
+test "a file error union alias preserves enum identity and propagated errors across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const E = enum(u8) { a = 5, b = 31 };
+        \\const Other = enum(u8) { a = 5, b = 31 };
+        \\fn pick(fail: bool) R {
+        \\    if (fail) return error.Lost;
+        \\    return E.b;
+        \\}
+        \\fn forward(fail: bool) error{Oops, Lost}!E { return try pick(fail); }
+        \\export fn start() u8 {
+        \\    const x = forward(false) catch return 1;
+        \\    _ = forward(true) catch |err| return if (err == error.Lost) @backingInt(x) else 2;
+        \\    return 3;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "const R = error{Oops, Lost}!E;", "start", 31);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "const R = error{Oops, Lost}!Other;", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "const R = error{Oops}!E;", "start"));
+    try tests.checkSource(&s, source ++ "const R = error{Lost, Oops}!E;", "start", 31);
+}
+
 test "an enum literal selects the error union payload even when the error has the same name" {
     var s = Session.init(gpa);
     defer s.deinit();

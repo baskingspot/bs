@@ -8619,15 +8619,28 @@ fn arrayPointerSignature(p: *const Program, body: []const Inst.Index, ref: Inst.
 
 fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver: anytype, context: ?Context, c_abi: bool) !Result {
     var info = original;
-    if (context) |c| if (decl.linkage == .normal and !info.inferred_error_set and !info.ret_ty_is_generic and info.ret_ty_body.len == 2 and
+    if (decl.linkage == .normal and !info.inferred_error_set and !info.ret_ty_is_generic and info.ret_ty_body.len == 2 and
         try p.result(info.ret_ty_body) == info.ret_ty_body[0].toRef())
     {
-        if (generic.captureSlot(p.zir, info.ret_ty_body[0])) |slot| {
+        const i = info.ret_ty_body[0];
+        if (context) |c| if (generic.captureSlot(p.zir, i)) |slot| {
             const arg = try c.factory.capture(p, slot);
             if (arg == .type_arg and arg.type_arg == .small) return .{ .scalar = try arg.type_arg.scalar() };
             if (!c_abi) if (try Factory.resultRecord(arg, resolver)) |r| return .{ .record = r };
+        };
+        // Decode a file alias like an inline error union so the payload
+        // keeps its nominal declaration alongside the error set.
+        if (@TypeOf(resolver) != @TypeOf(null) and resolver.enclosing == null and p.tag(i) == .decl_val) {
+            if (p.decls.get(try p.declName(i.toRef()))) |alias| if (alias.value_body) |init| {
+                if (alias.kind == .@"const" and alias.linkage == .normal and alias.type_body == null and
+                    init.len >= 2 and p.tag(init[init.len - 2]) == .error_union_type)
+                {
+                    try p.checkDecl(alias);
+                    info.ret_ty_body = init;
+                }
+            };
         }
-    };
+    }
     if (context) |c| if (!info.inferred_error_set and !c_abi) {
         if (try c.factory.capturedOptionalRecord(p, info.ret_ty_body)) |record| return .{ .optional_record = record };
     };
