@@ -9,6 +9,11 @@ const testing = std.testing;
 const ir = @import("ir");
 
 pub const PrivateCopy = @import("PrivateCopy.zig");
+pub const Storage = @import("Storage.zig");
+
+test {
+    _ = Storage;
+}
 
 pub const Descriptor = enum { constant, input, unknown };
 
@@ -787,7 +792,7 @@ pub const Handles = struct {
 
     // Only transfer the context to a method loaded from this same handle.
     // Resolution still has to prove both the table and the selected body.
-    fn dispatch(f: ir.Function, ref: ir.Ref) ?struct { slot: u8, offset: u32 } {
+    pub fn dispatch(f: ir.Function, ref: ir.Ref) ?struct { slot: u8, offset: u32 } {
         const c = f.values[ref].kind.call;
         if (c.len == 0 or c.variadic or c.abi.extended_result != null) return null;
         const method = f.values[c.target orelse return null];

@@ -1073,6 +1073,20 @@ const Snapshot = struct {
         return false;
     }
 
+    fn managedStorage(s: *const Snapshot, first: TextReloc) bool {
+        var edge = first;
+        for (0..s.units.count()) |_| {
+            if (edge.kind != .call) return false;
+            const unit = s.units.getPtr(edge.target) orelse return false;
+            switch (unit.retention.storage) {
+                .unknown => return false,
+                .managed => return true,
+                .forward => |binding| edge = unit.relocations[binding],
+            }
+        }
+        return false;
+    }
+
     fn rejectOutput(session: *Session, callee: *const Unit) !void {
         const site = callee.retention.privateOutput().?;
         try session.saveDiagnostic(.at(callee.file, .{ .line = callee.line + site.line, .column = site.column }, .{ .expression_failure = error.UnsupportedBody }));
@@ -1209,6 +1223,7 @@ const Snapshot = struct {
             for (u.bindings(), u.relocations) |*dep, r| {
                 if (dep.expanded_borrow != null) expanded_calls = true;
                 if (dep.check_expanded != null) guarded = true;
+                if (dep.require_managed) |site| if (!s.managedStorage(r)) return s.rejectRetention(session, name, site);
                 if (dep.require_external) |proof| if (!s.externalResult(r, proof.args)) {
                     try session.saveDiagnostic(.at(u.file, .{ .line = u.line + proof.site.line, .column = proof.site.column }, .{ .expression_failure = error.UnsupportedBody }));
                     return error.UnsupportedBody;

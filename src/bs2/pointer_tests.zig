@@ -31,6 +31,63 @@ test "an empty list initializer leaves its many pointer undefined without borrow
     , "start", 42);
 }
 
+test "a local pointer table follows its allocation through a wrapper edit" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const A = @import("std").A;
+        \\const Pool = struct {
+        \\    bytes: []u8,
+        \\    fn take(ctx: *anyopaque, n: usize, alignment: u8, ra: usize) ?[*]u8 {
+        \\        _ = n; _ = alignment; _ = ra;
+        \\        const self: *Pool = @ptrCast(@alignCast(ctx));
+        \\        return self.bytes.ptr;
+        \\    }
+        \\    fn handle(self: *Pool) A {
+        \\        return .{ .ptr = self, .vtable = &.{ .alloc = take, .other = take } };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var space: [16]u8 align(8) = undefined;
+        \\    var pool = Pool{ .bytes = &space };
+        \\    const items = pool.handle().table(?[*:0]const u8) catch return 1;
+        \\    var buf = [_]u8{42, 0};
+        \\    items[1] = buf[0..1 :0].ptr;
+        \\    return items[1].?[0];
+        \\}
+    ;
+    const head =
+        \\const Self = @This();
+        \\ptr: *anyopaque,
+        \\vtable: *const VTable,
+        \\const VTable = struct {
+        \\    alloc: *const fn (*anyopaque, usize, u8, usize) ?[*]u8,
+        \\    other: *const fn (*anyopaque, usize, u8, usize) ?[*]u8,
+        \\};
+        \\pub fn table(a: Self, comptime T: type) error{Full}![]T { return a.make(T); }
+        \\fn make(a: Self, comptime T: type) error{Full}![]T {
+        \\    const p = a.vtable.
+    ;
+    const tail =
+        \\(a.ptr, 16, 3, 0) orelse return error.Full;
+        \\    @memset(p[0..16], undefined);
+        \\    const q: [*]align(8) T = @ptrCast(@alignCast(p));
+        \\    return q[0..2];
+        \\}
+    ;
+    const allocation = head ++ "alloc" ++ tail;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "std:std.zig", .bytes = "pub const A = @import(\"mem/Allocator.zig\");" },
+        .{ .path = "std:mem/Allocator.zig", .bytes = allocation },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[2].bytes = head ++ "other" ++ tail;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    files[2].bytes = allocation;
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "local handle and external slice backing have distinct lifetimes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

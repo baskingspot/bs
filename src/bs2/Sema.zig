@@ -1694,6 +1694,7 @@ const CallScope = union(enum) { lexical, local: usize, callback: Callback, produ
 // so replay can move it without retaining the old syntax tree.
 pub const Retention = struct {
     origin: call_borrow.Origin,
+    storage: call_borrow.Storage.Source,
     linux_body: linux_calls.Body,
     require_wait: ?linux_calls.Requirement,
     scratch_output: ?struct { slot: u8, site: Location } = null,
@@ -1724,6 +1725,7 @@ pub const Retention = struct {
 
     pub const empty: Retention = .{
         .origin = .unknown,
+        .storage = .unknown,
         .linux_body = .unknown,
         .require_wait = null,
         .unused_inputs = .empty,
@@ -1789,6 +1791,7 @@ pub const Dependency = struct {
     check_expanded: ?Location = null,
     receiver_factory: ?u32 = null,
     require_external: ?struct { site: Location, args: call_borrow.Words } = null,
+    require_managed: ?Location = null,
     require_reads: ?Reads = null,
     receiver_loan: ?*const call_borrow.Receiver.Loan = null,
     table_loan: ?TableLoan = null,
@@ -1832,6 +1835,7 @@ pub const Binding = struct {
     tuple_input: ?u8 = null,
     optional_output: ?ir.Ref = null,
     recovered_view: ?ir.Ref = null,
+    local_table: ?ir.Ref = null,
 };
 
 const String = union(enum) {
@@ -5661,6 +5665,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     var scalar_types: [ir.max_arguments]*const Program.Record = undefined;
     var byte_records: call_borrow.Inputs = .empty;
     var handles: call_borrow.Inputs = .empty;
+    var allocators: call_borrow.Inputs = .empty;
     var loans: call_borrow.Inputs = .empty;
     var context_receiver = false;
     var private_role: ?call_borrow.PrivateCopy.Role = null;
@@ -5748,6 +5753,9 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         if (ty.elem == .record and ty.passing == .value and !info.signature.optional_records.isSet(index)) {
             if (ty.elem.record.readOnlyBytes()) byte_records.set(slot);
             if (ty.elem.record.hasBorrow(.context) and !ty.elem.record.hasBorrow(.slice)) handles.set(slot);
+            // Only the standard Allocator interface promises a fresh extent.
+            // A user-defined handle with the same layout need not own its result.
+            if (ty.elem.record.inst == .main_struct_inst and std.mem.eql(u8, ty.elem.record.file, "std:mem/Allocator.zig")) allocators.set(slot);
             if (ty.elem.record.scalarFields()) {
                 scalar_records.set(slot);
                 scalar_types[slot] = ty.elem.record;
@@ -5952,6 +5960,9 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         } else if (result == .scalar and result.scalar == .integer and result.storage() == .qword) {
             s.retention.origin = call_borrow.resultOrigin(input, null, s.bindings.items);
         }
+        if (s.return_ptr) |output| if (result == .error_slice or result == .error_single) {
+            s.retention.storage = call_borrow.Storage.analyze(input, s.bindings.items, output, allocators);
+        };
     }
     if (known == null and result == .slice and result.slice.passing.isMany() and result.slice.elem.same(.byte)) {
         s.retention.returns_view = returnsReceiverView(input);
@@ -42237,7 +42248,16 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         if (addr == .address) {
             var slot = addr.address;
             try s.storePointer(&slot, store.rhs, 0);
-            if (!addr.address.local_storage and slot.local_storage) return error.UnsupportedBody;
+            if (!addr.address.local_storage and slot.local_storage) {
+                const offset = s.values.items[slot.slot].kind;
+                if (offset != .binary or offset.binary.op != .add or offset.binary.pointer_check != .offset) return error.UnsupportedBody;
+                for (s.bindings.items) |*b| {
+                    if (b.local_table != offset.binary.lhs) continue;
+                    b.dependency.require_managed = .{ .line = s.debugLine().?, .column = s.location.column };
+                    return;
+                }
+                return error.UnsupportedBody;
+            }
             return;
         }
         if (addr == .slice) {
@@ -53104,6 +53124,9 @@ fn sliceResult(s: *Sema, ref: Inst.Ref, call: Emitted) !Local {
     const len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = call.result_ptr.?, .offset = if (call.ty == .error_slice) 8 else 0 } } });
     var seq: Sequence = .sliceValue(slice, ref, ptr, len);
     seq.local_storage = call.borrows_local;
+    if (slice.elem == .address and call.ty == .error_slice and seq.local_storage and s.query_depth == 0 and s.evaluation.depth == 0) {
+        if (call.binding) |index| s.bindings.items[index].local_table = ptr;
+    }
     // The result may select any input table. Only its own views share this identity.
     if (slice.elem == .slice) seq.table = @fromBackingInt(@intCast(ptr));
     return if (call.ty.hasOptionalSlice()) .{ .optional_slice = seq } else .{ .sequence = seq };
