@@ -37163,6 +37163,10 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         if (left.pointer.ty != right.pointer.ty) return error.TypeMismatch;
         return s.compare(op, left.pointer.ptr, right.pointer.ptr, usize_type);
     }
+    if ((op == .eq or op == .neq) and left == .descriptor and right == .descriptor) {
+        if (!std.meta.eql(left.descriptor.child, right.descriptor.child)) return error.TypeMismatch;
+        return s.compare(op, left.descriptor.ptr, right.descriptor.ptr, usize_type);
+    }
     if ((op == .eq or op == .neq) and left == .pointer_word and right == .pointer_word) {
         const a = left.pointer_word;
         const b = right.pointer_word;
@@ -41769,6 +41773,7 @@ const CallArguments = struct {
     local: LocalArguments = .empty,
     local_scalar: bool = false,
     records: std.ArrayList(RecordPointer) = .empty,
+    slice_temps: std.AutoHashMapUnmanaged(Inst.Ref, Descriptor) = .empty,
     descriptor_table: ?Table = null,
     writable_tables: std.ArrayList(?Table) = .empty,
 
@@ -41959,11 +41964,28 @@ const CallArguments = struct {
                         if (writable) a.local.writable_table = true;
                         return null;
                     };
-                    if (!writable) if (arg.toIndex()) |i| if (s.file.program.tag(i) == .ref) {
-                        const storage = try s.stackSpace(ty.elem.layout());
-                        _ = try s.storeDescriptor(.{ .ptr = storage, .child = child, .ownership = .owned }, 0, referenceBase(&s.file.program, arg), depth);
-                        try checkAlignment(ty.elem, null, ty.alignment);
-                        a.inputs[slot] = storage;
+                    if (!writable) if (arg.toIndex()) |i| local: {
+                        const addr = s.sliceAliasAddress(arg) orelse if (s.file.program.tag(i) == .ref)
+                            SliceAddress{ .base = referenceBase(&s.file.program, arg), .writable = false }
+                        else
+                            break :local;
+                        if (addr.part != .whole) return error.TypeMismatch;
+                        try checkAlignment(ty.elem, addr.alignment, ty.alignment);
+                        if (s.cursorAt(addr.base)) |cursor| {
+                            const slice = cursor.sequenceType();
+                            if (cursor.optional != child.optional or !slice.elem.same(child.element()) or slice.passing != pointer.Passing.forSlice(!child.writable, child.sentinel != null) or
+                                slice.sentinel() != child.sentinel or slice.alignment != null) return error.TypeMismatch;
+                            a.inputs[slot] = cursor.slot;
+                        } else {
+                            // All aliases of an immutable slice share one descriptor for the call.
+                            const entry = try a.slice_temps.getOrPut(s.arena, addr.base);
+                            if (!entry.found_existing) {
+                                entry.value_ptr.* = .{ .ptr = try s.stackSpace(ty.elem.layout()), .child = child, .ownership = .owned };
+                                _ = try s.storeDescriptor(entry.value_ptr.*, 0, addr.base, depth);
+                            }
+                            if (!std.meta.eql(entry.value_ptr.child, child)) return error.TypeMismatch;
+                            a.inputs[slot] = entry.value_ptr.ptr;
+                        }
                         a.local.data = true;
                         return null;
                     };

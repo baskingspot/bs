@@ -7852,6 +7852,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             };
             if (passing == .read_only and decl.linkage == .normal) if (try pointer.decode(&p.zir, ref)) |inner| {
                 if (inner.passing == .read_only or inner.passing == .writable) nested = .{ .address = try .decode(inner) };
+                if (inner.passing.isSlice()) nested = try Element.sliceType(inner);
             };
             if (passing == .slice_z and decl.linkage == .normal) nested = try p.optionalElement(ref);
             if (context) |c| if (passing.isSlice() and param_body.len == 3 and ref == param_body[0].toRef()) if (generic.captureSlot(p.zir, param_body[0])) |slot| {

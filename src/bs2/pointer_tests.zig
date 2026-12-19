@@ -62,6 +62,28 @@ test "an aligned array pointer result preserves the record stride and field offs
     , "start", 42);
 }
 
+test "slice pointer equality compares descriptor addresses even when the bytes are shared" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn same(a: *const []const u8, b: *const []const u8) bool {
+        \\    return a == b;
+        \\}
+        \\fn check(bytes: []const u8) u8 {
+        \\    var a = bytes;
+        \\    var b = bytes;
+        \\    const alias = &a;
+        \\    if (same(alias, &b)) return 1;
+        \\    if (!same(alias, &a)) return 2;
+        \\    const view = @as([]const u8, "*");
+        \\    const p = &view;
+        \\    if (!same(p, p)) return 3;
+        \\    return a[0];
+        \\}
+        \\export fn start() u8 { return check("*"); }
+    , "start", 42);
+}
+
 test "slice descriptor alignment is independent of the element pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
