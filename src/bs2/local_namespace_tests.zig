@@ -45,6 +45,125 @@ test "local method returns initialized bytes alongside an undefined array of typ
     , "start", 42);
 }
 
+test "union scope keeps explicit tag in a payloadless method result" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\inline fn peer(a: anytype, b: anytype) u8 {
+        \\    const T = @TypeOf(a, b);
+        \\    return readTag(T, a, b);
+        \\}
+        \\fn readTag(comptime T: type, a: T, b: T) u8 {
+        \\    const E = @typeInfo(T).@"union".tag_type.?;
+        \\    return if (@as(E, a) == @as(E, b)) @intFromEnum(@as(E, b)) else 0;
+        \\}
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        const Tag = enum(u8) { idle = 105 };
+        \\        const Data = union(Tag) {
+        \\            idle: void,
+        \\            fn make(bytes: []const u8) Data { _ = bytes; return @unionInit(Data,
+    ;
+    const suffix =
+        \\            , {}); }
+        \\        };
+        \\        fn read() u8 {
+        \\            var d = Data.make(&[_]u8{});
+        \\            _ = &d;
+        \\            return peer(Tag.idle, d);
+        \\        }
+        \\    };
+        \\    return S.read();
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "\"idle\"" ++ suffix, "start", 105);
+    try testing.expectError(error.MissingMember, s.begin(prefix ++ "\"busy\"" ++ suffix, "start"));
+}
+
+test "union scope rejects unrelated tag peers with identical names and values" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u8 {
+        \\    const E = enum(u8) { idle = 105 };
+        \\    const Other = enum(u8) { idle = 105 };
+        \\    const U = union(E) { idle: void };
+        \\    const u: U = .{ .idle = {} };
+        \\    return @sizeOf(@TypeOf(u,
+    ;
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "Other.idle)); }", "start"));
+}
+
+test "union scope qualifies a nested enum method" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const Dep = enum {
+        \\        git, http,
+        \\        const Dep = @This();
+        \\        const Version = union(Dep) {
+        \\            git: Git, http: void,
+        \\            const Git = enum {
+        \\                branch, tag,
+        \\                fn frozen(self: Git) bool { return self == .tag; }
+        \\            };
+        \\        };
+        \\    };
+        \\    var a: Dep.Version.Git = .tag;
+        \\    var b: Dep.Version.Git = .branch;
+        \\    return if (a.frozen() and !b.frozen()) 42 else 0;
+        \\}
+    , "start", 42);
+}
+
+test "union scope measures self pointers through a type parameter" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn size(comptime T: type) u8 { return @sizeOf(T); }
+        \\export fn start() u8 {
+        \\    const U = union { x: *@This() };
+        \\    return size(U);
+        \\}
+    , "start", 8);
+}
+
+test "union scope resolves struct factory fields with self pointers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn size(comptime T: type) u8 { return @sizeOf(T); }
+        \\export fn start() u8 {
+        \\    const U = struct {
+        \\        fn H(comptime T: type) type { return struct { x: T }; }
+        \\        f0: H(*@This()), f1: H(**@This()),
+        \\    };
+        \\    return size(U);
+        \\}
+    , "start", 16);
+}
+
+test "union scope resolves factory fields with self pointers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn size(comptime T: type) u8 { return @sizeOf(T); }
+        \\export fn start() u8 {
+        \\    const U = union {
+        \\        fn H(comptime T: type) type { return struct { x: T, y: u16 }; }
+        \\        f0: H(*@This()), f1: H(
+    ;
+    const tail =
+        \\        ),
+        \\    };
+        \\    return size(U);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "***@This()" ++ tail, "start", 24);
+    try testing.expectError(error.UnsupportedSignature, s.begin(head ++ "@This()" ++ tail, "start"));
+}
+
 test "constant tuple checks each function in its declaring namespace" {
     var s = Session.init(gpa);
     defer s.deinit();

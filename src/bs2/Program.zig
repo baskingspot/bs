@@ -4908,10 +4908,10 @@ pub const Factory = struct {
                     const e = arg.inline_enum;
                     return .{ .tag = .{ .file = e.key.file.path, .name = "", .inst = e.key.index, .ty = e.tag, .captured = e } };
                 }
-                // Only a direct capture has the optional pointer's one-word layout.
+                // A pointer to an unfinished container needs no pointee layout.
                 if (arg == .type_arg and arg.type_arg == .single_pointer and field.ty == body[0].toRef()) {
                     const ptr = arg.type_arg.single_pointer;
-                    if (ptr.optional and ptr.child == .incomplete) return .layout_only;
+                    if (ptr.child == .incomplete and (ptr.optional or ptr.child.incomplete != null)) return .layout_only;
                 }
             }
             if (try f.capturedType(p, body)) |ref| return if (ref == .void_type) .void_value else .{ .scalar = try Scalar.fromElementRef(ref) };
@@ -7684,7 +7684,7 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                 if (try resolver.localTaggedResult(last.toRef())) |tagged| return .{ .tagged = tagged };
             };
             // Direct union results stay in the expansion, never in an external signature.
-            if (@TypeOf(resolver) != @TypeOf(null) and decl.linkage == .normal and body.len == 2 and p.tag(last) == .decl_val and try resolver.unionResult(last.toRef(), c_abi)) return .plain_void;
+            if (@TypeOf(resolver) != @TypeOf(null) and decl.linkage == .normal and body.len == 2 and try resolver.unionResult(last.toRef(), c_abi)) return .plain_void;
             if (try p.namedResult(last.toRef(), .plain, resolver, context)) |ty| return ty;
         }
     }
