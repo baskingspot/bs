@@ -393,6 +393,32 @@ test "comptime type aliases share one cell but loaded types survive writes and e
     try tests.checkSource(&s, head ++ " u64" ++ tail, "start", 8);
 }
 
+test "a type switch passes a struct declaration address to a comptime argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Full = struct { const T = u64; };
+        \\const Wide = struct { const T = u128; };
+        \\fn matches(comptime tables: anytype, comptime T: type) bool {
+        \\    if (@TypeOf(tables) != *const type) return false;
+        \\    return tables.T == T;
+        \\}
+        \\fn check(comptime T: type) bool {
+        \\    const tables = switch (T) {
+        \\        u64 => &Full,
+        \\        u128 => &Wide,
+        \\        else => unreachable,
+        \\    };
+        \\    if (tables == &Full) return matches(tables, T) and tables.* == Full;
+        \\    return matches(tables, T) and tables.* == Wide;
+        \\}
+        \\export fn start() u8 {
+        \\    if (!check(u64) or !check(u128)) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "comptime type cells reject conditional and read-only writes" {
     var s = Session.init(gpa);
     defer s.deinit();

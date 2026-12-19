@@ -15965,6 +15965,17 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 }
                 return .{ .function_pointer = try s.runtimeCallback(value) };
             }
+            // Only a value use of &T takes the type's address. Member lookup
+            // also probes decl_ref through localAt for a bare namespace T.
+            if (p.tag(i) == .decl_ref) {
+                const name = try p.declName(ref);
+                if (try s.caller.lookup(name) == .file) if (try s.literalContainer(ref, .struct_decl)) |owner| {
+                    const reached = try s.arena.alloc(Files.Namespace, 1);
+                    reached[0] = .init(s.files.by_path.getIndex(s.file.path).?, owner, name);
+                    try s.visit(reached);
+                    return s.constantTypeAddress(.{ .declaration = .{ .file = s.file, .index = owner } });
+                };
+            }
             if (p.tag(i) == .ref) {
                 const operand = p.data(i).un_tok.operand;
                 if (pointerInitializer(p, operand) == .void_value) return .{ .field_address = .{
@@ -31511,6 +31522,7 @@ const TypeCell = struct {
     const Value = union(enum) {
         plain: Program.TypeValue,
         projected: ProjectedType,
+        declaration: NominalType,
 
         fn from(local: Local) ?Value {
             return switch (local) {
@@ -31525,10 +31537,20 @@ const TypeCell = struct {
     runtime_depth: ?u32,
     writable: bool = true,
 
+    fn sameAddress(a: TypeCell, b: TypeCell) bool {
+        if (a.value == b.value) return true;
+        // Separate references to one declaration share its address. Two
+        // mutable cells remain distinct even when they contain the same type.
+        const x = a.value.* orelse return false;
+        const y = b.value.* orelse return false;
+        return x == .declaration and y == .declaration and std.meta.eql(x.declaration, y.declaration);
+    }
+
     fn load(cell: TypeCell) !Local {
         return switch (cell.value.* orelse return error.Uninitialized) {
             .plain => |ty| .{ .type_value = ty },
             .projected => |ty| .{ .projected_type = ty },
+            .declaration => |ty| .{ .nominal_type = ty },
         };
     }
 };
@@ -31682,6 +31704,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
                     items[elem.index] = switch (value) {
                         .projected => |ty| if (ty.file == s.file) .{ .ref = ty.ref, .scope = ty.scope } else return error.UnsupportedUnionType,
                         .plain => |ty| if (ty == .ref) .{ .ref = ty.ref } else return error.UnsupportedUnionType,
+                        .declaration => unreachable,
                     };
                 },
             }
@@ -37518,12 +37541,13 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         }
         if (left == .optional_record_type and right == .optional_record_type) return .{ .known = left.optional_record_type.sameType(right.optional_record_type) == (op == .eq) };
         if (left == .record_type and right == .record_type) return .{ .known = std.mem.eql(u8, left.record_type.symbol, right.record_type.symbol) == (op == .eq) };
+        if (left == .type_address and right == .type_address) return .{ .known = std.mem.eql(u8, left.type_address.symbol, right.type_address.symbol) == (op == .eq) };
         if (left == .reflected_pointer or right == .reflected_pointer) {
             if (left == .type_value or right == .type_value) return .{ .known = op == .neq };
             if (left != .reflected_pointer or right != .reflected_pointer) return error.TypeMismatch;
             return .{ .known = std.meta.eql(left.reflected_pointer, right.reflected_pointer) == (op == .eq) };
         }
-        if (left.typeCell()) |a| if (right.typeCell()) |b| return .{ .known = (a.value == b.value) == (op == .eq) };
+        if (left.typeCell()) |a| if (right.typeCell()) |b| return .{ .known = a.sameAddress(b) == (op == .eq) };
         if (left == .type_value and right == .type_value) return .{ .known = std.meta.eql(left.type_value, right.type_value) == (op == .eq) };
         if (left == .type_id or right == .type_id) return s.compare(op, try s.typeIdentity(left), try s.typeIdentity(right), usize_type);
         if (left == .enum_type and right == .enum_type) return .{ .known = (left.enum_type == right.enum_type) == (op == .eq) };
@@ -39116,7 +39140,10 @@ fn localShape(s: *Sema, local: Local) !?Local {
     }
     if (local == .null_value) return .{ .type_value = .{ .ref = .null_type } };
     if (local == .undefined_value) return .{ .type_value = .{ .ref = .undefined_type } };
-    if (local.typeCell()) |cell| return .{ .type_value = .{ .single_pointer = .{ .child = .type_value, .writable = cell.writable, .is_volatile = false, .optional = false, .alignment = null } } };
+    if (local == .type_address or local.typeCell() != null) {
+        const writable = if (local.typeCell()) |cell| cell.writable else false;
+        return .{ .type_value = .{ .single_pointer = .{ .child = .type_value, .writable = writable, .is_volatile = false, .optional = false, .alignment = null } } };
+    }
     if (local == .optional_error) return .{ .optional_error_type = .{ .members = local.optional_error.names.names.keys() } };
     if (local == .optional_identity) return .{ .optional_error_type = .all };
     if (local == .pointer_word) {
@@ -43352,6 +43379,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 }
                 if (param.ty == .type_of and value != .tuple) return error.TypeMismatch;
                 if (value == .enum_literal) break :blk try named.inlineLocal(index, value);
+                if (param.is_comptime and value.typeCell() != null) break :blk try named.inlineLocal(index, value);
                 if (value == .source_location) break :blk .{ .source_location = value.source_location };
                 if (value == .float_literal) break :blk .{ .float_literal = @bitCast(value.float_literal) };
                 if (!param.is_comptime) if (value.extendedType()) |ty| {
@@ -45781,13 +45809,15 @@ fn projectedRecord(arena: std.mem.Allocator, p: *const Program, owner: Inst.Inde
     return record;
 }
 
+fn constantTypeAddress(s: *Sema, value: TypeCell.Value) !Local {
+    const cell = try s.arena.create(?TypeCell.Value);
+    cell.* = value;
+    return .{ .comptime_address = .{ .type_cell = .{ .value = cell, .runtime_depth = null, .writable = false } } };
+}
+
 fn constantFieldAddress(s: *Sema, obj: Local, name: []const u8) !Local {
     const field = obj.anonymous.values[try obj.anonymous.ty.index(name)];
-    if (TypeCell.Value.from(field)) |value| {
-        const cell = try s.arena.create(?TypeCell.Value);
-        cell.* = value;
-        return .{ .comptime_address = .{ .type_cell = .{ .value = cell, .runtime_depth = null, .writable = false } } };
-    }
+    if (TypeCell.Value.from(field)) |value| return s.constantTypeAddress(value);
     if (field != .integer or field.integer != .value) return error.UnsupportedExpression;
     const n = field.integer.value;
     const kind = s.values.items[n.ref].kind;
@@ -46992,7 +47022,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     }
     if (try s.enumTarget(field.lhs)) |ty| return s.enumValue(i, ty, .{ .enum_literal = name });
     const storage = if (s.variables.contains(field.lhs)) try s.loadVariable(field.lhs) else try s.localAt(field.lhs, depth + 1) orelse try s.staticReceiver(field.lhs) orelse return s.rootLocal(i);
-    const obj = try s.projectionBase(field.lhs, storage);
+    const obj = if (storage.typeCell()) |cell| try cell.load() else try s.projectionBase(field.lhs, storage);
     if (obj == .namespace_ref) return s.rootMember(i, obj.namespace_ref, name);
     if (obj == .type_address) {
         const record = obj.type_address.record;
