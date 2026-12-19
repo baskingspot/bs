@@ -4460,7 +4460,12 @@ pub fn genericSignature(p: *const Program, decl: Decl, scratch: Allocator, resol
             const ty = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
             if (!ty.data.type.is_generic) {
                 const ref = p.result(p.zir.bodySlice(ty.end, ty.data.type.body_len)) catch continue;
-                if (!generic.comptimeOnly(p.zir, ref) and !p.cpuType(ref) and !p.isPrototype(ref)) continue;
+                if (!generic.comptimeOnly(p.zir, ref) and !p.cpuType(ref) and !p.isPrototype(ref)) {
+                    const i = ref.toIndex() orelse continue;
+                    if (p.tag(i) != .ptr_type) continue;
+                    const ptr = p.data(i).ptr_type;
+                    if (ptr.size != .slice or p.zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type != .comptime_int_type) continue;
+                }
             }
         }
         const buf = try scratch.alloc(generic.Parameter, info.total_params_len);

@@ -11,6 +11,35 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "type-producing calls lend comptime integer slices to expanded helpers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const E = enum(i8) { a = 9, b = -2, c = 3 };
+        \\fn swap(
+    ;
+    const body =
+        \\) void {
+        \\    const tmp = items[0];
+        \\    items[0] = items[items.len - 1];
+        \\    items[items.len - 1] = tmp;
+        \\}
+        \\fn Select(comptime T: type) type {
+        \\    var values = @typeInfo(T).@"enum".field_values[0..3].*;
+        \\    swap(
+    ;
+    const end =
+        \\values[1..]);
+        \\    if (values[0] != 9 or values[1] != 3 or values[2] != -2) @compileError("wrong swap");
+        \\    return u32;
+        \\}
+        \\export fn start() usize { return @sizeOf(Select(E)); }
+    ;
+    try tests.checkSource(&s, head ++ "comptime T: type, items: []T" ++ body ++ "comptime_int, " ++ end, "start", 4);
+    try tests.checkSource(&s, head ++ "items: []comptime_int" ++ body ++ end, "start", 4);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "items: []const comptime_int" ++ body ++ end, "start"));
+}
+
 test "array layout observes the executed field stores at the query across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -3022,6 +3022,7 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
         if (arg == .record_slice) return local;
     };
     if (local == .array_snapshot or local == .extern_snapshot or local == .empty_vector or local == .literal_view) return local;
+    if (local == .comptime_array and local.comptime_array.slots == .numbers) return local;
     if (local == .factory and local.factory.factory_file.?.program.data(local.factory.owner).extended.opcode == .opaque_decl) return local;
     // A null C pointer has no storage to rebase. Other integer addresses
     // must never alias an interpreter allocation.
@@ -28438,9 +28439,14 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         return .typed(.{ .integer = byte }, try s.coerce(.{ .literal = value }, byte));
     }
     if (base == .literal_view) return base.literal_view.subscriptValue(s, op, start_ref, depth);
-    if (base == .comptime_array and base.comptime_array.slots == .numbers and op == .elem_ptr_load) {
-        const values = base.comptime_array.slots.numbers;
-        return numberLocal(values[try s.tupleIndex(start_ref, depth, values.len)]);
+    if (base == .comptime_array and base.comptime_array.slots == .numbers) {
+        var view = base.comptime_array;
+        const values = view.slots.numbers;
+        if (op == .elem_ptr_load) return numberLocal(values[try s.tupleIndex(start_ref, depth, values.len)]);
+        const start, const end = try s.comptimeSliceBounds(op, start_ref, depth, values.len);
+        view.slots.numbers = values[start..end];
+        view.slice = true;
+        return .{ .comptime_array = view };
     }
     if (base == .enum_values and (op == .slice_end or op == .slice_length)) {
         const e = base.enum_values;
@@ -29137,7 +29143,21 @@ const LiteralView = struct {
 const InlineArray = struct {
     const Type = struct { ref: Inst.Ref, scope: ?names.Container = null };
     runtime_depth: u32,
+    slice: bool = false,
+    writable: bool = true,
     slots: union(enum) { scalars: struct { lane: Program.Scalar, values: []?u64 }, names: []?[]const u8, types: []?Type, numbers: []Number },
+
+    fn numberSlice(s: *Sema, arg: Inst.Ref, depth: u32, writable: bool) !Local {
+        if (s.evaluation.depth == 0 or s.query_depth != 0 or s.runtime_depth != 0) return error.RuntimeArgument;
+        const value = try s.localAt(arg, depth + 1) orelse return error.TypeMismatch;
+        if (value != .comptime_array or value.comptime_array.slots != .numbers) return error.TypeMismatch;
+        var view = value.comptime_array;
+        if (!view.slice and !isAddress(&s.file.program, arg.toIndex().?)) return error.TypeMismatch;
+        if (!view.writable and writable) return error.TypeMismatch;
+        view.slice = true;
+        view.writable = writable;
+        return .{ .comptime_array = view };
+    }
 
     fn len(a: InlineArray) usize {
         return switch (a.slots) {
@@ -32694,6 +32714,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
             break :blk .{ .array = array.comptime_array, .index = try s.tupleIndex(target.rhs, 0, array.comptime_array.len()) };
         };
         if (element) |elem| {
+            if (!elem.array.writable) return error.TypeMismatch;
             if (conditional != null or s.query_depth != 0 or s.runtime_depth != elem.array.runtime_depth) return error.RuntimeArgument;
             switch (elem.array.slots) {
                 .scalars => |items| {
@@ -32705,7 +32726,11 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
                     };
                 },
                 .names => |items| items[elem.index] = try s.stringArgument(store.rhs, 0),
-                .numbers => |items| items[elem.index] = try s.comptimeInteger(try s.infer(store.rhs, 0, null)),
+                .numbers => |items| {
+                    // A borrowed slice can outlive this call's evaluation arena.
+                    const number = try s.comptimeInteger(try s.infer(store.rhs, 0, null));
+                    items[elem.index] = try number.clone(s.evaluation.scratch);
+                },
                 .types => |items| {
                     const value = try s.typeInitializer(store.rhs) orelse return error.Uninitialized;
                     items[elem.index] = switch (value) {
@@ -44348,6 +44373,13 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             if (param.ty == .choice) {
                 param.ty = try frame.selectType(s, &sig, param.ty.choice, ordinary);
                 inline_only = true;
+            }
+            if (param.ty == .slice and sig.comptimeInt(if (param.ty.slice.parameter) |n| .{ .parameter = n } else .{ .ref = param.ty.slice.elem })) {
+                const slice = param.ty.slice;
+                if (param.optional or slice.sentinel != null or slice.aligned != null or op.value != null) return error.UnsupportedSignature;
+                instance[index] = try named.inlineLocal(index, try InlineArray.numberSlice(s, arg, depth, slice.writable));
+                inline_only = true;
+                continue;
             }
             if (param.is_comptime and !param.optional and param.ty == .ref) {
                 if (try callee.optionalPrototypeAlias(param.ty.ref, decl.enclosing)) |proto| {
