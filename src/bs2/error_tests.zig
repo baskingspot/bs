@@ -9,6 +9,30 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "zero-bit error payload keeps calls and failures" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Empty = struct { foo: void };
+        \\fn make(count: *u8, fail: bool) error{Bad}!Empty {
+        \\    count.* += 1;
+        \\    if (fail) return error.Bad;
+        \\    return .{ .foo = {} };
+        \\}
+        \\fn run(count: *u8, fail: bool) !void {
+        \\    var value: Empty = undefined;
+        \\    (&value).* = try make(count, fail);
+        \\    count.* += 40;
+        \\}
+        \\export fn start() u8 {
+        \\    var count: u8 = 0;
+        \\    run(&count, false) catch return 1;
+        \\    run(&count, true) catch return count;
+        \\    return 2;
+        \\}
+    , "start", 42);
+}
+
 test "error fallback copies the suffix only when its labeled arm runs" {
     var s = Session.init(gpa);
     defer s.deinit();
