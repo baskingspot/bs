@@ -566,6 +566,20 @@ test "loop writes a reflected field through a nested borrow only on a match" {
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "fn update(p: *const " ++ body, "probe"));
 }
 
+test "assignment label forwards the destination to nested fields" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Pair = struct { a: u8, b: u8 };
+        \\const State = struct { pair: Pair, tag: u8 };
+        \\export fn probe() u8 {
+        \\    var state = State{ .pair = .{ .a = 3, .b = 5 }, .tag = 8 };
+        \\    state = out: { break :out .{ .pair = .{ .a = 7, .b = 2 }, .tag = 4 }; };
+        \\    return state.pair.a * 10 + state.pair.b + state.tag;
+        \\}
+    , "probe", 76);
+}
+
 test "loop analysis rejects an untracked record replacement" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

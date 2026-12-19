@@ -4760,6 +4760,7 @@ const BreakScope = struct {
     continue_block: ?Inst.Index = null,
     statements: []const Ast.Node.Index = &.{},
     ends_break: bool = false,
+    assignment: bool = false,
 };
 
 // A guarded break and a catch handler ending in a break both bypass the
@@ -4975,6 +4976,13 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             },
             .block => {
                 const node = p.data(inst).pl_node.src_node.toAbsolute(s.baseline);
+                if (label) |scope| if (scope.assignment and p.tree.nodeTag(node) == .@"catch" and fallbackTag(p.tree, node) == .@"break") {
+                    // Only the first field can branch before any pending stores.
+                    if (count != 0 or store != null or discarded != 0 or components.values.count() != 0) return unsupported;
+                    const tail: LabelTail = .{ .scope = scope, .statements = statements, .body = body[index + 1 ..] };
+                    if (try s.assignmentCatch(inst, tail, result, depth)) return false;
+                    continue;
+                };
                 // Defer the branch until its turn in the field initializer order.
                 if (OptionalFieldInit.read(p, inst, node)) |field| {
                     try components.values.putNoClobber(s.arena, field.dest, inst.toRef());
@@ -5016,6 +5024,20 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 {
                     if (discarded != 0 or store != null) return unsupported;
                     if (try s.labeledStatement(inst, nested, result, depth)) return true;
+                    count += 1;
+                    continue;
+                }
+                // AstGen forwards the assignment pointer through a labeled
+                // break. Its stores are inside the block, leaving a void exit.
+                if (count < statements.len and p.tree.nodeTag(statements[count]) == .assign and
+                    ungroup(p.tree, p.tree.nodeData(statements[count]).node_and_node[1]) == node and
+                    nested.len == 1 and p.tree.nodeTag(nested[0]) == .@"break" and
+                    p.tree.isTokenPrecededByTags(p.tree.nodeMainToken(node), &.{ .identifier, .colon }))
+                {
+                    const inner = p.blockBody(inst);
+                    if (store != null or discarded != 0 or inner.len == 0 or try p.voidTarget(inner[inner.len - 1]) != inst) return unsupported;
+                    var scope: BreakScope = .{ .target = inst, .assignment = true };
+                    if (try s.scopedStatements(statements[count..][0..1], inner, result, depth + 1, &scope)) return true;
                     count += 1;
                     continue;
                 }
@@ -27620,6 +27642,22 @@ const PointerField = struct {
         return .{ .sequence = seq };
     }
 
+    // Layout alone suffices for frozen failures. Resolve the payload in
+    // the declaring scope only when a write needs its fields.
+    fn errorRecord(f: PointerField, s: *Sema) !*const Program.Record {
+        const p = &f.file.program;
+        const i = f.ty.toIndex() orelse return error.UnsupportedSignature;
+        if (p.tag(i) != .error_union_type or f.field.underaligned) return error.UnsupportedSignature;
+        const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+        const scope: ?names.Container = if (f.owner.container == .main_struct_inst) null else .{ .owner = f.owner.container, .scope = .file };
+        var payload: PointerLayout.Field = .{ .raw = f.field.raw };
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        _ = try PointerLayout.storage(s, f.file, scope, bin.rhs, &payload, 1, &reached);
+        try s.visit(reached.items);
+        if (payload.value == .record) return payload.value.record;
+        return try PointerLayout.valueRecord(s, payload.nested orelse return error.UnsupportedSignature, null) orelse error.UnsupportedSignature;
+    }
+
     fn valueType(f: PointerField) !Program.Record.FieldType {
         if (f.value == .scalar or f.value == .optional_error or f.value == .tagged or f.value == .optional_context) return f.value;
         const optional = if (f.value == .optional) f.value.optional else try f.file.program.optionalPayload(f.ty);
@@ -27873,7 +27911,7 @@ fn targetFieldType(s: *Sema, owner: *const Program.Record, index: usize, interme
     return .{ .record = field.factory orelse return error.TypeMismatch };
 }
 
-fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Inst.Ref, ptr: ir.Ref, offset: u32, record: ?*const Program.Record, ty: Program.Record.FieldType, pointer_only: bool = false, enumeration: ?*const Enum = null, direct_index: ?usize = null } {
+fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Inst.Ref, ptr: ir.Ref, offset: u32, record: ?*const Program.Record, ty: Program.Record.FieldType, pointer_only: bool = false, enumeration: ?*const Enum = null, direct_index: ?usize = null, error_payload: ?*const Program.Record = null } {
     const p = &s.file.program;
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) != .field_ptr and p.tag(i) != .field_ptr_named) return null;
@@ -27953,6 +27991,9 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Ins
             _ = try f.enumeration.?.runtimeTag();
             return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = f.value, .enumeration = f.enumeration };
         }
+        if (!intermediate and f.value == .error_union) {
+            return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = f.value, .error_payload = try f.errorRecord(s) };
+        }
         if (intermediate and f.value == .record) {
             return .{ .base = base, .ptr = ptr.ptr, .offset = f.offset, .record = null, .ty = f.value };
         }
@@ -27978,6 +28019,53 @@ fn fieldTarget(s: *Sema, ref: Inst.Ref, intermediate: bool) !?struct { base: Ins
     return .{ .base = base, .ptr = r.ptr, .offset = f.offset, .record = r.ty, .ty = try s.targetFieldType(r.ty, index, intermediate), .direct_index = index };
 }
 
+// A catch breaking out of the initializer stores the error in the outer
+// destination. Only success consumes the payload and runs the remaining stores.
+fn assignmentCatch(s: *Sema, block: Inst.Index, tail: LabelTail, result: Program.Result, depth: u32) !bool {
+    const p = &s.file.program;
+    const cond = try p.conditional(block);
+    const no = cond.no;
+    if (no.len < 3 or try p.voidTarget(no[no.len - 1]) != tail.scope.target or p.tag(no[no.len - 2]) != .store_node) return error.UnsupportedBody;
+    for (no[0 .. no.len - 2]) |i| switch (p.tag(i)) {
+        .dbg_stmt, .save_err_ret_index, .error_value => {},
+        else => return error.UnsupportedBody,
+    };
+    const failure = p.storeOperands(no[no.len - 2]);
+    if (p.tag(failure.rhs.toIndex() orelse return error.UnsupportedBody) != .error_value) return error.UnsupportedBody;
+    if (tail.body.len == 0 or p.tag(tail.body[0]) != .store_node) return error.UnsupportedBody;
+    const success = p.storeOperands(tail.body[0]);
+    const field = success.lhs.toIndex() orelse return error.UnsupportedBody;
+    if (success.rhs != block.toRef() or p.tag(field) != .struct_init_field_ptr) return error.UnsupportedBody;
+    const base = p.zir.extraData(Inst.Field, p.data(field).pl_node.payload_index).data.lhs.toIndex().?;
+    if (p.tag(base) != .opt_eu_base_ptr_init or p.data(base).un_node.operand != failure.lhs) return error.UnsupportedBody;
+    // The normal field store performs this result-location coercion.
+    const cast = (try p.result(cond.yes)).toIndex() orelse return error.UnsupportedBody;
+    if (p.tag(cast) != .as_node) return error.UnsupportedBody;
+    const as = p.zir.extraData(Inst.As, p.data(cast).pl_node.payload_index).data;
+    const ty = as.dest_type.toIndex() orelse return error.UnsupportedBody;
+    if (p.tag(ty) != .elem_type or try s.resultLocationPtr(ty) != success.lhs) return error.UnsupportedBody;
+    const split = try s.valueBranch(block, cond, depth);
+    if (split.edge == .known) {
+        if (!split.edge.known) return error.UnsupportedBody;
+        try split.bindSuccess(s);
+        try s.bindConst(block.toRef(), try s.infer(as.operand, depth + 1, null));
+        return false;
+    }
+    const value = split.payload orelse return error.UnsupportedBody;
+    if (value.ref != as.operand) return error.UnsupportedBody;
+    s.invertBranch(split.edge.runtime);
+    s.runtime_depth += 1;
+    defer s.runtime_depth -= 1;
+    const dest = try s.fieldTarget(failure.lhs, false) orelse return error.UnsupportedBody;
+    if (dest.ty != .error_union) return error.TypeMismatch;
+    const eu = dest.ty.error_union;
+    const code = try s.fieldErrorCode(eu.codes, try s.infer(failure.rhs, depth + 1, null));
+    const bits = try s.coerce(.typed(byte, code), ir.Width.word.integer());
+    _ = try s.add(.{ .width = .word, .kind = .{ .store = .{ .ptr = dest.ptr, .offset = dest.offset + eu.error_offset, .value = bits } } });
+    try tail.join(s, split.edge.runtime, s.variables, .{ .ref = block.toRef(), .call = value.call }, result, depth);
+    return true;
+}
+
 fn assignRecordElement(s: *Sema, inst: Inst.Index, components: *aggregate.Stores) !void {
     const p = &s.file.program;
     const base = aggregate.Stores.destination(&p.zir, inst);
@@ -27986,6 +28074,12 @@ fn assignRecordElement(s: *Sema, inst: Inst.Index, components: *aggregate.Stores
         const ptr = try s.fieldPtr(field.ptr, field.offset);
         try s.initRecordAt(.{ .ty = child, .ptr = ptr }, inst, components);
         return s.storeRecordPresence(ptr, child, .{ .known = true });
+    } else if (field.error_payload) |child| {
+        const code = field.ty.error_union.error_offset;
+        const ptr = try s.fieldPtr(field.ptr, field.offset + if (code == 0) Program.ErrorSet.layout.size else 0);
+        try s.initRecordAt(.{ .ty = child, .ptr = ptr }, inst, components);
+        if (child.hasBorrow(.any)) s.retention.stores_descriptor = true;
+        return s.storeScalar(field.ptr, field.offset + code, try Program.Scalar.fromRef(.u16_type), .zero, 0);
     };
     if (s.variables.get(base)) |v| if (v.error_type) |slot| {
         if (slot.ty != .error_record) return error.TypeMismatch;

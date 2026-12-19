@@ -166,6 +166,47 @@ test "an incomplete pointer stores a selected tagged union field" {
     try testing.expectEqual(29, try mem.load(ptr, 8));
 }
 
+test "assignment label initializes both orders of an error union field" {
+    const source =
+        \\const Big = struct { handle: u32, flag: bool };
+        \\const Small = struct { n: u8 };
+        \\const State = struct { pad: i96, big: error{Other,Bad}!Big, small: error{Bad}!Small };
+        \\fn parse(n: u32) error{Invalid}!u32 { if (n == 0) return error.Invalid; return n; }
+        \\fn edit(p: *State, n: u32) void {
+        \\    p.big = out: { break :out .{ .handle = parse(n) catch break :out error.Bad, .flag = true }; };
+        \\    p.small = .{ .n = 67 };
+        \\}
+        \\const Ops = struct { f: *const fn (*State, u32) void };
+        \\export fn start() u8 { const o = Ops{ .f = edit }; _ = o; return 0; }
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(source, "start");
+    const Big = struct { handle: u32, flag: bool };
+    const Small = struct { n: u8 };
+    const State = struct { pad: i96, big: error{ Other, Bad }!Big, small: error{Bad}!Small };
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "root.zig:edit", &mem);
+    const ptr = try mem.alloc(@sizeOf(State), @alignOf(State));
+    for (0..@sizeOf(State)) |i| try mem.store(ptr + i, 1, 0xaa);
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [64]u64 = undefined;
+    const big = ptr + @offsetOf(State, "big");
+    const small = ptr + @offsetOf(State, "small");
+    _ = try graph.execute(&.{ ptr, 0 }, &frames, &scratch, .{ .blocks = 16 }, &mem);
+    try testing.expectEqual(2, try mem.load(big + @sizeOf(Big), 2));
+    try testing.expectEqual(0xaa, try mem.load(big + @offsetOf(Big, "flag"), 1));
+    try testing.expectEqual(67, try mem.load(small + 2, 1));
+    _ = try graph.execute(&.{ ptr, 1234 }, &frames, &scratch, .{ .blocks = 16 }, &mem);
+    try testing.expectEqual(1234, try mem.load(big, 4));
+    try testing.expectEqual(1, try mem.load(big + @offsetOf(Big, "flag"), 1));
+    try testing.expectEqual(0, try mem.load(big + @sizeOf(Big), 2));
+    try testing.expectEqual(0, try mem.load(small, 2));
+    try testing.expectEqual(67, try mem.load(small + 2, 1));
+    try testing.expectEqual(0xaa, try mem.load(ptr, 1));
+}
+
 test "tagged union field orelse tries recovery only on absence" {
     const source =
         \\const Mode = union(enum) {
