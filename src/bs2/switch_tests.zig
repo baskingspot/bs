@@ -7,6 +7,54 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a failed try in a switch prong exits only the expanded function" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn take(x: u8) error{Bad}!u8 {
+        \\    if (x == 0) return error.Bad;
+        \\    return x;
+        \\}
+        \\inline fn choose(n: u8, x: u8) error{Bad, Other}!u32 {
+        \\    const z = switch (n) {
+        \\        1 => try take(x),
+        \\        2 => @as(u32, 19),
+        \\        3 => try take(x),
+        \\        else => return error.Other,
+        \\    };
+        \\    return z + 1;
+        \\}
+        \\fn pick(n: u8, x: u8) u32 {
+        \\    return choose(n, x) catch |e| switch (e) { error.Bad => 4, error.Other => 9 };
+        \\}
+        \\export fn run() u32 {
+        \\    if (pick(1, 7) != 8 or pick(1, 0) != 4) return 1;
+        \\    if (pick(2, 0) != 20 or pick(3, 35) != 36 or pick(3, 0) != 4) return 2;
+        \\    return pick(4, 0);
+        \\}
+    , "run", 9);
+}
+
+test "each inline union prong evaluates its own optional call before orelse" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { a: u8, b: u8, c: u8 };
+        \\fn pick(n: u8) ?u8 { return if (n == 0) null else n; }
+        \\fn read(u: *const U) error{Missing}!u8 {
+        \\    return switch (u.*) {
+        \\        inline .a, .b, .c => |v| pick(v) orelse error.Missing,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const a: U = .{ .a = 1 };
+        \\    const b: U = .{ .b = 0 };
+        \\    const c: U = .{ .c = 7 };
+        \\    return (read(&a) catch 9) + (read(&b) catch 9) * 2 + (read(&c) catch 9) * 3;
+        \\}
+    , "start", 40);
+}
+
 test "switch expressions on caught tagged results load each active payload before joining" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -111,6 +159,301 @@ test "signedness switches construct and capture the selected union payload" {
         \\}
         \\export fn start() u8 { return choose(i8, u16) + choose(i8, i11); }
     , "start", 42);
+}
+
+test "optional sentinel pointer field supplies the switch arm result type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Info = struct { name: ?[*:0]const u8 };
+        \\fn pick(n: usize) u8 {
+        \\    const info: Info = .{ .name = switch (n) {
+        \\        0 => "!",
+        \\        0xffffffffffffffff => null,
+        \\        else => |addr| @ptrFromInt(addr),
+        \\    } };
+        \\    const name = info.name orelse return 2;
+        \\    return name[0];
+        \\}
+        \\export fn start() u8 { return pick(0) + pick(0xffffffffffffffff) + pick(@intFromPtr("\x07")); }
+    , "start", 42);
+}
+
+test "a field result location preserves undefined switch edges" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Entry = struct { tag: u64, x: i64, y: i64 };
+        \\fn select(e: Entry) i64 { return if (e.tag == 7) e.x else e.y; }
+        \\fn pick(tag: u64, value: i64) i64 {
+        \\    return select(.{
+        \\        .tag = tag,
+        \\        .x = switch (tag) { 7 => value, else => undefined },
+        \\        .y = switch (tag) { 7 => undefined, else => value + 2 },
+        \\    });
+        \\}
+        \\export fn answer() i64 { return pick(7, -11) + pick(8, 19); }
+    , "answer", 10);
+}
+
+test "a local union array can snapshot incoming immutable bytes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Rule = union(enum) { empty, bytes: []const u8 };
+        \\const Box = struct { rule: Rule };
+        \\const Table = struct { rows: [2]Rule };
+        \\fn copy(src: *const Box) u8 {
+        \\    var table = Table{ .rows = undefined };
+        \\    table.rows[1] = src.rule;
+        \\    return switch (table.rows[1]) { .empty => 0, .bytes => |b| b[1] };
+        \\}
+        \\export fn run() u8 {
+        \\    const box = Box{ .rule = .{ .bytes = "abc" } };
+        \\    return copy(&box);
+        \\}
+    , "run", 98);
+}
+
+test "a returned union borrows the bytes, not their local descriptor" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Rule = union(enum) { pair: struct { a: u8, b: u8 }, bytes: []const u8 };
+        \\const Box = struct { rule: Rule };
+        \\const Input = struct { text: []const u8 };
+        \\fn make(src: *const Input) Box { return .{ .rule = .{ .bytes = src.text } }; }
+        \\fn send() Box {
+    ;
+    const tail =
+        \\    return make(&src);
+        \\}
+        \\export fn run() u8 {
+        \\    return switch (send().rule) { .pair => 0, .bytes => |b| b[1] };
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "const src = Input{ .text = \"abc\" };" ++ tail, "run", 98);
+    const local = "var buf = [_]u8{1, 2}; buf[1] = 98; const src = Input{ .text = &buf };";
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ local ++ tail, "run"));
+}
+
+test "forwarding a partial union array keeps the payload's borrow" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Rule = union(enum) { empty, bytes: []const u8 };
+        \\const Box = struct { rule: Rule };
+        \\const Table = struct { rows: [2]Rule };
+        \\fn make(src: *const Box) Table {
+        \\    var table = Table{ .rows = undefined };
+        \\    table.rows[1] = src.rule;
+        \\    return table;
+        \\}
+        \\fn send() Table {
+    ;
+    const tail =
+        \\    const box = Box{ .rule = .{ .bytes = text } };
+        \\    return make(&box);
+        \\}
+        \\export fn run() u8 {
+        \\    const table = send();
+        \\    return switch (table.rows[1]) { .empty => 0, .bytes => |b| b[1] };
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "const text = \"abc\";" ++ tail, "run", 98);
+    const local = "var buf = [_]u8{1, 2}; buf[1] = 98; const text = &buf;";
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ local ++ tail, "run"));
+}
+
+test "a destructured pointer can initialize a record field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = struct { x: u32 };
+        \\const B = struct { y: u32 };
+        \\const Entry = struct { a: *const A, n: u32 };
+        \\const global = A{ .x = 7 };
+        \\fn pair(n: u32) !struct { *const A, B } {
+        \\    if (n == 0) return error.Bad;
+        \\    return .{ &global, .{ .y = n } };
+        \\}
+        \\fn sum(e: *const Entry) u32 { return e.a.x + e.n; }
+        \\fn run(n: u32) !u32 {
+        \\    const x, const y = try pair(n);
+        \\    const e: Entry = .{ .a = x, .n = y.y };
+        \\    return sum(&e);
+        \\}
+        \\export fn answer() u32 { return run(11) catch 1; }
+    , "answer", 18);
+}
+
+test "nested switch pointer captures write through a mutable record field only" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Rule = union(enum) { empty, pair: struct { a: u32, b: u32 } };
+        \\const Row = struct { rule: Rule };
+        \\const State = struct { row: Row };
+        \\const Op = union(enum) { skip, set: u32 };
+        \\const Cmd = struct { op: Op };
+        \\fn update(s: *
+    ;
+    const body =
+        \\State, cmd: *const Cmd) void {
+        \\    switch (cmd.op) {
+        \\        .skip => {},
+        \\        .set => |x| switch (s.row.rule) {
+        \\            .empty => {},
+        \\            .pair => |*pair| pair.b = x,
+        \\        },
+        \\    }
+        \\}
+        \\fn read(s: *const State) u32 {
+        \\    return switch (s.row.rule) { .empty => 1, .pair => |p| p.a + p.b };
+        \\}
+        \\export fn run() u32 {
+        \\    var state = State{ .row = .{ .rule = .{ .pair = .{ .a = 8, .b = 9 } } } };
+        \\    const cmd = Cmd{ .op = .{ .set = 34 } };
+        \\    update(&state, &cmd);
+        \\    return read(&state);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ body, "run", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ body, "run"));
+}
+
+test "a union switch assignment takes the first labeled break or the fallback" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { nop, num: u32 };
+        \\const S = struct { value: U };
+        \\fn copy(out: *S, src: *const S, list: []const S) void {
+        \\    out.value = switch (src.value) {
+        \\        .nop => found: {
+        \\            for (list) |x| {
+        \\                if (x.value == .num) break :found x.value;
+        \\            }
+        \\            break :found .nop;
+        \\        },
+        \\        .num => |x| .{ .num = x + 3 },
+        \\    };
+        \\}
+        \\export fn answer() u32 {
+        \\    var out = S{ .value = .nop };
+        \\    const rows = [_]S{ .{ .value = .nop }, .{ .value = .{ .num = 7 } }, .{ .value = .{ .num = 9 } } };
+        \\    copy(&out, &rows[0], &rows);
+        \\    const first = out.value.num;
+        \\    copy(&out, &rows[0], rows[0..1]);
+        \\    if (out.value != .nop) return 1;
+        \\    copy(&out, &rows[2], &rows);
+        \\    return first * 2 + out.value.num;
+        \\}
+    , "answer", 26);
+}
+
+test "a loop can write a union nested in a borrowed record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Point = union(enum) { x: u32, y: u32 };
+        \\const Box = struct { point: Point };
+        \\const State = struct { box: Box };
+        \\fn fill(s: *State, count: u32) void {
+        \\    var i: u32 = 0;
+        \\    while (i < count) : (i += 1) {
+        \\        s.box.point = .{ .y = i * 5 };
+        \\    }
+        \\}
+        \\export fn run() u32 {
+        \\    var s = State{ .box = .{ .point = .{ .y = 2 } } };
+        \\    fill(&s, 4);
+        \\    return s.box.point.y;
+        \\}
+    , "run", 15);
+}
+
+test "nested switches share a fallible union return destination" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const U = union(enum) { nop, number: u32, other: u32 };
+        \\fn read(k: u8, n: u8) !U {
+        \\    return switch (k) {
+        \\        1 => .{ .other = n },
+        \\        else => switch (n) {
+        \\            1 => .nop,
+        \\            2 => .{ .number = k },
+        \\            else => switch (k) { 3 => .nop, else => return error.Bad },
+        \\        },
+        \\    };
+        \\}
+        \\fn pick(k: u8, n: u8) u32 {
+        \\    const u = read(k, n) catch return 9;
+        \\    return switch (u) { .nop => 3, .number => |v| v, .other => |v| v + 1 };
+        \\}
+        \\export fn start() u32 {
+        \\    return pick(1, 5) + pick(8, 2) * 2 + pick(7, 1) * 4 + pick(5, 0) * 8 + pick(3, 0) * 16;
+        \\}
+    , "start", 154);
+}
+
+test "a captured record survives a fallible tuple return beside a borrowed pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const A = struct { x: u32 };
+        \\const B = struct { y: u32 };
+        \\const U = union(enum) { ok: B, missing };
+        \\const global = A{ .x = 7 };
+        \\fn get(n: u32) !U {
+        \\    if (n == 1) return .missing;
+        \\    return .{ .ok = .{ .y = n } };
+        \\}
+        \\fn pair(n: u32) !struct { *const A, B } {
+        \\    const b = switch (try get(n)) { .ok => |v| v, .missing => return error.Bad };
+        \\    return .{ &global, b };
+        \\}
+        \\fn sum(x: *const A, y: *const B) u32 { return x.x + y.y; }
+        \\fn run(n: u32) !u32 {
+        \\    const x, const y = try pair(n);
+        \\    return sum(x, &y);
+        \\}
+        \\export fn start() u32 {
+        \\    const x = run(11) catch return 1;
+        \\    const y = run(1) catch 3;
+        \\    return x + y;
+        \\}
+    , "start", 21);
+}
+
+test "an empty switch arm skips an inline try and its assignments" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum(u8) { a, b, c };
+        \\fn step(n: *u32, bad: bool) !void {
+        \\    n.* += 1;
+        \\    if (bad) return error.Stop;
+        \\}
+        \\inline fn run(mode: Mode, bad: bool, n: *u32) !u32 {
+        \\    var x: u32 = 1;
+        \\    switch (mode) {
+        \\        .a, .b => {},
+        \\        .c => { try step(n, bad); x += 3; },
+        \\    }
+        \\    n.* += 10;
+        \\    return x;
+        \\}
+        \\fn answer(k: u8) u32 {
+        \\    var n: u32 = 0;
+        \\    const a = run(.a, true, &n) catch return 1;
+        \\    const b = run(@fromBackingInt(k), false, &n) catch return 2;
+        \\    const c = run(@fromBackingInt(k), true, &n) catch 5;
+        \\    return a * 1000 + b * 100 + c * 10 + n;
+        \\}
+        \\export fn start() u32 { return answer(2) - answer(0); }
+    , "start", 332);
 }
 
 test "switch joins concatenated arrays with an explicit result type" {
@@ -1025,6 +1368,54 @@ test "returned switch on an imported union pointer binds value and const pointer
     try tests.checkFiles(&s, &files, "start", 20318);
 }
 
+test "union switch returns bind the selected payload before promoting the surviving value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Inner = struct { pub const Table = struct { x: u32 }; };
+        \\const State = struct { u: ?union(enum) { early: struct { table: Inner.Table, y: u32 }, live: u32, late: u32 } };
+        \\fn run(s: *const State) u32 {
+        \\    const n = switch (s.u.?) {
+        \\        .early => |v| { const x = v.table.x + v.y; return x; },
+        \\        .live => |v| v,
+        \\        .late => |v| return v + 9,
+        \\    };
+        \\    return n * 10;
+        \\}
+        \\const Raw = extern struct { x: u32, y: u32, tag: u32, present: u32 };
+        \\export fn answer() u32 {
+        \\    var data = Raw{ .x = 11, .y = 4, .tag = 0, .present = 1 };
+        \\    const a = run(@ptrCast(&data));
+        \\    data.tag = 1;
+        \\    const b = run(@ptrCast(&data));
+        \\    data.tag = 2;
+        \\    return a * 1000000 + b * 1000 + run(@ptrCast(&data));
+        \\}
+    , "answer", 15110020);
+}
+
+test "a captured mutable slice keeps its record element type when widened to const" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { key: u64, value: u64 };
+        \\const State = struct { u: ?union(enum) { missing, items: []Item } };
+        \\fn run(s: *const State) u64 {
+        \\    const items: []const Item = switch (s.u.?) {
+        \\        .missing => return 42,
+        \\        .items => |v| v,
+        \\    };
+        \\    return items[items.len - 1].value;
+        \\}
+        \\const Raw = extern struct { ptr: usize, len: usize, tag: usize, present: usize };
+        \\export fn answer() u64 {
+        \\    var items = [_]Item{ .{ .key = 1, .value = 7 }, .{ .key = 2, .value = 9 } };
+        \\    var data = Raw{ .ptr = @intFromPtr(&items), .len = 2, .tag = 1, .present = 1 };
+        \\    return run(@ptrCast(&data));
+        \\}
+    , "answer", 9);
+}
+
 test "return switch on a union slot forwards captured records and null" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1102,6 +1493,25 @@ test "integer switch arms and fallback select an imported enum" {
         .{ .path = "root.zig", .bytes = root },
         .{ .path = "File.zig", .bytes = "pub const Kind = enum { file, directory, unknown };" },
     }, "start", 19);
+}
+
+test "a switch returning an anonymous tagged union can exit without initializing the payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(n: u8) !union(enum) { a: u64, b: u64 } {
+        \\    return switch (n) {
+        \\        0 => .{ .a = 21 },
+        \\        1 => .{ .b = 13 },
+        \\        else => return error.Bad,
+        \\    };
+        \\}
+        \\fn run(n: u8) u64 {
+        \\    const value = read(n) catch return 3;
+        \\    return switch (value) { .a => |v| v * 2, .b => |v| v };
+        \\}
+        \\export fn answer() u64 { return run(0) + run(1) + run(2); }
+    , "answer", 58);
 }
 
 test "switch prongs initialize the return slot before leaving the arm" {
@@ -1603,9 +2013,22 @@ test "a switch arm initializes a fresh const record on each iteration" {
     , "probe", 42);
 }
 
-test "loop analysis rejects an untracked record replacement" {
+test "loop analysis distinguishes fresh mutable records from replacements" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u8 };
+        \\export fn probe() u8 {
+        \\    var sum: u8 = 0;
+        \\    var i: u8 = 0;
+        \\    while (i < 3) : (i += 1) {
+        \\        var r: R = .{ .n = 13 };
+        \\        r.n += i;
+        \\        sum += r.n;
+        \\    }
+        \\    return sum;
+        \\}
+    , "probe", 42);
     try testing.expectError(error.UnsupportedBody, s.begin(
         \\const R = struct { n: u8 };
         \\export fn probe() u8 {

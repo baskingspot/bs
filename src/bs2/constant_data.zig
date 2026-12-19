@@ -223,8 +223,8 @@ pub fn globals(arena: Allocator, scratch: Allocator, files: *Files, atoms: *std.
                 continue;
             }
             if (address.literal) |literal| {
-                if (!literal.named and initializer.global.owner != null) return error.UnsupportedSignature;
                 const source = literal.source;
+                if (!literal.named and source.enclosing != null) return error.UnsupportedSignature;
                 // Copies of the same constant point at the same literal.
                 const target = if (literal.named) source.symbol else try arena.print(":table:{d}:{s}", .{ @backingInt(literal.index), source.file.path });
                 try tables.append(scratch, .{ .owner = source, .symbol = target, .record = literal.table, .literal = literal.index, .named = literal.named });
@@ -820,6 +820,7 @@ const GlobalWriter = struct {
                             const sema = w.sema orelse return error.UnsupportedExpression;
                             const init = try sema.constructorRecord(w.decl, arg, nested_ty);
                             caller.decl = init.decl;
+                            if (init.decl.enclosing == null) caller.source = .file_decl;
                             value = init.value;
                         },
                         .struct_init => {
@@ -965,7 +966,7 @@ fn writeVariant(p: *const Program, row: []u8, field: Program.Record.Field, value
     if (field.ty == .error_union or field.ty == .bare_error or field.ty == .optional_error) return writeFailure(p, row, field, value);
     if (field.ty == .array_storage) {
         if (value != .undef) return error.UnsupportedSignature;
-        @memset(row[field.offset..][0..field.ty.array_storage.size], 0xaa);
+        @memset(row[field.offset..][0..field.ty.array_storage.layout.size], 0xaa);
         return;
     }
     if (field.ty == .void_value) {

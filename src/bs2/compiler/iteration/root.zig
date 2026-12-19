@@ -452,19 +452,26 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
                 n += 1;
                 continue;
             },
-            .store_node => if (scope == .runtime_body) {
+            .store_node => if (scope != .step) {
                 const ptr = z.bin(inst).lhs.toIndex() orelse return error.UnsupportedBody;
                 if (Stores.isComponent(z.tag(ptr))) continue;
             },
             .validate_ptr_array_init, .validate_ptr_struct_init => {
-                if (scope != .runtime_body or n == statements.len) return error.UnsupportedBody;
-                if (Stores.isComponent(z.tag(Stores.destination(&zir, inst).toIndex().?))) continue;
+                if (scope == .step or n == statements.len) return error.UnsupportedBody;
+                const dest = Stores.destination(&zir, inst).toIndex() orelse return error.UnsupportedBody;
+                if (Stores.isComponent(z.tag(dest))) continue;
                 if (tree.nodeTag(statements[n]) == .simple_var_decl) {
+                    if (scope != .runtime_body) return error.UnsupportedBody;
                     const local = tree.simpleVarDecl(statements[n]);
-                    if (local.comptime_token != null or tree.tokenTag(local.ast.mut_token) != .keyword_const) return error.UnsupportedBody;
-                    if (pos + 2 >= body.len or z.tag(body[pos + 1]) != .make_ptr_const or z.tag(body[pos + 2]) != .dbg_var_ptr or
-                        z.data(body[pos + 2]).str_op.operand != body[pos + 1].toRef()) return error.UnsupportedBody;
-                    pos += 2;
+                    if (local.comptime_token != null) return error.UnsupportedBody;
+                    var binding = dest;
+                    if (tree.tokenTag(local.ast.mut_token) == .keyword_const) {
+                        pos += 1;
+                        if (pos == body.len or z.tag(body[pos]) != .make_ptr_const) return error.UnsupportedBody;
+                        binding = body[pos];
+                    } else if (z.tag(dest) != .alloc_mut) return error.UnsupportedBody;
+                    pos += 1;
+                    if (pos == body.len or z.tag(body[pos]) != .dbg_var_ptr or z.data(body[pos]).str_op.operand != binding.toRef()) return error.UnsupportedBody;
                 } else if (tree.nodeTag(statements[n]) != .assign) return error.UnsupportedBody;
                 n += 1;
                 continue;

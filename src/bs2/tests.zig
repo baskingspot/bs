@@ -3131,6 +3131,30 @@ test "while without mutable locals selects a scalar exit and types earlier liter
     if (native) try execute(image, .{ .exited = 69 });
 }
 
+test "while results keep the enum declaration and tag width across break and else" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\const Outcome = enum(usize) { found = 257, exhausted = 5 };
+        \\fn pick(n: usize) u8 {
+        \\    const result: Outcome = while (n != 0) {
+        \\        break .found;
+        \\    } else .exhausted;
+        \\    return if (result == .found) 7 else 2;
+        \\}
+        \\export fn main() u8 { return pick(1) + 2 * pick(0); }
+    , "main", 11);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const A = enum(u8) { a, b };
+        \\const B = enum(u8) { a, b };
+        \\fn pick(n: u8) u8 {
+        \\    const result = while (n != 0) { break A.a; } else B.b;
+        \\    return @backingInt(result);
+        \\}
+        \\export fn main() u8 { return pick(1); }
+    , "main"));
+}
+
 test "while results evaluate only the chosen exit and preserve the last writes" {
     var heap = simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -3538,6 +3562,26 @@ test "nested for else carries the unique prefix across input bytes" {
     for ([_]usize{ 0, 0x61, 0x6162, 0x6162, 0x616263, 0x616263, 0x61626364, 0x61626364 }, 0..) |expected, len| {
         try testing.expectEqual(expected, try graph.execute(&.{len}, &frames, &scratch, .{ .blocks = 256 }, &mem));
     }
+}
+
+test "a mutable aggregate initializer runs on every loop iteration" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\const Pair = struct { n: u8, b: [2]u8 };
+        \\fn sum(count: u8) u8 {
+        \\    var n: u8 = 0;
+        \\    var result: u8 = 0;
+        \\    while (n < count) : (n += 1) {
+        \\        var p: Pair = .{ .n = n, .b = .{ 2, 7 } };
+        \\        p.n += 1;
+        \\        p.b[0] += n;
+        \\        result += p.n + p.b[0] + p.b[1];
+        \\    }
+        \\    return result;
+        \\}
+        \\export fn start() u8 { return sum(3); }
+    , "start", 36);
 }
 
 test "an inner while else can supply the outer loop's only write to a local" {

@@ -100,6 +100,133 @@ test "layout query evaluates ordinary union field alignment" {
     , "start", 8);
 }
 
+test "namespace field lists follow edits to the reflected struct" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const labels = @typeInfo(Elem).@"struct".field_names;
+        \\const types = @typeInfo(Elem).@"struct".field_types;
+        \\const attrs = @typeInfo(Elem).@"struct".field_attrs;
+        \\fn count() usize {
+        \\    return comptime blk: {
+        \\        var sizes: [labels.len]usize = undefined;
+        \\        for (types, attrs, 0..) |T, attr, i| {
+        \\            sizes[i] = @sizeOf(T) + (attr.@"align" orelse @alignOf(T));
+        \\        }
+        \\        break :blk sizes[0] + sizes[1] + labels.len;
+        \\    };
+        \\}
+    ;
+    inline for (.{ false, true }) |nested| {
+        const prefix = if (nested) "const Ns = struct {" else "";
+        const suffix = body ++ if (nested) "}; export fn start() usize { return Ns.count(); }" else "export fn start() usize { return count(); }";
+        try tests.checkSource(&s, prefix ++ "const Elem = struct { a: u8, b: u16 align(4) };" ++ suffix, "start", 10);
+        try tests.checkSource(&s, prefix ++ "const Elem = struct { a: u32, b: u8 align(8), c: u8 };" ++ suffix, "start", 20);
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const Elem = enum { a, b };" ++ suffix, "start"));
+    }
+}
+
+test "nested result sizes its pointer array from the factory and cannot publish local bytes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\fn run(state: *State) u8 {
+        \\    state.table.set(41);
+        \\    var bytes = [_]u8{ 9, 1, 7, 2, 5, 6 };
+        \\    return state.table.read(&bytes);
+        \\}
+        \\export fn start() u8 { var state: State = undefined; return run(&state); }
+        \\
+    ;
+    const prefix =
+        \\pub fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        n: u8,
+        \\        const Elem = switch (@typeInfo(T)) { .@"struct" => T, else => @compileError("wrong") };
+        \\        const names = @typeInfo(Elem).@"struct".field_names;
+        \\        const Slice = struct { ptrs: [names.len][*]u8, len: u8 };
+        \\        pub fn set(self: *Self, value: u8) void { self.n = value; }
+        \\        fn slice(self: Self, bytes: []u8) Slice {
+        \\            var result: Slice = .{ .ptrs = undefined, .len = self.n };
+        \\
+    ;
+    const suffix =
+        \\            for (0..result.ptrs.len) |i| {
+        \\                result.ptrs[i] = ptr;
+        \\                ptr += 2;
+        \\            }
+        \\            return result;
+        \\        }
+        \\        pub fn read(self: Self, bytes: []u8) u8 {
+        \\            const view = self.slice(bytes);
+        \\            return view.ptrs[view.ptrs.len - 1][1] + view.len;
+        \\        }
+        \\    };
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "const State = struct { table: lib.Table(struct { id: u64, cost: u32 }) };" },
+        .{ .path = "lib.zig", .bytes = prefix ++ "var ptr: [*]u8 = bytes.ptr;" ++ suffix },
+    };
+    try tests.checkFiles(&s, &files, "start", 43);
+    files[0].bytes = root ++ "const State = struct { table: lib.Table(struct { id: u64, cost: u32, tag: u8 }) };";
+    try tests.checkFiles(&s, &files, "start", 47);
+    files[1].bytes = prefix ++ "var local = [_]u8{ 9, 1, 7, bytes[3], 5, 6 }; var ptr: [*]u8 = &local;" ++ suffix;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+}
+
+test "inline switch selects the same imported record for size and aligned slice stride" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("types.zig");
+        \\fn apply(ctx: anytype, comptime cb: fn (@TypeOf(ctx)) usize) usize {
+        \\    const Wrapper = struct {
+        \\        sub: @TypeOf(ctx),
+        \\        fn invoke(c: @TypeOf(ctx)) usize { return cb(c); }
+        \\    };
+        \\    const wrapper = Wrapper{ .sub = ctx };
+        \\    return Wrapper.invoke(wrapper.sub);
+        \\}
+        \\fn read(flag: bool, data: []const u8) usize {
+        \\    switch (flag) {
+        \\        inline true, false => |wide| {
+        \\            const T = if (wide) lib.Wide else lib.Small;
+        \\            const items: []align(1) const T = @ptrCast(data);
+        \\            const Context = struct {
+        \\                entries: []align(1) const T,
+        \\                fn inspect(ctx: @This()) usize {
+        \\                    var copy = ctx.entries[0];
+        \\                    copy.n += 1;
+        \\                    return copy.n + ctx.entries[0].n + ctx.entries.len;
+        \\                }
+        \\            };
+        \\            const n = apply(@as(Context, .{ .entries = items }), Context.inspect);
+        \\            return @sizeOf(T) * 10 + count(T, items) + n;
+        \\        },
+        \\    }
+        \\}
+        \\export fn start() usize {
+        \\    const data = "\x03\x00\x00\x00abcd";
+        \\    return read(true, data) * 100 + read(false, data);
+        \\}
+    ;
+    const prefix = root ++ "\nfn count(comptime T: type, items: []align(";
+    const suffix = ") const T) usize { return items.len + items[0].n; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = prefix ++ "1" ++ suffix },
+        .{ .path = "types.zig", .bytes =
+        \\pub const Wide = extern struct { n: u32, tail: u32 };
+        \\pub const Small = extern struct { n: u32 };
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 9254);
+    files[0].bytes = prefix ++ "4" ++ suffix;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "a sibling layout query follows edits to its nested union" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1780,7 +1907,8 @@ test "record slice layout stops at the descriptor across child edits" {
     try testing.expectError(error.UnsupportedSignature, s.begin(outer ++ "const E = 5;", "start"));
     const nested = "const D = struct { n: u8, errors: []E, const E = struct { x: @compileError(\"lazy\") }; };";
     try check(&s, nested ++ body, 2480);
-    try testing.expectError(error.UnsupportedExpression, s.begin(nested ++
+    // Indexing now resolves E and reaches its unsupported field declaration.
+    try testing.expectError(error.UnsupportedDeclaration, s.begin(nested ++
         \\fn read(d: *const D) u8 { return d.errors[0].x; }
         \\export fn start() u8 { var d: D = undefined; return read(&d); }
     , "start"));
@@ -1896,6 +2024,43 @@ test "layout factories resolve nested list elements in the returned namespace" {
     try tests.checkFiles(&s, &files, "start", 12);
 }
 
+test "factory field methods keep their inline struct argument and receiver access" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const lib = @import("lib.zig");
+        \\const State = struct { table: lib.Table(struct { id: u64, cost: u32 }) };
+        \\fn run(state: *
+    ;
+    const tail =
+        \\State) u8 {
+        \\    state.table.set(41);
+        \\    return state.table.read();
+        \\}
+        \\export fn start() u8 { var state: State = undefined; return run(&state); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ tail },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn Table(comptime T: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        bytes: [*]u8 = undefined,
+        \\        n: u8,
+        \\        pub fn set(self: *Self, value: u8) void { self.n = value; }
+        \\        pub fn read(self: Self) u8 {
+        \\            const tmp: Self = .{ .n = self.n };
+        \\            return tmp.n + @as(u8, @intCast(@typeInfo(T).@"struct".field_names.len));
+        \\        }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 43);
+    files[0].bytes = head ++ "const " ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "methods on an options factory field share the projected storage" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1992,6 +2157,31 @@ test "layout factories bind named options and recompute defaults in the defining
     ;
     files[1].bytes = head ++ "8" ++ tail ++ "pub const Data = struct { a: @import(\"lib.zig\").Wrap(.{ .large = true }) };";
     try tests.checkFiles(&s, &files, "start", 42);
+}
+
+test "sibling aliases follow a factory's forwarded type arguments across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const Cache = struct {
+        \\    const Item = struct { id: u32 };
+        \\    const Map = lib.Auto(u64, Item);
+        \\    map: Map,
+        \\};
+        \\export fn start() usize { return @sizeOf(Cache); }
+    ;
+    const lib =
+        \\pub fn Auto(comptime K: type, comptime V: type) type { return Custom(K, V); }
+        \\fn Custom(comptime K: type, comptime V: type) type { return struct { key: *K, items: []V,
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = lib ++ " }; }" },
+    };
+    try tests.checkFiles(&s, &files, "start", 24);
+    files[1].bytes = lib ++ " len: usize }; }";
+    try tests.checkFiles(&s, &files, "start", 32);
 }
 
 test "nested fields bind both factory arguments in the declaring scope across edits" {
@@ -2094,6 +2284,79 @@ test "factory method parameters follow an enum alias through another specializat
     try tests.checkFiles(&s, &files, "start", 42);
     files[0].bytes = root ++ " enum { x, y, z };";
     try tests.checkFiles(&s, &files, "start", 17);
+}
+
+test "a nested factory alias sizes optional record elements across a fallible return and copy" {
+    const head =
+        \\const lib = @import("lib.zig");
+        \\const Item = struct {
+        \\    bytes: []const u8,
+        \\    const Array = lib.Bank(Item.Key, ?Item);
+        \\    const Key = enum { a, b,
+    ;
+    const tail =
+        \\    };
+        \\};
+        \\const Result = struct { items: Item.Array, tag: u8 };
+        \\fn load(n: u8) error{Bad}!Result {
+        \\    if (n == 0) return error.Bad;
+        \\    return .{ .items = undefined, .tag = n };
+        \\}
+        \\export fn start() u8 {
+        \\    var r = load(41) catch |err| switch (err) { error.Bad => return 0 };
+        \\    r.tag += 1;
+        \\    return r.tag;
+        \\}
+    ;
+    const lib =
+        \\pub fn Bank(comptime K: type, comptime V: type) type {
+        \\    return struct {
+        \\        const Value = V;
+        \\        data: [@typeInfo(K).@"enum".field_names.len]Value,
+        \\    };
+        \\}
+    ;
+    var files = [_]Session.Source{ .{ .path = "root.zig", .bytes = head ++ tail }, .{ .path = "lib.zig", .bytes = lib } };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = head ++ " c, d," ++ tail;
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
+test "a factory method returns present and absent record elements from a copied field" {
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const Item = struct {
+        \\    bytes: []const u8,
+        \\    const Array = lib.Bank(Item.Key, ?Item);
+        \\    const Key = enum { a, b, c };
+        \\};
+        \\const Result = struct { items: Item.Array, tag: u8 };
+        \\fn load(n: u8) error{Bad}!Result {
+        \\    if (n == 0) return error.Bad;
+        \\    return .{ .items = .{ .data = .{ null, .{ .bytes = "hello" }, null } }, .tag = n };
+        \\}
+        \\export fn start() u8 {
+        \\    var r = load(41) catch |err| switch (err) { error.Bad => return 0 };
+        \\    r.tag += 1;
+        \\    if (r.items.get(.b) == null or r.items.get(.a) != null) return 0;
+        \\    return r.tag;
+        \\}
+    ;
+    const lib =
+        \\pub fn Bank(comptime K: type, comptime V: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Value = V;
+        \\        data: [@typeInfo(K).@"enum".field_names.len]Value,
+        \\        pub fn get(self: Self, key: K) Value { return self.data[@backingInt(key)]; }
+        \\    };
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "lib.zig", .bytes = lib } }, "start", 42);
 }
 
 test "factory array lengths reflect the captured enum's declared names" {

@@ -23,6 +23,8 @@ pub const Startup = struct {
     /// Pass Args.Vector (RDI, RSI) and Environ.PosixBlock.slice (RDX, RCX).
     /// Both slices borrow Linux's initial stack until process exit.
     args: bool,
+    /// Writable pointer cell, only when reached by this executable.
+    auxv: ?[]const u8 = null,
 
     pub const plain: Startup = .{ .result = .status, .args = false };
     pub const with_args: Startup = .{ .result = .status, .args = true };
@@ -30,8 +32,11 @@ pub const Startup = struct {
     const vectors = "\x48\x8d\x7c\x24\x08\x48\x8b\x34\x24" ++ // lea 8(%rsp),%rdi; mov (%rsp),%rsi
         "\x48\x8d\x54\xf7\x08" ++ // lea 8(%rdi,%rsi,8),%rdx (skip argv's null)
         "\x31\xc9" ++ // xor %ecx,%ecx
-        "\x48\x83\x3c\xca\x00\x74\x05" ++ // cmpq $0,(%rdx,%rcx,8); je trace
+        "\x48\x83\x3c\xca\x00\x74\x05" ++ // cmpq $0,(%rdx,%rcx,8); je done
         "\x48\xff\xc1\xeb\xf4"; // inc %rcx; jmp cmpq
+
+    const save_auxv = "\x48\x8d\x44\xca\x08" ++ // lea 8(%rdx,%rcx,8),%rax (past envp's null)
+        "\x48\x89\x05\x00\x00\x00\x00"; // mov %rax,disp32(%rip)
 
     // After borrowing the kernel vectors, build std.lang.StackTrace below
     // them. 32 undefined addresses, one padding word and the three header
@@ -42,20 +47,25 @@ pub const Startup = struct {
         "\x49\x89\xe7"; // mov %rsp,%r15
 
     pub fn callOffset(mode: Startup) u32 {
+        if (mode.auxv != null) return vectors.len + save_auxv.len + trace.len + 1;
         return if (mode.args) vectors.len + trace.len + 1 else trace.len + 1;
     }
 
     pub fn bytes(mode: Startup) []const u8 {
-        const call = vectors ++ trace ++ "\xe8\x00\x00\x00\x00";
+        if (mode.auxv != null) return mode.encode(vectors ++ save_auxv);
+        return if (mode.args) mode.encode(vectors) else mode.encode("");
+    }
+
+    fn encode(mode: Startup, comptime prefix: []const u8) []const u8 {
+        const call = prefix ++ trace ++ "\xe8\x00\x00\x00\x00";
         const exit = "\xb8\x3c\x00\x00\x00\x0f\x05";
-        const code: []const u8 = switch (mode.result) {
+        return switch (mode.result) {
             .status => call ++ "\x0f\xb6\xf8" ++ exit, // movzbl %al, %edi
             // Every error, including the test runner's skip code, exits 1.
             .error_void => call ++ "\x31\xff\x84\xc0\x40\x0f\x95\xc7" ++ exit, // xor edi,edi; test al,al; setne dil
             // !u8 returns the status in AL and the successful payload in AH.
             .error_status => call ++ "\xbf\x01\x00\x00\x00\x84\xc0\x75\x03\x0f\xb6\xfc" ++ exit, // mov edi,1; test al,al; jnz +3; movzx edi,ah
         };
-        return if (mode.args) code else code[vectors.len..];
     }
 };
 const names = "\x00_start\x00.text\x00.symtab\x00.strtab\x00.debug_abbrev\x00.debug_info\x00.debug_line\x00";
@@ -124,12 +134,13 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
     const base: u32 = @intCast(@max(0x400000, tls_align));
     const writable = rw.alignment != 0 or bss.alignment != 0 or tls;
     const frames = Frames.count(atoms);
-    var phnum: u16 = 2;
+    var phnum: u16 = 3; // PHDR, RX LOAD and GNU_STACK
     if (frames != 0) phnum += 1;
     if (ro.alignment != 0) phnum += 1;
     if (writable) phnum += 1;
     if (tls) phnum += 1;
-    const text = @sizeOf(Elf.Ehdr) + @as(usize, phnum) * @sizeOf(Elf.Phdr);
+    const phsize = @as(usize, phnum) * @sizeOf(Elf.Phdr);
+    const text = @sizeOf(Elf.Ehdr) + phsize;
     const prefix: usize = if (tls) tls_start.len else 0;
     const first = text + prefix + start.len;
     const table_names: []const u8 = if (frames != 0) frame_names else if (tls) all_names else if (data.len == 0) names else data_names;
@@ -232,6 +243,18 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
         .shnum = sections,
         .shstrndx = 3, // Share .strtab between section and symbol names.
     }, .little);
+    // Static dl_iterate_phdr computes the load bias as AT_PHDR - p_vaddr.
+    // The table precedes every LOAD and lives in the first one's mapping.
+    try w.writeStruct(Elf.Phdr{
+        .type = .PHDR,
+        .flags = .{ .R = true },
+        .offset = @sizeOf(Elf.Ehdr),
+        .vaddr = base + @sizeOf(Elf.Ehdr),
+        .paddr = base + @sizeOf(Elf.Ehdr),
+        .filesz = phsize,
+        .memsz = phsize,
+        .@"align" = @alignOf(Elf.Phdr),
+    }, .little);
     try w.writeStruct(Elf.Phdr{
         .type = .LOAD,
         .flags = .{ .R = true, .X = true },
@@ -293,6 +316,12 @@ pub fn linkExecutable(gpa: Allocator, atoms: []const Atom, data: []const Data, e
 
     if (tls) tls_start.write(try w.writableSlice(prefix), base + template, filesz, base + block, base + block + span);
     try w.writeAll(start);
+    if (startup.auxv) |symbol| {
+        const dest = offsets.get(symbol) orelse return error.MissingSymbol;
+        if (writable_at == 0 or dest.start < writable_at or dest.is_tls or dest.size != 8) return error.WrongSymbolKind;
+        const next = text + prefix + Startup.vectors.len + Startup.save_auxv.len;
+        std.mem.writeInt(i32, image[next - 4 ..][0..4], dest.start - @as(i32, @intCast(next)), .little);
+    }
     const displacement = text + prefix + startup.callOffset();
     std.mem.writeInt(i32, image[displacement..][0..4], entry_offset - @as(i32, @intCast(displacement + 4)), .little);
     for (atoms) |atom| {
@@ -494,6 +523,32 @@ test "DWARF file names preserve canonical package paths" {
     }
 }
 
+// Check the ELF64 table against its containing mapping, then return the
+// headers starting at the first LOAD for the individual layout checks.
+fn checkTable(image: []const u8, count: usize) ![]align(1) const Elf.Phdr {
+    const h = std.mem.bytesAsValue(Elf.Ehdr, image[0..64]);
+    try testing.expectEqual(64, h.phoff);
+    try testing.expectEqual(56, h.phentsize);
+    try testing.expectEqual(count, h.phnum);
+    const ph = std.mem.bytesAsSlice(Elf.Phdr, image[64..][0 .. count * 56]);
+    const table = ph[0];
+    const rx = ph[1];
+    try testing.expectEqual(std.elf.PT.PHDR, table.type);
+    try testing.expectEqual(4, @as(u32, @bitCast(table.flags)));
+    try testing.expectEqual(8, table.@"align");
+    try testing.expectEqual(h.phoff, table.offset);
+    try testing.expectEqual(count * 56, table.filesz);
+    try testing.expectEqual(table.filesz, table.memsz);
+    try testing.expect(rx.type == .LOAD and rx.flags.R and rx.flags.X);
+    try testing.expectEqual(0, rx.offset);
+    try testing.expectEqual(rx.vaddr + h.phoff, table.vaddr);
+    try testing.expect(table.offset + table.filesz <= rx.filesz);
+    try testing.expect(table.vaddr + table.memsz <= rx.vaddr + rx.memsz);
+    for (ph[1..]) |p| try testing.expect(p.type != .PHDR);
+    try testing.expectEqual(std.elf.PT.GNU_STACK, ph[count - 1].type);
+    return ph[1..];
+}
+
 test "forward and backward calls use the end of each displacement" {
     const gpa = testing.allocator;
     const caller = "\xe8\x00\x00\x00\x00\xe8\x00\x00\x00\x00\xc3";
@@ -508,7 +563,7 @@ test "forward and backward calls use the end of each displacement" {
     const image = try link(gpa, &atoms, "main");
     defer gpa.free(image);
     const h = std.mem.bytesAsValue(Elf.Ehdr, image[0..@sizeOf(Elf.Ehdr)]);
-    try testing.expectEqual(2, h.phnum);
+    _ = try checkTable(image, 3);
     try testing.expectEqual(7, h.shnum);
     try testing.expect(std.mem.find(u8, image, "\x90\xc3\xe8\x06\x00\x00\x00\xe8\xf4\xff\xff\xff\xc3\xc3") != null);
     try testing.expectError(error.MissingSymbol, link(gpa, atoms[0..2], "main"));
@@ -555,7 +610,7 @@ test "generated calls reach the named function in shuffled ELF layouts" {
 
         // Walk the loaded instructions, without using linker offsets or call.offset.
         const h = std.mem.bytesAsValue(Elf.Ehdr, image[0..@sizeOf(Elf.Ehdr)]);
-        const load = std.mem.bytesAsValue(Elf.Phdr, image[h.phoff..][0..@sizeOf(Elf.Phdr)]);
+        const load = (try checkTable(image, 3))[0];
         const bytes = image[load.offset..][0..load.filesz];
         const entry = h.entry - load.vaddr;
         var call_pc = entry;
@@ -636,8 +691,7 @@ test "decoded RIP target matches the aligned object and read-only mapping" {
         }, "main");
         defer testing.allocator.free(image);
         const h = std.mem.bytesAsValue(Elf.Ehdr, image[0..@sizeOf(Elf.Ehdr)]);
-        try testing.expectEqual(3, h.phnum);
-        const ph = std.mem.bytesAsSlice(Elf.Phdr, image[h.phoff..][0 .. h.phnum * h.phentsize]);
+        const ph = try checkTable(image, 4);
         const rx = ph[0];
         const ro = ph[1];
         try testing.expect(rx.type == .LOAD and rx.flags.R and rx.flags.X and !rx.flags.W);
@@ -690,8 +744,7 @@ test "interleaved input groups by permission; only memory pays for BSS alignment
     defer a.free(image);
     try testing.expect(image.len < 12288);
     const h = std.mem.bytesAsValue(Elf.Ehdr, image[0..64]);
-    try testing.expectEqual(4, h.phnum);
-    const ph = std.mem.bytesAsSlice(Elf.Phdr, image[64..288]);
+    const ph = try checkTable(image, 5);
     for (ph[0..3], [_]u32{ 5, 4, 6 }, [_]usize{ 0, 4096, 8192 }) |p, flags, offset| {
         try testing.expectEqual(std.elf.PT.LOAD, p.type);
         try testing.expectEqual(flags, @as(u32, @bitCast(p.flags)));
@@ -717,7 +770,7 @@ test "interleaved input groups by permission; only memory pays for BSS alignment
         try testing.expectEqual(addr, s.value);
     }
     try testing.expectEqual(1 << 24, syms[6].size);
-    const pc: usize = @intCast(try callDestination(image, 288 + Startup.trace.len));
+    const pc: usize = @intCast(try callDestination(image, 64 + 5 * 56 + Startup.trace.len));
     const disp = std.mem.readInt(i32, image[pc + 2 ..][0..4], .little);
     try testing.expectEqual(0x404000, @as(i64, @intCast(0x400000 + pc + 6)) + disp);
     try testing.expectError(error.ImageTooLarge, linkWithData(a, &.{load_atom}, &.{
@@ -738,7 +791,7 @@ test "undefined weak references encode virtual address zero, not the load base" 
     });
     const image = try linkWithData(testing.allocator, &.{load}, &.{slot}, "main");
     defer testing.allocator.free(image);
-    const pc: usize = @intCast(try callDestination(image, 64 + 3 * 56 + Startup.trace.len));
+    const pc: usize = @intCast(try callDestination(image, 64 + 4 * 56 + Startup.trace.len));
     try testing.expectEqual(-0x400000, try callDestination(image, pc));
     try testing.expectEqual(0, std.mem.readInt(i32, image[pc + 8 ..][0..4], .little));
     try testing.expectEqual(-3, std.mem.readInt(i64, image[pc + 14 ..][0..8], .little));
@@ -754,7 +807,7 @@ test "signed absolute data addresses include the load base before checking range
     var ref = TextReloc.data("answer", 3, last, 0);
     ref.kind = .abs32s;
     load.calls = (&ref)[0..1];
-    const code = 64 + 3 * 56 + Startup.plain.bytes().len;
+    const code = 64 + 4 * 56 + Startup.plain.bytes().len;
     const image = try linkWithData(testing.allocator, &.{load}, &data, "main");
     defer testing.allocator.free(image);
     try testing.expectEqualSlices(u8, "\xff\xff\xff\x7f\xc3", image[code + 3 .. code + 8]);
@@ -777,7 +830,7 @@ test "jump table offsets from a nonzero table base reach the case labels" {
         }),
     }, "main");
     defer testing.allocator.free(image);
-    const main: i32 = comptime 64 + 3 * 56 + Startup.plain.bytes().len;
+    const main: i32 = comptime 64 + 4 * 56 + Startup.plain.bytes().len;
     try testing.expectEqualStrings("keep", image[0x1000..0x1004]);
     try testing.expectEqual(main + 6, 0x1004 + std.mem.readInt(i32, image[0x1004..0x1008], .little));
     try testing.expectEqual(main, 0x1004 + std.mem.readInt(i32, image[0x1008..0x100c], .little));
@@ -798,7 +851,7 @@ test "absolute slots use final virtual addresses across RX, R, RW and zero fill"
         }),
     }, "main");
     defer gpa.free(image);
-    try testing.expectEqual(0x400000 + 64 + 4 * 56 + Startup.plain.bytes().len, std.mem.readInt(u64, image[0x2001..0x2009], .little));
+    try testing.expectEqual(0x400000 + 64 + 5 * 56 + Startup.plain.bytes().len, std.mem.readInt(u64, image[0x2001..0x2009], .little));
     try testing.expectEqual(0x40100c, std.mem.readInt(u64, image[0x2009..0x2011], .little));
     try testing.expectEqual(0x402000, std.mem.readInt(u64, image[0x1000..0x1008], .little));
     try testing.expectEqual(0x402028, std.mem.readInt(u64, image[0x1008..0x1010], .little));
@@ -886,8 +939,7 @@ test "mixed TLS has block-relative symbols, file padding and a separate zero-fil
     const image = try linkWithData(testing.allocator, &.{f}, &data, "main");
     defer testing.allocator.free(image);
     const h = std.mem.bytesAsValue(Elf.Ehdr, image[0..64]);
-    try testing.expectEqual(5, h.phnum);
-    const ph = std.mem.bytesAsSlice(Elf.Phdr, image[64..344]);
+    const ph = try checkTable(image, 6);
     const rw = ph[2];
     const tls = ph[3];
     try testing.expect(tls.type == .TLS and rw.type == .LOAD and rw.flags.W and !rw.flags.X);
@@ -916,11 +968,52 @@ test "mixed TLS has block-relative symbols, file padding and a separate zero-fil
         try testing.expectEqual(value, s.value);
         try testing.expectEqual(index == 9 or index == 10, s.info.type == .TLS);
     }
-    const pc: usize = @intCast(try callDestination(image, 344 + tls_start.len + Startup.trace.len));
-    try testing.expectEqual(syms[1].size, pc - 344);
+    const entry = 64 + 6 * 56;
+    const pc: usize = @intCast(try callDestination(image, entry + tls_start.len + Startup.trace.len));
+    try testing.expectEqual(syms[1].size, pc - entry);
     try testing.expectEqual(-118, std.mem.readInt(i32, image[pc..][0..4], .little));
     try testing.expectEqual(-52, std.mem.readInt(i32, image[pc + 4 ..][0..4], .little));
     try testing.expectEqual(0x2090, @as(i64, @intCast(pc + 12)) + std.mem.readInt(i32, image[pc + 8 ..][0..4], .little));
+}
+
+test "Linux AT_PHDR maps the full table with zero static load bias, with and without TLS" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var probe = load_atom;
+    probe.calls = &.{};
+    probe.code = "\x48\x8d\x74\xca\x08" ++ // lea rsi, [envp + envc*8 + 8]
+        "\x48\xad\x48\x89\xc7\x48\xad" ++ // lodsq; mov rdi, rax (tag); lodsq (value)
+        "\x83\xff\x03\x4c\x0f\x44\xc0" ++ // AT_PHDR: cmove r8, rax
+        "\x83\xff\x04\x4c\x0f\x44\xc8" ++ // AT_PHENT: cmove r9, rax
+        "\x83\xff\x05\x4c\x0f\x44\xd0" ++ // AT_PHNUM: cmove r10, rax
+        "\x85\xff\x75\xe0" ++ // repeat until AT_NULL
+        "\x41\x52\x41\x51\x41\x50" ++ // push r10; push r9; push r8
+        "\x48\x89\xe6\xba\x18\x00\x00\x00" ++ // mov rsi, rsp; mov edx, 24
+        "\xbf\x01\x00\x00\x00\x89\xf8\x0f\x05" ++ // write(1, rsp, 24)
+        "\x5e\x5a\x58\x48\x0f\xaf\xd0" ++ // pop rsi; pop rdx; pop rax; imul rdx, rax
+        "\x89\xf8\x0f\x05\x31\xc0\xc3"; // write(1, PHDR, PHENT*PHNUM); return 0
+    var tls = Data.bss("x", 1, 1 << 23); // Force a different image base.
+    tls.is_tls = true;
+    for ([_][]const Data{ &.{}, &.{tls} }, [_]usize{ 3, 5 }) |data, count| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const image = try linkExecutable(a, &.{probe}, data, "main", .with_args);
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "app", .data = image, .flags = .{ .permissions = .executable_file } });
+        const result = try std.process.run(a, testing.io, .{ .argv = &.{"./app"}, .cwd = .{ .dir = tmp.dir } });
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+        const out = result.stdout;
+        try testing.expect(out.len >= 24);
+        const address = std.mem.readInt(u64, out[0..8], .little);
+        try testing.expectEqual(56, std.mem.readInt(u64, out[8..16], .little));
+        try testing.expectEqual(count, std.mem.readInt(u64, out[16..24], .little));
+        try testing.expectEqualSlices(u8, image[64..][0 .. count * 56], out[24..]);
+        const ph = std.mem.bytesAsSlice(Elf.Phdr, out[24..]);
+        try testing.expectEqual(std.elf.PT.PHDR, ph[0].type);
+        try testing.expectEqual(address, ph[0].vaddr);
+        if (data.len != 0) try testing.expectEqual(std.elf.PT.TLS, ph[3].type);
+    }
 }
 
 test "Linux reads and writes TLS after argument setup with and without a template payload" {
@@ -945,7 +1038,7 @@ test "Linux reads and writes TLS after argument setup with and without a templat
         try tmp.dir.writeFile(testing.io, .{ .sub_path = "app", .data = image, .flags = .{ .permissions = .executable_file } });
         const result = try std.process.run(a, testing.io, .{ .argv = &.{ "./app", "arg" }, .cwd = .{ .dir = tmp.dir } });
         try testing.expectEqual(std.process.Child.Term{ .exited = if (d.kind == .bss) 2 else 'b' + 2 }, result.term);
-        const ph = std.mem.bytesAsSlice(Elf.Phdr, image[64..288]);
+        const ph = try checkTable(image, 5);
         const alignment: usize = if (d.kind == .bss) 1 << 23 else 8;
         try testing.expectEqual(alignment, ph[2].@"align");
         try testing.expectEqual(0, ph[2].offset % alignment);

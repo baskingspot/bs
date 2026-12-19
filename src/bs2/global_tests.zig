@@ -426,6 +426,24 @@ test "comptime sees the extent of an undefined sibling array" {
     }
 }
 
+test "a file-level struct method indexes its sibling constant array across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\, 19 };
+        \\    fn sum() u64 {
+        \\        var result: u64 = 0;
+        \\        inline for (0..2) |i| result += table[i + 1];
+        \\        return result;
+        \\    }
+        \\};
+        \\export fn start() u64 { return S.sum(); }
+    ;
+    inline for (.{ "5", "12" }, .{ 24, 31 }) |value, expected| {
+        try tests.checkSource(&s, "const S = struct { const table = [_]u64{ 71, " ++ value ++ body, "start", expected);
+    }
+}
+
 test "runtime field addresses in a container constant array follow row edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -977,6 +995,40 @@ test "opaque and typed extern pointers share the exported cell across edits" {
     try tests.checkSource(&s, "export var mystery: i32 = 19;" ++ reader, "start", 26);
     try testing.expectEqual(1, s.committed.?.reused);
     try testing.expectError(error.MissingSymbol, s.compile(reader, "start"));
+}
+
+test "a weak hidden many pointer relinks from null to an extern table and back" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Ns = struct { pub const Entry = extern struct { tag: u8 }; };
+        \\fn get() ?[*]const Ns.Entry {
+        \\    return @extern([*]const Ns.Entry, .{ .name = "table", .linkage = .weak, .visibility = .hidden });
+        \\}
+        \\export fn start() u8 {
+        \\    const entries = get() orelse return 42;
+        \\    return entries[1].tag;
+        \\}
+    ;
+    const obj = try elf_relocatable.link(testing.allocator, &.{}, &.{.rodata("table", &.{ 19, 73 }, 1)});
+    defer testing.allocator.free(obj);
+    const absent = try s.compile(source, "start");
+    defer testing.allocator.free(absent);
+    if (tests.native) try tests.execute(absent, .{ .exited = 42 });
+    try s.begin(source, "start");
+    try testing.expect(s.state == .relink);
+    const present = try s.finishWithInputs(&.{.{ .name = "table.o", .bytes = obj }}, &.{});
+    defer testing.allocator.free(present);
+    if (tests.native) try tests.execute(present, .{ .exited = 73 });
+    const restored = try s.compile(source, "start");
+    defer testing.allocator.free(restored);
+    try testing.expectEqualSlices(u8, absent, restored);
+    try testing.expectError(error.MissingSymbol, s.compile(
+        \\export fn start() u8 {
+        \\    const entries = @extern([*]const u8, .{ .name = "table" });
+        \\    return entries[1];
+        \\}
+    , "start"));
 }
 
 test "extern data follows the strongest export and the first weak export on a tie" {
@@ -3276,7 +3328,7 @@ test "forwarded factories bind nested element types and recheck the selected ini
     files[0].bytes = head ++ "comptime { @compileError(\"not inert\"); }" ++ tail;
     try testing.expectError(error.UnsupportedDeclaration, s.beginFiles(&files, "start"));
 
-    files[2].bytes = factory ++
+    const size = factory ++
         \\ 0 };
         \\        pub fn size(self: *Self) usize {
         \\            const view = self.items.ptr[0..self.capacity];
@@ -3284,8 +3336,10 @@ test "forwarded factories bind nested element types and recheck the selected ini
         \\        }
         \\    };
         \\}
-        \\fn bytes(view: anytype) usize { return @sizeOf(@typeInfo(@TypeOf(view)).pointer.child); }
+        \\fn bytes(view: anytype) usize {
     ;
+    const measure = "return @sizeOf(@typeInfo(@TypeOf(view)).pointer.child); }";
+    files[2].bytes = size ++ measure;
     const use =
         \\ }) = .empty };
         \\fn run(s: *State) usize { return s.stack.size(); }
@@ -3303,9 +3357,18 @@ test "forwarded factories bind nested element types and recheck the selected ini
     files[0].bytes = rule ++ "[]const u8" ++ fields;
     try tests.checkFiles(&s, &files, "start", 48);
     files[0].bytes = rule ++ "[]u8" ++ fields;
-    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    try tests.checkFiles(&s, &files, "start", 48);
     files[0].bytes = rule ++ "[]const u8, other: *u8" ++ fields;
+    try tests.checkFiles(&s, &files, "start", 48);
+
+    // Reflection only borrows the descriptor. Copying elements still
+    // needs a relocatable payload, even at the same stride.
+    files[2].bytes = size ++ "const n = view.len / 2; @memcpy(view[0..n], view[n..]);" ++ measure;
     try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    files[0].bytes = rule ++ "[]u8" ++ fields;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    files[0].bytes = rule ++ "[]const u8" ++ fields;
+    try tests.checkFiles(&s, &files, "start", 48);
 }
 
 test "labeled optional and error guards borrow only the successful field" {
@@ -3336,6 +3399,56 @@ test "labeled optional and error guards borrow only the successful field" {
         \\}
     ;
     try tests.checkSource(&s, source, "start", 31);
+}
+
+test "anytype pointers keep their declaring symbol across imported layout edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const Ctx = struct { inner: api.Inner, n: usize };
+        \\fn update(ctx: anytype) void { ctx.n += ctx.inner.x; }
+        \\export fn start() usize {
+        \\    var ctx: Ctx = .{ .inner = .{ .x = 13 }, .n = 29 };
+        \\    update(&ctx);
+        \\    return ctx.n;
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = "pub const Inner = struct { x: usize };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "pub const Inner = struct { pad: usize = 7, x: usize };";
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
+test "a slice of an imported record array borrows only the selected elements" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const Buffer = struct { buf: [3]api.Cell, len: usize };
+        \\const Raw = struct { buf: [6]usize, len: usize };
+        \\fn update(p: *Buffer) void {
+        \\    for (p.buf[1..p.len]) |*item| item.bump();
+        \\}
+        \\export fn start() usize {
+        \\    var raw: Raw = .{ .buf = .{ 1, 2, 13, 29, 4, 5 }, .len = 2 };
+        \\    update(@ptrCast(&raw));
+        \\    if (raw.buf[1] != 2 or raw.buf[5] != 5) return 1;
+        \\    return raw.buf[3];
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\pub const Cell = struct {
+        \\    a: usize,
+        \\    b: usize,
+        \\    pub fn bump(self: *Cell) void { self.b += self.a; }
+        \\};
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
 }
 
 test "optional record slice fields distinguish null from a present empty slice" {
@@ -3441,6 +3554,103 @@ test "a forwarded slice uses its record stride for captures and indexed addresse
     files[1].bytes = api ++ " []const T; }; }";
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
     files[1].bytes = mutable;
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
+test "forwarded factory methods take a captured record by value and return its address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const Entry = struct { n: api.Number };
+        \\const State = struct { list: api.List(Entry) };
+        \\const Raw = struct { items: []Entry };
+        \\fn write(s: *State) usize { return s.list.score(.{ .n = 40 }) catch 0; }
+        \\export fn start() usize {
+        \\    var entries: [2]Entry = undefined;
+        \\    var raw: Raw = .{ .items = &entries };
+        \\    const bytes = write(@ptrCast(&raw));
+        \\    if (bytes != 16) return 1;
+        \\    return entries[1].n + 2;
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\pub const Number = usize;
+        \\const Mode = enum { special };
+        \\pub fn List(comptime T: type) type { return Make(T, null); }
+        \\fn Make(comptime T: type, comptime mode: ?Mode) type {
+        \\    return struct {
+        \\        items: Slice,
+        \\        const Slice = if (mode) |_| []const T else []T;
+        \\        fn second(self: *@This()) *T { return &self.items[1]; }
+        \\        fn slot(self: *@This()) error{Short}!*T {
+        \\            if (self.items.len < 2) return error.Short;
+        \\            return self.second();
+        \\        }
+        \\        pub fn score(self: *@This(), item: T) error{Short}!usize {
+        \\            const ptr = try self.slot();
+        \\            ptr.* = item;
+        \\            return self.items.len * @sizeOf(T);
+        \\        }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
+test "a computed record view replaces only the captured slice pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const Parent = struct { const Entry = struct { n: usize, m: usize, k: usize }; };
+        \\const State = struct { list: api.List(Parent.Entry) };
+        \\const Raw = struct { items: []Parent.Entry };
+        \\fn slide(s: *State) void { s.list.slide(); }
+        \\export fn start() usize {
+        \\    var entries: [3]Parent.Entry = undefined;
+        \\    entries[1] = .{ .n = 40, .m = 4, .k = 3 };
+        \\    var raw: Raw = .{ .items = entries[0..2] };
+        \\    slide(@ptrCast(&raw));
+        \\    return raw.items[0].n + raw.items.len;
+        \\}
+        },
+        .{ .path = "mode.zig", .bytes =
+        \\pub const Mode = enum(u8) {
+        \\    first = 42, second = 77,
+        \\    fn choose(n: usize) Mode { return if (n == 8) .first else .second; }
+        \\    pub inline fn of(comptime T: type) Mode { return comptime choose(@alignOf(T)); }
+        \\};
+        },
+        .{ .path = "api.zig", .bytes =
+        \\const Mode = @import("mode.zig").Mode;
+        \\pub fn List(comptime T: type) type { return Make(T, null); }
+        \\fn View(comptime P: type) type {
+        \\    const info = @typeInfo(P).pointer;
+        \\    return @Pointer(.slice, info.attrs, info.child, null);
+        \\}
+        \\fn tail(items: anytype) View(@TypeOf(items)) { return items[1..]; }
+        \\inline fn aligned(comptime T: type, comptime alignment: ?Mode, items: []T) error{Short}![]align(@alignOf(T)) T {
+        \\    const a: Mode = alignment orelse comptime .of(T);
+        \\    if (a != .first or items.len == 0) return error.Short;
+        \\    const p: [*]align(@alignOf(T)) T = @ptrCast(items.ptr);
+        \\    return p[0..items.len];
+        \\}
+        \\fn Make(comptime T: type, comptime mode: ?Mode) type {
+        \\    return struct {
+        \\        items: Slice,
+        \\        const Slice = if (mode) |_| []const T else []T;
+        \\        pub fn slide(self: *@This()) void {
+        \\            const rest = aligned(T, mode, tail(self.items)) catch return;
+        \\            self.items.ptr = rest.ptr;
+        \\        }
+        \\    };
+        \\}
+        },
+    };
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
@@ -4687,6 +4897,35 @@ test "a copied file constant owns its callback table across edits" {
     files[1].bytes = prefix ++ "triple } };";
     try tests.checkFiles(&s, &files, "start", 45);
     try testing.expectEqual(2, s.committed.?.reused);
+
+    files[0].bytes =
+        \\const Allocator = @import("alloc.zig");
+        \\const Mode = enum { other };
+        \\fn List(comptime T: type) type { return Make(T, null); }
+        \\fn Make(comptime T: type, comptime mode: ?Mode) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Slice = if (mode) |_| []const T else []T;
+        \\        items: Slice,
+        \\        allocator: Allocator,
+        \\        pub fn init(a: Allocator) Self { return Self{ .items = &[_]T{}, .allocator = a }; }
+        \\    };
+        \\}
+        \\var backing: [3]u32 = .{ 7, 8, 9 };
+        \\export fn start() usize {
+        \\    const S = struct {
+        \\        const allocator = Allocator.failing;
+        \\        var list = List(u32).init(allocator);
+        \\    };
+        \\    S.list.items = &backing;
+        \\    S.list.items.len = 1;
+        \\    const vt = S.list.allocator.vtable;
+        \\    return vt.alloc(S.list.items.len);
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 3);
+    files[1].bytes = prefix ++ "add } };";
+    try tests.checkFiles(&s, &files, "start", 5);
 }
 
 test "global record edges follow edits independently of text reuse" {

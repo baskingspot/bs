@@ -281,6 +281,67 @@ test "undefined memset poisons only the selected Debug bytes and leaves replay s
     }
 }
 
+test "a generic clear poisons exactly the live records including padding" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqualStrings("api.zig", (try s.supply(
+        \\const api = @import("api.zig");
+        \\const Item = struct { tag: u8, name: ?[]const u8 };
+        \\items: api.List(Item),
+        \\export fn wipe(ctx: *anyopaque) void {
+        \\    const buf: *@This() = @ptrCast(@alignCast(ctx));
+        \\    buf.items.clear();
+        \\}
+    )).?);
+    try testing.expectEqualStrings("lib.zig", (try s.supply(
+        \\const lib = @import("lib.zig");
+        \\pub fn List(comptime T: type) type { return lib.Make(T, null); }
+    )).?);
+    try testing.expectEqual(null, try s.supply(
+        \\pub const Mode = enum { special };
+        \\pub fn Make(comptime T: type, comptime mode: ?Mode) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Slice = if (mode) |_| []const T else []T;
+        \\        items: Slice,
+        \\        capacity: usize,
+        \\        pub fn clear(self: *Self) void {
+        \\            @memset(self.items, undefined);
+        \\            self.items.len = 0;
+        \\        }
+        \\    };
+        \\}
+    ));
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const job = while (try s.next(arena.allocator())) |job| {
+        if (std.mem.endsWith(u8, s.state.building.units.keys()[job.ticket.index], ":clear")) break job;
+    } else return error.TestUnexpectedResult;
+    const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+    const stride = @sizeOf(struct { tag: u8, name: ?[]const u8 });
+    var cells: [5 * stride + 24]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const base = try mem.alloc(5 * stride, 8);
+    const list = try mem.alloc(24, 8);
+    try mem.store(list, 8, base + stride);
+    try mem.store(list + 16, 8, 3);
+    for (0..4) |count| {
+        for (0..5 * stride) |i| try mem.store(base + i, 1, 0x35);
+        try mem.store(list + 8, 8, count);
+        _ = try job.input.executeMemory(&.{list}, &.{}, scratch, 16, &mem, &.{});
+        try testing.expectEqual(base + stride, try mem.load(list, 8));
+        try testing.expectEqual(0, try mem.load(list + 8, 8));
+        try testing.expectEqual(3, try mem.load(list + 16, 8));
+        for (cells[0 .. 5 * stride], 0..) |cell, i| {
+            const inside = i >= stride and i < (count + 1) * stride;
+            try testing.expectEqual(@as(?u8, if (inside) null else 0x35), cell.value);
+        }
+    }
+    try mem.store(list + 8, 8, 5);
+    try testing.expectError(error.OutOfBounds, job.input.executeMemory(&.{list}, &.{}, scratch, 16, &mem, &.{}));
+}
+
 test "undefined memset through nested slices permits reinitialization but not comptime reads" {
     var s = Session.init(gpa);
     defer s.deinit();

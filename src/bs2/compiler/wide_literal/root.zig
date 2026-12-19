@@ -264,6 +264,7 @@ pub const Number = union(enum) {
     }
 
     pub fn truncated(n: Number, arena: Allocator, ty: Int) !Number {
+        if (ty.bits() == 0) return .{ .small = 0 };
         if (n.fits(ty)) return n;
         var buf: Buffer = undefined;
         var result = big.Mutable.init(try arena.alloc(Limb, big.calcNonZeroTwosCompLimbCount(ty.bits())), 0);

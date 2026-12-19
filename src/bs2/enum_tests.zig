@@ -9,6 +9,23 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a comptime callback must return the declared enum, not just its carrier" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Order = enum(u8) { lt, gt };
+        \\const Other = enum(u8) { lt, gt };
+        \\fn apply(comptime T: type, a: T, comptime f: fn (T) Order) bool {
+        \\    return f(a) == .gt;
+        \\}
+        \\export fn start() u8 { return if (apply(u32, 5, compare)) 42 else 0; }
+        \\fn compare(x: u32)
+    ;
+    const body = " { return if (x > 4) .gt else .lt; }";
+    try tests.checkSource(&s, prefix ++ " Order" ++ body, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(prefix ++ " Other" ++ body, "start"));
+}
+
 test "extern union defaults reinterpret captured bytes at the field offset" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -76,6 +93,27 @@ test "extern fields retain a captured singleton enum's storage and identity" {
     ;
     try tests.checkSource(&s, prefix ++ ".only" ++ suffix, "start", 0x1234);
     try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "Other.only" ++ suffix, "start"));
+}
+
+test "a pointer store uses an anonymous enum beside an imported record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const State = struct { state: enum { first, invalid, missing, ok }, guard: u32, file: @import("Data.zig") };
+        \\fn set(s: *State) bool {
+        \\    s.state = .missing;
+        \\    return s.state == .missing;
+        \\}
+        \\export fn start() u8 {
+        \\    var s: State = undefined;
+        \\    s.guard = 123;
+        \\    if (!set(&s) or s.guard != 123) return 1;
+        \\    return 42;
+        \\}
+        },
+        .{ .path = "Data.zig", .bytes = "n: u32," },
+    }, "start", 42);
 }
 
 test "an atomic exchange in a nested enum resolves its own name in the parent" {
@@ -1990,6 +2028,32 @@ test "target byte order arguments retain std.lang.Endian identity" {
     try tests.checkFiles(&s, &files, "start", 42);
     files[0].bytes = body ++ "const Order = enum { big, little };";
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    const comparison =
+        \\const native = @import("builtin").target.cpu.arch.endian();
+        \\const Header = struct { order: Order };
+        \\fn same(h: *const Header) bool { return h.order == native and native == h.order; }
+        \\export fn start() u8 {
+        \\    const a: Header = .{ .order = .little };
+        \\    const b: Header = .{ .order = .big };
+        \\    if (!same(&a) or same(&b)) return 1;
+        \\    return 42;
+        \\}
+    ;
+    files[0].bytes = comparison ++ "const Order = @import(\"std\").lang.Endian;";
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = comparison ++ "const Order = enum { big, little };";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+    files[0].bytes =
+        \\const File = struct { endian: @import("std").lang.Endian };
+        \\fn swap(e: *File) bool { return e.endian != @import("builtin").cpu.arch.endian(); }
+        \\export fn start() u8 {
+        \\    var a: File = .{ .endian = .little };
+        \\    var b: File = .{ .endian = .big };
+        \\    if (swap(&a) or !swap(&b)) return 1;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 42);
 }
 
 test "integer type queries follow enum aliases and capture comptime integer switch operands" {

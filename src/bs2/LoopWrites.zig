@@ -140,7 +140,7 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
     var has_break = updates.ends_break;
     // Walk definitions: an unbraced else-if feeds a break, a statement
     // feeds ensure_result_used, and a scope feeds neither.
-    for (updates.parts) |part| for (part) |inst| switch (p.tag(inst)) {
+    for (updates.parts) |part| for (part, 0..) |inst, pos| switch (p.tag(inst)) {
         .dbg_var_ptr, .alloc_comptime_mut => w.locals += 1,
         .@"try", .try_ptr, .ret_node, .ret_load, .ret_err_value, .condbr => w.has_return = true,
         .@"break" => {
@@ -172,9 +172,11 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
             const dest = aggregate.Stores.destination(&p.zir, inst);
             if (memorySlot(input, dest, bindings)) continue;
             const tag = p.tag(dest.toIndex() orelse return error.UnsupportedBody);
-            // An alloc initializes a const, unlike alloc_mut which may be a
-            // replacement. Still walk writes inside the field expressions.
+            // A debug binding distinguishes a fresh var from replacement of
+            // an outer slot. Field expressions still contribute their writes.
             if (tag == .alloc or tag == .ret_ptr) continue;
+            if (tag == .alloc_mut and pos + 1 < part.len and p.tag(part[pos + 1]) == .dbg_var_ptr and
+                p.data(part[pos + 1]).str_op.operand == dest) continue;
             // The outer struct validation checks aliases below. Array validation
             // has no such check, so keep rejecting a possible snapshot write.
             if (tag == .array_init_elem_ptr and input.snapshot != .none) return error.UnsupportedBody;

@@ -396,6 +396,7 @@ pub fn build(b: *std.Build) void {
             \\    if (count != 2 or args.skip()) return 19;
             \\    const env = init.environ.block.slice;
             \\    if (env[env.len] != null) return 7;
+            \\    if (linux.elf_aux_maybe == null) return 20;
             \\    const needle = argv[1][0];
             \\    const opened = linux.openat(linux.AT.FDCWD, argv[2], .{ .CLOEXEC = true }, 0);
             \\    if (opened > 0x7fffffff) return 4;
@@ -747,6 +748,23 @@ pub fn build(b: *std.Build) void {
             \\const lib = @import("lib.zig");
             \\const expect = @import("std").testing.expect;
             \\const mem = @import("std").mem;
+            \\const Io = @import("std").Io;
+            \\fn submit(messages: []Io.net.IncomingMessage, parts: []const []const u8) !usize {
+            \\    var slots: [2]Io.Operation.Storage = undefined;
+            \\    var batch = Io.Batch.init(&slots);
+            \\    const i = batch.add(.{ .net_write = .{ .socket_handle = 3, .data = parts } });
+            \\    batch.addAt(1, .{ .net_receive = .{ .socket_handle = 4, .message_buffer = messages, .data_buffer = &.{}, .flags = .{} } });
+            \\    const op = slots[i].submission.operation.net_write;
+            \\    const count = op.data[0].len * 10 + op.data[1].len;
+            \\    if (slots[1].submission.operation.net_receive.message_buffer.len != 3) return error.Wrong;
+            \\    // Complete the first submission without a socket or a scheduler.
+            \\    batch.submitted.head = slots[i].submission.node.next;
+            \\    slots[i] = .{ .completion = .{ .node = .{ .next = .none }, .result = .{ .net_write = count } } };
+            \\    batch.completed.head = .fromIndex(i);
+            \\    batch.completed.tail = .fromIndex(i);
+            \\    const got = batch.next().?;
+            \\    return try got.result.net_write;
+            \\}
             \\fn checkView(bytes: []u8, alias: []const u8, n: usize, k: usize) void {
             \\    const view = bytes[1..1+n];
             \\    mem.reverse(u8, view);
@@ -771,8 +789,26 @@ pub fn build(b: *std.Build) void {
             \\    }
             \\    try expect(decoded == x);
             \\}
+            \\fn checkSpan(name: ?[*:0]const u16, addr: usize, len: usize) !void {
+            \\    const span = mem.sliceTo(name, 0) orelse return expect(addr == 0);
+            \\    if (@TypeOf(span) != [:0]const u16) return error.Wrong;
+            \\    try expect(@intFromPtr(span.ptr) == addr);
+            \\    try expect(span.len == len);
+            \\    try expect(span[span.len] == 0);
+            \\    const prefix = mem.sliceTo(name, 513) orelse return error.Wrong;
+            \\    if (@TypeOf(prefix) != []const u16) return error.Wrong;
+            \\    if (len == 0) return expect(prefix.len == 0);
+            \\    try expect(prefix.len == 1 and prefix[0] == 7 and span[1] == 513);
+            \\}
             \\fn next(x: u8) u8 { return x + 1; }
             \\test "selected pass" {
+            \\    const auxv = @import("std").os.linux.elf_aux_maybe orelse return error.MissingAuxv;
+            \\    const aux_words: [*]const usize = @ptrCast(auxv);
+            \\    var pos: usize = 0;
+            \\    while (aux_words[pos] != 6) : (pos += 2) {
+            \\        if (aux_words[pos] == 0) return error.MissingPageSize;
+            \\    }
+            \\    try expect(aux_words[pos + 1] == 4096); // Linux x86_64 AT_PAGESZ
             \\    comptime {
             \\        var bytes = [_]u8{99, 1, 2, 3, 4, 5, 6};
             \\        checkView(&bytes, &bytes, 0, 0);
@@ -789,6 +825,14 @@ pub fn build(b: *std.Build) void {
             \\    try checkLeb(3, 0);
             \\    try checkLeb(3, 624485);
             \\    try checkLeb(9, 0x7fff_ffff_ffff_ffff);
+            \\    var words = [4:0]u16{ 7, 513, 0, 99 };
+            \\    var empty = [0:0]u16{};
+            \\    try checkSpan(null, 0, 0);
+            \\    try checkSpan(&words, @intFromPtr(&words), 2);
+            \\    try checkSpan(&empty, @intFromPtr(&empty), 0);
+            \\    var messages: [3]Io.net.IncomingMessage = undefined;
+            \\    const parts = [_][]const u8{ "four", "hi" };
+            \\    if (try submit(&messages, &parts) != 42) return error.Wrong;
             \\    const x = lib.leaf();
             \\    if (x != 40) return error.Wrong;
             \\    try expect(next(x) == 41);

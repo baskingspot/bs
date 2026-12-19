@@ -86,6 +86,36 @@ fn supplyMain(s: *Session, source: [:0]const u8, alias: [:0]const u8) !void {
     try testing.expectEqual(null, try s.supply(alias));
 }
 
+test "startup follows the reachable std auxv cell across replay and redirects" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const cell = "pub var elf_aux_maybe: ?[*]usize = null;";
+    const root =
+        \\export fn start() u8 {
+        \\    if (@import("os/linux.zig").elf_aux_maybe != null) return 2;
+        \\    return @intFromBool(@import("std").linux.elf_aux_maybe != null);
+        \\}
+    ;
+    for ([_]bool{ true, true, false, true }, 0..) |canonical, i| {
+        const files = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "os/linux.zig", .bytes = cell },
+            .{ .path = "std:std.zig", .bytes = if (canonical) "pub const linux = @import(\"os/linux.zig\");" else "pub const linux = @import(\"other/linux.zig\");" },
+            .{ .path = "std:os/linux.zig", .bytes = if (i == 1) "\n" ++ cell else cell },
+            .{ .path = "std:other/linux.zig", .bytes = cell },
+        };
+        const image = try s.compileFiles(&files, "start");
+        defer gpa.free(image);
+        if (i == 1) try testing.expectEqual(1, s.committed.?.reused);
+        var fresh = Session.init(gpa);
+        defer fresh.deinit();
+        const expected = try fresh.compileFiles(&files, "start");
+        defer gpa.free(expected);
+        try testing.expectEqualSlices(u8, expected, image);
+        if (tests.native) try tests.execute(image, .{ .exited = @intFromBool(canonical) });
+    }
+}
+
 test "Minimal in the last four words" {
     var s = Session.init(gpa);
     defer s.deinit();

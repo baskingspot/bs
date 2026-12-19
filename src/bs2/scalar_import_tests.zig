@@ -61,9 +61,12 @@ test "an optional function constant selects the fallback when the root has no ov
         .{ .path = "root.zig", .bytes = root },
         .{ .path = "api.zig", .bytes =
         \\const root = @import("root");
-        \\const Result = u8;
+        \\const Api = struct { const Result = u8; };
         \\pub const Options = struct {
-        \\    pub const get: ?fn () Result = if (@hasDecl(root, "custom")) root.custom else null;
+        \\    pub const get: ?fn () switch (@import("builtin").object_format) {
+        \\        .elf => Api.Result,
+        \\        else => u16,
+        \\    } = if (@hasDecl(root, "custom")) root.custom else null;
         \\};
         },
     };
@@ -222,6 +225,46 @@ test "a static optional method mutates only the selected global" {
     files[1].bytes = lib ++ " &b;";
     try tests.checkFiles(&s, &files, "start", 7);
     try testing.expect(s.committed.?.reused != 0);
+}
+
+test "capturing a selected optional pointer mutates the chosen global across root edits" {
+    const root =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 { return lib.run(); }
+    ;
+    const lib =
+        \\const root = @import("root");
+        \\pub const Counter = struct {
+        \\    n: u8,
+        \\    fn bump(self: *Counter) void { self.n += 3; }
+        \\};
+        \\var a: Counter = .{ .n = 7 };
+        \\pub var b: Counter = .{ .n = 7 };
+        \\const fallback: *Counter = &a;
+        \\const Options = struct {
+        \\    const selected: ?*Counter = if (@hasDecl(root, "custom")) root.custom else fallback;
+        \\};
+        \\pub fn run() u8 {
+        \\    if (Options.selected) |p| p.bump();
+        \\    return a.n * 10 + b.n;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = lib },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 107);
+    files[0].bytes = root ++ "pub const custom: ?*lib.Counter = &lib.b;";
+    try tests.checkFiles(&s, &files, "start", 80);
+    try testing.expect(s.committed.?.reused != 0);
+    files[0].bytes = root ++ "pub const custom: *const lib.Counter = &lib.b;";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[0].bytes = root ++ "pub const custom: ?*lib.Counter = null;";
+    try tests.checkFiles(&s, &files, "start", 77);
+    files[0].bytes = root;
+    try tests.checkFiles(&s, &files, "start", 107);
 }
 
 test "method scalar reads replay sibling declarations in the current revision" {

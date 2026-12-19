@@ -128,6 +128,33 @@ test "null forwarded by an inline generic coerces to its optional pointer peer" 
     , "start", 42);
 }
 
+test "reflected default pointers retain their opaque payload through generic comparison" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn equal(comptime T: type, a: T, b: T) bool {
+        \\    if (@typeInfo(@typeInfo(T).pointer.child) != .@"opaque") return false;
+        \\    return a == b;
+        \\}
+        \\fn pair(a: ?*const anyopaque, b: ?*const anyopaque) bool {
+        \\    if (a) |x| {
+        \\        if (b) |y| return equal(@TypeOf(x, y), x, y);
+        \\        return false;
+        \\    }
+        \\    return b == null;
+        \\}
+        \\export fn start() u8 {
+        \\    const A = @Struct(.auto, null, &.{"x"}, &.{u8}, &@splat(.{}));
+        \\    const info = @typeInfo(A).@"struct";
+        \\    if (!pair(null, info.field_attrs[0].default_value_ptr)) return 1;
+        \\    var a: u8 = 1;
+        \\    var b: u8 = 2;
+        \\    if (!pair(&a, &a) or pair(&a, &b) or pair(null, &a)) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "reflected declarations pass as a slice of sentinel names" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -1296,6 +1323,44 @@ test "type names use the declaring method and each factory argument's own file" 
     try testing.expectEqual(0, try graph.execute(&.{}, &frames, &scratch, .{ .blocks = 2048 }, &mem));
 }
 
+test "a generic in another file names a pointer child from a test-local namespace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectEqualStrings("format.zig", (try s.supply(
+        \\test "local type" {
+        \\    const Scope = struct {
+        \\        const Item = struct {
+        \\            ptr: *Item = &Item.instance,
+        \\            var instance: Item = undefined;
+        \\        };
+        \\        fn check() !void {
+        \\            const item: Item = .{};
+        \\            try @import("format.zig").check(item.ptr);
+        \\        }
+        \\    };
+        \\    try Scope.check();
+        \\}
+    )).?);
+    try testing.expectEqual(null, try s.supply(
+        \\pub fn check(ptr: anytype) !void {
+        \\    switch (@typeInfo(@TypeOf(ptr))) {
+        \\        .pointer => |info| {
+        \\            const actual = @typeName(info.child) ++ "@";
+        \\            const expected = "root.test.local type.Scope.Item@";
+        \\            if (actual.len != expected.len) return error.Length;
+        \\            for (expected, 0..) |b, i| if (actual[i] != b) return error.Name;
+        \\        },
+        \\        else => @compileError("expected pointer"),
+        \\    }
+        \\}
+    ));
+    try s.generate();
+    const image = try s.finish();
+    defer gpa.free(image);
+    if (tests.native) try tests.executeOutput(image, .{ .exited = 0 }, "\x00");
+}
+
 test "type name borrows immutable scalar, pointer and prototype spellings" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -1463,6 +1528,82 @@ test "metadata projections preserve layout, field order and literal defaults" {
         \\    return @as(*const u8, @ptrCast(a.field_attrs[0].default_value_ptr)).*;
         \\}
     , "start", 43);
+}
+
+test "file block projections freeze arrays again after a layout edit" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const result = blk: {
+        \\    const info = @typeInfo(Elem).@"struct";
+        \\    var sizes: [2]usize = undefined;
+        \\    var aligns: [2]usize = undefined;
+        \\    for (info.field_types, info.field_attrs, 0..) |T, attrs, i| {
+        \\        sizes[i] = @sizeOf(T);
+        \\        aligns[i] = attrs.@"align" orelse @alignOf(T);
+        \\    }
+        \\    if (aligns[1] == 8) @compileError("bad alignment");
+        \\    break :blk .{ .sizes = sizes, .aligns = aligns };
+        \\};
+        \\export fn start() u8 {
+        \\    return @intCast(result.sizes[0] * 10 + result.aligns[1] + result.sizes[1]);
+        \\}
+    ;
+    try tests.checkSource(&s, "const Elem = struct { a: u32, b: u16 align(4) };\n" ++ body, "start", 46);
+    try testing.expectError(error.ComptimeError, s.compile("const Elem = struct { a: u32, b: u16 align(8) };\n" ++ body, "start"));
+    try tests.checkSource(&s, "const Elem = struct { a: u32, b: u16 align(16) };\n" ++ body, "start", 58);
+}
+
+test "ordinary comptime for pairs reflected types with edited field alignments" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const Scale = enum(i8) {
+        \\    small = -3, large = 7,
+        \\    fn units(self: Scale) usize { return if (self == .small) 8 else 16; }
+        \\};
+        \\export fn start() u8 {
+        \\    const result = comptime blk: {
+        \\        const info = @typeInfo(Elem).@"struct";
+        \\        const Entry = struct { size: usize, index: usize, alignment: usize };
+        \\        var data: [info.field_names.len]Entry = undefined;
+        \\        var largest: usize = 1;
+        \\        for (info.field_types, info.field_attrs, 0..) |T, attrs, i| {
+        \\            data[i] = .{ .size = @sizeOf(T), .index = i, .alignment = attrs.@"align" orelse @alignOf(T) };
+        \\            largest = @max(largest, data[i].alignment);
+        \\        }
+        \\        for (1..data.len) |i| {
+        \\            const item = data[i];
+        \\            var j: usize = i;
+        \\            while (j > 0 and data[j - 1].alignment < item.alignment) : (j -= 1) {
+        \\                data[j] = data[j - 1];
+        \\            }
+        \\            data[j] = item;
+        \\        }
+        \\        var bytes: [data.len]usize = undefined;
+        \\        var fields: [data.len]usize = undefined;
+        \\        for (data, 0..) |item, i| {
+        \\            bytes[i] = item.size;
+        \\            fields[i] = item.index;
+        \\        }
+        \\        const scale: Scale = if (largest == 8) .small else .large;
+        \\        break :blk .{ .bytes = bytes, .fields = fields, .scale = scale };
+        \\    };
+        \\    if (@TypeOf(result.scale) != Scale) return 6;
+        \\    if (result.fields[3] != 0 or result.bytes[3] != 1) return 1;
+        \\    if (@intFromEnum(result.scale) == -3) {
+        \\        if (result.fields[1] != 1 or result.fields[2] != 2) return 2;
+        \\        if (result.bytes[0] != 8 or result.bytes[2] != 2) return 3;
+        \\    } else {
+        \\        if (@intFromEnum(result.scale) != 7) return 7;
+        \\        if (result.fields[1] != 3 or result.fields[2] != 1) return 4;
+        \\        if (result.bytes[0] != 2 or result.bytes[2] != 4) return 5;
+        \\    }
+        \\    return @intCast(result.fields[0] * 10 + result.bytes[1] + result.scale.units());
+        \\}
+    ;
+    try tests.checkSource(&s, "const Elem = struct { a: u8, b: u32, c: u16 align(4), d: u64 };\n" ++ body, "start", 42);
+    try tests.checkSource(&s, "const Elem = struct { a: u8, b: u32, c: u16 align(16), d: u64 };\n" ++ body, "start", 44);
 }
 
 test "reified union fields retain layout and source order during reflection" {
@@ -4005,6 +4146,29 @@ test "copying a projected union keeps the payload's local slice borrow" {
     , "bad"));
 }
 
+test "a generic union method takes its value receiver through a pointer" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const Value = union(enum) {
+        \\    number: u64,
+        \\    other: u8,
+        \\    fn get(v: Value, comptime U: type) !U {
+        \\        return switch (v) {
+        \\            .number => |n| @intCast(n),
+        \\            else => error.Bad,
+        \\        };
+        \\    }
+        \\};
+        \\fn read(v: *const Value) !usize { return try v.get(usize); }
+        \\export fn start() usize {
+        \\    var x: Value = undefined;
+        \\    x = .{ .number = 91 };
+        \\    return read(&x) catch 1;
+        \\}
+    , "start", 91);
+}
+
 test "a union method snapshots its value receiver before evaluating later arguments" {
     var session = Session.init(gpa);
     defer session.deinit();
@@ -4503,6 +4667,22 @@ test "a method result resolves sibling error sets in its imported container" {
         },
     };
     try tests.checkFiles(&session, &files, "start", 42);
+}
+
+test "a qualified layout demand preserves a sibling's fallible record result" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const Cache = struct {
+        \\    const Entry = struct { line: u32, col: u32 };
+        \\    fn find(n: u32) !Entry { return .{ .line = 5, .col = n }; }
+        \\};
+        \\export fn start() u32 {
+        \\    const x: Cache.Entry = .{ .line = 9, .col = 33 };
+        \\    const y = Cache.find(x.col) catch return 0;
+        \\    return y.col + x.line;
+        \\}
+    , "start", 42);
 }
 
 test "a method parameter resolves a sibling record in its imported container" {

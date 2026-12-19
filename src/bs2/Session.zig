@@ -597,7 +597,7 @@ const Snapshot = struct {
                 bindings[index] = binding.dependency;
                 if (binding.dependency.target) |target| bindings[index].target = try target.clone(a);
                 const named: ?[]const u8 = if (binding.dependency.target != null) binding.decl.symbol else switch (binding.dependency.kind) {
-                    .extern_address => |name| try a.dupe(u8, name),
+                    .extern_address => |ext| try a.dupe(u8, ext.name),
                     .math => |name| name,
                     .error_name, .error_base => error_flow.Codes.symbol,
                     .error_strings => error_flow.Codes.names_symbol,
@@ -620,8 +620,9 @@ const Snapshot = struct {
                         if (binding.decl.decl.linkage == .@"extern") s.demandExtern(symbol);
                         try queue.demand(binding.decl, binding.dependency.instance_quota);
                     },
-                    .extern_address => {
-                        bindings[index].kind.extern_address = symbol;
+                    .extern_address => |ext| {
+                        bindings[index].kind.extern_address.name = symbol;
+                        if (ext.weak) relocations[index].weak_addend = 0;
                         if (binding.dependency.function_address) s.demandExtern(symbol);
                     },
                     .math => |name| {
@@ -760,6 +761,16 @@ const Snapshot = struct {
             try unit.aliases.append(a, .{ .name = name, .weak = true });
         }
         try s.checkRetention(session, scratch);
+        // Use this revision's reachable storage, including globals recovered
+        // by replay. A user module named os/linux.zig has a different owner.
+        s.startup.auxv = auxv: {
+            if (s.output == .object or s.output == .library) break :auxv null;
+            const linux = s.files.by_path.get(import_path.std_prefix ++ "os/linux.zig") orelse break :auxv null;
+            const index = linux.program.decls.getIndex("elf_aux_maybe") orelse break :auxv null;
+            const cell = linux.declaration(index);
+            if (cell.decl.linkage != .normal or cell.decl.kind != .@"var") break :auxv null;
+            break :auxv if (s.data.contains(cell.symbol)) cell.symbol else null;
+        };
         if (queue.selection != null) {
             s.tests = queue.tests.items;
             s.test_symbols = queue.symbols.items;
@@ -803,7 +814,7 @@ const Snapshot = struct {
     }
 
     fn rejectOutput(session: *Session, callee: *const Unit) !void {
-        const site = callee.retention.scratch_output.?.site;
+        const site = callee.retention.privateOutput().?;
         try session.saveDiagnostic(.at(callee.file, .{ .line = callee.line + site.line, .column = site.column }, .{ .expression_failure = error.UnsupportedBody }));
         return error.UnsupportedBody;
     }
@@ -812,10 +823,11 @@ const Snapshot = struct {
     // alias or an address-taken function has callers we cannot check.
     fn checkOutputs(s: *const Snapshot, session: *Session) !void {
         for (s.units.values()) |*u| {
-            if (u.retention.scratch_output != null and u.aliases.items.len != 0) return rejectOutput(session, u);
+            if (u.retention.privateOutput() != null and u.aliases.items.len != 0) return rejectOutput(session, u);
             for (u.bindings(), u.relocations) |*dep, r| {
                 if (!r.targetsCode()) continue;
                 const callee = s.units.getPtr(r.target) orelse continue;
+                if (callee.retention.packed_link != null and (r.kind != .call or !dep.borrowed_packed_receiver)) return rejectOutput(session, callee);
                 const output = callee.retention.scratch_output orelse continue;
                 if (r.kind != .call or dep.scratch_input != output.slot) return rejectOutput(session, callee);
             }
@@ -823,19 +835,19 @@ const Snapshot = struct {
         for (s.data.values()) |data| for (data.pointers) |ptr| {
             if (ptr.encoding != .callback64) continue;
             const callee = s.units.getPtr(ptr.target) orelse continue;
-            if (callee.retention.scratch_output != null) return rejectOutput(session, callee);
+            if (callee.retention.privateOutput() != null) return rejectOutput(session, callee);
         };
     }
 
-    // A returned address stays in this narrow-result frame: every call
-    // gets only stack allocations, and only those arguments can be written.
-    // A helper may pass loaded words to methods that cannot write at all.
+    // A narrow-result frame can lend loaded pointers to read-only leaves.
+    // Helpers that can write their arguments still need actual stack slots.
     fn closedFrame(s: *const Snapshot, u: *const Unit) bool {
-        if (!u.retention.stack_arguments) return false;
+        if (u.retention.writes != .frame) return false;
         for (u.bindings(), u.relocations) |*dep, r| {
-            if (!dep.local_records or r.kind != .call) return false;
+            if (r.kind != .call) return false;
             const helper = s.units.getPtr(r.target) orelse return false;
-            if (helper.retention.writes != .forwarding) return false;
+            if (helper.retention.writes == .reader) continue;
+            if (dep.record_arguments != .stack_slots or helper.retention.writes != .forwarding) return false;
             for (helper.relocations) |method| {
                 if (method.kind != .call) return false;
                 const leaf = s.units.getPtr(method.target) orelse return false;
@@ -843,6 +855,14 @@ const Snapshot = struct {
             }
         }
         return true;
+    }
+
+    fn blockingWait(s: *const Snapshot, caller: *const Unit, wait: u32, decoder: u32) bool {
+        const decode = s.units.getPtr(caller.relocations[decoder].target) orelse return false;
+        const wrapper = s.units.getPtr(caller.relocations[wait].target) orelse return false;
+        if (decode.retention.wait_body != .decoder or wrapper.retention.wait_body != .wait4) return false;
+        const syscall = s.units.getPtr(wrapper.relocations[wrapper.retention.wait_body.wait4].target) orelse return false;
+        return syscall.retention.wait_body == .syscall4;
     }
 
     // Recheck the resolved graph, including reused callers. A body edit
@@ -855,7 +875,11 @@ const Snapshot = struct {
         var expanded_calls = false;
         var outputs = false;
         for (units) |*u| {
-            if (u.retention.scratch_output != null) outputs = true;
+            if (u.retention.require_wait) |proof| if (!s.blockingWait(u, proof.wait, proof.decoder)) {
+                try session.saveDiagnostic(.at(u.file, .{ .line = u.line + proof.site.line, .column = proof.site.column }, .{ .lowering = "use of undefined value here causes illegal behavior" }));
+                return error.Uninitialized;
+            };
+            if (u.retention.privateOutput() != null) outputs = true;
             if (u.retention.check_indirect != null or u.retention.check_expanded != null) guarded = true;
             for (u.bindings(), u.relocations) |*dep, r| {
                 if (dep.expanded_borrow != null) expanded_calls = true;
@@ -863,6 +887,13 @@ const Snapshot = struct {
                     try session.saveDiagnostic(.at(u.file, .{ .line = u.line + proof.site.line, .column = proof.site.column }, .{ .expression_failure = error.UnsupportedBody }));
                     return error.UnsupportedBody;
                 };
+                if (dep.require_reads) |proof| {
+                    const callee = if (r.kind == .call) s.units.getPtr(r.target) else null;
+                    if (callee == null or !proof.slots.subsetOf(callee.?.retention.read_addresses)) {
+                        try session.saveDiagnostic(.at(u.file, .{ .line = u.line + proof.site.line, .column = proof.site.column }, .{ .expression_failure = error.UnsupportedBody }));
+                        return error.UnsupportedBody;
+                    }
+                }
                 const site = dep.check_retention orelse continue;
                 guarded = true;
                 if (!dep.require_view and dep.require_unused.count() == 0) continue;
@@ -882,6 +913,7 @@ const Snapshot = struct {
         var graph = try call_borrow.Retention.init(scratch, units.len + 1);
         for (units, 0..) |*u, i| {
             if (u.retention.stores_descriptor) graph.publish(i);
+            if (u.retention.forwards_descriptor) graph.forward(i);
             if (u.retention.calls_indirect) try graph.call(scratch, i, indirect);
             for (u.bindings(), u.relocations) |*dep, r| {
                 if (!r.targetsCode()) continue;
@@ -894,7 +926,7 @@ const Snapshot = struct {
                 };
                 // A helper linking only this frame's records cannot publish
                 // them. Recheck its writes even when the caller was reused.
-                if (dep.local_records and u.retention.writes == .frame and units[callee].retention.writes == .inputs) continue;
+                if (dep.record_arguments != .other and u.retention.writes == .frame and units[callee].retention.writes == .inputs) continue;
                 try graph.call(scratch, caller, callee);
             }
         }
@@ -910,7 +942,7 @@ const Snapshot = struct {
 
         for (units, 0..) |*u, i| {
             const site: Location = blk: {
-                if (u.retention.check_expanded) |site| if (graph.retains(i)) break :blk site;
+                if (u.retention.check_expanded) |site| if (graph.retainsLocal(i)) break :blk site;
                 if (u.retention.check_indirect) |site| if (graph.retains(indirect)) break :blk site;
                 const closed = s.closedFrame(u);
                 for (u.bindings(), u.relocations) |*dep, r| {
@@ -920,7 +952,7 @@ const Snapshot = struct {
                     // Check even graphs without publishers on every replay.
                     const proof = dep.sources;
                     const unused = units[target].retention.unused_inputs;
-                    const private = dep.local_records and u.retention.writes == .frame and units[target].retention.writes == .inputs;
+                    const private = dep.record_arguments != .other and u.retention.writes == .frame and units[target].retention.writes == .inputs;
                     if (private or closed or !graph.retains(target)) if (proof.fallback) |slots| {
                         if (slots.subsetOf(unused)) continue;
                     };

@@ -885,6 +885,50 @@ test "generic byte pointer casts check alignment and retain the self-link type" 
     try testing.expectError(error.TypeMismatch, s.begin(node ++ immutable ++ head ++ "8" ++ tail, "main"));
 }
 
+test "a loop copies a child record by value and keeps its local slice with the parent" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const types =
+        \\const Child = struct { tag: u8, data: []u8 };
+        \\const Parent = struct { guard: u64, child: Child };
+    ;
+    try tests.checkSource(&s, types ++
+        \\export fn start() u8 {
+        \\    var buf = [_]u8{ 7, 11 };
+        \\    var out: Parent = .{ .guard = 17, .child = undefined };
+        \\    var i: u8 = 0;
+        \\    while (i < 2) : (i += 1) {
+        \\        var item: Child = .{ .tag = i + 5, .data = &buf };
+        \\        out.child = item;
+        \\        item.tag = 99;
+        \\        item.data[1] += 4;
+        \\    }
+        \\    return @as(u8, @intCast(out.guard)) + out.child.tag + out.child.data[1];
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(types ++
+        \\const Other = struct { tag: u8, data: []u8 };
+        \\export fn start() u8 {
+        \\    var out: Parent = undefined;
+        \\    const item: Other = .{ .tag = 9, .data = undefined };
+        \\    out.child = item;
+        \\    return out.child.tag;
+        \\}
+    , "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(types ++
+        \\fn save(out: *Parent) void {
+        \\    var buf = [_]u8{ 7, 11 };
+        \\    const item: Child = .{ .tag = 9, .data = &buf };
+        \\    out.child = item;
+        \\}
+        \\export fn start() u8 {
+        \\    var out: Parent = undefined;
+        \\    save(&out);
+        \\    return out.child.data[0];
+        \\}
+    , "start"));
+}
+
 test "a nested record assignment updates both a prior alias and the original bytes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1018,6 +1062,32 @@ test "aligned many byte pointers borrow record storage without gaining write acc
     try tests.checkSource(&s, head ++ tail ++ "4" ++ end, "start", 73);
     try tests.checkSource(&s, head ++ tail ++ "1" ++ end, "start", error.ReachedUnreachable);
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "const " ++ tail ++ "4" ++ end, "start"));
+}
+
+test "a many byte pointer borrows incoming record elements without changing their identity" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Item = struct { name: []const u8, count: usize, bytes: [16]u8 };
+        \\const Other = struct { name: []const u8, count: usize, bytes: [16]u8 };
+        \\export fn start() usize {
+        \\    var a: [2]Item = undefined;
+        \\    a[1].count = 37;
+        \\    const p: [*]const u8 = @ptrCast(&a);
+    ;
+    const read = head ++
+        \\    return read(p, 2);
+        \\}
+        \\fn read(bytes: [*]const u8, n: usize) usize {
+    ;
+    const cast = read ++ "const ptr: [*]const Item = @ptrCast(@alignCast(bytes));";
+    const view = cast ++ "const items = ptr[0..n];";
+    const result = "return items[1].count + items.len; }";
+    try tests.checkSource(&s, view ++ result, "start", 39);
+    try testing.expectError(error.TypeMismatch, s.begin(view ++ "items[1].count = 45;" ++ result, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(cast ++ "const items: []const Other = ptr[0..n];" ++ result, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(read ++ "const items: [*]Item = @ptrCast(@alignCast(bytes)); return items[n-1].count; }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const items: [*]const Item = @ptrCast(@alignCast(p)); return items[1].count; }", "start"));
 }
 
 test "a nested receiver retains its alignment in a many-byte view" {
@@ -1864,6 +1934,28 @@ test "erased contexts cast to aligned many pointers to imported records" {
     , "start"));
 }
 
+test "a record returned with a pointer parameter borrows the caller's storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Child = struct { n: u32 };
+        \\const View = struct { ptr: *Child };
+        \\fn view(p: *Child) View { return .{ .ptr = p }; }
+    ;
+    try tests.checkSource(&s, prefix ++
+        \\export fn start() u32 {
+        \\    var c = Child{ .n = 11 };
+        \\    const v = view(&c);
+        \\    v.ptr.n = 42;
+        \\    return c.n;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++
+        \\fn bad() View { var c = Child{ .n = 11 }; return view(&c); }
+        \\export fn start() u32 { return bad().ptr.n; }
+    , "start"));
+}
+
 test "a returned record borrows through a pointer field of a value parameter" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -2028,6 +2120,34 @@ test "widening an indexed pointer needs both alignment and remaining storage" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "8" ++ tail, "start"));
 }
 
+test "a packed slice after an extern header preserves the element identity and bounds" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const pool =
+        \\const Pool = extern struct {
+        \\    next: ?*Pool,
+        \\    fn entries(p: *Pool, n: usize) []Entry {
+        \\        return @as([*]Entry, @ptrCast(p))[1..][0..n];
+        \\    }
+        \\    const Entry = packed struct(usize) { flags: u2, high: u62 };
+        \\};
+        \\const Other = packed struct(usize) { flags: u2, high: u62 };
+        \\fn get(p: *Pool, i: usize) error{Bad}!*
+    ;
+    const body =
+        \\ { return &p.entries(3)[i]; }
+        \\export fn start() usize {
+        \\    var data: [4]usize = undefined;
+        \\    const p: *Pool = @ptrFromInt(@intFromPtr(&data));
+        \\    return @intFromPtr(get(p,
+    ;
+    const head = pool ++ "Pool.Entry" ++ body;
+    const tail = ") catch unreachable) - @intFromPtr(&data); }";
+    try tests.checkSource(&s, head ++ "2" ++ tail, "start", 24);
+    try tests.checkSource(&s, head ++ "3" ++ tail, "start", error.OutOfBounds);
+    try testing.expectError(error.TypeMismatch, s.begin(pool ++ "Other" ++ body ++ "2" ++ tail, "start"));
+}
+
 test "record array field addresses check bounds and use the padded stride" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -2048,6 +2168,11 @@ test "record array field addresses check bounds and use the padded stride" {
     const tail = ")) - @intFromPtr(&data); }";
     try tests.checkSource(&s, types ++ body ++ "2" ++ tail, "start", 64);
     try tests.checkSource(&s, types ++ body ++ "3" ++ tail, "start", error.OutOfBounds);
+    const linked =
+        \\const Item = struct { _: void align(32) = {}, link: *usize };
+        \\const Pool = struct { items: [3]Item, tail: usize };
+    ;
+    try tests.checkSource(&s, linked ++ body ++ "1" ++ tail, "start", 32);
     try testing.expectError(error.TypeMismatch, s.begin(types ++
         \\fn get(p: *const Pool) *Item { return &p.items[1]; }
         \\export fn start() usize { return @intFromPtr(get(@ptrFromInt(4096))); }
@@ -3207,6 +3332,32 @@ test "a many pointer into an inline array follows the record's storage through c
     }
 }
 
+test "a loop lends a record with inline bytes until the callee exposes its address" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Owner = struct { ptr: *anyopaque };
+        \\const Entry = struct { data: [2]u8 };
+        \\fn loop(o: Owner) error{Bad}!usize {
+        \\    for (0..2) |_| {
+        \\        const entry = Entry{ .data = .{ 4, 42 } };
+        \\        return read(o, &entry);
+        \\    }
+        \\    return error.Bad;
+        \\}
+        \\export fn run() usize {
+        \\    var out: u8 = 0;
+        \\    return loop(.{ .ptr = &out }) catch 0;
+        \\}
+        \\fn read(o: Owner, entry: *const Entry) error{Bad}!usize {
+        \\    const dst: *u8 = @ptrCast(o.ptr);
+        \\    dst.* = entry.data[1];
+    ;
+    try tests.checkSource(&s, head ++ "return dst.*; }", "run", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "return @intFromPtr(entry); }", "run"));
+    try tests.checkSource(&s, head ++ "return entry.data[0]; }", "run", 4);
+}
+
 test "a setter cannot publish a nested inline array from a temporary record" {
     const head =
         \\const Inner = struct { data: [2]u8 };
@@ -3711,6 +3862,43 @@ test "a direct consumer cannot publish borrowed bytes through a caller's record"
         "r.saved = bytes;",
     }) |store| try testing.expectError(error.UnsupportedBody, s.begin(slice ++ head ++ store ++ " }", "start"));
     try tests.checkSource(&s, read, "start", 42);
+}
+
+test "a local loop record can accompany an unused handle until the callee saves its bytes" {
+    const setup =
+        \\const Sink = struct { saved: []const u8 };
+        \\const Handle = struct { ctx: *anyopaque };
+        \\export fn start() u8 {
+        \\    var sink = Sink{ .saved = "z" };
+        \\    return fill(&sink);
+        \\}
+        \\fn fill(ctx: *anyopaque) u8 {
+        \\    var bytes = [_]u8{21};
+        \\    var b = Buffer{ .bytes = &bytes, .n = 0 };
+        \\    const h = Handle{ .ctx = ctx };
+        \\    for (0..2) |_|
+    ;
+    const buffer =
+        \\    return b.n;
+        \\}
+        \\const Buffer = struct {
+        \\    bytes: []const u8,
+        \\    n: u8,
+    ;
+    inline for (.{
+        "b.add(h);\n" ++ buffer ++ "fn add(self: *Buffer, handle: Handle) void {",
+        "Buffer.add(h, &b, .{b.n});\n" ++ buffer ++ "fn add(handle: Handle, self: *Buffer, args: anytype) void { _ = args;",
+    }) |variant| {
+        const head = setup ++ " " ++ variant ++ "self.n += self.bytes[0];";
+        const consume = head ++ "_ = handle; } };";
+        const save = head ++ "const sink: *Sink = @ptrCast(@alignCast(handle.ctx)); sink.saved = self.bytes; } };";
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        try tests.checkSource(&s, consume, "start", 42);
+        try testing.expectError(error.UnsupportedBody, s.begin(save, "start"));
+        try testing.expectEqual(11, s.diagnostic.?.location.line);
+        try tests.checkSource(&s, consume, "start", 42);
+    }
 }
 
 test "an owned loop receiver still needs a non-retaining context on every revision" {
@@ -8220,6 +8408,47 @@ test "expanded calls check the erased input in the body even without a relocatio
     try tests.checkSource(&s, head ++ "_ = h; return .{ null, msgs[0].bytes[0] + n }; }", "start", 32);
 }
 
+test "a checked dispatch can consume a caller-backed message slice through an expanded wrapper" {
+    const head =
+        \\const Handle = struct { ptr: ?*anyopaque, ops: *const Ops };
+        \\const Ops = struct { run: *const fn (?*anyopaque, *Batch) void };
+        \\const Message = struct { bytes: []const u8 };
+        \\const Batch = struct { messages: []Message, bytes: []u8 };
+        \\fn run(_: ?*anyopaque, b: *Batch) void { b.bytes[0] += b.messages[0].bytes[0]; }
+        \\inline fn dispatch(b: *Batch, h: Handle) void { h.ops.run(h.ptr, b); }
+        \\inline fn send(h: Handle, msgs: []Message) u8 {
+        \\    var temp = [_]u8{35};
+        \\    var b = Batch{ .messages = msgs, .bytes = &temp };
+    ;
+    const tail =
+        \\    return b.bytes[0];
+        \\}
+        \\export fn start() u8 {
+        \\    var bytes = [_]u8{ 7, 42 };
+        \\    const h = Handle{ .ptr = null, .ops = &.{ .run = run } };
+        \\    var msgs = [_]Message{.{ .bytes = &bytes }};
+        \\    return send(h, &msgs);
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "dispatch(&b, h);" ++ tail, "start", 42);
+    inline for (.{
+        "if (h.ptr != null) return 2; dispatch(&b, h);",
+        "dispatch(&b, h); if (h.ptr != null) return 2;",
+        "dispatch(&b, h); dispatch(&b, h);",
+        "dispatch(&b, h); b.messages = msgs;",
+    }) |body| {
+        const edited = head ++ body ++ tail;
+        try testing.expectError(error.UnsupportedBody, s.begin(edited, "start"));
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        try testing.expectError(error.UnsupportedBody, fresh.begin(edited, "start"));
+        try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    }
+    try tests.checkSource(&s, head ++ "dispatch(&b, h); b.bytes[0] -= 3;" ++ tail, "start", 39);
+}
+
 test "an expanded inferred error edge can leave an incoming handle unused" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -8364,6 +8593,144 @@ test "a callee may index a local slice in a loop but cannot save the indexed add
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "out.bytes = b[i..]; } }", "start"));
     try tests.checkSource(&s, head ++ "out.n = b[i]; } }", "start", 35);
     try testing.expectEqual(2, s.committed.?.reused);
+}
+
+test "a fallible record call reads a temporary but only returns the other input across edits" {
+    const head =
+        \\const Options = struct {
+        \\    pad: u8, tag: u8,
+        \\    fn init(tag: u8) Options { return .{ .pad = 1, .tag = tag }; }
+        \\};
+        \\const Result = struct { link: ?*const Options, address: usize, tag: u8, bytes: []const u8 };
+        \\const Wrapper = struct { file: Result };
+        \\export fn start() u8 {
+        \\    const other = Options.init(7);
+        \\    const r = wrap(&other, 17) catch return 1;
+        \\    return r.file.tag;
+        \\}
+        \\fn wrap(other: *const Options, tag: u8) error{Bad}!Wrapper {
+        \\    const file = try load(other, &.init(tag));
+        \\    return .{ .file = file };
+        \\}
+        \\fn load(other: *const Options, opts: *const Options) error{Bad}!Result {
+        \\    var n = other.tag;
+        \\    for (0..2) |_| n += opts.tag;
+        \\    return .{ .bytes = "abc", .link = null, .address = @intFromPtr(
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "other), .tag = n }; }", "start", 41);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "opts), .tag = n }; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "&opts.tag), .tag = n }; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "if (n > 0) opts else other), .tag = n }; }", "start"));
+    try tests.checkSource(&s, head ++ "other), .tag = n + 1 }; }", "start", 42);
+    try testing.expectEqual(3, s.committed.?.reused);
+}
+
+test "a saved optional pointer may borrow the receiver's slice but not its own storage" {
+    const head =
+        \\const Item = struct { n: u8 };
+        \\const List = struct {
+        \\    items: []Item,
+        \\    other: Item,
+        \\    fn first(self: *const List) ?*const Item {
+        \\        return &self.
+    ;
+    const body =
+        \\;
+        \\    }
+        \\};
+        \\const Unit = struct { first: ?*const Item };
+        \\const Alloc = struct { ctx: *anyopaque };
+        \\fn save(out: *Unit, a: Alloc, unit: Unit) void {
+        \\    _ = a;
+        \\    out.first = unit.first;
+        \\}
+        \\fn scan(out: *Unit, a: Alloc, items: []Item) void {
+    ;
+    const loop =
+        \\    for (0..2) |_| {
+        \\        const list: List = .{ .items =
+    ;
+    const tail =
+        \\, .other = .{ .n = 9 } };
+        \\        const unit: Unit = .{ .first = list.first() };
+        \\        save(out, a, unit);
+        \\    }
+        \\}
+        \\var context: u8 = 1;
+        \\var data = [_]Item{.{ .n = 37 }};
+        \\export fn start() u8 {
+        \\    var out: Unit = .{ .first = null };
+        \\    scan(&out, .{ .ctx = &context }, &data);
+        \\    return out.first.?.n;
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const input = body ++ loop ++ "items" ++ tail;
+    const good = head ++ "items[0]" ++ input;
+    try tests.checkSource(&s, good, "start", 37);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "other" ++ input, "start"));
+    const local = body ++ "var buf = [_]Item{.{ .n = 3 }}; _ = items;" ++ loop ++ "&buf" ++ tail;
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "items[0]" ++ local, "start"));
+    try tests.checkSource(&s, good, "start", 37);
+}
+
+test "a nested snapshot can publish a definitely replaced slice in a loop" {
+    const head =
+        \\var context: u8 = 1;
+        \\const Attr = struct { id: u8 };
+        \\var data = [_]Attr{.{ .id = 21 }};
+        \\var initial = [_]Attr{.{ .id = 7 }};
+        \\const Alloc = struct { ctx: *anyopaque };
+        \\const Unit = struct { die: Die };
+        \\const Out = struct {
+        \\    n: usize, saved: []Attr,
+        \\    fn append(out: *Out, a: Alloc, unit: Unit) void {
+        \\        _ = a;
+        \\        out.saved = unit.die.attrs;
+        \\        out.n += unit.die.attrs[0].id;
+        \\    }
+        \\};
+        \\export fn start() usize {
+        \\    var out: Out = .{ .n = 0, .saved = &initial };
+        \\    scan(&out, .{ .ctx = &context }, &data);
+        \\    return out.n + out.saved[0].id;
+        \\}
+        \\fn scan(out: *Out, a: Alloc, input: []Attr) void {
+        \\    var buf = [_]Attr{.{ .id = 3 }};
+        \\    for (0..2) |_| {
+    ;
+    const init = head ++ "var die: Die = .{ .tag = 5, .attrs = &buf };";
+    const tail =
+        \\        out.append(a, unit);
+        \\    }
+        \\}
+        \\const Die = struct { tag: u64, attrs: []Attr };
+    ;
+    const snapshot = "const unit: Unit = .{ .die = die };" ++ tail;
+    const good = init ++ "die.attrs = input;" ++ snapshot;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, good, "start", 63);
+    inline for (.{
+        init ++ "die.attrs = input; die.attrs = &buf;" ++ snapshot,
+        init ++ "if (out.n == 0) die.attrs = input;" ++ snapshot,
+        init ++ "const alias = &die; die.attrs = input; alias.attrs = &buf;" ++ snapshot,
+        init ++ "const old = die; die.attrs = input; const unit: Unit = .{ .die = old };" ++ tail,
+        head ++ "var die: Die = .{ .attrs = &buf, .other = &buf }; die.other = input;" ++
+            "const unit: Unit = .{ .die = die }; out.append(a, unit); } } const Die = struct { attrs: []Attr, other: []Attr };",
+    }) |bad| {
+        try testing.expectError(error.UnsupportedBody, s.begin(bad, "start"));
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        try testing.expectError(error.UnsupportedBody, fresh.begin(bad, "start"));
+        try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+        try tests.checkSource(&fresh, good, "start", 63);
+    }
+    try tests.checkSource(&s, good, "start", 63);
+    try testing.expect(s.committed.?.reused != 0);
 }
 
 test "a loop lends an immutable record snapshot and a scalar option to an opaque destination" {
@@ -9261,6 +9628,35 @@ test "integer slice byte casts alias the selected words without changing their e
     if (tests.native) try tests.execute(image, .{ .exited = 22 });
 }
 
+test "factory slice result evaluates a method alignment and retains qualifiers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head = "const Sizes = struct { const A = struct { fn bytes() usize { return ";
+    const body =
+        \\; } }; };
+        \\fn Pool(comptime T: type) type {
+        \\    return struct {
+        \\        n: T,
+        \\        fn bytes(xs: []u32) []align(Sizes.A.bytes())
+    ;
+    const tail =
+        \\ u8 { return @ptrCast(xs); }
+        \\    };
+        \\}
+        \\export fn main() usize {
+        \\    var words = [_]u32{42};
+        \\    const b = Pool(u8).bytes(&words);
+    ;
+    const read = "return @typeInfo(@TypeOf(b)).pointer.attrs.@\"align\".? + b[0]; }";
+    const write = "b[0] = 7; return words[0]; }";
+    try tests.checkSource(&s, head ++ "4" ++ body ++ tail ++ write, "main", 7);
+    try tests.checkSource(&s, head ++ "4" ++ body ++ " allowzero" ++ tail ++ "if (@TypeOf(b) != []align(4) allowzero u8) return 1; return b[0]; }", "main", 42);
+    try tests.checkSource(&s, head ++ "2" ++ body ++ " const" ++ tail ++ read, "main", 44);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "2" ++ body ++ " const" ++ tail ++ write, "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "8" ++ body ++ tail ++ read, "main"));
+    try testing.expectError(error.OutOfRange, s.begin(head ++ "3" ++ body ++ tail ++ read, "main"));
+}
+
 test "aligned slice result edits update callers without extending a borrow" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -9832,6 +10228,35 @@ test "a single pointer contributes one element even when it contributes no bytes
         \\    return measure(void, &{}) + measure(u16, &123) + measure(struct { x: u32 }, &.{ .x = 42 });
         \\}
     , "main", 36);
+}
+
+test "borrowed bytes expose record fields and read-only byte descriptors in place" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const record = "const R = struct { data: []const u8, id: usize };";
+    const body =
+        \\fn edit(raw: [*]u8, n: usize) usize {
+        \\    const p: []R = @ptrCast(@alignCast(raw[0..n]));
+        \\    const q: []const R = @ptrCast(@alignCast(raw[0..72]));
+        \\    if (p.len != 2 or q.len != 3) return 0;
+        \\    p[1].id = 37;
+        \\    return q[1].id + q[1].data[1];
+        \\}
+        \\export fn start() usize {
+        \\    var items: [3]R = undefined;
+        \\    items[1] = .{ .data = "xy", .id = 17 };
+        \\    return edit(@ptrCast(&items), 48);
+        \\}
+    ;
+    try tests.checkSource(&s, record ++ body, "start", 158);
+    const cast = "const p: []R = @ptrCast(@alignCast(bytes)); return p.len; }";
+    const local = "export fn start() usize { var buf: [48]u8 align(8) = undefined; const bytes: []u8 = &buf; ";
+    const incoming = local ++ "return view(bytes); } fn view(bytes: []u8) usize { " ++ cast;
+    try tests.checkSource(&s, record ++ incoming, "start", 2);
+    inline for (.{ "[]u8", "[]const u16" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.begin("const R = struct { data: " ++ ty ++ ", id: usize };" ++ incoming, "start"));
+    }
+    try testing.expectError(error.TypeMismatch, s.begin(record ++ local ++ cast, "start"));
 }
 
 test "slice casts require whole elements and check alignment only on nonempty views" {

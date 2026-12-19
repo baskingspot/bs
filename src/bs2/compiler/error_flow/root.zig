@@ -417,10 +417,14 @@ fn checkedResult(zir: Zir, body: []const Inst.Index, ref: Inst.Ref, set: Inst.Re
             };
             if (prefix.len != 0) return error.UnsupportedSignature;
         },
-        .extended => if (body.len != 1 or switch (ty.data.extended.opcode) {
-            .this, .tuple_decl, .struct_decl, .closure_get => false,
-            else => true,
-        }) return error.UnsupportedSignature,
+        .extended => switch (ty.data.extended.opcode) {
+            .this, .union_decl, .struct_decl, .closure_get => if (body.len != 1) return error.UnsupportedSignature,
+            .tuple_decl => for (body[0 .. body.len - 1]) |step| switch (zir.instructions.items(.tag)[@backingInt(step)]) {
+                .decl_val, .ptr_type => {},
+                else => return error.UnsupportedSignature,
+            },
+            else => return error.UnsupportedSignature,
+        },
         .array_type => return .{ .error_set = set, .payload = ref, .array_body = body, .optional = false },
         .ptr_type => if (body.len != 1) {
             // Program validates the entire dimension expression with generic.fixedArray.
@@ -528,6 +532,7 @@ pub fn tryOperand(tree: Ast, zir: Zir, node: Ast.Node.Index, i: Inst.Index) erro
         .identifier => .stored,
         .deref => .deref,
         .array_access => if (tags[@backingInt(call)] == .elem_ptr_load) .expression else return error.UnsupportedBody,
+        .field_access => if (tags[@backingInt(call)] == .field_ptr_load) .expression else return error.UnsupportedBody,
         .@"if", .if_simple => if (tags[@backingInt(call)] == .block) .expression else return error.UnsupportedBody,
         .unwrap_optional => if (tags[@backingInt(call)] == .optional_payload_safe) .expression else return error.UnsupportedBody,
         .builtin_call_two, .builtin_call_two_comma => switch (tags[@backingInt(call)]) {

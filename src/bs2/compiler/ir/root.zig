@@ -1021,7 +1021,7 @@ pub const Function = struct {
         return if (kind == .merge) kind.merge.branch else null;
     }
 
-    fn parent(f: Function, block: usize) !usize {
+    pub fn parent(f: Function, block: usize) !usize {
         if (f.split(block)) |branch| return branch;
         // Only entry dominates the header, even on later iterations.
         if (block > 0 and f.blocks[block - 1].exit == .enter) return block - 1;

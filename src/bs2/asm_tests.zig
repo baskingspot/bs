@@ -449,6 +449,36 @@ test "identical local method names in separate comptime blocks keep distinct bod
     }
 }
 
+test "a selected extern alias reaches only its chosen namespace's weak export" {
+    const gpa = testing.allocator;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const api = @import("api.zig");
+        \\export fn answer() usize {
+        \\    const pick = if (@import("builtin").link_libc) unreachable else api.pick;
+        \\    return pick(29);
+        \\}
+    ;
+    const api =
+        \\pub const pick = if (selected) struct {
+        \\    comptime { @export(&impl, .{ .name = "hook", .linkage = .weak }); }
+        \\    extern fn hook(x: usize) usize;
+        \\}.hook else fallback;
+        \\fn impl(x: usize) callconv(.c) usize { return x + 13; }
+        \\fn fallback(x: usize) callconv(.c) usize { return x + 1; }
+    ;
+    const strong = "export fn hook(x: usize) usize { return x + 7; }";
+    inline for (.{ root, root ++ strong, root }, .{ true, true, false }, .{ 42, 36, 30 }) |caller, selected, expected| {
+        const image = try s.compileFiles(&.{
+            .{ .path = "root.zig", .bytes = caller },
+            .{ .path = "api.zig", .bytes = api ++ if (selected) "const selected = true;" else "const selected = false;" },
+        }, "answer");
+        defer gpa.free(image);
+        if (tests.native) try tests.execute(image, .{ .exited = expected });
+    }
+}
+
 test "weak function exports yield to live strong definitions without replacing the local body" {
     const gpa = testing.allocator;
     var s = Session.init(gpa);
@@ -708,6 +738,87 @@ test "paired syscalls bind reversed inputs and cannot spill between instructions
         _ = try s.request("root.zig", null);
         try testing.expectError(error.UnsupportedAssembly, s.supply(&edited));
     }
+}
+
+test "only blocking wait success proves a private status read across revisions" {
+    const source =
+        \\fn invoke(n: usize, a: usize, b: usize, c: usize, d: usize) usize {
+        \\    return asm volatile ("syscall"
+        \\        : [out] "={rax}" (-> u64),
+        \\        : [nr] "{rax}" (n), [first] "{rdi}" (a), [second] "{rsi}" (b),
+        \\          [third] "{rdx}" (c), [fourth] "{r10}" (d),
+        \\        : .{ .rcx = true, .r11 = true, .memory = true });
+        \\}
+        \\fn collect(pid: i32, out: *i32, flags: u32, usage: usize) usize {
+        \\    return invoke(61, @as(u32, @bitCast(pid)), @intFromPtr(out), flags, usage);
+        \\}
+        \\fn decode(rc: usize) u16 {
+        \\    const x: i64 = @bitCast(rc);
+        \\    return @intCast(if (x > -4096 and x < 0) -x else 0);
+        \\}
+        \\fn reset(p: *i32) void { p.* = 17; }
+        \\fn ignore(_: *i32) void {}
+        \\fn fake(_: i32, _: *i32, _: u32, _: usize) usize { return 1; }
+        \\export fn start() u8 {
+        \\    var status: i32 = undefined;
+        \\    switch (decode(collect(-1, &status, 0, 0))) {
+        \\        0 => { return @truncate(@as(u32, @bitCast(status))); },
+        \\        else => return 9,
+        \\    }
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(source, "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 9 });
+    for ([_][2][]const u8{
+        .{ "&status, 0", "&status, 1" },
+        .{ "0 =>", "4 =>" },
+        .{ "0 => { return @truncate(@as(u32, @bitCast(status))); },\n        else => return 9", "0 => return 9, else => return @truncate(@as(u32, @bitCast(status)))" },
+        .{ "switch (decode(collect(-1, &status, 0, 0)))", "ignore(&status); switch (decode(0))" },
+        .{ "return @truncate", "reset(&status); return @truncate" },
+        .{ "return @truncate", "ignore(&status); return @truncate" },
+        .{ "return @truncate", "const p = &status; p.* = 17; return @truncate" },
+        .{ "return @truncate", "if (@intFromPtr(&status) == 1) return 3; return @truncate" },
+        .{ "return @truncate", "const p = &status; p.* = undefined; return @truncate" },
+        .{ "return @truncate", "status = undefined; return @truncate" },
+        .{ "decode(collect(", "decode(fake(" },
+        .{ "invoke(61", "invoke(39" },
+        .{ "flags, usage", "flags | 1, usage" },
+        .{ "x < 0", "x < -1" },
+        .{ "x > -4096", "x > -4095" },
+        .{ "x < 0", "x < 0 and x != -123" },
+        .{ "{rdi}\" (a), [second] \"{rsi}\" (b)", "{rdi}\" (b), [second] \"{rsi}\" (a)" },
+    }) |edit| {
+        const changed = try std.mem.replaceOwned(u8, testing.allocator, source ++ "\x00", edit[0], edit[1]);
+        defer testing.allocator.free(changed);
+        const input = changed[0 .. changed.len - 1 :0];
+        try testing.expectError(error.Uninitialized, s.begin(input, "start"));
+        var clean = Session.init(testing.allocator);
+        defer clean.deinit();
+        try testing.expectError(error.Uninitialized, clean.begin(input, "start"));
+    }
+    // Each successful revision changes one body, even after failed edits.
+    for ([_][2][]const u8{
+        .{ "x > -4096", "x >= -4095" },
+        .{ "@bitCast(status))", "@bitCast(status)) >> 8" },
+        .{ "x < 0", "x <= -1" },
+    }) |edit| {
+        const changed = try std.mem.replaceOwned(u8, testing.allocator, source ++ "\x00", edit[0], edit[1]);
+        defer testing.allocator.free(changed);
+        try s.begin(changed[0 .. changed.len - 1 :0], "start");
+        try testing.expectEqual(3, s.state.building.reused);
+        s.cancel();
+    }
+    // Exercise the kernel write, not just ECHILD. Linux x86_64 fork is 57.
+    const child = try std.mem.replaceOwned(u8, testing.allocator, source ++ "\x00", "var status:", "if (invoke(57, 0, 0, 0, 0) == 0) return 37; var status:");
+    defer testing.allocator.free(child);
+    const shifted = try std.mem.replaceOwned(u8, testing.allocator, child, "@bitCast(status))", "@bitCast(status)) >> 8");
+    defer testing.allocator.free(shifted);
+    const success = try s.compile(shifted[0 .. shifted.len - 1 :0], "start");
+    defer testing.allocator.free(success);
+    if (tests.native) try tests.execute(success, .{ .exited = 37 });
 }
 
 test "volatile syscall places independent words by constraint and preserves live inputs" {

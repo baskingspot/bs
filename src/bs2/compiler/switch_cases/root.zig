@@ -122,6 +122,11 @@ pub const Selection = struct {
         return (try reader.arm(sel.body, sel.index, false)).result;
     }
 
+    pub fn valueArm(sel: Selection, zir: Zir, target: Inst.Index) !Arm {
+        const reader: Reader = .{ .zir = zir, .target = target, .offset = 0, .mode = .return_expression };
+        return reader.arm(sel.body, sel.index, false);
+    }
+
     pub fn breakValue(sel: Selection, zir: Zir, sw: Inst.Index, mode: Mode) !Inst.Ref {
         const reader: Reader = .{ .zir = zir, .target = sw, .offset = 0, .mode = mode };
         return (try reader.arm(sel.body, sel.index, false)).result;
@@ -375,7 +380,7 @@ pub fn directExit(zir: Zir, body: []const Inst.Index, tag: Inst.Tag) ?Inst.Index
     return last;
 }
 
-pub const Mode = union(enum) { expression, inferred, initializer, return_expression, returns, error_statement, statement, known_statement, loop_statement, dispatch, inline_loop, catch_return, catch_label: Inst.Index, catch_loop: struct { exit: ?Inst.Index, step: Inst.Index }, break_value: Inst.Index, break_operand: Inst.Index };
+pub const Mode = union(enum) { expression, inferred, initializer, return_expression, returns, error_statement, statement, known_statement, loop_statement, dispatch, inline_loop, catch_return, catch_record, catch_label: Inst.Index, catch_loop: struct { exit: ?Inst.Index, step: Inst.Index }, break_value: Inst.Index, break_operand: Inst.Index };
 
 /// A switch continue replaces the operand. A break (including AstGen's
 /// implicit prong break) supplies the result instead. Neither may consume
@@ -421,6 +426,8 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
     const by_value = mode == .dispatch or (value_operand and mode != .inline_loop);
     const specialize = (scalar or closed_tags != null) and mode != .dispatch;
     const inline_else = (specialize or (open_tags != null and mode != .dispatch)) and block.else_case != null and block.else_case.?.is_inline;
+    // Record bindings keep the strict label checks of .returns, even
+    // when their handler contributes a value instead of returning.
     const recovery = tag == .switch_block_err_union and (mode == .catch_return or mode == .catch_label or mode == .catch_loop);
     const errors = named and !value_operand and mode != .dispatch;
     const residual = if (block.else_case) |fallback| errors and fallback.capture == .by_val and labels.count() != null else false;
@@ -897,7 +904,7 @@ const Reader = struct {
             const last = r.zir.instructions.items(.tag)[@backingInt(raw[raw.len - 1])];
             reader.mode = if (last == .@"break") .expression else .returns;
         }
-        const recovery = r.mode == .catch_return or r.mode == .catch_label or r.mode == .catch_loop;
+        const recovery = r.mode == .catch_return or r.mode == .catch_record or r.mode == .catch_label or r.mode == .catch_loop;
         const exits = reader.mode == .returns or recovery or reader.mode == .error_statement;
         const catching = r.zir.instructions.items(.tag)[@backingInt(r.target)] == .switch_block_err_union or r.mode == .error_statement or r.mode == .catch_label;
         if (forwarding and exits and r.forward(body, capture)) return .init(body, capture, index);
@@ -1014,6 +1021,7 @@ const Reader = struct {
                 }
             };
         }
+        var result_arm: Arm = .init(body, value, index);
         // Sema follows the result ref. Never let it skip an independent
         // statement, a nested block or a store through a result pointer.
         for (body[0 .. body.len - 1], 1..) |i, next| switch (r.zir.instructions.items(.tag)[@backingInt(i)]) {
@@ -1045,6 +1053,7 @@ const Reader = struct {
                 const ptr = r.zir.instructions.get(@backingInt(field.lhs.toIndex() orelse return error.UnsupportedExpression));
                 if (ptr.tag != .ref or ptr.data.un_tok.operand != i.toRef()) return error.UnsupportedExpression;
             },
+            .ptr_from_int => if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedExpression,
             .block, .@"try" => |tag| {
                 // A conditional or try must be on the result walk. Otherwise
                 // lowering the result alone could silently skip an effect.
@@ -1052,6 +1061,14 @@ const Reader = struct {
                     const block = r.zir.extraData(Inst.Block, r.zir.instructions.items(.data)[@backingInt(i)].pl_node.payload_index);
                     const nested = r.zir.bodySlice(block.end, block.data.body_len);
                     if (nested.len == 0) return error.UnsupportedExpression;
+                    // Preserve the labeled scope for Sema to run on this error edge.
+                    if (r.mode == .catch_record) {
+                        if (source != i.toRef()) return error.UnsupportedExpression;
+                        reader.target = i;
+                        result_arm.result = try reader.result(nested, .@"break");
+                        result_arm.value_block = i;
+                        continue;
+                    }
                     if (r.zir.instructions.items(.tag)[@backingInt(nested[nested.len - 1])] != .condbr) {
                         try r.voidBlock(i, nested);
                         continue;
@@ -1106,7 +1123,7 @@ const Reader = struct {
                     .restore_err_ret_index, .int_from_error => {},
                     .std_lang_value => if (ext.small != @backingInt(Inst.StdLangValue.clobbers) and ext.small != @backingInt(Inst.StdLangValue.signedness) and ext.small != @backingInt(Inst.StdLangValue.reduce_op)) return error.UnsupportedExpression,
                     .select => if (!r.suppliesResult(i, body[next], value) and !r.selectResult(i.toRef(), body[next..], value)) return error.UnsupportedExpression,
-                    .struct_decl, .enum_decl, .union_decl, .opaque_decl => if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedExpression,
+                    .closure_get, .struct_decl, .enum_decl, .union_decl, .opaque_decl => if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedExpression,
                     // Never skip a volatile instruction independent of the arm result.
                     .@"asm", .asm_expr => if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedAssembly,
                     else => return error.UnsupportedExpression,
@@ -1156,7 +1173,7 @@ const Reader = struct {
             .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .clz, .ctz, .pop_count, .byte_swap, .bit_reverse => {},
             else => return error.UnsupportedExpression,
         };
-        return .init(body, value, index);
+        return result_arm;
     }
 
     fn itemRef(r: Reader, body: []const Inst.Index, kind: enum { name, integer, enumeration }) !Inst.Ref {

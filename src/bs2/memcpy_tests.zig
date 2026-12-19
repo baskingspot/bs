@@ -7,6 +7,89 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "record copies preserve optional byte views and cannot publish a caller's stack" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const record = "const R = struct { name: ?[]const u8, id: u8 };";
+    const copy = "fn copy(dst: []R, src: []const R) void { @memcpy(dst[0..src.len], src); }";
+    const entry =
+        \\export fn main() u8 {
+        \\    const src = [_]R{ .{ .name = null, .id = 2 }, .{ .name = "hi", .id = 9 } };
+        \\    var dst: [3]R = undefined;
+        \\    copy(&dst, &src);
+        \\    if (dst[0].name != null or dst[1].name.?.len != 2) return 1;
+        \\    return dst[1].name.?[1] + dst[0].id;
+        \\}
+    ;
+    try tests.checkSource(&s, record ++ copy ++ entry, "main", 107);
+    const read_only = "fn copy(dst: []const R, src: []const R) void { @memcpy(dst[0..src.len], src); }";
+    try testing.expectError(error.UnsupportedBody, s.begin(record ++ read_only ++ entry, "main"));
+    const escape =
+        \\fn escape(dst: []R) void {
+        \\    var buf = [_]u8{ 9, 15 };
+        \\    const src = [_]R{.{ .name = &buf, .id = 9 }};
+        \\    copy(dst, &src);
+        \\}
+        \\export fn main() u8 {
+        \\    var dst: [1]R = undefined;
+        \\    escape(&dst);
+        \\    return dst[0].name.?[1];
+        \\}
+    ;
+    try testing.expectError(error.UnsupportedBody, s.begin(record ++ copy ++ escape, "main"));
+}
+
+test "external byte storage relocates a record with an opaque optional error payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const api =
+        \\const Mode = enum { special };
+        \\pub fn List(comptime T: type) type { return Make(T, null); }
+        \\fn bytes(items: anytype) []u8 { return @ptrCast(items); }
+        \\inline fn relocate(comptime T: type, dst: [*]align(8) u8, src: []u8) usize {
+        \\    const ptr: [*]align(@alignOf(T)) T = @ptrCast(dst);
+        \\    const items: []align(@alignOf(T)) T = @ptrCast(@alignCast(src));
+        \\    @memcpy(ptr[0..items.len], items);
+        \\    return src.len;
+        \\}
+        \\fn Make(comptime T: type, comptime mode: ?Mode) type {
+        \\    return struct {
+        \\        items: Slice,
+        \\        const Slice = if (mode) |_| []const T else []T;
+        \\        pub fn move(self: *@This(), dst: [*]align(8) u8) usize {
+        \\            const src = bytes(self.items);
+        \\            return relocate(T, dst, src);
+        \\        }
+        \\    };
+        \\}
+    ;
+    const root =
+        \\const api = @import("api.zig");
+        \\const Payload = struct { data: []u8 };
+        \\const E = error{Bad};
+        \\const Entry = struct { n: usize, state: ?(E!Payload) };
+        \\const State = struct { list: api.List(Entry) };
+        \\const Raw = struct { items: []usize };
+        \\fn move(s: *State, dst: [*]align(8) u8) usize { return s.list.move(dst); }
+        \\export fn start() usize {
+        \\    var src = [_]usize{ 2, 0, 0, 0, 0 };
+        \\    var dst = [_]usize{ 0, 0, 0, 0, 0 };
+        \\    var raw: Raw = .{ .items = src[0..1] };
+        \\    const size = move(@ptrCast(&raw), @ptrCast(&dst));
+        \\    return size + dst[0];
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = api },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    var weak = api.*;
+    try testing.expectEqual(2, std.mem.replace(u8, api, "align(8)", "align(1)", &weak));
+    files[1].bytes = &weak;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "many destinations move whole overlapping rows, padded records and vectors" {
     var s = Session.init(gpa);
     defer s.deinit();

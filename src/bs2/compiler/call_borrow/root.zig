@@ -8,28 +8,67 @@ const testing = std.testing;
 
 const ir = @import("ir");
 
-// A constant descriptor in a fresh literal cannot publish a caller address.
+pub const Descriptor = enum { constant, input, unknown };
+
+// Look for writeSliceField's complete pair in the current block. A call
+// or an indirect store may have replaced either word through an alias.
+pub fn replacedSlice(values: []const ir.Value, blocks: []const ir.Block, ptr: ir.Ref, offset: u32) bool {
+    if (values[ptr].kind != .alloc) return false;
+    const start = if (blocks.len == 0) 0 else blocks[blocks.len - 1].end;
+    var i = values.len;
+    while (i > start) {
+        i -= 1;
+        switch (values[i].kind) {
+            .alloc, .constant, .load, .binary, .data => {},
+            .store => |st| {
+                if (st.ptr != ptr) {
+                    if (values[st.ptr].kind != .alloc) return false;
+                    continue;
+                }
+                if (i == start or st.offset != offset + 8 or values[i].width != .qword) return false;
+                const prev = values[i - 1];
+                if (prev.kind != .store or prev.width != .qword) return false;
+                const address = prev.kind.store;
+                return address.ptr == ptr and address.offset == offset and address.nonlocal_pointer;
+            },
+            else => return false,
+        }
+    }
+    return false;
+}
+
+// Forwarding an input can publish a caller address, but not this frame's.
 // Check both words and exclude aliases, overlapping stores and back edges.
-pub fn constantDescriptor(values: []const ir.Value, blocks: []const ir.Block, ptr: ir.Ref, offset: u32) bool {
-    if (blocks.len != 0 and blocks[blocks.len - 1].end > ptr) return false;
+pub fn descriptor(values: []const ir.Value, blocks: []const ir.Block, ptr: ir.Ref, offset: u32) Descriptor {
+    if (blocks.len != 0 and blocks[blocks.len - 1].end > ptr) return .unknown;
     const base = values[ptr].kind;
-    if (base != .alloc or offset > base.alloc.size or base.alloc.size - offset < 16) return false;
+    if (base != .alloc or offset > base.alloc.size or base.alloc.size - offset < 16) return .unknown;
+    var source: Descriptor = .constant;
     var address = false;
     var length = false;
     for (values[ptr + 1 ..]) |v| switch (v.kind) {
-        .constant => {},
+        .constant, .data => {},
         .store => |st| {
-            if (st.ptr != ptr or values[st.value].kind != .constant) return false;
+            if (st.ptr != ptr) return .unknown;
+            switch (values[st.value].kind) {
+                .constant => {},
+                .parameter => source = .input,
+                else => return .unknown,
+            }
             if (st.offset >= offset + 16 or st.offset +| (@backingInt(v.width) / 8) <= offset) continue;
-            if (v.width != .qword) return false;
-            if (st.offset == offset) address = true else if (st.offset == offset + 8) length = true else return false;
+            if (v.width != .qword) return .unknown;
+            if (st.offset == offset and !address) {
+                address = true;
+            } else if (st.offset == offset + 8 and !length) {
+                length = true;
+            } else return .unknown;
         },
-        else => return false,
+        else => return .unknown,
     };
-    return address and length;
+    return if (address and length) source else .unknown;
 }
 
-test "a literal descriptor needs both constant words and an unaliased allocation" {
+test "a literal descriptor needs both words and an unaliased allocation" {
     var values = [_]ir.Value{
         .{ .width = .qword, .kind = .{ .parameter = 0 } },
         .{ .width = .qword, .kind = .{ .alloc = .{ .size = 24, .alignment = 8 } } },
@@ -39,14 +78,16 @@ test "a literal descriptor needs both constant words and an unaliased allocation
         .{ .width = .qword, .kind = .{ .store = .{ .ptr = 1, .offset = 16, .value = 3 } } },
         .{ .width = .qword, .kind = .{ .copy = 1 } },
     };
-    try testing.expect(constantDescriptor(values[0..6], &.{}, 1, 8));
-    try testing.expect(!constantDescriptor(values[0..5], &.{}, 1, 8));
-    try testing.expect(!constantDescriptor(&values, &.{}, 1, 8));
-    values[5].kind.store.value = 0;
-    try testing.expect(!constantDescriptor(values[0..6], &.{}, 1, 8));
-    values[5].kind.store.value = 3;
+    try testing.expectEqual(.constant, descriptor(values[0..6], &.{}, 1, 8));
+    try testing.expectEqual(.unknown, descriptor(values[0..5], &.{}, 1, 8));
+    try testing.expectEqual(.unknown, descriptor(&values, &.{}, 1, 8));
+    values[4].kind.store.value = 0;
+    try testing.expectEqual(.input, descriptor(values[0..6], &.{}, 1, 8));
+    values[4].kind.store.value = 1;
+    try testing.expectEqual(.unknown, descriptor(values[0..6], &.{}, 1, 8));
+    values[4].kind.store.value = 2;
     values[4].kind.store.offset = 4;
-    try testing.expect(!constantDescriptor(values[0..6], &.{}, 1, 8));
+    try testing.expectEqual(.unknown, descriptor(values[0..6], &.{}, 1, 8));
 }
 
 // Ordinary tables use their 32-bit IR base. The caller proves the two
@@ -126,7 +167,10 @@ pub fn classifyWrites(f: ir.Function, pointer_result: bool) Writes {
         .constant, .loop_param, .merge, .binary, .bounds, .shift, .widen, .narrow, .copy => {},
         // A failure records the site's PC, never the status operand.
         .trace_push => {},
-        .parameter, .load => frame = false,
+        .parameter => frame = false,
+        .load => |load| if (f.values[load.ptr].kind != .alloc) {
+            frame = false;
+        },
         .alloc => inputs = false,
         .store => |st| {
             const ptr = f.values[st.ptr].kind;
@@ -302,7 +346,7 @@ test "each alias and back edge word needs a proof, even next to incoming destina
 // every back edge that can feed it. Stack addresses may only name memory
 // operands, never values. Exclude incoming words too: a caller can pass a
 // borrow through an integer. Check transfers rather than chasing cyclic phis.
-pub fn privateStack(f: ir.Function, store: usize) bool {
+pub fn privateStack(f: ir.Function, store: usize, output: ?ir.Ref) bool {
     if (store >= f.blocks.len) return false;
     var last = store;
     for (f.blocks[store..], store..) |block, i| {
@@ -321,7 +365,8 @@ pub fn privateStack(f: ir.Function, store: usize) bool {
     for (f.values[0..f.blocks[last].end]) |v| switch (v.kind) {
         .parameter, .constant, .alloc, .loop_param, .merge => {},
         .load => |l| if (f.values[l.ptr].kind == .parameter) return false,
-        .store => |st| if (f.values[st.ptr].kind != .alloc or addressSource(f, st.value)) return false,
+        .store => |st| if ((st.ptr != output and f.values[st.ptr].kind != .alloc) or addressSource(f, st.value)) return false,
+        .trace_push => |status| if (addressSource(f, status)) return false,
         .binary => |b| if (addressSource(f, b.lhs) or addressSource(f, b.rhs)) return false,
         .widen => |ref| if (addressSource(f, ref)) return false,
         .call => |call| {
@@ -431,6 +476,13 @@ pub fn recordInputs(f: ir.Function) Inputs {
     return scanInputs(f, .record, null);
 }
 
+// Only the address is private. Loads and copies read the contents, whose
+// lifetime the caller checked separately. Charge every incoming edge before
+// an address can lose its identity in a merge or loop parameter.
+pub fn readAddresses(f: ir.Function) Inputs {
+    return scanInputs(f, .address, null);
+}
+
 pub fn byteUses(f: ir.Function) ByteUses {
     var uses: ByteUses = .empty;
     uses.safe = scanInputs(f, .bytes, &uses);
@@ -451,9 +503,70 @@ pub const Expansion = struct {
     pub fn unused(f: Expansion) bool {
         return f.required.subsetOf(scanInputs(f, .unused, null));
     }
+
+    pub const Dispatch = struct { start: usize, end: usize, handle: ir.Ref };
+
+    // The nested expansion already proved the callback's receiver and
+    // handle. Check all other instructions, block edges and the result.
+    pub fn onlyDispatch(f: Expansion, first: usize, dispatch: Dispatch, slot: usize) bool {
+        if (dispatch.start < first or dispatch.end > first + f.values.len) return false;
+        if (f.required.count() != 1 or f.inputs[f.required.findFirstSet().?] != dispatch.handle) return false;
+        const ptr = f.inputs[slot];
+        if (ptr == dispatch.handle) return false;
+        var rest = f;
+        rest.required.set(slot);
+        // The slice pointer may only initialize private storage once.
+        const before = f.values[0 .. dispatch.start - first];
+        for (before, 0..) |v, index| {
+            if (v.kind != .store or v.kind.store.value != ptr) continue;
+            const dst = v.kind.store.ptr;
+            if (dst < first or before[dst - first].kind != .alloc) return false;
+            rest.values = before[0..index];
+            if (!rest.unused()) return false;
+            rest.blocks = &.{};
+            rest.values = before[index + 1 ..];
+            break;
+        } else return false;
+        if (!rest.unused()) return false;
+        rest.values = f.values[dispatch.end - first ..];
+        return rest.unused();
+    }
+
+    // The handle is copied, but the receiver must reach the callback by its
+    // original address. Sema checks that any remaining arguments are passed
+    // by value. Only their private construction may write memory here.
+    pub fn dispatches(f: Expansion, first: usize, site: ir.Ref, receiver: ir.Ref, handle: ir.Ref) bool {
+        if (site < first or site - first >= f.values.len or receiver == handle) return false;
+        for (f.values, first..) |v, index| switch (v.kind) {
+            .alloc, .constant, .load, .merge, .trace_push => {},
+            .store => |st| {
+                if (st.ptr < first or f.values[st.ptr - first].kind != .alloc) return false;
+                if (st.value < first) return false;
+                switch (f.values[st.value - first].kind) {
+                    .constant, .load => {},
+                    else => return false,
+                }
+            },
+            .call => |call| {
+                if (index != site or call.len < 2 or call.abi.extended_result != null) return false;
+                const args = f.arguments[call.start..][0..call.len];
+                if (args[1] != receiver or f.loadBase(first, args[0]) != handle) return false;
+                const table = f.loadBase(first, call.target orelse return false) orelse return false;
+                if (f.loadBase(first, table) != handle) return false;
+            },
+            else => return false,
+        };
+        return f.values[site - first].kind == .call;
+    }
+
+    fn loadBase(f: Expansion, first: usize, ref: ir.Ref) ?ir.Ref {
+        if (ref < first) return null;
+        const v = f.values[ref - first];
+        return if (v.kind == .load and v.width == .qword) v.kind.load.ptr else null;
+    }
 };
 
-const Scan = enum { unused, bytes, scalar, record };
+const Scan = enum { unused, bytes, scalar, record, address };
 
 fn scanInputs(f: anytype, comptime mode: Scan, bytes: ?*ByteUses) Inputs {
     const expanded = @TypeOf(f) == Expansion;
@@ -482,6 +595,7 @@ fn scanInputs(f: anytype, comptime mode: Scan, bytes: ?*ByteUses) Inputs {
             for (f.arguments[c.start..][0..c.len]) |arg| scan.use(arg);
         },
         .load => |l| {
+            if (mode == .address) continue;
             if (mode == .scalar and f.values[l.ptr].kind == .parameter) continue;
             if (mode == .record and (f.values[l.ptr].kind == .parameter or v.width == .byte)) continue;
             if (bytes != null and v.width == .byte) continue;
@@ -492,18 +606,21 @@ fn scanInputs(f: anytype, comptime mode: Scan, bytes: ?*ByteUses) Inputs {
             scan.use(s.value);
         },
         .copy_bytes => |c| {
-            scan.use(c.src);
+            if (mode != .address) scan.use(c.src);
             scan.use(c.dst);
         },
         .binary => |b| {
+            // checkCopy compares (dst -| src) | (src -| dst) only to trap.
+            // Charge both operands if the distance reaches any other use.
+            if (mode == .address and (b.op == .sub_sat or b.op == .bit_or)) continue;
             if (expanded or scan.derivedInput(v) == null) scan.use(b.lhs);
             scan.use(b.rhs);
         },
         // The bound can trap but only the index flows to the result.
         .bounds => |b| scan.use(b.index),
         .narrow => |n| scan.use(n.operand),
-        .trace_push, .trace_restore => |ref| if (expanded or mode == .scalar) scan.use(ref) else return .empty,
-        .trace_save => if (!expanded and mode != .scalar) return .empty,
+        .trace_push, .trace_restore => |ref| if (expanded or mode == .scalar or mode == .address) scan.use(ref) else return .empty,
+        .trace_save => if (!expanded and mode != .scalar and mode != .address) return .empty,
         .copy, .widen, .widen_signed, .check_exact => |ref| scan.use(ref),
         else => return .empty,
     };
@@ -567,19 +684,59 @@ const InputScan = struct {
         }
         if (v.kind != .binary) return null;
         const b = v.kind.binary;
-        if (b.op != (if (s.mode == .bytes) ir.Op.add else ir.Op.bit_and)) return null;
-        if (s.values[b.rhs].kind != .constant and !(s.mode == .bytes and b.pointer_check == .offset)) return null;
+        if (b.op != (if (s.mode == .bytes or s.mode == .address) ir.Op.add else ir.Op.bit_and)) return null;
+        if (s.values[b.rhs].kind != .constant and !((s.mode == .bytes or s.mode == .address) and b.pointer_check == .offset)) return null;
         const lhs = s.values[b.lhs].kind;
         return if (lhs == .parameter) lhs.parameter else null;
     }
 
     fn use(s: *InputScan, ref: ir.Ref) void {
+        s.charge(ref, 2);
+    }
+
+    fn charge(s: *InputScan, ref: ir.Ref, depth: u8) void {
         const v = s.values[ref];
+        if (s.mode == .address and v.kind == .binary) {
+            const b = v.kind.binary;
+            if (b.op == .sub_sat or b.op == .bit_or) {
+                if (depth == 0) {
+                    s.unused = .empty;
+                    return;
+                }
+                s.charge(b.lhs, depth - 1);
+                s.charge(b.rhs, depth - 1);
+                return;
+            }
+        }
         if (s.mode == .record and v.kind == .merge) s.unused = .empty;
         if (v.kind == .parameter) s.unused.unset(v.kind.parameter);
         if (s.derivedInput(v)) |slot| s.unused.unset(slot);
     }
 };
+
+test "a copy overlap trap consumes neither address but returning the distance consumes both" {
+    const values = [_]ir.Value{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .binary = .{ .op = .sub_sat, .lhs = 0, .rhs = 1 } } },
+        .{ .width = .qword, .kind = .{ .binary = .{ .op = .sub_sat, .lhs = 1, .rhs = 0 } } },
+        .{ .width = .qword, .kind = .{ .binary = .{ .op = .bit_or, .lhs = 2, .rhs = 3 } } },
+        .{ .width = .qword, .kind = .{ .constant = 4 } },
+    };
+    for ([_]ir.Ref{ 2, 3, 4, 5 }) |result| {
+        const reads = readAddresses(.{
+            .values = &values,
+            .arguments = &.{},
+            .blocks = &.{
+                .{ .end = 6, .exit = .{ .branch = .{ .op = .lt, .signed = false, .lhs = 4, .rhs = 5, .yes = 1, .no = 2 } } },
+                .{ .end = 6, .exit = .trap },
+                .{ .end = 6, .exit = .{ .ret = result } },
+            },
+            .result = .qword,
+        });
+        for (0..2) |slot| try testing.expectEqual(result == 5, reads.isSet(slot));
+    }
+}
 
 test "expanded words keep caller refs across aliases, transfers and a bare result" {
     var body: Expansion = .{
@@ -599,6 +756,29 @@ test "expanded words keep caller refs across aliases, transfers and a bare resul
     try testing.expect(!body.unused());
     body.result = null;
     try testing.expect(body.unused());
+}
+
+test "a dispatch uses one handle for the table and context and the original receiver" {
+    var values = [_]ir.Value{
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 2, .offset = 8 } } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 10, .offset = 24 } } },
+        .{ .width = .qword, .kind = .{ .load = .{ .ptr = 2, .offset = 0 } } },
+        .{ .width = .word, .kind = .{ .call = .{ .start = 1, .len = 2, .target = 11 } } },
+        .{ .width = .word, .kind = .{ .constant = 0 } },
+    };
+    var args = [_]ir.Ref{ 0, 12, 7 };
+    const body: Expansion = .{ .inputs = &.{ 7, 2 }, .required = .empty, .values = &values, .arguments = &args, .blocks = &.{}, .result = 13 };
+    for ([_]ir.Ref{ 4, 2 }) |table| for ([_]ir.Ref{ 4, 2 }) |context| for ([_]ir.Ref{ 6, 7 }) |receiver| {
+        values[0].kind.load.ptr = table;
+        values[2].kind.load.ptr = context;
+        args[2] = receiver;
+        try testing.expectEqual(table == 2 and context == 2 and receiver == 7, body.dispatches(10, 13, 7, 2));
+    };
+    try testing.expect(!body.dispatches(10, 12, 7, 2));
+    values[4] = values[3];
+    try testing.expect(!body.dispatches(10, 13, 7, 2));
+    values[4] = .{ .width = .qword, .kind = .{ .store = .{ .ptr = 7, .offset = 0, .value = 12 } } };
+    try testing.expect(!body.dispatches(10, 13, 7, 2));
 }
 
 test "a checked address is still used if its bits reach a call" {
@@ -772,7 +952,7 @@ pub fn plan(records: anytype, local: LocalArguments, result: anytype) !Plan {
 /// several calls, including recursion. Build reverse edges in revision
 /// scratch, then visit each caller at most once. Nothing survives reset.
 pub const Retention = struct {
-    const Node = struct { first: ?usize = null, next: ?usize = null, retains: bool = false };
+    const Node = struct { first: ?usize = null, next: ?usize = null, retains: bool = false, retains_local: bool = false };
     const Edge = struct { caller: usize, next: ?usize };
 
     nodes: []Node,
@@ -792,6 +972,11 @@ pub const Retention = struct {
     }
 
     pub fn publish(g: *Retention, i: usize) void {
+        g.nodes[i].retains_local = true;
+        g.forward(i);
+    }
+
+    pub fn forward(g: *Retention, i: usize) void {
         const node = &g.nodes[i];
         if (node.retains) return;
         node.retains = true;
@@ -813,6 +998,10 @@ pub const Retention = struct {
 
     pub fn retains(g: Retention, i: usize) bool {
         return g.nodes[i].retains;
+    }
+
+    pub fn retainsLocal(g: Retention, i: usize) bool {
+        return g.nodes[i].retains_local;
     }
 };
 
@@ -872,6 +1061,22 @@ test "scratch publication agrees with all four-action histories" {
             len += 1;
         }
     }
+}
+
+test "forwarded descriptors guard callers including recursive calls" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var g = try Retention.init(scratch, 3);
+    try g.call(scratch, 0, 1);
+    try g.call(scratch, 2, 2);
+    g.forward(1);
+    g.forward(2);
+    g.propagate();
+    try testing.expect(g.retains(1));
+    try testing.expect(!g.retainsLocal(1));
+    try testing.expect(g.retainsLocal(0));
+    try testing.expect(g.retainsLocal(2));
 }
 
 test "retention follows exactly those paths that reach a descriptor store" {

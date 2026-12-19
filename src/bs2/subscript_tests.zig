@@ -535,6 +535,47 @@ test "borrowed record slice fields keep their declaring type and access across e
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
 }
 
+test "record slice initializers resolve sibling types in the declaring record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Entry = struct {
+        \\    const Attr = struct { id: u64 };
+        \\    const Other = struct { id: u64 };
+        \\    fields: []Attr,
+        \\};
+        \\fn count(e: Entry) usize { return e.fields.len; }
+        \\export fn start() usize {
+        \\    var storage: [3]Entry.
+    ;
+    const tail = " = undefined; return count(.{ .fields = &storage }); }";
+    try tests.checkSource(&s, source ++ "Attr" ++ tail, "start", 3);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "Other" ++ tail, "start"));
+}
+
+test "iteration reads a record slice through a fallible pointer result" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Entry = struct { id: u64 };
+        \\const Table = struct { entries: []Entry };
+        \\fn lookup(t: *Table) error{Bad}!*const Table { return t; }
+        \\fn total(table: *Table) error{Bad}!u64 {
+        \\    const t = try lookup(table);
+        \\    var sum: u64 = 0;
+        \\    for (t.entries) |e| sum += e.id;
+        \\    return sum;
+        \\}
+        \\export fn start() u64 {
+        \\    var storage: [2]Entry = undefined;
+        \\    storage[0].id = 13;
+        \\    storage[1].id = 7;
+        \\    var t = Table{ .entries = &storage };
+        \\    return total(&t) catch 0;
+        \\}
+    , "start", 20);
+}
+
 test "passing a qualified record slice field preserves identity and access across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -1452,6 +1493,115 @@ test "whole record element stores publish incoming slices but reject stack views
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ local ++ "save(out, i, view); } fn save(out: []Entry, i: usize, bytes: []const u8) void {" ++ field, "start"));
 }
 
+test "a mutable record subslice borrows the input but cannot return a local array" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "const Column = struct { x: u32 };";
+    try tests.checkSource(&s, head ++
+        \\fn row(cols: []Column, first: usize, n: usize) []Column {
+        \\    if (n == 0) return &.{};
+        \\    return cols[first..][0..n];
+        \\}
+        \\export fn start() u32 {
+        \\    var items = [_]Column{ .{ .x = 4 }, .{ .x = 11 }, .{ .x = 9 } };
+        \\    const tail = row(&items, 1, 2);
+        \\    tail[0].x += 7;
+        \\    return items[1].x + @as(u32, @intCast(tail.len + row(&items, 9, 0).len));
+        \\}
+    , "start", 20);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++
+        \\fn row() []Column {
+        \\    var items = [_]Column{ .{ .x = 4 }, .{ .x = 11 } };
+        \\    return items[1..];
+        \\}
+        \\export fn start() usize { return row().len; }
+    , "start"));
+}
+
+test "a slice field forwards its qualified record element type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Vm = struct { pub const Column = struct { x: u8 }; };
+        \\const Row = struct { cols: []Vm.Column };
+        \\fn count(cols: []const Vm.Column) usize { return cols.len; }
+        \\fn run(row: *const Row) usize { return count(row.cols); }
+        \\export fn start() usize {
+        \\    const Raw = extern struct { addr: usize, len: usize };
+        \\    const raw = Raw{ .addr = 1, .len = 0 };
+        \\    return run(@ptrCast(&raw));
+        \\}
+    , "start", 0);
+}
+
+test "a qualified record subslice uses its declared stride" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Vm = struct { pub const Column = struct { x: u32 }; };
+        \\const Row = struct { cols: []Vm.Column };
+        \\fn count(cols: []const Vm.Column) usize { return cols[0].x + cols.len; }
+        \\fn run(row: *const Row) usize { return count(row.cols[1..]); }
+        \\export fn start() usize {
+        \\    var x = [_]u32{ 1, 2, 3 };
+        \\    const Raw = extern struct { addr: usize, len: usize };
+        \\    const raw = Raw{ .addr = @intFromPtr(&x), .len = 3 };
+        \\    return run(@ptrCast(&raw));
+        \\}
+    , "start", 4);
+}
+
+test "a failed inline try exits a labeled slice fallback before using its result" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn step(bad: bool, n: *u32) !void {
+        \\    n.* += 1;
+        \\    if (bad) return error.Bad;
+        \\}
+        \\inline fn pick(first: bool, bad: bool, x: []const u8, y: []const u8, n: *u32) !u32 {
+        \\    const bytes: []const u8 = out: {
+        \\        if (first) { break :out x; }
+        \\        try step(bad, n);
+        \\        break :out y;
+        \\    };
+        \\    n.* += 10;
+        \\    return bytes[0] + @as(u32, @intCast(bytes.len));
+        \\}
+        \\fn call(first: bool, bad: bool, n: *u32) u32 {
+        \\    return pick(first, bad, "a", "xyz", n) catch 7;
+        \\}
+        \\export fn start() u32 {
+        \\    var n: u32 = 0;
+        \\    const a = call(true, true, &n);
+        \\    const b = call(false, false, &n);
+        \\    const c = call(false, true, &n);
+        \\    return a * 10 + b + c + n;
+        \\}
+    , "start", 1132);
+}
+
+test "a braced break joins the slice address and length without running the fallback" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(first: bool, x: []const u8, y: []const u8, n: *u32) u32 {
+        \\    const bytes: []const u8 = out: {
+        \\        if (first) { break :out x; }
+        \\        n.* += 1;
+        \\        break :out y;
+        \\    };
+        \\    return bytes[0] + @as(u32, @intCast(bytes.len));
+        \\}
+        \\export fn start() u32 {
+        \\    var n: u32 = 0;
+        \\    const a = pick(true, "a", "xyz", &n);
+        \\    const b = pick(false, "a", "xyz", &n);
+        \\    return a * 10 + b + n;
+        \\}
+    , "start", 1104);
+}
+
 test "guarded slice break leaves the loop and skips the labeled fallback" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -1616,6 +1766,61 @@ test "extern header borrows a union field and a single record as a one-element a
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "an optional sentinel many pointer takes one extern field word" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Info = extern struct { name: ?[*:0]const u8, count: usize };
+        \\fn read(info: *const Info) usize { return info.count; }
+        \\export fn start() usize {
+        \\    var info: Info = undefined;
+        \\    info.count = 42;
+        \\    if (@offsetOf(Info, "count") != @sizeOf(usize)) return 1;
+        \\    return read(&info);
+        \\}
+    , "start", 42);
+}
+
+test "an extern optional many pointer distinguishes null from its byte payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Info = extern struct { name: ?[*:0]const u8 };
+        \\fn read(info: *const Info) usize {
+        \\    const name = info.name orelse return 13;
+        \\    return name[1];
+        \\}
+        \\export fn start() usize {
+        \\    var bytes = [3]u8{ 7, 29, 0 };
+        \\    var word: usize = 0;
+        \\    const p: *const Info = @ptrFromInt(@intFromPtr(&word));
+        \\    const missing = read(p);
+        \\    word = @intFromPtr(&bytes);
+        \\    return missing + read(p);
+        \\}
+    , "start", 42);
+}
+
+test "an extern many pointer walks qualified records at their declared stride" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Types = struct { pub const Row = extern struct { pad: usize, n: usize }; };
+        \\const Info = extern struct { rows: [*]const Types.Row, count: usize };
+        \\fn read(info: *const Info) usize {
+        \\    var total: usize = 0;
+        \\    for (info.rows[0..info.count]) |row| total += row.n;
+        \\    return total;
+        \\}
+        \\export fn start() usize {
+        \\    var words = [4]usize{ 3, 13, 5, 29 };
+        \\    var header = [2]usize{ @intFromPtr(&words), 2 };
+        \\    const info: *const Info = @ptrFromInt(@intFromPtr(&header));
+        \\    return read(info);
+        \\}
+    , "start", 42);
+}
+
 test "empty ranges on undefined many pointers need no address" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -1734,6 +1939,27 @@ test "single pointer ranges borrow at most one element" {
     const prefix = "export fn start() u8 { var n: u8 = 5; var ptr = &n; ";
     try tests.checkSource(&s, prefix ++ "const a = ptr[0..1]; a[0] += 4; if (ptr[1..1].len != 0) return 1; return n; }", "start", 9);
     try testing.expectError(error.IndexOutOfBounds, s.begin(prefix ++ "return ptr[0..2][0]; }", "start"));
+}
+
+test "an addressed record parameter lends one read-only element" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Item = struct { id: u8, active: bool };
+        \\export fn start() u8 { return one(.{ .id = 37, .active = true }); }
+        \\fn one(item: Item) u8 { return read(
+    ;
+    const tail =
+        \\); }
+        \\fn read(items: []const Item) u8 {
+        \\    if (items.len != 1 or !items[0].active) return 0;
+        \\    return items[0].id;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "(&item)[0..1]" ++ tail, "start", 37);
+    try testing.expectError(error.IndexOutOfBounds, s.begin(prefix ++ "(&item)[0..2]" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "item[0..1]" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "(&item)[0..1]); } fn read(items: []Item) u8 { return items[0].id; }", "start"));
 }
 
 test "open sentinel slice has a fixed extent only during comptime execution" {
@@ -2912,6 +3138,22 @@ test "scratch output obligations follow body edits, aliases and loop back edges"
         \\    return tmp[0][0];
         \\}
     , "start"));
+}
+
+test "a generic predicate receives nested slices through ordinary calls and literals" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn sep(b: u8) bool { return b == '/'; }
+        \\fn join(comptime predicate: fn (u8) bool, paths: []const []const u8) usize {
+        \\    if (paths.len == 0) return 0;
+        \\    return paths[0].len + paths[1].len + @as(usize, @intFromBool(predicate(paths[1][0])));
+        \\}
+        \\fn plain(paths: []const []const u8) usize { return join(sep, paths); }
+        \\export fn start() usize {
+        \\    return plain(&.{ "ab", "/cd" }) + join(sep, &.{ "d", "abc" }) + plain(&.{});
+        \\}
+    , "start", 10);
 }
 
 test "nested slice calls preserve independent access to slots and bytes" {
@@ -4201,6 +4443,35 @@ test "array splats resolve a local method's captured record parameter" {
     , "main", 81);
 }
 
+test "record splats copy empty descriptors without reading undefined slices or packed fields" {
+    const head =
+        \\const Msg = struct {
+        \\    data: []u8,
+        \\    control: []u8,
+        \\    flags: Flags,
+        \\    n: u8,
+        \\    const Flags = packed struct(u8) { bits: u8 };
+        \\    pub const init: Msg = .{ .data = undefined, .control = &.{}, .flags = undefined, .n = 5 };
+        \\};
+        \\export fn start() u8 {
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++
+        \\    var a: [3]Msg = @splat(.init);
+        \\    a[1].n = 32;
+        \\    if (a[0].control.len != 0 or a[2].control.len != 0) return 1;
+        \\    return a[0].n + a[1].n + a[2].n;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++
+        \\    var bytes = [_]u8{42};
+        \\    const a: [3]Msg = @splat(Msg{ .data = undefined, .control = &bytes, .flags = undefined, .n = 5 });
+        \\    return a[2].control[0];
+        \\}
+    , "start"));
+}
+
 test "empty splats keep operand effects and expose the sentinel through a generic many pointer" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -5062,6 +5333,40 @@ test "conditional slices preserve a borrow from either arm through a call and al
     }
 }
 
+test "an extern many pointer field retains the qualified record target" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Ns = struct { pub const Entry = extern struct { tag: u8, pad: usize }; };
+        \\const Info = extern struct { entries: [*]Ns.Entry };
+        \\fn sum(items: []Ns.Entry) u8 {
+        \\    const info: Info = .{ .entries = items.ptr };
+        \\    return info.entries[0].tag + info.entries[1].tag;
+        \\}
+        \\export fn start() u8 {
+        \\    var a: [2]Ns.Entry = undefined;
+        \\    a[0].tag = 7;
+        \\    a[1].tag = 35;
+        \\    return sum(&a);
+        \\}
+    , "start", 42);
+}
+
+test "a qualified record slice result retains writable storage and padded stride" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Ns = struct { pub const Entry = extern struct { tag: u8, pad: usize }; };
+        \\fn view(items: []Ns.Entry) []Ns.Entry { return items; }
+        \\export fn start() u8 {
+        \\    var a: [2]Ns.Entry = undefined;
+        \\    a[0].tag = 7;
+        \\    view(&a)[1].tag = 35;
+        \\    return a[0].tag + a[1].tag;
+        \\}
+    , "start", 42);
+}
+
 test "slice results invalidate callers on a stride change and cannot outlive local storage" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -5733,6 +6038,33 @@ test "array pointer assignment checks the slice sentinel separately from its len
     try testing.expectError(error.TypeMismatch, s.begin("export fn main() u8 { const xs: []const u8 = &[_:7]u8{ 8, 9 }; " ++ assign, "main"));
     try testing.expectError(error.TypeMismatch, s.begin("export fn main() u8 { const xs: [:8]const u8 = &[_:8]u8{ 8, 9 }; " ++ assign, "main"));
     try testing.expectError(error.ArrayLengthMismatch, s.begin("export fn main() u8 { const xs: [:7]const u8 = &[_:7]u8{ 8 }; " ++ assign, "main"));
+}
+
+test "by-value record snapshots preserve optional array tags and bounds" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Entry = struct { n: u8 };
+        \\const Slots = [3]?Entry;
+        \\const Table = struct {
+        \\    entries: Slots,
+        \\    fn read(t: Table, i: usize) u8 {
+        \\        return if (t.entries[i]) |e| e.n else 7;
+        \\    }
+        \\};
+        \\fn run(bytes: []u8) u8 {
+        \\    const t: *Table = @ptrCast(bytes);
+        \\    if (t.read(0) != 13 or t.read(1) != 7) return 1;
+    ;
+    const suffix =
+        \\}
+        \\export fn main() u8 {
+        \\    var buf = [_]u8{ 13, 1, 77, 0, 42, 1 };
+        \\    return run(&buf);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "return t.read(2);" ++ suffix, "main", 42);
+    try tests.checkSource(&s, prefix ++ "return t.read(3);" ++ suffix, "main", error.OutOfBounds);
 }
 
 test "mutable slice stores check the borrowed length, not the backing array" {

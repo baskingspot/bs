@@ -8,6 +8,33 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "guarded integer break skips the cache fill on a hit" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Id = enum(i32) { unknown = 0, _ };
+        \\const State = struct { id: Id };
+        \\fn get(s: *State, n: i32) i32 {
+        \\    var cost: i32 = 1;
+        \\    const id: i32 = id: {
+        \\        const cached = @atomicLoad(Id, &s.id, .monotonic);
+        \\        if (cached != .unknown) break :id @backingInt(cached);
+        \\        const found = n + 1;
+        \\        cost = 4;
+        \\        @atomicStore(Id, &s.id, @fromBackingInt(found), .monotonic);
+        \\        break :id found;
+        \\    };
+        \\    return id + cost;
+        \\}
+        \\export fn start() u8 {
+        \\    var s: State = .{ .id = .unknown };
+        \\    if (get(&s, 37) != 42) return 1;
+        \\    if (get(&s, 81) != 39) return 2;
+        \\    return @intCast(@backingInt(s.id));
+        \\}
+    , "start", 38);
+}
+
 const list =
     \\const Node = struct { next: ?*Node, id: u8 };
     \\const State = struct { head: ?*Node };
@@ -410,6 +437,40 @@ test "atomic packed locals exchange the whole backing integer" {
         \\}
         \\export fn start() u8 {
         \\    return check(packed struct { n: u19, flag: bool }, .{ .n = 1, .flag = true }, .{ .n = 3, .flag = false });
+        \\}
+    , "start", 42);
+}
+
+test "inline packed compare exchange keeps bit 63 and distinguishes a previous one from null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Value(comptime T: type) type {
+        \\    return extern struct {
+        \\        raw: T,
+        \\        inline fn store(self: *@This(), value: T) void { @atomicStore(T, &self.raw, value, .release); }
+        \\        inline fn swap(self: *@This(), a: T, b: T, comptime weak: bool) ?T {
+        \\            if (weak) return @cmpxchgWeak(T, &self.raw, a, b, .acquire, .monotonic);
+        \\            return @cmpxchgStrong(T, &self.raw, a, b, .acquire, .monotonic);
+        \\        }
+        \\    };
+        \\}
+        \\const Word = packed struct(u64) { kind: u3, n: u61 };
+        \\const Slot = struct { status: Value(Word) };
+        \\fn check(s: *Slot) u8 {
+        \\    const a: Word = .{ .kind = 1, .n = 0x1000000000000000 };
+        \\    const b: Word = .{ .kind = 1, .n = 0 };
+        \\    s.status.store(a);
+        \\    const old = s.status.swap(b, b, true) orelse return 1;
+        \\    if (old.n != a.n or old.kind != 1) return 2;
+        \\    if (s.status.swap(a, b, false) != null) return 3;
+        \\    const again = s.status.swap(a, a, false) orelse return 4;
+        \\    if (again.n != 0 or again.kind != 1) return 5;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 {
+        \\    var s: Slot = undefined;
+        \\    return check(&s);
         \\}
     , "start", 42);
 }

@@ -72,6 +72,267 @@ test "try takes an underaligned payload address and propagates failure" {
     , "start"));
 }
 
+test "fallible record slices preserve element identity and capture access" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Entry = struct { n: usize, mark: usize };
+        \\const Other = struct { n: usize, mark: usize };
+        \\fn view(xs: []Entry, fail: bool) error{Missing}![]
+    ;
+    const tail =
+        \\ {
+        \\    if (fail) return error.Missing;
+        \\    return xs;
+        \\}
+        \\fn read(xs: []Entry, fail: bool) usize {
+        \\    const list = view(xs, fail) catch return 7;
+        \\    for (list) |item| if (item.mark < item.n) return 0;
+        \\    for (list) |*item| item.mark += item.n;
+        \\    return list.len;
+        \\}
+        \\export fn start() usize {
+        \\    var entries = [_]Entry{ .{ .n = 3, .mark = 4 }, .{ .n = 5, .mark = 28 } };
+        \\    const a = read(&entries, true);
+        \\    const b = read(&entries, false);
+        \\    return a + b + entries[1].mark;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "Entry" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const Entry" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "Other" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "Entry" ++ tail, "start", 42);
+}
+
+test "an imported array alias crosses try and ordinary and generic value parameters" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Mask = @import("types.zig").Mask;
+        \\fn make(fail: bool) error{Bad}!Mask {
+        \\    if (fail) return error.Bad;
+        \\    return .{ 1, 9, 7 };
+        \\}
+        \\fn at(comptime i: usize, a: Mask) u16 { return a[i]; }
+        \\fn sum(a: Mask) u16 { return a[0] + at(2, a); }
+        \\fn read(fail: bool) error{Bad}!u16 {
+        \\    const a = try make(fail);
+        \\    return sum(a);
+        \\}
+        \\export fn start() u8 {
+        \\    if ((read(false) catch return 1) != 8) return 2;
+        \\    _ = read(true) catch return 42;
+        \\    return 3;
+        \\}
+    ;
+    for ([_][:0]const u8{ "pub const Mask = [3]u16;", "pub const Mask = [3]u8;" }) |types| {
+        try tests.checkFiles(&s, &.{
+            .{ .path = "root.zig", .bytes = source },
+            .{ .path = "types.zig", .bytes = types },
+        }, "start", 42);
+    }
+}
+
+test "a mutable catch-switch payload is independent of the saved error union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\const E = error{ A, B };
+        \\fn load(n: u8) E!Item {
+        \\    if (n == 0) return error.A;
+        \\    if (n == 1) return error.B;
+        \\    return .{ .n = n };
+        \\}
+        \\fn choose(n: u8) u8 {
+        \\    const result = load(n);
+        \\    var item = result catch |err| switch (err) {
+        \\        error.A => return 7,
+        \\        error.B => return 11,
+        \\    };
+        \\    item.n += 1;
+        \\    const original = result catch return 99;
+        \\    return item.n + original.n;
+        \\}
+        \\export fn start() u8 { return choose(0) + choose(1) + choose(12); }
+    , "start", 43);
+}
+
+test "labeled call arms run their own defers and join fallible records" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct { n: u8 };
+        \\const E = error{Bad};
+        \\fn load(n: u8) E!Item {
+        \\    if (n == 0) return error.Bad;
+        \\    return .{ .n = n };
+        \\}
+        \\fn add(out: *u8, n: u8) void { out.* += n; }
+        \\fn choose(b: bool, out: *u8, n: u8) u8 {
+        \\    const result = if (b) blk: {
+        \\        var x = n;
+        \\        defer add(out, x);
+        \\        x += 1;
+        \\        break :blk load(x);
+        \\    } else blk: {
+        \\        const x = n;
+        \\        defer add(out, 7);
+        \\        break :blk load(x);
+        \\    };
+        \\    const item = result catch return 99;
+        \\    return item.n;
+        \\}
+        \\export fn start() u8 {
+        \\    var out: u8 = 0;
+        \\    if (choose(true, &out, 4) != 5 or out != 5) return 1;
+        \\    if (choose(false, &out, 2) != 2 or out != 12) return 2;
+        \\    if (choose(false, &out, 0) != 99 or out != 19) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "nested optional error payloads keep slice types and anonymous enum tags" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = error{Missing};
+        \\const Data = struct { words: ?[]usize, bytes: ?[]align(8) const u8 };
+        \\const Cache = struct {
+        \\    const Item = struct { data: Data, kind: enum { first, second } };
+        \\    slot: ?(E!Item) = null,
+        \\    fn load() E!Item {
+        \\        return .{ .data = .{ .words = null, .bytes = null }, .kind = .second };
+        \\    }
+        \\    fn get(c: *Cache) E!*Item {
+        \\        if (c.slot == null) c.slot = load();
+        \\        return if (c.slot.?) |*item| item else |err| err;
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var c: Cache = .{};
+        \\    const p = c.get() catch return 1;
+        \\    if (p.kind != .second) return 2;
+        \\    if (p.data.words != null) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "optional error fields cache failures and lend the stored success payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = error{ Z, A, B };
+        \\const Item = struct { n: u8 };
+        \\const Cache = struct { pad: usize = 999, slot: ?(E!Item) = null };
+        \\fn load(n: u8) error{ B, Z }!Item {
+        \\    if (n == 1) return error.B;
+        \\    if (n == 2) return error.Z;
+        \\    return .{ .n = n };
+        \\}
+        \\fn get(c: *Cache, n: u8) E!*Item {
+        \\    if (c.slot == null) c.slot = load(n);
+        \\    return if (c.slot.?) |*item| item else |err| err;
+        \\}
+        \\fn read(c: *Cache, n: u8) u8 {
+        \\    const p = get(c, n) catch |e| return if (e == error.B) 11 else if (e == error.Z) 22 else 33;
+        \\    p.n += 1;
+        \\    return p.n;
+        \\}
+        \\fn reset(c: *Cache) void { c.slot = null; }
+        \\export fn start() u8 {
+        \\    var c: Cache = .{};
+        \\    if (read(&c, 1) != 11 or read(&c, 0) != 11) return 91;
+        \\    reset(&c);
+        \\    if (read(&c, 0) != 1 or read(&c, 2) != 2) return 93;
+        \\    if (c.pad != 999) return 94;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "optional errors from nested switch breaks skip the returned catch and run defers once" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Data = struct { n: u8 };
+        \\const Module = struct { data: ?Data };
+        \\const E = error{ A, B, C };
+        \\fn next(x: u8) E!void {
+        \\    if (x == 3) return error.A;
+        \\    if (x == 4) return error.C;
+        \\}
+        \\fn choose(x: u8, count: *u8, m: *Module) E!void {
+        \\    defer count.* += 1;
+        \\    const e: ?E = label: {
+        \\        const d = &(m.data orelse break :label null);
+        \\        switch (x) {
+        \\            5 => if (next(d.n)) {} else |err| switch (err) {
+        \\                error.A => break :label error.A,
+        \\                error.B => break :label error.B,
+        \\                error.C => |c| return c,
+        \\            },
+        \\            1 => break :label error.B,
+        \\            else => {},
+        \\        }
+        \\        return next(x) catch |err| switch (err) {
+        \\            error.A, error.B => |a| break :label a,
+        \\            error.C => |c| return c,
+        \\        };
+        \\    };
+        \\    count.* += 10;
+        \\    if (e) |err| return err;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    var m: Module = .{ .data = .{ .n = 3 } };
+        \\
+    ;
+    try tests.checkSource(&s, source ++
+        \\    var ok: Module = .{ .data = .{ .n = 0 } };
+        \\    choose(5, &n, &ok) catch return 1;
+        \\    if (choose(1, &n, &m)) |_| return 2 else |e| if (e != error.B) return 3;
+        \\    if (choose(5, &n, &m)) |_| return 9 else |e| if (e != error.A) return 10;
+        \\    return n;
+        \\}
+    , "start", 23);
+    try tests.checkSource(&s, source ++
+        \\    var none: Module = .{ .data = null };
+        \\    if (choose(3, &n, &m)) |_| return 4 else |e| if (e != error.A) return 5;
+        \\    if (choose(4, &n, &m)) |_| return 6 else |e| if (e != error.C) return 7;
+        \\    choose(1, &n, &none) catch return 8;
+        \\    return n;
+        \\}
+    , "start", 23);
+}
+
+test "a catch switch forwards only the successful record to a call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { n: u32 };
+        \\fn make(x: u8) error{A,B}!R {
+        \\    if (x == 0) return error.A;
+        \\    if (x == 1) return error.B;
+        \\    return .{ .n = x };
+        \\}
+        \\fn consume(r: R) u32 { return r.n + 10; }
+        \\fn get(x: u8) error{B,C}!u32 {
+        \\    return consume(make(x) catch |err| switch (err) {
+        \\        error.A => return error.C,
+        \\        error.B => |e| return e,
+        \\    });
+        \\}
+        \\export fn start() u8 {
+        \\    if (get(0)) |_| return 1 else |e| if (e != error.C) return 2;
+        \\    if (get(1)) |_| return 3 else |e| if (e != error.B) return 4;
+        \\    return @intCast(get(32) catch return 5);
+        \\}
+    , "start", 42);
+}
+
 test "a guarded record break shares its fallback with a recovered error" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -503,6 +764,29 @@ test "error slice and optional address use the callee's alignment" {
         \\}
     ;
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
+test "an inferred mutable record takes the successful try payload by value" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = struct {
+        \\    n: u8,
+        \\    fn get(self: Item, fail: bool) error{Busy}!Item {
+        \\        if (fail) return error.Busy;
+        \\        return self;
+        \\    }
+        \\};
+        \\fn read(item: Item, fail: bool) error{Busy}!u8 {
+        \\    var copy = try item.get(fail);
+        \\    copy.n += 5;
+        \\    return item.n + copy.n;
+        \\}
+        \\export fn start() u8 {
+        \\    const item = Item{ .n = 15 };
+        \\    return (read(item, false) catch 1) + (read(item, true) catch 7);
+        \\}
+    , "start", 42);
 }
 
 test "typed try resolves a record constructor and propagates failure" {
@@ -1057,6 +1341,27 @@ test "fallible try through a conditional propagates the selected error" {
     , "start", 130);
 }
 
+test "forwarding a try pointer preserves its access" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Table = struct { n: u64 };
+        \\fn lookup(t: *Table) error{Bad}!*const Table { return t; }
+        \\fn total(table: *Table) error{Bad}!u64 {
+        \\    const t = try lookup(table);
+        \\    return get(t);
+        \\}
+        \\export fn start() u64 {
+        \\    var t = Table{ .n = 29 };
+        \\    return total(&t) catch 0;
+        \\}
+        \\fn get(t: *
+    ;
+    const tail = "Table) u64 { return t.n; }";
+    try tests.checkSource(&s, source ++ "const " ++ tail, "start", 29);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ tail, "start"));
+}
+
 test "fallible try pointers borrow the slot only after success" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -1151,6 +1456,84 @@ test "try skips error cleanup only for a proven empty callee" {
         \\}
         \\export fn start() u8 { walk(3) catch return 1; return 42; }
     , "start"));
+}
+
+test "fallible @This results resolve qualified field types in their defining file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Iter = struct {
+        \\    order: @import("types.zig").Order,
+        \\    n: u32,
+        \\    fn init(n: u32) !@This() {
+        \\        if (n == 0) return error.Zero;
+        \\        return .{ .order = .little, .n = n };
+        \\    }
+        \\};
+        \\export fn start() u32 {
+        \\    const it = Iter.init(42) catch return 1;
+        \\    if (it.order != .little) return 2;
+        \\    return it.n;
+        \\}
+        },
+        .{ .path = "types.zig", .bytes = "pub const Order = enum { big, little };" },
+    }, "start", 42);
+}
+
+test "recursive try forwards a record, null and distinct ranked failures" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Pair = struct { a: u32, b: u32 };
+        \\fn next(n: u32) !?Pair {
+        \\    if (n > 3) return try next(n - 4);
+        \\    if (n == 0) return error.Empty;
+        \\    if (n == 1) return null;
+        \\    if (n == 3) return error.Bad;
+        \\    return .{ .a = 13, .b = 29 };
+        \\}
+        \\fn check(n: u32) u32 {
+        \\    const p = (next(n) catch |err| switch (err) {
+        \\        error.Empty => return 9,
+        \\        error.Bad => return 21,
+        \\    }) orelse return 7;
+        \\    return p.a + p.b;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "export fn start() u32 { return check(8); }", "start", 9);
+    try tests.checkSource(&s, source ++ "export fn start() u32 { return check(9); }", "start", 7);
+    try tests.checkSource(&s, source ++ "export fn start() u32 { return check(10); }", "start", 42);
+    try tests.checkSource(&s, source ++ "export fn start() u32 { return check(11); }", "start", 21);
+}
+
+test "expanded while try exits on a matching record, exhaustion or poll failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Pair = struct { a: u32, b: u32 };
+        \\fn next(n: *u32) !?Pair {
+        \\    n.* += 1;
+        \\    if (n.* == 3) return null;
+        \\    if (n.* > 3) return error.TooFar;
+        \\    return .{ .a = n.*, .b = 20 };
+        \\}
+        \\fn find(target: u32) !u32 {
+        \\    var n: u32 = if (target == 5) 3 else 0;
+        \\    while (try next(&n)) |pair| {
+        \\        if (pair.a == target) return pair.a + pair.b;
+        \\    }
+        \\    return n;
+        \\}
+        \\fn check(target: u32) u32 {
+        \\    return find(target) catch |err| switch (err) {
+        \\        error.TooFar => 77,
+        \\    };
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "export fn start() u32 { return check(2); }", "start", 22);
+    try tests.checkSource(&s, source ++ "export fn start() u32 { return check(4); }", "start", 3);
+    try tests.checkSource(&s, source ++ "export fn start() u32 { return check(5); }", "start", 77);
 }
 
 test "recursive try propagates the base case status and error identity" {
@@ -2512,6 +2895,98 @@ test "error switch statements bind the call payload only on success" {
         \\    return probe(12);
         \\}
     , "start", 42);
+}
+
+test "an optional slice field joins a caught payload with null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Item = struct { name: ?[]const u8 };
+        \\fn get(n: u8) error{ Bad, Missing }![]const u8 {
+        \\    if (n == 0) return error.Bad;
+        \\    if (n == 1) return error.Missing;
+        \\    return "Zig";
+        \\}
+        \\fn read(item: Item) u8 {
+        \\    const text = item.name orelse return 7;
+        \\    return text[1];
+        \\}
+        \\fn check(n: u8) u8 {
+        \\    return read(.{ .name = get(n) catch |err| switch (err) {
+        \\        error.Bad, error.Missing => null,
+        \\    } });
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return check(0) + check(1) + check(2); }", "start", 119);
+}
+
+test "a caught record initializes an optional field without losing its slice borrow" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Location = struct { line: u64, file: []const u8 };
+        \\const Item = struct { loc: ?Location };
+        \\fn get(n: u8, file: []const u8) error{ Missing, Bad }!Location {
+        \\    if (n == 0) return error.Missing;
+        \\    if (n == 1) return error.Bad;
+        \\    return .{ .line = 3, .file = file };
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++
+        \\fn read(item: Item) u8 {
+        \\    const loc = item.loc orelse return 7;
+        \\    return loc.file[1] + @as(u8, @intCast(loc.line));
+        \\}
+        \\fn check(n: u8) error{Bad}!u8 {
+        \\    var seen: u8 = 0;
+        \\    const value = read(.{ .loc = get(n, "Zig") catch |err| switch (err) {
+        \\        error.Missing => missing: { seen += 5; break :missing null; },
+        \\        error.Bad => return error.Bad,
+        \\    } });
+        \\    return value + seen;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = check(0) catch return 1;
+        \\    const b = check(1) catch 19;
+        \\    const c = check(2) catch return 2;
+        \\    return a + b + c;
+        \\}
+    , "start", 139);
+    try tests.checkSource(&s, prefix ++
+        \\fn read(item: Item) u8 {
+        \\    const loc = item.loc orelse return 7;
+        \\    return loc.file[1];
+        \\}
+        \\fn check(n: u8) u8 {
+        \\    var seen: u8 = 1;
+        \\    const value = read(.{ .loc = get(n, "Zig") catch |err| switch (err) {
+        \\        error.Missing => a: { seen += 3; break :a null; },
+        \\        else => b: { seen += 9; break :b null; },
+        \\    } });
+        \\    return value + seen;
+        \\}
+        \\export fn start() u8 { return check(0) * 2 + check(1) + check(2); }
+    , "start", 145);
+    const make = prefix ++ "fn make(n: u8) error{Bad}!Item {";
+    const tail =
+        \\) catch |err| switch (err) {
+        \\        error.Missing => null,
+        \\        error.Bad => return error.Bad,
+        \\    } };
+        \\}
+        \\export fn start() u8 { _ = make(2) catch return 1; return 0; }
+    ;
+    const init = "return .{ .loc = get(n, ";
+    try tests.checkSource(&s, make ++ init ++ "\"Zig\"" ++ tail, "start", 0);
+    try testing.expectError(error.UnsupportedBody, s.begin(make ++ "var buf = [_]u8{ 2, 3 }; buf[0] = n;" ++ init ++ "&buf" ++ tail, "start"));
+    try tests.checkSource(&s, prefix ++
+        \\fn read(item: Item) u8 {
+        \\    const loc = item.loc orelse return 7;
+        \\    return loc.file[1];
+        \\}
+        \\fn check(n: u8) u8 { return read(.{ .loc = get(n, "Zig") catch null }); }
+        \\export fn start() u8 { return check(0) + check(2); }
+    , "start", 112);
 }
 
 test "slice arguments evaluate a catch switch once and preserve access" {
@@ -5340,25 +5815,28 @@ test "a projected fallible record preserves the active tag and remaps residual e
     try tests.checkSource(&s, prefix ++ "4" ++ tail, "start", error.ReachedUnreachable);
 }
 
+const projected_tuple =
+    \\const Input = union(enum) {
+    \\    number: A, pair: B,
+    \\    const A = struct { pub const Output = u32; };
+    \\    const B = struct { const E = error{Closed, Full}; pub const Output = struct { ?E, usize }; };
+    \\};
+    \\const Out = map: {
+    \\    const info = @typeInfo(Input).@"union";
+    \\    var types: [info.field_names.len]type = undefined;
+    \\    for (info.field_types, &types) |F, *ty| ty.* = F.Output;
+    \\    break :map @Union(.auto, info.tag_type.?, info.field_names, &types, &@splat(.{}));
+    \\};
+    \\fn make(failed: bool) !Out {
+    \\    if (failed) return .{ .pair = .{ error.Full, 7 } };
+    \\    return .{ .pair = .{ null, 35 } };
+    \\}
+;
+
 test "a reified union result stores the error and count of a projected tuple" {
     var s = Session.init(gpa);
     defer s.deinit();
-    try tests.checkSource(&s,
-        \\const Input = union(enum) {
-        \\    number: A, pair: B,
-        \\    const A = struct { pub const Output = u32; };
-        \\    const B = struct { const E = error{Closed, Full}; pub const Output = struct { ?E, usize }; };
-        \\};
-        \\const Out = map: {
-        \\    const info = @typeInfo(Input).@"union";
-        \\    var types: [info.field_names.len]type = undefined;
-        \\    for (info.field_types, &types) |F, *ty| ty.* = F.Output;
-        \\    break :map @Union(.auto, info.tag_type.?, info.field_names, &types, &@splat(.{}));
-        \\};
-        \\fn make(failed: bool) !Out {
-        \\    if (failed) return .{ .pair = .{ error.Full, 7 } };
-        \\    return .{ .pair = .{ null, 35 } };
-        \\}
+    try tests.checkSource(&s, projected_tuple ++
         \\export fn start() u8 {
         \\    const a = make(true) catch return 1;
         \\    const b = make(false) catch return 2;
@@ -5367,6 +5845,26 @@ test "a reified union result stores the error and count of a projected tuple" {
         \\    return @intCast(a.pair.@"1" + b.pair.@"1");
         \\}
     , "start", 42);
+}
+
+test "returning a projected tuple widens optional errors by name and rejects missing members" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = projected_tuple ++ "fn widen(failed: bool) struct { ?";
+    const tail =
+        \\, usize } {
+        \\    const r = make(failed) catch unreachable;
+        \\    return r.pair;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = widen(true);
+        \\    const b = widen(false);
+        \\    if (a.@"0".? != error.Full or b.@"0" != null) return 1;
+        \\    return @intCast(a.@"1" + b.@"1");
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "error{Full, Timeout, Closed}" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "error{Full, Timeout}" ++ tail, "start"));
 }
 
 const tuple_result =
@@ -5598,6 +6096,8 @@ test "fallible record results resolve integer field aliases in their defining fi
     files[0].bytes = "const file = @import(\"file.zig\"); export fn start() u64 { const st = file.stat() catch return 1; _ = st.time; return 0; }";
     try tests.checkFiles(&s, &files, "start", 1);
     files[2].bytes = "pub const Time = struct { bytes: []const u8 };";
+    try tests.checkFiles(&s, &files, "start", 1);
+    files[2].bytes = "pub const Time = struct { bytes: []u8 };";
     try testing.expectError(error.UnsupportedSignature, s.beginFiles(&files, "start"));
 }
 
@@ -6080,6 +6580,36 @@ test "fallible forwarding cannot restore an erased slice sentinel" {
     try testing.expectError(error.TypeMismatch, s.begin("fn get() ![]const u8 { return \"abc\"; }" ++ body, "main"));
     try tests.checkSource(&s, terminated ++ body, "main", 3);
     try testing.expectEqual(3, s.committed.?.reused);
+}
+
+test "a fallible copy can return its allocation but not the local source on replay" {
+    const head =
+        \\const Handle = struct { ptr: ?*anyopaque };
+        \\var storage: [4]u8 = undefined;
+        \\var saved: []const u8 = undefined;
+        \\fn alloc(h: Handle, n: usize) error{Bad}![]u8 {
+        \\    if (h.ptr != null) return error.Bad;
+        \\    return storage[0..n];
+        \\}
+        \\fn get(h: Handle, n: usize) error{Bad}![]const u8 {
+        \\    var buf = [_]u8{7, 42, 3};
+        \\    return duplicate(h, u8, buf[0..n]);
+        \\}
+        \\export fn main() u8 {
+        \\    const v = get(.{ .ptr = null }, 2) catch return 0;
+        \\    return v[1];
+        \\}
+        \\fn duplicate(h: Handle, comptime T: type, src: []const T) error{Bad}![]const T {
+        \\    const dst = try alloc(h, src.len);
+        \\    @memcpy(dst, src);
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "return dst; }", "main", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "return src; }", "main"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "return src[1..]; }", "main"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "saved = src[dst.len - 1..]; return dst; }", "main"));
+    try tests.checkSource(&s, head ++ "saved = dst; return dst; }", "main", 42);
 }
 
 test "fallible slices reject escaping local views, incompatible payloads and foreign ABI" {
@@ -6761,6 +7291,31 @@ test "interpreter checks both sides of the private error result convention" {
         };
         try testing.expectEqual(expected, try helper.execute(&.{x}, &.{}, values, 8));
     }
+}
+
+test "generic results use the error set supplied by each caller" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn run(fail: bool, comptime E: type) E!void {
+        \\    if (fail) return error.Stop;
+        \\}
+        \\export fn start() u8 {
+        \\    run(false, error{Stop}) catch return 1;
+        \\    run(true,
+    ;
+    const tail =
+        \\) catch |err| {
+        \\        if (err == error.Stop) return 42;
+        \\        return 2;
+        \\    };
+        \\    return 3;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "error{Other, Stop}" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "error{Other}" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "u8" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "anyerror" ++ tail, "start", 42);
 }
 
 test "explicit anyerror carries the same status and payload through IR and native calls" {

@@ -602,9 +602,16 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
             // Only the wrapper owns the IR references. Freeze its computed
             // fields alongside the literals in the caller's type storage.
             const fields = try ctx.scratch.dupe(Program.TupleField, out.shape.fields);
+            var remaining: usize = max_values;
             for (fields, out.refs) |*field, ref| if (ref) |slot| {
                 const word = slots[slot];
                 field.fixed = switch (field.ty) {
+                    .array => |arr| array: {
+                        const size = (try arr.ty.elem.layout().array(arr.ty.len)).size;
+                        if (size > remaining) return error.NoSpaceLeft;
+                        remaining -= size;
+                        break :array .{ .bytes = try readBytes(parent.symbols, &graph.mem, word, size) };
+                    },
                     .layout_int => |int| .{ .bytes = try readBytes(parent.symbols, &graph.mem, word, Program.wordBytes(int)) },
                     .vector => |v| vector: {
                         const stride = if (v.indirect()) v.lane.child().indirectStride() else (try v.storageLane()).layout().size;

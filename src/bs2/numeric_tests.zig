@@ -395,6 +395,22 @@ test "indirect intCast checks sign and every discarded word in Debug" {
     }
 }
 
+test "generic truncate keeps the low bits of a spilled comptime integer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn low(comptime T: type) T {
+        \\    const n: T = @truncate(0x1_8000000000000001_ffffffffffffffff_800000000000002a);
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    if (low(u0) != 0 or low(u64) != 0x800000000000002a) return 0;
+        \\    if (low(i65) != -0x7fffffffffffffd6 or low(u129) != 0x1_ffffffffffffffff_800000000000002a) return 2;
+        \\    return @intFromBool(low(comptime_int) == 0x1_8000000000000001_ffffffffffffffff_800000000000002a);
+        \\}
+    , "start", 1);
+}
+
 test "wide casts and mixed arithmetic use the logical high word" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
