@@ -6308,10 +6308,7 @@ const LayoutQuery = struct {
                 const p = &ty.file.program;
                 if (namespace.structIndex(&p.zir, ref)) |inst| {
                     if (p.zir.getStructDecl(inst).layout == .auto and try p.recordType(inst) == null) {
-                        const ns: Files.Namespace = .init(q.sema.files.by_path.getIndex(ty.file.path).?, inst, null);
-                        const layout = try PointerLayout.resolve(q.sema, ns, depth + 1);
-                        if (q.scalar) |ctx| try ctx.walk.reached.appendSlice(q.sema.arena, layout.reached) else try q.sema.visit(layout.reached);
-                        break :blk layout.layout;
+                        break :blk try q.payloadLayout(ty.file, inst, depth + 1);
                     }
                 }
                 break :blk (try q.shape(ref, depth + 1, shapes)).layout;
@@ -6321,6 +6318,13 @@ const LayoutQuery = struct {
             payload.alignment = @max(payload.alignment, if (explicit) |a| @as(u32, @intCast(a.toByteUnits())) else field.alignment);
         }
         return q.finishUnion(payload, ty.kind != .@"extern", ty.fields.count(), ty.tag);
+    }
+
+    fn payloadLayout(q: LayoutQuery, file: *const Files.File, inst: Inst.Index, depth: u32) !Layout {
+        const ns: Files.Namespace = .init(q.sema.files.by_path.getIndex(file.path).?, inst, null);
+        const layout = try PointerLayout.resolve(q.sema, ns, depth);
+        if (q.scalar) |ctx| try ctx.walk.reached.appendSlice(q.sema.arena, layout.reached) else try q.sema.visit(layout.reached);
+        return layout.layout;
     }
 
     fn reachContainer(q: LayoutQuery, file: []const u8, inst: Inst.Index, name: []const u8) !void {
@@ -6414,7 +6418,10 @@ const LayoutQuery = struct {
             // A descriptor has fixed size, but an unresolved child name
             // still needs the record resolver's type and dependency checks.
             for (field.type_body) |step| switch (p.tag(step)) {
-                .decl_val, .field_ptr_load, .call, .field_call, .import => return error.UnsupportedSignature,
+                .decl_val, .field_ptr_load, .call, .field_call, .import => {
+                    if (parent == null) return error.UnsupportedSignature;
+                    return .{ .layout = try q.payloadLayout(q.file, inst, depth), .bits = null };
+                },
                 else => {},
             };
             var ty = try p.scalarBody(field.type_body);

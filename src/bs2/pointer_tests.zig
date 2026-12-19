@@ -3106,6 +3106,7 @@ test "callback snapshots follow imported union payload layouts across edits" {
         \\};
         \\pub const Other = union(enum) { none, send: Op.Send };
         \\pub const Table = struct { call: *const fn (Op) usize };
+        \\pub fn forward(table: *const Table, op: Op) usize { return table.call(op); }
     ;
     const valid = api ++ "pub const Input = Op;";
     var files = [_]Session.Source{
@@ -3117,6 +3118,7 @@ test "callback snapshots follow imported union payload layouts across edits" {
         \\}
         \\export fn start() usize {
         \\    const table = api.Table{ .call = run };
+        \\    if (api.forward(&table, .{ .send = .{ .handle = .{ .id = 7 }, .code = 42, .arg = null } }) != @sizeOf(api.Op)) return 0;
         \\    return table.call(.{ .send = .{ .handle = .{ .id = 7 }, .code = 42, .arg = null } });
         \\}
         },
