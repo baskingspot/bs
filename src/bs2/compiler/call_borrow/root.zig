@@ -604,11 +604,11 @@ pub const ByteUses = struct {
     safe: Inputs,
     len: u8,
     from: [ir.max_arguments]u8,
-    indirect: bool = false,
+    indirect: bool,
 
     const not_parameter = ir.max_arguments;
 
-    pub const empty: ByteUses = .{ .safe = .empty, .len = 0, .from = undefined };
+    pub const empty: ByteUses = .{ .safe = .empty, .len = 0, .from = undefined, .indirect = false };
 
     pub fn forwarded(uses: *const ByteUses, sources: Inputs) ?Inputs {
         if (!sources.subsetOf(uses.safe)) return null;
@@ -646,32 +646,116 @@ pub fn recordInputs(f: ir.Function) Inputs {
     return scanInputs(f, .record, null);
 }
 
-// Only an intact by-value input can transfer its proof to a direct call.
-// A projected context, a copy in mutable storage or an indirect dispatch
-// must be charged here. Keep all occurrences, even repeated arguments.
+// Keep all occurrences, even repeated arguments. A dispatch changes the
+// obligation from the intact handle to the callback's first pointer.
 pub const Handles = struct {
-    pub const Edge = struct { binding: u32, from: u8, to: u8 };
+    pub const Edge = struct { from: ?u8, to: ?u8, target: union(enum) { direct: u32, callback: u32 } };
     safe: Inputs,
+    context: bool,
     edges: []const Edge,
 
-    pub const empty: Handles = .{ .safe = .empty, .edges = &.{} };
+    pub const empty: Handles = .{ .safe = .empty, .context = false, .edges = &.{} };
 
-    pub fn analyze(a: Allocator, f: ir.Function, bindings: anytype, candidates: Inputs) !Handles {
+    // A single straight-line constructor writes the receiver and a static
+    // table to fresh result storage. Keep the binding, never the table bytes.
+    pub fn tableBinding(f: ir.Function) ?u32 {
+        const v = f.values;
+        if (f.blocks.len != 1 or f.blocks[0].exit != .ret or f.blocks[0].exit.ret != 1 or v.len != 5) return null;
+        if (v[0].kind != .parameter or v[1].kind != .parameter or v[3].kind != .data) return null;
+        for ([_]usize{ 2, 4 }, [_]ir.Ref{ 0, 3 }, [_]u32{ 0, 8 }) |i, value, offset| {
+            if (v[i].width != .qword or v[i].kind != .store) return null;
+            const st = v[i].kind.store;
+            if (st.ptr != 1 or st.offset != offset or st.value != value) return null;
+        }
+        return v[3].kind.data;
+    }
+
+    // Until this use, neither spelling of the fresh result may escape.
+    // Earlier checked calls on the same handle have their own obligations.
+    pub fn factory(f: ir.Function, bindings: anytype, site: ir.Ref, input: usize) ?u32 {
+        const values = f.values;
+        const args = f.arguments;
+        if (values[site].kind != .call) return null;
+        const call = values[site].kind.call;
+        const ref = args[call.start..][0..call.len][input];
+        const k = values[ref].kind;
+        if (k != .call or k.call.target != null or k.call.len != 2) return null;
+        const dst = args[k.call.start + 1];
+        if (dst + 1 != ref or values[dst].kind != .alloc or values[dst].kind.alloc.size != 16) return null;
+        const first = ref + 1;
+        // A later use on a back edge can precede the next execution.
+        var end = site + 1;
+        for (f.blocks) |block| {
+            if (block.end <= site or block.exit != .repeat) continue;
+            const target = block.exit.repeat.target;
+            if (target == 0 or f.blocks[target - 1].end <= site) end = block.end;
+        }
+        var required: Inputs = .empty;
+        required.set(0);
+        required.set(1);
+        const uses: Expansion = .{ .values = values[first..end], .first = first, .arguments = args, .blocks = f.blocks, .inputs = &.{ ref, dst }, .required = required, .result = null };
+        if (!required.subsetOf(scanInputs(uses, .factory, null))) return null;
+        for (uses.values, first..) |v, i| {
+            if (v.kind != .call) continue;
+            const c = v.kind.call;
+            for (args[c.start..][0..c.len], 0..) |arg, slot| {
+                if (arg == dst) return null;
+                if (arg != ref) continue;
+                const binding = bindingIndex(bindings, @intCast(i)) orelse return null;
+                const proof = bindings[binding].dependency.require_reads orelse return null;
+                if (!proof.handles.isSet(slot)) return null;
+            }
+        }
+        return bindingIndex(bindings, ref);
+    }
+
+    // Only transfer the context to a method loaded from this same handle.
+    // Resolution still has to prove both the table and the selected body.
+    fn dispatch(f: ir.Function, ref: ir.Ref) ?struct { slot: u8, offset: u32 } {
+        const c = f.values[ref].kind.call;
+        if (c.len == 0 or c.variadic or c.abi.extended_result != null) return null;
+        const method = f.values[c.target orelse return null];
+        const ctx = f.values[f.arguments[c.start]];
+        if (method.kind != .load or ctx.kind != .load or ctx.width != .qword or ctx.kind.load.offset != 0) return null;
+        const table = f.values[method.kind.load.ptr];
+        if (table.kind != .load or table.width != .qword or table.kind.load.offset != 8 or table.kind.load.ptr != ctx.kind.load.ptr) return null;
+        const base = f.values[ctx.kind.load.ptr].kind;
+        if (base != .parameter) return null;
+        return .{ .slot = base.parameter, .offset = method.kind.load.offset };
+    }
+
+    fn contextArg(values: []const ir.Value, arg: ir.Ref) bool {
+        if (arg == 0) return true;
+        const k = values[arg].kind;
+        return k == .binary and k.binary.op == .add and k.binary.lhs == 0 and values[k.binary.rhs].kind == .constant;
+    }
+
+    pub fn analyze(a: Allocator, f: ir.Function, bindings: anytype, candidates: Inputs, receiver: bool) !Handles {
         var safe = candidates;
-        safe.setIntersection(scanInputs(f, .handle, null));
-        if (safe.count() == 0) return .empty;
+        if (safe.count() != 0) safe.setIntersection(scanInputs(f, .handle, null));
+        const context = receiver and scanInputs(f, .context, null).isSet(0);
+        if (safe.count() == 0 and !context) return .empty;
         var edges: std.ArrayList(Edge) = .empty;
         for (f.values, 0..) |v, i| {
-            if (v.kind != .call or v.kind.call.target != null) continue;
+            if (v.kind != .call) continue;
             const c = v.kind.call;
+            if (c.target != null) {
+                const d = dispatch(f, @intCast(i)) orelse continue;
+                if (safe.isSet(d.slot)) try edges.append(a, .{ .from = d.slot, .to = null, .target = .{ .callback = d.offset } });
+                continue;
+            }
             for (f.arguments[c.start..][0..c.len], 0..) |arg, slot| {
+                if (context and slot == 0 and contextArg(f.values, arg)) {
+                    const binding = bindingIndex(bindings, @intCast(i)) orelse return .empty;
+                    try edges.append(a, .{ .from = null, .to = null, .target = .{ .direct = binding } });
+                }
                 const k = f.values[arg].kind;
                 if (k != .parameter or !safe.isSet(k.parameter)) continue;
                 const binding = bindingIndex(bindings, @intCast(i)) orelse return .empty;
-                try edges.append(a, .{ .binding = binding, .from = k.parameter, .to = @intCast(slot) });
+                try edges.append(a, .{ .target = .{ .direct = binding }, .from = k.parameter, .to = @intCast(slot) });
             }
         }
-        return .{ .safe = safe, .edges = edges.items };
+        return .{ .safe = safe, .context = context, .edges = edges.items };
     }
 };
 
@@ -828,7 +912,7 @@ pub const Expansion = struct {
     }
 };
 
-const Scan = enum { unused, bytes, scalar, record, handle, address, forward };
+const Scan = enum { unused, bytes, scalar, record, handle, context, address, forward, factory };
 
 fn scanInputs(f: anytype, comptime mode: Scan, bytes: ?*ByteUses) Inputs {
     const expanded = @TypeOf(f) == Expansion;
@@ -837,13 +921,26 @@ fn scanInputs(f: anytype, comptime mode: Scan, bytes: ?*ByteUses) Inputs {
     else
         InputScan{ .values = f.values, .mode = mode };
     if (expanded) if (f.result) |ref| scan.use(ref);
-    for (f.values) |v| switch (v.kind) {
+    for (f.values, 0..) |v, index| switch (v.kind) {
         .parameter => |slot| if (expanded) return .empty else scan.unused.set(slot),
         .constant, .alloc, .data, .merge, .loop_param => {},
+        .return_address => if (mode != .handle and mode != .context) return .empty,
+        .poison => |p| {
+            if (mode != .handle and mode != .context) return .empty;
+            scan.use(p.dst);
+            scan.use(p.bytes);
+        },
+        .atomic_load => if (mode != .context) return .empty,
+        .atomic_rmw => |a| if (mode == .context) scan.use(a.value) else return .empty,
+        .cmpxchg => |a| {
+            if (mode != .context) return .empty;
+            scan.use(a.expected);
+            scan.use(a.value);
+        },
         .call => |c| {
             if (expanded and c.target != null) return .empty;
             if (c.abi.extended_result) |result| scan.use(result.ptr);
-            if (mode == .forward) continue;
+            if (mode == .forward or mode == .factory) continue;
             if (!expanded) if (bytes) |uses| {
                 if (c.variadic or c.len == 0 or uses.len != 0) return .empty;
                 if (c.target) |target| {
@@ -865,22 +962,31 @@ fn scanInputs(f: anytype, comptime mode: Scan, bytes: ?*ByteUses) Inputs {
                 continue;
             };
             if (c.target) |target| scan.use(target);
-            for (f.arguments[c.start..][0..c.len]) |arg| {
+            for (f.arguments[c.start..][0..c.len], 0..) |arg, slot| {
                 if (mode == .handle and c.target == null and f.values[arg].kind == .parameter) continue;
+                if (mode == .handle and slot == 0 and Handles.dispatch(f, @intCast(index)) != null) continue;
+                if (mode == .context and slot == 0 and c.target == null and Handles.contextArg(f.values, arg)) continue;
                 scan.use(arg);
             }
         },
         .load => |l| {
-            if (mode == .address) continue;
+            if (mode == .address or mode == .context) continue;
             if (mode == .scalar and f.values[l.ptr].kind == .parameter) continue;
             if ((mode == .record or mode == .handle) and (f.values[l.ptr].kind == .parameter or v.width == .byte)) continue;
+            if (mode == .handle and scan.fieldInput(f.values[l.ptr]) != null) {
+                for (f.values[index + 1 ..], index + 1..) |next, i| {
+                    if (next.kind == .call and next.kind.call.target == @as(ir.Ref, @intCast(index)) and Handles.dispatch(f, @intCast(i)) != null) break;
+                } else scan.use(l.ptr);
+                continue;
+            }
             if (bytes != null and v.width == .byte) continue;
             scan.use(l.ptr);
         },
         .store => |s| {
             // A store yields the stored word, never its destination. Unlike
             // copy_bytes, it cannot expose the destination through its result.
-            if ((expanded or mode != .address) and (bytes == null or v.width != .byte)) scan.use(s.ptr);
+            const through = mode == .context or (!expanded and mode == .address) or (bytes != null and v.width == .byte);
+            if (!through) scan.use(s.ptr);
             scan.use(s.value);
         },
         .copy_bytes => |c| {
@@ -899,11 +1005,11 @@ fn scanInputs(f: anytype, comptime mode: Scan, bytes: ?*ByteUses) Inputs {
         // The bound can trap but only the index flows to the result.
         .bounds => |b| scan.use(b.index),
         .shift => |shift| {
-            if (mode != .forward and mode != .handle and mode != .address) return .empty;
+            if (mode != .forward and mode != .handle and mode != .address and mode != .factory) return .empty;
             scan.use(shift.operand);
             scan.use(shift.count);
         },
-        .unary => |u| if (mode == .address) scan.use(u.operand) else return .empty,
+        .unary => |u| if (mode == .address or mode == .factory) scan.use(u.operand) else return .empty,
         .narrow => |n| scan.use(n.operand),
         .trace_push, .trace_restore => |ref| if (expanded or mode == .scalar or mode == .address or mode == .handle) scan.use(ref) else return .empty,
         .trace_save => if (!expanded and mode != .scalar and mode != .address and mode != .handle) return .empty,
@@ -979,6 +1085,7 @@ const InputScan = struct {
         }
         if (v.kind != .binary) return null;
         const b = v.kind.binary;
+        if (s.mode == .context and b.op == .add and Handles.contextArg(s.values, b.lhs) and s.values[b.rhs].kind == .constant) return 0;
         if (b.op != (if (s.mode == .bytes or s.mode == .address) ir.Op.add else ir.Op.bit_and)) return null;
         if (s.values[b.rhs].kind != .constant and !((s.mode == .bytes or s.mode == .address) and b.pointer_check == .offset)) return null;
         // A field offset can precede or follow an index. Bound the

@@ -66,6 +66,56 @@ test "local handle and external slice backing have distinct lifetimes" {
     try testing.expectEqual(10, s.diagnostic.?.location.line);
 }
 
+test "a forwarded handle rechecks the callback before lending its local context" {
+    const source =
+        \\const Handle = struct { ptr: *anyopaque, ops: *const Ops };
+        \\const Ops = struct { read: *const fn (*anyopaque) u8 };
+        \\const Owner = struct {
+        \\    child: Handle,
+        \\    ready: u8,
+        \\    fn handle(self: *Owner) Handle { return .{ .ptr = self, .ops = &.{ .read = read } }; }
+        \\};
+        \\const Section = struct { bytes: []const u8 };
+        \\fn load(child: Handle, bytes: []const u8) Section {
+        \\    var owner = Owner{ .child = child, .ready = 1 };
+        \\    const s = inner(owner.handle(), bytes) catch unreachable;
+        \\    return .{ .bytes = s.bytes };
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 23;
+        \\    return load(.{ .ptr = &n, .ops = &.{ .read = read } }, "*").bytes[0];
+        \\}
+        \\fn inner(h: Handle, bytes: []const u8) error{Bad}!Section {
+        \\    if (dispatch(1, h) == 0) return error.Bad;
+        \\    return .{ .bytes = bytes };
+        \\}
+        \\fn dispatch(n: u8, h: Handle) u8 { return n * h.ops.read(h.ptr); }
+        \\var saved: []const u8 = "";
+        \\fn read(p: *anyopaque) u8 {
+    ;
+    const reader = source ++
+        \\    const owner: *Owner = @ptrCast(@alignCast(p));
+        \\    return owner.ready;
+        \\}
+    ;
+    const publisher = source ++
+        \\    const raw: [*]const u8 = @ptrCast(p);
+        \\    saved = raw[0..1];
+        \\    return 1;
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, reader, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(publisher, "start"));
+    try testing.expectEqual(11, s.diagnostic.?.location.line);
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(publisher, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    try tests.checkSource(&s, reader, "start", 42);
+}
+
 test "local handle and external section bytes beside an inline array" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -8435,6 +8485,68 @@ test "a conditional setter carries a local view across the inner loop back edge"
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ outer ++ tail, "start"));
     try tests.checkSource(&s, head ++ loops ++ escape ++ "if (i == 0) v.set(input)" ++ tail, "start", '!');
     try testing.expectEqual(2, s.committed.?.reused);
+}
+
+test "a record snapshot from an incoming union lends its bytes through dispatch" {
+    const source =
+        \\const Msg = struct { bytes: []u8 };
+        \\const Op = union(enum) { send: Msg, none };
+        \\const Slot = struct { op: Op };
+        \\fn msg(bytes: []u8) Msg { return .{ .bytes = bytes }; }
+        \\fn make(bytes: []u8) Op { return .{ .send = msg(bytes) }; }
+        \\const Out = struct { ptr: ?*anyopaque, n: u8 };
+        \\fn consume(ctx: ?*anyopaque, bytes: []u8) u8 {
+        \\    const out: *Out = @ptrCast(@alignCast(ctx));
+        \\    out.n = bytes[1];
+        \\    return out.n;
+        \\}
+        \\fn dispatch(ctx: ?*anyopaque, op: Op) u8 {
+        \\    const out: *Out = @ptrCast(@alignCast(ctx));
+        \\    switch (op) {
+        \\        .send => |m| return consume(out, m.bytes),
+        \\        .none => return 0,
+        \\    }
+        \\}
+        \\fn run(ctx: ?*anyopaque, slot: *Slot) u8 { return dispatch(ctx, slot.op); }
+        \\var buf = [_]u8{ 7, 42 };
+        \\export fn start() u8 {
+        \\    var out = Out{ .ptr = null, .n = 0 };
+        \\    var slot = Slot{ .op = make(&buf) };
+        \\    return run(&out, &slot);
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source, "start", 42);
+}
+
+test "a temporary descriptor table can be read but not saved through an opaque argument" {
+    const head =
+        \\const Out = struct { ptr: ?*anyopaque, saved: []const []const u8, n: u8 };
+        \\const Meta = struct { index: usize };
+        \\export fn start() u8 {
+        \\    var out = Out{ .ptr = null, .saved = &.{}, .n = 0 };
+        \\    return @intCast(lend(&out, .{ .index = 1 }, "Az") catch 0);
+        \\}
+        \\fn lend(ctx: ?*anyopaque, meta: Meta, bytes: []const u8) error{Bad}!usize {
+        \\    const out: *Out = @ptrCast(@alignCast(ctx));
+        \\    const n = try consume(out, meta, &.{bytes});
+        \\    return n;
+        \\}
+        \\fn consume(ctx: ?*anyopaque, meta: Meta, table: []const []const u8) error{Bad}!usize {
+        \\    const out: *Out = @ptrCast(@alignCast(ctx));
+        \\    for (table[0..table.len]) |bytes| out.n = bytes[meta.index];
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "return out.n; }", "start", 'z');
+    const escape = head ++ "out.saved = table; return out.n; }";
+    try testing.expectError(error.UnsupportedBody, s.begin(escape, "start"));
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(escape, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    try tests.checkSource(&s, head ++ "return out.n - 1; }", "start", 'y');
 }
 
 test "a temporary table can accompany a checked and discarded context" {

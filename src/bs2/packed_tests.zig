@@ -47,6 +47,21 @@ test "extern packed fields require an explicit ABI backing integer" {
     try testing.expectError(error.UnsupportedSignature, s.begin(head ++ "(u24) { x: u24 }" ++ tail, "start"));
 }
 
+test "packed array rows preserve the element type and row stride" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = packed struct(u16) { value: u12, bits: u4 };
+        \\export fn start() u8 {
+        \\    var rows: [2][3]Item = undefined;
+        \\    rows[0][2] = .{ .value = 37, .bits = 1 };
+        \\    rows[1][0] = .{ .value = 99, .bits = 5 };
+        \\    rows[1][1] = rows[0][2];
+        \\    return @intCast(rows[1][1].value + rows[1][0].bits);
+        \\}
+    , "start", 42);
+}
+
 test "typed tuple breaks join packed values without losing field names" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

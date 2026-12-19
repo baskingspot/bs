@@ -3503,6 +3503,39 @@ test "switch loop defers run after operand evaluation and before redispatch" {
     , "start", 23);
 }
 
+test "a switch statement nested in a braced prong redispatches the outer union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Kind = enum { stored, fixed, invalid };
+        \\const State = union(enum) { header, stored: u16, fixed };
+        \\fn run(kind: Kind, n: u16) u16 {
+        \\    const init: State = .header;
+        \\    sw: switch (init) {
+        \\        .header => {
+        \\            const len = n +
+    ;
+    const tail =
+        \\;
+        \\            switch (kind) {
+        \\                .stored => {
+        \\                    if (n == 0) return 3;
+        \\                    continue :sw .{ .stored = len };
+        \\                },
+        \\                .fixed => continue :sw .fixed,
+        \\                .invalid => return 5,
+        \\            }
+        \\        },
+        \\        .stored => |len| return len,
+        \\        .fixed => return 9,
+        \\    }
+        \\}
+        \\export fn start() u16 { return run(.stored, 24) + run(.stored, 0) + run(.fixed, 0) + run(.invalid, 0); }
+    ;
+    try tests.checkSource(&s, head ++ " 1" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ " 7" ++ tail, "start", 48);
+}
+
 test "nested switch continues evaluate the named replacement before cleanup" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

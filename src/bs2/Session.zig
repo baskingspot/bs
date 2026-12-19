@@ -798,12 +798,27 @@ const Snapshot = struct {
         return false;
     }
 
+    fn handleMethod(s: *const Snapshot, caller: *const Unit, factory: u32, offset: u32) ?[]const u8 {
+        const call = caller.relocations[factory];
+        if (call.kind != .call) return null;
+        const maker = s.units.getPtr(call.target) orelse return null;
+        const table = maker.relocations[maker.retention.handle_table orelse return null];
+        if (table.kind != .data or table.target_offset != 0) return null;
+        const data = s.data.getPtr(table.target) orelse return null;
+        if (data.kind != .rodata) return null;
+        for (data.pointers) |p| {
+            if (p.offset == offset and p.encoding == .callback64) return p.target;
+        }
+        return null;
+    }
+
     // Follow the handle, not every call reachable from the unit. A cycle
     // is safe only if every use of each participating slot is safe.
-    fn consumesHandles(s: *const Snapshot, scratch: Allocator, first: *const Unit, inputs: call_borrow.Inputs) !bool {
+    fn consumesHandles(s: *const Snapshot, scratch: Allocator, first: *const Unit, caller: *const Unit, proof: Sema.Dependency.Reads) !bool {
+        const inputs = proof.handles;
         if (!inputs.subsetOf(first.retention.handles.safe)) return false;
         if (inputs.count() == 0 or first.retention.handles.edges.len == 0) return true;
-        var work: std.array_hash_map.Auto(struct { unit: *const Unit, slot: u8 }, void) = .empty;
+        var work: std.array_hash_map.Auto(struct { unit: *const Unit, slot: ?u8 }, void) = .empty;
         var slots = inputs.iterator(.{});
         while (slots.next()) |slot| try work.put(scratch, .{ .unit = first, .slot = @intCast(slot) }, {});
         var i: usize = 0;
@@ -811,10 +826,19 @@ const Snapshot = struct {
             const current = work.keys()[i];
             for (current.unit.retention.handles.edges) |edge| {
                 if (edge.from != current.slot) continue;
-                const r = current.unit.relocations[edge.binding];
-                if (r.kind != .call) return false;
-                const callee = s.units.getPtr(r.target) orelse return false;
-                if (!callee.retention.handles.safe.isSet(edge.to)) return false;
+                const target = switch (edge.target) {
+                    .direct => |binding| blk: {
+                        const r = current.unit.relocations[binding];
+                        if (r.kind != .call) return false;
+                        break :blk r.target;
+                    },
+                    .callback => |offset| s.handleMethod(caller, proof.factory orelse return false, offset) orelse return false,
+                };
+                const callee = s.units.getPtr(target) orelse return false;
+                const handles = callee.retention.handles;
+                if (edge.to) |slot| {
+                    if (!handles.safe.isSet(slot)) return false;
+                } else if (!handles.context) return false;
                 try work.put(scratch, .{ .unit = callee, .slot = edge.to }, {});
             }
         }
@@ -993,7 +1017,7 @@ const Snapshot = struct {
                 }
                 if (dep.require_reads) |proof| {
                     const callee = if (r.kind == .call) s.units.getPtr(r.target) else null;
-                    if (callee == null or !proof.slots.subsetOf(callee.?.retention.read_addresses) or !try s.consumesHandles(scratch, callee.?, proof.handles)) {
+                    if (callee == null or !proof.slots.subsetOf(callee.?.retention.read_addresses) or !try s.consumesHandles(scratch, callee.?, u, proof)) {
                         try session.saveDiagnostic(.at(u.file, .{ .line = u.line + proof.site.line, .column = proof.site.column }, .{ .expression_failure = error.UnsupportedBody }));
                         return error.UnsupportedBody;
                     }

@@ -395,7 +395,7 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
     for (operands, 0..) |operand, i| {
         const row = bytes[i * stride.size ..][0..stride.size];
         switch (elem) {
-            .type_value, .slice, .incomplete, .record_row, .vector_row, .vector, .callback, .address, .record_address, .optional_record_address, .const_indirect, .optional_address, .extended, .enumeration, .packed_record, .wide_integer => return error.UnsupportedSignature,
+            .type_value, .slice, .incomplete, .record_row, .packed_row, .vector_row, .vector, .callback, .address, .record_address, .optional_record_address, .const_indirect, .optional_address, .extended, .enumeration, .packed_record, .wide_integer => return error.UnsupportedSignature,
             .row => |ty| try writeRow(p, row, ty, operand),
             .optional_vector => |v| if (operand != .null_value) {
                 try writeVectorSplat(p, row, v, operand);

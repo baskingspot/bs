@@ -2266,11 +2266,12 @@ pub const Element = union(enum) {
 
     scalar: Scalar,
     enumeration: *const Enum,
-    packed_record: struct { decl: StructFields.Declaration, layout: Layout },
+    packed_record: PackedElement,
     extended: Inst.Ref,
     wide_integer: struct { ty: Int, layout: Layout },
     row: Row,
     vector_row: VectorRow,
+    packed_row: struct { elem: PackedElement, len: u32 },
     record_row: struct { record: *const Record, len: u32 },
     vector: Vector,
     optional_vector: Vector,
@@ -2431,10 +2432,13 @@ pub const Element = union(enum) {
         return std.meta.eql(a, b);
     }
 
+    const PackedElement = struct { decl: StructFields.Declaration, layout: Layout };
+
     pub fn rowInfo(e: Element) ?struct { elem: Element, len: u32, sentinel: ?u64 = null } {
         return switch (e) {
             .row => |r| .{ .elem = r.element(), .len = r.len(), .sentinel = r.sentinel },
             .vector_row => |r| .{ .elem = .{ .vector = r.vector }, .len = r.len },
+            .packed_row => |r| .{ .elem = .{ .packed_record = r.elem }, .len = r.len },
             .record_row => |r| .{ .elem = .{ .record = r.record }, .len = r.len },
             else => null,
         };
@@ -2447,6 +2451,7 @@ pub const Element = union(enum) {
         if (e == .union_storage) return e.union_storage.storage.layout;
         if (e == .row) return e.row.leaf.elem.layout().array(e.row.count()) catch unreachable;
         if (e == .record_row) return e.record_row.record.layout.array(e.record_row.len) catch unreachable;
+        if (e == .packed_row) return e.packed_row.elem.layout.array(e.packed_row.len) catch unreachable;
         if (e == .vector_row) return (e.vector_row.vector.layout() catch unreachable).array(e.vector_row.len) catch unreachable;
         if (e == .extended) return .{ .size = 16, .alignment = 16 };
         if (e == .wide_integer) return e.wide_integer.layout;
@@ -9277,8 +9282,15 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             } else if (ref != .f32_type and ref != .f64_type) _ = try varArgInt(try intType(ref));
         }
         if (context) |c| if (!c_abi and decl.linkage == .normal) {
-            if (try c.factory.capturedOptionalRecord(p, param_body)) |record| {
-                sig.optional_records.set(index);
+            const f = c.factory;
+            // A nested struct captures its own name from the parent, not a type parameter.
+            const self = if (f.parent != null and p.data(f.owner).extended.opcode == .struct_decl and
+                param_body.len == 2 and ref == param_body[0].toRef() and generic.captureSlot(p.zir, param_body[0]) != null)
+                try f.selfType(c.arena, p, ref, resolver)
+            else
+                null;
+            if (self orelse try f.capturedOptionalRecord(p, param_body)) |record| {
+                if (self == null) sig.optional_records.set(index);
                 sig.passing[index] = .value;
                 sig.setElement(index, .{ .record = record });
                 if (ty.data.name == .empty) sig.discarded.set(index);

@@ -10,6 +10,28 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a runtime prefix of an imported array literal follows edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const token = @import("token.zig");
+        \\fn sum(n: u8) u32 {
+        \\    var result: u32 = 0;
+        \\    for (token.order[0..n]) |i| result += i;
+        \\    return result;
+        \\}
+        \\export fn start() u32 { return sum(0) + sum(2); }
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "token.zig", .bytes = "pub const order: [3]u8 = .{ 16, 17, 18 };" },
+    }, "start", 33);
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "token.zig", .bytes = "pub const order: [3]u8 = .{ 16, 23, 18 };" },
+    }, "start", 39);
+}
+
 test "rotating a slice of captured unions snapshots each tag and payload" {
     var s = Session.init(gpa);
     defer s.deinit();

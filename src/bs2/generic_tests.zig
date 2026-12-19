@@ -8,6 +8,42 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an imported factory alias binds integer arguments in the declaring file" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("table.zig");
+        \\export fn start() u8 {
+        \\    var t: api.Small = .{};
+        \\    t.data[7] = 34;
+        \\    return @intCast(t.data[7] + t.data.len);
+        \\}
+        },
+        .{ .path = "table.zig", .bytes =
+        \\pub const Small = Table(3);
+        \\fn Table(comptime bits: u4) type {
+        \\    return struct { data: [1 << bits]u8 = undefined };
+        \\}
+        },
+    }, "start", 42);
+}
+
+test "an integer cast takes its width from a factory capture" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Table(comptime bits: u4) type {
+        \\    return struct {
+        \\        fn reverse(i: usize) u8 {
+        \\            return @bitReverse(@as(@Int(.unsigned, bits), @intCast(i)));
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 { return Table(7).reverse(11); }
+    , "start", 104);
+}
+
 test "a queued factory method takes an anonymous record by value and tracks its size across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -71,9 +107,23 @@ test "pop forwards the anonymous record returned by a factory getter" {
         \\            return val;
         \\        }
         \\        fn get(self: Self, index: usize) T {
-        \\            _ = self;
-        \\            return .{ .offset = index, .code = 41 };
+        \\            return self.slice().get(index);
         \\        }
+        \\        fn slice(self: Self) Slice {
+        \\            return .{ .len = self.len };
+        \\        }
+        \\        const Elem = switch (@typeInfo(T)) { .@"struct" => T, else => @compileError("not a record") };
+        \\        const fields = @typeInfo(Elem).@"struct".field_names;
+        \\        const Slice = struct {
+        \\            len: usize,
+        \\            fn get(self: Slice, index: usize) T {
+        \\                var result: Elem = undefined;
+        \\                inline for (fields, 0..) |name, i| {
+        \\                    @field(result, name) = if (i == 0) self.len + index else 39;
+        \\                }
+        \\                return switch (@typeInfo(T)) { .@"struct" => result, else => unreachable };
+        \\            }
+        \\        };
         \\    };
         \\}
     ;
