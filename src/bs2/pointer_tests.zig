@@ -1009,6 +1009,43 @@ test "a loop copies a child record by value and keeps its local slice with the p
     , "start"));
 }
 
+test "a record copied across a back edge borrows the call input, not the result slot" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Entry = struct { tag: u8, bytes: []const u8 };
+        \\const Context = struct { item: Entry };
+        \\fn parse(bytes: []const u8, n: u8) error{Invalid}!?Entry {
+        \\    if (n == 0) return null;
+        \\    return .{ .tag = n, .bytes = bytes };
+        \\}
+        \\fn select(bytes: []const u8) error{Invalid}![]const u8 {
+        \\    var ctx: Context = .{ .item = undefined };
+        \\    var i: u8 = 0;
+    ;
+    const loop =
+        \\    while (i < 3) : (i += 1) {
+        \\        var next = (try parse(
+    ;
+    const tail =
+        \\, i)) orelse continue;
+        \\        if (i == 2) return ctx.item.bytes;
+        \\        ctx.item = next;
+        \\        next.tag = 19;
+        \\    }
+        \\    return error.Invalid;
+        \\}
+        \\export fn start() u8 {
+        \\    const result = select("a*") catch return 1;
+        \\    return result[1];
+        \\}
+    ;
+    const good = head ++ loop ++ "bytes" ++ tail;
+    try tests.checkSource(&s, good, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var buf = [_]u8{ bytes[0], 19 };" ++ loop ++ "&buf" ++ tail, "start"));
+    try tests.checkSource(&s, good, "start", 42);
+}
+
 test "a nested record assignment updates both a prior alias and the original bytes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

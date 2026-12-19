@@ -4617,6 +4617,31 @@ test "a recovered writer can forward its sibling table only to a non-retaining b
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "a nested handle keeps its enclosing type's callback table across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Table = struct { read: *const fn () u32 };
+        \\const Handle = struct { table: *const Table };
+        \\const Owner = struct {
+        \\    io: Handle,
+        \\    fn make() Owner { return .{ .io = .{ .table = &table } }; }
+        \\    fn first() u32 { return 42; }
+        \\    fn second() u32 { return 17; }
+        \\    const table: Table = .{ .read = Owner.
+    ;
+    const tail =
+        \\ };
+        \\};
+        \\export fn start() u32 {
+        \\    const owner = Owner.make();
+        \\    return owner.io.table.read();
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "first" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "second" ++ tail, "start", 17);
+}
+
 test "a handle borrows a local callback table" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

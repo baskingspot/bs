@@ -4305,6 +4305,28 @@ test "optional byte pointers return the address or null through typed callbacks"
     }
 }
 
+test "slicing an orelse call evaluates the optional many pointer once" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn get(xs: []u8, n: usize) ?[*]u8 {
+        \\    xs[0] += 1;
+        \\    if (n > xs.len) return null;
+        \\    return xs.ptr;
+        \\}
+        \\fn fill(xs: []u8, n: usize) error{Short}!void {
+        \\    const buf = (get(xs, n) orelse return error.Short)[0..n];
+        \\    buf[buf.len - 1] = 40;
+        \\}
+        \\export fn start() u8 {
+        \\    var a = [_]u8{ 0, 1, 2 };
+        \\    fill(&a, 2) catch return 1;
+        \\    fill(&a, 4) catch return a[0] + a[1];
+        \\    return 3;
+        \\}
+    , "start", 42);
+}
+
 test "optional byte pointers preserve writability and null on direct returns" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -1083,6 +1083,26 @@ test "a loop initializes nested fields directly in a qualified union payload" {
     , "start", 18);
 }
 
+test "destructuring an error union if joins the payload expression and fallback flag" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn size(n: u64) error{Unknown}!u64 {
+        \\    if (n == 0) return error.Unknown;
+        \\    return n;
+        \\}
+        \\fn read(n: u64, pos: u64) u64 {
+        \\    const extra, const exact = if (size(n)) |len|
+        \\        .{ len - pos, true }
+        \\    else |_|
+        \\        .{ 5, false };
+        \\    if (exact) return extra;
+        \\    return extra * 2;
+        \\}
+        \\export fn start() u64 { return read(51, 19) + read(0, 1); }
+    , "start", 42);
+}
+
 test "typed if destructure joins both fields and propagates errors only from the selected arm" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

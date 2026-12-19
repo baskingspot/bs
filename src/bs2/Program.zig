@@ -9272,7 +9272,13 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
                 continue;
             }
         };
-        if (context) |c| if (c.factory.nominal == null) if (try c.factory.capturedParameter(p, param_body)) |arg| {
+        if (context) |c| if (c.factory.nominal == null) if (arg: {
+            const f = c.factory;
+            // A nested union captures its own declaration by name, not by parameter slot.
+            if (@TypeOf(resolver) != @TypeOf(null) and f.parent != null and p.data(f.owner).extended.opcode == .union_decl and try f.isSelf(p, ref))
+                break :arg Argument{ .inline_union = .{ .file = resolver.file, .index = f.owner } };
+            break :arg try f.capturedParameter(p, param_body);
+        }) |arg| {
             if (arg == .void_value or (arg == .type_arg and arg.type_arg.is(.void_type))) {
                 sig.void_params.set(index);
                 continue;

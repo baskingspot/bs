@@ -2288,6 +2288,30 @@ test "an expanded list method receives a union specialized by its caller's facto
     ;
     try tests.checkFiles(&s, &files, "start", 4294967338);
 
+    files[1].bytes = machine ++
+        \\        const Value = union(enum) {
+        \\            empty, data: Word,
+        \\            fn number(v: Value) !Word {
+        \\                return switch (v) { .data => |n| n, .empty => error.Empty };
+        \\            }
+        \\        };
+        \\        pub fn run(self: *Self, x: u64) u64 {
+        \\            _ = self.list.push(.{ .data = x });
+        \\            const a = self.list.items[0].number() catch return 1;
+        \\            self.list.items[1] = .{ .data = (self.list.items[1].number() catch return 3) + 5 };
+        \\            const old = self.list.items[1];
+        \\            self.list.items[1] = switch (old) {
+        \\                .empty => .{ .data = 99 },
+        \\                .data => |n| .{ .data = n + 7 },
+        \\            };
+        \\            const b = self.list.pop().?.number() catch return 2;
+        \\            return a + b;
+        \\        }
+        \\    };
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 4294967367);
+
     // The returned slot can outlive run. Storing a static byte view is fine,
     // but retaining a view of run's stack must fail before emitting code.
     const bytes = machine ++
@@ -2627,6 +2651,47 @@ test "a nested factory alias sizes optional record elements across a fallible re
     try tests.checkFiles(&s, &files, "start", 42);
     files[0].bytes = head ++ " c, d," ++ tail;
     try tests.checkFiles(&s, &files, "start", 42);
+}
+
+test "a typed local uses the nested factory alias for its initializer and methods" {
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const Item = struct {
+        \\    bytes: []const u8,
+        \\    const Array = lib.Bank(Item.Key, ?Item);
+        \\    const Key = enum { a, b, c };
+        \\};
+        \\export fn start() u8 {
+        \\    var items: Item.Array = .filled(null);
+        \\    items.put(.b, .{ .bytes = "hello" });
+        \\    if (items.get(.a) != null or items.get(.c) != null) return 1;
+        \\    const b = items.get(.b) orelse return 2;
+        \\    if (b.bytes.len != 5) return 3;
+        \\    var more: Item.Array = .filled(.{ .bytes = "xy" });
+        \\    more.put(.a, null);
+        \\    if (more.get(.a) != null or more.get(.c) == null) return 4;
+        \\    return 42;
+        \\}
+    ;
+    const lib =
+        \\pub fn Bank(comptime K: type, comptime V: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Value = V;
+        \\        data: [@typeInfo(K).@"enum".field_names.len]Value,
+        \\        pub fn filled(v: Value) Self {
+        \\            var self: Self = undefined;
+        \\            @memset(&self.data, v);
+        \\            return self;
+        \\        }
+        \\        pub fn put(self: *Self, key: K, v: Value) void { self.data[@backingInt(key)] = v; }
+        \\        pub fn get(self: Self, key: K) Value { return self.data[@backingInt(key)]; }
+        \\    };
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "lib.zig", .bytes = lib } }, "start", 42);
 }
 
 test "factory methods read and write present and absent record elements through a type alias" {
