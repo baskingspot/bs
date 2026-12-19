@@ -297,6 +297,7 @@ const Pointer = struct {
 const ScalarPointer = struct {
     ptr: ir.Ref,
     ty: Program.Scalar,
+    remaining: u32 = 0,
     writable: bool = true,
     alignment: ?std.mem.Alignment = null,
     local_storage: bool = true,
@@ -22060,6 +22061,20 @@ fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !Elem
             .table = table,
         } };
     }
+    if (use == .borrow and seq.elem == .scalar and seq.elem.scalar == .optional and !seq.elem.scalar.wideOptional()) {
+        const proof = s.offsetProof(seq.alignment, seq.allow_zero, seq.elem, index);
+        if (proof.allow_zero or !(seq.array or seq.array_ptr)) return error.UnsupportedExpression;
+        const offset = s.knownInt(operand) orelse return error.RuntimeArgument;
+        const len = try seq.fixedLen(s);
+        return .{ .scalar = .{
+            .ptr = try s.elementPtr(seq, index),
+            .ty = seq.elem.scalar,
+            .writable = writableElement(seq, target.lhs),
+            .alignment = proof.alignment,
+            .local_storage = seq.local_storage,
+            .remaining = @intCast(len -| offset),
+        } };
+    }
     if (seq.elem == .scalar and (seq.elem.scalar == .boolean or seq.elem.scalar == .float)) {
         const proof = s.offsetProof(seq.alignment, seq.allow_zero, seq.elem, index);
         return .{ .scalar = .{ .ptr = try s.elementPtr(seq, index), .ty = seq.elem.scalar, .writable = writableElement(seq, target.lhs), .alignment = proof.alignment } };
@@ -22557,6 +22572,25 @@ const PointerCast = struct {
             else => return error.UnsupportedExpression,
         };
         if (target == .single_pointer and child == .void_value) return cast.voidView(s, target.single_pointer, source);
+        // Optionals have no defined byte image. A view of the same element
+        // type only regroups existing slots, including their presence tags.
+        if (target == .array_pointer and source == .scalar_ptr and source.scalar_ptr.ty == .optional) {
+            const src = source.scalar_ptr;
+            const len = target.array_pointer.ty.len;
+            if (!std.meta.eql(src.ty, child) or len > src.remaining or (writable and !src.writable and !cast.flags.const_cast)) return error.TypeMismatch;
+            const elem: Program.Element = .{ .scalar = child };
+            try s.checkParentAlignment(src.ptr, alignmentBytes(elem, src.alignment), alignmentBytes(elem, alignment), cast.flags.align_cast);
+            return .{ .sequence = .{
+                .ptr = src.ptr,
+                .len = try s.coerce(.{ .literal = len }, usize_type),
+                .elem = elem,
+                .alignment = alignment,
+                .array = false,
+                .array_ptr = true,
+                .local_storage = src.local_storage,
+                .writer = if (writable) owner else .none,
+            } };
+        }
         if (source == .incomplete_pointer) {
             const src = source.incomplete_pointer;
             if (src.optional or src.base != null or (writable and !src.writable and !cast.flags.const_cast)) return error.TypeMismatch;

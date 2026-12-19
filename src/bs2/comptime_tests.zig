@@ -715,6 +715,35 @@ test "comptime field and cast aliases cannot escape or write runtime data" {
     try testing.expectError(error.TypeMismatch, s.begin(cast ++ "view.last = 1; return src.tail; }", "start"));
 }
 
+test "optional array views preserve the suffix, tags and access" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\export fn start() u8 {
+        \\    const a: ?[5]?u8 = [5]?u8{ 91, 32, 13, null, 7 };
+        \\    const p = &a.?[2];
+    ;
+    try tests.checkSource(&s, head ++
+        \\    const copy: [3]?u8 = @as(*const [3]?u8, @ptrCast(p)).*;
+        \\    if (copy[1] != null) return 0;
+        \\    return copy[0].? + copy[2].?;
+        \\}
+    , "start", 20);
+    inline for (.{ "*[3]?u8", "*const [4]?u8", "*const [3]?i8" }) |ty| {
+        const source = head ++ "const copy = @as(" ++ ty ++ ", @ptrCast(p)).*; _ = copy; return 1; }";
+        try testing.expectError(error.TypeMismatch, s.begin(source, "start"));
+    }
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var a = [5]?u8{ 91, 32, 13, null, 7 };
+        \\    const p = &a[2];
+        \\    const copy: [3]?u8 = @as(*[3]?u8, @ptrCast(p)).*;
+        \\    p.* = 21;
+        \\    return copy[0].? + a[2].?;
+        \\}
+    , "start", 34);
+}
+
 test "comptime byte views initialize extern fields but not padding" {
     var s = Session.init(gpa);
     defer s.deinit();
