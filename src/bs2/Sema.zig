@@ -16442,6 +16442,17 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 const input: Local = if (tag == .float_from_int) .{ .float_literal = try (try s.comptimeInteger(operand)).toFloat(f128, true) } else operand;
                 if (target.is(.comptime_float_type)) return .{ .float_literal = try s.constantFloat(input, f128, true) };
                 if (tag == .bitcast) return s.extendedBits(target.ref, input);
+                if (input == .extended_pair) {
+                    const bits = input.extended_pair.bits;
+                    const ty = extendedCarrier(target.ref);
+                    if (bits.ty == ty) return s.coerceExtended(target.ref, input);
+                    const op: ir.ExtendedCast = .{ .args = .{ bits.lo, bits.hi }, .quad = target.ref == .f128_type };
+                    try s.bindMath(op.libcall());
+                    const lo = try s.add(.{ .width = .qword, .kind = .{ .extended_cast = op } });
+                    return pairLocal(target.ref, ty, lo, try s.add(.{ .width = .qword, .kind = .pair_high }));
+                }
+                if (input == .float and s.values.items[input.float].kind != .constant)
+                    return .{ .extended_pair = .{ .ty = target.ref, .bits = try s.extendedOperand(target.ref, input) } };
                 return .{ .extended_float = try s.extendedCast(target.ref, input, true) };
             }
             const width = try s.floatType(target.ref, expected) orelse break :blk false;

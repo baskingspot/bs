@@ -587,6 +587,21 @@ test "wide integer vectors round each binary128 lane independently" {
     try testing.expectEqual(42, try graph.execute(&.{}, &frames, &scratch, .{ .blocks = 128 }, &mem));
 }
 
+test "runtime floatCast preserves extended precision and rounds directly to the destination" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\noinline fn cast(comptime T: type, x: anytype) T { return @floatCast(x); }
+        \\export fn start() u8 {
+        \\    const y: f128 = 0x1.0000000000000001000000000001p0;
+        \\    const x = cast(f80, cast(f128, y));
+        \\    if (cast(f128, cast(f80, x)) != 0x1.0000000000000002p0) return 1;
+        \\    if (@as(u80, @bitCast(cast(f80, @as(f16, -0.0)))) != 1 << 79) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "private extended float calls keep both words through comparisons and integer casts" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

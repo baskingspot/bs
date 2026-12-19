@@ -277,6 +277,20 @@ pub const ExtendedNarrow = struct {
     }
 };
 
+pub const ExtendedCast = struct {
+    args: [2]Ref,
+    quad: bool,
+
+    pub fn libcall(m: ExtendedCast) []const u8 {
+        return fused.castSymbol(m.quad);
+    }
+
+    fn eval(m: ExtendedCast, scratch: []const u64) u128 {
+        const x = @as(u128, scratch[m.args[1]]) << 64 | scratch[m.args[0]];
+        return if (m.quad) fused.castExtended(f128, x) else fused.castExtended(f80, x);
+    }
+};
+
 pub const ExtendedWiden = struct {
     args: [1]Ref,
     quad: bool,
@@ -768,6 +782,7 @@ pub const Value = struct {
         extended_binary: ExtendedBinary,
         extended_unary: ExtendedUnary,
         extended_mul_add: ExtendedMulAdd,
+        extended_cast: ExtendedCast,
         extended_widen: ExtendedWiden,
         extended_narrow: ExtendedNarrow,
         pair_high,
@@ -1287,7 +1302,7 @@ pub const Function = struct {
                     if (v.width == .byte) return error.WidthMismatch;
                     for (n.args) |ref| if (try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch;
                 },
-                inline .divmod, .extended_binary, .extended_unary, .extended_mul_add, .extended_widen => |value, tag| {
+                inline .divmod, .extended_binary, .extended_unary, .extended_mul_add, .extended_cast, .extended_widen => |value, tag| {
                     const args = if (tag == .divmod) value else value.args;
                     if (v.width != .qword) return error.WidthMismatch;
                     for (args) |ref| if (try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch;
@@ -1301,7 +1316,7 @@ pub const Function = struct {
                     if (v.width != .qword) return error.WidthMismatch;
                     if (i == f.start(index)) return error.InvalidRef;
                     switch (f.values[i - 1].kind) {
-                        .divmod, .extended_binary, .extended_unary, .extended_mul_add, .extended_widen => {},
+                        .divmod, .extended_binary, .extended_unary, .extended_mul_add, .extended_cast, .extended_widen => {},
                         else => return error.InvalidRef,
                     }
                 },
@@ -1689,7 +1704,7 @@ pub const Function = struct {
                         scratch[i + 1] = @intCast(q >> 64);
                         break :blk @truncate(q);
                     },
-                    inline .extended_binary, .extended_unary, .extended_mul_add, .extended_widen => |b| blk: {
+                    inline .extended_binary, .extended_unary, .extended_mul_add, .extended_cast, .extended_widen => |b| blk: {
                         const result = b.eval(scratch);
                         scratch[i + 1] = @intCast(result >> 64);
                         break :blk @truncate(result);

@@ -7,6 +7,16 @@ pub fn symbol(quad: bool) []const u8 {
     return if (quad) "__bs2_fma128" else "__bs2_fma80";
 }
 
+pub fn castSymbol(quad: bool) []const u8 {
+    return if (quad) "__bs2_cast80_128" else "__bs2_cast128_80";
+}
+
+pub fn castExtended(comptime T: type, raw: u128) u128 {
+    const F = if (T == f128) f80 else f128;
+    const x: F = @bitCast(@as(@Int(.unsigned, @bitSizeOf(F)), @truncate(raw)));
+    return @as(@Int(.unsigned, @bitSizeOf(T)), @bitCast(@as(T, @floatCast(x))));
+}
+
 pub fn widenSymbol(quad: bool) []const u8 {
     return if (quad) "__bs2_widen128" else "__bs2_widen80";
 }

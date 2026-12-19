@@ -124,7 +124,7 @@ pub fn prepareGraph(fresh: *Session, entry: []const u8, mem: *memory.Memory) !ir
                 .float_binary => |b| b.op.libcall(v.width),
                 .mul_add => ir.mulAddSymbol(v.width),
                 .extended_narrow => |op| op.libcall(v.width),
-                inline .extended_binary, .extended_unary, .extended_mul_add, .extended_widen => |op| op.libcall(),
+                inline .extended_binary, .extended_unary, .extended_mul_add, .extended_cast, .extended_widen => |op| op.libcall(),
                 .divmod => "__udivmodti4",
                 .word_math => "__bs_word_math",
                 else => null,
