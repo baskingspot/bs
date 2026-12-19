@@ -9,6 +9,57 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "pointer identities retain nested qualifiers across type functions" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Ptr(comptime T: type) type { return *T; }
+        \\export fn start() u8 {
+        \\    if (Ptr(Ptr(i16)) != **i16) return 1;
+        \\    if (Ptr(*const i16) == *const *i16) return 2;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
+test "pointer identities include enum array sentinel and nominal element" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const E = enum { a, b, c };
+        \\    const F = enum { a, b, c };
+        \\    const T = @TypeOf([_:.b]E{});
+        \\    if (T != [0:.b]E) return 1;
+        \\    if (T == [0:.a]E or T == [0:.b]F or T == [0]E) return 2;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
+test "pointer identities preserve volatile array element access and offset alignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const p = @as(*align(16) const volatile [4]u32, @ptrFromInt(32));
+        \\    if (@TypeOf(&p[2]) != *align(8) const volatile u32) return 1;
+        \\    return @intCast(@intFromPtr(&p[3]));
+        \\}
+    , "start", 44);
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var a = [3]u16{ 4, 9, 11 };
+        \\    const p = @as(*volatile [3]u16, @ptrFromInt(@intFromPtr(&a)));
+        \\    p[1] = 37;
+        \\    return @intCast(p[0] + p[1] + a[2]);
+        \\}
+    , "start", 52);
+    try testing.expectError(error.IndexOutOfBounds, s.begin("export fn start() u8 { const p = @as(*volatile [2]u32, @ptrFromInt(16)); return @intCast(@intFromPtr(&p[2])); }", "start"));
+    try testing.expectError(error.OutOfRange, s.begin("export fn start() u8 { const p = @as(*volatile [2]u32, @ptrFromInt(18)); return @intCast(@intFromPtr(&p[0])); }", "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("export fn start() u8 { const p = @as(*const volatile [2]u32, @ptrFromInt(16)); p[0] = 1; return 0; }", "start"));
+}
+
 test "optional many pointers erase to opaque without losing null or access" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

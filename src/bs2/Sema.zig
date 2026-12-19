@@ -1163,6 +1163,7 @@ const Local = union(enum) {
     pair_array: Program.PairLanes,
     pair_array_type: Program.Vector,
     record_array_type: RecordArrayType,
+    enum_array_type: struct { elem: *const Enum, len: u32, sentinel: ?u64 },
     vector_storage: Sequence,
     // Target bits in a comptime vector are not interpreter addresses.
     target_address: ir.Ref,
@@ -16610,7 +16611,16 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
             const bits = std.math.cast(u16, n) orelse return error.OutOfRange;
             return .{ .type_value = try reifyInt(signedness, bits) };
         },
-        .array_type, .array_type_sentinel, .vector_type => return types.sequenceBinding(i, depth),
+        .array_type, .array_type_sentinel => {
+            const ty = try p.arrayType(ref);
+            if (try s.enumTarget(ty.elem_type)) |elem| return .{ .enum_array_type = .{
+                .elem = elem,
+                .len = std.math.cast(u32, try types.length(ty.len, depth + 1)) orelse return error.Overflow,
+                .sentinel = try types.sentinel(ty, depth + 1),
+            } };
+            return types.sequenceBinding(i, depth);
+        },
+        .vector_type => return types.sequenceBinding(i, depth),
         .float, .float128 => return .{ .float_literal = try floatMagnitude(p, i) },
         .bitcast, .float_cast, .float_from_int => |tag| blk: {
             const cast = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
@@ -17782,9 +17792,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                             .alignment = info.attrs.alignment,
                             .sentinel_bits = a.sentinel,
                         }, a.ty.len, depth + 1);
-                        var peer = try PointerPeer.from(s, value);
-                        peer.is_volatile = true;
-                        return .{ .qualified_address = .{ .ptr = value.sequence.ptr, .peer = peer } };
+                        return s.volatileArray(value);
                     }
                 }
                 if (ty.size == .many and ty.flags.is_volatile) {
@@ -22703,17 +22711,28 @@ fn laneAddress(s: *Sema, seq: Sequence, lhs: Inst.Ref, index: ir.Ref) !@FieldTyp
     } };
 }
 
+fn volatileElement(s: *Sema, addr: @FieldType(Local, "qualified_address"), rhs: Inst.Ref, depth: u32) !Pointer {
+    const peer = addr.peer;
+    const len = peer.len orelse return error.UnsupportedExpression;
+    if (!peer.is_volatile or peer.allow_zero or peer.elem != .scalar or peer.elem.scalar != .integer) return error.UnsupportedExpression;
+    const index = try s.coerce(try s.expression(rhs, depth + 1, usize_type), usize_type);
+    try s.checkBound(index, if (peer.sentinel != null) .lte else .lt, try s.coerce(.{ .literal = len }, usize_type));
+    return .{
+        .ty = peer.elem.scalar.integer,
+        .ptr = try s.indexPtr(addr.ptr, index, peer.elem.layout().size),
+        .writable = peer.writable,
+        .is_volatile = true,
+        .field_alignment = s.offsetProof(peer.alignment, false, peer.elem, index).alignment,
+        .local_storage = peer.local_storage,
+    };
+}
+
 fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !ElementAddress {
     const storage = TupleStorage.address(try s.localAt(target.lhs, depth + 1) orelse return error.TypeMismatch);
     const base = if (storage == .slice_address) try storage.slice_address.load(s) else try s.projectionBase(target.lhs, storage);
     if (base == .qualified_address) {
-        const addr = base.qualified_address;
-        const peer = addr.peer;
-        const len = peer.len orelse return error.UnsupportedExpression;
-        if (!peer.elem.same(.byte) or !peer.is_volatile or peer.allow_zero or !peer.writable or use != .store) return error.UnsupportedExpression;
-        const index = try s.coerce(try s.expression(target.rhs, depth + 1, usize_type), usize_type);
-        try s.checkBound(index, .lt, try s.coerce(.{ .literal = len }, usize_type));
-        return .{ .integer = .{ .ty = byte, .ptr = try s.indexPtr(addr.ptr, index, 1), .writable = true, .is_volatile = true, .local_storage = peer.local_storage } };
+        if (use != .borrow and !base.qualified_address.peer.writable) return error.TypeMismatch;
+        return .{ .integer = try s.volatileElement(base.qualified_address, target.rhs, depth) };
     }
     if (base == .record and base.record.ty.kind == .tuple and use == .store) {
         if (!base.record.writable(target.lhs)) return error.TypeMismatch;
@@ -29558,6 +29577,8 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         }
         return s.stringAt(if (base == .process) base.process.ptr else base.many_string, index, env);
     }
+    if (base == .qualified_address and op == .elem_ptr_load)
+        return s.loadPointer(try s.volatileElement(base.qualified_address, start_ref, depth));
     if (base == .qualified_address and op == .slice_end) {
         var addr = base.qualified_address;
         const peer = &addr.peer;
@@ -39922,6 +39943,10 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             const equal = a.file == b.file and try a.factory.sameType(b.factory, &a.file.program);
             return .{ .known = equal == (op == .eq) };
         };
+        if (left == .enum_array_type or right == .enum_array_type) {
+            const equal = left == .enum_array_type and right == .enum_array_type and std.meta.eql(left.enum_array_type, right.enum_array_type);
+            return .{ .known = equal == (op == .eq) };
+        }
         if (left == .optional_pointer_type or right == .optional_pointer_type) {
             const equal = left == .optional_pointer_type and right == .optional_pointer_type and std.meta.eql(left.optional_pointer_type, right.optional_pointer_type);
             return .{ .known = equal == (op == .eq) };
@@ -41485,6 +41510,12 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             continue;
         }
         if (args.len == 1 and local == .sequence) {
+            if (local.sequence.elem == .enumeration) {
+                const seq = local.sequence;
+                const sentinel = seq.exactSentinel(s);
+                try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
+                return .{ .enum_array_type = .{ .elem = seq.elem.enumeration, .len = try seq.fixedLen(s), .sentinel = sentinel } };
+            }
             const array = try local.sequence.arrayInfo(s);
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             return .{ .type_value = .{ .array = .{ .ty = array.ty, .sentinel = array.sentinel } } };
@@ -42421,6 +42452,7 @@ fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) any
     if (result == .optional_scalar) return s.optionalScalarConstant(result.optional_scalar.ty, result.optional_scalar.bits);
     if (result == .function) return .{ .function = .{ .returned = result.function } };
     if (result == .type_value) return .{ .type_value = result.type_value };
+    if (result == .reflected_pointer) return .{ .reflected_pointer = result.reflected_pointer };
     if (result == .enum_type) return .{ .enum_type = result.enum_type };
     if (result == .union_type) return .{ .union_type = result.union_type };
     if (result == .factory) return .{ .factory = result.factory };
@@ -47902,7 +47934,11 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
                 e.* = try s.factoryScope(decl.file, factory);
                 break :blk .{ .factory = e };
             };
+            // Resolve the pointee while the callee's type parameters are bound.
+            if (operand.toIndex()) |inst| if (p.tag(inst) == .ptr_type) try child.bindLocal(operand);
             const local = try child.typeBinding(operand);
+            if (local == .reflected_pointer and local.reflected_pointer.child == .single_pointer)
+                break :blk .{ .reflected_pointer = local.reflected_pointer };
             if (local == .struct_type) switch (local.struct_type) {
                 .tuple, .anonymous, .reified => break :blk .{ .struct_type = local.struct_type },
                 .record => |r| if (r.symbol != null) break :blk .{ .struct_type = local.struct_type },
@@ -48306,23 +48342,29 @@ fn pointerFromInt(s: *Sema, dest: Inst.Index, op: Inst.Index, depth: u32) !Local
             .local = s.mayBorrowLocal(ptr),
         }).value();
     }
-    if (ty.flags.is_allowzero or ty.flags.is_volatile) return error.UnsupportedSignature;
+    if (ty.flags.is_allowzero) return error.UnsupportedSignature;
     const array = try p.arrayType(child);
     const len = try query.length(array.len, depth);
     const elem = try query.element(array.elem_type);
     const sentinel = try query.sentinel(array, depth);
     _ = try elem.layout().array(try Program.Array.storageCount(len, sentinel));
-    return .{ .sequence = .{
+    const value: Local = .{ .sequence = .{
         .elem = elem,
         .array = false,
         .array_ptr = true,
-        .ptr = try s.addressFromInt(op, alignmentBytes(elem, alignment), depth, ty.flags.is_allowzero),
-        .allow_zero = ty.flags.is_allowzero,
+        .ptr = try s.addressFromInt(op, alignmentBytes(elem, alignment), depth, false),
         .len = try s.coerce(.{ .literal = len }, usize_type),
         .alignment = alignment,
         .sentinel = sentinel,
         .writer = if (ty.flags.is_mutable) op.toRef() else .none,
     } };
+    return if (ty.flags.is_volatile) s.volatileArray(value) else value;
+}
+
+fn volatileArray(s: *Sema, value: Local) !Local {
+    var peer = try PointerPeer.from(s, value);
+    peer.is_volatile = true;
+    return peer.addressValue(value.sequence.ptr);
 }
 
 fn inferAddressBits(s: *Sema, operand: Inst.Ref, depth: u32) !Local {
@@ -52390,7 +52432,7 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
 
 fn typeId(local: Local) !std.lang.TypeId {
     const ty = switch (local) {
-        .pair_array_type, .record_array_type => return .array,
+        .pair_array_type, .record_array_type, .enum_array_type => return .array,
         .function_type => return .@"fn",
         .indirect_type => |ty| return if (ty.layer == .optional) .optional else .pointer,
         .pointer_info, .reflected_pointer, .function_pointer_type, .record_pointer_type => return .pointer,
