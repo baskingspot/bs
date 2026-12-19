@@ -77,7 +77,7 @@ pub const Value = struct { result: Result, bits: u64, global: ?*const Sema.Bindi
 
 snapshots: std.ArrayList(Snapshot),
 gpa: Allocator,
-spare: ?*std.heap.ArenaAllocator = null,
+spares: []std.heap.ArenaAllocator,
 scratch: Allocator,
 symbols: Allocator,
 queries: std.ArrayList(Files.Decl),
@@ -106,6 +106,7 @@ pub fn init(gpa: Allocator, scratch: Allocator, symbols: Allocator) Comptime {
     return .{
         .snapshots = .empty,
         .gpa = gpa,
+        .spares = &.{},
         .scratch = scratch,
         .symbols = symbols,
         .queries = .empty,
@@ -393,11 +394,12 @@ fn chargeLowering(ctx: *Comptime) !void {
     ctx.remaining -= 1;
 }
 
-// A nested evaluation must not reset its caller's live graph. Only the
-// outer invocation borrows the preparation pass's empty arena.
+// Evaluations nest strictly. Pop an empty arena for each live graph and
+// return it on unwind, including when lowering fails or needs another file.
 fn takeArena(ctx: *Comptime, local: *std.heap.ArenaAllocator) *std.heap.ArenaAllocator {
-    if (ctx.spare) |arena| {
-        ctx.spare = null;
+    if (ctx.spares.len != 0) {
+        const arena = &ctx.spares[ctx.spares.len - 1];
+        ctx.spares.len -= 1;
         return arena;
     }
     local.* = .init(ctx.gpa);
@@ -407,7 +409,7 @@ fn takeArena(ctx: *Comptime, local: *std.heap.ArenaAllocator) *std.heap.ArenaAll
 fn returnArena(ctx: *Comptime, arena: *std.heap.ArenaAllocator, local: *std.heap.ArenaAllocator) void {
     if (arena == local) return arena.deinit();
     _ = arena.reset(.retain_capacity);
-    ctx.spare = arena;
+    ctx.spares.len += 1;
 }
 
 // Layout queries and loops over comptime-only storage can need a word

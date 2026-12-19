@@ -428,8 +428,10 @@ const Snapshot = struct {
     fn prepare(s: *Snapshot, session: *Session, queue: *Queue, temporary: *std.heap.ArenaAllocator, emission: Emission) !?Files.Need {
         const a = s.arena.allocator();
         const scratch = temporary.allocator();
-        var graphs = std.heap.ArenaAllocator.init(session.gpa);
-        defer graphs.deinit();
+        // Reuse storage for a wrapper and its nested evaluation. Deeper
+        // calls free their graphs instead of retaining every high-water mark.
+        var graphs: [2]std.heap.ArenaAllocator = @splat(.init(session.gpa));
+        defer for (&graphs) |*graph| graph.deinit();
         if (queue.main) |m| {
             var reached: std.ArrayList(Files.Namespace) = .empty;
             s.files.checkMainParameter(scratch, m.ty, &reached) catch |err| {
@@ -551,7 +553,7 @@ const Snapshot = struct {
                 continue;
             }
             var evaluation = Comptime.init(session.gpa, scratch, a);
-            evaluation.spare = &graphs;
+            evaluation.spares = &graphs;
             ir.raiseQuota(&evaluation.quota, &evaluation.branches_left, quota);
             var sema = Sema.init(scratch, a, &s.files, caller, &evaluation);
             const reuse = valid and try sema.replay(old.?.bindings(), old.?.queries(), old.?.scalars, old.?.imports, old.?.reads);
