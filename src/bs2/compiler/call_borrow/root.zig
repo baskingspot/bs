@@ -1874,7 +1874,7 @@ pub const Retention = struct {
 // Intern only shapes actually called in this revision. Unknown targets
 // overlap every shape; a call without a matching body reaches all targets.
 pub const Callbacks = struct {
-    pub const Shape = struct { words: u8, params: u8, result: u8, receiver: u32, first_slice: u8 };
+    pub const Shape = struct { words: u8, params: u8, result: u8, records: u32, first_slice: u8 };
     pub const Call = struct { shape: ?Callbacks.Shape, guarded: bool };
 
     all: usize,
@@ -1927,12 +1927,12 @@ pub const Callbacks = struct {
 
 test "callback publication agrees with filtering the current address list" {
     const classes = [_]?Callbacks.Shape{
-        .{ .words = 3, .params = 2, .result = 0, .receiver = 0, .first_slice = 0 },
-        .{ .words = 3, .params = 3, .result = 0, .receiver = 0, .first_slice = 0 },
-        .{ .words = 3, .params = 2, .result = 1, .receiver = 0, .first_slice = 0 },
-        .{ .words = 4, .params = 2, .result = 0, .receiver = 0, .first_slice = 0 },
-        .{ .words = 3, .params = 2, .result = 0, .receiver = 1, .first_slice = 0 },
-        .{ .words = 3, .params = 2, .result = 0, .receiver = 0, .first_slice = 2 },
+        .{ .words = 3, .params = 2, .result = 0, .records = 0, .first_slice = 0 },
+        .{ .words = 3, .params = 3, .result = 0, .records = 0, .first_slice = 0 },
+        .{ .words = 3, .params = 2, .result = 1, .records = 0, .first_slice = 0 },
+        .{ .words = 4, .params = 2, .result = 0, .records = 0, .first_slice = 0 },
+        .{ .words = 3, .params = 2, .result = 0, .records = 1, .first_slice = 0 },
+        .{ .words = 3, .params = 2, .result = 0, .records = 0, .first_slice = 2 },
         null,
     };
     var buf: [16384]u8 = undefined;

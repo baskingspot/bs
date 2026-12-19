@@ -57343,13 +57343,17 @@ fn callbackBacking(s: *const Sema, sig: *const Program.Signature, args: *const C
     return local;
 }
 
-// acceptsCallback can widen errors and relax constness, but it keeps
-// slices in place. A record receiver's defining file survives aliases
-// and edits, unlike a ZIR address. Same-file types, specializations and
-// hash collisions simply share candidates. Unknown identities overlap all.
+// acceptsCallback can widen errors and relax constness, but Result.same
+// preserves the record name and wrapper, and sameParameters keeps slices
+// in place. Use the defining file for a receiver (possibly incomplete),
+// never a revision-local ZIR address. Collisions only add candidates.
 fn callbackShape(s: *const Sema, sig: *const Program.Signature, words: u8) ?call_borrow.Callbacks.Shape {
     if (sig.c_abi or sig.variadic or sig.naked) return null;
-    var shape: call_borrow.Callbacks.Shape = .{ .words = words, .params = sig.count, .result = @backingInt(sig.result), .receiver = 0, .first_slice = 0 };
+    var shape: call_borrow.Callbacks.Shape = .{ .words = words, .params = sig.count, .result = @backingInt(sig.result), .records = 0, .first_slice = 0 };
+    if (sig.result.recordPayload()) |record| {
+        const wrapper: u64 = if (sig.result == .error_record) @backingInt(sig.result.error_record.wrapper) else 0;
+        shape.records = @truncate(std.hash.Wyhash.hash(wrapper, record.name));
+    }
     for (0..sig.count) |i| {
         if (!sig.runtime(i) or sig.callbacks.isSet(i) or sig.error_params.isSet(i)) continue;
         if (sig.named_params.isSet(i)) return null;
@@ -57367,7 +57371,7 @@ fn callbackShape(s: *const Sema, sig: *const Program.Signature, words: u8) ?call
             },
             else => continue,
         };
-        shape.receiver = @truncate(std.hash.Wyhash.hash(0, file));
+        shape.records = @truncate(std.hash.Wyhash.hash(shape.records, file));
     }
     return shape;
 }

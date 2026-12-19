@@ -9126,6 +9126,36 @@ test "callback loans distinguish defining files and follow receiver aliases acro
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "callback loans follow record result aliases despite error widening" {
+    const body =
+        \\const View = struct { saved: []const u8 };
+        \\const Result = struct { n: u8 };
+        \\const Other = struct { n: u8 };
+        \\const E = error{Closed, Failed};
+        \\const Table = struct {
+        \\    read: *const fn (*View, []const u8) E!Result,
+        \\    save: *const fn (*View, []const u8) E!Alias,
+        \\};
+        \\fn read(v: *const View, bytes: []const u8) E!Result { return .{ .n = v.saved[0] + bytes[1] }; }
+        \\fn save(v: *View, bytes: []const u8) error{Closed}!Alias { v.saved = bytes; return .{ .n = bytes[0] }; }
+        \\fn lend(v: *View, table: *const Table) u8 {
+        \\    const r = table.read(v, &.{ v.saved[0], 7 }) catch return 0;
+        \\    return r.n;
+        \\}
+        \\export fn start() u8 {
+        \\    const table: *const Table = &.{ .read = read, .save = save };
+        \\    var v = View{ .saved = "#" };
+        \\    return lend(&v, table);
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const distinct = body ++ "\nconst Alias = Other;";
+    try tests.checkSource(&s, distinct, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(body ++ "\nconst Alias = Result;", "start"));
+    try tests.checkSource(&s, distinct, "start", 42);
+}
+
 test "retention follows the installed callback rather than an overridden default" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
