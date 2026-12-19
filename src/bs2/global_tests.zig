@@ -2426,6 +2426,36 @@ test "singleton field addresses follow the selected declaration and its imported
     try testing.expectEqual(0, s.committed.?.reused);
 }
 
+test "a local static copies an imported file initializer and keeps its address across calls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const state =
+        \\const Self = @This();
+        \\n: u8,
+        \\pub const init: Self = .{ .n =
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const State = @import("state.zig");
+        \\inline fn get() !*State {
+        \\    const S = struct { var cell: State = .init; };
+        \\    return &S.cell;
+        \\}
+        \\export fn start() u8 {
+        \\    const first = get() catch return 2;
+        \\    first.n += 5;
+        \\    const second = get() catch return 3;
+        \\    if (first != second) return 1;
+        \\    return second.n;
+        \\}
+        },
+        .{ .path = "state.zig", .bytes = state ++ "37 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = state ++ "12 };";
+    try tests.checkFiles(&s, &files, "start", 17);
+}
+
 test "a file record singleton copies a named initializer and relinks its opaque context" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

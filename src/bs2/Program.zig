@@ -2103,7 +2103,7 @@ pub const Global = struct {
     element_address: ?*const ElementAddress = null,
 
     pub const ElementAddress = struct { symbol: []const u8, writable: bool, array: Array, offset: u32 };
-    const Initializer = union(enum) { file: usize, member: Inst.Index };
+    pub const Initializer = union(enum) { file: usize, member: Inst.Index };
 
     pub fn scalar(g: Global) !Scalar {
         return if (g.storage == .direct and g.ty == .scalar) g.ty.scalar else error.TypeMismatch;
@@ -2529,7 +2529,14 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         try p.recordType(owner orelse .main_struct_inst)
     else
         try p.argumentRecord(try p.declName(ty))) orelse blk: {
-        if (@TypeOf(resolver) == @TypeOf(null) or owner != null) return error.UnsupportedSignature;
+        if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
+        if (owner) |container| {
+            if (decl.kind != .@"var" or decl.type_body == null or body.len != 2 or operand != body[0].toRef() or p.tag(body[0]) != .decl_literal) return error.UnsupportedSignature;
+            const field = p.zir.extraData(Inst.Field, p.data(body[0]).pl_node.payload_index).data;
+            var cell = try resolver.importedSingleton(try p.declName(ty), container, p.zir.nullTerminatedString(field.field_name_start));
+            cell.alignment = try p.declAlignment(decl);
+            return cell;
+        }
         if (try p.fileType(ty)) break :blk try resolver.globalRecord(.main_struct_inst, null);
         const name = try p.declName(ty);
         const container = try p.recordDecl(p.decls.get(name) orelse return error.UnsupportedSignature);
@@ -2545,26 +2552,35 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
             .decl_val => try p.declName(operand),
             else => break :blk body,
         };
-        const source = if (owner) |container| member: {
-            const index = try names.findMember(&p.zir, .checked, p.zir.typeDecls(container), name) orelse return error.MissingMember;
-            initializer = .{ .member = index };
-            break :member p.zir.getDeclaration(index);
-        } else file: {
+        const container = owner orelse {
             const index = p.decls.getIndex(name) orelse return error.MissingMember;
             initializer = .{ .file = index };
-            break :file p.decls.values()[index];
+            break :blk try p.fileInitializer(index);
         };
+        const index = try names.findMember(&p.zir, .checked, p.zir.typeDecls(container), name) orelse return error.MissingMember;
+        initializer = .{ .member = index };
+        const source = p.zir.getDeclaration(index);
         try p.checkDecl(source);
         if (source.kind != .@"const" or source.linkage != .normal) return error.TypeMismatch;
-        if (owner != null) {
-            if (!p.selfInitializer(source) and !try p.isThisBody(source.type_body orelse return error.TypeMismatch)) return error.TypeMismatch;
-        } else {
-            const annotation = source.type_body orelse return error.UnsupportedDeclaration;
-            if (annotation.len != 2 or try p.result(annotation) != annotation[0].toRef()) return error.UnsupportedDeclaration;
-            if (!try p.fileType(annotation[0].toRef())) return error.TypeMismatch;
-        }
+        if (!p.selfInitializer(source) and !try p.isThisBody(source.type_body orelse return error.TypeMismatch)) return error.TypeMismatch;
         break :blk source.value_body orelse return error.UnsupportedDeclaration;
     } else body;
+    var cell = try p.recordGlobal(record, init, initializer, owner, decl.kind == .@"const", resolver);
+    cell.alignment = try p.declAlignment(decl);
+    return cell;
+}
+
+pub fn fileInitializer(p: *const Program, index: usize) ![]const Inst.Index {
+    const source = p.decls.values()[index];
+    try p.checkDecl(source);
+    if (source.kind != .@"const" or source.linkage != .normal) return error.TypeMismatch;
+    const annotation = source.type_body orelse return error.UnsupportedDeclaration;
+    if (annotation.len != 2 or try p.result(annotation) != annotation[0].toRef()) return error.UnsupportedDeclaration;
+    if (!try p.fileType(annotation[0].toRef())) return error.TypeMismatch;
+    return source.value_body orelse error.UnsupportedDeclaration;
+}
+
+pub fn recordGlobal(p: *const Program, record: *const Record, init: []const Inst.Index, initializer: ?Global.Initializer, owner: ?Inst.Index, read_only: bool, resolver: anytype) !Global {
     const value = try p.globalInit(init, resolver, record);
     var tag_count: usize = 0;
     for (record.fields) |field| {
@@ -2573,7 +2589,7 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         tag_count += 1;
     }
     const tags = if (@TypeOf(resolver) != @TypeOf(null) and tag_count != 0) try resolver.globalTags(record, value.operand, tag_count) else &.{};
-    return .{ .ty = .{ .record = record }, .storage = .direct, .operand = value.operand, .owner = owner, .alignment = try p.declAlignment(decl), .read_only = decl.kind == .@"const", .tags = tags, .evaluated = value.evaluated, .initializer = initializer };
+    return .{ .ty = .{ .record = record }, .storage = .direct, .operand = value.operand, .owner = owner, .alignment = null, .read_only = read_only, .tags = tags, .evaluated = value.evaluated, .initializer = initializer };
 }
 
 fn fileType(p: *const Program, ty: Inst.Ref) !bool {

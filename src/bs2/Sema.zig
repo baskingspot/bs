@@ -6175,6 +6175,26 @@ const LayoutQuery = struct {
         return params.scopedPointerIdentity(ref, if (owner) |i| .{ .owner = i, .scope = .file } else null);
     }
 
+    pub fn importedSingleton(q: LayoutQuery, name: []const u8, owner: Inst.Index, field: []const u8) !Program.Global {
+        const s = q.sema;
+        var origin: Files.Origin = .empty;
+        const walk = q.scalar.?.walk;
+        const ns = try s.files.bindScoped(.alias, s.arena, q.file, .{ .owner = owner, .scope = .checked }, .decl(name), &walk.reached, &origin) orelse return error.UnsupportedSignature;
+        if (ns.container != .main_struct_inst) return error.UnsupportedSignature;
+        const file = s.files.by_path.values()[ns.file];
+        const p = &file.program;
+        const index = p.decls.getIndex(field) orelse return error.MissingMember;
+        const source = file.declaration(index);
+        if (file != q.file and !source.decl.is_pub) return error.PrivateFunction;
+        const body = try p.fileInitializer(index);
+        // The cell belongs to the local namespace, but all initializer refs
+        // and field defaults belong to the imported file.
+        const query: LayoutQuery = .{ .sema = s, .file = file, .scalar = .{ .walk = walk, .baseline = source.decl.src_node, .owner = &source } };
+        const record = try query.globalRecord(ns.container, null);
+        if (record.layout.size == 0) return error.UnsupportedSignature;
+        return p.recordGlobal(record, body, .{ .file = index }, owner, false, query);
+    }
+
     pub fn staticContainer(q: LayoutQuery, ref: Inst.Ref, owner: ?Inst.Index) !?Program.Element {
         const p = &q.file.program;
         const i = ref.toIndex() orelse return null;
@@ -39947,6 +39967,11 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
         if (!r.ty.sameType(elem.record)) return error.TypeMismatch;
     } else if (elem.incomplete) |identity| {
         if (!s.identifiesRecord(identity, r.ty)) return error.TypeMismatch;
+        try checkAlignment(.{ .record = r.ty }, r.field_alignment, alignment);
+    }
+    if (p.tag(address) == .field_ptr and s.isDataAddress(r.ptr)) {
+        if (r.borrow == .none or (writable and r.borrow != .writable)) return error.TypeMismatch;
+        return .{ .ptr = r.ptr, .base = r.writer, .local = r.local_projection or r.borrows_local };
     }
     if ((r.borrow != .none) != (p.tag(address) == .param or p.tag(address) == .as_node or p.tag(address) == .optional_payload_safe_ptr)) return error.TypeMismatch;
     if (writable and !r.writable(base)) return error.TypeMismatch;

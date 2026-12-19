@@ -215,7 +215,7 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, kind
     const defaults = files.by_path.get(record.file).?;
     var decl = cell.decl;
     if (global.initializer) |source| switch (source) {
-        .file => |index| decl = cell.decl.file.declaration(index),
+        .file => |index| decl = defaults.declaration(index),
         .member => |index| decl.decl = p.zir.getDeclaration(index),
     };
     const writer: GlobalWriter = .{ .files = files, .decl = decl, .addresses = addresses, .tables = tables, .tags = .{ .root = global.tags }, .sema = cell.sema };
@@ -225,8 +225,9 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, kind
         const method = try writer.member(defaults, record, call.field orelse return error.UnsupportedDeclaration);
         try writer.construct(scratch, bytes, record, defaults, method, try argumentValue(p, i, call.argument));
     } else {
-        const init = global.evaluated orelse try p.recordFields(global.ty, global.operand, try scratch.alloc(aggregate.InitField, record.fields.len), global.owner);
-        try writeRecord(scratch, p, &defaults.program, bytes, record, init, writer);
+        const source = &decl.file.program;
+        const init = global.evaluated orelse try source.recordFields(global.ty, global.operand, try scratch.alloc(aggregate.InitField, record.fields.len), global.owner);
+        try writeRecord(scratch, source, &defaults.program, bytes, record, init, writer);
     }
     return .initialized(symbol, kind, bytes, layout.alignment, &.{});
 }
