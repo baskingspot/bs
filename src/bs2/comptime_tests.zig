@@ -11,6 +11,20 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested tuple fields survive capture by a comptime block" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn read(comptime rows: anytype) u8 {
+        \\    comptime {
+        \\        const key = rows[1][0];
+        \\        return key[1] + rows[0][1];
+        \\    }
+        \\}
+        \\export fn start() u8 { return read(.{ .{ "ab", 9 }, .{ "c!", 1 } }); }
+    , "start", 42);
+}
+
 test "comptime reports the undefined operand at its use, not its storage" {
     var s = Session.init(gpa);
     defer s.deinit();

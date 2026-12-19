@@ -3628,15 +3628,8 @@ fn captureLocal(s: *Sema, outer: *Sema, ref: Inst.Ref, local: Local) !Local {
     if (local == .pointer_info or local == .array_info or local == .address_array_info or local == .optional_info or local == .pointer_attrs or local == .pointer_size or local == .pointer_alignment or local == .sentinel_ptr) return local;
     if (local == .type_value or local == .enum_type or local == .union_type or local == .tagged_type or local == .enum_literal or local == .info_type or local == .type_info or local == .numeric_info or local == .vector_info or local == .signedness or (local == .integer and local.integer == .literal)) return local;
     if (local == .tuple or local == .anonymous) {
-        const values = try s.arena.dupe(Local, if (local == .tuple) local.tuple.values else local.anonymous.values);
-        for (values) |*field| {
-            if (field.* == .wide_int or field.* == .spill or field.* == .comptime_address or field.* == .type_info) continue;
-            if (literalNumber(field.*) != null or field.* == .float_literal or field.* == .extended_float or field.* == .type_value or field.* == .void_value) continue;
-            const ty, const id = outer.localWord(field.*) catch return error.RuntimeArgument;
-            field.* = .typed(ty, try s.captureWord(outer.values.items[id]));
-        }
-        if (local == .anonymous) return .{ .anonymous = .{ .values = values, .ty = local.anonymous.ty, .inferred = local.anonymous.inferred } };
-        return .{ .tuple = .{ .values = values, .fields = local.tuple.fields } };
+        var remaining: usize = Comptime.max_values;
+        return s.captureTuple(outer, local, &remaining, 0);
     }
     if (s.query_depth != 0 and local == .empty_tuple_ptr) {
         const ptr = try s.emptyTuplePointer();
@@ -3829,6 +3822,35 @@ fn captureLocal(s: *Sema, outer: *Sema, ref: Inst.Ref, local: Local) !Local {
     }
     if (s.query_depth == 0) try s.locals.put(s.arena, ref, captured);
     return captured;
+}
+
+fn captureTuple(s: *Sema, outer: *Sema, local: Local, remaining: *usize, depth: u32) anyerror!Local {
+    if (depth >= 64) return error.ExpressionTooDeep;
+    const source = if (local == .tuple) local.tuple.values else local.anonymous.values;
+    if (source.len > remaining.*) return error.NoSpaceLeft;
+    remaining.* -= source.len;
+    const values = try s.arena.dupe(Local, source);
+    for (values) |*field| {
+        if (field.* == .tuple or field.* == .anonymous) {
+            field.* = try s.captureTuple(outer, field.*, remaining, depth + 1);
+            continue;
+        }
+        if (field.* == .sequence and field.sequence.constStringPointer()) {
+            const seq = &field.sequence;
+            const bytes = try outer.knownBytes(seq.*);
+            seq.ptr = try s.captureLiteral(seq.ptr, .{ .string = .{ .literal = bytes } });
+            seq.len = try s.coerce(.{ .literal = bytes.len }, usize_type);
+            seq.sentinel = seq.exactSentinel(outer);
+            seq.sentinel_binding = null;
+            continue;
+        }
+        if (field.* == .wide_int or field.* == .spill or field.* == .comptime_address or field.* == .type_info or field.* == .enum_literal) continue;
+        if (literalNumber(field.*) != null or field.* == .float_literal or field.* == .extended_float or field.* == .type_value or field.* == .void_value) continue;
+        const ty, const id = outer.localWord(field.*) catch return error.RuntimeArgument;
+        field.* = .typed(ty, try s.captureWord(outer.values.items[id]));
+    }
+    if (local == .anonymous) return .{ .anonymous = .{ .values = values, .ty = local.anonymous.ty, .inferred = local.anonymous.inferred } };
+    return .{ .tuple = .{ .values = values, .fields = local.tuple.fields } };
 }
 
 fn captureLiteral(s: *Sema, base: ir.Ref, kind: Dependency.Kind) !ir.Ref {
