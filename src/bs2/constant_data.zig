@@ -251,6 +251,11 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, symb
         const call = try names.setCall(&p.zir, i);
         const method = try writer.member(defaults, record, call.field orelse return error.UnsupportedDeclaration);
         try writer.construct(scratch, bytes, record, defaults, method, try argumentValue(p, i, call.argument));
+    } else if (p.tag(global.operand.toIndex() orelse return error.UnsupportedExpression) == .field_call) {
+        const call = p.zir.extraData(Inst.FieldCall, p.data(global.operand.toIndex().?).pl_node.payload_index).data;
+        if (call.flags.args_len != 0) return error.UnsupportedExpression;
+        const method = try writer.member(defaults, record, p.zir.nullTerminatedString(call.field_name_start));
+        try writer.construct(scratch, bytes, record, defaults, method, .none);
     } else {
         const init = global.evaluated orelse try p.recordFields(global.ty, global.operand, try scratch.alloc(aggregate.InitField, record.fields.len), global.owner);
         try writeRecord(scratch, p, &defaults.program, bytes, record, init, writer);
@@ -531,7 +536,16 @@ const GlobalWriter = struct {
             if (!try factory.isSelf(p, ret)) return error.TypeMismatch;
         } else try w.checkType(scratch, owner, if (argument == .empty_slice) null else .{ .owner = child.inst, .scope = .file }, ret, child);
         var stores: aggregate.Stores = .empty;
-        const items = try constructorFields(scratch, p, info.body, child.fields.len, w.files.abi, &stores);
+        const items = if (argument == .none and info.body.len >= 5 and p.tag(info.body[info.body.len - 1]) == .ret_node) blk: {
+            // Explicitly typed literals return a value instead of initializing ret_ptr.
+            const end = info.body[info.body.len - 3 ..];
+            if (p.tag(info.body[0]) != .ret_type or p.tag(end[0]) != .restore_err_ret_index_unconditional or p.tag(end[1]) != .dbg_stmt) return error.UnsupportedExpression;
+            for (info.body[1 .. info.body.len - 3]) |step| switch (p.tag(step)) {
+                .dbg_stmt, .block_comptime, .validate_struct_init_ty, .struct_init_field_type, .int, .struct_init => {},
+                else => return error.UnsupportedExpression,
+            };
+            break :blk try p.recordFields(.{ .record = child }, p.data(end[2]).un_node.operand, try scratch.alloc(aggregate.InitField, child.fields.len), child.inst);
+        } else try constructorFields(scratch, p, info.body, child.fields.len, w.files.abi, &stores);
         if (argument == .none) {
             var callee = w;
             callee.decl = .init(owner, decl, w.decl.symbol);
@@ -870,7 +884,7 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
             const child = field.ty.record;
             const bytes = row[field.offset..][0..child.layout.size];
             if (field.default_body != null) @memset(bytes, 0);
-            try global.?.nested(scratch, bytes, child, item.operand, null, field.offset);
+            try global.?.nested(scratch, bytes, child, item.operand, if (global.?.scope) |scope| scope.inst else null, field.offset);
         } else if (field.ty == .array) {
             const array = field.ty.array;
             if (item.operand != .undef or array.sentinel != null) return error.UnsupportedSignature;

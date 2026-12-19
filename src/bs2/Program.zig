@@ -2646,6 +2646,15 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         break :blk try resolver.globalRecord(container, name);
     };
     if (record.layout.size == 0) return error.UnsupportedSignature;
+    if (owner == null and decl.type_body != null and body.len == 4 and p.tag(body[0]) == .decl_ref and
+        p.tag(body[1]) == .dbg_stmt and p.tag(body[2]) == .field_call and operand == body[2].toRef())
+    {
+        const call = p.zir.extraData(Inst.FieldCall, p.data(body[2]).pl_node.payload_index).data;
+        if (call.obj_ptr != body[0].toRef() or call.flags.args_len != 0 or call.flags.packed_modifier != 0) return error.UnsupportedExpression;
+        const receiver = try p.recordType(body[0]) orelse return error.TypeMismatch;
+        if (!receiver.sameType(record)) return error.TypeMismatch;
+        return .{ .ty = .{ .record = record }, .storage = .direct, .operand = operand, .owner = null, .alignment = try p.declAlignment(decl), .read_only = decl.kind == .@"const", .tags = &.{} };
+    }
     // A container can initialize its singleton from a named constant.
     // Copy the literal into the instance, never alias the constant's storage.
     var initializer: ?Global.Initializer = null;
@@ -2906,17 +2915,18 @@ pub fn recordFields(p: *const Program, elem: Element, operand: Inst.Ref, fields:
         .struct_init_empty => .{ .ty = p.data(value).un_node.operand, .fields = &.{} },
         else => try aggregate.structInit(&p.zir, value, fields),
     };
-    if (record.ty.toIndex()) |ty| {
-        if (elem == .record and default_owner == elem.record.inst and names.isThis(&p.zir, record.ty)) return record.fields;
+    const ref = if (p.comptimeBody(record.ty)) |body| try p.scalarBody(body) else record.ty;
+    if (ref.toIndex()) |ty| {
+        if (elem == .record and default_owner == elem.record.inst and names.isThis(&p.zir, ref)) return record.fields;
         // AstGen uses the containing struct as the result location of a field default.
         if (ty == default_owner) return record.fields;
         if (p.tag(ty) == .array_init_elem_type or p.tag(ty) == .struct_init_field_type or p.tag(ty) == .declaration) return record.fields;
-        if (default_owner) |owner| if (try p.siblingRecord(owner, record.ty)) |actual| {
+        if (default_owner) |owner| if (try p.siblingRecord(owner, ref)) |actual| {
             if (elem != .record or !actual.sameType(elem.record)) return error.TypeMismatch;
             return record.fields;
         };
     }
-    if (record.ty != .none and !std.meta.eql(try p.element(record.ty), elem)) return error.TypeMismatch;
+    if (ref != .none and !std.meta.eql(try p.element(ref), elem)) return error.TypeMismatch;
     return record.fields;
 }
 

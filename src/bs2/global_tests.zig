@@ -101,6 +101,29 @@ test "namespace exports keep the enum tag, nested declaration and extern reads d
     if (tests.native) try tests.execute(image, .{ .exited = 41 });
 }
 
+test "typed constructors initialize independent globals and recheck nested types after edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\var other: Box = Box.make();
+        \\fn read() u8 { return box.item.n; }
+        \\export fn start() u8 {
+        \\    box.item.n = 21;
+        \\    return other.item.n + read();
+        \\}
+        \\const Box = struct {
+        \\    item: Item,
+        \\    pub const Item = struct { n: u8 };
+        \\    pub const Other = struct { n: u8 };
+        \\    fn make() @This() { return Box{ .item =
+    ;
+    const tail = " }; } }; ";
+    const cell = "var box: Box = Box.make();";
+    try tests.checkSource(&s, prefix ++ " Item{ .n = 7 }" ++ tail ++ cell, "start", 28);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ " Other{ .n = 7 }" ++ tail ++ cell, "start"));
+    try tests.checkSource(&s, prefix ++ " Item{ .n = 19 }" ++ tail ++ cell, "start", 40);
+}
+
 test "global vector loads snapshot both lanes across stores and initializer edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
