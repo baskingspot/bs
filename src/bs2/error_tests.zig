@@ -47,6 +47,31 @@ test "open error union parameter distinguishes false from error in while" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "export fn start() u8 { return read(1,false); }", "start"));
 }
 
+test "try takes an underaligned payload address and propagates failure" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(p: *align(1) (anyerror!u32)) !u32 {
+        \\    comptime { if (@TypeOf(&(try p.*)) != *align(1) u32) unreachable; }
+        \\    const q = &(try p.*);
+        \\    q.* += 1;
+        \\    return try p.*;
+        \\}
+        \\export fn start() u8 {
+        \\    var x: anyerror!u32 = 17;
+        \\    var y: anyerror!u32 = error.Bad;
+        \\    const failure = read(&y) catch |err| blk: {
+        \\        break :blk if (err == error.Bad) @as(u32, 6) else @as(u32, 7);
+        \\    };
+        \\    return @intCast((read(&x) catch 1) + (x catch 2) + failure);
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn read(p: *align(1) const (anyerror!u32)) !void { const q = &(try p.*); q.* = 7; }
+        \\export fn start() u8 { var x: anyerror!u32 = 3; read(&x) catch return 1; return 0; }
+    , "start"));
+}
+
 test "inline error set merges preserve both sides of a fallible result" {
     var s = Session.init(gpa);
     defer s.deinit();

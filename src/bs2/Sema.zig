@@ -1101,6 +1101,7 @@ const Local = union(enum) {
     fallible: Emitted,
     open_void: CapturedError,
     identity_union: struct { call: Emitted, identity: ir.Ref },
+    error_union_pointer: struct { status: ir.Ref, payload: Pointer },
     union_success: *const Local,
     optional_present: *const Local,
     constant_pointer: *const Local,
@@ -5207,7 +5208,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         if (info.signature.error_params.isSet(index)) if (info.signature.aggregate_info[index].error_type) |ty| {
             if (ty.errors()) |set| for (set.owners) |owner| try s.reads.append(s.arena, .declSource(p, owner));
             const local = s.locals.getPtr(param.toRef()).?;
-            local.* = try s.decodeErrorWord(ty.*, local.error_identity);
+            local.* = try s.decodeErrorParameter(info.signature.parameter(index), ty.*, local.error_identity);
         };
         if (info.signature.vector_lens[index] != 0) {
             try s.locals.put(s.arena, param.toRef(), try s.vectorParameter(pending_slots[index], info.signature.scalars[index], info.signature.vector_lens[index]));
@@ -34107,7 +34108,7 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, enclosing: ?Progra
             const failure, const codes = switch (decoded.source) {
                 .call => try s.callWithErrorNames(decoded.operand, depth),
                 .stored => try s.savedWithErrorNames(decoded.operand),
-                .expression => return error.TypeMismatch,
+                .deref, .expression => return error.TypeMismatch,
             };
             if (failure.ty != .error_never) return error.TypeMismatch;
             const word = try s.bareErrorWord(result.?.bare_error, .{ .captured_error = .{ .names = codes, .ref = failure.value } });
@@ -34115,6 +34116,10 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, enclosing: ?Progra
             return true;
         }
         switch (decoded.source) {
+            .deref => {
+                const ptr = s.tryPointer(inst) orelse return error.TypeMismatch;
+                break :blk .{ .ty = try .errorScalar(.{ .integer = ptr.payload.ty }, null), .value = ptr.status, .result_ptr = ptr.payload.ptr };
+            },
             .stored => {
                 if (s.knownSuccess(decoded.operand)) |payload| {
                     if (use == .statement) return error.TypeMismatch;
@@ -34216,6 +34221,15 @@ fn taggedCallValue(s: *Sema, call: Emitted) !Local {
     return .{ .tagged_field = .{ .ptr = call.result_ptr.?, .ty = ty, .borrows_local = ty.has_slice and call.borrows_local } };
 }
 
+fn tryPointer(s: *Sema, inst: Inst.Index) ?@FieldType(Local, "error_union_pointer") {
+    const p = &s.file.program;
+    const operand = p.zir.extraData(Inst.Try, p.data(inst).pl_node.payload_index).data.operand;
+    const i = operand.toIndex() orelse return null;
+    const base = if (p.tag(i) == .deref) p.data(i).un_node.operand else operand;
+    const local = s.pointerLocal(base) orelse return null;
+    return if (local == .error_union_pointer) local.error_union_pointer else null;
+}
+
 fn bindPayload(s: *Sema, ref: Inst.Ref, call: Emitted) !void {
     if (call.ty == .error_void) return s.bindConst(ref, .void_value);
     if (call.ty == .error_tagged) return s.bindConst(ref, try s.taggedCallValue(call));
@@ -34246,6 +34260,7 @@ fn bindPayload(s: *Sema, ref: Inst.Ref, call: Emitted) !void {
     if (ty.wideOptional()) return s.bindConst(ref, try s.loadOptional(call.result_ptr.?, 0, ty.optional));
     const p = &s.file.program;
     if (ref.toIndex()) |inst| if (p.tag(inst) == .try_ptr and ty == .integer and call.payload_enum == null) {
+        if (s.tryPointer(inst)) |ptr| return s.bindConst(ref, .{ .pointer = ptr.payload });
         const operand = p.zir.extraData(Inst.Try, p.data(inst).pl_node.payload_index).data.operand;
         if (call.result_ptr != null) return s.bindConst(ref, try payloadPointer(call, p.tag(operand.toIndex().?)));
         const bits = try s.unpackPayload(call.value, ty.storage());
@@ -37869,6 +37884,34 @@ fn openUnionArgument(s: *Sema, dest: Program.Result, arg: Inst.Ref, depth: u32) 
     };
     const ptr = try s.stackSpace(.{ .size = 16, .alignment = 8 });
     try s.storePair(ptr, 0, word, identity);
+    return ptr;
+}
+
+fn decodeErrorParameter(s: *Sema, param: Program.Parameter, ty: Program.Result, word: ir.Ref) !Local {
+    if (param.passing == .value) return s.decodeErrorWord(ty, word);
+    const status = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = word, .offset = 0 } } });
+    const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = word, .offset = 8 } } });
+    return .{ .error_union_pointer = .{ .status = status, .payload = .{
+        .ptr = ptr,
+        .ty = ty.error_scalar.payload.integer,
+        .field_alignment = param.alignment,
+        .writable = param.passing == .writable,
+        .local_storage = false,
+    } } };
+}
+
+fn errorPointerArgument(s: *Sema, param: Program.Parameter, dest: Program.Result, arg: Inst.Ref, codes: ?*ErrorNames) !ir.Ref {
+    const i = arg.toIndex() orelse return error.TypeMismatch;
+    const variable = s.variables.get(arg) orelse return error.TypeMismatch;
+    const slot = variable.error_type orelse return error.TypeMismatch;
+    if (!slot.ty.same(dest) or variable.enum_type != null) return error.TypeMismatch;
+    if (param.passing == .writable and !error_flow.mutableStorage(s.file.program.tag(i))) return error.TypeMismatch;
+    if (param.alignment) |a| if (a.toByteUnits() > dest.error_scalar.payload.layout().alignment) return error.TypeMismatch;
+    // The payload stays in the caller's slot. Remap only the status to the
+    // receiving frame's codes so a catch can still identify the error.
+    const call = try s.forwardLocal(try s.savedUnion(i), i, dest, codes);
+    const ptr = try s.stackSpace(.{ .size = 16, .alignment = 8 });
+    try s.storePair(ptr, 0, call.value, call.result_ptr orelse return error.UnsupportedExpression);
     return ptr;
 }
 
@@ -43953,6 +43996,10 @@ fn addressType(s: *Sema, ty: Inst.Ref) !?AddressType {
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) == .typeof_builtin) {
         const operand = try p.result(p.blockBody(i));
+        if (operand.toIndex()) |unwrap| if (p.tag(unwrap) == .try_ptr) {
+            const ptr = s.tryPointer(unwrap) orelse return null;
+            return .{ .elem = .{ .scalar = .{ .integer = ptr.payload.ty } }, .writable = ptr.payload.writable, .alignment = ptr.payload.field_alignment };
+        };
         if (operand.toIndex()) |unwrap| if (p.tag(unwrap) == .optional_payload_safe_ptr) {
             const slot = s.pointerLocal(p.data(unwrap).un_node.operand) orelse return null;
             if (slot != .optional_slot) return null;
@@ -44851,7 +44898,7 @@ const CallArguments = struct {
     }
 
     // Return the table identity for generic specialization, never an IR ref.
-    fn lower(a: *CallArguments, s: *Sema, sig: *const Program.Signature, op: *const CallOperand, span: Program.CallLayout.Span, depth: u32) !?Table {
+    fn lower(a: *CallArguments, s: *Sema, sig: *const Program.Signature, op: *const CallOperand, span: Program.CallLayout.Span, depth: u32, codes: ?*ErrorNames) !?Table {
         const index = op.index;
         const arg = op.ref;
         const slot = span.start;
@@ -44933,6 +44980,10 @@ const CallArguments = struct {
             } else a.inputs[slot..][0..2].* = .{ value.lo, value.hi };
         } else if (sig.error_params.isSet(index)) {
             a.inputs[slot] = if (sig.aggregate_info[index].error_type) |dest| blk: {
+                if (ty.passing.isSingle()) {
+                    a.local.data = true;
+                    break :blk try s.errorPointerArgument(ty, dest.*, arg, codes);
+                }
                 if (dest.* == .error_record) break :blk try s.recordArgument(try s.recordOperand(arg, dest.error_record.payload, depth + 1));
                 if (dest.* == .optional_error) break :blk try s.optionalErrorWord(dest.optional_error, try s.infer(arg, depth + 1, null));
                 if (dest.* == .error_scalar and dest.errors() == null) break :blk try s.openUnionArgument(dest.*, arg, depth + 1);
@@ -45245,7 +45296,7 @@ fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *Call
             continue;
         }
         op.enum_type = params.enums[index];
-        _ = try frame.lower(s, sig, &op, span, depth);
+        _ = try frame.lower(s, sig, &op, span, depth, null);
     }
     if (sig.c_abi and sig.result == .extended) {
         const result = try s.arena.create(ir.ExtendedResult);
@@ -46814,7 +46865,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             frame.local.data = true;
         } else {
             op.enum_type = named.enums[index];
-            const table = try frame.lower(s, &sig, &op, span, depth) orelse continue;
+            const table = try frame.lower(s, &sig, &op, span, depth, codes) orelse continue;
             // A generic merge may transfer descriptors in either direction
             // between two views of the same table, including a scratch copy.
             // Keep that proof in the instance key, never the caller's IR refs.
@@ -47520,7 +47571,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
         else if (named.vectors[index]) |width|
             .{ .byte_vector = .{ .mask_width = width, .operand = .{ .kind = if (named.splats.isSet(index)) .splat else .address, .ref = inputs[slot] } } }
         else if (sig.error_params.isSet(index))
-            if (sig.aggregate_info[index].error_type) |dest| try child.decodeErrorWord(dest.*, inputs[slot]) else .{ .error_identity = inputs[slot] }
+            if (sig.aggregate_info[index].error_type) |dest| try child.decodeErrorParameter(ty, dest.*, inputs[slot]) else .{ .error_identity = inputs[slot] }
         else if (named.enums[index]) |e|
             .enumParameter(e, ty, inputs[slot])
         else if (named.records[index]) |record|

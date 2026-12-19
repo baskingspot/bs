@@ -494,7 +494,7 @@ pub fn isCall(tag: Inst.Tag) bool {
 
 pub const TryCall = struct {
     operand: Inst.Index,
-    source: enum { call, stored, expression },
+    source: enum { call, stored, deref, expression },
     defers: []const Inst.Index,
 };
 
@@ -520,11 +520,13 @@ pub fn tryOperand(tree: Ast, zir: Zir, node: Ast.Node.Index, i: Inst.Index) erro
     const inst = zir.instructions.get(@backingInt(i));
     if (inst.tag != .@"try" and inst.tag != .try_ptr) return error.UnsupportedBody;
     const unwrap = zir.extraData(Inst.Try, inst.data.pl_node.payload_index);
-    const call = unionOperand(zir, unwrap.data.operand, inst.tag == .try_ptr) orelse return error.UnsupportedBody;
     const tags = zir.instructions.items(.tag);
     const lhs = tree.nodeData(node).node;
+    const by_ref = inst.tag == .try_ptr and tree.nodeTag(lhs) != .deref;
+    const call = unionOperand(zir, unwrap.data.operand, by_ref) orelse return error.UnsupportedBody;
     const source: @FieldType(TryCall, "source") = switch (tree.nodeTag(lhs)) {
         .identifier => .stored,
+        .deref => .deref,
         .@"if", .if_simple => if (tags[@backingInt(call)] == .block) .expression else return error.UnsupportedBody,
         .unwrap_optional => if (tags[@backingInt(call)] == .optional_payload_safe) .expression else return error.UnsupportedBody,
         .builtin_call_two, .builtin_call_two_comma => switch (tags[@backingInt(call)]) {

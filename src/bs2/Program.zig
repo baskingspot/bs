@@ -5223,6 +5223,7 @@ fn alignedPointer(p: *const Program, body: []const Inst.Index, ref: Inst.Ref, re
     for (body[0 .. body.len - 2]) |i| {
         if (ptr.alignment == i.toRef()) continue;
         if (ptr.child == i.toRef() and ptr.size == .one and p.tag(i) == .ptr_type and p.data(i).ptr_type.size == .slice) continue;
+        if (ptr.child == i.toRef() and ptr.size == .one and p.tag(i) == .error_union_type) continue;
         if (ptr.child != i.toRef() or (p.tag(i) != .optional_type and !names.isThis(&p.zir, ptr.child) and p.tag(i) != .decl_val)) return error.UnsupportedSignature;
     }
     return .{ .ty = ptr, .alignment = try p.signatureAlignment(ptr.alignment, resolver) };
@@ -8266,6 +8267,16 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
                 if (nested == null) nested = (try c.factory.capturedSlice(p, param_body[0], param_body[1].toRef())).elem;
             };
         }
+        if (decl.linkage == .normal and !c_abi and (passing == .read_only or passing == .writable)) if (ref.toIndex()) |i| if (p.tag(i) == .error_union_type) {
+            const saved = try p.errorParameterType(i, resolver) orelse return error.UnsupportedSignature;
+            if (saved.* != .error_scalar or saved.error_scalar.payload != .integer or saved.errors() != null) return error.UnsupportedSignature;
+            sig.passing[index] = passing;
+            sig.scalars[index] = sig.errorParameter(index);
+            sig.aggregate_info[index] = .{ .error_type = saved };
+            if (ty.data.name == .empty) sig.discarded.set(index);
+            _ = try sig.place(&layout, index);
+            continue;
+        };
         if ((passing == .many or passing == .mutable_many or passing == .slice or passing == .mutable_slice) and !external) {
             if (try pointer.decode(&p.zir, ref)) |child| {
                 if (child.passing.isSlice()) {
