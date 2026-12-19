@@ -20707,6 +20707,7 @@ fn inferPayload(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     switch (p.tag(i)) {
         .optional_payload_unsafe_ptr => {
             const operand = p.data(i).un_node.operand;
+            if (s.pointerLocal(i.toRef())) |payload| if (payload == .descriptor) return payload;
             if (operand.toIndex()) |source| if (p.tag(source) == .field_ptr) if (try s.optionalRecordBorrow(source, false)) |value| return value;
             const slot = s.locals.get(referenceBase(p, operand)) orelse return error.UnsupportedExpression;
             // AstGen asks for a reference when slicing an orelse expression.
@@ -25858,6 +25859,37 @@ fn optionalRecordField(s: *Sema, i: Inst.Index) !?OptionalProjection {
     return if (dest.field.field.optional_child != null) dest else null;
 }
 
+fn optionalSliceField(s: *Sema, i: Inst.Index) !?Descriptor {
+    const p = &s.file.program;
+    const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+    const base = s.locals.get(referenceBase(p, field.lhs)) orelse return null;
+    const name = p.zir.nullTerminatedString(field.field_name_start);
+    const ty, const ptr, const offset, const writable, const local = switch (base) {
+        .record => |r| blk: {
+            const f = r.ty.fields[try r.ty.fieldIndex(name)];
+            if (f.fixed or f.alignment != null or r.field_alignment != null) return null;
+            break :blk .{ f.ty, r.ptr, f.offset, r.writable(field.lhs), r.borrow == .none or r.local_projection or r.borrows_local };
+        },
+        .incomplete_pointer => |r| blk: {
+            if (r.optional or r.captured != null or r.alignment != null or r.identity == null or r.identity.?.extended.opcode != .struct_decl) return null;
+            const f = try s.pointerField(r.identity, name);
+            if (f.field.underaligned or f.field.raw.fixed) return null;
+            break :blk .{ try f.sliceType(s), r.ptr, f.offset, r.writable, r.local };
+        },
+        else => return null,
+    };
+    if (ty != .slice or !ty.slice.optional or ty.slice.alignment != null or ty.slice.elem != .scalar or ty.slice.elem.scalar != .integer) return null;
+    const address = try s.fieldPtr(ptr, offset);
+    return .{
+        .ptr = address,
+        .child = .{ .child = .{ .integer = ty.slice.elem.scalar.integer }, .writable = ty.slice.writable, .optional = true },
+        .writable = writable,
+        .local_storage = local,
+        // Reslicing this payload back into its own slot publishes no new borrow.
+        .table = @fromBackingInt(address),
+    };
+}
+
 fn optionalAggregateField(s: *Sema, i: Inst.Index) !?OptionalProjection {
     const p = &s.file.program;
     const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
@@ -26912,6 +26944,11 @@ fn pointerLocal(s: *const Sema, ref: Inst.Ref) ?Local {
     };
     if (p.tag(i) != .optional_payload_unsafe_ptr) return null;
     const slot = s.locals.get(p.data(i).un_node.operand) orelse return null;
+    if (slot == .descriptor and slot.descriptor.child.optional) {
+        var payload = slot.descriptor;
+        payload.child.optional = false;
+        return .{ .descriptor = payload };
+    }
     return if (slot == .optional_slot) slot.optional_slot.address() else null;
 }
 
@@ -50289,6 +50326,12 @@ fn branch(s: *Sema, condition: Inst.Ref, depth: u32) anyerror!Edge {
         .compile_error => return s.compileError(cmp),
         .is_non_null_ptr => {
             const ptr = p.data(cmp).un_node.operand;
+            if (ptr.toIndex()) |source| if (p.tag(source) == .field_ptr) if (try s.optionalSliceField(source)) |descriptor| {
+                try s.locals.put(s.arena, ptr, .{ .descriptor = descriptor });
+                // Null has no initialized length. Test only the address word.
+                const address = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = descriptor.ptr, .offset = 0 } } });
+                return s.runtimeCompare(.neq, address, try s.coerce(.{ .literal = 0 }, usize_type), usize_type);
+            };
             if (ptr.toIndex()) |source| if (p.tag(source) == .field_ptr) if (try s.optionalRecordField(source)) |projection| {
                 const f = projection.field;
                 return s.optionalPresent(projection.base.ptr, f.offset + f.value.optional_storage.presence.?);

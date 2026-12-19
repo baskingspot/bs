@@ -27,6 +27,26 @@ test "a named tagged union result distinguishes a record payload from absence" {
     , "start", 39);
 }
 
+test "pointer capture advances an optional slice field in place" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Input = struct { bytes: ?[]const u8 };
+        \\fn take(s: *Input) u8 {
+        \\    return if (s.bytes) |*bytes| next: {
+        \\        const n = bytes.*[0];
+        \\        bytes.* = bytes.*[1..];
+        \\        break :next n;
+        \\    } else 7;
+        \\}
+        \\export fn start() u8 {
+        \\    var a = Input{ .bytes = "AB" };
+        \\    var b = Input{ .bytes = null };
+        \\    return take(&a) + take(&a) + take(&b);
+        \\}
+    , "start", 138);
+}
+
 test "optional sentinel slice fields distinguish the null default from an empty string" {
     var s = Session.init(gpa);
     defer s.deinit();
