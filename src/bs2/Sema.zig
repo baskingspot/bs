@@ -46368,12 +46368,13 @@ fn switchNumber(s: *Sema, owner: Inst.Index, ty: ?Int, ref: Inst.Ref, depth: u32
     const previous = s.comptime_argument;
     defer s.comptime_argument = previous;
     s.comptime_argument = true;
-    // AstGen coerces a labeled break to the switch operand type. Capture
-    // that type, never the runtime operand, in the comptime wrapper.
-    if (ref.toIndex()) |i| if (p.tag(i) == .block) {
+    // A labeled break or inferred @bitCast refers to the switch for its
+    // result type. Bind only that type so inference cannot re-enter the switch.
+    if (ref.toIndex()) |i| if (p.tag(i) == .block or (p.tag(i) == .bitcast and p.storeOperands(i).lhs == owner.toRef())) {
         const value: Local = if (ty) |t| try integerTypeValue(t) else .{ .type_value = .{ .ref = .comptime_int_type } };
         try s.locals.putNoClobber(s.arena, owner.toRef(), value);
         defer _ = s.locals.swapRemove(owner.toRef());
+        if (p.tag(i) == .bitcast) return s.integerNumber(ref, depth);
         const n = try s.comptimeInteger(try s.comptimeValue(i));
         try s.discardComptimeArgument(start);
         return n;

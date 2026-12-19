@@ -966,7 +966,9 @@ const Reader = struct {
             .dbg_stmt, .decl_ref, .decl_val, .ref, .field_ptr_load, .decl_literal, .import, .field_ptr => {},
             .int, .int_big, .negate, .add, .sub, .mul, .as_node, .block_comptime, .size_of, .align_of, .bit_size_of, .int_type => if (kind == .name) return error.UnsupportedExpression,
             .from_backing_int_arg_ty, .from_backing_int => if (kind != .enumeration) return error.UnsupportedExpression,
-            .int_cast => {
+            .backing_int => if (kind != .integer) return error.UnsupportedExpression,
+            .int_cast, .bitcast => |tag| {
+                if (tag == .bitcast and kind != .integer) return error.UnsupportedExpression;
                 const cast = r.zir.extraData(Inst.Bin, r.zir.instructions.items(.data)[@backingInt(inst)].pl_node.payload_index).data;
                 if (kind == .name or (cast.lhs == r.target.toRef() and (kind != .integer or inst.toRef() != ref))) return error.UnsupportedExpression;
             },

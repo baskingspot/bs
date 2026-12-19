@@ -2565,6 +2565,34 @@ test "switch folds named and computed items and checks both range endpoints" {
     try testing.expectError(error.OutOfRange, s.begin(prefix ++ "1...255 + 1" ++ suffix, "start"));
 }
 
+test "integer switch labels fold enum backing values and bit casts before range checks" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn pick(x: usize) u8 {
+        \\    return switch (x) {
+        \\        0, @as(usize, @bitCast(-@as(isize, @backingInt(E.bad)))) => 3,
+        \\        else => 7,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    return pick(0) + 2 * pick(18446744073709551594) + 4 * pick(18446744073709551593) + 8 * pick(22);
+        \\}
+    ;
+    try tests.checkSource(&s, "const E = enum(u16) { bad = 22 };" ++ source, "start", 93);
+    try tests.checkSource(&s, "const E = enum(u16) { bad = 23 };" ++ source, "start", 85);
+    const prefix = "const E = enum(i16) { low = -128, high = 127, below = -129, above = 128 }; fn pick(x: i8) u8 { return switch (x) { ";
+    const suffix = " => 1, else => 0 }; } export fn start() u8 { return pick(-128) + 2 * pick(127) + 4 * pick(0); }";
+    try tests.checkSource(&s, prefix ++ "@backingInt(E.low), @backingInt(E.high)" ++ suffix, "start", 3);
+    try tests.checkSource(&s, prefix ++ "@bitCast(@as(u8, 128))" ++ suffix, "start", 1);
+    try testing.expectError(error.InvalidBitCast, s.begin(prefix ++ "@bitCast(@as(u16, 128))" ++ suffix, "start"));
+    try testing.expectError(error.RuntimeArgument, s.begin(prefix ++ "@bitCast(x)" ++ suffix, "start"));
+    inline for (.{ "@backingInt(E.below)", "1...@backingInt(E.above)" }) |label| {
+        try testing.expectError(error.OutOfRange, s.begin(prefix ++ label ++ suffix, "start"));
+    }
+    try testing.expectError(error.UnsupportedExpression, s.begin(prefix ++ "-128...-1, @backingInt(E.low)" ++ suffix, "start"));
+}
+
 test "unnamed enum items match their bits without covering missing named tags" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
