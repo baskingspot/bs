@@ -31567,6 +31567,8 @@ const LoopValue = struct {
     depth: u32,
     arg_type: ?Program.Scalar,
     outer: ?Inst.Index = null,
+    runtime_target: ?Inst.Index = null,
+    slice: ?*Cursor = null,
     ty: ?Program.Scalar = null,
     record: ?PackedType = null,
     status: ?ir.Ref = null,
@@ -31584,6 +31586,27 @@ const LoopValue = struct {
     }
 
     fn join(v: *LoopValue, s: *Sema, local: Local) !ir.Ref {
+        if (local == .sequence and v.runtime_target != null) {
+            const seq = local.sequence;
+            if (seq.array or seq.array_ptr or seq.present != null or seq.table != null) return error.UnsupportedExpression;
+            const ty = try seq.sliceType(s);
+            const cursor = try s.newCursor(seq.elem, ty.passing, false);
+            cursor.field_alignment = ty.alignment;
+            cursor.sentinel_bits = ty.sentinel_bits;
+            if (v.slice) |prior| {
+                if (!prior.elem.same(ty.elem) or prior.passing != ty.passing or prior.field_alignment != ty.alignment or prior.sentinel_bits != ty.sentinel_bits) return error.TypeMismatch;
+                cursor.local_storage = prior.local_storage;
+            } else {
+                if (v.ty != null or v.literals.items.len != 0) return error.TypeMismatch;
+                v.ty = .{ .integer = usize_type };
+            }
+            // Carry one address through the header. The descriptor stays in
+            // this frame; only the backing storage determines escape safety.
+            try s.storeCursor(cursor, seq);
+            v.slice = cursor;
+            return cursor.slot;
+        }
+        if (v.slice != null) return error.TypeMismatch;
         if (v.record) |prior| {
             if (local != .packed_value or !std.meta.eql(prior.def, local.packed_value.ty.def)) return error.TypeMismatch;
             return local.packed_value.ref;
@@ -31657,6 +31680,10 @@ fn loopValue(s: *Sema, block: Inst.Index, depth: u32, arg_type: ?Program.Scalar)
     const node = s.file.program.data(block).pl_node.src_node.toAbsolute(s.baseline);
     var value: LoopValue = .{ .depth = depth, .arg_type = arg_type };
     if (try s.lowerLoop(node, block, s.body_result orelse .plain_void, .{ .value = &value })) return error.UnsupportedExpression;
+    if (value.slice) |slice| {
+        slice.slot = value.ref;
+        return s.loadCursor(block.toRef(), slice);
+    }
     return value.result();
 }
 
@@ -32217,6 +32244,10 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     var components: aggregate.Stores = .empty;
     const enclosing = s.loop_continue;
     defer s.loop_continue = enclosing;
+    // A descriptor can only be read if every live exit supplied one.
+    if (value) |v| if (outer_block == null and (always or handler != null or updates.fallback == .unreachable_value)) {
+        v.runtime_target = updates.block;
+    };
     s.loop_continue = .{
         .header = header,
         .base = base,
@@ -32540,6 +32571,9 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     // previous iteration. Include that back edge before any cursor escapes.
     for (writes.cursors.slice()) |key| {
         if (!s.cursorAt(key).?.local_storage) continue;
+        if (value) |v| if (v.slice) |slice| {
+            slice.local_storage = true;
+        };
         // A guard may already have returned the previous iteration's view.
         if (writes.has_return and (result.slicePayload() != null or result.borrowsScalar() or result == .descriptor_ptr)) return error.UnsupportedBody;
         for (writes.cursors.slice()) |other| s.cursorAt(other).?.local_storage = true;
@@ -33412,7 +33446,7 @@ fn statementBranches(s: *Sema, block: Inst.Index, branch_ast: Ast.full.If, cond:
     const invert = fallback_node != null and p.tag(then_last) == .@"break" and exitsFunction(p.tag(last));
     // Only the isolated arm must terminate. The other arm can bind the
     // enclosing block's value, regardless of which arm appears first.
-    if (s.value_block != null and s.inline_loop == null and !invert and !exitsFunction(p.tag(then_last))) return error.RuntimeArgument;
+    if (s.value_block != null and s.inline_loop == null and !invert and !exitsFunction(p.tag(then_last)) and try s.loopBreakValue(then_last) == null) return error.RuntimeArgument;
     if (branch_ast.error_token == null and p.tag(then_last) == .@"break") {
         if (fallback_node) |fallback| {
             const yes = singleStore(p, branch_ast.ast.then_expr, cond.yes);
@@ -33663,7 +33697,7 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
     }
     const terminal = iteration.loopExit(p.tree, inner);
     const exits = inner.len != 0 and p.tree.nodeTag(ungroup(p.tree, inner[inner.len - 1])) == .@"break" and s.loop_continue != null and
-        p.tag(last) == .@"break" and try p.breakTarget(last) == s.loop_continue.?.exit;
+        p.tag(last) == .@"break" and (try p.breakTarget(last) == s.loop_continue.?.exit or try s.loopBreakValue(last) != null);
     if (exits or terminal == .@"continue") {
         const loop = s.loop_continue orelse return error.UnsupportedBody;
         if (!exits and try p.voidTarget(last) != loop.target) return error.UnsupportedBody;
@@ -33740,6 +33774,14 @@ const CatchLabel = struct {
         try label.exit(s, edge.runtime, null, null);
     }
 };
+
+fn loopBreakValue(s: *Sema, action: Inst.Index) !?*LoopValue {
+    const loop = s.loop_continue orelse return null;
+    const value = loop.value orelse return null;
+    const p = &s.file.program;
+    if (p.tag(action) != .@"break" or try p.breakTarget(action) != value.runtime_target) return null;
+    return value;
+}
 
 fn labeledStatement(s: *Sema, block: Inst.Index, statements: []const Ast.Node.Index, result: Program.Result, depth: u32) !bool {
     const p = &s.file.program;
@@ -48489,7 +48531,18 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
                 return s.breakSwitch(inst, .{ .break_operand = i }, depth, arg_type, slice);
         };
         if (stmts.len == 1) return s.conditionalOperand(fallback, depth + 1, arg_type, slice);
-        if (breakGuards(p.tree, stmts)) |guards| {
+        // A break to an enclosing loop doesn't supply a peer for this block.
+        var loop_guard = false;
+        if (s.loop_continue != null and breakGuards(p.tree, stmts[stmts.len - 2 ..]) != null) {
+            for (body) |inst| if (p.tag(inst) == .ensure_result_used) {
+                const guard = try p.ifStatement(inst);
+                if (try s.loopBreakValue(guard.action) != null) {
+                    loop_guard = true;
+                    break;
+                }
+            };
+        }
+        if (!loop_guard) if (breakGuards(p.tree, stmts)) |guards| {
             // Leading defers are common to every exit. Run them once after
             // saving the selected operand, without unwinding the caller.
             const base = s.deferred.items.len;
@@ -48498,8 +48551,8 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
             const selected = try s.guardedBreaks(i, guards, body, depth, arg_type, slice);
             try s.runActions(base, cleanups.firstRun(p.zir, body), false);
             return selected;
-        }
-        if (arg_type != null and arg_type.? == .boolean) {
+        };
+        if (loop_guard or (arg_type != null and arg_type.? == .boolean)) {
             const locals = s.locals;
             s.locals = try locals.clone(s.arena);
             defer s.restoreLocals(locals);

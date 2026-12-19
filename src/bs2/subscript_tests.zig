@@ -239,6 +239,48 @@ test "whole record element stores publish incoming slices but reject stack views
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "out[i].name = bytes; }", "start"));
 }
 
+test "guarded slice break leaves the loop and skips the labeled fallback" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(bytes: []u8, first: usize) []u8 {
+        \\    var i = first;
+        \\    const selected = while (true) {
+        \\        const n = if (false) 0 else out: {
+        \\            const pos = i;
+        \\            if (pos < bytes.len) {
+        \\                break bytes[pos..];
+        \\            }
+        \\            break :out pos;
+        \\        };
+        \\        i = n - 3;
+        \\    };
+        \\    return selected;
+        \\}
+        \\export fn start() u8 {
+        \\    var data = [_]u8{ 9, 12, 31, 5 };
+        \\    const a = pick(&data, 5);
+        \\    a[1] = 11;
+        \\    return if (a.len == 2) a[0] + data[3] else 0;
+        \\}
+    , "start", 42);
+    // A later borrowed arm cannot make the earlier stack view escapable.
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn bad(bytes: []u8, i: usize) []u8 {
+        \\    var tmp = [_]u8{ 4, 5 };
+        \\    const selected = while (true) {
+        \\        if (i < 2) break tmp[i..];
+        \\        break bytes[i..];
+        \\    };
+        \\    return selected;
+        \\}
+        \\export fn start() u8 {
+        \\    var data = [_]u8{ 1, 2, 3 };
+        \\    return bad(&data, 1)[0];
+        \\}
+    , "start"));
+}
+
 test "only the C pointer in a mixed extern record accepts null" {
     var s = Session.init(gpa);
     defer s.deinit();
