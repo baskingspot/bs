@@ -5120,6 +5120,7 @@ pub const Factory = struct {
                 const slot = generic.captureSlot(p.zir, body[0]) orelse return error.UnsupportedSignature;
                 const elem: Element = switch (try f.capture(p, slot)) {
                     .inline_enum => |e| .{ .enumeration = e },
+                    .record_type => |ty| if (slice) .{ .record = ty.record } else return error.UnsupportedSignature,
                     .type_arg => |ty| if (slice) return f.sliceField(p, body[0], field.ty) else .{ .scalar = try ty.scalar() },
                     else => return error.UnsupportedSignature,
                 };

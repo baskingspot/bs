@@ -42421,13 +42421,21 @@ fn recordTypeArgument(s: *Sema, record: *const Program.Record) !?Program.Argumen
     else identity: {
         // A nested declaration has no local ordinal in the generic body.
         // Its enclosing type argument and field identify it across calls.
-        for (s.caller.instance) |arg| {
-            if (arg != .record_type) continue;
-            const parent = arg.record_type;
-            for (parent.record.fields, 0..) |field, index| {
-                if (field.ty != .record or field.ty.record != record) continue;
-                _ = try s.observeRecord(parent.record);
-                break :identity try s.symbols.print(":field:{d}:{s}", .{ index, parent.symbol });
+        var frame: ?*const Sema = s;
+        while (frame) |current| : (frame = current.inline_parent) {
+            for (current.caller.instance) |arg| {
+                if (arg != .record_type) continue;
+                const parent = arg.record_type;
+                for (parent.record.fields, 0..) |field, index| {
+                    const child = switch (field.ty) {
+                        .record => |r| r,
+                        .array => |a| if (a.elem == .record) a.elem.record else continue,
+                        else => continue,
+                    };
+                    if (child != record) continue;
+                    _ = try s.observeRecord(parent.record);
+                    break :identity try s.symbols.print(":field:{d}:{s}", .{ index, parent.symbol });
+                }
             }
         }
         // Reflection can expose a child layout without its declaring scope.

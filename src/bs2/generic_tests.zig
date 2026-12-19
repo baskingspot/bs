@@ -8,6 +8,46 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "factory slice fields preserve captured record elements" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn View(comptime T: type) type { return struct { items: []const T }; }
+        \\export fn start() u8 {
+        \\    const Item = struct { value: u8 };
+        \\    const data = [_]Item{ .{ .value = 13 }, .{ .value = 42 } };
+        \\    const view = View(Item){ .items = &data };
+        \\    return view.items[1].value;
+        \\}
+    , "start", 42);
+}
+
+test "factory slice fields accept reflected array elements from another file" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes =
+        \\export fn start() u8 {
+        \\    const Item = struct { value: u8 };
+        \\    const List = struct { data: [2]Item };
+        \\    const list = List{ .data = .{ .{ .value = 13 }, .{ .value = 42 } } };
+        \\    return @import("view.zig").last(List, list);
+        \\}
+        },
+        .{ .path = "view.zig", .bytes =
+        \\fn View(comptime T: type) type { return struct { items: []const T }; }
+        \\pub fn last(comptime L: type, list: L) u8 {
+        \\    return read(list.data);
+        \\}
+        \\inline fn read(data: anytype) u8 {
+        \\    const T = @typeInfo(@TypeOf(data)).array.child;
+        \\    const view = View(T){ .items = &data };
+        \\    return view.items[1].value;
+        \\}
+        },
+    }, "start", 42);
+}
+
 test "factory pointer arrays keep nested record types through collisions and zero-bit keys" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
