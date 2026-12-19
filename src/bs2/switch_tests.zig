@@ -75,6 +75,49 @@ test "runtime union record captures pass only borrowed payloads to pointer param
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "loop union field switches join live value and pointer captures across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const view = "pub const View = struct { items: []";
+    const api =
+        \\Item };
+        \\const Item = struct { op: Op };
+        \\const Op = union(enum) {
+        \\    const Payload = struct { code: u32 };
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Raw = struct { items: []u64 };
+        \\const View = @import("api.zig").View;
+        \\fn run(raw: *const anyopaque) u32 {
+        \\    const v: *const View = @ptrCast(@alignCast(raw));
+        \\    var i: usize = 0;
+        \\    var sum: u32 = 0;
+        \\    while (i < 2) {
+        \\        const item = &v.items[i];
+        \\        switch (item.op) {
+        \\            .a => |p| { sum += p.code; },
+        \\            .b => |*p| { p.code += 3; sum += p.code * 2; },
+        \\        }
+        \\        i += 1;
+        \\    }
+        \\    return sum;
+        \\}
+        \\export fn start() u32 {
+        \\    var data = [_]u64{ 10, 0x10000001d };
+        \\    const raw = Raw{ .items = &data };
+        \\    return run(&raw);
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = view ++ api ++ "a: Payload, b: Payload };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 74);
+    files[1].bytes = view ++ api ++ "b: Payload, a: Payload };";
+    try tests.checkFiles(&s, &files, "start", 55);
+    files[1].bytes = view ++ "const " ++ api ++ "b: Payload, a: Payload };";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "runtime union statement switch reads the selected payload by value or pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

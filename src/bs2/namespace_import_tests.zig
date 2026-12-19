@@ -82,6 +82,28 @@ test "size selectors choose imported record aliases across edits" {
     try testing.expectError(error.DuplicateSwitchValue, s.beginFiles(&files, "start"));
 }
 
+test "undefined scalar defaults permit writes and overrides across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const api = "pub const Entry = extern struct { id: u32, events: i16, ready: i16 = ";
+    const source =
+        \\const Entry = @import("api.zig").Entry;
+        \\export fn start() i16 {
+        \\    var item = Entry{ .id = 1, .events = 16 };
+        \\    const other = Entry{ .id = 2, .events = 5, .ready = 9 };
+        \\    item.events += 1;
+    ;
+    const tail = " return item.ready + item.events + other.ready; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = source ++ " item.ready = 16;" ++ tail },
+        .{ .path = "api.zig", .bytes = api ++ "undefined };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = api ++ "7 };";
+    files[0].bytes = source ++ tail;
+    try tests.checkFiles(&s, &files, "start", 33);
+}
+
 test "an imported config snapshots a null optional record beside a scalar" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

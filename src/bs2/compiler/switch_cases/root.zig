@@ -215,7 +215,7 @@ pub fn hasCapture(block: Zir.UnwrappedSwitchBlock) bool {
 }
 
 /// Specialize each inhabited field once, including inline and catch-all prongs.
-pub fn unionArms(arena: Allocator, zir: Zir, block: Zir.UnwrappedSwitchBlock, fields: *const UnionFields, limit: usize, labels: anytype) ![]const UnionArm {
+pub fn unionArms(arena: Allocator, zir: Zir, block: Zir.UnwrappedSwitchBlock, fields: *const UnionFields, limit: usize, labels: anytype) ![]UnionArm {
     if (fields.count() > limit or block.totalItemsLen() > limit) return error.ExpressionTooDeep;
     const arms = try arena.alloc(UnionArm, fields.count());
     var n: usize = 0;
