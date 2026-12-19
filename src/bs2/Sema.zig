@@ -39257,6 +39257,7 @@ const PointerPeers = struct {
     resolved: ?PointerPeer = null,
     has_null: bool = false,
     tuple: bool = false,
+    empty_tuple: bool = false,
     comptime_tuple: bool = false,
 
     fn add(peers: *PointerPeers, s: *Sema, value: Local) !void {
@@ -39264,10 +39265,13 @@ const PointerPeers = struct {
             peers.has_null = true;
             return;
         }
-        if (value == .empty_tuple_ptr or value == .tuple_pointer) {
+        if (value == .empty_tuple_ptr) {
+            peers.empty_tuple = true;
+            return;
+        }
+        if (value == .tuple_pointer) {
             peers.tuple = true;
-            if (value == .empty_tuple_ptr or !value.tuple_pointer.local_storage) peers.comptime_tuple = true;
-            if (value == .empty_tuple_ptr) return;
+            if (!value.tuple_pointer.local_storage) peers.comptime_tuple = true;
         }
         const next = try PointerPeer.from(s, value);
         peers.resolved = if (peers.resolved) |prev| try prev.combine(next) else next;
@@ -39281,13 +39285,16 @@ const PointerPeers = struct {
             peer.optional = true;
         }
         if (peer.optional and (peer.size() == .many or peer.size() == .c)) return error.TypeMismatch;
-        if (peers.tuple) {
-            if (!peer.sizes.contains(.slice)) return error.TypeMismatch;
+        if (peers.tuple or peers.empty_tuple) {
+            // &.{} contributes a zero length even when the only typed peer
+            // is an array pointer. A bare pointer supplies no length.
+            if (peer.addressOnly() or (!peers.empty_tuple and !peer.sizes.contains(.slice))) return error.TypeMismatch;
+            peer.len = null;
             peer.sentinel = null;
             peer.writable = false;
             // An all-comptime tuple has alignment one, even when its
             // materialized elements have a stricter natural alignment.
-            if (peers.comptime_tuple and peer.alignment != null) peer.alignment = .@"1";
+            if ((peers.empty_tuple or peers.comptime_tuple) and peer.alignment != null) peer.alignment = .@"1";
         }
         return peer;
     }

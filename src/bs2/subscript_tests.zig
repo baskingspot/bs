@@ -969,6 +969,31 @@ test "array pointer aliases supply the anonymous reference result type" {
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "*const [2:999]u16; const a: T = &[2:7]u16{1, 2}; return a[0]; }", "main"));
 }
 
+test "an empty tuple and an array pointer peer to a const slice in either order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(flag: bool) u32 {
+        \\    var a = [3]u32{31, 9, 2};
+        \\    const x = if (flag) &a else &.{};
+        \\    const y = if (flag) &.{} else &a;
+        \\    if (@TypeOf(x) != []const u32 or @TypeOf(y) != []const u32) return 99;
+        \\    if (x.len + y.len != 3) return 98;
+        \\    if (x.len != 0) return x[1];
+        \\    return y[0];
+        \\}
+        \\export fn start() u32 {
+        \\    var a: [3]u32 align(16) = .{1, 2, 3};
+        \\    var b: [0]u32 = .{};
+        \\    var c: [3:0]u32 = .{1, 2, 3};
+        \\    if (@TypeOf(&a, &.{}) != []align(1) const u32) return 1;
+        \\    if (@TypeOf(&.{}, &b) != []const u32) return 2;
+        \\    if (@TypeOf(&c, &.{}) != []const u32) return 3;
+        \\    return pick(true) * 10 + pick(false);
+        \\}
+    , "start", 121);
+}
+
 test "empty references without an array result location point to an empty tuple" {
     var s = Session.init(gpa);
     defer s.deinit();
