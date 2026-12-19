@@ -10388,12 +10388,13 @@ fn unprojectedScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth
             const target_query = p.tag(root) == .field_call and
                 (s.files.platformComparison(p, root, null) != null or try p.fileCpuQuery(root, walk.container) != null);
             const local = walk.local != null and walk.local == bound.owner and bound.file == s.file;
-            const calls = switch (p.tag(root)) {
-                .add, .sub, .mul, .bit_and, .bit_or, .xor, .shl, .shr, .clz, .ctz, .pop_count, .optional_payload_safe => for (bound.decl.value_body.?) |inst| {
-                    if (error_flow.isCall(p.tag(inst))) break true;
-                } else false,
-                else => error_flow.isCall(p.tag(root)) and !target_query,
+            const scan_operands = switch (p.tag(root)) {
+                .add, .sub, .mul, .bit_and, .bit_or, .xor, .shl, .shr, .clz, .ctz, .pop_count, .optional_payload_safe => true,
+                else => Extrema.read(p, root) != null,
             };
+            const calls = if (!scan_operands) error_flow.isCall(p.tag(root)) and !target_query else for (bound.decl.value_body.?) |inst| {
+                if (error_flow.isCall(p.tag(inst))) break true;
+            } else false;
             const call_query = p.tag(root) == .typeof_builtin and
                 if ((try p.result(p.blockBody(root))).toIndex()) |operand| error_flow.isCall(p.tag(operand)) else false;
             if (((local or p.tag(root) == .reify_int) and p.lengthCall(init_value.operand, root, &bound.decl) != null) or

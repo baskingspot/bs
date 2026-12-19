@@ -6,6 +6,20 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "field defaults read extrema of calls in sibling constants" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn offset(x: u8) u8 { return x + 1; }
+        \\const R = struct {
+        \\    const high = @max(offset(10), 8);
+        \\    const low = @min(offset(3), 9, 6);
+        \\    n: u8 = high + low,
+        \\};
+        \\export fn start() u8 { return (R{}).n; }
+    , "start", 15);
+}
+
 test "typed comptime integer locals refine variadic bounds across a power of two" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
