@@ -2047,6 +2047,39 @@ test "comptime size assertions follow factory field layout edits" {
     try tests.checkFiles(&s, &files, "start", 8);
 }
 
+test "a recursive tagged union follows its list factory's layout across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const list =
+        \\pub fn List(comptime T: type) type { return Make(T, null); }
+        \\const Mode = enum { special };
+        \\fn Make(comptime T: type, comptime mode: ?Mode) type {
+        \\    if (mode) |_| @compileError("inactive");
+        \\    return struct {
+        \\        const Slice = if (mode) |_| []const T else []T;
+        \\        items: Slice,
+        \\        capacity: usize,
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Value = @import("tree.zig").Value;
+        \\fn size(comptime T: type) usize { return @sizeOf(T); }
+        \\export fn start() usize { return size(Value); }
+        },
+        .{ .path = "tree.zig", .bytes =
+        \\const lib = @import("list.zig");
+        \\const Array = lib.List(Value);
+        \\pub const Value = union(enum) { none, array: Array };
+        },
+        .{ .path = "list.zig", .bytes = list ++ " }; }" },
+    };
+    try tests.checkFiles(&s, &files, "start", 32);
+    files[2].bytes = list ++ " guard: bool, }; }";
+    try tests.checkFiles(&s, &files, "start", 40);
+    files[2].bytes = list ++ " comptime { @compileError(\"active\"); } }; }";
+    try testing.expectError(error.UnsupportedDeclaration, s.beginFiles(&files, "start"));
+}
+
 test "layout factories resolve nested list elements in the returned namespace" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

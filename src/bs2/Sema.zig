@@ -664,6 +664,7 @@ const UnionType = struct {
     tag: ?*const Enum = null,
     fields: switch_cases.UnionFields = .empty,
     computed: []?Int = &.{},
+    factory_layouts: []?Layout = &.{},
     alignments: []?std.mem.Alignment = &.{},
     payload_scopes: []const ?names.Container = &.{},
     overlay: ?*const PackedType = null,
@@ -776,6 +777,8 @@ const UnionType = struct {
     fn aggregatePayload(ty: *const UnionType, s: *Sema, ref: Inst.Ref) !?Program.Record.FieldType {
         if (try ty.qualifiedPayload(s, ref)) |member| return member;
         const p = &ty.file.program;
+        // A factory layout alone cannot prove the lifetime of a borrowed field.
+        if (ref.toIndex()) |i| if (p.tag(i) == .field_call) return error.UnsupportedUnionType;
         const inst = namespace.structIndex(&p.zir, ref) orelse return null;
         if (try p.recordType(inst)) |record| return if (ty.file == s.file) null else .{ .record = record };
         if (s.forwardedPayload(ty.file, inst)) |record| return .{ .record = record };
@@ -9308,6 +9311,7 @@ const LayoutQuery = struct {
         var payload: Layout = .{ .size = 0, .alignment = 1 };
         var fields = decl.iterateFields();
         while (fields.next()) |field| {
+            var factory_layout: ?Layout = null;
             const ty = if (field.type_body) |body| blk: {
                 if (body.len == 2 and (namespace.ownerIndex(&p.zir, body[0].toRef()) != null or isTupleDecl(p, body[0]) or p.tag(body[0]) == .error_union_type) and try p.result(body) == body[0].toRef()) break :blk body[0].toRef();
                 if (body.len == 3 and p.tag(body[0]) == .block_inline) {
@@ -9322,11 +9326,18 @@ const LayoutQuery = struct {
                         .decl_val, .block, .as_node => decl.kind.layout() != .@"packed",
                         else => Program.generic.captureSlot(p.zir, i) != null,
                     };
-                    if (needs_resolution) break :blk try q.sema.unionPayloadType(q.file, owner, ref);
+                    if (needs_resolution) {
+                        const layout_only = decl.kind == .tagged_enum and variants == null;
+                        break :blk try q.sema.resolveUnionPayload(q.file, owner, ref, if (layout_only) &factory_layout else null);
+                    }
                 };
                 break :blk ref;
             } else if (decl.kind == .tagged_enum or explicit_tag != null) Inst.Ref.void_type else return error.UnsupportedUnionType;
-            const resolved: ?Shape = if (decl.kind == .@"extern") try q.externUnionField(owner, ty, depth) else if (decl.kind == .auto and field.type_body != null) blk: {
+            const resolved: ?Shape = if (factory_layout) |layout|
+                .{ .layout = layout, .bits = null }
+            else if (decl.kind == .@"extern")
+                try q.externUnionField(owner, ty, depth)
+            else if (decl.kind == .auto and field.type_body != null) blk: {
                 const layout = try q.factoryField(owner, field.type_body.?) orelse break :blk null;
                 break :blk .{ .layout = layout, .bits = null };
             } else null;
@@ -9390,6 +9401,7 @@ const LayoutQuery = struct {
         for (ty.fields.values(), 0..) |ref, index| {
             if (ref == .noreturn_type) continue;
             const field = blk: {
+                if (ty.factory_layouts.len != 0) if (ty.factory_layouts[index]) |layout| break :blk layout;
                 if (try ty.payloadEnum(q.sema, ref)) |e| break :blk q.integerShape(e.tag.bits()).layout;
                 if (try ty.qualifiedPayload(q.sema, ref)) |member| break :blk switch (member) {
                     .scalar => |scalar| scalar.layout(),
@@ -17658,6 +17670,10 @@ fn selectedTypeOperand(s: *Sema, file: *const Files.File, operand: Inst.Ref, wal
 // Resolve simple sibling and file aliases without building an aggregate
 // layout. A file alias must still invalidate the consuming function.
 fn unionPayloadType(s: *Sema, file: *const Files.File, owner: Inst.Index, ref: Inst.Ref) !Inst.Ref {
+    return s.resolveUnionPayload(file, owner, ref, null);
+}
+
+fn resolveUnionPayload(s: *Sema, file: *const Files.File, owner: Inst.Index, ref: Inst.Ref, factory_layout: ?*?Layout) !Inst.Ref {
     const p = &file.program;
     var ty = ref;
     if (ty.toIndex()) |i| if (p.tag(i) == .block) {
@@ -17745,6 +17761,13 @@ fn unionPayloadType(s: *Sema, file: *const Files.File, owner: Inst.Index, ref: I
         };
         if (body.ptr != init_body.ptr) try s.visit(reached.items);
         ty = try p.result(body);
+        if (ns == null and factory_layout != null) if (ty.toIndex()) |call| if (p.tag(call) == .field_call) {
+            if ((try names.setPrefix(&p.zir, body, ty)).len != 1) return error.UnsupportedUnionType;
+            const record = try PointerLayout.factoryCallRecord(s, s.evaluation.symbols, file, null, call, &reached);
+            factory_layout.?.* = record.layout;
+            try s.visit(reached.items);
+            return ty;
+        };
         if (try pointer.decode(&p.zir, ty) != null) return p.scalarBody(body);
         if (body.len == 2 and ty == body[0].toRef() and names.isThis(&p.zir, ty))
             return (if (ns) |scope| scope.owner else Inst.Index.main_struct_inst).toRef();
@@ -17890,7 +17913,18 @@ fn unionType(s: *Sema, file: *const Files.File, i: Inst.Index) !Local {
         if (field.align_body) |body| ty.alignments[ty.fields.count()] = try s.unionFieldAlignment(file, i, body);
         const payload = payload: {
             const inst = field.payload.toIndex();
-            if (inst == null or p.tag(inst.?) != .call) break :payload try s.unionPayloadType(file, i, field.payload);
+            if (inst == null or p.tag(inst.?) != .call) {
+                var layout: ?Layout = null;
+                const resolved = try s.resolveUnionPayload(file, i, field.payload, if (decl.tag == .inferred) &layout else null);
+                if (layout) |storage| {
+                    if (ty.factory_layouts.len == 0) {
+                        ty.factory_layouts = try s.arena.alloc(?Layout, count);
+                        @memset(ty.factory_layouts, null);
+                    }
+                    ty.factory_layouts[ty.fields.count()] = storage;
+                }
+                break :payload resolved;
+            }
             if (file != s.file or ty.kind != .tagged) return error.UnsupportedUnionType;
             const saved = s.locals.count();
             defer s.locals.shrinkRetainingCapacity(saved);
