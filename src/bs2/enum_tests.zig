@@ -1038,6 +1038,38 @@ test "foreign pointer fields resolve computed sibling tags in the declaring name
     try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
 }
 
+test "nested enum method signatures follow the declaring namespace across alias edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const api =
+        \\pub const Group = struct {
+        \\    pub const Index = enum(u8) {
+        \\        none = 255, _,
+        \\        pub fn number(i: Index) u8 { return @backingInt(i); }
+        \\        pub fn via(i: Alias) u8 { return @backingInt(i); }
+        \\    };
+        \\    const Other = enum(u8) { none = 255, _ };
+        \\    const Alias =
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Index = enum(u8) { none = 255, _ };
+        \\const Alias = Index;
+        \\const Actual = @import("api.zig").Group.Index;
+        \\export fn start() u8 {
+        \\    const i: Actual = @fromBackingInt(21);
+        \\    return i.number() + i.via();
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = api ++ " Index; };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = api ++ " Other; };";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[1].bytes = api ++ " Index; };";
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
 test "mutable optional enums preserve nominal identity and present zero" {
     var s = Session.init(gpa);
     defer s.deinit();

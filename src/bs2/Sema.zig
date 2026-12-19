@@ -11350,6 +11350,25 @@ const NamedParams = struct {
         return s.factoryLayout(&try s.factoryAliasScope(bound.file, bound.value));
     }
 
+    fn lexicalEnum(params: *NamedParams, scope: Program.Enclosing, ref: Inst.Ref) !?*const Enum {
+        const p = &params.file.program;
+        if (p.tag(scope.owner) != .extended or p.data(scope.owner).extended.opcode != .enum_decl) return null;
+        const path: names.Path = .decl(try p.declName(ref));
+        const outer = try PointerLayout.lexicalScope(p, scope.owner, path) orelse return null;
+        const s = params.sema;
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        var origin: Files.Origin = .empty;
+        const member = try s.files.memberType(s.arena, params.file, outer, path, &reached, &origin);
+        const index = namespace.containerIndex(&member.file.program.zir, member.ref) orelse return null;
+        if (member.file.program.data(index).extended.opcode != .enum_decl) return null;
+        try s.visit(reached.items);
+        const enumeration = if (member.file == params.file and index == scope.owner)
+            try params.selfEnum(scope)
+        else
+            try s.fileEnum(member.file, index, try PointerLayout.siblingEnumName(s, params.file, outer, member, index));
+        return enumeration;
+    }
+
     fn signatureType(params: *NamedParams, ref: Inst.Ref) !NamedType {
         const p = &params.file.program;
         const s = params.sema;
@@ -11369,6 +11388,9 @@ const NamedParams = struct {
             };
             if (scope.source != null and scope.factory == null and p.tag(i) == .decl_val) {
                 if (try params.siblingResult(ref)) |ty| return ty;
+            }
+            if (scope.source == null and scope.factory == null and p.tag(i) == .decl_val) {
+                if (try params.lexicalEnum(scope, ref)) |ty| return .{ .enum_type = ty };
             }
             if (p.tag(i) == .extended and p.data(i).extended.opcode == .closure_get) {
                 if (scope.factory) |f| if (f.nominal) |n| return s.factoryNominal(n);
