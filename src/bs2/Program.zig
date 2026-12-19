@@ -1732,7 +1732,7 @@ pub const Record = struct {
             .many => if (access == .descriptor) return true,
             .scalar => |ty| if (access == .address_word and ty == .integer and ty.integer.bits() >= 64) return true,
             .optional_single => |ptr| if (access == .any or access == .scalar_pointer or (access == .writable and ptr.writable())) return true,
-            .record_pointer => |ptr| if ((ptr.array_len != null or (!ptr.optional and (ptr.target == null or ptr.writable))) and
+            .record_pointer => |ptr| if ((ptr.array_len != null or !ptr.optional) and
                 (access == .any or access == .record_address or (access == .writable and ptr.writable))) return true,
             .array => |a| {
                 if (a.elem == .record and a.elem.record.hasBorrow(access)) return true;
@@ -8182,6 +8182,10 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
         .optional_payload_safe_ptr => {
             if (receiver != null) return error.UnsupportedExpression;
             receiver = i.toRef();
+        },
+        .elem_type, .struct_init_ref => {
+            const init = result_ref.toIndex() orelse return error.UnsupportedExpression;
+            if (p.tag(init) != .struct_init) return error.UnsupportedExpression;
         },
         .validate_array_init_ref_ty, .array_init_elem_type, .array_init_ref, .struct_init_empty_ref_result, .validate_ref_ty => {
             const addr = result_ref.toIndex() orelse return error.UnsupportedExpression;

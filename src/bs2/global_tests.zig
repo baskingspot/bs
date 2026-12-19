@@ -3004,6 +3004,76 @@ test "optional callback globals check nominal C parameters" {
     try testing.expectError(error.TypeMismatch, s.compile(prefix ++ "Other" ++ suffix, "start"));
 }
 
+test "a handle borrows a local callback table" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const types =
+        \\const Table = struct { read: *const fn () u32 };
+        \\const Handle = struct { vtable: *const Table };
+        \\fn read() u32 { return 42; }
+    ;
+    const local =
+        \\const vt: Table = .{ .read = read };
+        \\const io: Handle = .{ .vtable = &vt };
+    ;
+    try tests.checkSource(&s, types ++ "export fn start() u32 {" ++ local ++ "return io.vtable.read(); }", "start", 42);
+    try tests.checkSource(&s, types ++
+        \\fn other() u32 { return 17; }
+        \\export fn start() u32 {
+        \\    const vt = Table{ .read = other };
+        \\    const io: Handle = .{ .vtable = &vt };
+        \\    if (io.vtable.read != other) return 0;
+        \\    return io.vtable.read();
+        \\}
+    , "start", 17);
+
+    const global = types ++ "var saved: Handle = .{ .vtable = &.{ .read = read } };";
+    try testing.expectError(error.UnsupportedBody, s.compile(global ++ "export fn start() u32 {" ++ local ++ "saved = io; return 0; }", "start"));
+    const call = global ++ "export fn start() u32 {" ++ local ++ "return use(io); } fn use(h: Handle) u32 {";
+    try tests.checkSource(&s, call ++ "return h.vtable.read(); }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile(call ++ "saved = h; return h.vtable.read(); }", "start"));
+    const recovered = global ++
+        \\const Tag = struct { n: u32 };
+        \\const Box = struct { io: Handle, tag: Tag };
+        \\export fn start() u32 {
+    ++ local ++
+        \\    const box: Box = .{ .io = io, .tag = .{ .n = 3 } };
+        \\    return extract(&box.tag);
+        \\}
+        \\fn extract(tag: *const Tag) u32 {
+        \\    const box: *const Box = @alignCast(@fieldParentPtr("tag", tag));
+    ;
+    try tests.checkSource(&s, recovered ++ "return box.io.vtable.read(); }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.compile(recovered ++ "saved = box.io; return 0; }", "start"));
+
+    const caller = "export fn start() u32 { return make().vtable.read(); }";
+    try testing.expectError(error.UnsupportedBody, s.compile(types ++ "fn make() Handle {" ++ local ++ "return io; }" ++ caller, "start"));
+    try testing.expectError(error.UnsupportedBody, s.compile(types ++
+        \\const Outer = struct { io: Handle };
+        \\fn make() Handle {
+    ++ local ++ "const outer: Outer = .{ .io = io }; return outer.io; }" ++ caller, "start"));
+    try testing.expectError(error.UnsupportedBody, s.compile(types ++
+        \\fn publish(out: *Handle) void {
+    ++ local ++ "out.* = io; }" ++
+        \\export fn start() u32 {
+        \\    var out: Handle = .{ .vtable = &.{ .read = read } };
+        \\    publish(&out);
+        \\    return out.vtable.read();
+        \\}
+    , "start"));
+    inline for (.{ "*Table", "*const Other" }) |ptr| {
+        try testing.expectError(error.TypeMismatch, s.compile(types ++
+            \\const Other = struct { read: *const fn () u32 };
+            \\const Bad = struct { vtable:
+        ++ ptr ++ " }; export fn start() u32 {" ++
+            \\    const vt: Table = .{ .read = read };
+            \\    const io: Bad = .{ .vtable = &vt };
+            \\    return io.vtable.read();
+            \\}
+        , "start"));
+    }
+}
+
 test "a comptime constructor preserves callback table targets across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -3038,6 +3108,25 @@ test "a comptime constructor preserves callback table targets across edits" {
     try tests.checkSource(&s, prefix ++ "triple" ++ suffix, "start", 45);
     try testing.expectEqual(1, s.committed.?.reused);
     try tests.checkSource(&s, prefix ++ "add" ++ suffix, "start", 27);
+}
+
+test "a copied global callback table follows target edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Table = struct { read: *const fn () u32, scale: *const fn (u32) u32 };
+        \\const Handle = struct { vtable: *const Table };
+        \\fn triple(n: u32) u32 { return n * 3; }
+        \\const initial: Handle = .{ .vtable = &.{ .scale = triple, .read = read } };
+        \\export fn start() u32 {
+        \\    const vt = initial.vtable.*;
+        \\    return vt.scale(vt.read());
+        \\}
+        \\fn read() u32 { return
+    ;
+    try tests.checkSource(&s, prefix ++ " 14; }", "start", 42);
+    try tests.checkSource(&s, prefix ++ " 17; }", "start", 51);
+    try testing.expect(s.committed.?.reused != 0);
 }
 
 test "a copied file constant owns its callback table across edits" {

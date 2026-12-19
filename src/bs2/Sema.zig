@@ -9246,15 +9246,18 @@ fn recordConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk) !?Local 
     };
     const ty = (p.scalarBody(annotation) catch return null).toIndex() orelse return null;
     if (p.tag(ty) != .decl_val and p.tag(ty) != .field_ptr_load) return null;
-    // Literal fields can be projected without laying out the other fields.
-    // A call produces the whole record, just as when bound to a local first.
+    // Scalar fields need no layout. A referenced literal needs its field's
+    // expected type and stable storage, just as when copying the whole record.
     var depth: u32 = 0;
     var selection: ScalarWalk = .{};
-    const selected = if (bound.field != null) blk: {
-        const root = (try p.result(decl.value_body orelse return null)).toIndex() orelse return null;
-        if (p.tag(root) == .struct_init) return null;
+    const selected = if (bound.field) |name| blk: {
         const i = (try s.selectedInitializer(bound, &selection, &depth)).toIndex() orelse return null;
-        if (p.tag(i) != .call and p.tag(i) != .field_call) return null;
+        if (p.tag(i) == .struct_init) {
+            const literal = try s.readStruct(p, i);
+            for (literal.fields) |field| {
+                if (std.mem.eql(u8, field.name, name) and literalAddressIndex(p, field.operand) != null) break;
+            } else return null;
+        } else if (p.tag(i) != .call and p.tag(i) != .field_call) return null;
         break :blk i;
     } else null;
     const owner = if (bound.index) |index| bound.file.declaration(index) else blk: {
@@ -25679,8 +25682,11 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
         };
         // Runtime parameters borrow the caller's storage. Comptime can prove
         // a parameter names a global when it freezes the result.
-        const runtime_param = s.evaluation.depth == 0 and s.file.program.tag(operand.toIndex() orelse return error.TypeMismatch) == .param;
-        if (field.alignment != null or runtime_param) {
+        const tag = p.tag(operand.toIndex() orelse return error.TypeMismatch);
+        const runtime_param = s.evaluation.depth == 0 and tag == .param;
+        const local_address = field.target != null and !field.optional and
+            (tag == .make_ptr_const or tag == .ref) and s.locals.contains(referenceBase(p, operand));
+        if (field.alignment != null or runtime_param or local_address) {
             const obj = try s.infer(operand, depth + 1, null);
             if (obj != .record or obj.record.borrow == .none or !obj.record.ty.sameType(child)) return error.TypeMismatch;
             if (field.writable and obj.record.borrow != .writable) return error.TypeMismatch;
@@ -30731,7 +30737,7 @@ fn assignRecordElement(s: *Sema, inst: Inst.Index, components: *aggregate.Stores
 
 fn initRecordAt(s: *Sema, dest: RecordValue, inst: Inst.Index, components: *aggregate.Stores) !void {
     const fields = try components.record(&s.file.program.zir, inst, try s.arena.alloc(aggregate.InitField, dest.ty.fields.len));
-    if (dest.borrow != .none and dest.ty.hasBorrow(.descriptor)) s.retention.stores_descriptor = true;
+    if (dest.borrow != .none and (dest.ty.hasBorrow(.descriptor) or dest.ty.hasBorrow(.record_address))) s.retention.stores_descriptor = true;
     // Zig passes the destination through to each field in source order.
     if (try s.initRecord(dest.ptr, 0, dest.ty, fields, components, 0)) {
         const base = dest.writer orelse return error.UnsupportedBody;
@@ -30954,6 +30960,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             if (try s.storePointerField(field.ptr, field.offset, owner, field.ty, store.rhs, 0)) {
                 try s.locals.getPtr(field.base).?.record.borrowLocal(s.in_loop);
             }
+            if (dest.record.borrow != .none) s.retention.stores_descriptor = true;
             return;
         }
         if (field.ty == .context or field.ty == .optional_context) {
@@ -31031,16 +31038,18 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             return;
         }
         if (ty == .union_storage) return s.assignUnion(try s.staticUnionSlot(ty, ptr), store.rhs);
-        if (g.storage == .optional_record) {
-            const present = store.rhs != .null_value;
-            if (present) try s.copyRecordFields(ptr, try s.recordOperand(store.rhs, ty.record, 0));
-            return s.storeRecordPresence(ptr, ty.record, .{ .known = present });
-        }
-        if (store.rhs.toIndex()) |i| if (p.tag(i) == .struct_init_empty_result) {
-            _ = try s.initRecord(ptr, 0, ty.record, &.{}, null, 0);
+        const optional = g.storage == .optional_record;
+        if (optional and store.rhs == .null_value) return s.storeRecordPresence(ptr, ty.record, .{ .known = false });
+        if (ty.record.hasBorrow(.record_address)) s.retention.stores_descriptor = true;
+        if (!optional) if (store.rhs.toIndex()) |i| if (p.tag(i) == .struct_init_empty_result) {
+            if (try s.initRecord(ptr, 0, ty.record, &.{}, null, 0)) return error.UnsupportedBody;
             return;
         };
-        return s.copyRecordFields(ptr, try s.recordOperand(store.rhs, ty.record, 0));
+        const src = try s.recordOperand(store.rhs, ty.record, 0);
+        if (src.borrows_local) return error.UnsupportedBody;
+        try s.copyRecordFields(ptr, src);
+        if (optional) try s.storeRecordPresence(ptr, ty.record, .{ .known = true });
+        return;
     }
     if (try s.assignIndirect(store)) return;
     if (s.elementTarget(store.lhs)) |target| {
@@ -41049,7 +41058,12 @@ fn fieldParentPtr(s: *Sema, i: Inst.Index, depth: u32) !Local {
         break :blk .{ child, field.offset, alignmentBytes(elem, dest.alignment), parent.fieldPointer(null, field) };
     };
     address.ptr = try s.recoverParent(address, .{ .elem = expected, .alignment = field_alignment, .writable = dest.writable }, offset, alignment, ext.small != 0);
-    if (elem == .record and address.elem == .scalar and address.local) address.borrows_local = elem.record.hasBorrow(.any);
+    // A forwarded field pointer says nothing about the lifetime of a
+    // sibling table. Recovery permits reading it, not publishing it.
+    if (elem == .record and elem.record.hasBorrow(.record_address)) {
+        address.borrows_local = true;
+        address.writer = null;
+    } else if (elem == .record and address.elem == .scalar and address.local) address.borrows_local = elem.record.hasBorrow(.any);
     address.alignment = dest.alignment;
     address.elem = elem;
     address.writable = dest.writable;
@@ -41323,6 +41337,7 @@ fn includeSequence(s: *const Sema, local: *LocalArguments, arg: Inst.Ref, seq: S
 
 fn finishBorrows(s: *Sema, records: []RecordPointer, local: LocalArguments, result: ?*const Program.Record) !CallBorrow {
     var sources = local;
+    var local_record_pointer = false;
     // A later argument may call a setter on an earlier pointer's target,
     // even when the callee reads it through a const pointer.
     for (records) |*arg| {
@@ -41339,10 +41354,11 @@ fn finishBorrows(s: *Sema, records: []RecordPointer, local: LocalArguments, resu
         // A callee can return or publish a view of the record's own bytes
         // even when none of its descriptors point into this frame.
         if (arg.local_address and arg.ty != null and arg.ty.?.hasInlineArray()) sources.data = true;
+        if (arg.local and arg.ty != null and arg.ty.?.hasBorrow(.record_address)) local_record_pointer = true;
     }
     const plan = try call_borrow.plan(records, sources, result);
     var check: ?Location = null;
-    if (plan.check_table and s.query_depth == 0) check = .{ .line = s.debugLine().?, .column = s.location.column };
+    if ((plan.check_table or local_record_pointer) and s.query_depth == 0) check = .{ .line = s.debugLine().?, .column = s.location.column };
     var marks = plan.mark.iterator(.{});
     while (marks.next()) |i| {
         const marked = if (records[i].base) |base| s.locals.getPtr(base).?.record.borrowLocal(s.in_loop) else error.UnsupportedBody;
