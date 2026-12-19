@@ -2814,6 +2814,51 @@ test "union result peers keep the payload and coerce to the declared tag" {
     try tests.checkSource(&session, source, "start", 66);
 }
 
+test "explicit union parameter preserves its tag through a checked call" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session,
+        \\const E = enum(u8) { a = 71, b = 9 };
+        \\const U = union(E) { a: u8, b: u16 };
+        \\fn check(ok: bool) !void { if (!ok) return error.Bad; }
+        \\fn read(u: U) error{Bad}!u8 {
+        \\    try check(@as(E, u) == E.a);
+        \\    return switch (u) { U.a => |v| return v, U.b => 0 };
+        \\}
+        \\export fn start() u8 { return read(U{ .a = 42 }) catch 0; }
+    , "start", 42);
+}
+
+test "a non-exhaustive enum still gives its union a closed set of payloads" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const body =
+        \\const U = union(E) { a: u8, b: u8 };
+        \\export fn start() u8 {
+        \\    var u = U{ .b = 5 };
+        \\    _ = &u;
+        \\    switch (u) { .a => return 0, .b => |v| return @backingInt(u) + v }
+        \\}
+    ;
+    try tests.checkSource(&session, "const E = enum(u8) { a = 90, b = 37, _ };" ++ body, "start", 42);
+    try testing.expectError(error.TypeMismatch, session.compile("const E = enum(u8) { a, c, _ };" ++ body, "start"));
+}
+
+test "generated union tags have their own namespace" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkSource(&session, reflect_tag ++
+        \\const U = union(enum) { a: u8, pub const foo = 1; };
+        \\const E = enum { a, pub const bar = 2; };
+        \\const V = union(E) { a: u8 };
+        \\export fn start() u8 {
+        \\    if (!@hasDecl(U, "foo") or @hasDecl(Tag(U), "foo")) return 1;
+        \\    if (!@hasDecl(Tag(V), "bar")) return 3;
+        \\    return if (@hasField(Tag(U), "a")) 42 else 2;
+        \\}
+    , "start", 42);
+}
+
 test "generic tag queries preserve a union argument's identity during expansion" {
     var session = Session.init(gpa);
     defer session.deinit();

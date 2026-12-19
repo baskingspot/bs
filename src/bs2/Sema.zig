@@ -579,7 +579,7 @@ const UnionType = struct {
     }
 
     fn explicitTag(ty: *UnionType, e: *const Enum) !void {
-        if (e.nonexhaustive) return error.UnsupportedUnionTag;
+        // Unnamed enum values don't add variants to the union.
         try union_decl.checkTag(ty.fields.keys(), e.fields.keys());
         ty.tag = e;
     }
@@ -5931,12 +5931,24 @@ const LayoutQuery = struct {
             return result;
         }
         const ty = if (q.scalar != null) try q.resolveType(ref, depth + 1) else blk: {
+            // Here a call is the queried type, never an argument result location.
+            if (ref.toIndex()) |call| if (error_flow.isCall(p.tag(call))) try s.bindLocal(ref);
             const local = try s.typeBinding(ref);
             if (s.nominalIdentity(local)) |owner| {
                 if (owner.pointer_mutable != null) return error.TypeMismatch;
                 const result = try s.declaredMember(.direct(owner.file, owner.index.toRef()), query, walk, depth);
                 try s.visit(walk.reached.items);
                 return result;
+            }
+            // A generated tag shares the union's ZIR index, not its declarations.
+            if (local == .enum_type) {
+                const key = local.enum_type.key;
+                if (key.file.program.data(key.index).extended.opcode != .union_decl) return error.TypeMismatch;
+                return switch (query.kind) {
+                    .declaration => .{ .present = false },
+                    .field => .{ .present = local.enum_type.fields.contains(query.name) },
+                    else => error.TypeMismatch,
+                };
             }
             if (local == .struct_type) switch (local.struct_type) {
                 .record, .declared => unreachable,
