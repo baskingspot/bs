@@ -11006,6 +11006,7 @@ const NamedParams = struct {
             return if (optional) .{ .optional_error = set } else .{ .bare_error = set };
         };
         if (value == .slice and !optional) return .fromSlice(value.slice);
+        if (value == .array and !optional) return .{ .array = value.array };
         if (value == .vector and wrapper == .fallible) return Program.Result.errorVector(value.vector, null);
         if (value == .union_type and !optional) {
             const u = value.union_type;
@@ -11314,6 +11315,7 @@ const NamedParams = struct {
             // argument needs copyRecordFields to check every field's storage.
             .file_record => return .{ .record = try params.fileRecord(ref, .value) orelse return error.UnsupportedDeclaration },
             .vector => |v| return .{ .scalar = try sig.vectorLane(index, v) },
+            .array => return error.UnsupportedSignature,
             .parameter_scalar => |ty| {
                 if (ty == .void_value) sig.void_params.set(index);
                 return .{ .scalar = ty };
@@ -11418,7 +11420,7 @@ const PackedType = struct {
         return slot orelse error.MissingMember;
     }
 };
-pub const NamedType = union(enum) { integer: Int, parameter_scalar: Program.Scalar, vector: Program.Vector, slice: pointer.Info, enum_type: *const Enum, union_type: *const UnionType, packed_type: PackedType, record: *const Program.Record, file_record, minimal };
+pub const NamedType = union(enum) { integer: Int, parameter_scalar: Program.Scalar, vector: Program.Vector, array: Program.FixedArray, slice: pointer.Info, enum_type: *const Enum, union_type: *const UnionType, packed_type: PackedType, record: *const Program.Record, file_record, minimal };
 
 fn sliceAlias(p: *const Program, ref: Inst.Ref) !?pointer.Info {
     const ty = try pointer.decode(&p.zir, ref) orelse return null;
@@ -11576,7 +11578,16 @@ fn resolvedType(s: *Sema, owner: *const Files.File, target: names.Path, call: ?*
         .{ .integer = int }
     else if (def.ref.toIndex() != null and p.tag(def.ref.toIndex().?) == .vector_type)
         .{ .vector = try p.literalVector(def.ref.toIndex().?) }
-    else if (try sliceAlias(p, def.ref)) |info|
+    else if (def.ref.toIndex() != null and p.tag(def.ref.toIndex().?) == .array_type) blk: {
+        var walk: ScalarWalk = .{ .reached = reached };
+        const query: LayoutQuery = .{ .sema = s, .file = def.file, .scalar = .{ .walk = &walk, .baseline = def.baseline } };
+        const sequence = try query.sequenceType(def.ref.toIndex().?, 0);
+        if (sequence != .array) return error.UnsupportedSignature;
+        const a = sequence.array.ty;
+        if (a.elem != .integer) return error.UnsupportedSignature;
+        reached = walk.reached;
+        break :blk .{ .array = try .init(a.elem.integer, a.len) };
+    } else if (try sliceAlias(p, def.ref)) |info|
         .{ .slice = info }
     else if (def.ref == .void_type)
         .{ .parameter_scalar = .void_value }
@@ -11592,6 +11603,7 @@ fn resolvedType(s: *Sema, owner: *const Files.File, target: names.Path, call: ?*
         try s.scalars.append(s.arena, .{
             .read = .{ .target = try target.clone(s.arena), .source = .constant, .order = s.next_order, .value = .{ .type_value = switch (ty) {
                 .vector => |v| .{ .vector = v },
+                .array => |a| .{ .array = .{ .ty = a, .sentinel = null } },
                 .slice => |info| .{ .pointer = info },
                 .integer => |int| (try integerTypeValue(int)).type_value,
                 else => .{ .ref = def.ref },

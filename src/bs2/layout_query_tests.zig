@@ -33,6 +33,31 @@ test "a non-type sibling array element fails only when the layout is needed" {
     try testing.expectError(error.UnsupportedSignature, s.begin(record ++ "export fn start() usize { return @sizeOf(R); }", "start"));
 }
 
+test "named array results follow element and length edits with unchanged total size" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("words.zig");
+        \\const Mask = lib.Mask;
+        \\const Action = struct { mask: Mask, flags: u8 };
+        \\fn read(a: Action) usize { return a.mask[1] + a.flags + a.mask.len; }
+        \\fn empty() Mask { return lib.empty(); }
+        \\export fn start() usize { return read(.{ .mask = empty(), .flags = 7 }); }
+    ;
+    const words =
+        \\pub const Mask = [128 / @bitSizeOf(Word)]Word;
+        \\pub fn empty() Mask { return @splat(3); }
+        \\const Word =
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "words.zig", .bytes = words ++ "c_ulong;" },
+    };
+    try tests.checkFiles(&s, &files, "start", 12);
+    files[1].bytes = words ++ "u32;";
+    try tests.checkFiles(&s, &files, "start", 14);
+}
+
 test "array field elements follow the array's declaring file across word edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

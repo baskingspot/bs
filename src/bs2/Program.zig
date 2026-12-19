@@ -2984,6 +2984,13 @@ pub const FixedArray = struct {
     elem: Scalar,
     len: u32,
 
+    pub fn init(elem: Int, len: u64) !FixedArray {
+        if (elem.bits() != @backingInt(storageWidth(elem))) return error.UnsupportedSignature;
+        const scalar: Scalar = .{ .integer = elem };
+        _ = try scalar.layout().array(len);
+        return .{ .elem = scalar, .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature };
+    }
+
     fn layout(a: FixedArray) Layout {
         return a.elem.layout().array(a.len) catch unreachable;
     }
@@ -5384,10 +5391,7 @@ pub const Signature = struct {
 
     fn fixedArrayLen(instance: []const Argument, p: *const Program, array: generic.Array, len: u64) !FixedArray {
         const elem = try (try arrayTypeValue(instance, p, array.params, array.elem)).integer();
-        if (elem.bits() != @backingInt(storageWidth(elem))) return error.UnsupportedSignature;
-        const scalar: Scalar = .{ .integer = elem };
-        _ = try scalar.layout().array(len);
-        return .{ .elem = scalar, .len = std.math.cast(u32, len) orelse return error.UnsupportedSignature };
+        return .init(elem, len);
     }
 
     fn fixedArrayParameter(sig: *Signature, index: usize, p: *const Program, array: generic.Array, resolver: anytype) !void {
