@@ -5,6 +5,67 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a zero-stride slice retains its bounds and writable aligned view" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const unit = {};
+        \\fn clear(p: *void) void { p.* = {}; }
+        \\fn part(n: usize) []align(8) void {
+        \\    return @as([*]align(8) void, undefined)[3..n];
+        \\}
+        \\export fn start() usize {
+        \\    var x = unit;
+        \\    clear(&x);
+        \\    const a = part(12);
+        \\    clear(&a[
+    ;
+    const suffix = "]); return a.len + part(3).len; }";
+    try tests.checkSource(&s, prefix ++ "8" ++ suffix, "start", 9);
+    try tests.checkSource(&s, prefix ++ "9" ++ suffix, "start", error.OutOfBounds);
+    try testing.expectError(error.Uninitialized, s.begin(
+        \\export fn start() usize { return @as([*]void, undefined)[0..5].len; }
+    , "start"));
+}
+
+test "a void field recovers the original parent with its access and alignment" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "const R = struct { n: u32, b: void = {} }; export fn start() u32 { ";
+    const body = " r = R{ .n = 12 }; const b = &r.b; const a: *R = ";
+    const suffix = "; a.n = 31; return r.n; }";
+    const cast = "@alignCast(@fieldParentPtr(\"b\", b))";
+    try tests.checkSource(&s, prefix ++ "var" ++ body ++ cast ++ suffix, "start", 31);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const" ++ body ++ cast ++ suffix, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "var" ++ body ++ "@fieldParentPtr(\"b\", b)" ++ suffix, "start"));
+}
+
+test "forwarding nested field pointers tracks the enclosing layout across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn eq(comptime P: type, a: P, b: P) bool { return a == b; }
+        \\inline fn same(a: anytype, b: anytype) bool {
+        \\    const P = @TypeOf(a, b);
+        \\    return eq(P, a, b);
+        \\}
+        \\fn run(comptime T: type) u8 {
+        \\    var x = T{ .n = 17 };
+        \\    var y = T{ .n = 35 };
+        \\    const child: @TypeOf(&x.b) = @fieldParentPtr("z", &x.b.z);
+        \\    if (!same(&x.b, child)) return 1;
+        \\    const parent: *const T = @fieldParentPtr("b", child);
+        \\    if (!same(&x, parent)) return 2;
+        \\    if (same(&y, parent)) return 3;
+        \\    return parent.n;
+        \\}
+        \\export fn start() u8 { return run(struct {
+    ;
+    const child = "b: struct { z: void = {} } = .{}";
+    try tests.checkSource(&s, prefix ++ "n: u8, " ++ child ++ " }); }", "start", 17);
+    try tests.checkSource(&s, prefix ++ child ++ ", n: u8 }); }", "start", 17);
+}
+
 test "a conditional void local retains its writable address" {
     var s = Session.init(gpa);
     defer s.deinit();

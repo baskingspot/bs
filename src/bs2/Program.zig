@@ -1738,6 +1738,7 @@ pub const Record = struct {
 
         pub fn addressElement(ty: FieldType) ?Element {
             return switch (ty) {
+                .void_value => .{ .scalar = .void_value },
                 .scalar => |scalar| .{ .scalar = scalar },
                 .record => |record| .{ .record = record },
                 else => null,
@@ -7287,6 +7288,8 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
         const last = body[body.len - 2];
         if (try p.alignedPointer(body, try p.result(body), resolver)) |ptr| {
             if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
+            if (ptr.ty.child == .void_type and ptr.ty.size == .slice and !ptr.ty.allow_zero)
+                return .{ .slice = .{ .elem = .{ .scalar = .void_value }, .passing = ptr.ty.passing(), .alignment = ptr.alignment } };
             const child = try intType(ptr.ty.child);
             if (ptr.ty.size == .one) {
                 var single = Result.Single.scalar(.{ .integer = child }, ptr.ty.passing());
