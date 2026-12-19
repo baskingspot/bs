@@ -53658,7 +53658,11 @@ fn boundType(s: *Sema, target: Inst.Ref) !Program.TypeValue {
 
 fn boolType(s: *Sema, ref: Inst.Ref) bool {
     const dest = ref.toIndex() orelse return ref == .bool_type;
-    if (s.file.program.tag(dest) != .elem_type) return false;
+    switch (s.file.program.tag(dest)) {
+        .elem_type, .typeof => {},
+        .extended => if (s.file.program.data(dest).extended.opcode != .inplace_arith_result_ty) return false,
+        else => return false,
+    }
     const ty = s.resultLocationType(dest, null) catch return false;
     return ty == .boolean;
 }

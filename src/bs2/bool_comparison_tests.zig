@@ -256,6 +256,21 @@ test "comparison calls bind once in evaluation order and replay after edits" {
     try testing.expectError(error.TypeMismatch, s.compile(body ++ off ++ "fn last(b: bool) u8 { return if (b) 1 else 0; }", "answer"));
 }
 
+test "boolean compound assignment accepts a short-circuit expression" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn inside(n: u64) bool {
+        \\    var found = false;
+        \\    found |= 3 <= n and n <= 7;
+        \\    return found;
+        \\}
+        \\export fn start() u8 {
+        \\    return if (!inside(2) and inside(3) and inside(7) and !inside(8)) 42 else 0;
+        \\}
+    , "start", 42);
+}
+
 test "boolean bitwise operators evaluate both sides in order at comptime and runtime" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
