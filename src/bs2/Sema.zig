@@ -6660,10 +6660,11 @@ const LayoutQuery = struct {
         return .{ .union_storage = u };
     }
 
-    pub fn globalFactory(q: LayoutQuery, i: Inst.Index) !*const Program.Record {
-        const record = try PointerLayout.factoryCallRecord(q.sema, q.sema.evaluation.symbols, q.file, null, i, &q.scalar.?.walk.reached);
+    pub fn globalFactory(q: LayoutQuery, i: Inst.Index, owner: ?Inst.Index) !*const Program.Record {
+        const scope: ?names.Container = if (owner) |o| .{ .owner = o, .scope = .checked } else null;
+        const record = try PointerLayout.factoryCallRecord(q.sema, q.sema.evaluation.symbols, q.file, scope, i, &q.scalar.?.walk.reached);
         if (record.layout.size == 0) return error.UnsupportedSignature;
-        for (record.fields) |field| if (field.ty != .scalar) return error.UnsupportedSignature;
+        for (record.fields) |field| if (field.ty != .scalar and field.ty != .slice) return error.UnsupportedSignature;
         return record;
     }
 
@@ -30820,18 +30821,26 @@ const PointerLayout = struct {
         const p = &file.program;
         const b = info.body;
         if (info.ret_ty_ref != .type_type or info.inferred_error_set or b.len != 7 or p.tag(b[0]) != .dbg_stmt or
-            p.tag(b[1]) != .decl_ref or p.tag(b[2]) != .dbg_stmt or p.tag(b[3]) != .field_call or p.tag(b[4]) != .dbg_stmt or
+            p.tag(b[2]) != .dbg_stmt or p.tag(b[4]) != .dbg_stmt or
             p.tag(b[5]) != .restore_err_ret_index_fn_entry or p.tag(b[6]) != .ret_node or p.data(b[6]).un_node.operand != b[3].toRef()) return error.UnsupportedSignature;
-        const c = p.zir.extraData(Inst.FieldCall, p.data(b[3]).pl_node.payload_index);
-        if (c.data.flags.args_len != 2 or c.data.obj_ptr != b[1].toRef()) return error.UnsupportedSignature;
-        const name = p.zir.nullTerminatedString(c.data.field_name_start);
-        const call: Program.generic.Call = .{ .name = name, .inst = b[3], .start = c.end, .count = 2, .params = &.{} };
+        const qualified = p.tag(b[3]) == .field_call;
+        const name, const start = if (qualified) blk: {
+            const c = p.zir.extraData(Inst.FieldCall, p.data(b[3]).pl_node.payload_index);
+            if (p.tag(b[1]) != .decl_ref or c.data.flags.args_len != 2 or c.data.obj_ptr != b[1].toRef()) return error.UnsupportedSignature;
+            break :blk .{ p.zir.nullTerminatedString(c.data.field_name_start), c.end };
+        } else blk: {
+            if (p.tag(b[3]) != .call or p.tag(b[1]) != .decl_val) return error.UnsupportedSignature;
+            const c = p.zir.extraData(Inst.Call, p.data(b[3]).pl_node.payload_index);
+            if (c.data.flags.args_len != 2 or c.data.callee != b[1].toRef()) return error.UnsupportedSignature;
+            break :blk .{ try p.declName(c.data.callee), c.end };
+        };
+        const call: Program.generic.Call = .{ .name = name, .inst = b[3], .start = start, .count = 2, .params = &.{} };
         for ([_]Inst.Ref{ info.param_body[0].toRef(), .null_value }, 0..) |expected, pos| {
             const arg = call.argument(p.zir, pos);
             if (arg.len != 1 or try Program.generic.operand(p.zir, b[3], arg[0]) != expected) return error.UnsupportedSignature;
         }
         var fields: [names.max_fields][]const u8 = undefined;
-        const path = try names.read(&p.zir, c.data.obj_ptr, name, &fields);
+        const path = try names.read(&p.zir, b[1].toRef(), if (qualified) name else null, &fields);
         var origin: Files.Origin = .empty;
         const target = try s.files.bind(.factory, s.arena, file, path, reached, &origin);
         const callee = &target.file.program;

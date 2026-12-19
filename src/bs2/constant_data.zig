@@ -423,6 +423,13 @@ const GlobalWriter = struct {
     stores: ?*aggregate.Stores = null,
     offset: u32 = 0,
 
+    fn emptySliceAddress(w: GlobalWriter, scratch: Allocator, field: Program.Record.Field) !void {
+        if (field.ty == .slice and field.ty.slice.elem.layout().alignment > 8) return error.UnsupportedSignature;
+        var slot = field;
+        slot.offset += w.offset;
+        try w.addresses.append(scratch, .{ .field = slot, .name = "" });
+    }
+
     fn checkType(w: GlobalWriter, scratch: Allocator, file: *const Files.File, scope: ?names.Container, ref: Ref, child: *const Program.Record) !void {
         const zir = &file.program.zir;
         if (names.isThis(zir, ref) and scope != null) return;
@@ -549,12 +556,13 @@ const GlobalWriter = struct {
             if (!try factory.isSelf(p, ret)) return error.TypeMismatch;
         } else try w.checkType(scratch, owner, if (argument == .empty_slice) null else .{ .owner = child.inst, .scope = .file }, ret, child);
         var stores: aggregate.Stores = .empty;
-        const items = if (argument == .none and info.body.len >= 5 and p.tag(info.body[info.body.len - 1]) == .ret_node) blk: {
+        const items = if (info.body.len >= 5 and p.tag(info.body[info.body.len - 1]) == .ret_node) blk: {
             // Explicitly typed literals return a value instead of initializing ret_ptr.
             const end = info.body[info.body.len - 3 ..];
             if (p.tag(info.body[0]) != .ret_type or p.tag(end[0]) != .restore_err_ret_index_unconditional or p.tag(end[1]) != .dbg_stmt) return error.UnsupportedExpression;
             for (info.body[1 .. info.body.len - 3]) |step| switch (p.tag(step)) {
                 .dbg_stmt, .block_comptime, .validate_struct_init_ty, .struct_init_field_type, .int, .struct_init => {},
+                .validate_ref_ty, .array_type, .struct_init_empty, .coerce_ptr_elem_ty, .ref => if (child.factory == null) return error.UnsupportedExpression,
                 else => return error.UnsupportedExpression,
             };
             break :blk try p.recordFields(.{ .record = child }, p.data(end[2]).un_node.operand, try scratch.alloc(aggregate.InitField, child.fields.len), child.inst);
@@ -626,6 +634,21 @@ const GlobalWriter = struct {
                     if (child.kind != .@"extern" or field.ty != .layout_only) return error.TypeMismatch;
                     @memset(bytes[field.offset..][0..8], 0);
                 }
+            } else if (field.ty == .slice) {
+                // &[_]T{} uses the factory's captured element type, not the caller's namespace.
+                const factory = child.factory orelse return error.UnsupportedSignature;
+                const addr = item.operand.toIndex() orelse return error.TypeMismatch;
+                if (p.tag(addr) != .ref) return error.UnsupportedExpression;
+                const cast = p.data(addr).un_tok.operand.toIndex() orelse return error.TypeMismatch;
+                if (p.tag(cast) != .coerce_ptr_elem_ty) return error.UnsupportedExpression;
+                const literal = p.storeOperands(cast).rhs.toIndex() orelse return error.TypeMismatch;
+                if (p.tag(literal) != .struct_init_empty) return error.UnsupportedExpression;
+                const array = try p.arrayType(p.data(literal).un_node.operand);
+                if (try p.integer(array.len) != 0 or array.sentinel != .none) return error.UnsupportedSignature;
+                const elem = (try p.typeOperand(array.elem_type)).toIndex() orelse return error.TypeMismatch;
+                const captured = try factory.capture(p, Program.generic.captureSlot(p.zir, elem) orelse return error.TypeMismatch);
+                if (captured != .type_arg or captured.type_arg != .ref or !field.ty.slice.elem.same(try p.element(captured.type_arg.ref))) return error.TypeMismatch;
+                try w.emptySliceAddress(scratch, field);
             } else {
                 if (field.ty != .scalar) return error.TypeMismatch;
                 var callee = w;
@@ -889,10 +912,7 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
                 writeBits(row[field.offset..][0..8], 1 << 31);
                 continue;
             }
-            if (field.ty == .slice and field.ty.slice.elem.layout().alignment > 8) return error.UnsupportedSignature;
-            var slot = field;
-            slot.offset += writer.offset;
-            try writer.addresses.append(scratch, .{ .field = slot, .name = "" });
+            try writer.emptySliceAddress(scratch, field);
         } else if (field.ty == .record) {
             const child = field.ty.record;
             const bytes = row[field.offset..][0..child.layout.size];

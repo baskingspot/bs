@@ -2600,7 +2600,7 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
             if (cast.dest_type.toIndex() != null and p.countType(cast.dest_type) == null) return error.UnsupportedDeclaration;
             return p.scalarGlobal(decl, body[0 .. body.len - 2], cast.dest_type, cast.operand);
         };
-        if (@TypeOf(resolver) != @TypeOf(null) and owner == null and decl.kind == .@"var") {
+        if (@TypeOf(resolver) != @TypeOf(null) and decl.kind == .@"var") {
             if (operand.toIndex()) |i| if (p.tag(i) == .field_call) {
                 // Factory(T).method(value): AstGen takes the address of the
                 // factory result. Consume the whole prefix before using it.
@@ -2610,8 +2610,8 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
                 const factory_call = p.data(addr).un_tok.operand.toIndex() orelse return error.UnsupportedDeclaration;
                 const tail = try names.setPrefix(&p.zir, body, factory_call.toRef());
                 if (tail.len != 4 or tail[0] != addr or p.tag(tail[1]) != .dbg_stmt or tail[2] != i) return error.UnsupportedDeclaration;
-                const record = try resolver.globalFactory(factory_call);
-                return .{ .ty = .{ .record = record }, .storage = .direct, .operand = operand, .owner = null, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
+                const record = try resolver.globalFactory(factory_call, owner);
+                return .{ .ty = .{ .record = record }, .storage = .direct, .operand = operand, .owner = owner, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
             };
         }
         // T{ ... } starts with the type name. recordFields checks the
@@ -2917,7 +2917,10 @@ pub fn recordFields(p: *const Program, elem: Element, operand: Inst.Ref, fields:
     };
     const ref = if (p.comptimeBody(record.ty)) |body| try p.scalarBody(body) else record.ty;
     if (ref.toIndex()) |ty| {
-        if (elem == .record and default_owner == elem.record.inst and names.isThis(&p.zir, ref)) return record.fields;
+        if (elem == .record and default_owner == elem.record.inst) {
+            if (names.isThis(&p.zir, ref)) return record.fields;
+            if (elem.record.factory) |fac| if (try fac.isSelf(p, ref)) return record.fields;
+        }
         // AstGen uses the containing struct as the result location of a field default.
         if (ty == default_owner) return record.fields;
         if (p.tag(ty) == .splat_op_result_ty or p.tag(ty) == .array_init_elem_type or p.tag(ty) == .struct_init_field_type or p.tag(ty) == .declaration) return record.fields;

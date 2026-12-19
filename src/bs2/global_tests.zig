@@ -1112,6 +1112,40 @@ test "local static slice field updates keep both descriptor words" {
     , "start", 100);
 }
 
+test "local factory statics retain the captured slice element and constructor argument after edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Mode = enum { other };
+        \\fn List(comptime T: type) type { return Make(T, null); }
+        \\fn Make(comptime T: type, comptime mode: ?Mode) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Slice = if (mode) |_| []const T else []T;
+        \\        items: Slice,
+        \\        capacity: usize,
+        \\        pub fn init(n: usize) Self { return Self{ .items = &[_]T{}, .capacity = n }; }
+        \\    };
+        \\}
+        \\var data: [4]u32 = undefined;
+        \\export fn start() u8 {
+        \\    const S = struct { var list =
+    ;
+    const tail =
+        \\; };
+        \\    if (S.list.items.len != 0) return 1;
+        \\    S.list.items = data[0..];
+        \\    S.list.items.len = 2;
+        \\    data[1] = 31;
+        \\    if (S.list.items[1] != 31) return 2;
+        \\    return @intCast(S.list.items.len + S.list.capacity);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " List(u32).init(13)" ++ tail, "start", 15);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " List(i32).init(13)" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ " List(u32).init(29)" ++ tail, "start", 31);
+}
+
 test "a static record owns the slice length even when the elements are const" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
