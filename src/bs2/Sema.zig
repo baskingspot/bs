@@ -18880,7 +18880,7 @@ const PointerCast = struct {
             }
             return .{ .pointer = .{ .ptr = view.ptr, .ty = child.integer, .writable = writable, .field_alignment = alignment, .local_storage = view.local_storage, .is_volatile = is_volatile } };
         }
-        // A runtime scalar borrow proves one cell, even when it came from an array.
+        // Widen a scalar borrow only when the backing allocation proves the load fits.
         if (alignment != null or (target == .array_pointer and target.array_pointer.ty.len != 1)) return error.UnsupportedExpression;
         var ptr: Pointer = switch (source) {
             .pointer => |v| v,
@@ -18891,7 +18891,13 @@ const PointerCast = struct {
             },
             else => return error.UnsupportedExpression,
         };
-        if (child.integer.bits() != ptr.ty.bits() and !(target == .single_pointer and child.integer == byte)) return error.TypeMismatch;
+        if (child.integer.bits() != ptr.ty.bits() and !(target == .single_pointer and child.integer == byte)) {
+            if (target != .single_pointer or source != .pointer or child.layout().size <= ptr.element().layout().size or
+                ptr.ty.bits() != ptr.element().layout().size * 8) return error.TypeMismatch;
+            const addr = try s.baseAddress(ptr.ptr) orelse return error.TypeMismatch;
+            const storage = s.values.items[addr.base].kind;
+            if (storage != .alloc or child.layout().size > storage.alloc.size -| addr.offset) return error.TypeMismatch;
+        }
         if (child.integer.bits() != child.layout().size * 8) return error.UnsupportedExpression;
         if (writable and !ptr.writable and !cast.flags.const_cast) return error.TypeMismatch;
         if (ptr.is_volatile and !is_volatile and !cast.flags.volatile_cast) return error.TypeMismatch;
@@ -18904,8 +18910,6 @@ const PointerCast = struct {
         const allow_zero = target == .single_pointer and target.single_pointer.allow_zero;
         if (ptr.allow_zero and !allow_zero) try s.rejectAddress(.eq, ptr.ptr);
         ptr.allow_zero = allow_zero;
-        if (child.layout().alignment > alignmentBytes(.{ .scalar = .{ .integer = ptr.ty } }, ptr.field_alignment)) return error.TypeMismatch;
-        ptr.field_alignment = null;
         ptr.ty = child.integer;
         ptr.writable = writable;
         if (target == .single_pointer) return .{ .pointer = ptr };
@@ -38207,13 +38211,20 @@ fn knownSlice(s: *Sema, rhs: Inst.Ref, elem: Program.Element) !Sequence {
     return seq;
 }
 
-fn staticAddress(s: *const Sema, ref: ir.Ref) !?struct { base: ir.Ref, offset: usize } {
+const BaseAddress = struct { base: ir.Ref, offset: usize };
+
+fn staticAddress(s: *const Sema, ref: ir.Ref) !?BaseAddress {
+    const addr = try s.baseAddress(ref) orelse return null;
+    return if (s.values.items[addr.base].kind == .alloc) null else addr;
+}
+
+fn baseAddress(s: *const Sema, ref: ir.Ref) !?BaseAddress {
     // Each subslice adds a byte offset. A fixed length alone doesn't prove a known start.
     var base = ref;
     var offset: usize = 0;
     while (true) {
         const ptr = s.values.items[base].kind;
-        if (ptr == .data or ptr == .constant) return .{ .base = base, .offset = offset };
+        if (ptr == .data or ptr == .constant or ptr == .alloc) return .{ .base = base, .offset = offset };
         if (ptr != .binary or ptr.binary.op != .add) return null;
         const start = s.values.items[ptr.binary.rhs].kind;
         if (start != .constant) return null;

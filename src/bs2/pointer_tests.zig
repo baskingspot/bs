@@ -156,6 +156,45 @@ test "callback widening preserves the payload and never narrows anyerror" {
     , "start"));
 }
 
+test "generic many pointers preserve indexed alignment across calls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var i: usize = 0;
+    _ = &i;
+    inline for (.{ u8, u16, u32, u64 }, .{ 8, 16, 2, 1 }, .{ 0, 2, 3, 1 }) |T, a, offset| {
+        const p: [*]align(a) T = @ptrFromInt(64);
+        const fixed = @typeInfo(@TypeOf(&p[offset])).pointer.attrs.@"align" orelse @alignOf(T);
+        const dynamic = @typeInfo(@TypeOf(&p[i])).pointer.attrs.@"align" orelse @alignOf(T);
+        const source = std.fmt.comptimePrint(
+            \\fn check(p: [*]align({0d}) {1s}, i: usize, comptime P: type) usize {{
+            \\    if (@TypeOf(&p[{2d}]) != *align({3d}) {1s}) return 1;
+            \\    if (@TypeOf(&p[i]) != P) return 2;
+            \\    return @intFromPtr(&p[i]) - @intFromPtr(p);
+            \\}}
+            \\export fn start() usize {{
+            \\    var buf: [4]{1s} align({0d}) = undefined;
+            \\    return check(&buf, 3, *align({4d}) {1s});
+            \\}}
+        , .{ a, @typeName(T), offset, fixed, dynamic });
+        try tests.checkSource(&s, source, "start", 3 * @sizeOf(T));
+    }
+}
+
+test "widening an indexed pointer needs both alignment and remaining storage" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\export fn start() u32 {
+        \\    var buf align(8) = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+        \\    const p = @as(*u32, @ptrCast(&buf[
+    ;
+    const tail = "])); return p.*; }";
+    try tests.checkSource(&s, head ++ "0" ++ tail, "start", 0x04030201);
+    try tests.checkSource(&s, head ++ "4" ++ tail, "start", 0x08070605);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "2" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "8" ++ tail, "start"));
+}
+
 test "type queries on an aligned array do not read undefined slice bounds" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

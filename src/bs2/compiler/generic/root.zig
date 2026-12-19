@@ -249,6 +249,19 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
                         break :blk .{ .type_call = .{ .name = zir.nullTerminatedString(call.data.field_name_start), .inst = last, .start = call.end, .count = call.data.flags.args_len, .params = params[0..i], .receiver_type_of = query } };
                     }
                 }
+                if (body.len == 2 or body.len == 3) {
+                    const last = body[body.len - 2];
+                    if (tags[@backingInt(last)] == .ptr_type) {
+                        const ptr = zir.instructions.items(.data)[@backingInt(last)].ptr_type;
+                        if (ptr.flags.has_align and (ptr.size == .many or ptr.size == .slice)) {
+                            const extra = zir.extraData(Inst.PtrType, ptr.payload_index);
+                            if (try operand(zir, param, body[body.len - 1]) != last.toRef() or
+                                (body.len == 3 and zir.refSlice(extra.end, 1)[0] != body[0].toRef()) or
+                                try direct(extra.data.elem_type, params[0..i]) != .ref) return error.UnsupportedSignature;
+                            break :blk .{ .slice = .{ .parameter = null, .elem = extra.data.elem_type, .writable = ptr.flags.is_mutable, .aligned = last } };
+                        }
+                    }
+                }
                 break :blk try typeBody(zir, param, body, params[0..i]);
             },
             else => return error.UnsupportedSignature,

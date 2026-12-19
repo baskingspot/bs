@@ -5464,6 +5464,11 @@ pub const Signature = struct {
         }
         if (param.ty == .slice) {
             if (param.is_comptime or (arg != .fixed and arg != .shared_table)) return error.UnsupportedSignature;
+            if (param.ty.slice.aligned) |inst| {
+                const ptr = try pointer.aligned(&p.zir, p.data(inst).ptr_type);
+                const alignment = try pointer.byteAlignment(try p.integer(ptr.alignment));
+                return sig.pointerParameter(index, try ptr.resolve(try intType(ptr.child), alignment));
+            }
             if (sig.boundToType(param.ty.slice.parameter)) {
                 if (param.ty.slice.writable or param.ty.slice.sentinel != null) return error.UnsupportedSignature;
                 sig.passing[index] = .slice;
