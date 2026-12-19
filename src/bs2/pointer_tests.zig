@@ -9,6 +9,38 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional many pointers erase to opaque without losing null or access" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(p: ?[*]const u8) u8 {
+        \\    const ctx: ?*const anyopaque = p;
+        \\    if (ctx == null) return 9;
+        \\    const pair: *const [2]u8 = @ptrCast(ctx);
+        \\    return pair[1];
+        \\}
+        \\export fn start() u8 { return read(null) + read(&[2]u8{ 5, 33 }); }
+    , "start", 42);
+    const head = "export fn start() usize { const p: ?[*]const u8 = null; const ctx: ";
+    const tail = " = p; return @intFromPtr(ctx); }";
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "?*anyopaque" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "?*align(4) const anyopaque" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "?*const u8" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn erase(p: ?[*]allowzero const u8) usize { const ctx: ?*const anyopaque = p; return @intFromPtr(ctx); }
+        \\export fn start() usize { return erase(null); }
+    , "start"));
+    try tests.checkSource(&s,
+        \\fn unwrap(p: ?[*]const u8) u8 {
+        \\    const ctx: ?*const anyopaque = p;
+        \\    const pair: *const [2]u8 = @ptrCast(ctx);
+        \\    _ = pair;
+        \\    return 1;
+        \\}
+        \\export fn start() u8 { return unwrap(null); }
+    , "start", error.ReachedUnreachable);
+}
+
 test "row pointer arithmetic uses the byte displacement for known and runtime offsets" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
