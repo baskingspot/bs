@@ -1133,6 +1133,7 @@ const Local = union(enum) {
     // A cast across an auto layout can name a field, but cannot read it.
     symbolic_field: struct { base: ir.Ref, ty: *const Program.Record, index: usize },
     packed_value: struct { ty: PackedType, ref: ir.Ref, address: ?ir.Ref = null },
+    optional_packed: struct { ty: PackedType, ref: ir.Ref },
     packed_ptr: PackedPointer,
     packed_words: struct { ty: PackedParam, ptr: ir.Ref },
     comptime_record: *ComptimeRecord,
@@ -14911,6 +14912,10 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 const e = value.optional_enum;
                 return .{ .enum_value = .{ .ty = e.ty, .ref = try s.unpackPayload(e.ref, Program.storageWidth(e.ty.tag)) } };
             }
+            if (value == .optional_packed) {
+                const v = value.optional_packed;
+                return .{ .packed_value = .{ .ty = v.ty, .ref = try s.unpackPayload(v.ref, Program.storageWidth(v.ty.carrier)) } };
+            }
             if (value != .optional) return error.TypeMismatch;
             const opt = value.optional;
             if (opt.ty == .void_value) return .void_value;
@@ -25370,10 +25375,12 @@ fn lowerCmpxchg(s: *Sema, inst: Inst.Index, depth: u32) !Local {
     const ptr = cell.ptr;
     try checkAlignment(ptr.element(), ptr.field_alignment, null);
     const width = try atomicWidth(ptr.ty);
-    if (cell.packed_type != null) return error.UnsupportedExpression;
+    if (cell.packed_type != null and width == .qword) return error.UnsupportedExpression;
     if (cell.enumeration != null and width == .qword) return error.UnsupportedEnum;
     const expected = try cell.operand(s, args.expected_value, depth);
-    const value = if (cell.enumeration != null)
+    const value = if (cell.packed_type) |ty|
+        try s.packedInput(ty, args.new_value, null, depth + 1, null)
+    else if (cell.enumeration != null)
         try cell.operand(s, args.new_value, depth)
     else
         try s.coerce(try s.expression(args.new_value, depth + 1, ptr.ty), ptr.ty);
@@ -25386,6 +25393,7 @@ fn lowerCmpxchg(s: *Sema, inst: Inst.Index, depth: u32) !Local {
     const no = try s.endArm(try s.packPayload(old));
     const merged = try s.merge(edge.runtime, yes, no, .qword);
     if (cell.enumeration) |ty| return .{ .optional_enum = .{ .ty = ty, .ref = merged } };
+    if (cell.packed_type) |ty| return .{ .optional_packed = .{ .ty = ty, .ref = merged } };
     return .{ .optional = .{ .ty = payload, .ref = merged } };
 }
 
@@ -32841,6 +32849,15 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
     }
     if (s.return_packed) |ty| {
         const value = try s.infer(ref, depth + 1, null);
+        if (result.scalar == .optional) {
+            if (value == .null_value) return s.endReturn(try s.coerce(.{ .literal = 1 }, usize_type));
+            if (value == .optional_packed) {
+                if (!ty.same(.{ .record = value.optional_packed.ty })) return error.TypeMismatch;
+                return s.endReturn(value.optional_packed.ref);
+            }
+            if (value != .packed_value or !ty.same(.{ .record = value.packed_value.ty })) return error.TypeMismatch;
+            return s.endReturn(try s.packPayload(value.packed_value.ref));
+        }
         const actual = PackedType.of(value) orelse return error.TypeMismatch;
         if (!ty.same(.{ .record = actual })) return error.TypeMismatch;
         return s.endReturn(if (value == .packed_value) value.packed_value.ref else value.packed_words.ptr);
@@ -34089,6 +34106,7 @@ fn optionalCompare(s: *Sema, op: std.math.CompareOperator, local: Local) !Edge {
         .optional_tuple => |tuple| .{ .ref = tuple.present, .ty = byte },
         .optional_error => |err| .{ .ref = err.ref, .ty = byte },
         .optional_enum => |e| .{ .ref = e.ref, .absent = 1 },
+        .optional_packed => |v| .{ .ref = v.ref, .absent = 1 },
         .optional_union => |u| .{ .ref = u.value, .absent = 1 },
         .optional => |v| .{ .ref = v.status orelse v.ref, .ty = if (v.status != null) byte else usize_type, .absent = 1 },
         else => return error.TypeMismatch,
@@ -39741,8 +39759,13 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     if (kind == .emitted and computed == null) if (spec) |g| {
         if (try named.packedOf(g.result, instance)) |result| named.packed_result = result.*;
         if (named.packed_result) |ty| {
-            if (g.wrapper != .plain) return error.UnsupportedSignature;
-            sig.result = .{ .scalar = .{ .integer = ty.carrier() } };
+            if (g.wrapper == .optional) {
+                if (ty != .record or Program.storageWidth(ty.carrier()) == .qword) return error.UnsupportedSignature;
+                sig.result = .{ .scalar = .{ .optional = .{ .integer = ty.carrier() } } };
+                inline_only = true;
+            } else if (g.wrapper == .plain) {
+                sig.result = .{ .scalar = .{ .integer = ty.carrier() } };
+            } else return error.UnsupportedSignature;
         } else if (g.wrapper == .plain and g.result == .type_of and sig.error_params.isSet(g.result.type_of)) {
             sig.result = (sig.aggregate_info[g.result.type_of].error_type orelse return error.UnsupportedSignature).*;
         } else if (g.wrapper == .plain and g.result == .type_call) {
@@ -39920,7 +39943,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         if (expanded == .terminated) return expanded;
         if (expanded == .emitted) {
             if (runtime_call) expanded.emitted.value = try s.runtimeValue(expanded.emitted.value);
-            if (named.packed_result) |ty| return .{ .inline_packed = ty.local(expanded.emitted.value) };
+            if (named.packed_result) |ty| {
+                if (sig.result.scalar == .optional) return .{ .inline_packed = .{ .optional_packed = .{ .ty = ty.record, .ref = expanded.emitted.value } } };
+                return .{ .inline_packed = ty.local(expanded.emitted.value) };
+            }
             expanded.emitted.borrows_local = result_borrow.local;
             expanded.emitted.context_owner = result_borrow.context_owner;
             if (named.result) |ty| {

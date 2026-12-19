@@ -23,6 +23,46 @@ test "cmpxchg distinguishes present zero from success and commits discarded exch
     , "start", 42);
 }
 
+test "packed exchanges return the old record on mismatch and null on success" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const M = extern struct {
+        \\    state: @import("cell.zig").Cell(State),
+        \\    const State = packed struct(u32) { a: u16, b: u16 };
+        \\};
+        \\fn run(m: *M) u32 {
+        \\    const zero = M.State{ .a = 0, .b = 0 };
+        \\    const next = M.State{ .a = 17, .b = 3 };
+        \\    const first = m.state.exchange(next, zero, true) orelse return 1;
+        \\    if (first.a != 0 or first.b != 0) return 2;
+        \\    if (m.state.exchange(zero, next, false) != null) return 3;
+        \\    const last = m.state.exchange(zero, zero, true) orelse return 4;
+        \\    return last.a - last.b;
+        \\}
+        \\export fn start() u32 {
+        \\    var m: M = undefined;
+        \\    @memset(@as([*]u8, @ptrCast(&m))[0..4], 0);
+        \\    return run(&m);
+        \\}
+        },
+        .{ .path = "cell.zig", .bytes =
+        \\pub fn Cell(comptime T: type) type {
+        \\    return extern struct {
+        \\        raw: T,
+        \\        const Self = @This();
+        \\        pub inline fn exchange(c: *Self, old: T, new: T, comptime weak: bool) ?T {
+        \\            if (weak) return @cmpxchgWeak(T, &c.raw, old, new, .release, .monotonic);
+        \\            return @cmpxchgStrong(T, &c.raw, old, new, .release, .monotonic);
+        \\        }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 14);
+}
+
 test "cmpxchg compares addresses and writes back the replacement pointer" {
     var s = Session.init(gpa);
     defer s.deinit();
