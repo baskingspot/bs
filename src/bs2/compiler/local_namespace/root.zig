@@ -127,12 +127,12 @@ pub fn projection(zir: *const Zir, ref: Inst.Ref) ?struct { owner: Inst.Index, p
 
 /// A qualified access is confined to the explicit owner. A bare name in a
 /// local method may still belong to the file if there is no sibling.
-pub fn typeMember(zir: *const Zir, ref: Inst.Ref, spaces: []const Namespace, enclosing: ?Inst.Index) !?struct { decls: []const Inst.Index, index: Inst.Index } {
+pub fn typeMember(zir: *const Zir, ref: Inst.Ref, spaces: []const Namespace, enclosing: ?Inst.Index) !?struct { owner: Inst.Index, decls: []const Inst.Index, index: Inst.Index } {
     if (projection(zir, ref)) |field| {
         for (spaces) |ns| {
             if (ns.owner != field.owner) continue;
             const index = try names.findMember(zir, .checked, ns.decls, field.name) orelse return error.MissingMember;
-            return .{ .decls = ns.decls, .index = index };
+            return .{ .owner = ns.owner, .decls = ns.decls, .index = index };
         }
         return error.UnknownNamespace;
     }
@@ -141,7 +141,7 @@ pub fn typeMember(zir: *const Zir, ref: Inst.Ref, spaces: []const Namespace, enc
     if (inst.tag != .decl_val) return null;
     const decls = zir.typeDecls(owner);
     const index = try names.findMember(zir, .checked, decls, inst.data.str_tok.get(zir.*)) orelse return null;
-    return .{ .decls = decls, .index = index };
+    return .{ .owner = owner, .decls = decls, .index = index };
 }
 
 /// Only a direct container initializer owns its name, never an alias or a

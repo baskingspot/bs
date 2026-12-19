@@ -6084,3 +6084,23 @@ test "comptime payloads separate successful data, propagated errors and failed u
     try testing.expectError(error.ComptimeError, compile(&s, helpers ++ "test { const x = comptime try more(2); _ = x; }"));
     try testing.expectError(error.ComptimeError, compile(&s, helpers ++ "test { comptime { const x = try get(1); _ = x; } }"));
 }
+
+test "local record literals use the same @This alias as the error payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn run() u8 {
+        \\    const Box = struct {
+        \\        const Item = @This();
+        \\        n: u8,
+        \\        fn make(n: u8) anyerror!Item {
+        \\            if (n == 0) return error.Empty;
+        \\            return Item{ .n = n };
+        \\        }
+        \\    };
+        \\    const box = Box.make(42) catch return 1;
+        \\    _ = Box.make(0) catch return box.n;
+        \\    return 2;
+        \\}
+    , "run", 42);
+}

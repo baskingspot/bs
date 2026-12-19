@@ -23168,6 +23168,7 @@ fn localOwner(s: *const Sema) ?Inst.Index {
 fn localContainer(s: *Sema, ref: Inst.Ref) !?Inst.Index {
     const p = &s.file.program;
     const member = try namespace.typeMember(&p.zir, ref, s.namespaces.items, s.localOwner()) orelse return null;
+    if (try p.isThisAlias(member.index)) return member.owner;
     const decl = try p.nestedAlias(.checked, member.decls, p.zir.getDeclaration(member.index), s.files.abi);
     const child = namespace.container(&p.zir, decl) orelse return null;
     try s.checkLocal(child);
