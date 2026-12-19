@@ -65,6 +65,55 @@ test "slice peers retain const and drop an unshared generic sentinel" {
     , "start", 42);
 }
 
+test "optional record captures pass the checked pointer without strengthening it" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const R = struct { x: u32 };
+        \\fn read(p: *const R) u32 { return p.x; }
+        \\fn bump(p:
+    ;
+    const body =
+        \\) void { p.x += 5; }
+        \\fn run(input:
+    ;
+    const tail =
+        \\) u32 {
+        \\    if (input) |p| {
+        \\        bump(p);
+        \\        return read(p);
+        \\    }
+        \\    return 3;
+        \\}
+        \\export fn start() u32 {
+        \\    var r: R = .{ .x = 7 };
+        \\    const n = run(&r);
+        \\    return n * 2 + r.x + run(null);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "*R" ++ body ++ "?*R" ++ tail, "start", 39);
+    try tests.checkSource(&s, head ++ "*align(1) R" ++ body ++ "?*R" ++ tail, "start", 39);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "*R" ++ body ++ "?*const R" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "*align(16) R" ++ body ++ "?*R" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("const Other = struct { x: u32 };" ++ head ++ "*Other" ++ body ++ "?*R" ++ tail, "start"));
+}
+
+test "a call through an optional capture cannot return a field of an expired record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\const R = struct { x: u32 };
+        \\fn field(p: *R) *u32 { return &p.x; }
+        \\fn leak() *u32 {
+        \\    var r: R = .{ .x = 12 };
+        \\    const opt: ?*R = &r;
+        \\    if (opt) |p| return field(p);
+        \\    unreachable;
+        \\}
+        \\export fn start() u32 { return leak().*; }
+    , "start"));
+}
+
 test "many pointer parameters follow imported record aliases across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

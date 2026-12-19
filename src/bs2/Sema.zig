@@ -37784,13 +37784,17 @@ fn identifiesRecord(s: *Sema, identity: *const Inst.Data, record: *const Program
     return record.factory == null and identity == &file.program.zir.instructions.items(.data)[@backingInt(record.inst)];
 }
 
+// Recursive and optional pointers can carry the declaration before its
+// layout is known. Match that identity against the complete pointee.
+fn checkPointee(s: *Sema, address: FieldAddress, elem: Program.Element, writable: bool) !void {
+    if ((writable and !address.writable) or address.is_volatile) return error.TypeMismatch;
+    if (address.elem == .incomplete and elem == .record) {
+        if (!s.identifiesRecord(address.elem.incomplete orelse return error.TypeMismatch, elem.record)) return error.TypeMismatch;
+    } else if (!address.matches(elem)) return error.TypeMismatch;
+}
+
 fn recoverParent(s: *Sema, address: FieldAddress, field: AddressType, offset: u32, alignment: usize, checked: bool) !ir.Ref {
-    if ((field.writable and !address.writable) or address.is_volatile) return error.TypeMismatch;
-    // A linked node can arrive through a recursive pointer before its layout
-    // is known. Compare its declaration with the parent's complete field.
-    if (address.elem == .incomplete and field.elem == .record) {
-        if (!s.identifiesRecord(address.elem.incomplete orelse return error.TypeMismatch, field.elem.record)) return error.TypeMismatch;
-    } else if (!address.matches(field.elem)) return error.TypeMismatch;
+    try s.checkPointee(address, field.elem, field.writable);
     const ptr = if (offset == 0) address.ptr else (try s.binary(.sub_wrap, usize_type, .typed(usize_type, address.ptr), .{ .literal = offset })).value.ref;
     const retained = @min(alignmentBytes(field.elem, field.alignment), alignmentBytes(field.elem, address.alignment));
     try s.checkParentAlignment(ptr, retained, alignment, checked);
@@ -37986,6 +37990,12 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
     if (optional and arg == .null_value) return .{ .ptr = try s.coerce(.{ .literal = 0 }, usize_type) };
     const p = &s.file.program;
     const address = arg.toIndex() orelse return error.TypeMismatch;
+    if (p.tag(address) == .optional_payload_unsafe) {
+        const ptr = try FieldAddress.fromLocal(try s.infer(arg, depth + 1, null));
+        try s.checkPointee(ptr, elem, writable);
+        try checkAlignment(elem, ptr.alignment, alignment);
+        return .{ .ptr = ptr.ptr, .base = ptr.writer, .local = ptr.local or ptr.borrows_local };
+    }
     if (elem == .incomplete and p.tag(address) == .decl_ref) {
         const binding = try s.globalBinding(arg) orelse return error.TypeMismatch;
         const g = binding.dependency.kind.global;
