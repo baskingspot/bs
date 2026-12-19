@@ -75,6 +75,32 @@ test "global pointer assignment takes the optional payload or the fallback" {
     try tests.checkSource(&s, slot ++ "fn get() ?*i32 { return null; }" ++ body, "start", 42);
 }
 
+test "namespace exports keep the enum tag, nested declaration and extern reads distinct" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\export fn probe() u8 {
+        \\    const S = struct {
+        \\        const E = enum(c_int) { a = 3, b = 19 };
+        \\        const e: E = .b;
+        \\        const x: u32 = 77;
+        \\        const Inner = struct { const x: u32 = 0x11223344; };
+        \\        comptime { @export(&e, .{ .name = "tag" }); }
+        \\        comptime { @export(&Inner.x, .{ .name = "number", .linkage = .strong }); }
+        \\    };
+        \\    const local: u8 = 41;
+        \\    @export(&local, .{ .name = "last" });
+        \\    const Ext = struct { extern const number: u32; extern const tag: c_int; extern const last: u8; };
+        \\    if (S.e != .b or Ext.tag != 19 or Ext.number != S.Inner.x) return 0;
+        \\    if (&S.Inner.x == &Ext.number) return 1;
+        \\    return Ext.last;
+        \\}
+    ;
+    const image = try s.compile(source, "probe");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 41 });
+}
+
 test "global vector loads snapshot both lanes across stores and initializer edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

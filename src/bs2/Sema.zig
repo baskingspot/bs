@@ -1780,6 +1780,7 @@ captured_literals: std.AutoHashMapUnmanaged(ir.Ref, ir.Ref),
 error_file: ?*const Files.File,
 next_order: u32,
 export_count: usize,
+exported_members: std.array_hash_map.Auto(Inst.Index, struct { value: Typed, enumeration: ?*const Enum }),
 replaying: bool,
 reads: std.ArrayList(Program.Read),
 // Most expanded calls bind only a few locals. Keep their keys contiguous
@@ -1940,6 +1941,7 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .error_file = null,
         .next_order = 0,
         .export_count = 0,
+        .exported_members = .empty,
         .replaying = false,
         .reads = .empty,
         .locals = .empty,
@@ -3348,6 +3350,19 @@ fn checkNamespace(s: *Sema, file: *const Files.File, scope: Program.Enclosing) !
             try ctx.checked_namespaces.put(ctx.scratch, try ctx.scratch.dupe(u8, scope.prefix), {});
             started = true;
         }
+        // A declaration export needs the enclosing unit's data bindings.
+        // The comptime interpreter has no output object of its own.
+        if (file == s.file and scope.factory == null and scope.source != null) {
+            var buf: [2]Ast.Node.Index = undefined;
+            const block = try comptime_call.decodeDeclaration(file.program.tree, file.program.zir, i, &buf);
+            if (block.statements.len == 1 and block.body.len != 0) {
+                const last = block.body[block.body.len - 1];
+                if (file.program.tag(last) == .@"export") {
+                    try s.exportMember(scope, last);
+                    continue;
+                }
+            }
+        }
         // Each block starts its own local namespace ordinals at zero.
         const symbol = try s.arena.print(":check:{d}:{s}:{d}", .{ scope.prefix.len, scope.prefix, ordinal });
         var check: Files.Decl = .init(file, decl, symbol);
@@ -3749,6 +3764,11 @@ fn localMember(s: *Sema, ordinal: usize, name: []const u8) !Program.Decl {
     if (ordinal >= s.namespaces.items.len) return error.UnknownNamespace;
     const p = &s.file.program;
     const index = try names.findMember(&p.zir, .checked, s.namespaces.items[ordinal].decls, name) orelse return error.MissingMember;
+    return s.checkedMember(index);
+}
+
+fn checkedMember(s: *Sema, index: Inst.Index) !Program.Decl {
+    const p = &s.file.program;
     const decl = p.zir.getDeclaration(index);
     try p.checkDecl(decl);
     if (decl.linkage == .@"export") return error.UnsupportedDeclaration;
@@ -4127,10 +4147,42 @@ fn anonymousOptional(s: *Sema, i: Inst.Index, owner: Inst.Index, name: []const u
 
 fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
     const p = &s.file.program;
-    const owner = s.namespaceOwner(field.lhs) orelse return null;
+    const owner = s.namespaceOwner(field.lhs) orelse nested: {
+        if (s.exported_members.count() == 0) return null;
+        const base = field.lhs.toIndex() orelse return null;
+        if (p.tag(base) != .field_ptr) return null;
+        const parent = p.zir.extraData(Inst.Field, p.data(base).pl_node.payload_index).data;
+        const outer = s.namespaceOwner(parent.lhs) orelse return null;
+        const member = try s.localMember(try s.localOrdinal(outer), p.zir.nullTerminatedString(parent.field_name_start));
+        break :nested namespace.container(&p.zir, member) orelse return null;
+    };
     if (try s.anonymousOptional(i, owner, p.zir.nullTerminatedString(field.field_name_start))) |value| return value;
+    const name_ref = p.zir.nullTerminatedString(field.field_name_start);
+    const index = try names.findMember(&p.zir, .checked, p.zir.typeDecls(owner), name_ref) orelse return error.MissingMember;
+    if (s.exported_members.get(index)) |cell| {
+        const v = cell.value;
+        if (cell.enumeration) |ty| return if (p.tag(i) == .field_ptr)
+            .{ .enum_slot = .{ .ty = ty, .ptr = v.address.?, .writable = false } }
+        else
+            .{ .enum_value = .{ .ty = ty, .ref = v.ref } };
+        return if (p.tag(i) == .field_ptr)
+            .{ .pointer = .{ .ty = v.ty, .ptr = v.address.?, .writable = false, .local_storage = false } }
+        else
+            .{ .integer = .{ .value = v } };
+    }
     const ordinal = try s.localOrdinal(owner);
-    var decl = try s.localMember(ordinal, p.zir.nullTerminatedString(field.field_name_start));
+    const external = p.zir.getDeclaration(index);
+    if (external.linkage == .@"extern" and !p.isFunctionDecl(external)) {
+        if (s.evaluation.depth != 0) return error.ComptimeExtern;
+        if (external.kind != .@"const" or external.lib_name != .empty or external.is_threadlocal or external.align_body != null or
+            external.linksection_body != null or external.addrspace_body != null or std.mem.findScalar(u8, name_ref, ':') != null) return error.UnsupportedDeclaration;
+        const body = external.type_body orelse return error.UnsupportedDeclaration;
+        if (body.len != 1) return error.UnsupportedSignature;
+        const int = try Program.intType(try p.result(body));
+        const ptr: Pointer = .{ .ty = int, .ptr = try s.dataAddress(s.inlineData(.{ .extern_address = name_ref })), .writable = false, .local_storage = false };
+        return if (p.tag(i) == .field_ptr) .{ .pointer = ptr } else try s.loadPointer(ptr);
+    }
+    var decl = try s.checkedMember(index);
     if (decl.linkage == .@"extern") {
         const value = try s.localFunction(ordinal, decl);
         return value;
@@ -19341,6 +19393,53 @@ fn externAddress(s: *Sema, i: Inst.Index, depth: u32) !Local {
         sig.setElement(index, .{ .scalar = scalar });
     }
     return .{ .function_pointer = try s.externPointer(try s.externName(bin.rhs, depth), sig) };
+}
+
+fn exportMember(s: *Sema, scope: Program.Enclosing, inst: Inst.Index) !void {
+    const p = &s.file.program;
+    const exp = p.zir.extraData(Inst.Export, p.data(inst).pl_node.payload_index).data;
+    const ptr = exp.exported.toIndex() orelse return error.UnsupportedDeclaration;
+    var owner = scope.owner;
+    const name = switch (p.tag(ptr)) {
+        .decl_ref => try p.declName(exp.exported),
+        .field_ptr => blk: {
+            const field = p.zir.extraData(Inst.Field, p.data(ptr).pl_node.payload_index).data;
+            const index = try names.findMember(&p.zir, .checked, p.zir.typeDecls(owner), try p.declName(field.lhs)) orelse return error.MissingMember;
+            owner = namespace.container(&p.zir, p.zir.getDeclaration(index)) orelse return error.UnsupportedDeclaration;
+            break :blk p.zir.nullTerminatedString(field.field_name_start);
+        },
+        else => return error.UnsupportedDeclaration,
+    };
+    const index = try names.findMember(&p.zir, .checked, p.zir.typeDecls(owner), name) orelse return error.MissingMember;
+    const decl = p.zir.getDeclaration(index);
+    try p.checkDecl(decl);
+    if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body == null or decl.align_body != null or decl.linksection_body != null) return error.UnsupportedDeclaration;
+    if (s.exported_members.contains(index)) return error.UnsupportedDeclaration;
+    const body = decl.type_body.?;
+    const ty = try p.result(body);
+    const enumeration: ?*const Enum = if (body.len == 1) null else blk: {
+        if (body.len != 2 or p.tag(body[0]) != .decl_val) return error.UnsupportedSignature;
+        const sibling = try names.findMember(&p.zir, .checked, p.zir.typeDecls(owner), try p.declName(ty)) orelse return error.MissingMember;
+        const container = namespace.container(&p.zir, p.zir.getDeclaration(sibling)) orelse return error.UnsupportedSignature;
+        if (p.data(container).extended.opcode != .enum_decl) return error.UnsupportedSignature;
+        break :blk try s.fileEnum(s.file, container, null);
+    };
+    const int = if (enumeration) |e| e.tag else try Program.intType(ty);
+    if (int.bits() == 0 or int.bits() > 64) return error.UnsupportedSignature;
+    try checkExternInt(int);
+    const init_value = decl.value_body orelse return error.UnsupportedDeclaration;
+    const number = if (enumeration) |e| try enumLiteral(p, e, try p.result(init_value)) else try p.integer(try p.scalarBody(init_value));
+    const value = try s.constant(number, int);
+    const ref = try s.add(value);
+    const layout = (Program.Scalar{ .integer = int }).layout();
+    const bytes = try s.arena.alloc(u8, layout.size);
+    constant_data.writeBits(bytes, value.kind.constant);
+    const symbol = try s.symbols.print(":member:{s}:{d}:{s}", .{ scope.prefix, @backingInt(owner), name });
+    const options = try s.symbolOptions(exp.options, 0, .definition);
+    const addr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = layout.alignment, .slots = &.{}, .symbol = symbol, .public = options } }));
+    try s.exported_members.put(s.arena, index, .{ .value = .{ .ty = int, .ref = ref, .address = addr }, .enumeration = enumeration });
+    s.export_count += 1;
+    try s.visit(&.{});
 }
 
 fn exportLiteral(s: *Sema, inst: Inst.Index, depth: u32) !void {
@@ -38241,6 +38340,15 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
     }
     if ((op == .eq or op == .neq) and left == .pointer and right == .pointer) {
         if (left.pointer.ty != right.pointer.ty) return error.TypeMismatch;
+        // Zig compares known declaration identities before the linker can
+        // resolve an extern reference to the same address as a definition.
+        const a = s.values.items[left.pointer.ptr].kind;
+        const b = s.values.items[right.pointer.ptr].kind;
+        if (a == .data and b == .data) {
+            const x = s.bindings.items[a.data].dependency.kind;
+            const y = s.bindings.items[b.data].dependency.kind;
+            if ((x == .extern_address and y == .literal_aggregate) or (y == .extern_address and x == .literal_aggregate)) return .{ .known = op == .neq };
+        }
         return s.compare(op, left.pointer.ptr, right.pointer.ptr, usize_type);
     }
     if ((op == .eq or op == .neq) and left == .descriptor and right == .descriptor) {
