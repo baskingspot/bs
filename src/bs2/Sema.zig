@@ -53468,7 +53468,7 @@ fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) any
     if (call.ty == .bare_error or call.ty == .optional_error) return s.decodeErrorWord(call.ty, call.value);
     if (call.ty == .error_single or call.ty == .error_optional_single or call.ty == .error_vector) return .{ .fallible = call };
     if (call.ty == .error_record and call.ty.error_record.wrapper == .plain and call.ty.errors() != null) return .{ .fallible = call };
-    if ((call.ty == .error_scalar or call.ty == .error_void or call.ty == .error_never) and call.result_ptr == null) return .{ .fallible = call };
+    if (call.ty == .error_scalar or call.ty == .error_void or call.ty == .error_never) return .{ .fallible = call };
     if (call.ty == .wide or call.ty == .extended) return s.wideResult(call);
     if (call.ty == .array) return call.arrayValue(s);
     if (call.ty == .tagged) return s.taggedCallValue(call);

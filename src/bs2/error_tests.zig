@@ -9,6 +9,22 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an inferred const keeps the status and indirect usize payload of a fallible call" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn count(ok: bool) error{Missing}!usize {
+        \\    if (!ok) return error.Missing;
+        \\    return 0x1234567800000025;
+        \\}
+        \\fn read(ok: bool) u8 {
+        \\    const value = count(ok);
+        \\    if (value) |n| return if (n == 0x1234567800000025) 37 else 1 else |err| return if (err == error.Missing) 5 else 2;
+        \\}
+        \\export fn start() u8 { return read(true) + read(false); }
+    , "start", 42);
+}
+
 test "tuple expansion forwards anyerror identity to an inferred parameter" {
     var s = Session.init(gpa);
     defer s.deinit();
