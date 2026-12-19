@@ -6383,7 +6383,15 @@ const LayoutQuery = struct {
     file: *const Files.File,
     scalar: ?struct { walk: *ScalarWalk, baseline: Ast.Node.Index, owner: ?*const Files.Decl = null } = null,
 
-    const Shape = struct { layout: Layout, bits: ?u64, has_null_niche: bool = false };
+    const Shape = struct {
+        layout: Layout,
+        bits: ?u64,
+        has_null_niche: bool = false,
+
+        fn optional(payload: Shape) !Shape {
+            return .{ .layout = try PointerLayout.payloadLayout(payload.layout, !payload.has_null_niche), .bits = null };
+        }
+    };
     const error_shape: Shape = .{ .layout = Program.ErrorSet.layout, .bits = Program.ErrorSet.layout.size * 8, .has_null_niche = true };
 
     pub fn globalPointee(q: LayoutQuery, ref: Inst.Ref, owner: ?Inst.Index) !Program.Element {
@@ -7494,6 +7502,10 @@ const LayoutQuery = struct {
                     if (try t.file.program.recordType(t.index)) |record| return q.recordLayout(record);
                 }
                 if (local == .optional_error_type) return .{ .layout = Program.ErrorSet.layout, .bits = null };
+                if (local == .optional_pointer_type) {
+                    const ptr = local.optional_pointer_type;
+                    return (try pointerShape(ptr.size == .slice, ptr.attrs.allow_zero or ptr.size == .c)).optional();
+                }
                 if (local == .struct_type and local.struct_type == .reified) {
                     const storage = local.struct_type.reified.storage;
                     if (storage == .backing) return q.integerShape(storage.backing.bits());
@@ -7523,7 +7535,7 @@ const LayoutQuery = struct {
                 const child = p.data(i).un_node.operand;
                 if (child == .noreturn_type) return .{ .layout = try Program.Payload.optionalLayout(.never), .bits = null };
                 const payload = try q.shape(child, depth + 1, shapes);
-                return .{ .layout = try PointerLayout.payloadLayout(payload.layout, !payload.has_null_niche), .bits = null };
+                return payload.optional();
             },
             .array_type, .array_type_sentinel => {
                 const ty = try p.arrayType(ref);

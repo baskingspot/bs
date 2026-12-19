@@ -1629,6 +1629,7 @@ test "optional slice parameters distinguish zero addresses and preserve array qu
     defer s.deinit();
     try tests.checkSource(&s,
         \\fn size(x: ?[]allowzero const u8, bias: usize) usize {
+        \\    if (@sizeOf(@TypeOf(x)) != @sizeOf(?[]allowzero const u8)) unreachable;
         \\    if (x == null) return 9;
         \\    return x.?.len + bias;
         \\}
@@ -1765,7 +1766,11 @@ test "optional slice slots pass empty and null as distinct values" {
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s,
-        \\fn size(xs: ?[]const u8) usize { if (xs) |s| return s.len; return 99; }
+        \\fn size(xs: ?[]const u8) usize {
+        \\    if (@sizeOf(@TypeOf(xs)) != @sizeOf([]const u8)) unreachable;
+        \\    if (xs) |s| return s.len;
+        \\    return 99;
+        \\}
         \\export fn start() usize {
         \\    var x: ?[]const u8 = null;
         \\    if (size(x) != 99) return 1;
