@@ -5130,6 +5130,12 @@ fn functionBody(s: *Sema, body: []const Inst.Index, result: Program.Result) !ir.
     if (result.errors()) |set| {
         for (set.owners) |index| try s.reads.append(s.arena, .declSource(p, index));
     }
+    // An indirect caller has no access to this frame's private error ranks.
+    // On failure the pointer slot can carry the interned error name instead.
+    var codes: ErrorNames = .empty;
+    const saved = s.error_names;
+    defer s.error_names = saved;
+    if (result == .error_single and result.errors() == null and saved == null) s.error_names = &codes;
     var input = s.lowerBody(statements, body, result) catch |err| return switch (err) {
         error.UnsupportedTest => error.UnsupportedBody,
         else => err,
@@ -32853,7 +32859,7 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, enclosing: ?Progra
         if (result) |r| {
             if (!r.fallible()) return error.TypeMismatch;
             try s.checkPropagation(r, call, node);
-            try s.endExit(try s.coerce(Operand.typed(byte, status), r.storage().integer()), defers, status);
+            try s.endFailure(try s.coerce(Operand.typed(byte, status), r.storage().integer()), defers, status, if (call.identity_in_slot) call.result_ptr else null);
         } else {
             const site = @as(i128, @backingInt(inst.toRef())) << 8;
             const failure = try s.binary(.bit_or, usize_type, .{ .literal = site }, Operand.typed(byte, status));
@@ -35540,6 +35546,25 @@ fn traceCall(s: *Sema, sig: *const Program.Signature) void {
     if (!sig.c_abi and s.trace == null and s.evaluation.depth == 0) s.trace = .owner;
 }
 
+fn returnsErrorIdentity(s: *const Sema) bool {
+    const ty = s.body_result orelse return false;
+    return s.inline_depth == 0 and s.error_names != null and ty == .error_single and ty.errors() == null;
+}
+
+fn endFailure(s: *Sema, result: ir.Ref, actions: []const Inst.Index, status: ir.Ref, slot: ?ir.Ref) !void {
+    if (!s.returnsErrorIdentity()) return s.endExit(result, actions, status);
+    if (slot) |ptr| {
+        if (ptr != s.return_ptr) try s.copyToFreshArray(s.return_ptr.?, ptr, 8);
+        return s.endExit(result, actions, status);
+    }
+    const codes = s.error_names.?;
+    const identity = try s.captureIdentity(.{ .names = codes, .ref = status });
+    try s.storeWord(s.return_ptr.?, usize_type, 0, identity);
+    const failed = try s.coerce(.{ .literal = 1 }, byte);
+    const code = if (codes.lookup("SkipZigTest")) |skip| try s.replaceStatus(status, failed, skip, 2) else failed;
+    try s.endExit(code, actions, code);
+}
+
 fn endExit(s: *Sema, result: ir.Ref, failure: ?[]const Inst.Index, status: ?ir.Ref) !void {
     // The result is now an IR value. Deferred writes must not change it.
     try s.emitActions(0, failure orelse s.exit_defers, failure != null);
@@ -36512,6 +36537,7 @@ fn forwardLocal(s: *Sema, call: Emitted, source: Inst.Index, result: Program.Res
     if (call.ty.errors() == null) {
         // An immutable call already uses the open return convention. Only
         // mutable slots and captures assign private ranks to error names.
+        if (call.identity_in_slot and s.returnsErrorIdentity()) return call;
         if (call.binding != null and names_out == null and result.errors() == null) return call;
         // Only outside loops have all reaching stores assigned their private
         // ranks. Remap the low byte without losing a packed success or null.
@@ -36726,7 +36752,7 @@ fn returnErrorValue(s: *Sema, i: Inst.Index, result: Program.Result, node: Ast.N
     }
     if (value != .captured_error) return false;
     const code = try s.mapCapture(value.captured_error, .{ .result = result });
-    try s.endExit(try s.coerce(.typed(byte, code), result.storage().integer()), s.error_defers orelse s.exit_defers, code);
+    try s.endFailure(try s.coerce(.typed(byte, code), result.storage().integer()), s.error_defers orelse s.exit_defers, code, null);
     return true;
 }
 
@@ -36747,7 +36773,7 @@ fn returnNamedError(s: *Sema, name: []const u8, result: Program.Result, span: As
     if (result == .optional_error) return s.endReturn(try s.optionalErrorWord(result.optional_error, .{ .error_literal = .{ .name = name } }));
     const status = try s.checkedStatus(name, result, span);
     const code = try s.coerce(.{ .literal = status }, result.storage().integer());
-    try s.endExit(code, s.error_defers orelse s.exit_defers, code);
+    try s.endFailure(code, s.error_defers orelse s.exit_defers, code, null);
 }
 
 fn checkedStatus(s: *Sema, name: []const u8, result: Program.Result, span: Ast.Span) !u8 {
@@ -36839,16 +36865,16 @@ fn returnBareCall(s: *Sema, call: Emitted, result: Program.Result, node: Ast.Nod
         const code = try s.errorStatus(call);
         break :blk try s.translateErrors(call.ty, code, .byte, .{ .names = s.error_names, .dest = result.errors() });
     };
-    try s.endExit(try s.coerce(.typed(byte, status), result.storage().integer()), s.error_defers orelse s.exit_defers, status);
+    try s.endFailure(try s.coerce(.typed(byte, status), result.storage().integer()), s.error_defers orelse s.exit_defers, status, null);
 }
 
 fn returnFallibleCall(s: *Sema, call: Emitted, result: Program.Result) !void {
     const value = if (s.error_names != null) call.value else try s.translateErrors(call.ty, call.value, call.ty.storage(), .{ .dest = result.errors() });
-    if (s.error_defers) |actions| {
+    if (s.error_defers != null or s.returnsErrorIdentity()) {
         const status = try s.errorStatus(call);
         const failed = try s.failureEdge(call.ty, status);
         if (failed == .runtime or failed.known) {
-            try s.endExit(value, actions, status);
+            try s.endFailure(value, s.error_defers orelse s.exit_defers, status, if (call.identity_in_slot) call.result_ptr else null);
             if (failed == .known) return;
             try s.afterGuard(failed.runtime);
         }
@@ -39083,7 +39109,7 @@ fn aggregateLoadType(s: *Sema, local: Local) !?Program.TypeValue {
 fn inferredCall(s: *Sema, arg: Inst.Ref, depth: u32, codes: *ErrorNames) !?Local {
     const i = arg.toIndex() orelse return null;
     if (!error_flow.isCall(s.file.program.tag(i)) or s.locals.contains(arg)) return null;
-    var value = try s.contextualCall(i, depth, .{ .names = codes });
+    var value = try s.contextualCall(i, depth, .{ .names = codes, .infer_identity = true });
     if (value != .fallible or codes.open) return value;
     const call = &value.fallible;
     const set = call.ty.errors() orelse Program.ErrorSet{ .members = codes.names.keys(), .owners = &.{} };
@@ -41777,6 +41803,7 @@ fn inferArgument(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, depth: u32) anyerro
 const Emitted = struct {
     ty: Program.Result,
     value: ir.Ref,
+    identity_in_slot: bool = false,
     undefined_scalar: bool = false,
     array_writer: ?Inst.Ref = null,
     payload_enum: ?*const Enum = null,
@@ -42080,6 +42107,7 @@ fn emitCall(s: *Sema, i: Inst.Index, depth: u32) anyerror!Emitted {
 }
 
 const CallContext = struct {
+    infer_identity: bool = false,
     discard: bool = false,
     propagate: bool = false,
     name_only: bool = false,
@@ -43573,8 +43601,14 @@ fn unionInput(s: *Sema, call: Inst.Index, ref: Inst.Ref, u: *const NamedParams.U
 fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *CallOperands, depth: u32, ctx: CallContext) !CallResult {
     const params = try s.callbackParams(callee.signature);
     const sig = params.signature;
-    // An open set carries success/failure but no name table to remap.
-    if (sig.result.fallible() and sig.result.errors() == null and (ctx.names != null or ctx.dest != null)) return error.UnsupportedSignature;
+    // A generic argument can retain the identity directly. Other uses
+    // still require a table that maps the status into the caller's set.
+    if (sig.result.fallible() and sig.result.errors() == null and (ctx.names != null or ctx.dest != null)) {
+        if (sig.result != .error_single or ctx.dest != null) return error.UnsupportedSignature;
+        if (ctx.infer_identity) {
+            ctx.names.?.open = true;
+        } else if (!s.returnsErrorIdentity() or (!ctx.propagate and !ctx.forward_error)) return error.UnsupportedSignature;
+    }
     try args.prepare(s, call, sig.count, 0, depth);
     var frame: CallArguments = .{};
     for (0..sig.count) |index| {
@@ -43610,7 +43644,7 @@ fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *Call
     if (saved) |trace| try trace.finish(s, raw);
     if (params.result_enum) |ty| if (!sig.result.fallible()) return .enumResult(ty, sig.result, raw);
     const value = if (ctx.names != null) try s.translateErrors(sig.result, raw, sig.result.storage(), ctx) else raw;
-    return .{ .emitted = .{ .ty = sig.result, .value = value, .payload_enum = params.result_enum, .result_ptr = output.result_ptr, .borrows_local = output.borrow.local, .context_owner = output.borrow.context_owner, .owns_table = output.owns_table } };
+    return .{ .emitted = .{ .ty = sig.result, .value = value, .identity_in_slot = sig.result == .error_single and sig.result.errors() == null, .payload_enum = params.result_enum, .result_ptr = output.result_ptr, .borrows_local = output.borrow.local, .context_owner = output.borrow.context_owner, .owns_table = output.owns_table } };
 }
 
 fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) anyerror!CallResult {
@@ -44030,7 +44064,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     const stable_codes = ordinary and (if (spec) |g|
         g.error_set != .none and g.error_set != .anyerror_type
     else
-        sig.result.errors() != null);
+        sig.result.errors() != null or (sig.result == .error_single and s.returnsErrorIdentity() and (call_context.forward_error or call_context.propagate)));
     var infer_frame = false;
     if ((forced or forward_error or (codes != null and !stable_codes) or narrow) and expansion == null) {
         if (decl.decl.linkage != .normal) return error.UnsupportedSignature;
@@ -45432,7 +45466,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     const value = if (codes != null) try s.translateErrors(sig.result, raw, sig.result.storage(), call_context) else raw;
     if (named.packed_result) |ty| return .{ .inline_packed = ty.local(value) };
     if (named.result) |ty| if (!sig.result.fallible()) return .enumResult(ty, sig.result, value);
-    return .{ .emitted = .{ .ty = sig.result, .value = value, .payload_enum = named.result, .result_ptr = output.result_ptr, .borrows_local = result_borrow.local, .owns_table = output.owns_table, .context_owner = result_borrow.context_owner, .binding = s.bindings.items.len - 1 } };
+    return .{ .emitted = .{ .ty = sig.result, .value = value, .identity_in_slot = sig.result == .error_single and sig.result.errors() == null, .payload_enum = named.result, .result_ptr = output.result_ptr, .borrows_local = result_borrow.local, .owns_table = output.owns_table, .context_owner = result_borrow.context_owner, .binding = s.bindings.items.len - 1 } };
 }
 
 fn frameErrors(s: *Sema, decl: Files.Decl) !Program.ErrorSet {
@@ -51684,9 +51718,13 @@ fn errorPeerCode(s: *Sema, value: Local, codes: *ErrorNames) !ir.Ref {
 }
 
 // The private status byte only identifies an error inside its capture.
-// Keep the identity beside the packed payload, with zero for success.
+// An indirect pointer result shares one slot: the failure arm observes
+// the identity and the success arm observes the pointer.
 fn identityUnion(s: *Sema, call: Emitted, codes: *ErrorNames) !Local {
-    const identity = try s.captureIdentity(.{ .names = codes, .ref = try s.errorStatus(call) });
+    const identity = if (call.identity_in_slot)
+        try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = call.result_ptr.?, .offset = 0 } } })
+    else
+        try s.captureIdentity(.{ .names = codes, .ref = try s.errorStatus(call) });
     return .{ .identity_union = .{ .call = call, .identity = identity } };
 }
 

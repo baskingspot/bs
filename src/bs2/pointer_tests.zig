@@ -4810,6 +4810,42 @@ test "a local callback can fail before producing a pointer to its parent" {
     , "run", 42);
 }
 
+test "an indirect pointer result passes the error identity or the pointer to anytype" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn check(n: u8) error{First}!void {
+        \\    if (n == 1) return error.First;
+        \\}
+        \\fn read(result: anytype) u8 {
+        \\    if (result) |p| {
+        \\        return p.*;
+        \\    } else |err| {
+        \\        if (err == error.First) return 5;
+        \\        if (err == error.Second) return 7;
+        \\        return 0;
+        \\    }
+        \\}
+        \\fn invoke(f: *const fn (*u8, u8) anyerror!*u8) u8 {
+        \\    var x: u8 = 30;
+        \\    if (read(f(&x, 1)) != 5) return 1;
+        \\    if (read(f(&x, 2)) != 7) return 2;
+        \\    return read(f(&x, 0));
+        \\}
+        \\export fn run() u8 { return invoke(get); }
+        \\fn get(x: *u8, n: u8)
+    ;
+    const body =
+        \\!*u8 {
+        \\    try check(n);
+        \\    if (n == 2) return error.Second;
+        \\    return x;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ " anyerror" ++ body, "run", 30);
+    try tests.checkSource(&s, source ++ body, "run", 30);
+}
+
 test "a callback returns its parent address without needing the parent layout in its result" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
