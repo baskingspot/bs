@@ -1104,7 +1104,7 @@ pub fn bindScoped(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
                             return .{ .file = file, .decl = found, .index = null, .owner = i, .field = fields[rest + 1] };
                         return error.ExpectedNamespace;
                     }
-                    const nested = found.value_body orelse return error.ExpectedNamespace;
+                    const nested = try files.selectedBody(scratch, p, found.value_body orelse return error.ExpectedNamespace, reached);
                     if (kind == .projection and rest + 2 == fields.len) {
                         if ((try p.result(nested)).toIndex()) |value| if (p.tag(value) == .struct_init_anon)
                             return .{ .file = file, .decl = found, .index = null, .owner = i, .field = fields[rest + 1] };

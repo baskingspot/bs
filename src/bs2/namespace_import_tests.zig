@@ -137,6 +137,34 @@ test "a scalar type predicate follows the selected function or void placeholder 
     try tests.checkFiles(&s, &files, "start", 7);
 }
 
+test "nested platform namespaces select a fallible result type across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const builtin = @import("builtin");
+        \\pub const Op = union(enum) {
+        \\    query: Query,
+        \\    pub const Query = switch (builtin.os.tag) {
+        \\        .windows => noreturn,
+    ;
+    const tail = "else => struct { pub const Result = i32; }, }; };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\fn query() error{Failed}!api.Op.Query.Result { return -7; }
+        \\export fn start() u8 {
+        \\    const value = query() catch return 1;
+        \\    if (value != -7) return 2;
+        \\    return @sizeOf(@TypeOf(value));
+        \\}
+        },
+        .{ .path = "api.zig", .bytes = head ++ tail },
+    };
+    try tests.checkFiles(&s, &files, "start", 4);
+    files[1].bytes = head ++ ".linux => struct { pub const Result = i16; }," ++ tail;
+    try tests.checkFiles(&s, &files, "start", 2);
+}
+
 test "a type alias selects its namespace before binding the call across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
