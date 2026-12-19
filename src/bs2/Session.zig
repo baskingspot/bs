@@ -726,6 +726,8 @@ const Snapshot = struct {
                 const handles = &unit.retention.handles;
                 handles.edges = try a.dupe(call_borrow.Handles.Edge, handles.edges);
                 if (handles.private_copy) |*copy| copy.edges = try a.dupe(call_borrow.PrivateCopy.Edge, copy.edges);
+                const loans = &unit.retention.loans;
+                loans.edges = try a.dupe(call_borrow.Loans.Edge, loans.edges);
                 unit.state = .{ .done = try a.dupe(u8, old.?.state.done) };
             } else switch (emission) {
                 .scheduled => {
@@ -798,6 +800,25 @@ const Snapshot = struct {
             index = s.units.getIndex(unit.relocations[0].target) orelse return false;
         }
         return false;
+    }
+
+    fn consumesLoan(s: *const Snapshot, scratch: Allocator, first: *const Unit, source: u8) !bool {
+        var work: std.array_hash_map.Auto(struct { unit: *const Unit, slot: u8 }, void) = .empty;
+        try work.put(scratch, .{ .unit = first, .slot = source }, {});
+        var i: usize = 0;
+        while (i < work.count()) : (i += 1) {
+            const current = work.keys()[i];
+            const loans = current.unit.retention.loans;
+            if (!loans.safe.isSet(current.slot)) return false;
+            for (loans.edges) |edge| {
+                if (edge.from != current.slot) continue;
+                const r = current.unit.relocations[edge.binding];
+                if (r.kind != .call) return false;
+                const callee = s.units.getPtr(r.target) orelse return false;
+                try work.put(scratch, .{ .unit = callee, .slot = edge.to }, {});
+            }
+        }
+        return true;
     }
 
     fn handleMethod(s: *const Snapshot, caller: *const Unit, factory: u32, offset: u32) ?[]const u8 {
@@ -1172,6 +1193,7 @@ const Snapshot = struct {
                     if (private or closed or !graph.retains(target)) if (proof.fallback) |slots| {
                         if (slots.subsetOf(unused)) continue;
                     };
+                    if (dep.loan) |slot| if (r.kind == .call and try s.consumesLoan(scratch, &units[target], slot)) continue;
                     if (r.kind != .call or !proof.unused.subsetOf(unused)) break :blk site;
                     if (!proof.records.subsetOf(units[target].retention.record_inputs)) break :blk site;
                     if (proof.bytes.count() != 0) {

@@ -32,6 +32,74 @@ test "a runtime prefix of an imported array literal follows edits" {
     }, "start", 39);
 }
 
+test "optional record captures can copy a caller slice after a loop" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Name = struct { bytes: []const u8 };
+        \\export fn start() u8 { return pick("ab")[0]; }
+        \\fn pick(bytes: []const u8) []const u8 {
+        \\    var found: ?Name = null;
+        \\    var i: usize = 0;
+        \\    while (i < bytes.len) : (i += 1) {
+        \\        found = .{ .bytes = bytes[i..] };
+    ;
+    const suffix =
+        \\    }
+        \\    if (found) |name| return name.bytes;
+        \\    return bytes;
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ suffix, "start", 'b');
+    try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "var tmp = [_]u8{9}; found = .{ .bytes = &tmp };" ++ suffix, "start"));
+
+    const decode =
+        \\const Name = struct { bytes: []const u8 };
+        \\export fn start() u8 { return pick("ab")[0]; }
+        \\fn pick(bytes: []const u8) []const u8 {
+        \\    var found: ?Name = null;
+        \\    var packet = [_]u8{ 1, 0 };
+        \\    _, found = parse(&packet, bytes) catch return bytes;
+        \\    if (found) |name| return name.bytes;
+        \\    return bytes;
+        \\}
+        \\fn parse(packet: []const u8, dest: []const u8) error{Bad}!struct { usize, Name } {
+        \\    if (packet[0] >= dest.len) return error.Bad;
+    ;
+    const good = decode ++ "return .{ 1, .{ .bytes = dest[packet[0]..] } }; }";
+    try tests.checkSource(&s, good, "start", 'b');
+    try testing.expectError(error.UnsupportedBody, s.begin(decode ++ "return .{ 1, .{ .bytes = packet } }; }", "start"));
+    try tests.checkSource(&s, good, "start", 'b');
+}
+
+test "forwarded slices lend the array but copy its values" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Handle = struct { context: *anyopaque };
+        \\const Sink = struct { value: usize };
+        \\export fn start() usize {
+        \\    var sink = Sink{ .value = 0 };
+        \\    send(&sink, .{ .context = &sink });
+        \\    return sink.value;
+        \\}
+        \\fn send(out: *Sink, h: Handle) void {
+        \\    var tmp = [_]u8{ 7, 42 };
+        \\    forward(out, h, &tmp);
+        \\}
+        \\fn forward(out: *Sink, h: Handle, items: []const u8) void {
+        \\    take(out, h, items);
+        \\    take(out, h, items[1..]);
+        \\}
+        \\fn take(sink: *Sink, h: Handle, items: []const u8) void {
+        \\    _ = h.context;
+    ;
+    const copy = source ++ "sink.value = items[0]; }";
+    try tests.checkSource(&s, copy, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ "sink.value = @intFromPtr(items.ptr); }", "start"));
+    try tests.checkSource(&s, copy, "start", 42);
+}
+
 test "rotating a slice of captured unions snapshots each tag and payload" {
     var s = Session.init(gpa);
     defer s.deinit();

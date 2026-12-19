@@ -833,6 +833,39 @@ pub fn readAddresses(f: ir.Function) Inputs {
     return scanInputs(f, .address, null);
 }
 
+// A read-only slice can be split and forwarded more than once. Keep the
+// binding and destination slot for every occurrence, not the old body.
+pub const Loans = struct {
+    pub const Edge = struct { binding: u32, from: u8, to: u8 };
+    safe: Inputs = .empty,
+    edges: []const Edge = &.{},
+
+    fn source(scan: InputScan, ref: ir.Ref) ?u8 {
+        const value = scan.values[ref];
+        return if (value.kind == .parameter) value.kind.parameter else scan.derivedInput(value);
+    }
+
+    pub fn analyze(a: Allocator, f: ir.Function, bindings: anytype, candidates: Inputs) !Loans {
+        var safe = candidates;
+        safe.setIntersection(scanBody(f, .address, null, true));
+        if (safe.count() == 0) return .{};
+        const scan: InputScan = .{ .values = f.values, .mode = .address };
+        var edges: std.ArrayList(Edge) = .empty;
+        for (f.values, 0..) |v, i| {
+            if (v.kind != .call) continue;
+            const c = v.kind.call;
+            if (c.target != null or c.variadic) continue;
+            for (f.arguments[c.start..][0..c.len], 0..) |arg, slot| {
+                const from = source(scan, arg) orelse continue;
+                if (!safe.isSet(from)) continue;
+                const binding = bindingIndex(bindings, @intCast(i)) orelse return .{};
+                try edges.append(a, .{ .binding = binding, .from = from, .to = @intCast(slot) });
+            }
+        }
+        return .{ .safe = safe, .edges = edges.items };
+    }
+};
+
 pub fn byteUses(f: ir.Function) ByteUses {
     var uses: ByteUses = .empty;
     uses.safe = scanInputs(f, .bytes, &uses);
@@ -1067,6 +1100,10 @@ pub fn dispatchesTable(f: ir.Function, slot: ir.Ref, handle: ir.Ref, output: ir.
 const Scan = enum { unused, bytes, scalar, record, handle, context, address, forward, factory, table };
 
 fn scanInputs(f: anytype, comptime mode: Scan, bytes: ?*ByteUses) Inputs {
+    return scanBody(f, mode, bytes, false);
+}
+
+fn scanBody(f: anytype, comptime mode: Scan, bytes: ?*ByteUses, comptime loans: bool) Inputs {
     const expanded = @TypeOf(f) == Expansion;
     var scan = if (expanded)
         ExpandedScan{ .inputs = f.inputs, .unused = f.required, .first = f.first, .values = if (mode == .address) f.values else &.{} }
@@ -1117,6 +1154,7 @@ fn scanInputs(f: anytype, comptime mode: Scan, bytes: ?*ByteUses) Inputs {
             if (c.target) |target| scan.use(target);
             for (f.arguments[c.start..][0..c.len], 0..) |arg, slot| {
                 if ((mode == .handle or mode == .table) and c.target == null and f.values[arg].kind == .parameter) continue;
+                if (loans and c.target == null and !c.variadic and Loans.source(scan, arg) != null) continue;
                 if (mode == .handle and slot == 0 and Handles.dispatch(f, @intCast(index)) != null) continue;
                 if (mode == .context and slot == 0 and c.target == null and Handles.contextArg(f.values, arg)) continue;
                 scan.use(arg);

@@ -1698,6 +1698,7 @@ pub const Retention = struct {
     record_inputs: call_borrow.Inputs,
     handles: call_borrow.Handles,
     handle_table: ?u32 = null,
+    loans: call_borrow.Loans = .{},
     read_addresses: call_borrow.Inputs,
     byte_uses: call_borrow.ByteUses,
     writes: call_borrow.Writes,
@@ -1772,6 +1773,7 @@ pub const Dependency = struct {
     require_storage: ?Location = null,
     require_slot: ?Location = null,
     require_unused: call_borrow.Inputs,
+    loan: ?u8 = null,
     require_control: bool,
     sources: call_borrow.Sources,
     scratch_input: ?u8 = null,
@@ -1803,6 +1805,8 @@ pub const Binding = struct {
     reached: Target,
     scratch: ?Table = null,
     call_ref: ?ir.Ref = null,
+    tuple_input: ?u8 = null,
+    optional_output: ?ir.Ref = null,
     recovered_view: ?ir.Ref = null,
 };
 
@@ -5606,6 +5610,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     var scalar_types: [ir.max_arguments]*const Program.Record = undefined;
     var byte_records: call_borrow.Inputs = .empty;
     var handles: call_borrow.Inputs = .empty;
+    var slices: call_borrow.Inputs = .empty;
     var context_receiver = false;
     var private_role: ?call_borrow.PrivateCopy.Role = null;
     var tables: call_borrow.Inputs = .empty;
@@ -5698,6 +5703,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
             }
         }
         if (ty.passing.isSlice() and ty.elem.same(.byte)) check_bytes = true;
+        if (ty.passing == .slice) slices.set(slot);
         const local: Local = if (info.signature.error_params.isSet(index))
             .{ .error_identity = try s.parameter(slot, .qword) }
         else if (info.signature.va_lists.isSet(index))
@@ -5820,7 +5826,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         if (result == .record and s.return_ptr == 2 and info.signature.count == 1 and info.signature.passing[0].isSlice())
             s.retention.returns_storage = call_borrow.returnsStorage(input);
         const check_record = check_unused and (result == .optional_single or result == .error_scalar or result == .error_slice or (result == .error_record and result.error_record.payload.hasBorrow(.record_address)));
-        if (check_record or (check_bytes and result == .error_slice) or s.retention.scratch_output != null)
+        if (check_record or (check_bytes and (result == .error_slice or result == .error_record)) or s.retention.scratch_output != null)
             s.retention.read_addresses = call_borrow.readAddresses(input);
         if (result == .record and s.return_ptr == 1) s.retention.handle_table = call_borrow.Handles.tableBinding(input);
         if (result == .record and s.return_ptr != null and handles.count() != 0)
@@ -5846,6 +5852,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
             if (s.message_call != null and handles.count() == 1 and s.return_ptr != null and
                 call_borrow.dispatchesTable(input, slot, @intCast(handles.findFirstSet().?), s.return_ptr.?, s.message_call.?)) s.retention.dispatch_table = slot;
         }
+        if (slices.count() != 0) s.retention.loans = try call_borrow.Loans.analyze(s.symbols, input, s.bindings.items, slices);
         if (byte_records.count() != 0) {
             byte_records.setIntersection(call_borrow.recordInputs(input));
             s.retention.record_inputs = byte_records;
@@ -6871,15 +6878,22 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                         continue;
                     }
                 }
-                if (count < statements.len and p.tree.nodeTag(statements[count]) == .simple_var_decl and
-                    castOperandNode(p.tree, p.tree.simpleVarDecl(statements[count]).ast.init_node.unwrap().?) == node and
-                    p.tree.isTokenPrecededByTags(p.tree.nodeMainToken(node), &.{ .identifier, .colon }))
-                {
-                    if (store != null) return unsupported;
-                    // Let the binding join the break operands in its result type.
-                    if ((nested.len == 1 and p.tree.fullSwitch(nested[0]) != null) or breakGuards(p.tree, nested) != null or breakPair(p.tree, nested)) continue;
-                    if (try s.valueBlock(inst, nested, result, depth) == null) return true;
-                    continue;
+                if (count < statements.len and p.tree.isTokenPrecededByTags(p.tree.nodeMainToken(node), &.{ .identifier, .colon })) {
+                    const stmt = ungroup(p.tree, statements[count]);
+                    const operand = if (p.tree.nodeTag(stmt) == .simple_var_decl)
+                        castOperandNode(p.tree, p.tree.simpleVarDecl(stmt).ast.init_node.unwrap().?)
+                    else if (p.tree.fullSwitch(stmt)) |sw|
+                        ungroup(p.tree, sw.ast.condition)
+                    else
+                        null;
+                    if (operand == node) {
+                        if (store != null) return unsupported;
+                        // Leave simple joins to the consumer. A statementful
+                        // operand binds its result without consuming the switch.
+                        if ((nested.len == 1 and p.tree.fullSwitch(nested[0]) != null) or breakGuards(p.tree, nested) != null or breakPair(p.tree, nested)) continue;
+                        if (try s.valueBlock(inst, nested, result, depth) == null) return true;
+                        continue;
+                    }
                 }
                 // The enclosing expression checks a void initializer, including an assignment RHS.
                 if (nested.len == 0 and (count == statements.len or statements[count] != node)) continue;
@@ -20214,7 +20228,7 @@ fn inferLoad(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.Scalar) any
                 if (local == .optional_record_storage) {
                     const storage = local.optional_record_storage;
                     var value = try s.loadOptionalRecord(storage.ptr, storage.ty);
-                    value.optional_record.borrows_local = storage.borrows_local;
+                    value.optional_record.borrows_local = try s.optionalLocalBorrow(storage);
                     return value;
                 }
                 if (local == .record_pointer_slot) return s.loadRecordSlot(local.record_pointer_slot);
@@ -20310,8 +20324,9 @@ fn inferPayload(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                 if (slot == .optional_tuple) break :blk slot;
                 if (slot == .pointer_word and slot.pointer_word.optional) break :blk slot.pointer_word.load();
                 if (slot == .optional_record_storage) {
-                    const record = slot.optional_record_storage;
+                    var record = slot.optional_record_storage;
                     try s.checkOptionalPayload(record.ptr, record.ty.layout.size);
+                    record.borrows_local = try s.optionalLocalBorrow(record);
                     return .{ .record = record };
                 }
                 if (slot == .optional_present) return slot.optional_present.*;
@@ -29258,10 +29273,30 @@ fn storeOptionalRecordValue(s: *Sema, ptr: ir.Ref, ty: *const Program.Record, rh
     try s.storeOptionalRecord(ptr, value, try s.optionalCompare(.neq, .{ .optional_record = value }));
 }
 
+fn optionalLocalBorrow(s: *Sema, storage: RecordValue) !bool {
+    // A mutable optional owns a descriptor, not necessarily the bytes.
+    // After the loop, check all writes to the pointer, including back edges.
+    if (!storage.borrows_local or !storage.local_projection or s.in_loop) return storage.borrows_local;
+    if (storage.ty.fields.len != 1 or storage.ty.fields[0].ty != .slice or storage.ty.fields[0].fixed) return true;
+    return !try s.externalProjection(.{ .base = storage.ptr, .region = .{ .field = 0 } });
+}
+
 fn assignOptionalLocal(s: *Sema, storage: RecordValue, rhs: Inst.Ref, stores: ?*aggregate.Stores) !void {
     if (!storage.local_projection or storage.borrow != .writable or !storage.borrows_local) return error.UnsupportedBody;
     const value = try s.optionalRecordValue(storage.ty, rhs, stores);
-    try s.storeOptionalRecord(storage.ptr, value, try s.optionalCompare(.neq, .{ .optional_record = value }));
+    const present = try s.optionalCompare(.neq, .{ .optional_record = value });
+    if (s.evaluation.depth == 0 and !value.borrows_local and value.ty.fields.len == 1 and
+        value.ty.fields[0].ty == .slice and !value.ty.fields[0].fixed and (present == .runtime or present.known))
+    {
+        try s.writeSliceField(storage.ptr, 0, .{
+            .elem = value.ty.fields[0].ty.slice.elem,
+            .array = false,
+            .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = value.ptr, .offset = 0 } } }),
+            .len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = value.ptr, .offset = 8 } } }),
+        });
+        return s.storePresence(storage.ptr, value.ty.layout, present);
+    }
+    try s.storeOptionalRecord(storage.ptr, value, present);
 }
 
 fn storeOptionalRecord(s: *Sema, ptr: ir.Ref, value: RecordValue, present: Edge) anyerror!void {
@@ -31971,13 +32006,17 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
     const storage = try array.layout();
     const ptr = try s.stackSpace(storage);
     const fields = try s.arena.alloc(aggregate.InitField, if (elem == .record) elem.record.fields.len else 0);
-    var nonlocal_children = elem == .slice or elem == .optional_address;
+    var nonlocal_children = elem == .slice or elem == .optional_address or elem == .union_storage;
     const operands = array.storage.operands;
     for (operands, 0..) |operand, index| {
         const offset: u32 = @intCast(layout.size * index);
         switch (elem) {
             .incomplete => unreachable,
-            .union_storage => |u| _ = try s.initVariant(ptr, offset, u.tagged orelse return error.UnsupportedBody, operand, stores, depth + 1, null),
+            .union_storage => |u| {
+                const tagged = u.tagged orelse return error.UnsupportedBody;
+                const local = try s.initVariant(ptr, offset, tagged, operand, stores, depth + 1, null);
+                if (local or tagged.captured or tagged.mayBorrowPointer()) nonlocal_children = false;
+            },
             .record_address, .optional_record_address, .const_indirect, .packed_record, .optional_vector, .error_vector => return error.UnsupportedBody,
             .optional_address => |a| {
                 const value = if (a.slot) try s.optionalFieldSlot(a.single(), operand, depth) else try s.optionalSingleValue(a.single(), operand, depth);
@@ -35140,6 +35179,7 @@ fn destructure(s: *Sema, stmt: Ast.Node.Index, body: []const Inst.Index, depth: 
     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(stmt))).?;
     var items = body;
     const guarded = scope == .function and p.tag(body[0]) == .block;
+    var producer: ?usize = null;
     if (ds.comptime_token != null) {
         items = try comptime_call.blockBody(p.tree, p.zir, stmt, body[0], null);
         // Only fold pure operands here. A call needs the comptime interpreter.
@@ -35157,7 +35197,11 @@ fn destructure(s: *Sema, stmt: Ast.Node.Index, body: []const Inst.Index, depth: 
         const yes = cond.yes;
         if (yes.len < 3 or (p.tag(yes[0]) != .optional_payload_unsafe and p.tag(yes[0]) != .err_union_payload_unsafe) or p.tag(yes[1]) != .validate_destructure or
             try p.voidTarget(yes[yes.len - 1]) != block or !exitsFunction(p.tag(cond.no[cond.no.len - 1]))) return error.UnsupportedBody;
+        const first = s.bindings.items.len;
         const split = try s.valueBranch(block, cond, depth);
+        if (split.payload) |payload| if (payload.call.binding) |index| {
+            if (index >= first and s.bindings.items[index].tuple_input != null) producer = index;
+        };
         const edge = split.edge;
         if (edge == .known and !edge.known) return error.UnsupportedBody;
         if (edge == .runtime) try s.valueExit(block, ungroup(p.tree, ds.ast.value_expr), edge, cond.no, false, depth);
@@ -35200,6 +35244,22 @@ fn destructure(s: *Sema, stmt: Ast.Node.Index, body: []const Inst.Index, depth: 
         } else if (!s.variables.contains(field.lhs) and s.pointerLocal(field.lhs) == null and p.tag(field.lhs.toIndex() orelse return error.UnsupportedBody) != .decl_ref) return error.UnsupportedBody;
     }
     if (operand) |ref| try s.projectDestructure(try s.infer(ref, depth + 1, null), fields);
+    // The tuple can borrow the destination buffer even when its source
+    // bytes are local. Require a read proof only if the copy escapes.
+    if (producer) |index| for (fields) |field| {
+        if (field.lhs == .none or field.binding != .none) continue;
+        const dest = s.locals.get(field.lhs) orelse continue;
+        if (dest != .optional_record_storage or !dest.optional_record_storage.local_projection) continue;
+        const ptr = dest.optional_record_storage.ptr;
+        if (s.values.items[ptr].kind != .alloc) continue;
+        const value = s.locals.getPtr(field.rhs) orelse continue;
+        if (value.* != .record or !value.record.borrows_local) continue;
+        const ty = value.record.ty;
+        if (ty != dest.optional_record_storage.ty or ty.fields.len != 1 or ty.fields[0].ty != .slice or ty.fields[0].fixed) continue;
+        s.bindings.items[index].optional_output = ptr;
+        value.record.borrows_local = false;
+        break;
+    };
     for (fields) |field| {
         if (field.lhs == .none) {
             try s.discardValue(field.rhs);
@@ -46392,6 +46452,11 @@ fn finish(s: *Sema, width: ir.Width) !ir.Function {
     }
     for (s.external_fields.items) |field| {
         if (field.projection.base >= f.values.len or !call_borrow.externalField(f, field.projection, s.bindings.items, @as(?Location, field.site))) return error.UnsupportedBody;
+        for (s.bindings.items) |*binding| if (binding.optional_output == field.projection.base) {
+            var slots: call_borrow.Inputs = .empty;
+            slots.set(binding.tuple_input.?);
+            binding.dependency.require_reads = .{ .site = field.site, .slots = slots, .handles = .empty, .factory = null };
+        };
     }
     const lends_records = for (s.bindings.items) |*binding| {
         if (binding.dependency.record_arguments != .other) break true;
@@ -55270,11 +55335,11 @@ const LocalArguments = call_borrow.LocalArguments;
 fn includeSequence(s: *const Sema, args: *CallArguments, arg: Inst.Ref, seq: Sequence) !void {
     try args.rememberSequenceRecord(s.arena, seq.elem, seq.writer != .none, seq.local_storage);
     if ((seq.elem == .slice or seq.elem == .union_storage) and seq.writer != .none) args.local.writable_table = true;
-    const table = seq.local_storage and seq.nonlocal_children;
+    const table = seq.local_storage and seq.nonlocal_children and seq.elem != .union_storage;
     const named = table and s.locals.contains(arg);
     args.local.include(.{
         .local = seq.local_storage,
-        .nonlocal_children = seq.nonlocal_children,
+        .nonlocal_children = table,
         .named = named,
         .initializer = table and !named and s.file.program.tag(arg.toIndex().?) == .array_init_ref,
     });
@@ -55626,8 +55691,10 @@ const CallArguments = struct {
     local: LocalArguments = .empty,
     receiver_address_only: bool = false,
     byte_slices: call_borrow.Inputs = .empty,
+    local_bytes: call_borrow.Inputs = .empty,
     local_record_slices: call_borrow.Inputs = .empty,
     read_only_bytes: call_borrow.Inputs = .empty,
+    union_literals: call_borrow.Inputs = .empty,
     local_tables: call_borrow.Inputs = .empty,
     byte_tables: call_borrow.Inputs = .empty,
     snapshots: call_borrow.Inputs = .empty,
@@ -56116,8 +56183,11 @@ const CallArguments = struct {
                 if (ty.elem == .slice and seq.local_storage and seq.nonlocal_children and !ty.passing.isMutableSlice()) a.local_tables.set(slot);
                 if (ty.elem == .slice and seq.local_storage and ty.elem.slice.writable and ty.elem.slice.element().same(.byte)) a.byte_tables.set(slot);
                 if (seq.elem == .record and seq.local_storage) a.local_record_slices.set(slot);
+                if (seq.elem == .union_storage and seq.local_storage and seq.nonlocal_children and ty.passing == .slice and
+                    !s.locals.contains(arg) and s.file.program.tag(arg.toIndex().?) == .array_init_ref) a.union_literals.set(slot);
                 if (ty.elem.same(.byte)) {
                     a.byte_slices.set(slot);
+                    if (seq.local_storage) a.local_bytes.set(slot);
                     if (!ty.passing.isMutableSlice()) a.read_only_bytes.set(slot);
                 }
                 a.inputs[slot + 1] = seq.len;
@@ -56291,6 +56361,45 @@ const CallArguments = struct {
             }
         }
         return if (slots.count() != 0) slots else null;
+    }
+
+    // Only one incoming slice needs a proof when every other argument
+    // is a nonlocal byte slice or an ordinary scalar.
+    fn tupleInput(a: *const CallArguments, sig: *const Program.Signature) ?u8 {
+        if (sig.result != .error_record or sig.result.error_record.payload.kind != .tuple) return null;
+        if (a.local_bytes.count() != 1 or !a.local_bytes.subsetOf(a.read_only_bytes)) return null;
+        if (a.records.items.len != 0 or a.local_scalar or a.receiver_address_only) return null;
+        for (0..sig.count) |i| {
+            if (!sig.runtime(i) or sig.callbacks.isSet(i) or sig.named_params.isSet(i) or sig.indirectType(i) != null) return null;
+            const param = sig.parameter(i);
+            if (param.passing.isSlice() and param.elem.same(.byte)) continue;
+            if (param.passing != .value or param.elem != .scalar) return null;
+        }
+        return @intCast(a.local_bytes.findFirstSet().?);
+    }
+
+    // A nonlocal receiver and a by-value context can both receive a
+    // descriptor. Instead of requiring the context to be unused, prove
+    // that the only local address never reaches either destination.
+    fn sliceLoan(a: *CallArguments, s: *const Sema, destinations: call_borrow.Inputs, result: ?ir.Ref) ?u8 {
+        if (s.in_loop or !a.local.data or a.local.table or a.local_scalar or a.receiver_address_only) return null;
+        if (destinations.count() != 1 or a.records.items.len != 2) return null;
+        const slots = a.read_only_bytes.intersectWith(a.local_bytes).unionWith(a.union_literals);
+        if (slots.count() != 1) return null;
+        const slot = slots.findFirstSet().?;
+        const dest: u8 = @intCast(destinations.findFirstSet().?);
+        const receiver = a.records.items[0];
+        const handle = a.records.items[1];
+        if (receiver.local or receiver.local_address or handle.local or handle.writable or handle.value_slot != dest) return null;
+        if (s.values.items[a.inputs[slot]].kind != .alloc) return null;
+        for (a.words(), 0..) |word, i| {
+            if (i == slot or i == dest or word == result) continue;
+            switch (s.values.items[word].kind) {
+                .constant, .parameter => {},
+                else => return null,
+            }
+        }
+        return @intCast(slot);
     }
 
     // One borrowed receiver and ordinary byte slices. An incoming pointer
@@ -59124,6 +59233,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     }
     const direct = result_borrow.check != null and spec == null and !sig.variadic and !sig.c_abi;
     var destinations = result_borrow.require_unused;
+    const loan = if (direct) frame.sliceLoan(s, destinations, output.result_ptr) else null;
     var sources: call_borrow.Sources = .empty;
     if (direct) {
         if (s.in_loop or destinations.count() != 0) {
@@ -59138,6 +59248,10 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 destinations = .empty;
             }
         } else sources.bytes = frame.byteSources(s);
+    }
+    if (loan != null and destinations.count() != 0) {
+        sources.fallback = destinations;
+        destinations = .empty;
     }
     const can_check_reads = !sig.variadic and !sig.c_abi and s.query_depth == 0 and s.evaluation.depth == 0;
     const copy_reads = if (can_check_reads and result_borrow.local and sig.result == .error_slice and
@@ -59197,6 +59311,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             .record_arguments = if (direct) frame.recordArguments(s.values.items) else .other,
             .require_view = false,
             .require_unused = destinations,
+            .loan = loan,
             .require_control = false,
             .table_loan = table_loan,
             .require_reads = if (slice_sources != null or prove_reads or reads != null) .{
@@ -59211,6 +59326,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             .kind = .{ .call = sig },
         },
         .scratch = if (frame.scratch_input) |slot| @fromBackingInt(@intCast(frame.inputs[slot])) else null,
+        .tuple_input = if (can_check_reads and spec == null and !prove_reads and reads == null) frame.tupleInput(&sig) else null,
         .decl = decl,
         .reached = reached.items,
     });

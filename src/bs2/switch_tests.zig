@@ -7,6 +7,35 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "try gates a labeled switch operand in a bare error return" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var visits: u8 = 0;
+        \\fn check(n: u8) error{Stopped}!void {
+        \\    if (n == 0) return error.Stopped;
+        \\}
+        \\fn pick(n: u8) error{First, Other, Stopped} {
+        \\    try check(n);
+        \\    switch (key: {
+        \\        visits += 1;
+        \\        if (n == 1) break :key n;
+        \\        break :key n + 1;
+        \\    }) {
+        \\        1 => return error.First,
+        \\        3 => return error.Other,
+        \\        else => return error.Stopped,
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    if (pick(0) != error.Stopped or visits != 0) return 1;
+        \\    if (pick(1) != error.First or visits != 1) return 2;
+        \\    if (pick(2) != error.Other or visits != 2) return 3;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "switch argument loads only the selected width and returns on invalid sizes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
