@@ -997,6 +997,10 @@ fn tupleLayout(p: *const Program, inst: Inst.Index, owner: ?Inst.Index, baseline
     }
     const offsets = try arena.alloc(u32, fields.len);
     const layout = try Layout.structure(.tuple, layouts, offsets);
+    return p.resolvedTuple(arena, inst, baseline, fields, offsets, layout);
+}
+
+pub fn resolvedTuple(p: *const Program, arena: Allocator, inst: Inst.Index, baseline: Ast.Node.Index, fields: []Record.Field, offsets: []const u32, layout: Layout) !*const Record {
     for (fields, offsets) |*field, offset| field.offset = offset;
     const record = try arena.create(Record);
     record.* = .{

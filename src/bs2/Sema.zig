@@ -5256,6 +5256,20 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 else
                     p.data(inst).pl_node.src_node;
                 const node = offset.toAbsolute(s.baseline);
+                const last = body[body.len - 1];
+                if (count == statements.len and p.tag(inst) == .switch_block and p.tag(last) == .ret_load and result.taggedPayload() != null) {
+                    const ret = p.data(last).un_node.src_node.toAbsolute(s.baseline);
+                    if (p.tree.nodeTag(ret) == .@"return" and ungroup(p.tree, p.tree.nodeData(ret).opt_node.unwrap() orelse return unsupported) == node) {
+                        if (store != null or components.values.count() != 0 or discarded != 0) return unsupported;
+                        for (body[index + 1 .. body.len - 1]) |step| switch (p.tag(step)) {
+                            .dbg_stmt, .load, .restore_err_ret_index_fn_entry => {},
+                            else => return unsupported,
+                        };
+                        const key, const sw = try s.decodeSwitch(inst, depth, .statement);
+                        try s.returnSwitch(inst, key, sw, result, node, depth, last);
+                        return true;
+                    }
+                }
                 if (p.tag(inst) == .switch_block and count < statements.len and p.tree.nodeTag(statements[count]) == .assign and
                     p.tree.nodeData(statements[count]).node_and_node[1] == node and discardRhs(p.tree, statements[count]) == null)
                 {
@@ -25947,7 +25961,11 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
     }
     const ty = try s.variantType(tagged, index);
     switch (ty) {
-        .record => |r| return s.initRecordElement(ptr, base, r, item.operand, try s.arena.alloc(aggregate.InitField, r.fields.len), stores, depth + 1),
+        .record => |r| {
+            if (r.kind != .tuple) return s.initRecordElement(ptr, base, r, item.operand, try s.arena.alloc(aggregate.InitField, r.fields.len), stores, depth + 1);
+            const fields_init = try s.tupleFields(p, r, item.operand.toIndex() orelse return error.TypeMismatch, stores);
+            for (r.fields, fields_init) |field, init_field| try s.storeField(ptr, base + field.offset, r, field.ty, init_field.operand, depth + 1);
+        },
         .array => |a| {
             const dst = try s.fieldPtr(ptr, base);
             const rhs = item.operand.toIndex() orelse return error.TypeMismatch;
@@ -28862,12 +28880,18 @@ test "reified result storage resolves projected types at their declarations" {
         const ref = try p.result(p.zir.getDeclaration(member).value_body.?);
         v.* = .{ .name = name, .ty = ref };
         v.layout_only = try PointerLayout.resultPayload(&s, file, .{ .owner = owner, .scope = .file }, v, &reached);
-        try testing.expectEqual(Layout{ .size = size, .alignment = 8 }, v.layout_only orelse v.resolved.?.error_union.layout);
+        const layout = switch (v.resolved.?.*) {
+            .record => |r| r.layout,
+            .error_union => |eu| eu.layout,
+            else => unreachable,
+        };
+        try testing.expectEqual(Layout{ .size = size, .alignment = 8 }, layout);
     }
     const tagged = try p.unionVariants(a, "Result", .main_struct_inst, &variants, Program.byte_tag);
     try testing.expectEqual(Layout{ .size = 40, .alignment = 8 }, tagged.layout);
     try testing.expectEqual(32, tagged.tag_offset.?);
-    try testing.expectError(error.UnsupportedBody, tagged.payload(3));
+    try testing.expect((try tagged.payload(2)).record.fields[0].ty == .optional_error);
+    try testing.expectEqual(null, (try tagged.payload(3)).error_union.integer);
 }
 
 // A pointer can expose a field without supporting construction, copying or
@@ -29154,7 +29178,9 @@ const PointerLayout = struct {
         const i = variant.ty.toIndex() orelse return null;
         if (p.tag(i) == .error_union_type) {
             const result = try errorStorage(s, file, scope, i, 0, reached);
-            const int = Program.intType(result.child) catch return result.storage.layout;
+            // An error needs only the status offset, even for a success
+            // payload we cannot yet construct or read.
+            const int = Program.intType(result.child) catch null;
             // The call ABI reserves status bytes for success and SkipZigTest.
             if (result.set.members.len > 254) return result.storage.layout;
             const ty = try s.symbols.create(Program.Record.FieldType);
@@ -29171,13 +29197,22 @@ const PointerLayout = struct {
         const tuple = try aggregate.Tuple.read(&p.zir, i);
         const layouts = try s.arena.alloc(Layout, tuple.len());
         const offsets = try s.arena.alloc(u32, tuple.len());
-        for (layouts, 0..) |*layout, index| {
+        const fields = try s.symbols.alloc(Program.Record.Field, tuple.len());
+        for (layouts, fields, 0..) |*layout, *field, index| {
             const item = tuple.field(index);
             if (item.default != .none) return error.UnsupportedSignature;
-            layout.* = try storage(s, file, scope, item.ty, null, 0, reached);
+            const name = try s.symbols.print("{d}", .{index});
+            const raw: aggregate.Field = .{ .fixed = false, .name = name, .ty = item.ty, .type_body = &.{}, .align_body = null, .default_body = null };
+            var member: Field = .{ .raw = &raw };
+            layout.* = try storage(s, file, scope, item.ty, &member, 0, reached);
+            field.* = .{ .name = name, .ty = member.value, .offset = undefined, .default_body = null, .fixed = false };
         }
         const layout = try Layout.structure(.tuple, layouts, offsets);
-        return layout;
+        for (fields) |field| if (field.ty != .scalar and field.ty != .optional_error) return layout;
+        const ty = try s.symbols.create(Program.Record.FieldType);
+        ty.* = .{ .record = try p.resolvedTuple(s.symbols, i, .root, fields, offsets, layout) };
+        variant.resolved = ty;
+        return null;
     }
 
     // A union's inferred tag depends on its field count, not the payload layouts.
@@ -32062,7 +32097,7 @@ const ErrorDestination = struct {
     }
 
     fn storeValue(d: ErrorDestination, s: *Sema, value: Operand) !void {
-        const int = d.ty.integer.?;
+        const int = d.ty.integer orelse return error.UnsupportedBody;
         const word = try s.coerce(value, int);
         const pos = if (d.ty.error_offset == 0) Program.ErrorSet.layout.size else 0;
         _ = try s.add(.{ .width = Program.storageWidth(int), .kind = .{ .store = .{ .ptr = d.ptr, .offset = d.base + pos, .value = word } } });
@@ -35680,6 +35715,17 @@ fn returnArm(s: *Sema, body: []const Inst.Index, result: Program.Result, node: A
 
 fn switchExit(s: *Sema, block: Inst.Index, arm: switch_cases.Arm, result: Program.Result, node: Ast.Node.Index, depth: u32, tail: ?Inst.Index) !void {
     const p = &s.file.program;
+    if (tail) |ret| if (p.tag(ret) == .ret_load) {
+        if (switch_cases.directExit(p.zir, arm.body, .@"unreachable") != null) return s.endTrap();
+        // Each prong initializes the same return pointer. Close its stores
+        // with the enclosing load instead of merging partial initializers.
+        const last = arm.body.len - 1;
+        if (try p.breakTarget(arm.body[last]) != block or try p.result(arm.body) != .void_value) return error.UnsupportedBody;
+        const body = try s.arena.dupe(Inst.Index, arm.body);
+        body[last] = ret;
+        if (!try s.statementsBeforeReturn(&.{}, body, result, depth + 1, null)) return error.UnsupportedBody;
+        return;
+    };
     if (arm.terminal_statements) {
         const target = try switch_cases.statement(arm.index, p.tree, node);
         return s.terminalStatements(block, target, arm.body, result, depth);
@@ -46825,7 +46871,7 @@ fn variantPayload(s: *Sema, obj: Local, index: usize) !Local {
     if (payload == .error_union) {
         if (field.frozen != null) return error.UnsupportedBody;
         const eu = payload.error_union;
-        const int = eu.integer.?;
+        const int = eu.integer orelse return error.UnsupportedBody;
         const ty: Program.Result = .{ .error_scalar = .{ .errors = .{ .members = eu.codes.names.keys(), .owners = &.{} }, .payload = .{ .integer = int } } };
         const code = try s.add(.{ .width = .word, .kind = .{ .load = .{ .ptr = field.ptr, .offset = pos + eu.error_offset } } });
         const status = try s.intCast(.typed(ir.Width.word.integer(), code), byte, false);

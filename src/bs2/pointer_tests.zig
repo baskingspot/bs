@@ -4463,6 +4463,31 @@ test "a reified callback result distinguishes inner errors from outer cancellati
     }
 }
 
+test "a callback switch initializes the tagged success slot in each arm" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Op = union(enum) { read: usize, write: usize, invalid };
+        \\const Result = union(enum) { count: usize, status: u8 };
+        \\const Table = struct { call: *const fn (Op) error{Canceled}!Result };
+        \\fn call(op: Op) error{Canceled}!Result {
+        \\    return switch (op) {
+        \\        .read => .{ .count = 0x100000003 },
+        \\        .write => .{ .status = 42 },
+        \\        .invalid => unreachable,
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const table = Table{ .call = call };
+        \\    const a = table.call(.{ .read = 1 }) catch return 1;
+        \\    const b = table.call(.{ .write = 2 }) catch return 2;
+        \\    if (a != .count or a.count != 0x100000003 or b != .status) return 3;
+        \\    return b.status;
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "indirect calls pass nullable contexts and nested records by value" {
     const head =
         \\const File = struct { handle: i32, flags: Flags };
