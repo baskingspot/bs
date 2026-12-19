@@ -10451,7 +10451,7 @@ const NamedParams = struct {
                 if (value != i) return error.UnsupportedSignature;
                 v.* = .{ .name = try s.symbols.dupe(u8, key), .ty = ty };
                 const scope = if (u.payload_scopes.len == 0) null else u.payload_scopes[i];
-                v.layout_only = try PointerLayout.resultPayload(s, u.file, scope, ty, &reached);
+                v.layout_only = try PointerLayout.resultPayload(s, u.file, scope, v, &reached);
             }
             try s.visit(reached.items);
             return u.file.program.unionVariants(s.symbols, owner.symbol[def.file.path.len + 1 ..], u.owner, variants, Program.byte_tag);
@@ -22852,6 +22852,21 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
         .void_value => try s.checkVoidPayload(item.operand, depth),
         .tag => |tag| try s.storeTag(ptr, base, try s.fileEnum(s.files.by_path.get(tag.file).?, tag.inst, tag.name), item.operand, depth + 1),
         .scalar => |scalar| try s.storeScalar(ptr, base, scalar, item.operand, depth + 1),
+        .error_union => |eu| {
+            // clearVariant already wrote success. Use the callback's ranked
+            // status codes so a reader in another file sees the same errors.
+            const value = try s.infer(item.operand, depth + 1, null);
+            if (value == .error_literal or value == .captured_error or value == .error_identity) {
+                const status = try s.failureCode(value, .{ .members = eu.codes.names.keys(), .owners = &.{} }, .implicit);
+                const code = try s.coerce(.typed(byte, status), ir.Width.word.integer());
+                _ = try s.add(.{ .width = .word, .kind = .{ .store = .{ .ptr = ptr, .offset = base + eu.error_offset, .value = code } } });
+            } else {
+                const int = eu.integer.?;
+                const word = try s.coerce(try s.integerOperand(item.operand, value), int);
+                const pos = if (eu.error_offset == 0) Program.ErrorSet.layout.size else 0;
+                _ = try s.add(.{ .width = Program.storageWidth(int), .kind = .{ .store = .{ .ptr = ptr, .offset = base + pos, .value = word } } });
+            }
+        },
         .slice => return s.storeSliceField(ptr, base, ty, item.operand, depth + 1),
         else => unreachable,
     }
@@ -25503,9 +25518,9 @@ test "reified result storage resolves projected types at their declarations" {
         const owner = (try p.result(p.decls.get(name).?.value_body.?)).toIndex().?;
         const member = (try names.findMember(&p.zir, .file, p.zir.typeDecls(owner), "Result")).?;
         const ref = try p.result(p.zir.getDeclaration(member).value_body.?);
-        const layout = try PointerLayout.resultPayload(&s, file, .{ .owner = owner, .scope = .file }, ref, &reached);
-        try testing.expectEqual(Layout{ .size = size, .alignment = 8 }, layout.?);
-        v.* = .{ .name = name, .ty = ref, .layout_only = layout };
+        v.* = .{ .name = name, .ty = ref };
+        v.layout_only = try PointerLayout.resultPayload(&s, file, .{ .owner = owner, .scope = .file }, v, &reached);
+        try testing.expectEqual(Layout{ .size = size, .alignment = 8 }, v.layout_only orelse v.resolved.?.error_union.layout);
     }
     const tagged = try p.unionVariants(a, "Result", .main_struct_inst, &variants, Program.byte_tag);
     try testing.expectEqual(Layout{ .size = 40, .alignment = 8 }, tagged.layout);
@@ -25716,12 +25731,23 @@ const PointerLayout = struct {
         return builder.finish(s.arena);
     }
 
-    fn resultPayload(s: *Sema, file: *const Files.File, scope: ?names.Container, ref: Inst.Ref, reached: *std.ArrayList(Files.Namespace)) !?Layout {
+    fn resultPayload(s: *Sema, file: *const Files.File, scope: ?names.Container, variant: *Program.Record.Tagged.Variant, reached: *std.ArrayList(Files.Namespace)) !?Layout {
         const p = &file.program;
-        const i = ref.toIndex() orelse return null;
+        const i = variant.ty.toIndex() orelse return null;
         if (p.tag(i) == .error_union_type) {
-            const layout = try storage(s, file, scope, ref, null, 0, reached);
-            return layout;
+            const result = try errorStorage(s, file, scope, i, 0, reached);
+            const int = Program.intType(result.child) catch return result.storage.layout;
+            // The call ABI reserves status bytes for success and SkipZigTest.
+            if (result.set.members.len > 254) return result.storage.layout;
+            const ty = try s.symbols.create(Program.Record.FieldType);
+            ty.* = .{ .error_union = .{
+                .codes = try result.set.fieldCodes(s.symbols),
+                .layout = result.storage.layout,
+                .error_offset = result.storage.error_offset,
+                .integer = int,
+            } };
+            variant.resolved = ty;
+            return null;
         }
         if (p.tag(i) != .extended or p.data(i).extended.opcode != .tuple_decl) return null;
         const tuple = try aggregate.Tuple.read(&p.zir, i);
@@ -25756,20 +25782,26 @@ const PointerLayout = struct {
         return integerLayout(s, enum_tags.Assignment.init(null, @intCast(count)).tag);
     }
 
-    // A payload needs the layout but no field access metadata or error codes.
+    fn errorStorage(s: *Sema, file: *const Files.File, scope: ?names.Container, i: Inst.Index, depth: u32, reached: *std.ArrayList(Files.Namespace)) anyerror!struct { set: Program.ErrorSet, child: Inst.Ref, storage: Layout.ErrorUnion } {
+        if (depth >= 64) return error.ExpressionTooDeep;
+        const p = &file.program;
+        const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+        var parts: [names.max_fields][]const u8 = undefined;
+        const lhs = bin.lhs.toIndex() orelse return error.UnsupportedSignature;
+        const set = if (p.tag(lhs) == .error_set_decl)
+            try Program.ErrorSet.literal(p, lhs)
+        else
+            try fieldErrors(s, p, scope, try names.read(&p.zir, bin.lhs, null, &parts), reached);
+        const layout = try storage(s, file, scope, bin.rhs, null, depth + 1, reached);
+        return .{ .set = set, .child = bin.rhs, .storage = try Layout.errorUnion(layout, Program.ErrorSet.layout) };
+    }
+
     fn storage(s: *Sema, file: *const Files.File, scope: ?names.Container, ref: Inst.Ref, field: ?*Field, depth: u32, reached: *std.ArrayList(Files.Namespace)) anyerror!Layout {
         const p = &file.program;
         if (ref.toIndex()) |i| if (p.tag(i) == .error_union_type) {
-            if (depth >= 64) return error.ExpressionTooDeep;
-            const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
-            var parts: [names.max_fields][]const u8 = undefined;
-            const lhs = bin.lhs.toIndex() orelse return error.UnsupportedSignature;
-            const set = if (p.tag(lhs) == .error_set_decl)
-                try Program.ErrorSet.literal(p, lhs)
-            else
-                try fieldErrors(s, p, scope, try names.read(&p.zir, bin.lhs, null, &parts), reached);
-            const layout = try storage(s, file, scope, bin.rhs, null, depth + 1, reached);
-            const result = try Layout.errorUnion(layout, Program.ErrorSet.layout);
+            const resolved = try errorStorage(s, file, scope, i, depth, reached);
+            const set = resolved.set;
+            const result = resolved.storage;
             if (field != null and set.members.len <= 255) field.?.value = .{ .error_union = .{
                 .codes = try set.fieldCodes(s.evaluation.symbols),
                 .layout = result.layout,
@@ -30735,6 +30767,17 @@ fn returnErrorValue(s: *Sema, i: Inst.Index, result: Program.Result, node: Ast.N
         },
         .field_ptr_load => blk: {
             const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+            const base = referenceBase(p, field.lhs);
+            // Resolve the outer try once before deciding whether its field
+            // supplies another error union or just the success payload.
+            if (base.toIndex()) |idx| if (!s.locals.contains(base) and (p.tag(idx) == .@"try" or p.tag(idx) == .try_ptr)) {
+                _ = try s.nestedTry(idx, depth + 1);
+            };
+            if (s.locals.get(base)) |obj| if (obj == .tagged_field) {
+                const name = p.zir.nullTerminatedString(field.field_name_start);
+                const tagged = obj.tagged_field.ty;
+                if (try tagged.payload(try tagged.index(name)) == .error_union) break :blk try s.loadVariant(obj, name);
+            };
             break :blk try s.errorField(field.lhs, p.zir.nullTerminatedString(field.field_name_start), depth) orelse return false;
         },
         .field_ptr_named_load => blk: {
@@ -40785,6 +40828,19 @@ fn variantPayload(s: *Sema, obj: Local, index: usize) !Local {
     const tagged = field.ty;
     const pos = field.offset + tagged.payloadOffset();
     const payload = try tagged.payload(index);
+    if (payload == .error_union) {
+        if (field.frozen != null) return error.UnsupportedBody;
+        const eu = payload.error_union;
+        const int = eu.integer.?;
+        const ty: Program.Result = .{ .error_scalar = .{ .errors = .{ .members = eu.codes.names.keys(), .owners = &.{} }, .payload = .{ .integer = int } } };
+        const code = try s.add(.{ .width = .word, .kind = .{ .load = .{ .ptr = field.ptr, .offset = pos + eu.error_offset } } });
+        const status = try s.intCast(.typed(ir.Width.word.integer(), code), byte, false);
+        if (ty.indirectLayout() != null) return .{ .fallible = .{ .ty = ty, .value = status, .result_ptr = try s.fieldPtr(field.ptr, pos) } };
+        const offset = if (eu.error_offset == 0) Program.ErrorSet.layout.size else 0;
+        const word = try s.add(.{ .width = Program.storageWidth(int), .kind = .{ .load = .{ .ptr = field.ptr, .offset = pos + offset } } });
+        const packed_word = try s.wordOp(.bit_or, try s.packPayload(word), try s.coerce(.typed(byte, status), usize_type));
+        return .{ .fallible = .{ .ty = ty, .value = packed_word } };
+    }
     if (payload == .tag) {
         const tag = payload.tag;
         const e = try s.fileEnum(s.files.by_path.get(tag.file).?, tag.inst, tag.name);

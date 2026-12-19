@@ -3196,6 +3196,62 @@ test "indirect calls return imported tagged unions through the success slot" {
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "a reified callback result distinguishes inner errors from outer cancellation" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ "usize", "u8" }, .{ "0x100000007", "231" }) |int, success| {
+        const api =
+            \\pub const Op = union(enum) {
+            \\    write: Write, other: Other,
+            \\    pub const Write = struct { const Error = error{Short, Broken}; pub const Result = Error!
+        ++ int ++ "; };" ++
+            \\    pub const Other = struct { pub const Result = u32; };
+            \\    pub const Result = result: {
+            \\        const info = @typeInfo(Op).@"union";
+            \\        var types: [info.field_names.len]type = undefined;
+            \\        for (info.field_types, &types) |T, *ty| ty.* = T.Result;
+            \\        break :result @Union(.auto, info.tag_type.?, info.field_names, &types, &@splat(.{}));
+            \\    };
+            \\};
+            \\pub const Cancel = error{Canceled};
+            \\pub const Table = struct { call: *const fn (u8) Cancel!Op.Result };
+            \\pub fn dispatch(table: *const Table, x: u8) Cancel!Op.Result { return table.call(x); }
+        ;
+        const root =
+            \\const api = @import("api.zig");
+            \\const Output = api.Op.Result;
+            \\fn call(x: u8) api.Cancel!Output {
+            \\    if (x == 1) return .{ .write = error.Short };
+            \\    if (x == 2) return .{ .write = error.Broken };
+            \\    if (x == 3) return error.Canceled;
+            \\    return .{ .write =
+        ++ " " ++ success ++ " };" ++
+            \\}
+            \\fn run(x: u8) error{Broken, Canceled, Short}!
+        ++ int ++ " {" ++
+            \\    const table = api.Table{ .call = call };
+            \\    return (try api.dispatch(&table, x)).write;
+            \\}
+            \\fn check(x: u8) usize {
+            \\    return run(x) catch |err| switch (err) { error.Broken => 11, error.Short => 13, error.Canceled => 17 };
+            \\}
+            \\export fn start() u8 {
+            \\    if (check(0) !=
+        ++ " " ++ success ++ ") return 1;" ++
+            \\    if (check(1) != 13) return 2;
+            \\    if (check(2) != 11) return 3;
+            \\    if (check(3) != 17) return 4;
+            \\    return 42;
+            \\}
+        ;
+        const files = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = root },
+            .{ .path = "api.zig", .bytes = api },
+        };
+        try tests.checkFiles(&s, &files, "start", 42);
+    }
+}
+
 test "indirect calls pass nullable contexts and nested records by value" {
     const head =
         \\const File = struct { handle: i32, flags: Flags };

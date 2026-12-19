@@ -758,7 +758,11 @@ pub fn unionVariants(p: *const Program, arena: Allocator, name: []const u8, inst
             variant.ty = .slice_const_u8_type;
             has_slice = true;
             break :blk .{ .size = 16, .alignment = 8 };
-        } else if (variant.resolved) |ty| (Scalar{ .integer = ty.tag.ty }).layout() else (try Scalar.fromElementRef(variant.ty)).layout();
+        } else if (variant.resolved) |ty| switch (ty.*) {
+            .tag => |t| (Scalar{ .integer = t.ty }).layout(),
+            .error_union => |eu| eu.layout,
+            else => unreachable,
+        } else (try Scalar.fromElementRef(variant.ty)).layout();
         payload.size = @max(payload.size, layout.size);
         payload.alignment = @max(payload.alignment, layout.alignment);
     }
@@ -1511,7 +1515,7 @@ pub const Record = struct {
         optional_many,
         many: Element.Address,
         optional_error: *error_flow.Capture,
-        error_union: struct { codes: *error_flow.Capture, layout: Layout, error_offset: u32 },
+        error_union: struct { codes: *error_flow.Capture, layout: Layout, error_offset: u32, integer: ?Int = null },
         tag: EnumTag,
         optional_tag: EnumTag,
         slice: struct { elem: Element, writable: bool, optional: bool = false },
@@ -1573,7 +1577,7 @@ pub const Record = struct {
                 if (b != .error_union) return false;
                 const x = a.error_union;
                 const y = b.error_union;
-                return x.error_offset == y.error_offset and std.meta.eql(x.layout, y.layout) and sameCodes(x.codes, y.codes);
+                return x.integer == y.integer and x.error_offset == y.error_offset and std.meta.eql(x.layout, y.layout) and sameCodes(x.codes, y.codes);
             }
             if (a == .optional_error) return b == .optional_error and sameCodes(a.optional_error, b.optional_error);
             if (a == .record_pointer) {
