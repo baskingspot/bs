@@ -2171,6 +2171,34 @@ test "error switch statements bind the call payload only on success" {
     , "start", 42);
 }
 
+test "inline merged error union tracks the qualified alias and both failure edges" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const api = @import("api.zig");
+        \\fn run(n: u8) (api.Socket.Failure || error{Busy})!void {
+        \\    if (n == 1) return error.Lost;
+        \\    if (n == 2) return error.Busy;
+        \\}
+        \\fn score(n: u8) u32 {
+        \\    run(n) catch |e| switch (e) {
+        \\        error.Lost => return 30,
+        \\        error.Busy => return 5,
+        \\    };
+        \\    return 2;
+        \\}
+        \\export fn start() u32 { return score(1) + 2 * score(2) + score(0); }
+    ;
+    const api = "pub const Socket = struct { pub const Failure = Base; };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = api ++ "const Base = error{Lost};" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = api ++ "const Base = error{Other};";
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
 test "void success and exhaustive failure arms of a merged error set" {
     var s = Session.init(gpa);
     defer s.deinit();
