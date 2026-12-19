@@ -20730,10 +20730,29 @@ const PointerCast = struct {
         const is_union = p.data(inst).extended.opcode == .union_decl;
         if (!is_union and p.data(inst).extended.opcode != .struct_decl) return null;
         if (one.is_volatile or cast.flags.const_cast) return error.UnsupportedExpression;
-        var view: CastRecord = undefined;
         const kind = if (is_union) p.zir.getUnionDecl(inst).kind.layout() else p.zir.getStructDecl(inst).layout;
-        if (kind != .@"packed" and cast.flags.align_cast) return error.UnsupportedExpression;
+        if (kind != .@"packed" and cast.flags.align_cast) {
+            if (is_union or imported != null or one.alignment != null or one.allow_zero or source != .pointer) return error.UnsupportedExpression;
+            const ptr = source.pointer;
+            if (ptr.ty != byte or ptr.is_volatile or ptr.allow_zero) return error.UnsupportedExpression;
+            if (one.writable and !ptr.writable) return error.TypeMismatch;
+            const elem: Program.Element = if (q.capturesTuple(inst)) blk: {
+                // A captured tuple can have a layout without a storable value.
+                // Keep its declaration identity, but compute alignment in this expansion.
+                var shapes: LayoutQuery.Shapes = .empty;
+                const info = try q.autoLayout(inst, null, 0, &shapes);
+                try s.requireAlignment(ptr.ptr, info.layout.alignment);
+                break :blk .{ .incomplete = &p.zir.instructions.items(.data)[@backingInt(inst)] };
+            } else blk: {
+                const ty = try s.bodyRecord(inst) orelse return error.UnsupportedSignature;
+                try s.observeElement(.{ .record = ty });
+                try s.requireAlignment(ptr.ptr, ty.layout.alignment);
+                break :blk .{ .record = ty };
+            };
+            return recordBorrow(elem, ptr.ptr, one.writable, ptr.local_storage);
+        }
         if (kind == .auto and (is_union or (source != .slice_ptr and source != .record))) return null;
+        var view: CastRecord = undefined;
         const layout = switch (kind) {
             .auto, .@"extern" => blk: {
                 if (is_union) {

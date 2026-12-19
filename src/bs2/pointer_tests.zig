@@ -6070,6 +6070,73 @@ test "aligned slice parameters check callers and narrow subslices after edits" {
     try testing.expectError(error.TypeMismatch, s.begin(head ++ "4" ++ tail, "main"));
 }
 
+test "aligned casts use the captured tuple layout of each expansion" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\inline fn check(args: anytype, bytes: []u8, offset: usize) bool {
+        \\    const Args = @TypeOf(args);
+        \\    const Instance = struct { args: Args, n: u32 };
+        \\    const p: *Instance = @ptrCast(@alignCast(&bytes[offset]));
+        \\    return @intFromPtr(p) == @intFromPtr(&bytes[offset]);
+        \\}
+        \\fn run(offset: usize, a: u16, b: u64) u8 {
+        \\    var bytes: [32]u8 align(8) = undefined;
+        \\    if (!check(.{a}, &bytes, 4)) return 1;
+        \\    if (!check(.{b}, &bytes, offset)) return 2;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return run(
+    ;
+    try tests.checkSource(&s, head ++ "8, 1, 2); }", "start", 42);
+    try tests.checkSource(&s, head ++ "4, 1, 2); }", "start", error.ReachedUnreachable);
+}
+
+test "aligned byte addresses borrow records without changing mutability or lifetime" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Item = struct { n: u32 };
+        \\fn write(bytes: []u8, offset: usize) u32 {
+        \\    const item: *Item = @ptrCast(@alignCast(&bytes[offset]));
+        \\    item.n = 42;
+        \\    const view: *const Item = @ptrCast(@alignCast(&bytes[offset]));
+        \\    return view.n;
+        \\}
+        \\export fn start() u32 {
+        \\    var bytes: [8]u8 align(4) = undefined;
+        \\    return write(&bytes,
+    ;
+    try tests.checkSource(&s, head ++ "4); }", "start", 42);
+    try tests.checkSource(&s, head ++ "1); }", "start", error.ReachedUnreachable);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const Item = struct { n: u32 };
+        \\export fn start() u32 {
+        \\    const bytes: [4]u8 align(4) = .{ 1, 2, 3, 4 };
+        \\    const item: *Item = @ptrCast(@alignCast(&bytes[0]));
+        \\    return item.n;
+        \\}
+    , "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\const Item = struct { n: u32 };
+        \\export fn start() u32 {
+        \\    var bytes: [4]u8 align(4) = undefined;
+        \\    const item: *const Item = @ptrCast(@alignCast(&bytes[0]));
+        \\    item.n = 42;
+        \\    return item.n;
+        \\}
+    , "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\const Item = struct { n: u32 };
+        \\fn leak() *u32 {
+        \\    var bytes: [4]u8 align(4) = undefined;
+        \\    const item: *Item = @ptrCast(@alignCast(&bytes[0]));
+        \\    return &item.n;
+        \\}
+        \\export fn start() u32 { return leak().*; }
+    , "start"));
+}
+
 test "call arguments weaken alignment and check explicit increases after edits" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
