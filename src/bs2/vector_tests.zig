@@ -1170,6 +1170,35 @@ test "pointer and string arrays keep logical lane order at runtime and comptime"
     try tests.checkSource(&s, source ++ "\nexport fn start() u8 { return comptime check(); }", "start", 42);
 }
 
+test "extended float vectors peer with tuples in either order and retain their slice stride" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Window(comptime T: type) type { return struct { values: []const T }; }
+        \\fn same(comptime V: type, a: V, b: V) bool {
+        \\    const T = @typeInfo(V).vector.child;
+        \\    const window = Window(T){ .values = &@as([3]T, a) };
+        \\    return equal(T, window.values, &@as([3]T, b));
+        \\}
+        \\fn equal(comptime T: type, a: []const T, b: []const T) bool {
+        \\    for (a, b) |x, y| if (x != y) return false;
+        \\    return true;
+        \\}
+        \\inline fn eq(a: anytype, b: anytype) bool { return same(@TypeOf(a, b), a, b); }
+        \\fn probe(comptime T: type) u8 {
+        \\    var a: @Vector(3, T) = .{ -3, 5, 8 };
+        \\    _ = &a;
+        \\    const v = @abs(a);
+        \\    if (!eq(v, .{ 3, 5, 8 })) return 1;
+        \\    if (eq(.{ 3, 5, 9 }, v)) return 2;
+        \\    return 42;
+        \\}
+        \\fn check() u8 { return if (probe(f80) == 42) probe(f128) else 0; }
+    ;
+    try tests.checkSource(&s, source ++ "\nexport fn start() u8 { return check(); }", "start", 42);
+    try tests.checkSource(&s, source ++ "\nexport fn start() u8 { return comptime check(); }", "start", 42);
+}
+
 test "extended float vectors snapshot mutable arrays at runtime and comptime" {
     inline for (.{ "f80", "f128" }) |ty| {
         var s = Session.init(testing.allocator);

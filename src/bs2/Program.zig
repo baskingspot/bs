@@ -3880,6 +3880,7 @@ pub const TupleField = struct {
 pub const AggregatePeer = union(enum) {
     array: ArrayType,
     vector: FixedArray,
+    exact_vector: Vector,
     record: *const Record,
     tuple: []const TupleField,
     tuple_len: usize,
@@ -3889,6 +3890,15 @@ pub const AggregatePeer = union(enum) {
         // A vector takes precedence and reconciles all non-tuple lanes.
         var merged = operands[0];
         for (operands) |operand| {
+            if (operand == .exact_vector) {
+                const v = operand.exact_vector;
+                for (operands) |peer| switch (peer) {
+                    .exact_vector => |other| if (!std.meta.eql(v, other)) return error.TypeMismatch,
+                    .tuple => |fields| if (!v.lane.child().extendedFloat() or fields.len != v.len or !TupleField.arrayLike(fields)) return error.TypeMismatch,
+                    else => return error.TypeMismatch,
+                };
+                return operand;
+            }
             if (operand == .array or operand == .vector) merged = operand;
             if (operand == .vector) break;
         }
@@ -3898,7 +3908,7 @@ pub const AggregatePeer = union(enum) {
             var lanes: ScalarPeers = .empty;
             for (operands) |peer| {
                 const shape = switch (peer) {
-                    .record => return error.TypeMismatch,
+                    .record, .exact_vector => return error.TypeMismatch,
                     .tuple, .tuple_len => {
                         const count = if (peer == .tuple) peer.tuple.len else peer.tuple_len;
                         if (len != count) return error.TypeMismatch;
@@ -4753,6 +4763,7 @@ pub const Factory = struct {
             return .{ .slice = .{ .elem = .{ .slice = try Element.Slice.fromInfo(ty.pointer) }, .passing = ptr.passing } };
         if (ptr.passing.isSingle()) return .{ .single = .scalar(.{ .integer = try ty.integer() }, ptr.passing) };
         if (!ptr.passing.isSlice()) return error.UnsupportedSignature;
+        if (ty.extendedFloat() and !ptr.passing.terminated()) return .{ .slice = .{ .elem = .{ .extended = ty.ref }, .passing = ptr.passing } };
         return .{ .slice = .{ .elem = .{ .scalar = try ty.scalar() }, .passing = ptr.passing } };
     }
 
@@ -6180,6 +6191,11 @@ pub const Signature = struct {
                     sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
                     return sig.setElement(index, .{ .record = record.? });
                 }
+                if (ty == .type_arg and ty.type_arg.extendedFloat() and param.ty.slice.sentinel == null) {
+                    sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
+                    sig.extended[index] = ty.type_arg.ref;
+                    return;
+                }
                 if (ty == .type_arg and ty.type_arg == .pointer and param.ty.slice.sentinel == null) {
                     sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
                     return sig.nestedSlice(index, try Element.Slice.fromInfo(ty.type_arg.pointer));
@@ -6712,6 +6728,7 @@ pub const Signature = struct {
         assert(sig.runtime(index) or sig.instance[index] == .value_arg);
         assert(!sig.callbacks.isSet(index));
         assert(!sig.named_params.isSet(index));
+        if (sig.passing[index].isSlice() and sig.extended[index] != .none) return .{ .elem = .{ .extended = sig.extended[index] }, .passing = sig.passing[index], .array_len = 0, .tagged_optional = false };
         if (sig.type_slices.isSet(index)) return .{ .elem = .type_value, .passing = .slice, .array_len = 0, .tagged_optional = false };
         if (sig.union_slices.isSet(index)) return .{ .elem = .{ .union_storage = sig.aggregate_info[index].union_storage }, .passing = sig.passing[index], .array_len = 0, .tagged_optional = false };
         if (sig.nested_slices.isSet(index)) return .{

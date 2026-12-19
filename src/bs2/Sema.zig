@@ -7153,23 +7153,29 @@ const LayoutQuery = struct {
     }
 
     fn sequenceType(q: LayoutQuery, i: Inst.Index, depth: u32) !Program.TypeValue {
+        const binding = try q.sequenceBinding(i, depth);
+        return if (binding == .type_value) binding.type_value else error.UnsupportedSignature;
+    }
+
+    fn sequenceBinding(q: LayoutQuery, i: Inst.Index, depth: u32) !Local {
         const p = &q.file.program;
-        if (p.tag(i) == .vector_type) return q.vectorType(i, depth);
+        if (p.tag(i) == .vector_type) return .{ .type_value = try q.vectorType(i, depth) };
         const ty = try p.arrayType(i.toRef());
         const len = std.math.cast(u32, try q.length(ty.len, depth + 1)) orelse return error.Overflow;
         if (ty.sentinel == .none) if (try pointer.decode(&p.zir, ty.elem_type)) |ptr| {
-            if (!ptr.passing.isSlice()) return .{ .address_array = .{ .len = len, .elem = try .decode(ptr) } };
+            if (!ptr.passing.isSlice()) return .{ .type_value = .{ .address_array = .{ .len = len, .elem = try .decode(ptr) } } };
         };
         if (ty.sentinel == .none and q.scalar == null and q.file == q.sema.file) {
             if (try q.sema.nominalLocal(try p.typeOperand(ty.elem_type))) |local| {
                 const t = local.nominal_type;
                 if (t.pointer_mutable == null and t.file.program.data(t.index).extended.opcode == .struct_decl)
-                    return .{ .record_array = .{ .file = t.file.path, .inst = t.index, .len = len } };
+                    return .{ .type_value = .{ .record_array = .{ .file = t.file.path, .inst = t.index, .len = len } } };
             }
         }
         const child = try q.resolveType(ty.elem_type, depth + 1);
+        if (ty.sentinel == .none and child.extendedFloat()) return .{ .pair_array_type = .{ .len = len, .lane = .{ .ref = child.ref } } };
         if (ty.sentinel == .none and child == .single_pointer and !child.single_pointer.optional)
-            return .{ .address_array = .{ .len = len, .elem = try child.single_pointer.address() } };
+            return .{ .type_value = .{ .address_array = .{ .len = len, .elem = try child.single_pointer.address() } } };
         if (ty.sentinel == .none and (child == .vector or child == .vector_array)) {
             if (child == .vector_array and child.vector_array.inner != null) return error.UnsupportedSignature;
             const v = if (child == .vector) child.vector else child.vector_array.vector;
@@ -7177,10 +7183,10 @@ const LayoutQuery = struct {
             const inner = if (child == .vector) null else child.vector_array.len;
             const row = try (try v.layout()).array(inner orelse 1);
             _ = try row.array(len);
-            return .{ .vector_array = .{ .len = len, .inner = inner, .vector = v } };
+            return .{ .type_value = .{ .vector_array = .{ .len = len, .inner = inner, .vector = v } } };
         }
         const elem: Program.Scalar = if (child.is(.void_type)) .void_value else try child.scalar();
-        return .{ .array = .{ .ty = .{ .len = len, .elem = elem }, .sentinel = try q.sentinel(ty, depth + 1) } };
+        return .{ .type_value = .{ .array = .{ .ty = .{ .len = len, .elem = elem }, .sentinel = try q.sentinel(ty, depth + 1) } } };
     }
 
     const ArraySpec = struct { elem: Program.Element, len: u64, sentinel: ?u64 };
@@ -16343,7 +16349,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
             const bits = std.math.cast(u16, s.knownInt(width) orelse return error.RuntimeArgument) orelse return error.OutOfRange;
             return .{ .type_value = try reifyInt(signedness, bits) };
         },
-        .array_type, .array_type_sentinel, .vector_type => return .{ .type_value = try types.sequenceType(i, depth) },
+        .array_type, .array_type_sentinel, .vector_type => return types.sequenceBinding(i, depth),
         .float, .float128 => return .{ .float_literal = try floatMagnitude(p, i) },
         .bitcast, .float_cast, .float_from_int => |tag| blk: {
             const cast = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
@@ -17559,6 +17565,12 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 if (p.data(child).extended.opcode == .struct_decl) return try s.undefinedAggregate(child.toRef()) orelse error.UnsupportedSignature;
             };
             const binding = try s.typeBinding(outer);
+            if (binding == .pair_array_type and binding.pair_array_type.lane.child().extendedFloat()) {
+                const v = binding.pair_array_type;
+                const input = try s.infer(cast.operand, depth + 1, null);
+                const ptr = try s.indirectValue(.{ .vector = v }, input);
+                return .{ .sequence = .{ .ptr = ptr, .elem = .{ .extended = v.lane.ref }, .len = try s.coerce(.{ .literal = v.len }, usize_type), .array = true } };
+            }
             if (binding == .enum_type) return s.enumValue(i, binding.enum_type, try s.infer(cast.operand, depth + 1, null));
             if (binding == .function_type) {
                 if (try s.coerceExtern(cast.operand, binding.function_type, i)) |fp| return .{ .extern_function = fp };
@@ -17848,6 +17860,7 @@ fn distanceAddress(value: Local) ?struct { ptr: ir.Ref, elem: Program.Element } 
 fn binaryValue(s: *Sema, i: Inst.Index, tag: Inst.Tag, lhs: Local, rhs: Local) anyerror!Local {
     if (lhs == .empty_vector and rhs == .empty_vector) {
         const peer = try Program.AggregatePeer.resolve(&.{ (try s.aggregatePeer(lhs)).?, (try s.aggregatePeer(rhs)).? }, s.evaluation.scratch);
+        if (peer != .vector) return error.TypeMismatch;
         const lane = peer.vector.elem;
         switch (tag) {
             .add, .sub, .mul => if (lane != .integer and lane != .float) return error.TypeMismatch,
@@ -18107,6 +18120,12 @@ fn vectorCast(s: *Sema, tag: Inst.Tag, dest: Program.Vector, value: Local) !Loca
 
 fn coerceVector(s: *Sema, value: Local, dest: Program.Vector) !Local {
     if (value == .empty_vector and std.meta.eql(value.empty_vector, dest)) return value;
+    if (value == .tuple and dest.lane.child().extendedFloat()) {
+        if (value.tuple.values.len != dest.len) return error.TypeMismatch;
+        const out = try IndirectVector.init(s, dest);
+        for (value.tuple.values, 0..) |lane, j| try out.write(s, j, lane);
+        return .{ .indirect_vector = out };
+    }
     if (value.arrayValue() and (dest.lane == .single_pointer or dest.lane.child().extendedFloat())) {
         const seq = value.sequence;
         const elem: Program.Element = if (dest.lane == .single_pointer)
@@ -39913,6 +39932,7 @@ fn optionalVector(local: Local) ?Program.Vector {
 }
 
 fn aggregatePeer(s: *Sema, local: Local) !?Program.AggregatePeer {
+    if (local.exactVector()) |v| return .{ .exact_vector = v };
     if (optionalVector(local)) |v| return .{ .vector = .{ .len = v.len, .elem = try v.lane.child().scalar() } };
     if (local == .empty_vector) return .{ .vector = .{ .len = 0, .elem = try local.empty_vector.lane.child().scalar() } };
     if (local == .undef) switch (local.undef) {
@@ -40599,14 +40619,6 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
             return .{ .type_value = .{ .address_array = .{ .len = len, .elem = elem } } };
         }
-        if (args.len > 1 and index == 0) if (local.exactVector()) |ty| {
-            for (args[1..]) |other| {
-                const v = try s.queryOperand(other);
-                if (!std.meta.eql(ty, v.exactVector() orelse return error.TypeMismatch)) return error.TypeMismatch;
-            }
-            try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
-            return .{ .type_value = .{ .vector = ty } };
-        };
         if (args.len > 1 and index == 0) if (try s.aggregatePeer(local)) |lhs| {
             var pair: [2]Program.AggregatePeer = undefined;
             const operands = if (args.len == 2) &pair else try s.arena.alloc(Program.AggregatePeer, args.len);
@@ -40623,6 +40635,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             return switch (result) {
                 .array => |array| .{ .type_value = .{ .array = array } },
                 .vector => |v| .{ .type_value = try vectorTypeValue(v.len, v.elem) },
+                .exact_vector => |v| .{ .type_value = .{ .vector = v } },
                 .record => (try s.localShape(local)).?,
                 .tuple => |fields| .{ .struct_type = .{ .tuple = .{ .count = fields.len, .fields = fields } } },
                 .tuple_len => unreachable,
@@ -43943,6 +43956,7 @@ fn indirectValue(s: *Sema, ty: Program.TypeValue, value: Local) !ir.Ref {
         if (!std.meta.eql(ty.vector, value.indirect_vector.ty)) return error.TypeMismatch;
         return value.indirect_vector.ptr;
     }
+    if (value == .tuple and ty.vector.lane.child().extendedFloat()) return (try s.coerceVector(value, ty.vector)).indirect_vector.ptr;
     if (value != .vector_arg or !std.meta.eql(ty.vector, value.vector_arg.ty)) return error.TypeMismatch;
     const lane = ty.vector.lane.child();
     const stride = indirectStride(lane);
