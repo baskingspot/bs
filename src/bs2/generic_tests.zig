@@ -1304,6 +1304,37 @@ test "factory checks run with each instance's captures across edits" {
     try tests.checkSource(&s, root ++ "u64" ++ end, "start", 10);
 }
 
+test "reflected local array children bind slice parameters across files" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\export fn start() u8 {
+        \\    const A = struct { n: u8 };
+        \\    return @import("lib.zig").pair([1]A{.{ .n = 4 }}, [1]A{.{ .n = 2 }});
+        \\}
+        },
+        .{ .path = "lib.zig", .bytes =
+        \\pub inline fn pair(a: anytype, b: anytype) u8 {
+        \\    const T = @TypeOf(a);
+        \\    return slices(@typeInfo(T).array.child, &a, &b);
+        \\}
+        \\fn slices(comptime T: type, a: []const T, b: []const T) u8 {
+        \\    return a[0].n * 10 + b[0].n;
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes =
+        \\export fn start() u8 {
+        \\    const A = struct { n: u8 };
+        \\    const B = struct { n: u8 };
+        \\    return @import("lib.zig").pair([1]A{.{ .n = 4 }}, [1]B{.{ .n = 2 }});
+        \\}
+    ;
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
 test "static factory aliases validate captures again after edits" {
     const make =
         \\pub fn Make(comptime k: u8) type {

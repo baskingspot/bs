@@ -25709,7 +25709,7 @@ fn factoryPointerDefault(s: *Sema, record: *const Program.Record, field: Program
     try p.checkDecl(decl);
     if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) return error.UnsupportedBody;
     // Two constructors must point at the same constant, even in different functions.
-    const prefix = (try s.recordTypeArgument(record)).symbol;
+    const prefix = (try s.recordTypeArgument(record) orelse return error.UnsupportedSignature).symbol;
     if (field.ty == .many) {
         const many = field.ty.many;
         const literal = try p.constantArray(decl) orelse return error.UnsupportedBody;
@@ -37952,7 +37952,7 @@ fn factoryLayout(s: *Sema, scope: *const Program.Enclosing) !*const Program.Reco
     return scope.factory.?.resolveLayout(s.symbols, &file.program, &params);
 }
 
-fn recordTypeArgument(s: *Sema, record: *const Program.Record) !Program.Argument.RecordType {
+fn recordTypeArgument(s: *Sema, record: *const Program.Record) !?Program.Argument.RecordType {
     // A forwarded local belongs to the original caller's namespace list.
     for (s.caller.instance) |arg| {
         const ty = switch (arg) {
@@ -37969,12 +37969,15 @@ fn recordTypeArgument(s: *Sema, record: *const Program.Record) !Program.Argument
     } else if (record.fileOwned())
         (try file.recordTypeArgument(record.name) orelse return error.UnsupportedSignature).symbol
     else identity: {
-        if (file != s.file) return error.UnsupportedSignature;
+        // Reflection can expose a child layout without its declaring scope.
+        // Keep it in the expanded body instead of inventing a linkage name.
+        if (file != s.file) return null;
         if (s.query_depth != 0) {
             const scope = try s.localMethodScope(record.inst);
             if (scope == .factory) break :identity scope.factory.prefix;
         }
-        break :identity (try s.localScope(try s.localOrdinal(record.inst))).prefix;
+        const ordinal = s.localOrdinal(record.inst) catch return null;
+        break :identity (try s.localScope(ordinal)).prefix;
     };
     return .{ .record = record, .symbol = symbol };
 }
@@ -38073,10 +38076,10 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
         .factory => |e| .{ .record_type = .{ .record = try s.factoryLayout(e), .symbol = e.prefix } },
         .struct_type => |fields| if (returns_names or fields == .tuple or fields == .anonymous or (fields == .declared and fields.declared.schema().layout == .@"packed"))
             .{ .inline_struct = fields }
-        else if (fields == .record)
-            .{ .record_type = try s.recordTypeArgument(fields.record.ty) }
-        else
-            error.TypeMismatch,
+        else if (fields == .record) blk: {
+            const named = try s.recordTypeArgument(fields.record.ty) orelse break :blk .{ .inline_struct = fields };
+            break :blk .{ .record_type = named };
+        } else error.TypeMismatch,
         .enum_type => |e| .{ .inline_enum = e },
         .type_value => |value| .{ .type_arg = value },
         else => error.TypeMismatch,
@@ -41982,7 +41985,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     if (address and r.field_alignment != null) return error.UnsupportedSignature;
                     if (!address) op.inferred = .{ .record = r };
                     break :blk .{ .inferred_record = .{
-                        .ty = try s.recordTypeArgument(r.ty),
+                        .ty = try s.recordTypeArgument(r.ty) orelse return error.UnsupportedSignature,
                         .passing = if (address) .forSingle(r.writable(arg), false) else .value,
                     } };
                 }

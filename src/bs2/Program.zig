@@ -5886,9 +5886,14 @@ pub const Signature = struct {
             }
             if (param.ty.slice.parameter) |i| {
                 const ty = sig.instance[i];
-                if (ty == .record_type and param.ty.slice.sentinel == null) {
+                const record = switch (ty) {
+                    .record_type => |r| r.record,
+                    .inline_struct => |fields| if (fields == .record) fields.record.ty else null,
+                    else => null,
+                };
+                if (record != null and param.ty.slice.sentinel == null) {
                     sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
-                    return sig.setElement(index, .{ .record = ty.record_type.record });
+                    return sig.setElement(index, .{ .record = record.? });
                 }
                 if (ty == .type_arg and ty.type_arg == .pointer and param.ty.slice.sentinel == null) {
                     sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
