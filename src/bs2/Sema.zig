@@ -2919,14 +2919,15 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
     if (local == .void_value or local == .null_value or local == .undefined_value or local == .optional_noreturn or local == .function or local == .options or local == .optional_bytes or local == .optional_literal or local == .float_literal or local == .target_cpu or local == .source_location) return local;
     if (local == .pointer_info or local == .array_info or local == .address_array_info or local == .optional_info or local == .pointer_attrs or local == .pointer_size or local == .pointer_alignment or local == .sentinel_ptr) return local;
     if (local == .type_value or local == .enum_type or local == .union_type or local == .enum_literal or local == .info_type or local == .type_info or local == .numeric_info or local == .vector_info or local == .signedness or (local == .integer and local.integer == .literal)) return local;
-    if (local == .tuple) {
-        const values = try s.arena.dupe(Local, local.tuple.values);
+    if (local == .tuple or local == .anonymous) {
+        const values = try s.arena.dupe(Local, if (local == .tuple) local.tuple.values else local.anonymous.values);
         for (values) |*field| {
             if (field.* == .wide_int or field.* == .spill or field.* == .comptime_address) continue;
             if (literalNumber(field.*) != null or field.* == .float_literal or field.* == .extended_float or field.* == .type_value or field.* == .void_value) continue;
             const ty, const id = outer.localWord(field.*) catch return error.RuntimeArgument;
             field.* = .typed(ty, try s.captureWord(outer.values.items[id]));
         }
+        if (local == .anonymous) return .{ .anonymous = .{ .values = values, .ty = local.anonymous.ty, .inferred = local.anonymous.inferred } };
         return .{ .tuple = .{ .values = values, .fields = local.tuple.fields } };
     }
     if (s.query_depth != 0 and local == .empty_tuple_ptr) {
@@ -12089,7 +12090,16 @@ const NamedParams = struct {
         return .fromSlice(result.type_value.pointer);
     }
 
-    pub fn unionSliceParameter(params: *NamedParams, index: usize, ref: Inst.Ref) !Program.Element {
+    pub fn namedSliceParameter(params: *NamedParams, index: usize, ref: Inst.Ref) !Program.Element {
+        const p = &params.file.program;
+        if (Program.generic.captureSlot(p.zir, ref.toIndex().?)) |slot| if (params.enclosing) |scope| {
+            const captures = namespace.captures(&p.zir, scope.owner);
+            if (slot >= captures.len) return error.UnsupportedCapture;
+            const capture = captures[slot].unwrap();
+            if (capture == .instruction) if (namespace.structIndex(&p.zir, capture.instruction.toRef())) |owner| {
+                if (comptimeField(p, owner.toRef())) return .{ .record = try projectedRecord(params.sema.arena, p, owner) };
+            };
+        };
         const ty = try params.signatureType(ref);
         if (ty != .union_type) return error.UnsupportedSignature;
         return params.unionParameter(index, ty.union_type, false);
@@ -15490,9 +15500,11 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
             };
             const value = try s.localMemberValue(i, field) orelse {
                 const obj = try s.localAt(field.lhs, depth + 1) orelse {
+                    if (try s.siblingTypeRecord(field.lhs, depth)) |obj| return s.constantFieldAddress(obj, p.zir.nullTerminatedString(field.field_name_start));
                     const binding = try s.globalBinding(ref) orelse return error.UnsupportedExpression;
                     return .{ .pointer = try s.globalPointer(binding) };
                 };
+                if (obj == .anonymous and !obj.anonymous.inferred and obj.anonymous.ty.fields == null) return s.constantFieldAddress(obj, p.zir.nullTerminatedString(field.field_name_start));
                 if (obj == .container_pointer) return .{ .pointer = try s.containerField(obj.container_pointer, p.zir.nullTerminatedString(field.field_name_start)) };
                 if (PackedPointer.constant(obj)) |ptr| return .{ .packed_ptr = try ptr.member(p.zir.nullTerminatedString(field.field_name_start)) };
                 if (obj == .packed_ptr) return .{ .packed_ptr = try obj.packed_ptr.member(p.zir.nullTerminatedString(field.field_name_start)) };
@@ -24734,6 +24746,27 @@ fn immutableInteger(s: *Sema, operand: Inst.Ref, ty: Int, depth: u32) !?u64 {
 // literal strings can supply relocations without borrowing a stack slot.
 fn immutableArray(s: *Sema, array: Program.Array, depth: u32) !Local {
     const elem = array.elem;
+    if (elem == .record and elem.record.projected) {
+        const r = elem.record;
+        const p = &s.file.program;
+        if (!std.mem.eql(u8, r.file, p.file_path)) return error.UnsupportedSignature;
+        const scratch = try s.arena.alloc(aggregate.InitField, p.zir.getStructDecl(r.inst).field_names.len);
+        const storage = try array.layout();
+        const bytes = try s.arena.alloc(u8, @max(1, storage.size));
+        @memset(bytes, 0);
+        for (array.storage.operands, 0..) |operand, index| {
+            const fields = try p.recordFields(elem, operand, scratch, null);
+            const obj = try s.typeRecord(p, r.inst, fields, depth + 1);
+            for (r.fields) |field| {
+                const v = obj.anonymous.values[try obj.anonymous.ty.index(field.name)];
+                if (v != .integer) return error.TypeMismatch;
+                const start = index * r.layout.size + field.offset;
+                constant_data.writeBits(bytes[start..][0..field.ty.scalar.layout().size], s.values.items[v.integer.value.ref].kind.constant);
+            }
+        }
+        const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = bytes, .alignment = storage.alignment, .slots = &.{} } }));
+        return .{ .sequence = .{ .elem = elem, .ptr = ptr, .len = try s.coerce(.{ .literal = array.len() }, usize_type), .array = true } };
+    }
     if (s.evaluation.depth == 0 and elem == .address and elem.address.child == byte and (elem.address.passing == .many or elem.address.passing == .many_z)) {
         const table = try constant_data.Table.strings(s.arena, &s.file.program, array) orelse return s.initArray(array, null, depth);
         const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = table }));
@@ -39298,7 +39331,7 @@ fn anonymousFields(s: *Sema, i: Inst.Index, fields: []const aggregate.InitField,
     const labels = try s.evaluation.scratch.alloc([]const u8, fields.len);
     const values = try s.arena.alloc(Local, fields.len);
     for (fields, labels, values) |field, *label, *value| {
-        value.* = try s.bindingValue(field.operand, depth + 1);
+        value.* = if (try s.comptimeAddress(field.operand)) |addr| .{ .comptime_address = addr } else try s.bindingValue(field.operand, depth + 1);
         label.* = field.name;
     }
     const ty: Program.Anonymous = .{ .labels = labels, .fields = try s.inferredTupleFields(values), .site = .{ .file = s.file, .inst = i } };
@@ -41942,6 +41975,12 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 if (value != .record_array_address) return error.TypeMismatch;
                 if (decl.file != s.file or decl.enclosing == null or decl.enclosing.?.owner != value.record_array_address.owner) return error.TypeMismatch;
                 break :blk .{ .record_slice = value.record_array_address };
+            } else if (param.is_comptime and param.ty == .pointer and param.ty.pointer.child == .ref and param.ty.pointer.child.ref == .type_type) blk: {
+                const ptr = param.ty.pointer;
+                if (param.optional or ptr.writable or ptr.alignment != null or ptr.many_sentinel != null) return error.UnsupportedSignature;
+                var cell = (try s.infer(arg, depth + 1, null)).typeCell() orelse return error.TypeMismatch;
+                cell.writable = false;
+                break :blk try named.inlineLocal(index, .{ .comptime_address = .{ .type_cell = cell } });
             } else if (param.is_comptime and param.ty == .callback) blk: {
                 const expected = try sig.specializeCallback(callee, param.ty, &named);
                 if (param.optional and arg == .null_value) break :blk .{ .singleton = .null };
@@ -43404,7 +43443,10 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
                         if (child.folded_record_owner) |owner| break :blk try child.typeRecord(p, owner, literal.fields, 0);
                         literal.ty = ret;
                     };
-                    break :blk try child.structLiteral(literal, ret, null, 0);
+                    const record = try child.structLiteral(literal, ret, null, 0);
+                    if (record != .anonymous) return error.UnsupportedSignature;
+                    for (record.anonymous.values) |v| if (v == .integer and v.integer == .value) return error.UnsupportedSignature;
+                    break :blk record;
                 };
                 try child.finishFold(s, body_start);
                 return .{ .comptime_record = value };
@@ -44421,21 +44463,119 @@ fn fnOperand(p: *const Program, ref: Inst.Ref) !Inst.Ref {
 
 const Reified = Program.StructFields.Reified;
 
-// Type fields have no runtime layout. Keep their bindings for field access.
-fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const aggregate.InitField, depth: u32) !Local {
+fn siblingTypeRecord(s: *Sema, ref: Inst.Ref, depth: u32) !?Local {
+    const p = &s.file.program;
+    if (p.tag(ref.toIndex() orelse return null) != .decl_ref) return null;
+    const enclosing = s.caller.enclosing orelse return null;
+    if (enclosing.source == null or enclosing.factory != null) return null;
+    const scope = enclosing.container();
+    const decls = p.zir.typeDecls(scope.owner);
+    const member = try names.findMember(&p.zir, scope.scope, decls, try p.declName(ref)) orelse return null;
+    const decl = p.zir.getDeclaration(member);
+    if (decl.kind != .@"const") return null;
+    const ty = try p.result(decl.type_body orelse return null);
+    if (p.tag(ty.toIndex() orelse return null) != .decl_val) return null;
+    const type_decl = try names.findMember(&p.zir, scope.scope, decls, try p.declName(ty)) orelse return null;
+    const owner = namespace.container(&p.zir, p.zir.getDeclaration(type_decl)) orelse return null;
+    if (!comptimeField(p, owner.toRef())) return null;
+    const body = decl.value_body orelse return null;
+    // Do not replay calls or blocks from a declaration in the caller's frame.
+    for (body[0 .. body.len - 1]) |i| switch (p.tag(i)) {
+        .validate_struct_init_result_ty, .struct_init_field_type, .struct_init, .int, .negate, .int_type => {},
+        else => return error.UnsupportedExpression,
+    };
+    const rhs = try p.result(body);
+    const literal = try s.readStruct(p, rhs.toIndex() orelse return error.TypeMismatch);
+    return try s.typeRecord(p, owner, literal.fields, depth + 1);
+}
+
+// A runtime index can select only the stored fields. Keep the declaration
+// identity so literal rows are checked against the complete schema first.
+fn projectedRecord(arena: std.mem.Allocator, p: *const Program, owner: Inst.Index) !*const Program.Record {
+    const decl = p.zir.getStructDecl(owner);
+    const count = decl.field_names.len;
+    const schema = try aggregate.fields(&p.zir, owner, try arena.alloc(aggregate.Field, count));
+    const fields = try arena.alloc(Program.Record.Field, count);
+    const layouts = try arena.alloc(Layout, count);
+    var n: usize = 0;
+    for (schema) |field| {
+        if (field.fixed or field.align_body != null or field.default_body != null) return error.UnsupportedSignature;
+        if (comptimeField(p, field.ty)) continue;
+        const scalar: Program.Scalar = .{ .integer = try Program.intType(field.ty) };
+        fields[n] = .{ .name = field.name, .ty = .{ .scalar = scalar }, .offset = undefined, .default_body = null, .fixed = false };
+        layouts[n] = scalar.layout();
+        n += 1;
+    }
+    if (n == 0) return error.UnsupportedSignature;
+    const offsets = try arena.alloc(u32, Layout.storageLen(.auto, @intCast(n)));
+    const layout = try Layout.structure(.auto, layouts[0..n], offsets);
+    for (fields[0..n], offsets[0..n]) |*f, offset| f.offset = offset;
+    const record = try arena.create(Program.Record);
+    record.* = .{
+        .file = p.file_path,
+        .name = "",
+        .inst = owner,
+        .factory = null,
+        .literal = p.tree.getNodeSource(decl.src_node),
+        .fields = fields[0..n],
+        .layout = layout,
+        .baseline = decl.fields_baseline_src_node,
+        .kind = .auto,
+        .projected = true,
+    };
+    return record;
+}
+
+fn constantFieldAddress(s: *Sema, obj: Local, name: []const u8) !Local {
+    const field = obj.anonymous.values[try obj.anonymous.ty.index(name)];
+    if (TypeCell.Value.from(field)) |value| {
+        const cell = try s.arena.create(?TypeCell.Value);
+        cell.* = value;
+        return .{ .comptime_address = .{ .type_cell = .{ .value = cell, .runtime_depth = null, .writable = false } } };
+    }
+    if (field != .integer or field.integer != .value) return error.UnsupportedExpression;
+    const n = field.integer.value;
+    const kind = s.values.items[n.ref].kind;
+    if (kind != .constant) return error.RuntimeArgument;
+    const ptr = try s.integerLiteralAddress(n.ty, kind.constant);
+    return recordBorrow(.{ .scalar = .{ .integer = n.ty } }, ptr, false, false);
+}
+
+fn comptimeField(p: *const Program, ref: Inst.Ref) bool {
+    if (ref == .type_type or ref == .comptime_int_type or ref == .comptime_float_type) return true;
+    const i = ref.toIndex() orelse return false;
+    if (p.tag(i) == .optional_type) return comptimeField(p, p.data(i).un_node.operand);
+    const owner = namespace.structIndex(&p.zir, ref) orelse return false;
+    var it = p.zir.getStructDecl(owner).iterateFields();
+    while (it.next()) |f| if (!f.is_comptime and f.type_body.len != 0 and comptimeField(p, p.result(f.type_body) catch continue)) return true;
+    return false;
+}
+
+fn typeRecord(s: *Sema, p: *const Program, owner: Inst.Index, fields: []const aggregate.InitField, depth: u32) anyerror!Local {
     const decl = p.zir.getStructDecl(owner);
     if (decl.layout != .auto or decl.field_names.len != fields.len) return error.UnsupportedDeclaration;
+    if (!comptimeField(p, owner.toRef())) return error.UnsupportedDeclaration;
     const schema = try aggregate.fields(&p.zir, owner, try s.arena.alloc(aggregate.Field, fields.len));
     const labels = try s.arena.alloc([]const u8, fields.len);
     const values = try s.arena.alloc(Local, fields.len);
     for (schema, labels, values) |field, *label, *value| {
         const optional = field.type_body.len == 2 and p.tag(field.type_body[0]) == .optional_type and
             field.ty == field.type_body[0].toRef() and p.data(field.type_body[0]).un_node.operand == .type_type;
-        if (!optional and (field.type_body.len != 1 or (field.ty != .type_type and field.ty != .comptime_int_type))) return error.UnsupportedDeclaration;
         label.* = field.name;
         const ref = for (fields) |item| {
             if (std.mem.eql(u8, item.name, field.name)) break item.operand;
         } else return error.MissingMember;
+        if (ref == .undef) {
+            value.* = .undefined_value;
+            continue;
+        }
+        if (!optional and field.ty != .type_type and field.ty != .comptime_int_type) {
+            const int = Program.intType(field.ty) catch return error.UnsupportedDeclaration;
+            const word = try s.scalarValue(.{ .integer = int }, ref, depth + 1);
+            if (s.values.items[word].kind != .constant) return error.RuntimeArgument;
+            value.* = .typed(.{ .integer = int }, word);
+            continue;
+        }
         if (field.ty == .comptime_int_type) {
             value.* = try s.tupleOperand(.{ .ref = field.ty }, ref, depth);
             continue;

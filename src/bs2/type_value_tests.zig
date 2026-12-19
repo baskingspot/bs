@@ -303,9 +303,32 @@ test "comptime-only record tuple result coerces fixed fields" {
     , "start", 42);
 }
 
+test "address of runtime field in comptime-only record" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const Mixed = struct { T: type, n: u8 };
+        \\    const m: Mixed = .{ .T = i17, .n = 42 };
+        \\    var p: *const u8 = undefined;
+        \\    p = &m.n;
+        \\    return p.*;
+        \\}
+    , "start", 42);
+}
+
 test "comptime-only record rejects runtime fields" {
     var s = Session.init(gpa);
     defer s.deinit();
+    try testing.expectError(error.RuntimeArgument, s.begin(
+        \\export fn start() u8 {
+        \\    const Mixed = struct { T: type, n: u8 };
+        \\    var n: u8 = 42;
+        \\    _ = &n;
+        \\    const m: Mixed = .{ .T = i17, .n = n };
+        \\    return m.n;
+        \\}
+    , "start"));
     try testing.expectError(error.RuntimeArgument, s.begin(
         \\const Wrapper = struct { T: type, n: comptime_int };
         \\export fn start() u8 {

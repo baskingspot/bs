@@ -1463,6 +1463,7 @@ pub const Record = struct {
     layout: Layout,
     baseline: Ast.Node.Index,
     kind: Layout.Order,
+    projected: bool = false,
     reified: ?*const StructFields.Reified = null,
 
     pub fn fieldPointer(r: *const Record, base: ?std.mem.Alignment, field: Field) ?std.mem.Alignment {
@@ -7797,7 +7798,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
         blk: {
             if (self orelse try p.resultRecord(ref, resolver, context)) |r| break :blk .{ .record = r };
             if (@TypeOf(resolver) == @TypeOf(null) or passing != .slice or decl.linkage != .normal) return error.UnsupportedSignature;
-            break :blk try resolver.unionSliceParameter(index, ref);
+            break :blk try resolver.namedSliceParameter(index, ref);
         } else if (self) |r| blk: {
             if (passing.isSlice() or passing.isMany()) return error.UnsupportedSignature;
             break :blk .{ .record = r };
