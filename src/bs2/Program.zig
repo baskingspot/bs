@@ -302,7 +302,10 @@ pub fn sliceField(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?
         if (view.passing.isC()) return null;
         if (view.passing == .slice and child.passing == .many_z and child.elem == .u8_type) return .slice_string;
         break :blk Element.sliceType(child) catch return null;
-    } else .{ .scalar = .{ .integer = intType(view.elem) catch return null } };
+    } else if (view.elem == .void_type and !view.passing.isMany())
+        .{ .scalar = .void_value }
+    else
+        .{ .scalar = .{ .integer = intType(view.elem) catch return null } };
     if (view.passing.isMany()) return .{ .many = .{ .elem = elem, .passing = view.passing } };
     return .{ .slice = .{ .elem = elem, .writable = view.passing == .mutable_slice } };
 }

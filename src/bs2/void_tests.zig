@@ -66,6 +66,18 @@ test "forwarding nested field pointers tracks the enclosing layout across edits"
     try tests.checkSource(&s, prefix ++ child ++ ", n: u8 }); }", "start", 17);
 }
 
+test "an empty record slice retains its void slice field layout" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() usize {
+        \\    const T = struct { key: []void };
+        \\    const slice: []const T = &[_]T{};
+        \\    return slice.len + @sizeOf(T);
+        \\}
+    , "start", 16);
+}
+
 test "a conditional void local retains its writable address" {
     var s = Session.init(gpa);
     defer s.deinit();
