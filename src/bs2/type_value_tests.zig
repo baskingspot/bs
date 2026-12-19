@@ -744,6 +744,61 @@ test "address of runtime field in comptime-only record" {
     , "start", 42);
 }
 
+test "an inactive comptime-only union field requires a known payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.RuntimeArgument, s.begin(
+        \\const U = union { n: u8, T: type };
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    _ = &n;
+        \\    const u = U{ .n = n };
+        \\    _ = u;
+        \\    return 0;
+        \\}
+    , "start"));
+}
+
+test "unionInit requires a known payload for comptime-only tagged unions" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try testing.expectError(error.RuntimeArgument, s.begin(
+        \\const U = union(enum) { big: comptime_int, n: u8 };
+        \\export fn start() u8 {
+        \\    var n: u8 = 17;
+        \\    _ = &n;
+        \\    const u = @unionInit(U, "n", n);
+        \\    return u.n;
+        \\}
+    , "start"));
+}
+
+test "comptime-only union checks the elements of an array payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "const U = union { pair: [2]u8, T: type }; export fn start() u8 { ";
+    const body = "const u = U{ .pair = .{ 3, x } }; return u.pair[1]; }";
+    try testing.expectError(error.RuntimeArgument, s.begin(head ++ "var x: u8 = 19; _ = &x; " ++ body, "start"));
+    try tests.checkSource(&s, head ++ "const x: u8 = 19; " ++ body, "start", 19);
+}
+
+test "comptime-only union accepts constants and ordinary union accepts runtime payloads" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Meta = union { n: u8, T: type };
+        \\const U = union { n: u8, other: u16 };
+        \\export fn start() u8 {
+        \\    const n: u8 = 23;
+        \\    const a = Meta{ .n = n };
+        \\    var x: u8 = 19;
+        \\    _ = &x;
+        \\    const b = U{ .n = x };
+        \\    return a.n + b.n;
+        \\}
+    , "start", 42);
+}
+
 test "comptime-only record rejects runtime fields" {
     var s = Session.init(gpa);
     defer s.deinit();

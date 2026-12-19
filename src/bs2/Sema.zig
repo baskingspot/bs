@@ -238,6 +238,17 @@ const Sequence = struct {
         return s.evaluation.depth != 0 or try s.staticAddress(seq.ptr) != null;
     }
 
+    // Check the coerced stores, including values folded from layout queries.
+    fn knownArrayStores(seq: Sequence, s: *const Sema) !bool {
+        var count: usize = 0;
+        for (s.values.items[seq.ptr..seq.len]) |v| {
+            if (v.kind != .store or v.kind.store.ptr != seq.ptr) continue;
+            if (s.values.items[v.kind.store.value].kind != .constant) return false;
+            count += 1;
+        }
+        return count == try seq.fixedLen(s) + @as(usize, @intFromBool(seq.sentinel != null));
+    }
+
     fn constStringPointer(seq: Sequence) bool {
         return seq.array_ptr and seq.writer == .none and seq.sentinel == 0 and seq.elem.same(.{ .scalar = .{ .integer = byte } });
     }
@@ -669,7 +680,7 @@ const UnionType = struct {
             .ptr_type => ty.pointer_payload = true,
             else => {},
         };
-        if (payload == .comptime_int_type or payload == .comptime_float_type or payload == .type_type) ty.comptime_payload = true;
+        if (comptimeField(&ty.file.program, payload)) ty.comptime_payload = true;
         ty.tag_only = ty.tag_only and ty.singleValue(payload);
         const entry = ty.fields.getOrPutAssumeCapacity(name);
         if (entry.found_existing) return error.DuplicateName;
@@ -17888,6 +17899,29 @@ fn unionSlice(s: *Sema, owner: *const UnionType, operand: Inst.Ref, stores: ?*ag
 }
 
 fn unionInit(s: *Sema, owner: *const UnionType, items: []const aggregate.InitField, stores: ?*aggregate.Stores, depth: u32) anyerror!Local {
+    const value = try s.unionLiteralValue(owner, items, stores, depth);
+    // Even an inactive field can require the whole union to be comptime-known.
+    if (owner.comptime_payload and s.evaluation.depth == 0 and s.query_depth == 0) {
+        var payload = value.union_value.payload;
+        while (payload.* == .union_value) payload = payload.union_value.payload;
+        const known = switch (payload.*) {
+            .void_value, .undef, .type_value, .function, .optional_noreturn, .union_slice => true,
+            .integer => |n| s.knownInt(n) != null,
+            .wide => |n| s.knownWide(n) != null,
+            .boolean, .float => |ref| s.values.items[ref].kind == .constant,
+            inline .enum_value, .packed_value, .optional => |v| s.values.items[v.ref].kind == .constant,
+            inline .field_address, .incomplete_pointer, .function_pointer, .optional_single => |v| try s.staticAddress(v.ptr) != null,
+            .record => |r| r.writer == null and (r.frozen != null or r.backing != null),
+            .sequence => |seq| if (!seq.array) try seq.knownExtent(s) else seq.writer == .none and
+                (try s.staticAddress(seq.ptr) != null or (seq.ptr < seq.len and s.values.items[seq.ptr].kind == .alloc and try seq.knownArrayStores(s))),
+            else => false,
+        };
+        if (!known) return error.RuntimeArgument;
+    }
+    return value;
+}
+
+fn unionLiteralValue(s: *Sema, owner: *const UnionType, items: []const aggregate.InitField, stores: ?*aggregate.Stores, depth: u32) anyerror!Local {
     if (depth >= 64) return error.ExpressionTooDeep;
     if (items.len != 1) return error.TypeMismatch;
     const fields = &owner.fields;
@@ -54892,18 +54926,10 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *Call
                     continue;
                 }
                 if (!is_comptime or seq.writer != .none or seq.initializer == null) return error.UnsupportedSignature;
-                // Only immutable scalar literals have an initializer here. Check
-                // their actual stores, including values folded from layout queries.
                 if (seq.ptr >= seq.len or s.values.items[seq.ptr].kind != .alloc) return error.RuntimeArgument;
                 if (seq.len - seq.ptr > remaining.*) return error.BudgetExceeded;
                 remaining.* -= seq.len - seq.ptr;
-                var count: usize = 0;
-                for (s.values.items[seq.ptr..seq.len]) |v| {
-                    if (v.kind != .store or v.kind.store.ptr != seq.ptr) continue;
-                    if (s.values.items[v.kind.store.value].kind != .constant) return error.RuntimeArgument;
-                    count += 1;
-                }
-                if (count != try seq.fixedLen(s) + @as(usize, @intFromBool(seq.sentinel != null))) return error.RuntimeArgument;
+                if (!try seq.knownArrayStores(s)) return error.RuntimeArgument;
                 needs_expansion = true;
                 continue;
             }
