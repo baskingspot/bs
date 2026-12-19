@@ -8786,7 +8786,10 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
             // Replay already rebound the layout. Resolve the tag again without
             // appending another declaration read on every successful replay.
             const owner_file = s.files.by_path.get(tag.file).?;
-            const ty = try s.fileEnum(owner_file, tag.inst, tag.name);
+            const ty = if (owner_file.program.data(tag.inst).extended.opcode == .union_decl)
+                (try s.namedUnion(owner_file, tag.inst)).tag.?
+            else
+                try s.fileEnum(owner_file, tag.inst, tag.name);
             const n = try s.tagInitializer(file, ty, initializer, &walk, null);
             break :blk .{ .integer = .{ .number = n, .ty = tag.ty } };
         },
@@ -11531,11 +11534,18 @@ const NamedParams = struct {
             return v.sema.unionPayloadType(v.file, owner, ref);
         }
 
-        pub fn variantEnum(v: Variants, arena: Allocator, ref: Inst.Ref) anyerror!Program.Record.FieldType {
+        pub fn variantType(v: Variants, arena: Allocator, ref: Inst.Ref) anyerror!Program.Record.FieldType {
             var fields: [names.max_fields][]const u8 = undefined;
             const path = try names.read(&v.file.program.zir, ref, null, &fields);
             var reached: std.ArrayList(Files.Namespace) = .empty;
             const def = try v.sema.typeDefinition(v.file, path, &reached);
+            if (namespace.structIndex(&def.file.program.zir, def.ref) != null) {
+                var params: NamedParams = .{ .sema = v.sema, .file = v.file, .enclosing = null, .call = &reached };
+                const record = try params.fileRecord(ref, .value) orelse return error.UnsupportedSignature;
+                if (record.hasBorrow(.any)) return error.UnsupportedSignature;
+                try v.sema.visit(reached.items);
+                return .{ .record = record };
+            }
             const name = def.enum_name orelse return error.UnsupportedSignature;
             const inst = def.extended().?;
             const e = try v.sema.fileEnum(def.file, inst, name);
@@ -24460,12 +24470,11 @@ fn typeSlice(s: *Sema, operand: Inst.Ref, depth: u32) !Local {
 fn initRecordElement(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record, operand: Inst.Ref, fields: []aggregate.InitField, stores: ?*aggregate.Stores, depth: u32) !bool {
     const p = &s.file.program;
     const i = operand.toIndex() orelse return error.UnsupportedExpression;
-    if (error_flow.isCall(p.tag(i)) or p.tag(i) == .block) {
+    if (error_flow.isCall(p.tag(i)) or s.locals.contains(operand) or p.tag(i) == .block or p.tag(i) == .@"try" or p.tag(i) == .try_ptr) {
         const value = try s.recordOperand(operand, record, depth + 1);
         try s.copyRecordFields(try s.fieldPtr(ptr, offset), value);
         return value.borrows_local;
     }
-    if (s.locals.contains(operand)) return error.UnsupportedExpression;
     const initial = if (p.tag(i) == .validate_ptr_struct_init)
         try (stores orelse return error.UnsupportedBody).record(&p.zir, i, fields)
     else
@@ -24583,6 +24592,10 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
 fn fieldEnum(s: *Sema, record: *const Program.Record, ty: Program.Record.FieldType) !*const Enum {
     if (ty.tag.captured) |e| return e;
     const file = s.files.by_path.get(ty.tag.file).?;
+    if (file.program.data(ty.tag.inst).extended.opcode == .union_decl) {
+        if (file != s.file) try s.visit(&.{}) else try s.reads.append(s.arena, .declSource(&file.program, file.program.decls.getIndex(ty.tag.name).?));
+        return (try s.namedUnion(file, ty.tag.inst)).tag.?;
+    }
     if (ty.tag.name.len == 0) {
         _ = try s.observeRecord(record);
         return s.fileEnum(file, ty.tag.inst, null);
@@ -28321,7 +28334,7 @@ const PointerLayout = struct {
     }
 
     // A union's inferred tag depends on its field count, not the payload layouts.
-    fn reflectedTag(s: *Sema, bound: Files.ScalarDecl, field: ?*Field) !?Layout {
+    fn reflectedTag(s: *Sema, bound: Files.ScalarDecl, optional: bool, field: ?*Field) !?Layout {
         const owner = bound.owner orelse return null;
         const p = &bound.file.program;
         if (p.data(owner).extended.opcode != .union_decl) return null;
@@ -28339,9 +28352,17 @@ const PointerLayout = struct {
         try p.checkDecl(decl);
         const count = p.zir.getUnionDecl(owner).field_names.len;
         const tag = enum_tags.Assignment.init(null, @intCast(count)).tag;
+        const layout = integerLayout(s, tag);
+        if (optional and (tag.bits() == 0 or tag.bits() > 32)) {
+            const storage_layout = try optionalStorage(layout, field);
+            return storage_layout;
+        }
         // Keep the union identity for projection without resolving its payloads here.
-        if (field) |f| f.value = .{ .tag = .{ .file = bound.file.path, .name = name, .ty = tag, .inst = owner } };
-        return integerLayout(s, tag);
+        if (field) |f| {
+            const backing: @FieldType(Program.Record.FieldType, "tag") = .{ .file = bound.file.path, .name = name, .ty = tag, .inst = owner };
+            f.value = if (optional) .{ .optional_tag = backing } else .{ .tag = backing };
+        }
+        return if (optional) try payloadLayout(layout, true) else layout;
     }
 
     fn errorStorage(s: *Sema, file: *const Files.File, scope: ?names.Container, i: Inst.Index, depth: u32, reached: *std.ArrayList(Files.Namespace)) anyerror!struct { set: Program.ErrorSet, child: Inst.Ref, storage: Layout.ErrorUnion } {
@@ -28448,8 +28469,7 @@ const PointerLayout = struct {
             const alias = p.zir.getDeclaration(idx);
             const bound: Files.ScalarDecl = .{ .file = file, .decl = alias, .index = null, .owner = scope.?.owner };
             if (path.fields.len == 0) {
-                if (try reflectedTag(s, bound, if (child == ref) field else null)) |tag|
-                    return if (child == ref) tag else optionalStorage(tag, field);
+                if (try reflectedTag(s, bound, child != ref, field)) |layout| return layout;
             }
             if (child != ref) break :blk null;
             if (path.fields.len == 0 and try conditionalAlias(p, alias)) {
@@ -28493,7 +28513,7 @@ const PointerLayout = struct {
         if (child != ref) {
             if (path.fields.len != 0 and sibling == null) {
                 const bound = try s.files.bind(.scalar, s.arena, file, path, reached, &origin);
-                if (try reflectedTag(s, bound, null)) |tag| return optionalStorage(tag, field);
+                if (try reflectedTag(s, bound, true, field)) |layout| return layout;
             }
             // Only proven error sets use the reserved zero error code for null.
             const set = fieldErrors(s, p, scope, path, reached) catch |err| {
@@ -28545,7 +28565,7 @@ const PointerLayout = struct {
         const def = s.typeDefinition(file, path, reached) catch |err| {
             if (err != error.UnsupportedSignature or path.fields.len == 0) return err;
             const bound = try s.files.bind(.scalar, s.arena, file, path, reached, &origin);
-            return try reflectedTag(s, bound, field) orelse return err;
+            return try reflectedTag(s, bound, false, field) orelse return err;
         };
         if (def.ref.toIndex()) |idx| if (def.file.program.tag(idx) == .array_type) {
             var walk: ScalarWalk = .{};
@@ -35960,6 +35980,13 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             return s.compare(op, a.optional_enum.ref, b.optional_enum.ref, usize_type);
         }
     }
+    if (left == .optional_enum or right == .optional_enum) {
+        if (op != .eq and op != .neq) return error.TypeMismatch;
+        const ty = (if (left == .optional_enum) left else right).optional_enum.ty;
+        const a = try s.optionalEnum(cmp, ty, left);
+        const b = try s.optionalEnum(cmp, ty, right);
+        return s.compare(op, a.optional_enum.ref, b.optional_enum.ref, usize_type);
+    }
     if (enumOfValue(left) orelse enumOfValue(right)) |ty| {
         if (op != .eq and op != .neq) {
             try s.enumDiagnostic(cmp, "ordering comparison not allowed for enum values", .{});
@@ -37893,7 +37920,7 @@ fn recordOperand(s: *Sema, arg: Inst.Ref, ty: *const Program.Record, depth: u32)
         .elem_ptr_load => try s.lowerSubscript(inst, depth),
         .decl_val => try s.rootLocal(inst),
         .field_ptr_load => try s.fieldLocal(inst, depth),
-        .optional_payload_unsafe, .@"try", .deref, .block => try s.infer(arg, depth, null),
+        .optional_payload_unsafe, .@"try", .try_ptr, .deref, .block => try s.infer(arg, depth, null),
         .call, .field_call, .builtin_call => try s.contextualCall(inst, depth, .{ .record = ty }),
         .struct_init, .struct_init_empty => try s.aggregateInit(inst, depth, null),
         else => return error.TypeMismatch,

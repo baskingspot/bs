@@ -4159,6 +4159,68 @@ test "callback snapshots follow imported union payload layouts across edits" {
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "fallible tagged unions carry named records through try" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const types =
+        \\const Small = struct { port: u16 };
+        \\const Large = struct { bytes: [4]u8, port: u16 };
+        \\const Address = union(enum) { small: Small, large: Large };
+        \\fn parse(port: u16) error{Bad}!Large {
+        \\    if (port == 0) return error.Bad;
+        \\    return .{ .bytes = .{ 1, 2, 3, 4 }, .port = port };
+        \\}
+        \\fn make(port: u16) error{Bad}!Address {
+        \\    if (port == 1) return .{ .small = .{ .port = port } };
+        \\    return .{ .large = try parse(port) };
+        \\}
+    ;
+    try tests.checkSource(&s, types ++
+        \\export fn start() u8 {
+        \\    const large = make(40) catch return 1;
+        \\    if (large != .large or large.large.port + large.large.bytes[1] != 42) return 2;
+        \\    const small = make(1) catch return 3;
+        \\    if (small != .small or small.small.port != 1) return 4;
+        \\    _ = make(0) catch return 42;
+        \\    return 5;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(types ++
+        \\const Other = struct { port: u16 };
+        \\fn wrong(v: Other) error{Bad}!Address { return .{ .small = v }; }
+        \\export fn start() u8 { _ = wrong(.{ .port = 1 }) catch return 1; return 0; }
+    , "start"));
+}
+
+test "optional reflected union tags compare with literals in either order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const types =
+        \\const Address = union(enum) {
+        \\    small: u16, large: u32,
+        \\    pub const Family = @typeInfo(Address).@"union".tag_type.?;
+        \\};
+        \\const Options = struct { family: ?Address.Family = null };
+    ;
+    try tests.checkSource(&s, types ++
+        \\fn read(o: Options) u8 {
+        \\    if (o.family == .small) return 1;
+        \\    if (.large == o.family) return 2;
+        \\    if (o.family != null) return 3;
+        \\    return 0;
+        \\}
+        \\export fn start() u8 {
+        \\    if (read(.{ .family = .small }) != 1 or read(.{ .family = .large }) != 2) return 1;
+        \\    return read(.{});
+        \\}
+    , "start", 0);
+    try testing.expectError(error.TypeMismatch, s.begin(types ++
+        \\const Other = enum { small, large };
+        \\fn wrong(o: Options, tag: Other) bool { return o.family == tag; }
+        \\export fn start() u8 { return @intFromBool(wrong(.{}, .small)); }
+    , "start"));
+}
+
 test "indirect calls return imported tagged unions through the success slot" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

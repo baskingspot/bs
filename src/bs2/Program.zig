@@ -776,7 +776,7 @@ pub fn declaredVariants(p: *const Program, arena: Allocator, name: []const u8, i
                 continue;
             }
             const resolved = try arena.create(Record.FieldType);
-            resolved.* = try resolver.variantEnum(arena, field.payload);
+            resolved.* = try resolver.variantType(arena, field.payload);
             variant.resolved = resolved;
         }
     }
@@ -798,6 +798,7 @@ pub fn unionVariants(p: *const Program, arena: Allocator, name: []const u8, inst
             break :blk .{ .size = 16, .alignment = 8 };
         } else if (variant.resolved) |ty| switch (ty.*) {
             .tag => |t| (Scalar{ .integer = t.ty }).layout(),
+            .record => |r| r.layout,
             .error_union => |eu| eu.layout,
             else => unreachable,
         } else (try Scalar.fromElementRef(variant.ty)).layout();
