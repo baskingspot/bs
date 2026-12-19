@@ -7644,7 +7644,7 @@ fn zonFields(s: *Sema, z: *const Zoir, node: Zoir.Node) ![]const aggregate.InitF
     };
     const fields = try s.arena.alloc(aggregate.InitField, count);
     for (fields, 0..) |*item, n|
-        item.* = .{ .name = node.struct_literal.names[n].get(z), .operand = .none };
+        item.* = .{ .name = node.struct_literal.names[n].get(z), .operand = .none, .field_type = .none };
     return fields;
 }
 
@@ -20554,7 +20554,7 @@ fn aggregateInit(s: *Sema, i: Inst.Index, depth: u32, declared: ?Inst.Ref) anyer
                 operand = cast.operand;
             };
         };
-        return s.unionInit(fields, &.{.{ .name = p.data(name).str.get(p.zir), .operand = operand }}, null, depth);
+        return s.unionInit(fields, &.{.{ .name = p.data(name).str.get(p.zir), .operand = operand, .field_type = .none }}, null, depth);
     }
     if (p.tag(i) == .struct_init_empty) return s.emptyAggregate(p.data(i).un_node.operand, declared, depth);
     if (p.tag(i) == .struct_init) return s.structLiteral(try s.readStruct(p, i), declared, null, depth);
@@ -22493,7 +22493,7 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
     const items = if (p.tag(i) == .decl_literal or p.tag(i) == .enum_literal) blk: {
         const name = try literalName(p, operand);
         if (tagged.variants[try tagged.index(name)].ty != .void_type) return error.TypeMismatch;
-        fields[0] = .{ .name = name, .operand = .void_value };
+        fields[0] = .{ .name = name, .operand = .void_value, .field_type = .none };
         break :blk &fields;
     } else if (p.tag(i) == .validate_ptr_struct_init)
         try (stores orelse return error.UnsupportedBody).record(&p.zir, i, &fields)
@@ -22534,11 +22534,11 @@ fn tupleFields(s: *Sema, p: *const Program, record: *const Program.Record, i: In
         const ptrs = aggregate.Stores.components(&p.zir, i);
         if (ptrs.len != fields.len) return error.ArrayLengthMismatch;
         const values = stores orelse return error.UnsupportedBody;
-        for (fields, record.fields, ptrs) |*field, member, addr| field.* = .{ .name = member.name, .operand = try values.take(addr.toRef()) };
+        for (fields, record.fields, ptrs) |*field, member, addr| field.* = .{ .name = member.name, .operand = try values.take(addr.toRef()), .field_type = .none };
     } else {
         const literal = try aggregate.arrayInit(&p.zir, i);
         if (literal.operands.len != fields.len) return error.ArrayLengthMismatch;
-        for (fields, record.fields, literal.operands) |*field, member, operand| field.* = .{ .name = member.name, .operand = operand };
+        for (fields, record.fields, literal.operands) |*field, member, operand| field.* = .{ .name = member.name, .operand = operand, .field_type = .none };
     }
     return fields;
 }
@@ -22599,7 +22599,14 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 try s.copyRecordFields(try s.fieldPtr(ptr, offset + field.offset), value);
             },
             .optional_record => |child| try s.storeOptionalRecordValue(try s.fieldPtr(ptr, offset + field.offset), child, init_field.operand, stores),
-            .scalar, .wide, .optional, .optional_many, .many, .optional_error, .optional_storage, .optional_tag, .tag, .slice_string, .callback => try s.storeField(ptr, offset + field.offset, record, field.ty, init_field.operand, depth),
+            .tag => {
+                const ty = try s.fieldEnum(record, field.ty);
+                // AstGen points each conditional arm at the same field type.
+                if (init_field.field_type != .none) try s.locals.putNoClobber(s.arena, init_field.field_type, .{ .enum_type = ty });
+                defer if (init_field.field_type != .none) assert(s.locals.swapRemove(init_field.field_type));
+                try s.storeTag(ptr, offset + field.offset, ty, init_field.operand, depth);
+            },
+            .scalar, .wide, .optional, .optional_many, .many, .optional_error, .optional_storage, .optional_tag, .slice_string, .callback => try s.storeField(ptr, offset + field.offset, record, field.ty, init_field.operand, depth),
             .vector => |v| {
                 const p = &s.file.program;
                 if (init_field.operand.toIndex()) |rhs| if (p.tag(rhs) == .validate_ptr_array_init) {

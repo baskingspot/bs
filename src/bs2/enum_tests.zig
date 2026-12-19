@@ -26,6 +26,32 @@ test "computed enum tags reach namespace checks again after edits" {
     try tests.checkSource(&s, valid, "start", 42);
 }
 
+test "local enum field supplies the result type through a conditional call argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\export fn start() u8 {
+        \\    const E = enum { a, b };
+        \\    const S = struct { e: E };
+        \\    const N = struct {
+        \\        fn read(s: S) u8 { return if (s.e == .b) 40 else 2; }
+        \\    };
+        \\    var runtime = true;
+        \\    _ = &runtime;
+    ;
+    try tests.checkSource(&s, source ++
+        \\    if (N.read(.{ .e = if (!runtime) .a else .b }) != 40) return 1;
+        \\    if (N.read(.{ .e = if (runtime) .a else .b }) != 2) return 2;
+        \\    return N.read(.{ .e = if (runtime) .b else unreachable }) + 2;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++
+        \\    const Other = enum { a, b };
+        \\    return N.read(.{ .e = if (runtime) .a else Other.b });
+        \\}
+    , "start"));
+}
+
 test "enum namespace constants preserve the signed bits of unnamed tags" {
     var s = Session.init(gpa);
     defer s.deinit();

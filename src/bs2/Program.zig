@@ -610,6 +610,8 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
         .closure_get => {
             const capture = p.zir.getStructDecl(container).captures[p.data(inst).extended.small].unwrap();
             if (capture == .instruction and f.default_body == null) {
+                if (p.tag(capture.instruction) == .extended and p.data(capture.instruction).extended.opcode == .enum_decl)
+                    return p.enumField("", capture.instruction);
                 if (p.tag(capture.instruction) == .extended and p.data(capture.instruction).extended.opcode == .union_decl and p.zir.getUnionDecl(capture.instruction).kind == .@"extern")
                     return .{ .tagged = try p.unionField("", capture.instruction) };
                 if (try p.vectorField(capture.instruction.toRef())) |ty| return ty;
@@ -1020,6 +1022,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         if (item == .nested and (parent != null or (container.name_strategy == .anon and container.layout == .auto and container.field_default_body_lens != null))) continue;
         if (name.len != 0 and item == .instruction and p.tag(item.instruction) == .array_type) continue;
         if (item == .instruction and p.tag(item.instruction) == .vector_type) continue;
+        if (item == .instruction and p.tag(item.instruction) == .extended and p.data(item.instruction).extended.opcode == .enum_decl) continue;
         if (item != .instruction or namespace.ownerIndex(&p.zir, item.instruction.toRef()) == null) break false;
     } else true;
     const raw = aggregate.structFields(&p.zir, value, try arena.alloc(aggregate.Field, count), context != null or local_decl or local_types) catch return null;
