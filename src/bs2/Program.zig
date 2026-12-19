@@ -1020,6 +1020,7 @@ pub fn resolvedTuple(p: *const Program, arena: Allocator, inst: Inst.Index, base
         .layout = layout,
         .baseline = baseline,
         .kind = .tuple,
+        .projected = false,
     };
     return record;
 }
@@ -1319,6 +1320,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         .layout = layout,
         .baseline = container.fields_baseline_src_node,
         .kind = order,
+        .projected = false,
     };
     return record;
 }
@@ -1493,7 +1495,7 @@ pub const Record = struct {
     layout: Layout,
     baseline: Ast.Node.Index,
     kind: Layout.Order,
-    projected: bool = false,
+    projected: bool,
     reified: ?*const StructFields.Reified = null,
 
     pub fn fieldPointer(r: *const Record, base: ?std.mem.Alignment, field: Field) ?std.mem.Alignment {
@@ -1932,19 +1934,19 @@ pub const Element = union(enum) {
         child: union(enum) { integer: Int, nested: Int, record: *const Record },
         writable: bool,
         sentinel: ?u64 = null,
-        optional: bool = false,
+        optional: bool,
 
         pub fn element(s: Slice) Element {
             return switch (s.child) {
                 .integer => |int| .{ .scalar = .{ .integer = int } },
-                .nested => |int| .{ .slice = .{ .child = .{ .integer = int }, .writable = false } },
+                .nested => |int| .{ .slice = .{ .child = .{ .integer = int }, .writable = false, .optional = false } },
                 .record => |record| .{ .record = record },
             };
         }
 
         pub fn fromInfo(ptr: pointer.Info) !Slice {
             if (ptr.size != .slice or ptr.attrs.allow_zero or ptr.attrs.alignment != null) return error.UnsupportedSignature;
-            return .{ .child = .{ .integer = ptr.child }, .writable = !ptr.attrs.is_const, .sentinel = ptr.sentinel };
+            return .{ .child = .{ .integer = ptr.child }, .writable = !ptr.attrs.is_const, .sentinel = ptr.sentinel, .optional = false };
         }
     };
 
@@ -1954,13 +1956,14 @@ pub const Element = union(enum) {
             .child = .{ .integer = try intType(ptr.elem) },
             .writable = ptr.passing.isMutableSlice(),
             .sentinel = if (ptr.passing.terminated()) 0 else null,
+            .optional = false,
         } };
     }
 
     pub fn sliceElement(p: *const Program, ptr: pointer.Type) !Element {
         if (ptr.passing == .slice) if (try pointer.decode(&p.zir, ptr.elem)) |inner| {
             if (inner.passing != .slice) return error.UnsupportedSignature;
-            return .{ .slice = .{ .child = .{ .nested = try intType(inner.elem) }, .writable = false } };
+            return .{ .slice = .{ .child = .{ .nested = try intType(inner.elem) }, .writable = false, .optional = false } };
         };
         return sliceType(ptr);
     }
@@ -3967,7 +3970,8 @@ pub const Enclosing = struct {
         const name = p.zir.nullTerminatedString(p.zir.getDeclaration(idx).name);
         if (e.factory) |f| {
             const record = try f.memberRecordAt(arena, p, idx, .demand) orelse return null;
-            return try e.factoryMember(arena, record);
+            const member = try e.factoryMember(arena, record);
+            return member;
         }
         const child = try Factory.structDecl(p, idx, .demand) orelse return null;
         if (std.mem.findScalar(u8, name, ':') != null) return error.UnsupportedName;

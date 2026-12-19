@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const Io = std.Io;
 
 const Atom = @import("atom").Atom;
 const Data = @import("atom").Data;
@@ -825,7 +826,7 @@ pub fn requestTests(s: *Session, root: []const u8, filters: []const []const u8) 
 /// still owns file zero, but imports and names use its module-relative path.
 pub fn requestSelectedTests(s: *Session, root: []const u8, selection: TestSelection) ![]const u8 {
     if (!import_path.isMain(root) or !import_path.canonical(root)) return error.UnsupportedImport;
-    try Files.checkPath(std.Io.Dir.path.basename(root));
+    try Files.checkPath(Io.Dir.path.basename(root));
     const path = try s.startRequest(root, ":tests");
     errdefer s.cancel();
     const d = &s.state.discovering;

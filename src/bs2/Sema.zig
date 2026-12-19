@@ -699,7 +699,8 @@ const UnionType = struct {
         const p = &ty.file.program;
         const ptr = try pointer.decode(&p.zir, field) orelse return null;
         if (ptr.passing != .read_only or p.tag(ptr.elem.toIndex() orelse return null) != .block_inline) return null;
-        return try s.containerCallback(ty.file, ty.owner, field.toIndex().?);
+        const sig = try s.containerCallback(ty.file, ty.owner, field.toIndex().?);
+        return sig;
     }
 
     fn singleValue(ty: *const UnionType, field: Inst.Ref) bool {
@@ -813,7 +814,7 @@ const UnionSlot = struct {
         if (ty == .array) return s.arrayCopy(try slot.arrayView(s, ty, name));
         if (ty == .slice) return s.loadDescriptor(.{
             .ptr = try s.fieldPtr(slot.ptr, offset),
-            .child = .{ .child = .{ .integer = ty.slice.elem.scalar.integer }, .writable = false },
+            .child = .{ .child = .{ .integer = ty.slice.elem.scalar.integer }, .writable = false, .optional = false },
         }, .none);
         return s.loadScalar(try s.fieldPtr(slot.ptr, offset), ty.scalar);
     }
@@ -1667,7 +1668,7 @@ query_depth: u32,
 address_bits: Inst.Ref,
 projection_depth: u8,
 inline_depth: u8,
-discard_slice: bool = false,
+discard_slice: bool,
 // Only enclosing runtime decisions restrict comptime writes. An inline
 // loop step is back at the body's entry depth even if it emitted joins.
 runtime_depth: u32,
@@ -1854,6 +1855,7 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .address_bits = .none,
         .projection_depth = 0,
         .inline_depth = 0,
+        .discard_slice = false,
         .runtime_depth = 0,
         .in_loop = false,
         .snapshot_loop = false,
@@ -2797,7 +2799,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
     return false;
 }
 
-pub const string_element: Program.Element = .{ .slice = .{ .child = .{ .integer = byte }, .writable = false } };
+pub const string_element: Program.Element = .{ .slice = .{ .child = .{ .integer = byte }, .writable = false, .optional = false } };
 
 fn appendStrings(s: *Sema, list: *std.ArrayList([]const u8), rhs: Inst.Ref) !void {
     const p = &s.file.program;
@@ -6743,7 +6745,7 @@ const LayoutQuery = struct {
             {
                 const child = try q.sema.recordElement(ptr.elem);
                 if (child != .record) return error.UnsupportedSignature;
-                return .{ .slice = .{ .child = .{ .record = child.record }, .writable = ptr.passing == .mutable_slice } };
+                return .{ .slice = .{ .child = .{ .record = child.record }, .writable = ptr.passing == .mutable_slice, .optional = false } };
             }
             return Program.Element.sliceElement(p, ptr);
         }
@@ -12414,7 +12416,7 @@ const NamedParams = struct {
         if (params.call == null) try params.sema.reads.append(params.sema.arena, .declSource(&params.file.program, index));
     }
 
-    pub fn computedType(params: *NamedParams, decl: Program.Decl, call: Program.generic.Call, instance: []const Program.Argument) anyerror!CallResult {
+    fn computedType(params: *NamedParams, decl: Program.Decl, call: Program.generic.Call, instance: []const Program.Argument) anyerror!CallResult {
         const s = params.sema;
         const p = &params.file.program;
         // Only types and comptime constants enter the declaration's scope. The ordinary
@@ -21800,7 +21802,8 @@ const PointerCast = struct {
         const previous = s.baseline;
         defer s.baseline = previous;
         s.baseline = decl.src_node;
-        return try cast.single(s, root.toRef(), try cast.operand(s, depth), try q.singlePointerType(one, depth));
+        const value = try cast.single(s, root.toRef(), try cast.operand(s, depth), try q.singlePointerType(one, depth));
+        return value;
     }
 
     fn checkOptional(cast: PointerCast, src: Program.Result.OptionalSingle, dest: Program.Result.OptionalSingle) !void {
@@ -23061,7 +23064,8 @@ fn arrayBitCast(s: *Sema, ty: Inst.Ref, i: Inst.Index) !?Local {
     const array = try query.arraySpec(target.toRef());
     if (array.sentinel != null) return error.UnsupportedExpression;
     const input = try s.infer(cast.rhs, 0, null);
-    return try s.castArray(input, array.elem, array.len);
+    const value = try s.castArray(input, array.elem, array.len);
+    return value;
 }
 
 fn castArray(s: *Sema, input: Local, elem: Program.Element, len: u64) !Local {
@@ -29667,6 +29671,7 @@ const PointerLayout = struct {
             .layout = layout.layout,
             .baseline = decl.fields_baseline_src_node,
             .kind = if (decl.layout == .@"extern") .@"extern" else .auto,
+            .projected = false,
         };
         if (layout.factory != null) return record;
         const key = &p.zir.instructions.items(.data)[@backingInt(ns.container)];
@@ -32304,7 +32309,7 @@ fn payloadPointer(call: Emitted, storage: Inst.Tag) !Local {
         return .{
             .descriptor = .{
                 .ptr = call.result_ptr.?,
-                .child = .{ .child = .{ .integer = slice.elem.scalar.integer }, .writable = slice.passing.isMutableSlice(), .sentinel = slice.sentinel() },
+                .child = .{ .child = .{ .integer = slice.elem.scalar.integer }, .writable = slice.passing.isMutableSlice(), .sentinel = slice.sentinel(), .optional = false },
                 .writable = error_flow.mutableStorage(storage),
                 // The descriptor itself lives in the union's stack slot, even
                 // when the slice points to static data.
@@ -41879,7 +41884,8 @@ fn wrappedReference(s: *Sema, ty: Inst.Ref, operand: Inst.Ref, depth: u32) !?Loc
     if (p.tag(i) != .ptr_type) return null;
     const ptr = p.data(i).ptr_type;
     if (ptr.size != .one or !wrappedPointee(p, p.zir.extraData(Inst.PtrType, ptr.payload_index).data.elem_type)) return null;
-    return try s.initialPayload(ty, operand, null, depth);
+    const value = try s.initialPayload(ty, operand, null, depth);
+    return value;
 }
 
 // Retain the known presence and success of a freshly initialized payload.
@@ -41948,7 +41954,8 @@ fn referenceLiteral(s: *Sema, ty: Inst.Ref, operand: Inst.Ref, depth: u32) anyer
         if (try s.wrappedReference(try p.typeOperand(ty), operand, depth)) |value| return value;
         const dest = try s.addressType(ty) orelse return error.TypeMismatch;
         if (dest.writable or dest.elem != .record) return error.TypeMismatch;
-        return try s.literalAddress(initializer, dest.elem.record, depth);
+        const address = try s.literalAddress(initializer, dest.elem.record, depth);
+        return address;
     }
     const i = operand.toIndex() orelse return null;
     if (p.tag(i) != .ref or s.locals.contains(operand)) return null;
@@ -46145,12 +46152,13 @@ fn siblingTypeRecord(s: *Sema, ref: Inst.Ref, depth: u32) !?Local {
     };
     const rhs = try p.result(body);
     const literal = try s.readStruct(p, rhs.toIndex() orelse return error.TypeMismatch);
-    return try s.typeRecord(p, owner, literal.fields, depth + 1);
+    const value = try s.typeRecord(p, owner, literal.fields, depth + 1);
+    return value;
 }
 
 // A runtime index can select only the stored fields. Keep the declaration
 // identity so literal rows are checked against the complete schema first.
-fn projectedRecord(arena: std.mem.Allocator, p: *const Program, owner: Inst.Index) !*const Program.Record {
+fn projectedRecord(arena: Allocator, p: *const Program, owner: Inst.Index) !*const Program.Record {
     const decl = p.zir.getStructDecl(owner);
     const count = decl.field_names.len;
     const schema = try aggregate.fields(&p.zir, owner, try arena.alloc(aggregate.Field, count));
@@ -46428,6 +46436,7 @@ fn reifyStruct(s: *Sema, i: Inst.Index) anyerror!*const Reified {
             .layout = try Layout.structure(order, layouts, offsets),
             .baseline = args.node,
             .kind = order,
+            .projected = false,
             .reified = info,
         };
         for (members, offsets[0..members.len]) |*member, offset| member.offset = offset;
@@ -51632,11 +51641,12 @@ fn conditionalArms(s: *Sema, i: Inst.Index, result: ?Program.Result, cond: itera
     const no = try value_branch.fallback(p, cond.no);
     // A catch payload is already defined in the success block. Only
     // independent arms can be reordered to learn the float format first.
-    if (arg_type == null and value_branch.payload == null and no.toIndex() != null and s.numericArm(yes, depth) == .integer and s.numericArm(no, depth) == .unknown) {
+    const reverse = arg_type == null and value_branch.payload == null and no.toIndex() != null and s.numericArm(yes, depth) == .integer and s.numericArm(no, depth) == .unknown;
+    const joined = if (reverse) blk: {
         s.invertBranch(edge.runtime);
-        return try s.joinValues(i, edge.runtime, no, yes, depth, arg_type, slice);
-    }
-    return try s.joinValues(i, edge.runtime, yes, no, depth, arg_type, slice);
+        break :blk try s.joinValues(i, edge.runtime, no, yes, depth, arg_type, slice);
+    } else try s.joinValues(i, edge.runtime, yes, no, depth, arg_type, slice);
+    return joined;
 }
 
 fn joinValues(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: Inst.Ref, else_value: Inst.Ref, depth: u32, arg_type: ?Program.Scalar, slice: ?Program.Result.Slice) anyerror!Local {

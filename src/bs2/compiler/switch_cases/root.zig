@@ -89,7 +89,7 @@ pub const Arm = struct {
     forwarded_error: ?[]const u8,
     error_capture: ?*const ErrorCapture = null,
     /// A switch on storage may mix pointer and value prongs.
-    storage_capture: Inst.SwitchBlock.ProngInfo.Capture = .none,
+    storage_capture: Inst.SwitchBlock.ProngInfo.Capture,
     /// A single label or an inline specialization makes a capture known.
     capture_item: ?*const Range = null,
 
@@ -100,7 +100,7 @@ pub const Arm = struct {
     };
 
     pub fn init(body: []const Inst.Index, result: Inst.Ref, index: ?Zir.UnwrappedSwitchBlock.Case.Index) Arm {
-        return .{ .body = body, .result = result, .index = index, .terminal_statements = false, .forwarded_error = null };
+        return .{ .body = body, .result = result, .index = index, .terminal_statements = false, .forwarded_error = null, .storage_capture = .none };
     }
 };
 
@@ -878,8 +878,11 @@ const Reader = struct {
             const cleanup = end.tag == .condbr and body.len >= 2 and r.zir.instructions.items(.tag)[@backingInt(body[body.len - 2])] == .ret_is_non_err;
             const leaves_label = end.tag == .@"break" and r.mode == .catch_label and
                 r.zir.extraData(Inst.Break, end.data.@"break".payload_index).data.block_inst == r.mode.catch_label;
-            if (leaves_label or end.tag == .ret_node or end.tag == .ret_load or end.tag == .ret_err_value or end.tag == .@"unreachable" or end.tag == .panic or cleanup or (catching and end.tag == .condbr))
-                return .{ .body = body, .result = body[body.len - 1].toRef(), .index = index, .terminal_statements = true, .forwarded_error = null };
+            if (leaves_label or end.tag == .ret_node or end.tag == .ret_load or end.tag == .ret_err_value or end.tag == .@"unreachable" or end.tag == .panic or cleanup or (catching and end.tag == .condbr)) {
+                var terminal: Arm = .init(body, body[body.len - 1].toRef(), index);
+                terminal.terminal_statements = true;
+                return terminal;
+            }
             if (end.tag == .@"break" and recovery) break :blk try r.result(body, .@"break");
             if (end.tag == .@"break") return r.statementArm(body, index);
             return error.UnsupportedBody;

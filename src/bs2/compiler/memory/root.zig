@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const print = std.debug.print;
+const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
 pub const Cell = struct {
@@ -20,22 +21,26 @@ pub const Memory = struct {
     // displaced address must still belong to that same allocation, even
     // after the pointer itself has been stored and reloaded.
     tagged: bool,
-    seals: ?*Seals = null,
+    seals: ?*Seals,
 
     pub const Seals = struct {
-        arena: std.mem.Allocator,
-        types: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+        arena: Allocator,
+        types: std.AutoHashMapUnmanaged(u64, u32),
+
+        pub fn init(arena: Allocator) Seals {
+            return .{ .arena = arena, .types = .empty };
+        }
     };
 
     /// Tagged addresses above this boundary name storage available only at runtime.
     pub const runtime_start: u64 = 1 << 63;
 
     pub fn init(cells: []Cell) Memory {
-        return .{ .cells = cells, .base = 1, .used = 0, .tagged = false };
+        return .{ .cells = cells, .base = 1, .used = 0, .tagged = false, .seals = null };
     }
 
     pub fn initComptime(cells: []Cell) Memory {
-        return .{ .cells = cells, .base = 1, .used = 0, .tagged = true };
+        return .{ .cells = cells, .base = 1, .used = 0, .tagged = true, .seals = null };
     }
 
     /// Reuse storage, never virtual addresses. Reserve maxInt(u64) as the
@@ -172,7 +177,7 @@ pub const Memory = struct {
 test "sealed snapshots own exact bases across repeated execution and failure" {
     var cells: [16]Cell = undefined;
     var m: Memory = .initComptime(&cells);
-    var seals: Memory.Seals = .{ .arena = testing.allocator };
+    var seals: Memory.Seals = .init(testing.allocator);
     defer seals.types.deinit(testing.allocator);
     m.seals = &seals;
     const src = try m.alloc(3, 1);

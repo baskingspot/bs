@@ -73,9 +73,9 @@ pub const Vector = union(enum) {
         }
     }
 };
-pub const Value = struct { result: Result, bits: u64, global: ?*const Sema.Binding = null, returned: bool = false };
+pub const Value = struct { result: Result, bits: u64, global: ?*const Sema.Binding, returned: bool };
 
-snapshots: std.ArrayList(Snapshot) = .empty,
+snapshots: std.ArrayList(Snapshot),
 gpa: Allocator,
 scratch: Allocator,
 symbols: Allocator,
@@ -100,6 +100,7 @@ reads_error_codes: bool,
 pub fn init(gpa: Allocator, scratch: Allocator, symbols: Allocator) Comptime {
     const quota = 1000;
     return .{
+        .snapshots = .empty,
         .gpa = gpa,
         .scratch = scratch,
         .symbols = symbols,
@@ -310,7 +311,7 @@ fn readBytes(arena: Allocator, mem: *const memory.Memory, ptr: u64, len: usize) 
 }
 
 pub const Outputs = struct {
-    returned: bool = false,
+    returned: bool,
     result: union(enum) {
         direct: Result,
         words: Int,
@@ -362,7 +363,7 @@ pub fn dimension(ctx: *Comptime, s: *Sema, result: ir.Ref) anyerror!u64 {
     // Calls may fill the wrapper's factory caches, so lower in its arena.
     // Only execution storage is temporary. The full run owns the visits,
     // queued queries and branch charges; both runs spend lowering fuel.
-    var graph: Graph = .{ .arena = s.arena, .seals = .{ .arena = a }, .file_initializer = null };
+    var graph: Graph = .{ .arena = s.arena, .seals = .init(a), .file_initializer = null };
     graph.mem = .initComptime(try a.alloc(memory.Cell, 65536));
     graph.mem.seals = &graph.seals;
     const quota = ctx.quota;
@@ -418,7 +419,7 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
     defer if (factory) |f| {
         f.* = saved.?;
     };
-    var graph: Graph = .{ .arena = a, .seals = .{ .arena = a }, .file_initializer = if (receiver != null) .{ .path = owner.file.path, .root = root } else null };
+    var graph: Graph = .{ .arena = a, .seals = .init(a), .file_initializer = if (receiver != null) .{ .path = owner.file.path, .root = root } else null };
     const wrapper = try graph.lower(parent, owner, .{ .wrapper = .{ .root = root, .initializer = initializer } });
     const run = try execute(a, &graph, parent, wrapper);
     return finish(ctx, parent, &graph, run.bits, run.slots);
@@ -494,22 +495,23 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
     // Even an empty evaluation prevents replay without re-evaluating it.
     try parent.visit(reached);
     // Freeze the wrapper's result before committing any scalar writes.
-    var result: Value = switch (graph.outputs.result) {
+    var global: ?*const Sema.Binding = null;
+    const result: Result = switch (graph.outputs.result) {
         .direct => |ty| blk: {
             if (ty == .word) switch (ty.word) {
                 .single, .optional_single, .descriptor_ptr, .slice, .optional_slice => {
-                    if (bits != 0) break :blk .{ .result = ty, .bits = 0, .global = try graph.freezeGlobal(parent, bits) };
+                    if (bits != 0) global = try graph.freezeGlobal(parent, bits);
                 },
                 else => {},
             };
-            break :blk .{ .result = ty, .bits = bits };
+            break :blk ty;
         },
-        .words => |ty| .{ .result = .{ .words = .{ .ty = ty, .bytes = try readBytes(parent.symbols, &graph.mem, bits, Program.wordBytes(ty)) } }, .bits = 0 },
+        .words => |ty| .{ .words = .{ .ty = ty, .bytes = try readBytes(parent.symbols, &graph.mem, bits, Program.wordBytes(ty)) } },
         .optional_bytes => |slot| blk: {
-            if (bits == 0) break :blk .{ .result = .{ .optional_bytes = null }, .bits = 0 };
+            if (bits == 0) break :blk .{ .optional_bytes = null };
             const len = try graph.mem.load(slots[slot], 8);
             if (len > max_values) return error.NoSpaceLeft;
-            break :blk .{ .result = .{ .optional_bytes = try readBytes(parent.arena, &graph.mem, bits, len) }, .bits = 0 };
+            break :blk .{ .optional_bytes = try readBytes(parent.arena, &graph.mem, bits, len) };
         },
         .vector => |v| blk: {
             // Only the numbers escape. Each addressable slot has padding
@@ -519,22 +521,22 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
             const bytes = try readBytes(a, &graph.mem, bits, v.len * stride);
             const lanes = try parent.arena.alloc(Number, v.len);
             for (lanes, 0..) |*lane, j| lane.* = try Number.fromSlot(parent.arena, bytes[j * stride ..][0..stride], ty);
-            break :blk .{ .result = .{ .vector = .{ .numbers = .{ .ty = v, .lanes = lanes } } }, .bits = 0 };
+            break :blk .{ .vector = .{ .numbers = .{ .ty = v, .lanes = lanes } } };
         },
         .extended => |x| blk: {
             const raw = @as(u128, slots[x.hi]) << 64 | bits;
-            break :blk .{ .result = .{ .extended_float = .fromBits(x.ty, raw) }, .bits = 0 };
+            break :blk .{ .extended_float = .fromBits(x.ty, raw) };
         },
         .wide => |w| blk: {
             const absent = try graph.mem.load(slots[w.status], 1) != 0;
-            break :blk .{ .result = .{ .optional_int = .{ .ty = w.ty, .bits = if (absent) null else bits } }, .bits = 0 };
+            break :blk .{ .optional_int = .{ .ty = w.ty, .bits = if (absent) null else bits } };
         },
         .array => |arr| blk: {
             const bytes = try parent.symbols.alloc(?u8, arr.size);
             try graph.mem.snapshot(bits, bytes);
-            break :blk .{ .result = .{ .array = .{ .lane = arr.lane, .bytes = bytes } }, .bits = 0 };
+            break :blk .{ .array = .{ .lane = arr.lane, .bytes = bytes } };
         },
-        .extern_union => |u| .{ .result = .{ .extern_union = .{ .owner = u.owner, .bytes = try readBytes(parent.symbols, &graph.mem, bits, u.size) } }, .bits = 0 },
+        .extern_union => |u| .{ .extern_union = .{ .owner = u.owner, .bytes = try readBytes(parent.symbols, &graph.mem, bits, u.size) } },
         .aggregate => |out| blk: {
             // Only the wrapper owns the IR references. Freeze its computed
             // fields alongside the literals in the caller's type storage.
@@ -550,13 +552,13 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
                     else => .{ .bits = word },
                 };
             };
-            break :blk .{ .result = .{ .aggregate = .{ .fields = fields, .labels = out.shape.labels, .declared = out.shape.declared } }, .bits = 0 };
+            break :blk .{ .aggregate = .{ .fields = fields, .labels = out.shape.labels, .declared = out.shape.declared } };
         },
         .record => |ty| blk: {
             const out = try parent.arena.create(RecordOutput);
             out.* = .{ .ty = ty, .words = .empty };
             try out.read(parent.arena, parent, graph, bits);
-            break :blk .{ .result = .{ .record = out }, .bits = 0 };
+            break :blk .{ .record = out };
         },
     };
     if (graph.outputs.receiver) |r| {
@@ -571,8 +573,12 @@ fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []cons
         // Existing field aliases point into this array.
         @memcpy(r.state.words.items, next.words.items);
     }
-    result.returned = graph.outputs.returned;
-    return result;
+    return .{
+        .result = result,
+        .bits = if (graph.outputs.result == .direct and global == null) bits else 0,
+        .global = global,
+        .returned = graph.outputs.returned,
+    };
 }
 
 const Graph = struct {
@@ -595,7 +601,7 @@ const Graph = struct {
 
     arena: Allocator,
     file_initializer: ?struct { path: []const u8, root: Inst.Index },
-    outputs: Outputs = .{},
+    outputs: Outputs = .{ .returned = false },
     decls: std.array_hash_map.String(Files.Decl) = .empty,
     instances: std.array_hash_map.Custom(Key, ir.Program.Definition, Context, true) = .empty,
     failures: std.AutoHashMapUnmanaged(*const ir.Block, Sema.DeferredError) = .empty,
