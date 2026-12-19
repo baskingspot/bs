@@ -702,6 +702,19 @@ test "opaque factory identity uses the computed capture across calls and edits" 
     try tests.checkSource(&s, "const Selected = u16;\n" ++ source, "start", 17);
 }
 
+test "returned opaque declarations retain scalar captures" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u32 {
+        \\    const S = struct {
+        \\        fn make(comptime n: u32) type { return opaque { const value = n; }; }
+        \\    };
+        \\    return S.make(57).value - S.make(15).value;
+        \\}
+    , "start", 42);
+}
+
 test "returned namespace closes over a factory local across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

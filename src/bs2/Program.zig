@@ -5111,6 +5111,7 @@ pub const Factory = struct {
     fn typeCapture(f: *const Factory, p: *const Program, inst: Inst.Index) !?Inst.Ref {
         const slot = generic.captureSlot(p.zir, inst) orelse return null;
         const arg = try f.capture(p, slot);
+        if (arg == .value_arg) return null;
         if (arg == .type_arg and arg.type_arg == .pointer) return null;
         if (arg != .type_arg or arg.type_arg != .ref) return error.UnsupportedSignature;
         return arg.type_arg.ref;

@@ -9520,6 +9520,13 @@ const LiteralTree = struct {
         try tree.slots.append(arena, .{ .offset = pos, .target = .{ .interior = target } });
     }
 
+    fn stringDescriptor(tree: *LiteralTree, arena: Allocator, descriptor: u32, str: []const u8) !void {
+        const bytes = try tree.reserve(arena, str.len + 1, 1);
+        @memcpy(tree.bytes.items[bytes..][0..str.len], str);
+        try tree.link(arena, descriptor, bytes);
+        constant_data.writeBits(tree.bytes.items[descriptor + 8 ..][0..8], str.len);
+    }
+
     fn pointee(p: *const Program, ref: Inst.Ref) !Inst.Ref {
         const i = ref.toIndex() orelse return error.TypeMismatch;
         if (p.tag(i) != .ref) return error.TypeMismatch;
@@ -9547,10 +9554,7 @@ const LiteralTree = struct {
                 .zon => |v| if (v.node == .string_literal) v.node.string_literal else return error.TypeMismatch,
             };
             const descriptor = try tree.reserve(s.arena, 16, 8);
-            const bytes = try tree.reserve(s.arena, str.len + 1, 1);
-            @memcpy(tree.bytes.items[bytes..][0..str.len], str);
-            try tree.link(s.arena, descriptor, bytes);
-            constant_data.writeBits(tree.bytes.items[descriptor + 8 ..][0..8], str.len);
+            try tree.stringDescriptor(s.arena, descriptor, str);
             break :blk descriptor;
         };
         try tree.link(s.arena, start, target);
@@ -46327,7 +46331,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     const path: []const []const u8 = if (value == .enum_mode) &.{ "lang", "Type", "Enum", "Mode" } else &.{ "lang", "Type", "ContainerLayout" };
                     const ty = try s.resolveType(s.file, .init(.{ .import = "std" }, path), null);
                     if (ty != .enum_type) return error.TypeMismatch;
-                    value = try s.enumValue(i, ty.enum_type, .{ .enum_literal = if (value == .enum_mode) @tagName(value.enum_mode) else @tagName(value.container_layout) });
+                    const tag = if (value == .enum_mode) @tagName(value.enum_mode) else @tagName(value.container_layout);
+                    value = try s.enumValue(i, ty.enum_type, .{ .enum_literal = tag });
                 }
                 if (param.ty == .type_of and value != .tuple) return error.TypeMismatch;
                 if (!param.is_comptime) if (UnionType.of(value)) |ty| break :blk try named.inlineLocal(index, try s.unionArgumentValue(value, ty, ordinary));
@@ -48231,9 +48236,13 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
         try s.localAt(arg, depth) orelse return error.TypeMismatch;
     if (target.passing.isSlice()) {
         if (value == .field_names) {
+            const fields = value.field_names;
+            var tree: LiteralTree = .{};
+            _ = try tree.reserve(s.arena, @max(1, fields.len() * 16), 8);
+            for (0..fields.len()) |index| try tree.stringDescriptor(s.arena, @intCast(index * 16), try s.fieldName(fields, index));
             var elem = string_element;
             elem.slice.sentinel = 0;
-            return arrayAddress(try s.nameDescriptors(value.field_names, 0, value.field_names.len(), elem));
+            return .{ .sequence = .{ .elem = elem, .array = false, .ptr = try tree.address(s), .len = try s.coerce(.{ .literal = fields.len() }, usize_type) } };
         }
         if (value == .tuple_pointer) return .{ .sequence = value.tuple_pointer };
         if (value == .empty_tuple_ptr) return arrayAddress((try s.immutableArray(.literal(target.elem, &.{}, target.sentinel()), depth)).sequence);

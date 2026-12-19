@@ -490,6 +490,60 @@ test "comptime-only record rejects runtime fields" {
     , "start"));
 }
 
+test "dependent parameters preserve the inferred slice sentinel" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(a: anytype, b: @TypeOf(a)) u8 {
+        \\    return a[0] + b[1] + b[b.len];
+        \\}
+        \\export fn start() u8 {
+        \\    const a: [:0]const u8 = "A";
+        \\    return read(a, "xy");
+        \\}
+    , "start", 186);
+}
+
+test "reflected declaration names pass as slices of sentinel strings" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(comptime T: type, names: []const T) u8 {
+        \\    if (names.len == 0) return 1;
+        \\    return names[1][1];
+        \\}
+        \\export fn start() u8 {
+        \\    const O = opaque { pub const x = 1; pub const aZ = 2; };
+        \\    const E = opaque {};
+        \\    return read([:0]const u8, @typeInfo(O).@"opaque".decl_names) + read([:0]const u8, @typeInfo(E).@"opaque".decl_names);
+        \\}
+    , "start", 91);
+}
+
+test "reflected container layouts retain their enum type through anytype" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Type = @import("std").builtin.Type;
+        \\fn equal(a: anytype, b: anytype) bool {
+        \\    if (@TypeOf(a) != @TypeOf(b)) return false;
+        \\    return a == b;
+        \\}
+        \\export fn start() u8 {
+        \\    const A = @Struct(.auto, null, &.{}, &.{}, &.{});
+        \\    const layout = @typeInfo(A).@"struct".layout;
+        \\    if (!equal(Type.ContainerLayout.auto, layout)) return 1;
+        \\    if (equal(Type.ContainerLayout.@"packed", layout)) return 2;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "std:std.zig", .bytes = "pub const builtin = lang; pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes = "pub const Type = union(enum) { pub const ContainerLayout = enum(u2) { auto, @\"extern\", @\"packed\" }; };" },
+    }, "start", 42);
+}
+
 test "@Struct keeps declaration order separate from storage order and type identity" {
     var s = Session.init(gpa);
     defer s.deinit();
