@@ -11,6 +11,34 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a frozen slice table preserves repeated string addresses and rejects mutable backing" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Inner = struct { keys: [*]const []const u8, len: usize };
+        \\const Outer = struct { inner: *const Inner };
+        \\inline fn make() Outer {
+        \\    comptime {
+        \\        const E = @Enum(u8, .exhaustive, &.{ "red", "green" }, &.{ 3, 7 });
+        \\        const names = @typeInfo(E).@"enum".field_names;
+        \\        var keys: [names.len][]const u8 = names[0..names.len].*;
+    ;
+    const tail =
+        \\        const final = keys;
+        \\        return .{ .inner = &.{ .keys = &final, .len = names.len } };
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    const x = make();
+        \\    if (x.inner.keys[0].ptr != x.inner.keys[1].ptr) unreachable;
+        \\    return x.inner.keys[0][1];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "keys[0] = keys[1];" ++ tail, "start", 'r');
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var work: [3]u8 = .{ 3, 7, 12 }; work[1] = 9; keys[0] = &work;" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "keys[1] = keys[0];" ++ tail, "start", 'e');
+}
+
 test "comptime record snapshots preserve aliases through relocation, edits and failed attempts" {
     var s = Session.init(gpa);
     defer s.deinit();

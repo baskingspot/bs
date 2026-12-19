@@ -2777,7 +2777,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
     return false;
 }
 
-const string_element: Program.Element = .{ .slice = .{ .child = .{ .integer = byte }, .writable = false } };
+pub const string_element: Program.Element = .{ .slice = .{ .child = .{ .integer = byte }, .writable = false } };
 
 fn appendStrings(s: *Sema, list: *std.ArrayList([]const u8), rhs: Inst.Ref) !void {
     const p = &s.file.program;
@@ -9918,10 +9918,8 @@ fn bindLocal(s: *Sema, ref: Inst.Ref) !void {
             if (seq.sentinel == null and (seq.elem == .scalar or seq.elem == .enumeration or seq.elem == .slice)) {
                 const len = try seq.fixedLen(s);
                 const layout = try seq.elem.layout().array(len);
-                if (layout.size != 0) {
-                    const ptr = try s.sealSnapshot(seq.ptr, layout, .{ .array = .{ .elem = seq.elem, .len = len } });
-                    return s.bindConst(ref, .{ .sequence = .{ .elem = seq.elem, .ptr = ptr, .len = seq.len, .array = true, .local_storage = true } });
-                }
+                const ptr = if (layout.size == 0) try s.stackSpace(layout) else try s.sealSnapshot(seq.ptr, layout, .{ .array = .{ .elem = seq.elem, .len = len } });
+                return s.bindConst(ref, .{ .sequence = .{ .elem = seq.elem, .ptr = ptr, .len = seq.len, .array = true, .local_storage = layout.size != 0 } });
             }
         };
     };
@@ -21080,7 +21078,7 @@ fn scalarValue(s: *Sema, ty: Program.Scalar, ref: Inst.Ref, depth: u32) anyerror
     return s.coerce(operand, ty.integer);
 }
 
-fn zeroSizeAddress(alignment: usize) u64 {
+pub fn zeroSizeAddress(alignment: usize) u64 {
     // Zero-bit values can be borrowed but need no storage. Match Zig Debug's address.
     return std.mem.alignForward(u64, 0xaaaa_aaaa_aaaa_aaaa, alignment);
 }

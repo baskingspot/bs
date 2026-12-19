@@ -38,6 +38,7 @@ test "a returned factory member resolves after the evaluation arena is gone" {
         \\}
     ;
     try tests.checkSource(&s, source ++ "@Enum(u8, .exhaustive, &.{\"red\"}, &.{5});" ++ end, "start", 12);
+    try tests.checkSource(&s, source ++ "@Enum(u0, .exhaustive, &.{\"red\"}, &.{0});" ++ end, "start", 7);
     try tests.checkSource(&s, source ++ "@Enum(u8, .exhaustive, &.{\"red\"}, &.{9});" ++ end, "start", 16);
 }
 

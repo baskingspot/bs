@@ -126,13 +126,22 @@ const FrozenStorage = struct {
     slots: std.ArrayList(constant_data.Table.Slot) = .empty,
     alignment: u32 = 1,
 
+    // A zero-bit element has no allocation to promote or relocate.
+    fn zeroAddress(ty: Program.Record.FieldType, ptr: u64) bool {
+        if (ty != .many or ty.many.passing != .many) return false;
+        const elem = ty.many.elem;
+        if (elem != .scalar and elem != .enumeration) return false;
+        const layout = elem.layout();
+        return layout.size == 0 and ptr == Sema.zeroSizeAddress(layout.alignment);
+    }
+
     fn add(f: *FrozenStorage, g: *const Graph, parent: *Sema, ptr: u64, ty: Program.Record.FieldType) !u32 {
         const index = g.seals.types.get(ptr) orelse return error.UnsupportedBody;
         const obj = parent.evaluation.snapshots.items[index];
         const layout = switch (obj) {
             .array => |a| blk: {
                 if (ty != .many or ty.many.passing != .many or !ty.many.elem.same(a.elem)) return error.UnsupportedBody;
-                if (a.elem != .scalar and a.elem != .enumeration) return error.UnsupportedBody;
+                if (a.elem != .scalar and a.elem != .enumeration and !a.elem.same(Sema.string_element)) return error.UnsupportedBody;
                 break :blk try a.elem.layout().array(a.len);
             },
             .record => |r| blk: {
@@ -149,8 +158,28 @@ const FrozenStorage = struct {
         if (end > max_values) return error.NoSpaceLeft;
         try f.bytes.appendNTimes(g.arena, 0, end - f.bytes.items.len);
         switch (obj) {
-            .array => for (f.bytes.items[base..end], 0..) |*b, i| {
-                b.* = @intCast(try g.mem.load(ptr + i, 1));
+            .array => |a| {
+                if (a.elem != .slice) {
+                    for (f.bytes.items[base..end], 0..) |*b, i| b.* = @intCast(try g.mem.load(ptr + i, 1));
+                    return base;
+                }
+                for (0..a.len) |i| {
+                    const pos: u32 = @intCast(i * 16);
+                    const src = try g.mem.load(ptr + pos, 8);
+                    const len = try g.mem.load(ptr + pos + 8, 8);
+                    // A const view can refer to mutable storage. Only anonymous
+                    // string inputs belong to this result, never named globals.
+                    const input = g.strings.get(src) orelse return error.UnsupportedBody;
+                    if (len > input.len) return error.OutOfBounds;
+                    const target = try f.offsets.getOrPut(g.arena, src);
+                    if (!target.found_existing) {
+                        if (input.len > max_values - f.bytes.items.len) return error.NoSpaceLeft;
+                        target.value_ptr.* = @intCast(f.bytes.items.len);
+                        try f.bytes.appendSlice(g.arena, input);
+                    }
+                    try f.slots.append(g.arena, .{ .offset = base + pos, .target = .{ .interior = target.value_ptr.* } });
+                    std.mem.writeInt(u64, f.bytes.items[base + pos + 8 ..][0..8], len, .little);
+                }
             },
             .record => |r| for (r.fields) |field| {
                 if (field.fixed or field.ty == .void_value) continue;
@@ -158,7 +187,12 @@ const FrozenStorage = struct {
                 const src = ptr + field.offset;
                 switch (field.ty) {
                     .many => {
-                        const target = try f.add(g, parent, try g.mem.load(src, 8), field.ty);
+                        const address = try g.mem.load(src, 8);
+                        if (zeroAddress(field.ty, address)) {
+                            std.mem.writeInt(u64, f.bytes.items[offset..][0..8], address, .little);
+                            continue;
+                        }
+                        const target = try f.add(g, parent, address, field.ty);
                         try f.slots.append(g.arena, .{ .offset = offset, .target = .{ .interior = target } });
                     },
                     .scalar => |scalar| for (0..scalar.layout().size) |i| {
@@ -212,6 +246,10 @@ pub const RecordOutput = struct {
             if (ty == .callback) return error.UnsupportedBody;
             if (ty == .record_pointer or ty == .context or ty == .optional_context or ty == .optional_single or ty == .optional_many or ty == .many) {
                 const ptr = try mem.load(address + base, 8);
+                if (FrozenStorage.zeroAddress(ty, ptr)) {
+                    try out.words.append(arena, .{ .offset = base, .width = .qword, .bits = ptr, .bytes = null });
+                    continue;
+                }
                 if (graph.seals.types.contains(ptr)) {
                     if (!graph.outputs.returned or parent.evaluation.depth != 1) return error.UnsupportedBody;
                     const offset = try storage.add(graph, parent, ptr, ty);
@@ -503,6 +541,7 @@ const Graph = struct {
     inputs: std.array_hash_map.String(u64) = .empty,
     globals: std.array_hash_map.String(*const Sema.Binding) = .empty,
     constants: std.AutoHashMapUnmanaged(u64, *const Sema.Binding) = .empty,
+    strings: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
     tables: std.ArrayList(struct { binding: *const Sema.Binding, queries: []const Sema.Binding }) = .empty,
     targets: std.ArrayList(Sema.Target) = .empty,
     reached: std.ArrayList(Files.Namespace) = .empty,
@@ -681,8 +720,9 @@ const Graph = struct {
                         const slot = if (binding.dependency.target != null) try g.inputs.getOrPut(a, decl.symbol) else null;
                         if (slot) |entry| if (entry.found_existing) break :blk entry.value_ptr.*;
                         const terminated = try str.terminated(a);
-                        const ptr = try g.mem.input(terminated[0 .. terminated.len + 1], 1);
-                        if (slot) |entry| entry.value_ptr.* = ptr;
+                        const bytes = terminated[0 .. terminated.len + 1];
+                        const ptr = try g.mem.input(bytes, 1);
+                        if (slot) |entry| entry.value_ptr.* = ptr else if (g.outputs.returned and g.outputs.result == .record) try g.strings.put(a, ptr, bytes);
                         break :blk ptr;
                     },
                 };
