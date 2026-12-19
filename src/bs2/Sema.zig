@@ -761,6 +761,12 @@ const UnionSlot = struct {
         return .{ .incomplete_pointer = .{ .ptr = slot.ptr, .identity = slot.ty.identity(), .writable = slot.writable, .local = true } };
     }
 
+    fn checkBorrowAlignment(slot: UnionSlot, alignment: ?std.mem.Alignment) !void {
+        const available = if (slot.alignment) |a| a.toByteUnits() else slot.storage.layout.alignment;
+        const required = if (alignment) |a| a.toByteUnits() else slot.storage.layout.alignment;
+        if (required > available) return error.TypeMismatch;
+    }
+
     fn arrayView(slot: UnionSlot, s: *Sema, member: Program.Record.FieldType, name: []const u8) !Sequence {
         return .{
             .elem = member.array.elem,
@@ -13366,16 +13372,18 @@ fn unionPointerArgument(s: *Sema, arg: Inst.Ref, fields: *const UnionType, align
         break :blk local.union_value;
     };
     const slot = v.address orelse return error.UnsupportedUnionType;
-    const available = if (slot.alignment) |a| a.toByteUnits() else slot.storage.layout.alignment;
-    const required = if (alignment) |a| a.toByteUnits() else slot.storage.layout.alignment;
-    if (required > available) return error.TypeMismatch;
+    try slot.checkBorrowAlignment(alignment);
     v.address.?.writable = false;
     v.address.?.alignment = alignment;
     return .{ .union_pointer = v };
 }
 
 fn unionArgument(s: *Sema, call: Inst.Index, ref: Inst.Ref, fields: *const UnionType, depth: u32, ordinary: bool) !Local {
-    var value = try s.unionOperand(call, ref, fields, depth);
+    return s.unionArgumentValue(try s.unionOperand(call, ref, fields, depth), fields, ordinary);
+}
+
+fn unionArgumentValue(s: *Sema, operand: Local, fields: *const UnionType, ordinary: bool) !Local {
+    var value = operand;
     if (value == .union_slot) {
         if (value.union_slot.ty != fields) return error.TypeMismatch;
         return s.unionCopy(value.union_slot);
@@ -42302,14 +42310,18 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 target = .decl(member);
                 break :field try p.arguments(call.end, call.data.flags.args_len, &buf);
             }
-            if (obj == .union_value and obj.union_value.ty.file == s.file) {
-                if (obj.union_value.ty.fields.contains(member)) {
+            if (obj == .union_slot or obj == .union_value) {
+                const ty = if (obj == .union_slot) obj.union_slot.ty else obj.union_value.ty;
+                if (ty.fields.contains(member)) {
                     const value = try s.loadVariant(obj, member);
                     if (value != .function_pointer) return error.ExpectedFunction;
                     args.refs = try p.arguments(call.end, call.data.flags.args_len, &buf);
                     return s.indirectCall(value.function_pointer, i, &args, depth, call_context);
                 }
-                scope = try s.localMethodScope(obj.union_value.ty.owner);
+                if (ty.reified()) return error.UnsupportedExpression;
+                scope = if (fileContainerName(ty.file, ty.owner)) |name|
+                    .{ .file_namespace = .init(s.files.by_path.getIndex(ty.file.path).?, ty.owner, name) }
+                else |err| if (ty.file == s.file) try s.localMethodScope(ty.owner) else return err;
                 namespace_receiver = obj;
                 target = .decl(member);
                 break :field try p.arguments(call.end, call.data.flags.args_len, &buf);
@@ -42518,15 +42530,32 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         inline_only = inline_only or borrowsEnum(f.args);
     };
     if (namespace_receiver) |obj| {
-        if (obj == .union_value) {
-            const u = named.unions[0] orelse return error.TypeMismatch;
-            const v = obj.union_value;
-            const slot = v.address orelse return error.TypeMismatch;
-            if (sig.passing[0] != .writable or u.fields != v.ty or !slot.writable) return error.TypeMismatch;
-            if (sig.alignments[0] != null or slot.alignment != null) return error.UnsupportedSignature;
-            u.value = .{ .union_pointer = v };
-            frame.local.data = true;
-            inline_only = true;
+        if (obj == .union_slot or obj == .union_value) {
+            if (spec != null) return error.UnsupportedSignature;
+            if (named.unions[0]) |u| {
+                if (u.optional) return error.TypeMismatch;
+                if (sig.passing[0] == .value) {
+                    u.value = try s.unionArgumentValue(obj, u.fields, ordinary);
+                } else {
+                    if (obj != .union_value or sig.passing[0] != .writable) return error.TypeMismatch;
+                    const v = obj.union_value;
+                    const slot = v.address orelse return error.TypeMismatch;
+                    if (u.fields != v.ty or !slot.writable) return error.TypeMismatch;
+                    if (sig.alignments[0] != null or slot.alignment != null) return error.UnsupportedSignature;
+                    u.value = .{ .union_pointer = v };
+                    frame.local.data = true;
+                }
+                inline_only = true;
+            } else {
+                if (!sig.incomplete.isSet(0) or sig.optional_pointers.isSet(0)) return error.TypeMismatch;
+                const first = sig.parameter(0);
+                if (first.passing != .read_only and first.passing != .writable) return error.TypeMismatch;
+                const slot = if (obj == .union_slot) obj.union_slot else obj.union_value.address orelse return error.TypeMismatch;
+                try slot.checkBorrowAlignment(first.alignment);
+                const span = try sig.place(&frame.layout, 0);
+                frame.inputs[span.start] = try incompleteArgument(slot.parent(), first);
+                frame.local.data = true;
+            }
         } else if (obj == .packed_value or obj == .packed_words) {
             if (spec) |g| {
                 const param = g.params[0];

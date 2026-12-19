@@ -2792,6 +2792,53 @@ test "tagged union construction leaves namespace members cold until lookup" {
     try testing.expectError(error.OutOfRange, session.compile(start ++ decl ++ "const v = U{ .a = 256 }; _ = v; return 7; }", "start"));
 }
 
+test "union receivers snapshot values before later arguments and borrow pointers in place" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const mode =
+        \\const Mode = union(enum) {
+        \\    off, on: u8,
+        \\    fn score(m: Mode, n: u8) u8 { return m.on + n; }
+        \\    fn read(m: *const Mode) u8 { return m.on; }
+        \\    fn set(m: *Mode) u8 { m.on = 7; return m.on; }
+        \\    fn aligned(m: *align(8) const Mode) u8 { return m.on; }
+        \\};
+    ;
+    try tests.checkSource(&session, mode ++
+        \\export fn start() u8 {
+        \\    var m: Mode = undefined;
+        \\    m = Mode{ .on = 35 };
+        \\    const n = m.score(m.set());
+        \\    if (m.read() != 7) return 1;
+        \\    return n;
+        \\}
+    , "start", 42);
+    const head = mode ++ "export fn start() u8 { const m = Mode{ .on = 35 }; return m.";
+    try tests.checkSource(&session, head ++ "read(); }", "start", 35);
+    try testing.expectError(error.TypeMismatch, session.begin(head ++ "set(); }", "start"));
+    try testing.expectError(error.TypeMismatch, session.begin(head ++ "aligned(); }", "start"));
+}
+
+test "a union value resolves its method in the declaring file" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    try tests.checkFiles(&session, &.{
+        .{ .path = "root.zig", .bytes =
+        \\const Mode = @import("mode.zig").Mode;
+        \\fn run(m: Mode) u8 { return m.score(7); }
+        \\export fn start() u8 { return run(.{ .on = 35 }); }
+        },
+        .{ .path = "mode.zig", .bytes =
+        \\pub const Mode = union(enum) {
+        \\    off, on: u8,
+        \\    pub fn score(m: Mode, n: u8) u8 {
+        \\        return switch (m) { .off => n, .on => |x| x + n };
+        \\    }
+        \\};
+        },
+    }, "start", 42);
+}
+
 test "union layout, construction and methods follow namespace edits" {
     var session = Session.init(gpa);
     defer session.deinit();
