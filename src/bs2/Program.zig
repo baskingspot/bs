@@ -6344,6 +6344,7 @@ pub const Signature = struct {
             if (param.ty == .type_of) {
                 const i = param.ty.type_of;
                 const source = sig.instance[i];
+                if (source == .inferred_pointer and !param.optional) return sig.pointerParameter(index, source.inferred_pointer);
                 if (source == .inferred_single and !param.optional) {
                     sig.passing[index] = sig.passing[i];
                     sig.alignments[index] = sig.alignments[i];

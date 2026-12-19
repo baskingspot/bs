@@ -24178,6 +24178,15 @@ fn unpackMask(s: *Sema, mask: ir.Ref) !Local {
     return .{ .bool_lanes = refs };
 }
 
+fn nameDescriptors(s: *Sema, fields: Program.StructFields, start: usize, end: usize, elem: Program.Element) !Sequence {
+    const seq = try s.arrayStorage(elem, end - start, null);
+    for (start..end, 0..) |index, slot| {
+        const name = (try s.fieldNameValue(fields, index)).sequence;
+        try s.storePair(seq.ptr, @intCast(slot * elem.layout().size), name.ptr, name.len);
+    }
+    return seq;
+}
+
 fn arrayInitializer(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref) !Local {
     const p = &s.file.program;
     const i = rhs.toIndex().?;
@@ -24192,11 +24201,7 @@ fn arrayInitializer(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref) !Local {
         if (source != .field_names) break :names_copy;
         const fields = source.field_names;
         const start, const end = try s.comptimeSliceBounds(op, op.slice_end.start, 2, fields.len());
-        const seq = try s.arrayStorage(string_element, end - start, null);
-        for (start..end, 0..) |index, slot| {
-            const name = (try s.fieldNameValue(fields, index)).sequence;
-            try s.storePair(seq.ptr, @intCast(slot * string_element.layout().size), name.ptr, name.len);
-        }
+        const seq = try s.nameDescriptors(fields, start, end, string_element);
         return s.checkArrayValue(ty, .{ .sequence = seq });
     }
     // Borrow a direct dereference so coercion drops an erased sentinel before allocation.
@@ -47894,6 +47899,11 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
     else
         try s.localAt(arg, depth) orelse return error.TypeMismatch;
     if (target.passing.isSlice()) {
+        if (value == .field_names) {
+            var elem = string_element;
+            elem.slice.sentinel = 0;
+            return arrayAddress(try s.nameDescriptors(value.field_names, 0, value.field_names.len(), elem));
+        }
         if (value == .tuple_pointer) return .{ .sequence = value.tuple_pointer };
         if (value == .empty_tuple_ptr) return arrayAddress((try s.immutableArray(.literal(target.elem, &.{}, target.sentinel()), depth)).sequence);
     }

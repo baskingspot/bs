@@ -24,6 +24,31 @@ test "tagName reads the active type info field" {
     , "start", 53);
 }
 
+test "reflected declarations pass as a slice of sentinel names" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(names: []const [:0]const u8) u8 {
+        \\    if (names.len != 2) return 1;
+        \\    return names[1][0] + 48 - names[0][0];
+        \\}
+        \\export fn start() u8 {
+        \\    const O = opaque { pub const hello = 1; const hidden = 2; pub const bye = 3; };
+        \\    return check(@typeInfo(O).@"opaque".decl_names);
+        \\}
+    , "start", 42);
+}
+
+test "dependent parameters use the inferred slice's pointer and length" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(a: anytype, b: @TypeOf(a)) u8 { return b[1] + a[0]; }
+        \\fn values(a: [:0]const u8, b: [:0]const u8) u8 { return check(a, b); }
+        \\export fn start() u8 { return values("!x", "y\x09"); }
+    , "start", 42);
+}
+
 test "computed field names select storage, declarations and union tags" {
     var s = Session.init(gpa);
     defer s.deinit();
