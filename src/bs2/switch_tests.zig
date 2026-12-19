@@ -84,6 +84,27 @@ test "a catch switch joins a returned slice with a recovery string" {
     , "start", 315);
 }
 
+test "switch joins null and borrowed slices on live edges" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(n: u8, a: []const u8, b: []const u8) u8 {
+        \\    const view = switch (n) {
+        \\        0 => null,
+        \\        1 => a,
+        \\        2 => b,
+        \\        else => unreachable,
+        \\    };
+        \\    if (view == null) return 7;
+        \\    const bytes = view.?;
+        \\    return bytes[bytes.len - 1];
+        \\}
+        \\export fn start() u8 {
+        \\    return pick(0, "x", "y") + pick(1, "\x10", "z") + pick(2, "q", "t\x13");
+        \\}
+    , "start", 42);
+}
+
 test "loop switch pointer captures update the payload and carry writes across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -31,6 +31,25 @@ test "inline error set merges preserve both sides of a fallible result" {
     , "start", 42);
 }
 
+test "slice error locals carry both words and allow an undefined empty pointer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check() !u8 {
+        \\    var result = @as(anyerror![]const u8, &[0]u8{});
+        \\    if ((result catch unreachable).len != 0) return 1;
+        \\    result = "*";
+        \\    const empty = @as([*]u8, undefined)[0..0];
+        \\    var other: error{Bad}![]const u8 = empty;
+        \\    _ = &other;
+        \\    if ((try other).len != 0) return 2;
+        \\    const bytes = try result;
+        \\    return bytes[0];
+        \\}
+        \\export fn start() u8 { return check() catch 3; }
+    , "start", 42);
+}
+
 fn traceFiles(source: [:0]const u8) [3]Session.Source {
     return .{
         .{ .path = "root.zig", .bytes = source },

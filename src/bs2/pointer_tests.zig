@@ -43,6 +43,28 @@ test "comptime distance cannot expose the placement of unrelated allocations" {
     , "start"));
 }
 
+test "slice peers retain const and drop an unshared generic sentinel" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn compare(comptime T: type, x: T, y: T) bool { return x.ptr == y.ptr and x.len == y.len; }
+        \\inline fn same(x: anytype, y: anytype) bool { return compare(@TypeOf(x, y), x, y); }
+        \\fn check(comptime T: type, comptime end: T, first: bool) u8 {
+        \\    var left: [:end]const T = @as(*const [2:end]T, @ptrFromInt(0x1000));
+        \\    var right: []T = @as(*[3]T, @ptrFromInt(0x2000));
+        \\    _ = .{ &left, &right };
+        \\    const x = if (first) left else right;
+        \\    const y = if (first) right else left;
+        \\    const R = @TypeOf(x);
+        \\    if (R != []const T or @TypeOf(right, left) != R) unreachable;
+        \\    if (!same(@as(R, @as(*const [2:end]T, @ptrFromInt(0x1000))), x)) return 1;
+        \\    if (!same(@as(R, @as(*const [3]T, @ptrFromInt(0x2000))), y)) return 2;
+        \\    return 21;
+        \\}
+        \\export fn start() u8 { return check(u8, 7, true) + check(?*anyopaque, null, true); }
+    , "start", 42);
+}
+
 test "many pointer parameters follow imported record aliases across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
