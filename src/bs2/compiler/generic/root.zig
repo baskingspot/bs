@@ -875,8 +875,9 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
                     return .{ .slice = .{ .parameter = null, .elem = elem, .writable = ptr.flags.is_mutable } };
                 }
                 if (ptr.size != .one) return error.UnsupportedSignature;
-                if (zir.instructions.items(.tag)[@backingInt(end)] == .field_ptr_load) {
-                    _ = try typeExpr(zir, child_expr, elem, params);
+                const field = zir.instructions.items(.tag)[@backingInt(end)] == .field_ptr_load;
+                if (field or try Callback.factoryPointer(&zir, body, result)) {
+                    if (field) _ = try typeExpr(zir, child_expr, elem, params);
                     return .{ .pointer = .{ .child = .{ .named = end }, .writable = ptr.flags.is_mutable } };
                 }
                 if (body.len != 2) return error.UnsupportedSignature;

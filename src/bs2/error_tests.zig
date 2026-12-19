@@ -9,6 +9,24 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "anytype keeps an indirect integer payload with its error status" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(ok: bool) error{Empty,Invalid}!usize {
+        \\    if (!ok) return error.Invalid;
+        \\    return 0x100000028;
+        \\}
+        \\fn check(result: anytype) u8 {
+        \\    if (result) |n| return if (n == 0x100000028) 40 else 0 else |err| return if (err == error.Invalid) 2 else 0;
+        \\}
+        \\export fn start() u8 {
+        \\    const bad = read(false);
+        \\    return check(bad) + check(read(true));
+        \\}
+    , "start", 42);
+}
+
 test "a saved fallible slice keeps its status separate from the descriptor" {
     var s = Session.init(gpa);
     defer s.deinit();

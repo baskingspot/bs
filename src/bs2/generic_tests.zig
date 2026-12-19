@@ -8,6 +8,42 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an array pointer result uses the enclosing factory's element type" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Buffer(comptime T: type) type {
+        \\    return struct {
+        \\        pub fn first(items: []T, comptime n: usize) *[n]T { return items[0..n]; }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    var items = [_]u16{ 1, 2, 3 };
+        \\    const pair = Buffer(u16).first(&items, 2);
+        \\    pair[1] = 500;
+        \\    return items[1] + pair.len;
+        \\}
+    , "start", 502);
+}
+
+test "a generic parameter points to a specialized factory record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum { other };
+        \\fn Box(comptime T: type) type { return Make(T, null); }
+        \\fn Make(comptime T: type, comptime mode: ?Mode) type {
+        \\    return struct { n: T, const choice = mode; };
+        \\}
+        \\fn put(b: *Box(u8), comptime n: u8) void { b.n = n; }
+        \\export fn start() u8 {
+        \\    var b: Box(u8) = .{ .n = 1 };
+        \\    put(&b, 42);
+        \\    return b.n;
+        \\}
+    , "start", 42);
+}
+
 test "a generic method takes a writable slice of its captured enum" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

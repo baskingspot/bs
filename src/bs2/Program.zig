@@ -6759,6 +6759,11 @@ pub const Signature = struct {
     }
 
     fn fixedArrayLen(instance: []const Argument, p: *const Program, array: generic.Array, len: u64, resolver: anytype) !FixedArray {
+        if (@TypeOf(resolver) != @TypeOf(null)) if (array.elem.toIndex()) |i| if (generic.captureSlot(p.zir, i)) |slot| {
+            const elem = try resolver.capturedSliceElement(slot);
+            if (elem != .scalar or elem.scalar != .integer) return error.UnsupportedSignature;
+            return .init(elem.scalar.integer, len);
+        };
         const elem = if (@TypeOf(resolver) != @TypeOf(null) and array.elem.toIndex() != null and p.namedSignatureType(array.elem.toIndex().?)) blk: {
             const ty = try resolver.signatureType(array.elem);
             if (ty != .integer) return error.UnsupportedSignature;
@@ -7258,6 +7263,8 @@ pub const Signature = struct {
             }
             if (ptr.child == .named) {
                 const i = ptr.child.named;
+                if (@TypeOf(resolver) != @TypeOf(null) and (p.tag(i) == .call or p.tag(i) == .field_call))
+                    return sig.setElement(index, try resolver.factoryPointee(i));
                 if (@TypeOf(resolver) != @TypeOf(null) and !param.optional and try sig.siblingArrayParameter(index, p, i.toRef(), sig.passing[index], resolver)) return;
                 if (p.tag(i) != .field_ptr_load) {
                     const self = if (@TypeOf(resolver) != @TypeOf(null)) try resolver.selfType(i.toRef(), index == 0) else null;
@@ -7579,7 +7586,8 @@ pub const Signature = struct {
                 if (spec.wrapper != .plain) return error.UnsupportedSignature;
                 sig.result = .{ .array = try arrayResult(sig.instance, p, array, resolver) };
             } else {
-                const ty = try fixedArray(sig.instance, p, array);
+                const len = try dimension(sig.instance, p, array.params, array.len, 0);
+                const ty = try fixedArrayLen(sig.instance, p, array, len, resolver);
                 const ptr = Result.arrayPointer(ty, array.mode);
                 sig.result = switch (spec.wrapper) {
                     .plain => .{ .single = ptr },

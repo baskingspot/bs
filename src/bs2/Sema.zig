@@ -60169,8 +60169,10 @@ const ArgumentBinding = struct {
         }
         if (value == .fallible) {
             const call = value.fallible;
+            // A full-width scalar also needs its result slot on the success edge.
+            const indirect_scalar = call.ty == .error_scalar and call.result_ptr != null;
             // An open set needs its identity beside the status, just as at a branch join.
-            if (captured.open or ((call.ty == .error_slice or call.ty == .error_record or call.ty == .error_tagged or call.ty == .error_optional_single) and call.ty.errors() != null)) {
+            if (captured.open or ((indirect_scalar or call.ty == .error_slice or call.ty == .error_record or call.ty == .error_tagged or call.ty == .error_optional_single) and call.ty.errors() != null)) {
                 if (call.borrows_local) frame.local.data = true;
                 const saved = try s.arena.create(Local);
                 saved.* = if (captured.open) try s.identityUnion(call, &captured) else value;
