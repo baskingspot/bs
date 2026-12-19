@@ -1585,6 +1585,21 @@ test "factory array lengths reflect the captured enum's declared names" {
     try tests.checkFiles(&s, &files, "start", 1008);
     files[1].bytes = holder ++ " enum(u8) { a };";
     try testing.expectError(error.BranchQuotaExceeded, s.beginFiles(&files, "start"));
+
+    files[2].bytes = lib ++
+        \\    const n = @typeInfo(T).@"enum".field_names.len;
+        \\    var values = @typeInfo(T).@"enum".field_values[1..n].*;
+        \\    values[0] = values[1] + 2;
+        \\    if (values[0] != 4) @compileError("wrong element");
+        \\    if (@typeInfo(T).@"enum".field_values[1] != 1) @compileError("aliased reflection");
+        \\    const size = values.len + 1;
+        \\    return struct { pub const count: comptime_int = size; };
+        \\}
+    ;
+    files[1].bytes = holder ++ " enum(u8) { a, b, c, d };";
+    try tests.checkFiles(&s, &files, "start", 1008);
+    files[1].bytes = holder ++ " enum(u8) { a, b };";
+    try testing.expectError(error.IndexOutOfBounds, s.beginFiles(&files, "start"));
 }
 
 test "imported extern records place named packed fields, aliases and arrays in declaration order" {

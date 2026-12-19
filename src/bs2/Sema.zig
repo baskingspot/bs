@@ -20450,6 +20450,11 @@ fn inferredValue(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref, initial: Local, captur
         try s.bindMutableAggregate(dest, value);
         return null;
     }
+    if (s.type_result and value == .literal_view and !value.literal_view.pointer and value.literal_view.dims.len == 1) {
+        const values = try s.arena.dupe(Number, value.literal_view.values);
+        try s.locals.put(s.arena, dest, .{ .comptime_array = .{ .runtime_depth = s.runtime_depth, .slots = .{ .numbers = values } } });
+        return null;
+    }
     if (value == .slice_address) {
         try s.locals.put(s.arena, dest, value);
         return null;
@@ -28378,6 +28383,19 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         return .typed(.{ .integer = byte }, try s.coerce(.{ .literal = value }, byte));
     }
     if (base == .literal_view) return base.literal_view.subscriptValue(s, op, start_ref, depth);
+    if (base == .comptime_array and base.comptime_array.slots == .numbers and op == .elem_ptr_load) {
+        const values = base.comptime_array.slots.numbers;
+        return numberLocal(values[try s.tupleIndex(start_ref, depth, values.len)]);
+    }
+    if (base == .enum_values and (op == .slice_end or op == .slice_length)) {
+        const e = base.enum_values;
+        const start, const end = try s.comptimeSliceBounds(op, start_ref, depth, e.fields.count());
+        const values = try s.arena.alloc(Number, end - start);
+        for (values, start..) |*value, index| value.* = e.number(index);
+        const dims = try s.arena.alloc(LiteralView.Dim, 1);
+        dims[0] = .{ .len = values.len, .stride = 1 };
+        return .{ .literal_view = .{ .values = values, .dims = dims, .pointer = true } };
+    }
     if (base == .type_list) {
         const values = base.type_list.values;
         if (op == .elem_ptr_load) return values[try s.tupleIndex(start_ref, depth, values.len)];
@@ -29063,11 +29081,12 @@ const LiteralView = struct {
 const InlineArray = struct {
     const Type = struct { ref: Inst.Ref, scope: ?names.Container = null };
     runtime_depth: u32,
-    slots: union(enum) { scalars: struct { lane: Program.Scalar, values: []?u64 }, names: []?[]const u8, types: []?Type },
+    slots: union(enum) { scalars: struct { lane: Program.Scalar, values: []?u64 }, names: []?[]const u8, types: []?Type, numbers: []Number },
 
     fn len(a: InlineArray) usize {
         return switch (a.slots) {
             .scalars => |items| items.values.len,
+            .numbers => |items| items.len,
             .names => |items| items.len,
             .types => |items| items.len,
         };
@@ -32611,8 +32630,14 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
             return;
         };
         if (try s.packedVariable(store.lhs)) |target| return target.store(s, store.rhs, null, conditional);
-        if (s.pointerLocal(store.lhs)) |local| if (local == .comptime_element) {
-            const elem = local.comptime_element;
+        const element: ?@FieldType(Local, "comptime_element") = blk: {
+            if (s.pointerLocal(store.lhs)) |local| if (local == .comptime_element) break :blk local.comptime_element;
+            const target = s.elementTarget(store.lhs) orelse break :blk null;
+            const array = s.locals.get(target.lhs) orelse break :blk null;
+            if (array != .comptime_array or array.comptime_array.slots != .numbers) break :blk null;
+            break :blk .{ .array = array.comptime_array, .index = try s.tupleIndex(target.rhs, 0, array.comptime_array.len()) };
+        };
+        if (element) |elem| {
             if (conditional != null or s.query_depth != 0 or s.runtime_depth != elem.array.runtime_depth) return error.RuntimeArgument;
             switch (elem.array.slots) {
                 .scalars => |items| {
@@ -32624,6 +32649,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
                     };
                 },
                 .names => |items| items[elem.index] = try s.stringArgument(store.rhs, 0),
+                .numbers => |items| items[elem.index] = try s.comptimeInteger(try s.infer(store.rhs, 0, null)),
                 .types => |items| {
                     const value = try s.typeInitializer(store.rhs) orelse return error.Uninitialized;
                     items[elem.index] = switch (value) {
@@ -32634,7 +32660,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
                 },
             }
             return;
-        };
+        }
         if (s.locals.get(store.lhs)) |local| switch (local) {
             .record_pointer_slot => |slot| {
                 if (conditional != null) return error.UnsupportedBody;
@@ -48406,6 +48432,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (obj == .function_attrs and std.mem.eql(u8, name, "varargs")) return .{ .boolean = try s.add(try s.constant(@intFromBool(obj.function_attrs.varargs), byte)) };
     if (obj == .param_attrs and std.mem.eql(u8, name, "noalias")) return .{ .boolean = try s.add(try s.constant(@intFromBool(obj.param_attrs), byte)) };
     if (obj == .type_list and std.mem.eql(u8, name, "len")) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.type_list.values.len, usize_type)));
+    if (obj == .comptime_array and std.mem.eql(u8, name, "len")) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.comptime_array.len(), usize_type)));
     if (obj == .literal_view and obj.literal_view.dims.len != 0 and std.mem.eql(u8, name, "len")) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.literal_view.dims[0].len, usize_type)));
     if (obj == .tuple_attrs and std.mem.eql(u8, name, "comptime")) return .{ .boolean = try s.coerce(.{ .literal = @intFromBool(obj.tuple_attrs.fixed != null) }, byte) };
     if (obj == .enum_type) return s.enumValue(i, obj.enum_type, .{ .enum_literal = name });
