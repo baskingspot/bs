@@ -1770,9 +1770,9 @@ pub fn plan(records: anytype, local: LocalArguments, result: anytype) !Plan {
                 // even when a constructor copies them into its result.
                 if (arg.value_slot) |slot| {
                     p.require_unused.set(slot);
-                } else if (arg.local_sequence or (arg.base != null and arg.owned and arg.local)) {
-                    // The sequence or binding already borrows locally, but
-                    // its context can outlive it. Check the resolved callees.
+                } else if (arg.local_sequence or (arg.base != null and arg.owned)) {
+                    // The context can outlive an owned receiver even when
+                    // its inline bytes are the only local source.
                     p.check_context = true;
                 } else if (arg.base != null and !arg.owned and !arg.local_address and !arg.local) {
                     p.mark.set(i);
@@ -2124,10 +2124,10 @@ fn transfer(expected: *Plan, records: []const Argument, source: ?usize, kind: en
             .handle, .handle_with_slice => if (source != i or dest.ty == .handle_with_slice) {
                 if (dest.value_slot) |slot| {
                     expected.require_unused.set(slot);
-                } else if (dest.local_sequence or (dest.local and dest.base != null and dest.owned)) {
+                } else if (dest.local_sequence or (dest.base != null and dest.owned)) {
                     expected.check_context = true;
                 } else {
-                    if (dest.base == null or dest.owned or dest.local_address or dest.local) return error.UnsupportedBody;
+                    if (dest.base == null or dest.local_address or dest.local) return error.UnsupportedBody;
                     expected.mark.set(i);
                 }
             },

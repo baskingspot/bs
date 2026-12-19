@@ -4497,6 +4497,33 @@ test "an owned loop receiver still needs a non-retaining context on every revisi
     try tests.checkSource(&s, consume, "start", 43);
 }
 
+test "an owned receiver can mutate inline bytes but cannot publish them through its context" {
+    const source =
+        \\const Sink = struct { saved: ?[]u8 };
+        \\const Buffer = struct {
+        \\    ctx: *anyopaque,
+        \\    bytes: [2]u8,
+        \\    fn bump(self: *Buffer) void { change(self); }
+        \\};
+        \\fn forward(ctx: *anyopaque) u8 {
+        \\    var b = Buffer{ .ctx = ctx, .bytes = .{ 37, 5 } };
+        \\    b.bump();
+        \\    return b.bytes[0];
+        \\}
+        \\export fn start() u8 { var sink = Sink{ .saved = null }; return forward(&sink); }
+        \\fn change(b: *Buffer) void {
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, source ++ "b.bytes[0] += b.bytes[1]; }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++
+        \\    const sink: *Sink = @ptrCast(@alignCast(b.ctx));
+        \\    sink.saved = &b.bytes;
+        \\}
+    , "start"));
+    try testing.expectEqual(9, s.diagnostic.?.location.line);
+}
+
 test "an owned receiver can use its local slice but cannot publish it through its context" {
     const source =
         \\const R = struct { buf: ?[]u8 };
