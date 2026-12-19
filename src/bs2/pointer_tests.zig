@@ -10,6 +10,25 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "the address of a pointer parameter names a stable slot holding the pointer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Footer = struct { value: usize };
+        \\fn addr(p: *Footer) u8 {
+        \\    const a = @intFromPtr(&p);
+        \\    if (a == @intFromPtr(p)) return 1;
+        \\    if (a != @intFromPtr(&p)) return 2;
+        \\    const q: *const usize = @ptrFromInt(a);
+        \\    return if (q.* == @intFromPtr(p)) 42 else 3;
+        \\}
+        \\export fn start() u8 {
+        \\    var x: Footer = .{ .value = 4 };
+        \\    return addr(&x);
+        \\}
+    , "start", 42);
+}
+
 test "an empty list initializer leaves its many pointer undefined without borrowing storage" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

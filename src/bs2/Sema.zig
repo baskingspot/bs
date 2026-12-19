@@ -2117,7 +2117,7 @@ reads: std.ArrayList(Program.Read),
 // so small scopes can search without hashing or touching the large values.
 locals: std.array_hash_map.Auto(Inst.Ref, Local),
 // A binding owns its slot even if another binding shares its SSA value.
-scalar_addresses: std.AutoHashMapUnmanaged(Inst.Ref, ScalarPointer),
+const_addresses: std.AutoHashMapUnmanaged(Inst.Ref, union(enum) { scalar: ScalarPointer, pointer_slot: ir.Ref }),
 // Borrow the initializer refs of const arrays in this lowering only. A
 // comptime slice can select literals without reading poisoned neighbors.
 const_arrays: std.AutoHashMapUnmanaged(Inst.Ref, []const Inst.Ref),
@@ -2286,7 +2286,7 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .replaying = false,
         .reads = .empty,
         .locals = .empty,
-        .scalar_addresses = .empty,
+        .const_addresses = .empty,
         .const_arrays = .empty,
         .scratch_tables = .empty,
         .resolved_enums = .empty,
@@ -12893,8 +12893,21 @@ fn borrowConst(s: *Sema, ref: Inst.Ref) !void {
     if (local.* == .float or local.* == .boolean) {
         const ty: Program.Scalar = if (local.* == .float) .{ .float = s.values.items[local.float].width } else .boolean;
         const ptr = try s.stackScalar(ty, if (local.* == .float) local.float else local.boolean, ty.layout().alignment);
-        try s.scalar_addresses.put(s.arena, ref, .{ .ptr = ptr, .ty = ty, .writable = false });
+        try s.const_addresses.put(s.arena, ref, .{ .scalar = .{ .ptr = ptr, .ty = ty, .writable = false } });
         return;
+    }
+    if (use == .as_integer and s.evaluation.depth == 0) {
+        const address: ?ir.Ref = switch (local.*) {
+            .incomplete_pointer => |ptr| ptr.ptr,
+            .record => |r| if (r.borrow != .none) r.ptr else null,
+            .pointer => |ptr| ptr.ptr,
+            else => null,
+        };
+        if (address) |value| {
+            const slot = try s.stackInteger(.{ .ty = usize_type, .ref = value }, false);
+            try s.const_addresses.put(s.arena, ref, .{ .pointer_slot = slot.ptr });
+            return;
+        }
     }
     if (local.* != .integer or local.integer != .value) return;
     const value = &local.integer.value;
@@ -26642,7 +26655,9 @@ fn pointerLocal(s: *const Sema, ref: Inst.Ref) ?Local {
         const local = s.locals.get(binding) orelse return null;
         return if (local == .descriptor) local else null;
     }
-    if (p.tag(i) == .ref) if (s.scalar_addresses.get(p.data(i).un_tok.operand)) |addr| return .{ .scalar_ptr = addr };
+    if (p.tag(i) == .ref) if (s.const_addresses.get(p.data(i).un_tok.operand)) |addr| {
+        if (addr == .scalar) return .{ .scalar_ptr = addr.scalar };
+    };
     if (p.tag(i) != .optional_payload_unsafe_ptr) return null;
     const slot = s.locals.get(p.data(i).un_node.operand) orelse return null;
     return if (slot == .optional_slot) slot.optional_slot.address() else null;
@@ -28225,7 +28240,7 @@ fn bindMutableAggregate(s: *Sema, ref: Inst.Ref, initial: Local) !void {
             // A named union's address can cross a call. Even the first
             // read on a back edge may see another tag or a local pointer.
             if (value.union_value.address) |slot| {
-                if (s.file.program.addresses.get(ref) == .explicit and (fileContainerName(v.ty.file, v.ty.owner) catch null) != null) {
+                if ((s.file.program.addresses.get(ref) orelse .implicit) != .implicit and (fileContainerName(v.ty.file, v.ty.owner) catch null) != null) {
                     value = .{ .union_slot = slot };
                     value.union_slot.borrows_local = v.ty.pointer_payload;
                 }
@@ -65307,6 +65322,9 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
                 if (s.evaluation.depth != 0) return error.RuntimeArgument;
                 if (s.query_depth == 0) s.retention.stores_descriptor = true;
                 // &p names the slot. localAt would load its current pointee address.
+                if (p.tag(idx) == .ref) if (s.const_addresses.get(p.data(idx).un_tok.operand)) |addr| {
+                    if (addr == .pointer_slot) return Operand.typed(usize_type, addr.pointer_slot);
+                };
                 if (s.locals.get(operand)) |local| switch (local) {
                     .cursor => |cursor| return Operand.typed(usize_type, cursor.slot),
                     .record_pointer_slot => |slot| return Operand.typed(usize_type, slot.ptr),
