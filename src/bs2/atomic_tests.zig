@@ -148,6 +148,46 @@ test "atomic enum exchanges share storage with ordinary accesses and preserve th
     }) |bad| try testing.expectError(error.TypeMismatch, s.begin(prefix ++ bad ++ " return 0; }", "start"));
 }
 
+test "atomic loads of optional callbacks preserve the checked pointer and null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Id = enum(u32) { first, second };
+        \\const Out = extern struct { n: usize };
+        \\const Callback = *align(1) const fn (Id, *Out) callconv(.c) usize;
+        \\fn read(id: Id, out: *Out) callconv(.c) usize { return if (id == .second) out.n else 0; }
+        \\export fn start() usize {
+        \\    var out: Out = .{ .n = 37 };
+        \\    const ptr = @atomicLoad(?Callback, &slot, .unordered);
+        \\    if (ptr) |f| return f(.second, &out);
+        \\    return 19;
+        \\}
+        \\var slot: ?Callback =
+    ;
+    try tests.checkSource(&s, prefix ++ "&read;", "start", 37);
+    try tests.checkSource(&s, prefix ++ "null;", "start", 19);
+
+    const types =
+        \\const F = *const fn (usize) usize;
+        \\const G = *const fn (u32) usize;
+        \\const C = *const fn (usize) callconv(.c) usize;
+        \\var slot: ?F
+    ;
+    const load = " = null; export fn start() u8 { _ = @atomicLoad(";
+    const end = "); return 0; }";
+    const equivalent = types ++ load ++ "?Alias, &slot, .acquire" ++ end ++ "const Alias = *const fn (";
+    try tests.checkSource(&s, equivalent ++ "usize) usize;", "start", 0);
+    try testing.expectError(error.TypeMismatch, s.begin(equivalent ++ "u32) usize;", "start"));
+    inline for (.{ "?G", "?C", "F", "usize", "u32" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.begin(types ++ load ++ ty ++ ", &slot, .acquire" ++ end, "start"));
+    }
+    inline for (.{ "release", "acq_rel" }) |order| {
+        try testing.expectError(error.TypeMismatch, s.begin(types ++ load ++ "?F, &slot, ." ++ order ++ end, "start"));
+    }
+    try tests.checkSource(&s, types ++ " align(8)" ++ load ++ "?F, &slot, .seq_cst" ++ end, "start", 0);
+    try testing.expectError(error.TypeMismatch, s.begin(types ++ " align(4)" ++ load ++ "?F, &slot, .seq_cst" ++ end, "start"));
+}
+
 test "atomic order restrictions and pointer identity" {
     var s = Session.init(gpa);
     defer s.deinit();

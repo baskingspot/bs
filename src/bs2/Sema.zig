@@ -18012,7 +18012,7 @@ fn localCallee(s: *Sema, ref: Inst.Ref, depth: u32) !?Local {
     if (try s.findLocal(ref)) |value| return value;
     const p = &s.file.program;
     const i = ref.toIndex() orelse return null;
-    if (error_flow.isCall(p.tag(i)) or builtinExtern(p, ref) != null or p.tag(i) == .block or p.tag(i) == .load or p.tag(i) == .optional_payload_safe or p.tag(i) == .elem_ptr_load or p.tag(i) == .elem_ptr_node or s.localProjection(ref) != null) {
+    if (error_flow.isCall(p.tag(i)) or builtinExtern(p, ref) != null or p.tag(i) == .block or p.tag(i) == .load or p.tag(i) == .optional_payload_safe or p.tag(i) == .optional_payload_unsafe or p.tag(i) == .elem_ptr_load or p.tag(i) == .elem_ptr_node or s.localProjection(ref) != null) {
         const value = try s.infer(ref, depth + 1, null);
         return value;
     }
@@ -26698,6 +26698,23 @@ fn lowerAtomic(s: *Sema, comptime Args: type, inst: Inst.Index, depth: u32) !Loc
         else => unreachable,
     };
     if (invalid) |message| return s.invalidOrder(data.src_node, 1, message);
+    if (Args == Inst.AtomicLoad) if (try p.optionalCallbackAlias(args.elem_type)) |alias| {
+        const binding = try s.globalBinding(args.ptr) orelse return error.TypeMismatch;
+        const g = binding.dependency.kind.global;
+        if (g.storage != .direct or g.ty != .callback) return error.TypeMismatch;
+        try checkAlignment(g.ty, g.alignment, null);
+        // Record the binding before resolving parameters can visit namespaces.
+        const ptr = try s.dataAddress(binding);
+        if (alias.signature != g.ty.callback) {
+            const expected = try s.callbackParams(alias.signature);
+            if (!try expected.matches(s, try s.callbackParams(g.ty.callback), true)) return error.TypeMismatch;
+        }
+        try s.reads.append(s.arena, .declSource(p, alias.index));
+        return .{ .optional_callback = .{
+            .signature = alias.signature,
+            .ptr = try s.add(.{ .width = .qword, .kind = .{ .atomic_load = ptr } }),
+        } };
+    };
     const op = if (Args == Inst.AtomicRmw) std.meta.stringToEnum(std.lang.AtomicRmwOp, try literalName(p, args.operation)) orelse return error.MissingMember else {};
     if (Args == Inst.AtomicRmw) if (s.pointerLocal(args.ptr)) |addr| {
         if (addr == .scalar_ptr and addr.scalar_ptr.ty == .float) return s.floatRmw(addr.scalar_ptr, args.operand, op, depth);

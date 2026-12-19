@@ -268,8 +268,9 @@ fn checkAttributes(p: *const Program, decl: Decl) !void {
     if (decl.linkage == .@"extern" or (decl.is_threadlocal and decl.linksection_body != null)) return error.UnsupportedDeclaration;
     if (!p.isFunctionDecl(decl) and !(decl.kind == .@"const" and decl.linksection_body == null and p.selfInitializer(decl))) {
         const ty = decl.type_body orelse return error.UnsupportedDeclaration;
-        if (ty.len != 1) return error.UnsupportedDeclaration;
-        _ = intType(try p.result(ty)) catch return error.UnsupportedDeclaration;
+        if (ty.len == 1) {
+            _ = intType(try p.result(ty)) catch return error.UnsupportedDeclaration;
+        } else if (decl.kind != .@"var" or decl.linksection_body != null or !try p.namedOptionalBody(ty)) return error.UnsupportedDeclaration;
     }
     _ = try p.declAlignment(decl);
 }
@@ -2412,6 +2413,25 @@ pub fn selfInitializer(p: *const Program, decl: Decl) bool {
     return ty == body[0].toRef();
 }
 
+fn namedOptionalBody(p: *const Program, body: []const Inst.Index) !bool {
+    return body.len == 3 and p.tag(body[0]) == .decl_val and p.tag(body[1]) == .optional_type and
+        p.data(body[1]).un_node.operand == body[0].toRef() and try p.result(body) == body[1].toRef();
+}
+
+pub fn optionalCallbackAlias(p: *const Program, ref: Inst.Ref) !?struct { index: usize, signature: *const Signature } {
+    const ty = try p.typeOperand(ref);
+    const child = try p.optionalName(ty) orelse return null;
+    if (p.tag(child.toIndex().?) != .decl_val) return null;
+    if (p.comptimeBody(ref)) |body| if (!try p.namedOptionalBody(body)) return error.UnsupportedSignature;
+    const index = p.decls.getIndex(try p.declName(child)) orelse return null;
+    const alias = p.decls.values()[index];
+    if (alias.kind != .@"const" or alias.linkage != .normal or alias.type_body != null) return null;
+    const body = alias.value_body orelse return null;
+    const sig = try p.callbackType(body[0], body) orelse return null;
+    try p.checkDecl(alias);
+    return .{ .index = index, .signature = sig };
+}
+
 pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anytype) !Global {
     try p.checkDecl(decl);
     const exported = owner == null and p.exportedData(decl);
@@ -2423,15 +2443,9 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
         const declared = try p.result(annotation);
         if (annotation.len == 1) return p.scalarGlobal(decl, body[0 .. body.len - 1], declared, operand);
         const last = annotation[annotation.len - 2];
-        if (owner == null and decl.kind == .@"var" and annotation.len == 3 and declared == last.toRef() and
-            p.tag(last) == .optional_type and p.data(last).un_node.operand == annotation[0].toRef() and p.tag(annotation[0]) == .decl_val)
-        {
-            const alias = p.decls.get(try p.declName(annotation[0].toRef())) orelse return error.UnsupportedSignature;
-            if (alias.kind == .@"const" and alias.linkage == .normal and alias.type_body == null) {
-                if (try p.callbackType(annotation[0], alias.value_body)) |sig| {
-                    try p.checkDecl(alias);
-                    return .{ .ty = .{ .callback = sig }, .storage = .direct, .operand = try p.scalarBody(body), .owner = null, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
-                }
+        if (owner == null and decl.kind == .@"var" and try p.namedOptionalBody(annotation)) {
+            if (try p.optionalCallbackAlias(declared)) |alias| {
+                return .{ .ty = .{ .callback = alias.signature }, .storage = .direct, .operand = try p.scalarBody(body), .owner = null, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
             }
         }
         if (decl.kind == .@"var" and body.len == 1 and operand == .null_value and
