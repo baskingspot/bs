@@ -21,6 +21,7 @@ const Reason = @import("diagnostic").Reason;
 const enum_decl = @import("enum_decl");
 const enum_tags = @import("enum_tags");
 const error_flow = @import("error_flow");
+const error_sets = @import("error_sets");
 const expression_site = @import("expression_site");
 const float_coercion = @import("float_coercion");
 const widerFloat = float_coercion.wider;
@@ -1216,7 +1217,7 @@ const Local = union(enum) {
     undef: Program.TypeValue,
     undef_many: UndefinedMany,
     undef_integer: struct { ty: Int, address: ir.Ref },
-    undef_error: error_flow.Set,
+    undef_error: error_sets.Set,
     undef_union: Program.Result,
     undef_function: *const FunctionType,
     undef_callback: FunctionPointerType,
@@ -1273,14 +1274,14 @@ const Local = union(enum) {
     tagged_field: struct { ptr: ir.Ref, ty: *const Program.Record.Tagged, offset: u32 = 0, frozen: ?*const Comptime.RecordOutput = null, borrows_local: bool, address_only: bool = false, writable: bool = false, input_snapshot: bool = false },
     union_value: UnionValue,
     enum_literal: []const u8,
-    error_set: error_flow.Set,
+    error_set: error_sets.Set,
     inferred_set: *const ErrorUnionType.Inferred,
     error_union_type: ErrorUnionType,
     optional_union_type: ErrorUnionType,
     error_union_info: ErrorUnionType,
-    error_set_info: error_flow.Set,
+    error_set_info: error_sets.Set,
     error_names: ?[]const []const u8,
-    error_literal: error_flow.Value,
+    error_literal: error_sets.Value,
     error_identity: ir.Ref,
     fallible: Emitted,
     open_void: CapturedError,
@@ -1293,12 +1294,12 @@ const Local = union(enum) {
     optional_tagged: Emitted,
     optional_presence: ir.Ref,
     union_status: CapturedError,
-    slice_success: struct { set: error_flow.Set, value: Sequence },
+    slice_success: struct { set: error_sets.Set, value: Sequence },
     captured_error: CapturedError,
     error_slot: struct { ptr: ir.Ref, codes: *ErrorNames },
     optional_error: CapturedError,
     optional_identity: ir.Ref,
-    optional_error_type: error_flow.Set,
+    optional_error_type: error_sets.Set,
     enum_value: EnumValue,
     wide_enum: struct { ty: *const Enum, bits: Wide },
     indexed_enum: EnumValue,
@@ -2004,7 +2005,7 @@ const ErrorUnionType = struct {
             return a.file == b.file and a.func == b.func;
         }
     };
-    set: union(enum) { explicit: error_flow.Set, inferred: *const Inferred },
+    set: union(enum) { explicit: error_sets.Set, inferred: *const Inferred },
     payload: *const Local,
 
     fn sameSet(a: ErrorUnionType, b: ErrorUnionType) bool {
@@ -2064,7 +2065,7 @@ pub const ImportRead = struct {
     const EnumConstant = struct { file: []const u8, parent: []const u8, definition: []const u8, member: []const u8 };
     const LayoutScope = union(enum) { value, field: u32 };
     const LayoutRead = struct { index: u32, scope: LayoutScope };
-    const Query = union(enum) { bind, zon: []const u8, type_name: []const u8, equal: names.Path, equal_file, layout: LayoutRead, enum_constant: EnumConstant, error_set: struct { set: error_flow.Set, argument: ?names.Path, ordered: bool = false } };
+    const Query = union(enum) { bind, zon: []const u8, type_name: []const u8, equal: names.Path, equal_file, layout: LayoutRead, enum_constant: EnumConstant, error_set: struct { set: error_sets.Set, argument: ?names.Path, ordered: bool = false } };
 };
 const ImportObservation = struct { read: ImportRead, reached: Target };
 
@@ -8174,7 +8175,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 }
                 if (ty == .error_slice) {
                     const value = try s.sequenceAs(cast.operand, ty.error_slice.payload, 0);
-                    const set: error_flow.Set = if (ty.errors()) |e| e.explicit() else .all;
+                    const set: error_sets.Set = if (ty.errors()) |e| e.explicit() else .all;
                     try s.locals.put(s.arena, ref, .{ .slice_success = .{ .value = value, .set = set } });
                     continue;
                 }
@@ -16272,10 +16273,10 @@ const NamedParams = struct {
                 try params.mergeResult(builder, bin.lhs, depth + 1);
                 try params.mergeResult(builder, bin.rhs, depth + 1);
             },
-            .error_set_decl => try builder.add((try Program.ErrorSet.literal(p, i)).members),
+            .error_set_decl => try builder.merge.add((try Program.ErrorSet.literal(p, i)).members),
             .decl_val, .field_ptr_load => {
                 const sibling = if (p.tag(i) == .decl_val) try params.siblingSet(ref) else null;
-                try builder.add((sibling orelse try params.resolveSet(ref)).members);
+                try builder.merge.add((sibling orelse try params.resolveSet(ref)).members);
             },
             else => return error.UnsupportedSignature,
         }
@@ -17136,7 +17137,7 @@ const SetWalk = struct {
         for (body[0 .. body.len - 3]) |i| switch (p.tag(i)) {
             .dbg_stmt => {},
             .ref => if (p.data(i).un_tok.operand != params[0].inst.toRef()) return error.UnsupportedSignature,
-            .error_set_decl => try builder.add((try Program.ErrorSet.literal(p, i)).members),
+            .error_set_decl => try builder.merge.add((try Program.ErrorSet.literal(p, i)).members),
             .merge_error_sets => {
                 const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
                 for ([_]Inst.Ref{ bin.lhs, bin.rhs }) |operand| switch (p.tag(operand.toIndex() orelse return error.UnsupportedSignature)) {
@@ -17180,11 +17181,11 @@ const SetWalk = struct {
 
 // Calls rebind their signatures. A leaf must replay the path itself, including
 // every namespace reached through aliases, even when membership is unchanged.
-fn importSet(s: *Sema, owner: *const Files.File, target: names.Path, argument: ?names.Path, order: u32, call: ?*std.ArrayList(Files.Namespace)) !error_flow.Set {
+fn importSet(s: *Sema, owner: *const Files.File, target: names.Path, argument: ?names.Path, order: u32, call: ?*std.ArrayList(Files.Namespace)) !error_sets.Set {
     var walk: SetWalk = .{ .sema = s };
     var builder: Program.SetBuilder = .empty;
     if (argument) |arg| try walk.apply(&builder, owner, target, arg) else try walk.visit(&builder, &owner.program, target);
-    const set: error_flow.Set = if (builder.open) .all else (try builder.finish(s.symbols)).explicit();
+    const set: error_sets.Set = if (builder.open) .all else (try builder.finish(s.symbols)).explicit();
     if (call) |reached| {
         try reached.appendSlice(s.arena, walk.reached.items);
     } else {
@@ -18848,13 +18849,13 @@ fn bindRootContainer(s: *Sema, index: usize, ref: Inst.Ref, ty: Local) !void {
     try s.locals.put(s.arena, ref, ty);
 }
 
-fn namedErrorSet(s: *Sema, path: names.Path) !error_flow.Set {
+fn namedErrorSet(s: *Sema, path: names.Path) !error_sets.Set {
     const set = try s.importSet(s.file, path, null, s.next_order, null);
     s.next_order += 1;
     return set;
 }
 
-fn probeErrorSet(s: *Sema, path: names.Path) !?error_flow.Set {
+fn probeErrorSet(s: *Sema, path: names.Path) !?error_sets.Set {
     if (path.start == .decl) switch (try s.caller.lookup(path.start.decl)) {
         .missing => return null,
         .sibling => |index| {
@@ -18894,11 +18895,11 @@ fn namedErrorField(s: *Sema, target: Inst.Ref, name: Inst.Index, depth: u32) !?L
     return .{ .error_literal = try .field(set, bytes) };
 }
 
-fn errorFieldSet(s: *Sema, target: Inst.Ref, depth: u32) !?error_flow.Set {
+fn errorFieldSet(s: *Sema, target: Inst.Ref, depth: u32) !?error_sets.Set {
     const p = &s.file.program;
     const i = target.toIndex() orelse return null;
     const ref = if (p.tag(i) == .ref) p.data(i).un_tok.operand else target;
-    const set: error_flow.Set = if (ref == .anyerror_type) .all else if (try s.findLocal(ref)) |local|
+    const set: error_sets.Set = if (ref == .anyerror_type) .all else if (try s.findLocal(ref)) |local|
         if (local == .error_set) local.error_set else return null
     else switch (p.tag(ref.toIndex() orelse return null)) {
         .error_set_decl, .merge_error_sets => (try s.infer(ref, depth + 1, null)).error_set,
@@ -49584,7 +49585,7 @@ fn bareErrorWord(s: *Sema, dest: ?Program.ErrorSet, value: Local) !ir.Ref {
     return s.coerce(.typed(byte, code), usize_type);
 }
 
-fn closedSet(set: error_flow.Set) ?Program.ErrorSet {
+fn closedSet(set: error_sets.Set) ?Program.ErrorSet {
     return .{ .members = set.members orelse return null, .owners = &.{} };
 }
 
@@ -49712,7 +49713,7 @@ fn forwardLocal(s: *Sema, call: Emitted, source: Inst.Index, result: Program.Res
     return out;
 }
 
-fn convertError(s: *Sema, value: Local, dest: error_flow.Set, mode: error_flow.Conversion) !Local {
+fn convertError(s: *Sema, value: Local, dest: error_sets.Set, mode: error_sets.Conversion) !Local {
     if (value == .error_literal) {
         const v = value.error_literal;
         if (mode == .implicit and !v.fits(dest)) return error.TypeMismatch;
@@ -49745,8 +49746,8 @@ fn convertError(s: *Sema, value: Local, dest: error_flow.Set, mode: error_flow.C
 
 // Compare the original byte, never a previously remapped code. The high
 // bytes belong to the success payload and must survive every comparison.
-fn convertCodes(s: *Sema, from: CapturedError, word: ?ir.Ref, dest: Program.ErrorSet, codes: ?*ErrorNames, mode: error_flow.Conversion) !ir.Ref {
-    const src: error_flow.Set = if (from.names.open) .all else .{ .members = from.names.names.keys() };
+fn convertCodes(s: *Sema, from: CapturedError, word: ?ir.Ref, dest: Program.ErrorSet, codes: ?*ErrorNames, mode: error_sets.Conversion) !ir.Ref {
+    const src: error_sets.Set = if (from.names.open) .all else .{ .members = from.names.names.keys() };
     const narrow = try mode.needsGuard(src, dest.explicit(), if (word == null) .bare else .payload_or_error);
     var mapped = word orelse from.ref;
     for (from.names.names.keys(), 1..) |name, index| {
@@ -49762,13 +49763,13 @@ fn convertCodes(s: *Sema, from: CapturedError, word: ?ir.Ref, dest: Program.Erro
     return mapped;
 }
 
-fn failureCode(s: *Sema, local: Local, dest: Program.ErrorSet, mode: error_flow.Conversion) !ir.Ref {
+fn failureCode(s: *Sema, local: Local, dest: Program.ErrorSet, mode: error_sets.Conversion) !ir.Ref {
     const value = if (local == .captured_error) local else try s.convertError(local, dest.explicit(), mode);
     if (value == .error_literal) return s.coerce(.{ .literal = try dest.status(value.error_literal.name) }, byte);
     return s.convertCodes(value.captured_error, null, dest, null, mode);
 }
 
-fn convertUnion(s: *Sema, dest_type: UnionTarget, ref: Inst.Ref, depth: u32, mode: error_flow.Conversion) anyerror!Local {
+fn convertUnion(s: *Sema, dest_type: UnionTarget, ref: Inst.Ref, depth: u32, mode: error_sets.Conversion) anyerror!Local {
     const target = dest_type.ty;
     if (depth >= 64) return error.ExpressionTooDeep;
     if ((target != .error_scalar and target != .error_void) or target.indirectLayout() != null) return error.UnsupportedExpression;
@@ -53027,7 +53028,7 @@ const PointerPeer = struct {
 // Error sets contribute no success type. A void success, in contrast,
 // must agree with every other success and still makes the result a union.
 const ErrorPeers = struct {
-    sets: std.ArrayList(error_flow.Set) = .empty,
+    sets: std.ArrayList(error_sets.Set) = .empty,
     has_void: bool = false,
     payload_enum: ?*const Enum = null,
 
@@ -53047,9 +53048,9 @@ const ErrorPeers = struct {
     }
 };
 
-fn peerSet(s: *Sema, sets: []const error_flow.Set) !error_flow.Set {
+fn peerSet(s: *Sema, sets: []const error_sets.Set) !error_sets.Set {
     if (sets.len == 1) return sets[0];
-    return error_flow.Set.resolve(sets, try s.errorCodes(), s.arena);
+    return error_sets.Set.resolve(sets, &(try s.errorCodes()).names, s.arena);
 }
 
 // Resolve bound addresses without loading an outer frame's runtime values.
@@ -53062,7 +53063,7 @@ const AddressJoin = struct {
 
     fn resolve(s: *Sema, refs: []const Inst.Ref, cases: []const switch_cases.Case) !?AddressJoin {
         const p = &s.file.program;
-        var sets: std.ArrayList(error_flow.Set) = .empty;
+        var sets: std.ArrayList(error_sets.Set) = .empty;
         var addr: ?Program.Element.Address = null;
         var optional = false;
         for (0..refs.len + cases.len) |n| {
@@ -53607,7 +53608,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             continue;
         }
         if (local == .error_literal or local == .error_identity or local == .captured_error or local == .undef_error) {
-            const ty: error_flow.Set = switch (local) {
+            const ty: error_sets.Set = switch (local) {
                 .error_literal => |v| try v.typeOf(s.arena),
                 .error_identity => .all,
                 .captured_error => |v| if (v.names.open) .all else .{ .members = v.names.names.keys() },
@@ -54210,7 +54211,7 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
     };
 }
 
-fn errorSetType(s: *Sema, child: Inst.Ref) !?error_flow.Set {
+fn errorSetType(s: *Sema, child: Inst.Ref) !?error_sets.Set {
     if (child == .anyerror_type) return .all;
     const i = child.toIndex() orelse return null;
     const p = &s.file.program;
@@ -63731,7 +63732,7 @@ fn coerceFunction(s: *Sema, key: *const Program.Argument.Callback, expected: *co
         if (!std.meta.eql(ptr, src.ty.?.type_value.single_pointer)) return error.TypeMismatch;
     }
     var result = expected.result orelse return error.TypeMismatch;
-    var errors: ?error_flow.Set = null;
+    var errors: ?error_sets.Set = null;
     if (result.* == .error_union_type) {
         const union_ty = result.error_union_type;
         if (union_ty.set != .explicit) return error.TypeMismatch;
@@ -71584,7 +71585,7 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
         const no = try s.endArm(try j.arm(s, other));
         return j.finish(s, try s.merge(split, yes, no, .qword));
     }
-    var success_set: ?error_flow.Set = null;
+    var success_set: ?error_sets.Set = null;
     if (arm_value == .slice_success) {
         const success = arm_value.slice_success;
         success_set = success.set;

@@ -177,6 +177,8 @@ pub fn build(b: *std.Build) void {
     bs2.addImport("types", types);
     bs2.addImport("module_asm", domains.add("compiler/module_asm"));
     bs2.addImport("value_flow", domains.add("compiler/value_flow"));
+    const error_sets = domains.add("compiler/error_sets");
+    bs2.addImport("error_sets", error_sets);
     inline for (.{ "enum_tags", "packed_value", "pointer_type", "vector_scan", "wide_literal" }) |name| {
         const module = domains.add("compiler/" ++ name);
         module.addImport("types", types);
@@ -193,6 +195,7 @@ pub fn build(b: *std.Build) void {
         if (comptime std.mem.eql(u8, name, "backend") or std.mem.eql(u8, name, "error_flow") or std.mem.eql(u8, name, "generic") or std.mem.eql(u8, name, "local_namespace")) module.addImport("names", names);
         bs2.addImport(name, module);
     }
+    bs2.import_table.get("error_flow").?.addImport("error_sets", error_sets);
     bs2.import_table.get("iteration").?.addImport("aggregate", bs2.import_table.get("aggregate").?);
     bs2.import_table.get("local_namespace").?.addImport("iteration", bs2.import_table.get("iteration").?);
     const ir = domains.add("compiler/ir");
@@ -247,6 +250,7 @@ pub fn build(b: *std.Build) void {
     // syntax group, so their own tests need a different root module.
     domains.group("declaration_tests").addImport(frontend.name, frontend.module);
     const syntax = domains.group("syntax_tests");
+    syntax.addImport("error_sets", error_sets);
     syntax.addImport(frontend.name, frontend.module);
     syntax.addImport("names", names);
     syntax.addImport("iteration", bs2.import_table.get("iteration").?);

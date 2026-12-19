@@ -10,6 +10,7 @@ const backend = @import("backend");
 const Diagnostic = @import("diagnostic").Diagnostic;
 const enum_decl = @import("enum_decl");
 const error_flow = @import("error_flow");
+const error_sets = @import("error_sets");
 const expression_site = @import("expression_site");
 const frontend = @import("frontend");
 const Ast = frontend.Ast;
@@ -3577,7 +3578,7 @@ pub const ErrorSet = struct {
         return set;
     }
 
-    pub fn explicit(set: ErrorSet) error_flow.Set {
+    pub fn explicit(set: ErrorSet) error_sets.Set {
         return .{ .members = set.members };
     }
 
@@ -3585,15 +3586,8 @@ pub const ErrorSet = struct {
         return set.explicit().contains(name);
     }
 
-    // Private function pointers can cross files with different declaration
-    // orders. Rank by spelling, reserving zero for success and two for skip.
     pub fn status(set: ErrorSet, name: []const u8) !u8 {
-        if (std.mem.eql(u8, name, "SkipZigTest")) return 2;
-        var rank: usize = 1;
-        for (set.members) |other| {
-            if (!std.mem.eql(u8, other, "SkipZigTest") and std.mem.lessThan(u8, other, name)) rank += 1;
-        }
-        return std.math.cast(u8, if (rank == 1) rank else rank + 1) orelse error.UnsupportedSignature;
+        return error_sets.status(set.members, name);
     }
 
     pub fn missing(dest: ErrorSet, src: ErrorSet) ?[]const u8 {
@@ -3607,7 +3601,7 @@ pub const ErrorSet = struct {
         return dest.checkBody(p, info.body, 0);
     }
 
-    pub fn inferredNames(p: *const Program, func: Inst.Index, arena: Allocator) !error_flow.Set {
+    pub fn inferredNames(p: *const Program, func: Inst.Index, arena: Allocator) !error_sets.Set {
         const body = p.zir.getFnInfo(func).body;
         if (body.len == 0) return error.UnsupportedSignature;
         // The subset check can prove emptiness. A missing name alone does
@@ -3662,8 +3656,7 @@ pub const SetBuilder = struct {
     owners: [64]u32,
     count: usize,
     active: std.bit_set.Static(64),
-    literal: ?[]const []const u8,
-    members: error_flow.Members,
+    merge: error_sets.Merge,
     open: bool,
 
     pub const empty: SetBuilder = .{
@@ -3671,24 +3664,9 @@ pub const SetBuilder = struct {
         .owners = undefined,
         .count = 0,
         .active = .empty,
-        .literal = null,
-        .members = .empty,
+        .merge = .{},
         .open = false,
     };
-
-    // A single literal already has unique names. Borrow its cached slice
-    // even when it would not fit in the temporary merge buffer.
-    pub fn add(b: *SetBuilder, fields: []const []const u8) !void {
-        if (fields.len == 0) return;
-        if (b.literal) |first| {
-            for (first) |name| try b.members.add(name);
-            b.literal = null;
-        } else if (b.members.len == 0) {
-            b.literal = fields;
-            return;
-        }
-        for (fields) |name| try b.members.add(name);
-    }
 
     fn operand(b: *SetBuilder, p: *const Program, ref: Inst.Ref) !void {
         if (ref == .anyerror_type) {
@@ -3729,7 +3707,7 @@ pub const SetBuilder = struct {
         // and both operands so a bare import never becomes an empty set.
         try b.operand(p, root);
         for (body[0 .. body.len - 1]) |i| switch (p.tag(i)) {
-            .error_set_decl => try b.add((try ErrorSet.literal(p, i)).members),
+            .error_set_decl => try b.merge.add((try ErrorSet.literal(p, i)).members),
             .decl_val => {
                 const name = p.data(i).str_tok.get(p.zir);
                 const ns: ?names.Container = if (scope) |owner| .{ .owner = owner, .scope = .local } else null;
@@ -3756,7 +3734,7 @@ pub const SetBuilder = struct {
 
     pub fn finish(b: *SetBuilder, arena: Allocator) !ErrorSet {
         if (b.open) return error.UnsupportedSignature;
-        return .{ .members = b.literal orelse try arena.dupe([]const u8, b.members.items()), .owners = &.{} };
+        return .{ .members = try b.merge.finish(arena), .owners = &.{} };
     }
 };
 
@@ -4983,7 +4961,7 @@ pub const Argument = union(enum) {
         pub const View = struct {
             params: []const ?TypeValue,
             result: TypeValue,
-            errors: ?error_flow.Set,
+            errors: ?error_sets.Set,
 
             fn same(a: View, b: View) bool {
                 if (a.params.len != b.params.len or !std.meta.eql(a.result, b.result)) return false;

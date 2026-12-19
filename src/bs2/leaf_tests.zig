@@ -4,6 +4,7 @@ pub const protocol = @import("build/protocol/root.zig");
 pub const import_path = @import("common/import_path/root.zig");
 pub const source = @import("common/source/root.zig");
 pub const target = @import("common/target/root.zig");
+pub const error_sets = @import("compiler/error_sets/root.zig");
 pub const half = @import("compiler/half/root.zig");
 pub const memory = @import("compiler/memory/root.zig");
 pub const module_asm = @import("compiler/module_asm/root.zig");
