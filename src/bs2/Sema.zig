@@ -7111,6 +7111,15 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 }
                 var buf: [2]Ast.Node.Index = undefined;
                 const nested = p.tree.blockStatements(&buf, node) orelse continue;
+                // The return is outside the statement slice. Only breaks to its
+                // operand reach it; a return inside the block already exited.
+                const last = body[body.len - 1];
+                if (count == statements.len and store == null and discarded == 0 and
+                    p.tag(last) == .ret_node and p.data(last).un_node.operand == inst.toRef())
+                {
+                    if (try s.valueBlock(inst, nested, result, depth) == null) return true;
+                    continue;
+                }
                 if (count < statements.len and discardRhs(p.tree, statements[count]) == node and
                     p.tree.isTokenPrecededByTags(p.tree.nodeMainToken(node), &.{ .identifier, .colon }))
                 {
@@ -7760,7 +7769,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     if (count == statements.len and p.tag(block) == .loop and
                         (returns or (p.tag(last) == .@"break" and try p.breakTarget(last) == target)))
                     {
-                        var value: LoopValue = .{ .depth = depth, .arg_type = null, .outer = target, .runtime_target = if (returns) target else null };
+                        var value: LoopValue = .{ .depth = depth, .arg_type = null, .outer = target, .allow_descriptor = returns };
                         if (try s.lowerLoop(stmt, block, result, .{ .value = &value })) return true;
                         if (value.ty != null) {
                             if (returns) {
@@ -45839,7 +45848,7 @@ const LoopValue = struct {
     arg_type: ?Program.Scalar,
     pair: ?*ForPair = null,
     outer: ?Inst.Index = null,
-    runtime_target: ?Inst.Index = null,
+    allow_descriptor: bool = false,
     null_break: bool = false,
     exhausted: ir.Ref = undefined,
     slice: ?*Cursor = null,
@@ -45879,7 +45888,7 @@ const LoopValue = struct {
     }
 
     fn arm(v: *LoopValue, s: *Sema, operand: Inst.Ref) !ir.Ref {
-        if (operand == .null_value and v.outer != null and v.runtime_target != null) {
+        if (operand == .null_value and v.outer != null and v.allow_descriptor) {
             v.null_break = true;
             return s.coerce(.{ .literal = 0 }, usize_type);
         }
@@ -45920,7 +45929,7 @@ const LoopValue = struct {
             return capture.ref;
         }
         if (v.optional_errors != null) return error.TypeMismatch;
-        if ((local == .incomplete_pointer or local == .optional_single) and v.runtime_target != null) {
+        if ((local == .incomplete_pointer or local == .optional_single) and v.allow_descriptor) {
             if (local == .incomplete_pointer) {
                 const ptr = local.incomplete_pointer;
                 if (ptr.optional or ptr.captured != null) return error.UnsupportedExpression;
@@ -45941,7 +45950,7 @@ const LoopValue = struct {
             return addr.ptr;
         }
         if (v.address != null) return error.TypeMismatch;
-        if (local == .sequence and v.runtime_target != null) {
+        if (local == .sequence and v.allow_descriptor) {
             const seq = local.sequence;
             if (seq.array or seq.array_ptr or seq.present != null or seq.table != null) return error.UnsupportedExpression;
             const ty = try seq.sliceType(s);
@@ -46843,8 +46852,8 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         if (outer_block) |target| {
             value = candidate;
             flow.form = .value;
-            updates.fallback = if (always or candidate.?.runtime_target != null) null else try p.result(p.blockBody(target));
-            if (updates.fallback == .null_value) value.?.runtime_target = target;
+            updates.fallback = if (always or candidate.?.allow_descriptor) null else try p.result(p.blockBody(target));
+            if (updates.fallback == .null_value) value.?.allow_descriptor = true;
         }
     }
     if (transfer != null and (writes.local_break or value != null)) return error.UnsupportedBody;
@@ -46981,7 +46990,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     defer s.loop_continue = enclosing;
     // A descriptor can only be read if every live exit supplied one.
     if (value) |v| if (outer_block == null and (always or handler != null or updates.fallback == .unreachable_value)) {
-        v.runtime_target = updates.block;
+        v.allow_descriptor = true;
     };
     const current_loop: LoopHeader = .{
         .parent = enclosing,
@@ -48840,13 +48849,13 @@ fn statementBranches(s: *Sema, block: Inst.Index, branch_ast: Ast.full.If, cond:
     };
     // Only the isolated arm must terminate. The other arm can bind the
     // enclosing block's value, regardless of which arm appears first.
-    if (s.value_block != null and s.inline_loop == null and !invert and !exitsFunction(p.tag(then_last)) and try s.loopBreakValue(then_last) == null) {
+    if (s.value_block != null and s.inline_loop == null and !invert and !exitsFunction(p.tag(then_last)) and !try s.breaksWithLoopValue(then_last)) {
         if (p.tag(then_last) != .@"break") return error.RuntimeArgument;
         const target = try p.breakTarget(then_last);
         // A continue closes the arm without supplying the block's value.
         const advances = if (s.loop_continue) |loop| target == loop.target else false;
         if (!advances and (target != block or p.tag(last) != .@"break" or
-            (try p.breakTarget(last) != block and try s.loopBreakValue(last) == null))) return error.RuntimeArgument;
+            (try p.breakTarget(last) != block and !try s.breaksWithLoopValue(last)))) return error.RuntimeArgument;
     }
     if (branch_ast.error_token == null and p.tag(then_last) == .@"break") {
         if (fallback_node) |fallback| {
@@ -49156,8 +49165,7 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
     // A break to the enclosing label bypasses the entire initializer.
     const terminal = if (inner.len != 0) p.tree.nodeTag(ungroup(p.tree, inner[inner.len - 1])) else null;
     const destination = if (s.loop_continue != null and p.tag(last) == .@"break") s.loop_continue.?.find(try p.breakTarget(last)) else null;
-    const exits = terminal == .@"break" and s.loop_continue != null and
-        p.tag(last) == .@"break" and (destination != null or try s.loopBreakValue(last) != null);
+    const exits = terminal == .@"break" and destination != null;
     const skips = terminal == .@"break" and s.loop_continue != null and s.loop_continue.?.field != null and s.catch_label != null and
         p.tag(last) == .@"break" and try p.breakTarget(last) == s.catch_label.?.target;
     if (exits or skips or terminal == .@"continue") {
@@ -49301,12 +49309,10 @@ const CatchLabel = struct {
     }
 };
 
-fn loopBreakValue(s: *Sema, action: Inst.Index) !?*LoopValue {
-    const loop = s.loop_continue orelse return null;
-    const value = loop.value orelse return null;
+fn breaksWithLoopValue(s: *const Sema, action: Inst.Index) !bool {
+    const loop = s.loop_continue orelse return false;
     const p = &s.file.program;
-    if (p.tag(action) != .@"break" or try p.breakTarget(action) != value.runtime_target) return null;
-    return value;
+    return loop.value != null and p.tag(action) == .@"break" and try p.breakTarget(action) == loop.exit;
 }
 
 fn labeledStatement(s: *Sema, block: Inst.Index, statements: []const Ast.Node.Index, result: Program.Result, depth: u32) !bool {
@@ -71062,7 +71068,7 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
         if (s.loop_continue != null and breakGuards(p.tree, stmts[stmts.len - 2 ..]) != null) {
             for (body) |inst| if (p.tag(inst) == .ensure_result_used) {
                 const guard = try p.ifStatement(inst);
-                if (try s.loopBreakValue(guard.action) != null) {
+                if (try s.breaksWithLoopValue(guard.action)) {
                     loop_guard = true;
                     break;
                 }

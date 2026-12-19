@@ -3231,6 +3231,69 @@ test "while results evaluate only the chosen exit and preserve the last writes" 
     if (native) try execute(image, .{ .exited = 137 });
 }
 
+test "a returned block joins loop breaks but not a direct return" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn choose(n: u8) u8 {
+        \\    return found: {
+        \\        var i = n;
+        \\        scan: while (true) {
+        \\            if (i == 4) break :found i + 7;
+        \\            if (i == 0) return 9;
+        \\            i -= 1;
+        \\            continue :scan;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (choose(6) != 11) return 1;
+        \\    return choose(2);
+        \\}
+    , "start", 9);
+}
+
+test "either arm can break to the loop's value label" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\fn scan(n: u8) u8 {
+        \\    return found: {
+        \\        var i = n;
+        \\        while (true) {
+        \\            if (i == 4) {
+        \\                break :found i + 7;
+        \\            } else {
+        \\                if (i == 0) return 9;
+        \\                i -= 1;
+        \\                continue;
+        \\            }
+        \\        }
+        \\    };
+        \\}
+        \\fn finite(n: u8) u8 {
+        \\    const x = found: {
+        \\        var i = n;
+        \\        while (i > 0) {
+        \\            if (i != 4) {
+        \\                i -= 1;
+        \\            } else {
+        \\                break :found i + 7;
+        \\            }
+        \\        }
+        \\        break :found @as(u8, 20);
+        \\    };
+        \\    return x + 1;
+        \\}
+        \\export fn start() u8 {
+        \\    if (scan(6) != 11) return 1;
+        \\    if (scan(2) != 9) return 2;
+        \\    if (finite(6) != 12) return 3;
+        \\    return finite(2);
+        \\}
+    , "start", 21);
+}
+
 test "nested value blocks keep the break value on either side of a return" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
