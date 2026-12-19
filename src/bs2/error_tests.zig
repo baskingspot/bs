@@ -2611,6 +2611,41 @@ test "catch switch runs a guarded return before the prong's final value return" 
     , "start", 42);
 }
 
+test "returning a caught void call runs the handler before the outer defers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn attempt(p: *u8, fail: bool) error{Busy}!void {
+        \\    p.* += 1;
+        \\    if (fail) return error.Busy;
+        \\    p.* += 1;
+        \\}
+        \\fn ignore(p: *u8, fail: bool) void {
+        \\    defer p.* += 3;
+        \\    defer p.* *= 10;
+        \\    return attempt(p, fail) catch {};
+        \\}
+        \\fn finish(p: *u8) void { p.* += 2; }
+        \\fn recover(p: *u8, fail: bool) error{Other}!void {
+        \\    errdefer p.* = 99;
+        \\    defer p.* *= 10;
+        \\    return attempt(p, fail) catch { defer finish(p); p.* *= 3; };
+        \\}
+        \\export fn start() u8 {
+        \\    var a: u8 = 0;
+        \\    var b: u8 = 0;
+        \\    var c: u8 = 0;
+        \\    var d: u8 = 0;
+        \\    ignore(&a, false);
+        \\    ignore(&b, true);
+        \\    recover(&c, false) catch return 1;
+        \\    recover(&d, true) catch return 2;
+        \\    if (a != 23 or b != 13 or c != 20) return 0;
+        \\    return d;
+        \\}
+    , "start", 50);
+}
+
 test "explicit catch exits and the success payload each run the outer defer once" {
     var s = Session.init(gpa);
     defer s.deinit();

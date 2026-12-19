@@ -31804,7 +31804,7 @@ fn catchStatus(s: *Sema, unwrap: error_flow.Catch, depth: u32, discard: bool) !?
     return .{ .ty = call.ty, .payload_enum = call.payload_enum, .ref = status };
 }
 
-fn catchStatement(s: *Sema, block: Inst.Index, result: ?Program.Result, depth: u32, use: enum { statement, discard }) !bool {
+fn catchStatement(s: *Sema, block: Inst.Index, result: ?Program.Result, depth: u32, use: enum { statement, discard, returned }) !bool {
     const p = &s.file.program;
     const cond = try p.conditional(block);
     const unwrap = try error_flow.catchOperand(p.tree, p.zir, s.baseline, cond.condition, cond.yes) orelse return error.UnsupportedBody;
@@ -31839,6 +31839,18 @@ fn catchStatement(s: *Sema, block: Inst.Index, result: ?Program.Result, depth: u
             return s.resumeTrace(saved, false);
         }
     }
+    // A returned catch leaves the handler's scope before both paths share
+    // the outer return's cleanup list.
+    const exits = s.exit_defers;
+    const errors = s.error_defers;
+    if (use == .returned) {
+        s.exit_defers = &.{};
+        s.error_defers = null;
+    }
+    defer if (use == .returned) {
+        s.exit_defers = exits;
+        s.error_defers = errors;
+    };
     return s.resumeTrace(saved, try s.catchArm(block, failed, cond.no, result.?, depth, true));
 }
 
@@ -34154,7 +34166,10 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
     }
     const terminated = if (result) |ty| try s.lowerStatements(inner, body, ty, depth + 1) else try s.wrapStatements(inner, body, depth + 1);
     if (terminated) return true;
-    if (try p.voidTarget(last) != block) return error.UnsupportedBody;
+    if (try p.breakTarget(last) != block) return error.UnsupportedBody;
+    var operand = p.data(last).@"break".operand;
+    if (result != null and result.? == .error_void) operand = returnOperand(p, operand);
+    if (operand != .void_value) return error.UnsupportedBody;
     return false;
 }
 
@@ -34870,6 +34885,15 @@ fn terminalStatements(s: *Sema, block: Inst.Index, node: Ast.Node.Index, body: [
     if (try s.statementArm(block, node, body, result, depth, null) != null) return error.UnsupportedBody;
 }
 
+// AstGen materializes the function return coercion on each branch.
+fn returnOperand(p: *const Program, ref: Inst.Ref) Inst.Ref {
+    const i = ref.toIndex() orelse return ref;
+    if (p.tag(i) != .as_node) return ref;
+    const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
+    const dest = cast.dest_type.toIndex() orelse return ref;
+    return if (p.tag(dest) == .ret_type) cast.operand else ref;
+}
+
 fn returnArm(s: *Sema, body: []const Inst.Index, result: Program.Result, node: Ast.Node.Index, depth: u32) !void {
     const p = &s.file.program;
     const last = body[body.len - 1];
@@ -34881,16 +34905,10 @@ fn returnArm(s: *Sema, body: []const Inst.Index, result: Program.Result, node: A
         const value = p.tree.nodeData(node).opt_node.unwrap() orelse return error.TypeMismatch;
         return s.returnExpr(p.data(last).un_node.operand, result, value, depth);
     }
-    // AstGen materializes the function return coercion on each branch.
     // returnExpr needs the unwrapped operand before it packs the result.
     var ref = try p.result(body);
     if (result.recordPayload() != null or result.slicePayload() != null or result == .single or result == .descriptor_ptr or result == .optional_single or result == .callback or result == .optional_callback or result == .bare_error or result == .bare_status or result == .optional_error or result == .optional_union or result == .wide or result == .extended or result.fallible() or (result == .scalar and result.scalar == .optional)) {
-        if (ref.toIndex()) |i| if (p.tag(i) == .as_node) {
-            const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
-            if (cast.dest_type.toIndex()) |dest| {
-                if (p.tag(dest) == .ret_type) ref = cast.operand;
-            }
-        };
+        ref = returnOperand(p, ref);
     }
     const pending = s.early_returns.items.len;
     try s.returnExpr(ref, result, node, depth);
@@ -35048,6 +35066,9 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
             if (p.tag(i) == .error_value) return s.returnError(i, result);
             if (isCapture(p.tree, node)) {
                 if (try s.capturedCatch(node, ref, result, depth, .returned)) return;
+            } else if ((result == .plain_void or result == .error_void) and p.tag(i) == .block and p.tree.nodeTag(node) == .@"catch") {
+                if (try s.catchStatement(i, result, depth, .returned)) return;
+                return s.endReturn(try s.coerce(.{ .literal = 0 }, byte));
             }
             if (p.tag(i) == .int_cast) {
                 const operand = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data.rhs;
