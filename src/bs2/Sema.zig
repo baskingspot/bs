@@ -10091,6 +10091,21 @@ const NamedParams = struct {
         return .inline_local;
     }
 
+    fn functionRecordArgument(params: *NamedParams, param: Program.generic.Parameter, arg: Inst.Ref) !?*const Local {
+        const s = params.sema;
+        const scope = params.enclosing orelse return null;
+        if (!param.is_comptime or param.optional or param.ty != .ref or params.file != s.file or scope.factory != null) return null;
+        const p = &s.file.program;
+        const slot = Program.generic.captureSlot(p.zir, param.ty.ref.toIndex() orelse return null) orelse return null;
+        const cap = namespace.captures(&p.zir, scope.owner)[slot].unwrap();
+        if (cap != .instruction) return null;
+        const owner = namespace.structIndex(&p.zir, cap.instruction.toRef()) orelse return null;
+        if (!try hasFunctionField(p, owner)) return null;
+        const local = try s.arena.create(Local);
+        local.* = .{ .function_record = (try s.functionRows(owner, null, &.{arg}))[0] };
+        return local;
+    }
+
     // Direct calls can keep the known tag in the expansion. Callbacks and
     // optionals use a pointer to a private snapshot including the runtime tag.
     const UnionArg = struct {
@@ -18518,6 +18533,10 @@ fn storePointer(s: *Sema, cursor: *Cursor, rhs: Inst.Ref, depth: u32) !void {
         return s.storeCursorAddress(cursor, word.value.ptr, word.value.local_storage);
     }
     if (cursor.optional and cursor.passing.isSingle()) {
+        if (cursor.elem == .callback) {
+            const ptr = if (rhs == .null_value) try s.coerce(.{ .literal = 0 }, usize_type) else try s.callbackArgument(rhs, cursor.elem.callback, depth);
+            return s.storeCursorAddress(cursor, ptr, false);
+        }
         const value = try s.optionalSingleValue(cursor.singleType(), rhs, depth);
         return s.storeCursorAddress(cursor, value.ptr, value.local_storage);
     }
@@ -18757,6 +18776,7 @@ fn cursorLength(s: *const Sema, slot: ir.Ref) ?Literal {
 
 fn loadCursor(s: *Sema, ref: Inst.Ref, cursor: *const Cursor) !Local {
     const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = cursor.slot, .offset = 0 } } });
+    if (cursor.optional and cursor.elem == .callback) return .{ .optional_callback = .{ .ptr = ptr, .signature = cursor.elem.callback } };
     if (cursor.packed_view) |view| return .{ .packed_ptr = view.at(ptr) };
     if (cursor.word_view != null or cursor.passing.isSingle()) {
         const value: OptionalSingle = .{ .ty = cursor.singleType(), .ptr = ptr, .local_storage = cursor.local_storage };
@@ -21418,14 +21438,25 @@ fn functionRecords(s: *Sema, array: Inst.ArrayTypeSentinel, operands: []const In
     const index = p.decls.getIndex(name) orelse return null;
     const owner = namespace.container(&p.zir, p.decls.values()[index]) orelse return null;
     if (p.data(owner).extended.opcode != .struct_decl) return null;
-    const schema = p.zir.getStructDecl(owner);
-    var it = schema.iterateFields();
-    while (it.next()) |f| {
-        if (f.type_body.len == 2 and try functionPrototype(p, f.type_body[0].toRef()) != null) break;
-    } else return null;
+    if (!try hasFunctionField(p, owner)) return null;
     if (try p.integer(array.len) != operands.len) return error.ArrayLengthMismatch;
     try p.checkDecl(p.decls.values()[index]);
     try s.reads.append(s.arena, .declSource(p, index));
+    return .{ .function_records = try s.functionRows(owner, name, operands) };
+}
+
+fn hasFunctionField(p: *const Program, owner: Inst.Index) !bool {
+    const schema = p.zir.getStructDecl(owner);
+    var it = schema.iterateFields();
+    while (it.next()) |f| {
+        if (f.type_body.len == 2 and try functionPrototype(p, f.type_body[0].toRef()) != null) return true;
+    }
+    return false;
+}
+
+fn functionRows(s: *Sema, owner: Inst.Index, name: ?[]const u8, operands: []const Inst.Ref) ![]const FunctionRecord {
+    const p = &s.file.program;
+    const schema = p.zir.getStructDecl(owner);
     const fields = try aggregate.fields(&p.zir, owner, try s.arena.alloc(aggregate.Field, schema.field_names.len));
     const labels = try s.arena.alloc([]const u8, fields.len);
     const types = try s.arena.alloc(?*const FunctionType, fields.len);
@@ -21442,8 +21473,10 @@ fn functionRecords(s: *Sema, array: Inst.ArrayTypeSentinel, operands: []const In
     const rows = try s.arena.alloc(FunctionRecord, operands.len);
     for (rows, operands) |*row, operand| {
         const literal = try s.readStruct(p, operand.toIndex() orelse return error.TypeMismatch);
-        const ty = literal.ty.toIndex() orelse return error.TypeMismatch;
-        if (p.tag(ty) != .array_init_elem_type and !std.mem.eql(u8, try p.declName(literal.ty), name)) return error.TypeMismatch;
+        if (name) |array_name| {
+            const ty = literal.ty.toIndex() orelse return error.TypeMismatch;
+            if (p.tag(ty) != .array_init_elem_type and !std.mem.eql(u8, try p.declName(literal.ty), array_name)) return error.TypeMismatch;
+        } else if (try s.localTypeOperand(literal.ty) != owner.toRef()) return error.TypeMismatch;
         if (literal.fields.len != fields.len) return error.MissingMember;
         const values = try s.arena.alloc(FunctionRecord.Field, fields.len);
         row.* = .{ .names = .{ .labels = labels }, .values = values };
@@ -21458,7 +21491,7 @@ fn functionRecords(s: *Sema, array: Inst.ArrayTypeSentinel, operands: []const In
             }
         }
     }
-    return .{ .function_records = rows };
+    return rows;
 }
 
 fn readStruct(s: *Sema, p: *const Program, i: Inst.Index) !aggregate.StructInit {
@@ -38762,6 +38795,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 const ty, const ref = try s.localWord(value);
                 op.inferred = .{ .word = ref };
                 break :blk .{ .inferred = ty };
+            } else if (try named.functionRecordArgument(param, arg)) |local| blk: {
+                named.inline_locals[index] = local;
+                break :blk .inline_local;
             } else if (param.is_comptime) .{ .value_arg = undefined } else .fixed;
             if (instance[index] == .inline_enum or instance[index] == .inline_struct or instance[index] == .inline_error or instance[index] == .inline_callback_type or instance[index] == .inline_local or (instance[index] == .extended_float and !param.is_comptime)) {
                 inline_only = true;

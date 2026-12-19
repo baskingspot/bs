@@ -2379,7 +2379,9 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
                 if (ptr.passing != .writable and ptr.passing != .read_only) return error.UnsupportedSignature;
                 // A recursive pointee needs a namespace only. Field access
                 // resolves its layout if the loaded address is dereferenced.
-                const elem = if (ptr.elem.toIndex() != null and p.countType(ptr.elem) == null)
+                const elem: Element = if (ptr.passing == .read_only and ptr.elem.toIndex() != null and p.tag(ptr.elem.toIndex().?) == .block_inline)
+                    .{ .callback = try p.callbackType(child.toIndex().?, null) orelse return error.UnsupportedSignature }
+                else if (ptr.elem.toIndex() != null and p.countType(ptr.elem) == null)
                     try resolver.globalPointee(ptr.elem, owner)
                 else
                     try p.optionalChild(ptr.elem, null);

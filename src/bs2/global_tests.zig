@@ -6,6 +6,18 @@ const elf_relocatable = @import("elf_relocatable");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a nullable global callback keeps its signature across stores and loads" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\var op: ?*const fn (u8) u8 = null;
+        \\fn run() u8 { return op.?(11); }
+        \\export fn start() u8 { op = step; return run(); }
+    ;
+    try tests.checkSource(&s, source ++ "fn step(x: u8) u8 { return x + 7; }", "start", 18);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "fn step(_: u16) u8 { return 18; }", "start"));
+}
+
 test "a mutable pointer starts at the selected array element across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

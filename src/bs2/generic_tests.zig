@@ -563,6 +563,20 @@ test "indexed reflection sees the unspecialized prototype across edits" {
     try testing.expectError(error.TypeMismatch, s.begin("fn unused(_: anytype) u8 { unreachable; }" ++ wide ++ body, "start"));
 }
 
+test "a captured comptime record calls its checked function field without a receiver" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u8 {
+        \\    const Op = struct { apply: fn (u8) u8 };
+        \\    const S = struct {
+        \\        fn run(comptime op: Op) u8 { return op.apply(11); }
+    ;
+    const suffix = "}; return S.run(Op{ .apply = S.step }); }";
+    try tests.checkSource(&s, prefix ++ "fn step(x: u8) u8 { return x + 7; }" ++ suffix, "start", 18);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "fn step(_: u16) u8 { return 18; }" ++ suffix, "start"));
+}
+
 test "comptime table reads track the field type, initializer and unselected prototypes" {
     const functions =
         \\fn inc(x: u8) u8 { return x + 2; }
