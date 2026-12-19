@@ -12962,6 +12962,7 @@ const NamedParams = struct {
             return if (optional) .{ .optional_error = set } else .{ .bare_error = set };
         };
         if (value == .slice and !optional) return .fromSlice(value.slice);
+        if (value == .record) return if (optional) .{ .optional_record = value.record } else .{ .record = value.record };
         if (value == .array and !optional) return .{ .array = value.array };
         if (value == .packed_type and wrapper == .plain and value.packed_type.carrier.bits() <= 64) {
             params.packed_result = .{ .record = value.packed_type };
@@ -23994,8 +23995,9 @@ fn fieldValueType(s: *Sema, record: *const Program.Record, ty: Program.Record.Fi
     }
     if (ty != .record_slice) return ty;
     const slice = ty.record_slice;
+    if (slice.optional_element) return error.UnsupportedExpression;
     const child = try s.fieldRecord(record, slice.target orelse return error.UnsupportedExpression, .value);
-    return .{ .slice = .{ .elem = child, .writable = slice.writable } };
+    return .{ .slice = .{ .elem = child, .writable = slice.writable, .alignment = slice.alignment } };
 }
 
 const RecordUse = enum { value, pointer, identity };
@@ -28044,6 +28046,10 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
     var borrows_local = false;
     for (fields, 0..) |init_field, index| {
         var field = try record.initField(fields, index);
+        if (field.ty == .record_slice and init_field.operand == .undef) {
+            try s.poison(try s.fieldPtr(ptr, offset + field.offset), try s.coerce(.{ .literal = 16 }, usize_type));
+            continue;
+        }
         field.ty = try s.fieldValueType(record, field.ty);
         if (field.fixed) {
             try s.checkFixed(record, field, init_field.operand, stores, depth);
@@ -39046,8 +39052,8 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         const record = try s.recordOperand(ref, ty, depth + 1);
         if (record.borrows_local) return error.UnsupportedBody;
         // The caller supplies a fresh result slot. Preserve extern padding
-        // and fields with known storage but no scalar representation.
-        if (ty.kind == .@"extern") {
+        // and undefined slice descriptors without loading their words.
+        if (ty.kind == .@"extern" or ty.hasBorrow(.slice)) {
             try s.copyToFreshArray(dest, record.ptr, ty.layout.size);
         } else try s.copyRecordFields(dest, record);
         return s.endAggregateReturn(result);

@@ -9,6 +9,43 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "recursive slice of optional records leaves the next field intact" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        const Node = struct {
+        \\            children: []?Node,
+        \\            data: ?u8,
+        \\            fn new() Node { return Node{ .children = undefined, .data = null }; }
+        \\        };
+        \\    };
+        \\    const n = S.Node.new();
+        \\    return if (n.data == null) 42 else 0;
+        \\}
+    , "start", 42);
+}
+
+test "recursive aligned slices retain their element declaration" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Node = struct { payload: i32, children: []align(1) Node };
+        \\const Peer = struct { payload: i32, children: []align(1) Peer };
+        \\export fn start() u8 {
+        \\    var nodes = [_]
+    ;
+    const suffix =
+        \\{ .{ .payload = 42, .children = undefined } };
+        \\    const root = Node{ .payload = 0, .children = nodes[0..] };
+        \\    return @intCast(root.children[0].payload);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "Node" ++ suffix, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "Peer" ++ suffix, "start"));
+}
+
 test "optional indirect record arguments preserve depth, identity and null" {
     var s = Session.init(gpa);
     defer s.deinit();

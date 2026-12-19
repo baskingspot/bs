@@ -297,6 +297,8 @@ fn indexDecl(p: *Program, arena: Allocator, name: []const u8, decl: Decl) !?Inst
 
 pub fn sliceField(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?Record.FieldType {
     if (body.len > 3 or (body.len > 1 and body[body.len - 2].toRef() != ref)) return null;
+    // Named aligned slices need the declaring container's lookup in autoField.
+    if (body.len == 3 and p.tag(body[0]) == .decl_val and p.tag(body[1]) == .ptr_type and p.data(body[1]).ptr_type.flags.has_align) return null;
     const view = try pointer.decode(&p.zir, ref) orelse return null;
     if (body.len == 3 and view.elem != body[0].toRef()) return null;
     if (!view.passing.isMany() and view.passing != .slice and view.passing != .mutable_slice) return null;
@@ -567,9 +569,21 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
         return .{ .callback = .{ .known = .{ .signature = sig, .default_name = target } } };
     }
     if (f.type_body.len >= 2 and f.type_body[f.type_body.len - 2].toRef() == f.ty and f.default_body == null) {
-        if (try pointer.decode(&p.zir, f.ty)) |ptr| {
+        const root = f.type_body[f.type_body.len - 2];
+        var alignment: ?std.mem.Alignment = null;
+        const view: ?pointer.Type = if (p.tag(root) == .ptr_type and p.data(root).ptr_type.flags.has_align) blk: {
+            const ptr = try pointer.aligned(&p.zir, p.data(root).ptr_type);
+            if (ptr.size != .slice or ptr.allow_zero or p.tag(f.type_body[0]) != .decl_val) return error.UnsupportedSignature;
+            alignment = try pointer.byteAlignment(try p.integer(ptr.alignment));
+            break :blk .{ .elem = ptr.child, .passing = ptr.passing() };
+        } else try pointer.decode(&p.zir, f.ty);
+        if (view) |ptr| {
             if (ptr.passing == .slice or ptr.passing == .mutable_slice) {
                 const elem = f.type_body[0];
+                if (@TypeOf(resolver) != @TypeOf(null) and f.type_body.len == 4 and p.tag(f.type_body[1]) == .optional_type and
+                    ptr.elem == f.type_body[1].toRef() and p.data(f.type_body[1]).un_node.operand == elem.toRef() and
+                    try resolver.siblingStruct(container, elem.toRef()) == container)
+                    return .{ .record_slice = .{ .target = null, .writable = ptr.passing == .mutable_slice, .optional_element = true } };
                 if (f.type_body.len != 3 or ptr.elem != elem.toRef()) return error.UnsupportedSignature;
                 if (try p.capturedRecord(container, ptr.elem, parent)) |child|
                     return .{ .slice = .{ .elem = .{ .record = child }, .writable = ptr.passing == .mutable_slice } };
@@ -588,7 +602,7 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
                         .missing => return error.UnsupportedSignature,
                     }
                 }
-                return .{ .record_slice = .{ .target = target, .writable = ptr.passing == .mutable_slice } };
+                return .{ .record_slice = .{ .target = target, .writable = ptr.passing == .mutable_slice, .alignment = alignment } };
             }
             if (ptr.passing != .read_only and ptr.passing != .writable) return error.UnsupportedSignature;
             if (ptr.elem == .anyopaque_type) return .{ .context = ptr.passing == .writable };
@@ -1676,7 +1690,7 @@ pub const Record = struct {
         slice: struct { elem: Element, writable: bool, optional: bool = false, alignment: ?std.mem.Alignment = null },
         slice_string,
         sentinel_slice: struct { optional: bool, end: enum { zero_byte, null_pointer } },
-        record_slice: struct { target: ?names.Path, writable: bool },
+        record_slice: struct { target: ?names.Path, writable: bool, alignment: ?std.mem.Alignment = null, optional_element: bool = false },
         type_fields: *const Anonymous,
         void_value,
         layout_only,
@@ -1741,7 +1755,9 @@ pub const Record = struct {
             if (a == .optional_record) return b == .optional_record and a.optional_record.same(b.optional_record);
             if (a == .empty_error_record) return b == .empty_error_record and a.empty_error_record.same(b.empty_error_record);
             if (a == .array) return b == .array and a.array.len == b.array.len and a.array.sentinel == b.array.sentinel and a.array.elem.same(b.array.elem);
-            if (a == .record_slice) return b == .record_slice and a.record_slice.writable == b.record_slice.writable and sameTarget(a.record_slice.target, b.record_slice.target);
+            if (a == .record_slice) return b == .record_slice and a.record_slice.writable == b.record_slice.writable and
+                a.record_slice.alignment == b.record_slice.alignment and a.record_slice.optional_element == b.record_slice.optional_element and
+                sameTarget(a.record_slice.target, b.record_slice.target);
             if (a == .slice) return b == .slice and a.slice.writable == b.slice.writable and a.slice.optional == b.slice.optional and a.slice.alignment == b.slice.alignment and a.slice.elem.same(b.slice.elem);
             if (a == .error_union) {
                 if (b != .error_union) return false;
