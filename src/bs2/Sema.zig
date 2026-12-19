@@ -12601,6 +12601,15 @@ fn selectedFunction(s: *Sema, bound: Files.ScalarDecl, block: Inst.Index, reache
     return .{ .extern_function = try s.externFunction(decl) };
 }
 
+fn taggedTypeBinding(s: *Sema, file: *const Files.File, child: Inst.Index) !Local {
+    const zir = &file.program.zir;
+    if (namespace.captures(zir, child).len != 0) {
+        const key = &zir.instructions.items(.data)[@backingInt(child)];
+        if (try s.capturedUnionElement(key)) |elem| return .{ .tagged_type = elem.union_storage };
+    }
+    return .{ .union_type = try s.namedUnion(file, child) };
+}
+
 fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Local {
     var fields: [names.max_fields][]const u8 = undefined;
     var target = try names.readLexical(&s.file.program.zir, base, member, &fields);
@@ -12691,11 +12700,7 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
             owner.zir.getUnionDecl(body[0]).kind == .tagged_enum and !bound.isTypeInfo())
         {
             try s.visit(walk.reached.items);
-            if (namespace.captures(&owner.zir, body[0]).len != 0) {
-                const key = &owner.zir.instructions.items(.data)[@backingInt(body[0])];
-                if (try s.capturedUnionElement(key)) |elem| return .{ .tagged_type = elem.union_storage };
-            }
-            return .{ .union_type = try s.namedUnion(bound.file, body[0]) };
+            return s.taggedTypeBinding(bound.file, body[0]);
         }
         // A lexical sibling has already been resolved in its container.
         // Looking up its bare name at file scope can select a different type.
@@ -12730,7 +12735,23 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
                     try s.visit(walk.reached.items);
                     return .{ .nominal_type = .{ .file = bound.file, .index = result } };
                 }
-                if (try s.namedEnum(target, true)) |ty| return .{ .enum_type = ty };
+                var reached: std.ArrayList(Files.Namespace) = .empty;
+                if (s.typeDefinition(s.file, target, &reached)) |def| {
+                    if (def.enum_name != null) {
+                        try s.visit(reached.items);
+                        return .{ .enum_type = try s.fileEnum(def.file, def.extended().?, def.enum_name) };
+                    }
+                    if (def.union_name != null and !def.is_info) {
+                        const child = def.extended().?;
+                        if (def.file.program.zir.getUnionDecl(child).kind == .tagged_enum) {
+                            try s.visit(reached.items);
+                            return s.taggedTypeBinding(def.file, child);
+                        }
+                    }
+                } else |err| switch (err) {
+                    error.OutOfMemory, error.MissingFile => return err,
+                    else => {},
+                }
                 if (owner.tag(result) != .extended) if (try s.probeErrorSet(target)) |set| return .{ .error_set = set };
             },
             else => {},
@@ -40746,6 +40767,17 @@ const PointerLayout = struct {
                 // An inactive error set needs the error slot, not a scalar code.
                 if (variants) |items| items[seen.count() - 1].layout_only = Program.ErrorSet.layout;
                 break :blk Program.ErrorSet.layout;
+            } else if (ref.toIndex() != null and p.tag(ref.toIndex().?) == .array_type) blk: {
+                const array = try p.arrayType(ref);
+                if (array.elem_type != .u8_type) return error.UnsupportedSignature;
+                const len = try fieldDimension(s, file, walk.container, array.len, depth, reached);
+                const bytes = try Program.Element.byte.layout().array(len);
+                if (variants) |items| {
+                    const ty = try arena.create(Program.Record.FieldType);
+                    ty.* = .{ .array = .{ .elem = .byte, .len = bytes.size } };
+                    items[seen.count() - 1].resolved = ty;
+                }
+                break :blk bytes;
             } else if (record) |ns| blk: {
                 // Copy the whole union without exposing the record as a scalar payload.
                 only_const_views = false;

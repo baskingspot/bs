@@ -5735,6 +5735,25 @@ test "whole tagged union assignment replaces both tag and payload" {
     , "start"));
 }
 
+test "a re-exported tagged union keeps its defining identity as a type argument" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source = "pub const U = union(enum) { none, data: u32 };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Alias = @import("api.zig").U;
+        \\fn check(comptime T: type) bool { return T == @import("u.zig").U; }
+        \\export fn start() u8 { return if (check(Alias)) 42 else 1; }
+        },
+        .{ .path = "api.zig", .bytes = "pub const U = @import(\"u.zig\").U;" },
+        .{ .path = "u.zig", .bytes = source },
+        .{ .path = "v.zig", .bytes = source },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "pub const U = @import(\"v.zig\").U;";
+    try tests.checkFiles(&s, &files, "start", 1);
+}
+
 test "union payload aliases follow file edits without forcing unrelated storage" {
     var session = Session.init(gpa);
     defer session.deinit();

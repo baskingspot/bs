@@ -6574,6 +6574,30 @@ test "destructuring an anonymous tuple result preserves merged errors and null" 
     , "start", 42);
 }
 
+test "fallible tagged returns preserve fixed byte arrays alongside mutable slices" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const U = union(enum) { none, data: [3]u8, owned: []u8 };
+        \\fn next(n: u8) error{Bad}!U {
+        \\    if (n == 0) return error.Bad;
+        \\    if (n == 1) return .{ .none = {} };
+        \\    return .{ .data =
+    ;
+    const tail =
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = next(1) catch return 1;
+        \\    _ = a.none;
+        \\    const b = next(2) catch return 2;
+        \\    return b.data[0] + 2 * b.data[1] + b.data[2];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "[3]u8{ 13, n, 27 }" ++ tail, "start", 44);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ "[2]u8{ 13, n }" ++ tail, "start"));
+}
+
 test "fallible tagged returns separate status from the active field" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -6738,6 +6762,8 @@ test "result storage follows every imported tagged union payload across edits" {
     files[2].bytes = mode ++ " u64" ++ tail;
     try tests.checkFiles(&s, &files, "start", 24);
     files[2].bytes = "pub const Mode = union(enum) { a, b, c: [32]u8 };";
+    try tests.checkFiles(&s, &files, "start", 48);
+    files[2].bytes = "pub const Mode = union(enum) { a, b, c: [32]*u8 };";
     try testing.expectError(error.UnsupportedSignature, s.beginFiles(&files, "start"));
 }
 
