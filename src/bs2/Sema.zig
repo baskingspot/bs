@@ -1258,6 +1258,7 @@ const Local = union(enum) {
     fn borrowedParameter(ty: Program.Parameter, param: Inst.Index, ptr: ir.Ref, result: Program.Result) Local {
         var value = borrowed(ty, param, ptr);
         // A pointer result takes the lifetime of its inputs at the call site.
+        if (value == .incomplete_pointer) value.incomplete_pointer.alignment = ty.alignment;
         if (value == .pointer and result.borrowsScalar()) value.pointer.local_storage = false;
         if (value == .scalar_ptr and result.borrowsScalar()) value.scalar_ptr.local_storage = false;
         return value;
@@ -22753,6 +22754,33 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
             local = addr.local;
             break :blk addr.ptr;
         }
+        // Only the return slot transfers the borrow to the caller. A store
+        // through an unrelated destination could outlive the input owner.
+        const p = &s.file.program;
+        if (ptr == s.return_ptr and s.body_result != null and s.body_result.?.recordPayload() == record and
+            field.target != null and field.writable and !field.optional and field.alignment == null and
+            operand.toIndex() != null and p.tag(operand.toIndex().?) == .field_ptr)
+        {
+            if (s.localProjection(operand)) |projection| {
+                const base = referenceBase(p, projection.base).toIndex() orelse return error.TypeMismatch;
+                if (p.tag(base) != .param) return error.TypeMismatch;
+                switch (projection.obj) {
+                    .incomplete_pointer => |owner| if (owner.alignment != null or owner.optional or !owner.writable or owner.local) return error.TypeMismatch,
+                    .record => |owner| if (owner.field_alignment != null or owner.borrow != .writable) return error.TypeMismatch,
+                    else => return error.TypeMismatch,
+                }
+                const child = try s.infer(operand, depth + 1, null);
+                const elem = try s.pointee(record, field, .identity);
+                if (child == .record) {
+                    const ns = s.incomplete_types.get(elem.incomplete.?).?;
+                    if (!ns.identifies(s.files, child.record.ty)) return error.TypeMismatch;
+                    try checkAlignment(.{ .record = child.record.ty }, child.record.field_alignment, null);
+                    break :blk child.record.ptr;
+                }
+                if (child != .incomplete_pointer or child.incomplete_pointer.identity != elem.incomplete) return error.TypeMismatch;
+                break :blk child.incomplete_pointer.ptr;
+            }
+        }
         if (field.target != null and field.alignment == null) if (s.locals.get(operand)) |obj| if (obj == .incomplete_pointer) {
             const elem = try s.pointee(record, field, .identity);
             const addr = try s.recordAddress(operand, elem, field.writable, field.optional, null, depth);
@@ -35847,6 +35875,7 @@ const RecordPointer = struct {
 fn incompleteArgument(obj: Local, ty: Program.Parameter) !ir.Ref {
     if (obj != .incomplete_pointer or ty.elem != .incomplete or obj.incomplete_pointer.identity != ty.elem.incomplete) return error.TypeMismatch;
     if (ty.passing == .writable and !obj.incomplete_pointer.writable) return error.TypeMismatch;
+    if (obj.incomplete_pointer.alignment != null and obj.incomplete_pointer.alignment != ty.alignment) return error.TypeMismatch;
     return obj.incomplete_pointer.ptr;
 }
 
@@ -36276,6 +36305,7 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
         const ctx = obj.incomplete_pointer;
         if (base != arg or elem != .incomplete or (writable and !ctx.writable) or (ctx.optional and !optional)) return error.TypeMismatch;
         if (elem.incomplete) |identity| if (ctx.identity != identity) return error.TypeMismatch;
+        if (elem.incomplete != null and ctx.alignment != null and ctx.alignment != alignment) return error.TypeMismatch;
         return .{ .ptr = ctx.ptr, .base = ctx.base, .local = ctx.local };
     }
     if (obj == .slice_ptr) {
@@ -36889,9 +36919,12 @@ const CallArguments = struct {
             // A returned pointer may name the record itself, even when none
             // of its fields borrow local storage.
             const receiver = if (ty.singlePayload()) |single| single.child == .incomplete or single.child == .record or single.child == .record_address else false;
-            if (ty == .optional_single or ty == .error_optional_single or receiver) for (records) |arg| {
-                borrow.local = borrow.local or arg.local_address;
-            };
+            for (records) |arg| {
+                if (!arg.local_address) continue;
+                if (ty == .optional_single or ty == .error_optional_single or receiver or
+                    (record != null and record.?.hasBorrow(.record_address))) borrow.local = true;
+                break;
+            }
             if (ty.indirectLayout()) |layout| {
                 const slot = try a.layout.hiddenReturn();
                 result_ptr = payload orelse try s.stackSpace(layout);
@@ -37388,6 +37421,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             } else {
                 const span = try sig.place(&frame.layout, 0);
                 frame.inputs[span.start] = try incompleteArgument(obj, first);
+                frame.local.data = frame.local.data or obj.incomplete_pointer.local;
             }
         } else if (spec != null and Program.Signature.namedComptime(callee, spec.?.params[0])) {
             const param = spec.?.params[0];

@@ -161,6 +161,56 @@ test "erased contexts cast to aligned many pointers to imported records" {
     , "start"));
 }
 
+test "a returned record can borrow a naturally aligned child of a writable pointer parameter" {
+    const types =
+        \\const Child = struct { n: u64 };
+        \\const Other = struct { n: u64 };
+        \\const View = struct { child: *Child };
+        \\const Owner = struct { pad: i96, child:
+    ;
+    const bridge =
+        \\) error{Failed}!View { return .{ .child = &p.child }; }
+        \\fn bridge(ctx: *anyopaque) error{Failed}!View {
+        \\    const p: *Owner = @ptrCast(@alignCast(ctx));
+        \\    return view(p);
+        \\}
+    ;
+    const entry =
+        \\const Ops = struct { f: *const fn (*anyopaque) error{Failed}!View };
+        \\export fn start() u8 { const o = Ops{ .f = bridge }; _ = o; return 0; }
+    ;
+    const body = " }; fn view(p: *Owner" ++ bridge;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(types ++ "Child" ++ body ++ entry, "start");
+    const Owner = struct { pad: i96, child: struct { n: u64 } };
+    var cells: [128]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "root.zig:bridge", &mem);
+    const ptr = try mem.alloc(@sizeOf(Owner), @alignOf(Owner));
+    const dest = try mem.alloc(8, 8);
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    try testing.expectEqual(0, try graph.execute(&.{ ptr, dest }, &frames, &scratch, .{ .blocks = 16 }, &mem));
+    try testing.expectEqual(ptr + @offsetOf(Owner, "child"), try mem.load(dest, 8));
+    try s.generate();
+    testing.allocator.free(try s.finish());
+    try testing.expectError(error.TypeMismatch, s.begin(types ++ "Other" ++ body ++ entry, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(types ++ "Child align(1)" ++ body ++ entry, "start"));
+    inline for (.{ "*const Owner", "*align(1) Owner" }) |param| {
+        const changed = types ++ "Child }; fn view(p: " ++ param ++ bridge ++ entry;
+        try testing.expectError(error.TypeMismatch, s.begin(changed, "start"));
+    }
+    try testing.expectError(error.UnsupportedBody, s.begin(types ++ "Child" ++ body ++
+        \\const Backing = struct { a: u64, b: u64, c: u64, d: u64 };
+        \\fn escape() error{Failed}!View {
+        \\    var b: Backing align(16) = undefined;
+        \\    return bridge(&b);
+        \\}
+        \\export fn start() u8 { _ = escape() catch return 1; return 0; }
+    , "start"));
+}
+
 test "an empty callback error set widens to anyerror at runtime and comptime" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
