@@ -557,6 +557,44 @@ test "a switch in an infinite loop carries a labeled break past the loop" {
     }
 }
 
+test "nested switch returns unwind once instead of stepping the retry loop" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\var events: u32 = 0;
+        \\fn mark(id: u32) void { events = events * 10 + id; }
+        \\fn finish(n: u8) error{Bad}!u8 {
+        \\    mark(6);
+        \\    if (n == 2) return error.Bad;
+        \\    return 9;
+        \\}
+        \\fn work(path: u8) error{Bad}!u8 {
+        \\    defer mark(5);
+        \\    errdefer mark(4);
+        \\    var n = path;
+        \\    while (true) {
+        \\        switch (n) {
+        \\            0 => { mark(2); break; },
+        \\            1 => { mark(1); n -= 1; continue; },
+        \\            else => {
+        \\                switch (n) {
+        \\                    2 => { mark(7); return finish(n); },
+        \\                    4 => return error.Bad,
+        \\                    else => return finish(n),
+        \\                }
+        \\            },
+        \\        }
+        \\    }
+        \\    mark(3);
+        \\    return 7;
+        \\}
+        \\export fn start() u8 { const n = work(
+    ;
+    inline for (.{ "0", "1", "2", "3", "4" }, .{ "235", "1235", "7645", "65", "45" }, .{ 7, 7, 8, 9, 8 }) |path, trace, expected| {
+        try tests.checkSource(&s, source ++ path ++ ") catch 8; if (events != " ++ trace ++ ") return 0; return n; }", "start", expected);
+    }
+}
+
 test "a switch supplying a labeled break can also break directly to that label" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

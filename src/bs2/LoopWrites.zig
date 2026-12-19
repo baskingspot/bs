@@ -5,6 +5,7 @@
 const std = @import("std");
 
 const aggregate = @import("aggregate");
+const cleanups = @import("cleanups");
 const Ast = @import("frontend").Ast;
 const Inst = @import("frontend").Zir.Inst;
 const max = @import("ir").max_loop_values;
@@ -111,14 +112,6 @@ fn summarize(input: Input, updates: Body, bindings: anytype) !LoopWrites {
     return writes;
 }
 
-fn returnsValue(p: *const Program, body: []const Inst.Index) bool {
-    if (body.len == 0) return false;
-    return switch (p.tag(body[body.len - 1])) {
-        .ret_node, .ret_load => true,
-        else => false,
-    };
-}
-
 // A return slot never carries state to another iteration. Nested literals
 // validate inside out, so prove the root before ignoring any field write.
 fn returnSlot(p: *const Program, dest: Inst.Ref) bool {
@@ -210,12 +203,12 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
                     offset += pair[1].bodyLen() orelse 0;
                 }
                 arms.parts = .{ body, &.{} };
-                if (returnsValue(p, body)) w.switch_return = true;
+                if (returnsFromArm(p, body)) w.switch_return = true;
                 if (try w.walk(input, arms, bindings, depth + 1)) has_break = true;
             }
             if (sw.else_case) |other| {
                 arms.parts = .{ other.body, &.{} };
-                if (returnsValue(p, other.body)) w.switch_return = true;
+                if (returnsFromArm(p, other.body)) w.switch_return = true;
                 if (try w.walk(input, arms, bindings, depth + 1)) has_break = true;
             }
         },
@@ -255,4 +248,19 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
         else => {},
     };
     return has_break;
+}
+
+// With errdefer, AstGen can split a single return into success and error
+// cleanups. Both paths leave the function through the loop's saved result.
+fn returnsFromArm(p: *const Program, body: []const Inst.Index) bool {
+    if (body.len == 0) return false;
+    const last = body[body.len - 1];
+    switch (p.tag(last)) {
+        .ret_node, .ret_load, .ret_err_value => return true,
+        .condbr => {
+            _ = cleanups.conditionalReturn(p.zir, last) catch return false;
+            return true;
+        },
+        else => return false,
+    }
 }
