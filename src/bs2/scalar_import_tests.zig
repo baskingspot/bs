@@ -263,6 +263,41 @@ test "scalar projection replays the selected initializer and declaration default
     try tests.checkFiles(&s, &files, "start", 23);
 }
 
+test "projected enum follows qualified mode default and root override" {
+    const root =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 { return @backingInt(lib.settings.level); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes =
+        \\const root = @import("root");
+        \\const log = @import("log.zig");
+        \\pub const Settings = struct { level: log.Level = log.default_level };
+        \\pub const settings: Settings = if (@hasDecl(root, "custom")) root.custom else .{};
+        },
+        .{ .path = "log.zig", .bytes =
+        \\const builtin = @import("builtin");
+        \\pub const Level = enum(u8) { quiet = 3, normal = 7, verbose = 19 };
+        \\pub const default_level: Level = switch (builtin.mode) {
+        \\    .debug => .verbose,
+        \\    .safe, .fast, .small => .normal,
+        \\};
+        },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 19);
+    files[0].bytes = root ++ "pub const custom: lib.Settings = .{ .level = .quiet };";
+    try tests.checkFiles(&s, &files, "start", 3);
+    files[2].bytes =
+        \\pub const Level = enum(u8) { quiet = 3, normal = 7, verbose = 19 };
+        \\const Other = enum(u8) { verbose = 19 };
+        \\pub const default_level: Other = .verbose;
+    ;
+    try testing.expectError(error.TypeMismatch, s.compileFiles(&files, "start"));
+}
+
 test "inline iteration projects default and overridden slices of comptime records" {
     const root =
         \\const lib = @import("lib.zig");

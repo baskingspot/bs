@@ -7424,7 +7424,11 @@ fn selectedOperand(s: *Sema, file: *const Files.File, operand: Inst.Ref, walk: *
     return ref;
 }
 
-const Projection = union(enum) { scalar: ScalarValue, records: []const Local };
+const Projection = union(enum) {
+    scalar: ScalarValue,
+    records: []const Local,
+    tag: struct { ty: *const Enum, number: Literal },
+};
 
 fn recordList(s: *Sema, def: TypeDefinition, p: *const Program, ref: Inst.Ref, walk: *ScalarWalk) ![]const Local {
     const refs = try aggregate.referenceOperands(&p.zir, ref.toIndex() orelse return error.TypeMismatch) orelse return error.UnsupportedExpression;
@@ -7531,6 +7535,22 @@ fn projectedField(s: *Sema, bound: Files.ScalarDecl, name: []const u8, walk: *Sc
                 if (input) |entry| result = .{ .records = try s.recordList(elem, p, entry.value, walk) };
                 continue;
             };
+            if (selected and !unwrap) if (ref.toIndex()) |t| {
+                if (source.tag(t) == .decl_val or source.tag(t) == .field_ptr_load) {
+                    const named = try s.namedType(def.file, ref, &walk.reached);
+                    if (named != .enum_type) return error.UnsupportedSignature;
+                    const ty = named.enum_type;
+                    var number: ?Literal = null;
+                    if (field.default_body) |body| number = try s.tagInitializer(def.file, ty, try source.scalarBody(body), walk, index);
+                    if (input) |entry| {
+                        const actual = try s.tagInitializer(current.file, ty, entry.value, walk, current.owner);
+                        if (field.is_comptime and number != actual) return error.TypeMismatch;
+                        number = actual;
+                    }
+                    result = .{ .tag = .{ .ty = ty, .number = number.? } };
+                    continue;
+                }
+            };
             const ty = if (selected and unwrap) try optionalInteger(source, ref) else try source.scalarCastType(ref);
             // An override replaces the value, not Zig's check of the default.
             if (field.default_body) |body| {
@@ -7559,7 +7579,7 @@ fn resolveScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u3
 fn scalarBindingValue(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth: u32, unwrap: bool) anyerror!ScalarValue {
     return switch (try s.bindingProjection(bound, walk, depth, unwrap)) {
         .scalar => |value| value,
-        .records => error.UnsupportedExpression,
+        .records, .tag => error.UnsupportedExpression,
     };
 }
 
@@ -9186,11 +9206,17 @@ fn rootMember(s: *Sema, i: Inst.Index, base: Inst.Ref, member: ?[]const u8) !Loc
         };
         return err;
     };
-    if (projected == .records) {
-        try s.visit(walk.reached.items);
-        return .{ .record_list = .{ .values = projected.records } };
-    }
-    const value = projected.scalar;
+    const value = switch (projected) {
+        .scalar => |value| value,
+        .records => |records| {
+            try s.visit(walk.reached.items);
+            return .{ .record_list = .{ .values = records } };
+        },
+        .tag => |tag| {
+            try s.visit(walk.reached.items);
+            return s.enumConstantValue(tag.ty, tag.number);
+        },
+    };
     try s.scalars.append(s.arena, .{ .read = .{ .target = target, .source = .constant, .value = value, .order = s.next_order }, .reached = walk.reached.items });
     s.next_order += 1;
     return s.scalarLocal(value);
@@ -13577,6 +13603,10 @@ fn enumValue(s: *Sema, site: anytype, ty: *const Enum, value: Local) !Local {
             return error.TypeMismatch;
         },
     };
+    return s.enumConstantValue(ty, n);
+}
+
+fn enumConstantValue(s: *Sema, ty: *const Enum, n: Literal) !Local {
     if (ty.large_values != null) return .{ .indexed_enum = .{ .ty = ty, .ref = try s.add(try s.constant(n, usize_type)) } };
     if (ty.tag.isWordPair()) return .{ .wide_enum = .{ .ty = ty, .bits = try s.wideOperand(.{ .integer = .{ .literal = n } }, ty.tag) } };
     return .{ .enum_value = .{ .ty = ty, .ref = try s.add(try s.constant(n, try ty.runtimeTag())) } };
@@ -23041,13 +23071,28 @@ fn checkTagOwner(s: *Sema, file: *const Files.File, ty: *const Enum, ref: Inst.R
     if (def.file != ty.key.file or def.ref != ty.key.index.toRef()) return error.TypeMismatch;
 }
 
-fn tagInitializer(s: *Sema, file: *const Files.File, ty: *const Enum, initializer: Inst.Ref, walk: *ScalarWalk, owner: ?Inst.Index) !Literal {
-    const p = &file.program;
+fn tagInitializer(s: *Sema, start: *const Files.File, ty: *const Enum, initializer: Inst.Ref, walk: *ScalarWalk, owner: ?Inst.Index) !Literal {
+    var file = start;
+    var p = &file.program;
     var ref = initializer;
     var scope: ?names.Container = if (owner != null and owner.? != .main_struct_inst) .{ .owner = owner.?, .scope = .file } else null;
     for (0..Program.alias_limit) |_| {
-        if (p.tag(ref.toIndex() orelse return error.TypeMismatch) != .decl_val) break;
-        const decl = switch (try names.lookup(&p.zir, &p.decls, scope, try p.declName(ref))) {
+        const tag = p.tag(ref.toIndex() orelse return error.TypeMismatch);
+        if (tag != .field_ptr_load and tag != .decl_val) break;
+        const decl = if (tag == .field_ptr_load) qualified: {
+            var fields: [names.max_fields][]const u8 = undefined;
+            const path = try names.read(&p.zir, ref, null, &fields);
+            var origin: Files.Origin = .empty;
+            const bound = s.files.bindScoped(.scalar, s.arena, file, scope, path, &walk.reached, &origin) catch |err| switch (err) {
+                // Enum fields aren't declarations. Check the qualifier below.
+                error.MissingMember => break,
+                else => return err,
+            };
+            file = bound.file;
+            p = &file.program;
+            scope = if (bound.owner) |o| .{ .owner = o, .scope = .file } else null;
+            break :qualified bound.decl;
+        } else switch (try names.lookup(&p.zir, &p.decls, scope, try p.declName(ref))) {
             .sibling => |idx| p.zir.getDeclaration(idx),
             .file => |idx| blk: {
                 scope = null;
@@ -23058,7 +23103,8 @@ fn tagInitializer(s: *Sema, file: *const Files.File, ty: *const Enum, initialize
         try p.checkDecl(decl);
         if (decl.kind != .@"const" or decl.linkage != .normal) return error.UnsupportedExpression;
         if (decl.type_body) |body| try s.checkTagOwner(file, ty, try p.scalarBody(body), walk);
-        ref = try p.scalarBody(decl.value_body orelse return error.UnsupportedExpression);
+        const body = try s.files.selectedBody(s.arena, p, decl.value_body orelse return error.UnsupportedExpression, &walk.reached);
+        ref = try p.scalarBody(body);
     } else return error.NameTooDeep;
     const i = ref.toIndex() orelse return error.TypeMismatch;
     if (p.tag(i) != .field_ptr_load and p.tag(i) != .decl_literal) return try s.tagMember(file, ty, try literalName(p, ref)) orelse error.MissingMember;
