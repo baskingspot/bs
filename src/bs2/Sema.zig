@@ -33326,7 +33326,15 @@ fn factoryLayout(s: *Sema, scope: *const Program.Enclosing) !*const Program.Reco
 }
 
 fn recordTypeArgument(s: *Sema, record: *const Program.Record) !Program.Argument.RecordType {
-    for (s.caller.instance) |arg| if (arg == .record_type and arg.record_type.record == record) return arg.record_type;
+    // A forwarded local belongs to the original caller's namespace list.
+    for (s.caller.instance) |arg| {
+        const ty = switch (arg) {
+            .record_type => arg.record_type,
+            .inferred_record => arg.inferred_record.ty,
+            else => continue,
+        };
+        if (ty.record == record) return ty;
+    }
     const file = s.files.by_path.get(record.file) orelse return error.UnsupportedSignature;
     const symbol = if (record.factory) |f| identity: {
         if (f.parent != null) return error.UnsupportedSignature;

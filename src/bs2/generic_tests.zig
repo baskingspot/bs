@@ -636,6 +636,31 @@ test "implicit type arguments specialize fallible calls without a runtime slot" 
     , "start"));
 }
 
+test "forwarded local records bind typed parameters in their declaring namespace" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const lib =
+        \\fn inner(comptime T: type, a: T, b: T) u8 { return a.x * 10 + b.x; }
+        \\pub inline fn outer(a: anytype, b: anytype) u8 {
+        \\    const T = @TypeOf(a, b);
+        \\    return inner(T, a, b);
+        \\}
+    ;
+    const root =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u8 {
+        \\    const S = struct { x: u8 };
+        \\    const U = struct { x: u8 };
+        \\    return lib.outer(S{ .x = 4 }, S{ .x = 2 }) + lib.outer(U{ .x = 1 }, U{ .x = 7 });
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "lib.zig", .bytes = lib },
+    }, "start", 59);
+    try testing.expectEqual(3, s.committed.?.units.count());
+}
+
 test "local record type arguments specialize by owner and follow layout edits" {
     const prefix =
         \\fn pass(comptime T: type) u8 { _ = T; return 7; }
