@@ -278,7 +278,10 @@ fn stringRows(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
 pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: []const u8, kind: Data.Kind, array: Program.Array) !Data {
     const elem = array.elem;
     const stride = elem.layout();
-    const layout = try array.layout();
+    var layout = try array.layout();
+    // SysV AMD64 gives array variables of at least 16 bytes a 16-byte
+    // minimum alignment. This affects placement, not the array type.
+    if (kind == .data and layout.size >= 16) layout.alignment = @max(16, layout.alignment);
     const operands = switch (array.storage) {
         .operands => |items| items,
         .evaluated => |bytes| return .initialized(symbol, kind, bytes, layout.alignment, &.{}),

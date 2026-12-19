@@ -10,6 +10,21 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a preceding byte cannot misalign a sixteen-byte global array" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\var first: [1]u8 = undefined;
+        \\var buf: [16]u8 = undefined;
+        \\export fn probe() u8 {
+        \\    first[0] = 42;
+        \\    const ptr: *align(16) u8 = @alignCast(&buf[0]);
+        \\    ptr.* = first[0];
+        \\    return buf[0];
+        \\}
+    , "probe", 42);
+}
+
 test "enum array borrows share writes and reinitialization but not snapshots" {
     var s = Session.init(gpa);
     defer s.deinit();
