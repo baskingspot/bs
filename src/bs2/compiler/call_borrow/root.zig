@@ -740,6 +740,10 @@ pub const Handles = struct {
     // Until this use, neither spelling of the fresh result may escape.
     // Earlier checked calls on the same handle have their own obligations.
     pub fn factory(f: ir.Function, bindings: anytype, site: ir.Ref, input: usize) ?u32 {
+        return findFactory(f, bindings, site, input, false);
+    }
+
+    pub fn findFactory(f: ir.Function, bindings: anytype, site: ir.Ref, input: usize, comptime loan: bool) ?u32 {
         const values = f.values;
         const args = f.arguments;
         if (values[site].kind != .call) return null;
@@ -769,6 +773,11 @@ pub const Handles = struct {
                 if (arg == dst) return null;
                 if (arg != ref) continue;
                 const binding = bindingIndex(bindings, @intCast(i)) orelse return null;
+                if (loan) {
+                    if (i == site and input == slot) continue;
+                    if (slot == 1 and bindings[binding].dependency.dispatch_loan) continue;
+                    return null;
+                }
                 const proof = bindings[binding].dependency.require_reads orelse return null;
                 if (!proof.handles.isSet(slot)) return null;
             }
@@ -833,23 +842,28 @@ pub fn readAddresses(f: ir.Function) Inputs {
     return scanInputs(f, .address, null);
 }
 
-// A read-only slice can be split and forwarded more than once. Keep the
+// A borrowed address can be split and forwarded more than once. Keep the
 // binding and destination slot for every occurrence, not the old body.
 pub const Loans = struct {
     pub const Edge = struct { binding: u32, from: u8, to: u8 };
-    safe: Inputs,
+    addresses: Inputs,
+    exact: Inputs,
     edges: []const Edge,
 
-    pub const empty: Loans = .{ .safe = .empty, .edges = &.{} };
+    pub const empty: Loans = .{ .addresses = .empty, .exact = .empty, .edges = &.{} };
 
     fn source(scan: InputScan, ref: ir.Ref) ?u8 {
         const value = scan.values[ref];
         return if (value.kind == .parameter) value.kind.parameter else scan.derivedInput(value);
     }
 
-    pub fn analyze(a: Allocator, f: ir.Function, bindings: anytype, candidates: Inputs) !Loans {
-        var safe = candidates;
-        safe.setIntersection(scanBody(f, .address, null, true));
+    // Address loans allow offsets and writes through the pointer. Dispatch
+    // arguments must stay read-only and forward the exact parameter word.
+    pub fn analyze(a: Allocator, f: ir.Function, bindings: anytype, candidates: Inputs, records: bool) !Loans {
+        var addresses = candidates;
+        if (addresses.count() != 0) addresses.setIntersection(scanInputs(f, .address_loan, null));
+        const exact = if (records) scanInputs(f, .exact_loan, null) else Inputs.empty;
+        const safe = addresses.unionWith(exact);
         if (safe.count() == 0) return .empty;
         const scan: InputScan = .{ .values = f.values, .mode = .address };
         var edges: std.ArrayList(Edge) = .empty;
@@ -864,14 +878,50 @@ pub const Loans = struct {
                 try edges.append(a, .{ .binding = binding, .from = from, .to = @intCast(slot) });
             }
         }
-        return .{ .safe = safe, .edges = edges.items };
+        return .{ .addresses = addresses, .exact = exact, .edges = edges.items };
     }
 };
+
+// A thin method passes the receiver after the context, preserving the
+// remaining words (including the hidden output) in their original slots.
+pub fn receiverDispatch(f: ir.Function, count: usize) ?u32 {
+    if (count < 3 or f.blocks.len != 1 or f.values.len != count + 5) return null;
+    const site: ir.Ref = @intCast(count + 3);
+    for (f.values[count..site]) |v| if (v.kind != .load) return null;
+    if (f.values[site].kind != .call or f.values[site + 1].kind != .trace_push or f.values[site + 1].kind.trace_push != site) return null;
+    const c = f.values[site].kind.call;
+    const d = Handles.dispatch(f, site) orelse return null;
+    if (d.slot != 1 or c.len != count or f.arguments[c.start + 1] != 0) return null;
+    for (f.arguments[c.start..][2..count], 2..) |arg, i| if (arg != i) return null;
+    return d.offset;
+}
 
 pub fn byteUses(f: ir.Function) ByteUses {
     var uses: ByteUses = .empty;
     uses.safe = scanInputs(f, .bytes, &uses);
     return uses;
+}
+
+// Walk just the words reaching this edge. A copied or offset incoming
+// slice still predates the frame. Never infer that from instruction order:
+// loads, call results, merges and loop parameters can all carry aliases.
+pub fn independentCall(values: []const ir.Value, arguments: []const ir.Ref, ref: ir.Ref, allow_parameters: bool) bool {
+    const call = values[ref].kind.call;
+    if (call.target != null or call.abi.extended_result != null) return false;
+    for (arguments[call.start..][0..call.len]) |arg| {
+        var word = arg;
+        while (true) switch (values[word].kind) {
+            .constant, .data => break,
+            .parameter => if (allow_parameters) break else return false,
+            .copy => |source| word = source,
+            .binary => |op| {
+                if (op.op != .add or values[op.rhs].kind != .constant) return false;
+                word = op.lhs;
+            },
+            else => return false,
+        };
+    }
+    return true;
 }
 
 // Expansion has no parameter definitions or final ret. Match actual caller
@@ -1099,13 +1149,117 @@ pub fn dispatchesTable(f: ir.Function, slot: ir.Ref, handle: ir.Ref, output: ir.
     return copied;
 }
 
-const Scan = enum { unused, bytes, scalar, record, handle, context, address, forward, factory, table };
+// A fresh record can lend its address independently of the descriptors
+// loaded from it. Follow every use of the address, including calls before
+// the guarded site and calls reachable on a back edge. Preserve word zero
+// so dispatch can only use the constructor's immutable table.
+pub const Receiver = struct {
+    pub const Edge = union(enum) { direct: u32, method: u32, other: ?u32 };
+    pub const Loan = struct { factory: u32, edges: []const Edge };
 
-fn scanInputs(f: anytype, comptime mode: Scan, bytes: ?*ByteUses) Inputs {
-    return scanBody(f, mode, bytes, false);
-}
+    // No store can make the hidden output reachable through a field.
+    pub fn table(f: ir.Function, output: ir.Ref) ?u32 {
+        if (f.blocks.len != 1 or f.blocks[0].exit != .ret or f.blocks[0].exit.ret != output) return null;
+        var binding: ?u32 = null;
+        for (f.values) |v| switch (v.kind) {
+            .parameter, .constant, .data => {},
+            .store => |st| {
+                if (st.ptr != output or st.value == output) return null;
+                const value = f.values[st.value].kind;
+                if (value == .store) return null;
+                if (st.offset >= 8) continue;
+                if (binding != null or st.offset != 0 or v.width != .qword or value != .data) return null;
+                binding = value.data;
+            },
+            else => return null,
+        };
+        return binding;
+    }
 
-fn scanBody(f: anytype, comptime mode: Scan, bytes: ?*ByteUses, comptime loans: bool) Inputs {
+    fn destination(values: []const ir.Value, arguments: []const ir.Ref, ref: ir.Ref) ?ir.Ref {
+        const init = values[ref].kind;
+        if (init != .call) return null;
+        const c = init.call;
+        if (c.target != null or c.len == 0 or c.variadic or c.abi.extended_result != null) return null;
+        const args = arguments[c.start..][0..c.len];
+        const dst = args[c.len - 1];
+        if (dst + 1 != ref or values[dst].kind != .alloc) return null;
+        for (args[0 .. c.len - 1]) |arg| if (arg == dst) return null;
+        return dst;
+    }
+
+    // Before and during expansion both spellings must stay private. Only
+    // the expanded calls themselves can borrow the constructor result.
+    pub fn factory(f: Expansion, bindings: anytype) ?u32 {
+        if (f.inputs.len != 1) return null;
+        const ref = f.inputs[0];
+        if (ref >= f.first) return null;
+        const dst = destination(f.values, f.arguments, ref) orelse return null;
+        var uses = f;
+        uses.first = ref + 1;
+        uses.values = f.values[uses.first..];
+        uses.inputs = &.{ dst, ref };
+        uses.required.set(0);
+        uses.required.set(1);
+        if (!uses.required.subsetOf(scanInputs(uses, .factory, null))) return null;
+        for (uses.values, uses.first..) |v, i| {
+            if (v.kind != .call) continue;
+            const c = v.kind.call;
+            if (i < f.first or c.variadic or c.abi.extended_result != null or c.len == 0) return null;
+            const args = f.arguments[c.start..][0..c.len];
+            if (args[0] != ref) return null;
+            for (args[1..]) |arg| if (arg == ref or arg == dst) return null;
+        }
+        return bindingIndex(bindings, ref);
+    }
+
+    pub fn loan(a: Allocator, f: ir.Function, bindings: anytype, ref: ir.Ref) !?Loan {
+        const dst = destination(f.values, f.arguments, ref) orelse return null;
+        if (f.values[ref].kind.call.len != 3) return null;
+        const maker = bindingIndex(bindings, ref) orelse return null;
+        const edges = try analyze(a, f, bindings, &.{ ref, dst }) orelse return null;
+        return .{ .factory = maker, .edges = edges };
+    }
+
+    // Only the first spelling may be forwarded. Check the hidden output
+    // as well, since it aliases the constructor's returned pointer.
+    pub fn analyze(a: Allocator, f: ir.Function, bindings: anytype, inputs: []const ir.Ref) !?[]const Edge {
+        const ref = inputs[0];
+        var required: Inputs = .empty;
+        for (0..inputs.len) |i| required.set(i);
+        const first = ref + 1;
+        const uses: Expansion = .{ .values = f.values[first..], .first = first, .arguments = f.arguments, .blocks = f.blocks, .inputs = inputs, .required = required, .result = null };
+        if (!required.subsetOf(scanInputs(uses, .receiver, null))) return null;
+        var edges: std.ArrayList(Edge) = .empty;
+        for (uses.values, first..) |v, i| {
+            if (v.kind != .call) continue;
+            const c = v.kind.call;
+            if (c.len == 0 or f.arguments[c.start] != ref) {
+                // For a borrowed parameter, expanded callers also need to
+                // check unrelated calls for publication of the contents.
+                if (inputs.len == 1) try edges.append(a, .{ .other = if (c.target == null) bindingIndex(bindings, @intCast(i)) else null });
+                continue;
+            }
+            if (c.variadic or c.abi.extended_result != null) return null;
+            if (c.target) |target| {
+                const method = f.values[target];
+                if (method.kind != .load or method.width != .qword) return null;
+                const base = f.values[method.kind.load.ptr];
+                if (base.kind != .load or base.width != .qword or base.kind.load.ptr != ref or base.kind.load.offset != 0) return null;
+                try edges.append(a, .{ .method = method.kind.load.offset });
+            } else {
+                const binding = bindingIndex(bindings, @intCast(i)) orelse return null;
+                try edges.append(a, .{ .direct = binding });
+            }
+        }
+        return edges.items;
+    }
+};
+
+const Scan = enum { unused, bytes, scalar, record, handle, context, address, forward, factory, table, receiver, address_loan, exact_loan };
+
+fn scanInputs(f: anytype, comptime purpose: Scan, bytes: ?*ByteUses) Inputs {
+    const mode = if (purpose == .address_loan or purpose == .exact_loan) Scan.address else purpose;
     const expanded = @TypeOf(f) == Expansion;
     var scan = if (expanded)
         ExpandedScan{ .inputs = f.inputs, .unused = f.required, .first = f.first, .values = if (mode == .address) f.values else &.{} }
@@ -1113,11 +1267,11 @@ fn scanBody(f: anytype, comptime mode: Scan, bytes: ?*ByteUses, comptime loans: 
         InputScan{ .values = f.values, .mode = mode };
     if (expanded) if (f.result) |ref| scan.use(ref);
     for (f.values, 0..) |v, index| switch (v.kind) {
-        .parameter => |slot| if (expanded) return .empty else scan.unused.set(slot),
+        .parameter => |slot| if (mode == .receiver) continue else if (expanded) return .empty else scan.unused.set(slot),
         .constant, .alloc, .data, .merge, .loop_param => {},
-        .return_address => if (mode != .handle and mode != .context) return .empty,
+        .return_address => if (mode != .handle and mode != .context and mode != .receiver and purpose != .address_loan) return .empty,
         .poison => |p| {
-            if (mode != .handle and mode != .context and (expanded or mode != .address)) return .empty;
+            if (mode != .handle and mode != .context and mode != .receiver and (expanded or mode != .address)) return .empty;
             // Poison yields its destination, so charge it even for a write.
             scan.use(p.dst);
             scan.use(p.bytes);
@@ -1130,7 +1284,7 @@ fn scanBody(f: anytype, comptime mode: Scan, bytes: ?*ByteUses, comptime loans: 
             scan.use(a.value);
         },
         .call => |c| {
-            if (expanded and c.target != null) return .empty;
+            if (expanded and mode != .receiver and c.target != null) return .empty;
             if (c.abi.extended_result) |result| scan.use(result.ptr);
             if (mode == .forward or mode == .factory) continue;
             if (!expanded) if (bytes) |uses| {
@@ -1155,15 +1309,16 @@ fn scanBody(f: anytype, comptime mode: Scan, bytes: ?*ByteUses, comptime loans: 
             };
             if (c.target) |target| scan.use(target);
             for (f.arguments[c.start..][0..c.len], 0..) |arg, slot| {
-                if ((mode == .handle or mode == .table) and c.target == null and f.values[arg].kind == .parameter) continue;
-                if (loans and c.target == null and !c.variadic and Loans.source(scan, arg) != null) continue;
+                if (mode == .receiver and slot == 0 and arg == f.inputs[0]) continue;
+                if ((mode == .handle or mode == .table or (purpose == .exact_loan and !c.variadic)) and c.target == null and f.values[arg].kind == .parameter) continue;
+                if (purpose == .address_loan and c.target == null and !c.variadic and Loans.source(scan, arg) != null) continue;
                 if (mode == .handle and slot == 0 and Handles.dispatch(f, @intCast(index)) != null) continue;
                 if (mode == .context and slot == 0 and c.target == null and Handles.contextArg(f.values, arg)) continue;
                 scan.use(arg);
             }
         },
         .load => |l| {
-            if (mode == .address or mode == .context) continue;
+            if (mode == .address or mode == .context or mode == .receiver) continue;
             if (mode == .scalar and f.values[l.ptr].kind == .parameter) continue;
             if ((mode == .record or mode == .handle) and (f.values[l.ptr].kind == .parameter or v.width == .byte)) continue;
             if (mode == .handle and scan.fieldInput(f.values[l.ptr]) != null) {
@@ -1178,8 +1333,8 @@ fn scanBody(f: anytype, comptime mode: Scan, bytes: ?*ByteUses, comptime loans: 
         .store => |s| {
             // A store yields the stored word, never its destination. Unlike
             // copy_bytes, it cannot expose the destination through its result.
-            const through = mode == .context or (!expanded and mode == .address) or (bytes != null and v.width == .byte);
-            if (!through) scan.use(s.ptr);
+            const through = mode == .context or (!expanded and mode == .address and purpose != .exact_loan) or (bytes != null and v.width == .byte);
+            if (!through and !(mode == .receiver and s.offset >= 8)) scan.use(s.ptr);
             scan.use(s.value);
         },
         .copy_bytes => |c| {
@@ -1198,11 +1353,11 @@ fn scanBody(f: anytype, comptime mode: Scan, bytes: ?*ByteUses, comptime loans: 
         // The bound can trap but only the index flows to the result.
         .bounds => |b| scan.use(b.index),
         .shift => |shift| {
-            if (mode != .forward and mode != .handle and mode != .address and mode != .factory) return .empty;
+            if (mode != .forward and mode != .handle and mode != .address and mode != .factory and mode != .receiver) return .empty;
             scan.use(shift.operand);
             scan.use(shift.count);
         },
-        .unary => |u| if (mode == .address or mode == .factory) scan.use(u.operand) else return .empty,
+        .unary => |u| if (mode == .address or mode == .factory or mode == .receiver or mode == .handle) scan.use(u.operand) else return .empty,
         .narrow => |n| scan.use(n.operand),
         .nonnegative => |ref| if (!expanded and mode == .address) scan.use(ref) else return .empty,
         .trace_push, .trace_restore => |ref| if (expanded or mode == .scalar or mode == .address or mode == .handle or mode == .table) scan.use(ref) else return .empty,

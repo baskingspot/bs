@@ -119,6 +119,106 @@ test "a forwarded handle rechecks the callback before lending its local context"
     try tests.checkSource(&s, reader, "start", 42);
 }
 
+test "a callback can save the input bytes but not the local cursor address across edits" {
+    const source =
+        \\const Ops = struct { next: *const fn (*Cursor, *Row) u8 };
+        \\const Cursor = struct { ops: *const Ops, bytes: []const u8, pos: usize };
+        \\const Row = struct { source: ?*Cursor, bytes: []const u8 };
+        \\fn init(bytes: []const u8) Cursor {
+        \\    return .{ .ops = &.{ .next = next }, .bytes = bytes, .pos = 0 };
+        \\}
+        \\fn run(bytes: []const u8, row: *Row) u8 {
+        \\    var c = init(bytes);
+        \\    return read(&c, row);
+        \\}
+        \\export fn start() u8 {
+        \\    var row: Row = undefined;
+        \\    const value = run("*", &row);
+        \\    if (row.bytes[0] != value) return 0;
+        \\    return value;
+        \\}
+        \\fn read(c: *Cursor, row: *Row) u8 {
+    ;
+    const dispatch = source ++
+        \\    return c.ops.next(c, row);
+        \\}
+        \\fn next(c: *Cursor, row: *Row) u8 {
+    ;
+    const reader = dispatch ++
+        \\    row.bytes = c.bytes;
+        \\    c.pos += 1;
+        \\    return c.bytes[c.pos - 1];
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, reader, "start", 42);
+    // Publish a reused caller and dispatcher before changing the callback.
+    // Their proof and both edge lists must survive the old arena.
+    try tests.checkSource(&s, dispatch ++ "row.bytes = c.bytes; return c.bytes[0]; }", "start", 42);
+    try testing.expect(s.committed.?.reused >= 2);
+    const publish = "row.source = c; return 1; }";
+    try testing.expectError(error.UnsupportedBody, s.begin(dispatch ++ publish, "start"));
+    try testing.expectEqual(9, s.diagnostic.?.location.line);
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(dispatch ++ publish, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    try tests.checkSource(&s, reader, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(source ++ publish ++ "fn next(_: *Cursor, _: *Row) u8 { return 1; }", "start"));
+    try testing.expectEqual(9, s.diagnostic.?.location.line);
+    try tests.checkSource(&s, reader, "start", 42);
+}
+
+test "a fallible writer forwards only the local handle beside another context" {
+    const source =
+        \\const Handle = struct { ptr: *anyopaque, ops: *const Ops };
+        \\const Ops = struct { read: *const fn (*anyopaque) u8 };
+        \\const Owner = struct {
+        \\    child: Handle,
+        \\    ready: u8,
+        \\    fn handle(self: *Owner) Handle { return .{ .ptr = self, .ops = &.{ .read = read } }; }
+        \\};
+        \\const Output = struct { value: u8 };
+        \\fn load(child: Handle) u8 {
+        \\    var owner = Owner{ .child = child, .ready = 213 };
+        \\    var out = Output{ .value = 0 };
+        \\    fill(child, owner.handle(), &out) catch unreachable;
+        \\    return out.value;
+        \\}
+        \\var n: u8 = 23;
+        \\export fn start() u8 {
+        \\    return load(.{ .ptr = &n, .ops = &.{ .read = read } });
+        \\}
+        \\fn read(p: *anyopaque) u8 {
+        \\    const owner: *Owner = @ptrCast(@alignCast(p));
+        \\    return owner.ready;
+        \\}
+        \\fn fill(other: Handle, h: Handle, out: *Output) error{Bad}!void {
+        \\    try write(h, other, out);
+        \\}
+        \\var saved: usize = 0;
+        \\fn write(h: Handle, other: Handle, out: *Output) error{Bad}!void {
+        \\    out.value = ~h.ops.read(h.ptr);
+    ;
+    const safe = source ++ "saved = @intFromPtr(other.ptr); }";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, safe, "start", 42);
+    for ([_][:0]const u8{
+        source ++ "_ = other; saved = ~@intFromPtr(h.ptr); }",
+        source ++ "_ = other; saved = @intFromPtr(out); }",
+    }) |retaining| {
+        try testing.expectError(error.UnsupportedBody, s.begin(retaining, "start"));
+        try testing.expectEqual(12, s.diagnostic.?.location.line);
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        try testing.expectError(error.UnsupportedBody, fresh.begin(retaining, "start"));
+        try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+        try tests.checkSource(&s, safe, "start", 42);
+    }
+}
+
 test "a private copy checks the constructor and helpers reached through its embedded receiver" {
     const head = local_handle ++
         \\    return .{ .bytes = try use(h, bytes) };
@@ -5103,11 +5203,18 @@ test "a null-terminated string table field iterates its nullable entries by leng
         \\    if (len == 0) return 0;
         \\    return ptr[0].?[0];
         \\}
+        \\fn size(entries: anytype) usize {
+        \\    const info = @typeInfo(@TypeOf(entries)).pointer;
+        \\    if (info.sentinel_ptr == null) return 99;
+        \\    return (entries.len + 1) * @sizeOf(info.child);
+        \\}
+        \\fn length(entries: []const [*:0]const u8) usize { return entries.len; }
         \\fn scan(p: *const Block) usize {
         \\    var sum: usize = 0;
         \\    for (p.rows.entries) |item| sum += item.?[0];
         \\    const copy = p.rows;
         \\    if (copy.entries[copy.entries.len] != null) return 99;
+        \\    if (size(copy.entries) != (length(@ptrCast(copy.entries)) + 1) * 8) return 98;
         \\    return sum + read(copy.entries.ptr, copy.entries.len);
         \\}
         \\export fn start() u8 {
@@ -5141,6 +5248,43 @@ test "a null-terminated string table field iterates its nullable entries by leng
     try mem.store(field, 8, table + 16);
     try mem.store(field + 8, 8, 0);
     try testing.expectEqual(0, try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 32 }, &mem));
+}
+
+test "a table cast drops the sentinel while a generic byte view includes it" {
+    const source =
+        \\const View = struct { entries: []const [*:0]const u8 };
+        \\fn Plain(comptime T: type) type {
+        \\    const info = @typeInfo(T).pointer;
+        \\    return @Pointer(.slice, info.attrs, info.child, null);
+        \\}
+        \\fn include(items: anytype) Plain(@TypeOf(items)) {
+        \\    if (@typeInfo(@TypeOf(items)).pointer.sentinel_ptr == null) return items;
+        \\    return items.ptr[0..items.len + 1];
+        \\}
+        \\fn scan(entries: [:null]const ?[*:0]const u8) usize {
+        \\    const bytes: []const u8 = @ptrCast(include(entries));
+        \\    const v = view(entries);
+        \\    var sum: usize = bytes.len + v.entries.len;
+        \\    for (v.entries) |entry| sum += entry[0];
+        \\    return sum;
+        \\}
+        \\fn view(entries: [:null]const ?[*:0]const u8) View {
+        \\    return .{ .entries =
+    ;
+    const start = " }; }" ++
+        \\export fn start() usize {
+        \\    var a = [_:0]u8{42};
+        \\    var b = [_:0]u8{13};
+        \\    var table = [_:null]?[*:0]const u8{&a, &b};
+        \\    return scan(table[
+    ;
+    const valid = source ++ "@ptrCast(entries)" ++ start;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, valid ++ "0..2 :null]); }", "start", 81);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "entries" ++ start ++ "0..2 :null]); }", "start"));
+    try tests.checkSource(&s, valid ++ "2..2 :null]); }", "start", 8);
+    try testing.expect(s.committed.?.reused > 0);
 }
 
 test "an aligned slice loaded through a const record pointer retains its element access" {
@@ -9122,6 +9266,49 @@ test "an expanded inferred error edge can leave an incoming handle unused" {
     , "start", 42);
 }
 
+test "expanded calls follow a fresh receiver's selected method on replay" {
+    const head =
+        \\var saved: []const u8 = "";
+        \\const Ops = struct { put: *const fn (*Sink) void, unused: *const fn (*Sink) void = publish };
+        \\const Sink = struct {
+        \\    ops: *const Ops,
+        \\    bytes: []u8,
+        \\    fn init(bytes: []u8) Sink { return .{ .ops = &.{ .put = put }, .bytes = bytes }; }
+        \\    inline fn print(s: *Sink) void { prepare(s); s.write(); }
+        \\    fn write(s: *Sink) void { s.ops.put(s); }
+        \\};
+        \\fn save(bytes: []u8) void { saved = bytes; }
+        \\fn publish(s: *Sink) void { saved = s.bytes; s.bytes = s.bytes[1..]; }
+        \\export fn start() u8 {
+        \\    var buf = [_]u8{ 1, 2 };
+        \\    var sink = Sink.init(&buf);
+        \\    sink.print();
+        \\    return buf[0];
+        \\}
+        \\fn put(s: *Sink) void {
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prepare = "fn prepare(s: *Sink) void { s.bytes[0] = 1; }";
+    try tests.checkSource(&s, head ++ "s.bytes[0] = 42; }" ++ prepare, "start", 42);
+    try tests.checkSource(&s, head ++ "s.bytes[0] = 7; }" ++ prepare, "start", 7);
+    try testing.expect(s.committed.?.reused > 0);
+    inline for (.{
+        "saved = s.bytes; }" ++ prepare,
+        "save(s.bytes); }" ++ prepare,
+        "publish(s); }" ++ prepare,
+        "s.ops = &.{ .put = publish }; }" ++ prepare,
+        "s.bytes[0] = 7; } fn prepare(s: *Sink) void { s.ops = &.{ .put = publish }; }",
+    }) |edit| {
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        try testing.expectError(error.UnsupportedBody, s.begin(head ++ edit, "start"));
+        try testing.expectError(error.UnsupportedBody, fresh.begin(head ++ edit, "start"));
+        try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    }
+    try tests.checkSource(&s, head ++ "s.bytes[0] = 42; }" ++ prepare, "start", 42);
+}
+
 test "an expanded borrow checks its own stores and calls on replay" {
     const head =
         \\const View = struct { bytes: []const u8, n: u8 };
@@ -9151,6 +9338,40 @@ test "an expanded borrow checks its own stores and calls on replay" {
     }
     try tests.checkSource(&s, relay ++ "v.n = bytes[0]; }", "start", 36);
     try testing.expectEqual(1, s.committed.?.reused);
+}
+
+test "an expanded setter receives only incoming bytes while a sibling can publish on replay" {
+    const head =
+        \\const View = struct { bytes: []const u8, n: u8 };
+        \\export fn start() u8 {
+        \\    var v = View{ .bytes = "!", .n = 0 };
+        \\    run(&v, "#");
+        \\    return v.n + v.bytes[0];
+        \\}
+        \\fn run(v: *View, keep: []const u8) void {
+        \\    var local = [_]u8{ 1, 7 };
+        \\    read(v, &local, keep);
+        \\}
+        \\fn save(v: *View, bytes: []const u8) void { v.bytes = bytes; }
+        \\inline fn read(v: *View, bytes: []const u8, keep: []const u8) void {
+    ;
+    const calls = "save(v, keep); helper(v, bytes[1..]);";
+    inline for (.{ "if (keep.len != 0) {", "var i: usize = 0; while (i < keep.len) : (i += 1) {" }) |open| {
+        inline for (.{ calls ++ open ++ " v.n += 0; }", open ++ calls ++ " }", open ++ " v.n += 0; }" ++ calls }) |body| {
+            const prefix = head ++ body ++ "} fn helper(v: *View, bytes: []const u8) void {";
+            var s = Session.init(testing.allocator);
+            defer s.deinit();
+            try tests.checkSource(&s, prefix ++ "v.n = bytes[0]; }", "start", 42);
+            const edit = prefix ++ "v.bytes = bytes; }";
+            try testing.expectError(error.UnsupportedBody, s.begin(edit, "start"));
+            var fresh = Session.init(testing.allocator);
+            defer fresh.deinit();
+            try testing.expectError(error.UnsupportedBody, fresh.begin(edit, "start"));
+            try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+            try tests.checkSource(&s, prefix ++ "v.n = bytes[0] + 1; }", "start", 43);
+            try testing.expectEqual(2, s.committed.?.reused);
+        }
+    }
 }
 
 test "an expanded borrow needs a closed call graph even after a helper edit" {
@@ -9234,6 +9455,52 @@ test "an incoming handle writes loop-local bytes until its callback retains them
     }
     try tests.checkSource(&s, head ++ "bytes[0] = sink.saved[0] + 17; }", "start", 34);
     try testing.expectEqual(4, s.committed.?.reused);
+}
+
+test "an incoming dispatch handle lends both receiver and value storage only until the callback returns" {
+    const head =
+        \\const Ops = struct { read: *const fn (?*anyopaque, *const Name, Options) Error!Result };
+        \\const Handle = struct { ctx: ?*anyopaque, ops: *const Ops };
+        \\const Options = struct { bias: u32, pad: u32 };
+        \\const Error = error{ Bad, Other };
+        \\const Result = struct { value: u32, pad: u32 };
+        \\const Name = struct {
+        \\    bytes: [4]u8,
+        \\    fn read(n: *const Name, h: Handle, options: Options) Error!Result {
+        \\        return h.ops.read(h.ctx, n, options);
+        \\    }
+        \\};
+        \\fn make(p: *anyopaque) Handle { return .{ .ctx = p, .ops = &.{ .read = read } }; }
+        \\fn run(h: Handle) u32 {
+        \\    const n: Name = .{ .bytes = .{ 40, 0, 0, 0 } };
+        \\    const result = n.read(h, .{ .bias = 2, .pad = 0 }) catch return 0;
+        \\    return result.value;
+        \\}
+        \\export fn start() u32 {
+        \\    var saved: usize = 0;
+        \\    return invoke(&saved);
+        \\}
+        \\fn invoke(p: *anyopaque) u32 { return run(make(p)); }
+        \\fn read(ctx: ?*anyopaque, n: *const Name, options: Options) Error!Result {
+        \\    const saved: *usize = @ptrCast(@alignCast(ctx.?));
+        \\    saved.* =
+    ;
+    const tail = "; return .{ .value = n.bytes[0] + options.bias, .pad = 0 }; }";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "1" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "3" ++ tail, "start", 42);
+    try testing.expectEqual(3, s.committed.?.reused);
+    inline for (.{ "@intFromPtr(n)", "@intFromPtr(&options)" }) |address| {
+        try testing.expectError(error.UnsupportedBody, s.begin(head ++ address ++ tail, "start"));
+        try testing.expectEqual(15, s.diagnostic.?.location.line);
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        try testing.expectError(error.UnsupportedBody, fresh.begin(head ++ address ++ tail, "start"));
+        try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    }
+    try tests.checkSource(&s, head ++ "2" ++ tail, "start", 42);
+    try testing.expectEqual(3, s.committed.?.reused);
 }
 
 test "a loop may lend read-only bytes beside a used opaque destination until the callee retains them" {

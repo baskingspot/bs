@@ -1470,7 +1470,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         layout.* = if (f.fixed) .{ .size = 0, .alignment = 1 } else switch (ty) {
             .record, .record_storage => |r| r.layout,
             .packed_record => |r| (Scalar{ .integer = r.int }).layout(),
-            .record_pointer, .indirect_optional, .context, .optional_context, .callback, .optional_single, .optional_many, .many, .layout_only, .single, .record_many => .{ .size = 8, .alignment = 8 },
+            .record_pointer, .indirect_optional, .context, .optional_context, .callback, .optional_single, .optional_many, .many, .layout_only, .single, .descriptor_ptr, .record_many => .{ .size = 8, .alignment = 8 },
             .tagged => |t| t.layout,
             .wide => Record.wide_layout,
             .scalar => |scalar| scalar.layout(),
@@ -1838,6 +1838,7 @@ pub const Record = struct {
         optional_record: *const Record,
         empty_error_record: *const Record,
         single: Element.Address,
+        descriptor_ptr: Element.Slice,
         optional_single: Result.OptionalSingle,
         // Copy and null initialization only. A null offset means the pointer itself encodes null.
         optional_storage: struct {
@@ -1996,7 +1997,7 @@ pub const Record = struct {
                 .callback => .qword,
                 .packed_record => |r| storageWidth(r.int),
                 .scalar => |scalar| scalar.storage(),
-                .record_pointer, .indirect_optional, .context, .optional_context, .optional_single, .optional_many, .many, .single, .record_many => .qword,
+                .record_pointer, .indirect_optional, .context, .optional_context, .optional_single, .optional_many, .many, .single, .descriptor_ptr, .record_many => .qword,
                 .bare_error, .optional_error, .empty_error_record => .word,
                 .tag => |backing| storageWidth(backing.ty),
                 .optional_storage, .optional_tag, .type_fields, .array_storage, .optional_records => error.UnsupportedBody,
@@ -2030,6 +2031,7 @@ pub const Record = struct {
             .scalar => |ty| if (access == .address_word and ty == .integer and ty.integer.bits() >= 64) return true,
             // The pointee can also be a field of a borrowed receiver.
             .single => |ptr| if (access == .any or access == .scalar_pointer or access == .record_address or (access == .writable and ptr.passing == .writable)) return true,
+            .descriptor_ptr => if (access == .any or access == .descriptor or access == .record_address or access == .writable) return true,
             .optional_single => |ptr| if (access == .any or access == .scalar_pointer or (access == .writable and ptr.writable())) return true,
             .indirect_optional => if (access == .any or access == .record_address) return true,
             .record_pointer => |ptr| if (access == .record_address or ((ptr.array_len != null or !ptr.optional) and
@@ -5396,13 +5398,28 @@ pub const Factory = struct {
         const name = p.zir.nullTerminatedString(p.zir.getDeclaration(idx).name);
         const inst = try structDecl(p, p.zir.getDeclaration(idx), use) orelse return null;
         if (f.members.get(name)) |r| return r;
+        const r = try f.childRecord(arena, p, inst, name, resolver);
+        try f.members.put(arena, name, r);
+        return r;
+    }
+
+    pub fn siblingRecord(f: *const Factory, arena: Allocator, p: *const Program, slot: u32, resolver: anytype) !?*const Record {
+        const parent = f.parent orelse return null;
+        const item = namespace.captures(&p.zir, f.owner)[slot].unwrap();
+        if (item != .decl_val) return null;
+        const name = p.zir.nullTerminatedString(item.decl_val);
+        const inst = try parent.memberStruct(p, name) orelse return null;
+        const record = try parent.childRecord(arena, p, inst, name, resolver);
+        return record;
+    }
+
+    fn childRecord(f: *const Factory, arena: Allocator, p: *const Program, inst: Inst.Index, name: []const u8, resolver: anytype) !*const Record {
         // The child has its own capture indices, but nested slots refer to this specialization.
         const child = try arena.create(Factory);
         child.* = .init(f.origin, inst, &.{}, &.{});
         child.parent = f;
         const r = try p.makeRecord(arena, name, inst, child, resolver) orelse return error.UnsupportedSignature;
         child.record = r;
-        try f.members.put(arena, name, r);
         return r;
     }
 
@@ -5606,6 +5623,7 @@ pub const Factory = struct {
             const ptr = try pointer.decode(&p.zir, field.ty) orelse return error.UnsupportedSignature;
             if (ptr.passing == .writable or ptr.passing == .read_only) {
                 const ty = try f.capturedPointer(p, body[0], field.ty, resolver);
+                if (ty == .descriptor_ptr) return .{ .descriptor_ptr = ty.descriptor_ptr };
                 if (ty != .single) return error.UnsupportedSignature;
                 return switch (ty.single.child) {
                     .scalar => |scalar| .{ .single = .init(scalar.integer, ptr.passing) },
@@ -5620,7 +5638,7 @@ pub const Factory = struct {
                 const elem: Element = switch (try f.capture(p, slot)) {
                     .inline_enum => |e| .{ .enumeration = e },
                     .record_type => if (slice) return f.sliceField(p, body[0], field.ty) else return error.UnsupportedSignature,
-                    .type_arg => |ty| if (slice) return f.sliceField(p, body[0], field.ty) else .{ .scalar = try ty.scalar() },
+                    .type_arg => |ty| if (slice) return f.sliceField(p, body[0], field.ty) else if (ty == .pointer) .{ .slice = try .fromInfo(ty.pointer) } else .{ .scalar = try ty.scalar() },
                     else => return error.UnsupportedSignature,
                 };
                 if (slice) return .{ .slice = .{ .elem = elem, .writable = ptr.passing == .mutable_slice } };
@@ -8590,7 +8608,9 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
     if (context) |c| if (!info.inferred_error_set and body.len == 3 and generic.captureSlot(p.zir, body[0]) != null and try p.result(body) == body[1].toRef()) {
         if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
         if (p.tag(body[1]) == .optional_type and p.data(body[1]).un_node.operand == body[0].toRef()) {
-            const arg = try c.factory.capture(p, generic.captureSlot(p.zir, body[0]).?);
+            const slot = generic.captureSlot(p.zir, body[0]).?;
+            if (try c.factory.siblingRecord(c.arena, p, slot, resolver)) |record| return .{ .optional_record = record };
+            const arg = try c.factory.capture(p, slot);
             if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_enum) return resolver.enumResult(arg.inline_enum, true);
             if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_union) return .{ .optional_tagged = try resolver.capturedTagged(arg.inline_union.file, arg.inline_union.index) orelse return error.UnsupportedSignature };
             if (try Factory.resultRecord(arg, resolver)) |r| return .{ .optional_record = r };
@@ -8743,13 +8763,12 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                         return .{ .slice = .{ .elem = elem, .passing = ptr.passing } };
                 }
                 const named = body.len == 3 and p.tag(body[0]) == .decl_val and ptr.elem == body[0].toRef();
+                const qualified = body.len >= 4 and ptr.elem == body[body.len - 3].toRef() and p.tag(body[body.len - 3]) == .field_ptr_load;
                 if (@TypeOf(resolver) != @TypeOf(null) and named and ptr.passing == .mutable_slice and !c_abi) {
                     if (try resolver.packedElement(ptr.elem)) |elem|
                         return .{ .slice = .{ .elem = elem, .passing = ptr.passing } };
                 }
-                if (!c_abi and ptr.passing.isSlice() and body.len >= 3 and ptr.elem == body[body.len - 3].toRef() and
-                    (named or p.tag(body[body.len - 3]) == .field_ptr_load))
-                {
+                if (!c_abi and ptr.passing.isSlice() and (named or qualified)) {
                     _ = try names.setPrefix(&p.zir, body, ptr.elem);
                     if (try p.resultRecord(ptr.elem, resolver, context)) |r|
                         return .{ .slice = .{ .elem = .{ .record = r }, .passing = ptr.passing } };
@@ -8760,8 +8779,9 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
                     const elem = try resolver.unionElementType(child.union_type.file, child.union_type.owner);
                     return .{ .slice = .{ .elem = elem, .passing = .slice } };
                 }
-                if ((ptr.passing == .read_only or ptr.passing == .writable) and (named or (body.len == 2 and ptr.elem == .anyopaque_type))) {
-                    if (named and @TypeOf(resolver) != @TypeOf(null)) {
+                if ((ptr.passing == .read_only or ptr.passing == .writable) and (named or qualified or (body.len == 2 and ptr.elem == .anyopaque_type))) {
+                    if (qualified) _ = try names.setPrefix(&p.zir, body, ptr.elem);
+                    if ((named or qualified) and @TypeOf(resolver) != @TypeOf(null)) {
                         const elem = try resolver.nestedSelfPointer(ptr.elem) orelse try resolver.pointerIdentity(ptr.elem);
                         if (elem == .incomplete) return .{ .single = .init(elem, ptr.passing) };
                     }

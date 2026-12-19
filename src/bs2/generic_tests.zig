@@ -16,6 +16,21 @@ test "a sibling factory specializes slice types, a context and a boolean for a b
         \\pub fn Table(comptime K: type, comptime V: type, comptime Context: type, comptime extra: bool) type {
         \\    return struct {
         \\        len: usize,
+        \\        const Entry = struct { first: *K, key: *K };
+        \\        pub const Iterator = struct {
+        \\            keys: [*]K,
+        \\            len: usize,
+        \\            index: usize = 0,
+        \\            pub fn next(it: *Iterator) ?Entry {
+        \\                if (it.index >= it.len) return null;
+        \\                const entry = Entry{ .first = &it.keys[0], .key = &it.keys[it.index] };
+        \\                it.index += 1;
+        \\                return entry;
+        \\            }
+        \\        };
+        \\        pub fn iterator(self: @This(), keys: []K) Iterator {
+        \\            return .{ .keys = keys.ptr, .len = self.len };
+        \\        }
         \\        pub fn count(self: @This()) usize {
         \\            return self.len + @sizeOf(K) + @sizeOf(V) + @sizeOf(Context) + @intFromBool(extra);
         \\        }
@@ -30,11 +45,16 @@ test "a sibling factory specializes slice types, a context and a boolean for a b
         \\    const B = lib.Table([]const u8, []const u8, Context, true);
         \\    a: A,
         \\    b: B,
+        \\    fn iterator(self: *const Map, keys: [][]const u8) A.Iterator { return self.a.iterator(keys); }
         \\    fn count(self: Map) usize { return self.a.count() + self.b.count(); }
         \\};
         \\fn read(raw: *const anyopaque) usize {
         \\    const map: *const Map = @ptrCast(@alignCast(raw));
-        \\    return map.count();
+        \\    var keys = [_][]const u8{ "abc", "hello world" };
+        \\    var it = map.iterator(&keys);
+        \\    var total = map.count();
+        \\    while (it.next()) |entry| total += entry.key.len;
+        \\    return total;
         \\}
         \\export fn start() u8 {
         \\    const Ops = struct { f: *const fn (*const anyopaque) usize };
@@ -44,15 +64,15 @@ test "a sibling factory specializes slice types, a context and a boolean for a b
         \\}
         },
     }, "start");
-    var cells: [128]memory.Cell = undefined;
+    var cells: [512]memory.Cell = undefined;
     var mem = memory.Memory.init(&cells);
     const graph = try tests.prepareGraph(&s, "root.zig:read", &mem);
     const ptr = try mem.alloc(16, 8);
-    try mem.store(ptr, 8, 3);
-    try mem.store(ptr + 8, 8, 11);
-    var frames: [4]ir.Frame = undefined;
-    var scratch: [128]u64 = undefined;
-    try testing.expectEqual(79, try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 32 }, &mem));
+    try mem.store(ptr, 8, 2);
+    try mem.store(ptr + 8, 8, 0);
+    var frames: [6]ir.Frame = undefined;
+    var scratch: [512]u64 = undefined;
+    try testing.expectEqual(81, try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 128 }, &mem));
 }
 
 test "a file factory alias sizes an empty literal across edits" {
@@ -1547,6 +1567,16 @@ test "a nested column recovers plain and borrowed records from a copied pointer 
         try tests.checkFiles(&s, &files, "start", 43);
     }
     const rows = files[0].bytes;
+    files[0].bytes = "const lib = @import(\"lib.zig\");" ++ state ++ "id: u64, cost: []const u8 }) };" ++
+        \\fn run(state: *State) u8 {
+        \\    var data = [_][]const u8{ "first", "*" };
+        \\    const bytes: [*]u8 = @ptrCast(&data);
+        \\    const xs = state.table.column(.cost, bytes);
+        \\    return xs[1][0];
+        \\}
+        \\export fn start() u8 { var state: State = undefined; return run(&state); }
+    ;
+    try tests.checkFiles(&s, &files, "start", 42);
     files[0].bytes = types ++ edited ++ "fn run(state: *State) u8 { var data = [_]u64{ 8, 37 };" ++ bytes ++
         \\    const xs = state.table.column(.id, bytes);
         \\    xs[1] += 4;

@@ -8,6 +8,45 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "nested packed keys follow a computed index width through atomic array access" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Types = struct {
+        \\    fn Uint(comptime n: u16) type { return @Int(.unsigned, n); }
+        \\};
+        \\const Entry = packed struct(u32) {
+        \\    used: bool, n: u31,
+        \\    const Id = Types.Uint(
+    ;
+    const tail =
+        \\);
+        \\    const Rest = @Int(.unsigned, 8 - @bitSizeOf(Id));
+        \\    const Key = packed struct(u8) { id: Id, other: Rest };
+        \\};
+        \\const Owner = struct {
+        \\    const Cell = extern struct {
+        \\        n: u8,
+        \\        fn set(self: *Cell, key: Entry.Key) void { @atomicStore(u8, &self.n, @bitCast(key), .release); }
+        \\    };
+        \\    fn at(i: u8) *Owner.Cell { return &table.cells[i]; }
+        \\};
+        \\const Table = struct { cells: [8]Owner.Cell, entries: [8]Entry };
+        \\var table: Table = .{ .cells = undefined, .entries = undefined };
+        \\fn exchange(i: u8) u8 {
+        \\    const id: Entry.Id = @truncate(i);
+        \\    const cell = &table.entries[id];
+        \\    @atomicStore(Entry, cell, .{ .used = true, .n = 5 }, .monotonic);
+        \\    const old = @atomicLoad(Entry, cell, .monotonic);
+        \\    Owner.at(id).set(.{ .id = id, .other = @intCast(old.n) });
+        \\    return table.cells[id].n;
+        \\}
+        \\export fn start() u8 { return exchange(14); }
+    ;
+    try tests.checkSource(&s, head ++ "3" ++ tail, "start", 46);
+    try tests.checkSource(&s, head ++ "2" ++ tail, "start", 22);
+}
+
 test "guarded integer break skips the cache fill on a hit" {
     var s = Session.init(gpa);
     defer s.deinit();

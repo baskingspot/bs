@@ -598,6 +598,11 @@ const Snapshot = struct {
             const data_base = s.data.count();
             for (sema.bindings.items, 0..) |binding, index| {
                 bindings[index] = binding.dependency;
+                if (reuse) if (binding.dependency.receiver_loan) |loan| {
+                    const saved = try a.create(call_borrow.Receiver.Loan);
+                    saved.* = .{ .factory = loan.factory, .edges = try a.dupe(call_borrow.Receiver.Edge, loan.edges) };
+                    bindings[index].receiver_loan = saved;
+                };
                 if (binding.dependency.target) |target| bindings[index].target = try target.clone(a);
                 const named: ?[]const u8 = if (binding.dependency.target != null) binding.decl.symbol else switch (binding.dependency.kind) {
                     .extern_address => |ext| try a.dupe(u8, ext.name),
@@ -729,6 +734,7 @@ const Snapshot = struct {
                 if (handles.private_copy) |*copy| copy.edges = try a.dupe(call_borrow.PrivateCopy.Edge, copy.edges);
                 const loans = &unit.retention.loans;
                 loans.edges = try a.dupe(call_borrow.Loans.Edge, loans.edges);
+                if (unit.retention.receiver_edges) |edges| unit.retention.receiver_edges = try a.dupe(call_borrow.Receiver.Edge, edges);
                 unit.state = .{ .done = try a.dupe(u8, old.?.state.done) };
             } else switch (emission) {
                 .scheduled => {
@@ -803,20 +809,76 @@ const Snapshot = struct {
         return false;
     }
 
-    fn consumesLoan(s: *const Snapshot, scratch: Allocator, first: *const Unit, source: u8) !bool {
-        var work: std.array_hash_map.Auto(struct { unit: *const Unit, slot: u8 }, void) = .empty;
-        try work.put(scratch, .{ .unit = first, .slot = source }, {});
+    const LoanWork = std.array_hash_map.Auto(struct { unit: usize, slot: u8 }, void);
+
+    fn consumesAddress(s: *const Snapshot, scratch: Allocator, target: usize, slot: u8) !bool {
+        var work: LoanWork = .empty;
+        try work.put(scratch, .{ .unit = target, .slot = slot }, {});
+        return s.consumesLoans(scratch, &work, .addresses);
+    }
+
+    fn consumesLoans(s: *const Snapshot, scratch: Allocator, work: *LoanWork, kind: enum { addresses, exact }) !bool {
         var i: usize = 0;
         while (i < work.count()) : (i += 1) {
             const current = work.keys()[i];
-            const loans = current.unit.retention.loans;
-            if (!loans.safe.isSet(current.slot)) return false;
+            const unit = &s.units.values()[current.unit];
+            const loans = unit.retention.loans;
+            const safe = if (kind == .addresses) loans.addresses else loans.exact;
+            if (!safe.isSet(current.slot)) return false;
             for (loans.edges) |edge| {
                 if (edge.from != current.slot) continue;
-                const r = current.unit.relocations[edge.binding];
+                const r = unit.relocations[edge.binding];
                 if (r.kind != .call) return false;
-                const callee = s.units.getPtr(r.target) orelse return false;
+                const callee = s.units.getIndex(r.target) orelse return false;
                 try work.put(scratch, .{ .unit = callee, .slot = edge.to }, {});
+            }
+        }
+        return true;
+    }
+
+    const ReceiverUse = union(enum) {
+        address: *const call_borrow.Receiver.Loan,
+        expanded: struct { factory: u32, graph: call_borrow.Retention },
+    };
+
+    fn consumesReceiver(s: *const Snapshot, scratch: Allocator, caller: *const Unit, use: ReceiverUse) !bool {
+        const index = switch (use) {
+            .address => |loan| loan.factory,
+            .expanded => |e| e.factory,
+        };
+        const factory = caller.relocations[index];
+        if (factory.kind != .call) return false;
+        const maker = s.units.getPtr(factory.target) orelse return false;
+        const table = maker.relocations[maker.retention.receiver_table orelse return false];
+        var work: std.array_hash_map.Auto(*const Unit, void) = .empty;
+        // Even a non-publishing sibling can replace the table before the
+        // next call. Start with every call in the checked expansion.
+        if (use == .expanded) for (caller.bindings(), caller.relocations) |*dep, r| {
+            if (dep.receiver_factory != index) continue;
+            if (r.kind != .call) return false;
+            try work.put(scratch, s.units.getPtr(r.target) orelse return false, {});
+        };
+        var i: usize = @intFromBool(use == .expanded);
+        while (i <= work.count()) : (i += 1) {
+            const unit = if (i == 0) caller else work.keys()[i - 1];
+            if (use == .expanded and (unit.retention.stores_descriptor or unit.retention.forwards_descriptor)) return false;
+            const edges = if (i == 0) use.address.edges else unit.retention.receiver_edges orelse return false;
+            for (edges) |edge| {
+                const target = switch (edge) {
+                    .other => |binding| {
+                        if (use == .address) continue;
+                        const r = unit.relocations[binding orelse return false];
+                        if (r.kind != .call or use.expanded.graph.retains(s.units.getIndex(r.target) orelse return false)) return false;
+                        continue;
+                    },
+                    .direct => |binding| blk: {
+                        const r = unit.relocations[binding];
+                        if (r.kind != .call) return false;
+                        break :blk r.target;
+                    },
+                    .method => |offset| s.tableMethod(table, offset) orelse return false,
+                };
+                try work.put(scratch, s.units.getPtr(target) orelse return false, {});
             }
         }
         return true;
@@ -925,6 +987,58 @@ const Snapshot = struct {
         const output = writer.retention.scratch_output orelse return null;
         if (caller.bindings()[binding].scratch_input != output.slot) return null;
         return writer;
+    }
+
+    fn consumesDispatch(s: *const Snapshot, scratch: Allocator, caller: *const Unit, dep: *const Sema.Dependency, target: usize) !bool {
+        if (!dep.dispatch_loan or dep.require_view or dep.require_control or dep.require_unused.count() != 1) return false;
+        const units = s.units.values();
+        const offset = units[target].retention.receiver_dispatch orelse return false;
+        var origins: LoanWork = .empty;
+        var reads: LoanWork = .empty;
+        // Walk back from the handle to every constructor, then forward
+        // from each selected method on this revision. An externally
+        // callable body can have inputs absent from the direct call graph.
+        try origins.put(scratch, .{ .unit = target, .slot = 1 }, {});
+        var i: usize = 0;
+        while (i < origins.count()) : (i += 1) {
+            const current = origins.keys()[i];
+            const name = s.units.keys()[current.unit];
+            if (i != 0) {
+                if (units[current.unit].aliases.items.len != 0 or std.mem.findScalar(u8, name, ':') == null) return false;
+                if (s.entry) |entry| if (std.mem.eql(u8, name, entry)) return false;
+                for (s.data.values()) |data| for (data.pointers) |p| {
+                    if (p.encoding == .callback64 and std.mem.eql(u8, p.target, name)) return false;
+                };
+            }
+            var found = false;
+            for (units, 0..) |*u, index| {
+                if (i == 0 and u != caller) continue;
+                for (u.bindings(), u.relocations, 0..) |*d, r, binding| {
+                    if (i == 0 and d != dep) continue;
+                    if (!r.targetsCode() or !std.mem.eql(u8, r.target, name)) continue;
+                    if (r.kind != .call) return false;
+                    found = true;
+                    if (d.factory_slot == current.slot) {
+                        const method = s.handleMethod(u, d.factory_binding orelse return false, offset) orelse return false;
+                        const callback = s.units.getIndex(method) orelse return false;
+                        // The context predates this frame. Check the receiver
+                        // and every by-value address, excluding the result.
+                        for (1..dep.kind.call.count) |slot| try reads.put(scratch, .{ .unit = callback, .slot = @intCast(slot) }, {});
+                        // No other use may replace the factory's table.
+                        try reads.put(scratch, current, {});
+                        continue;
+                    }
+                    for (u.retention.handles.edges) |edge| {
+                        if (edge.target != .direct or edge.target.direct != binding or edge.to != current.slot) continue;
+                        try origins.put(scratch, .{ .unit = index, .slot = edge.from.? }, {});
+                        break;
+                    } else return false;
+                }
+            }
+            if (!found) return false;
+        }
+        if (reads.count() == 0) return false;
+        return s.consumesLoans(scratch, &reads, .exact);
     }
 
     fn consumesTable(s: *const Snapshot, caller: *const Unit, dep: *const Sema.Dependency, callee: *const Unit) bool {
@@ -1081,6 +1195,7 @@ const Snapshot = struct {
         var expanded_calls = false;
         var outputs = false;
         var live: ?Symbols = null;
+        var receivers: std.AutoHashMapUnmanaged(*const Sema.Dependency, void) = .empty;
         for (units, s.units.keys()) |*u, name| {
             if (u.retention.require_wait) |proof| if (!s.blockingWait(u, proof.wait, proof.decoder)) {
                 try session.saveDiagnostic(.at(u.file, .{ .line = u.line + proof.site.line, .column = proof.site.column }, .{ .lowering = "use of undefined value here causes illegal behavior" }));
@@ -1110,8 +1225,11 @@ const Snapshot = struct {
                     }
                 }
                 if (dep.require_reads) |proof| {
-                    const callee = if (r.kind == .call) s.units.getPtr(r.target) else null;
-                    if (callee == null or !proof.slots.subsetOf(callee.?.retention.read_addresses) or !try s.consumesHandles(scratch, callee.?, u, proof)) {
+                    const target = if (r.kind == .call) s.units.getIndex(r.target) else null;
+                    if (target == null or !proof.slots.subsetOf(units[target.?].retention.read_addresses) or
+                        (proof.writer != null and !try s.consumesAddress(scratch, target.?, proof.writer.?)) or
+                        !try s.consumesHandles(scratch, &units[target.?], u, proof))
+                    {
                         try session.saveDiagnostic(.at(u.file, .{ .line = u.line + proof.site.line, .column = proof.site.column }, .{ .expression_failure = error.UnsupportedBody }));
                         return error.UnsupportedBody;
                     }
@@ -1119,7 +1237,12 @@ const Snapshot = struct {
                 const site = dep.check_retention orelse continue;
                 guarded = true;
                 if (!dep.require_view and !dep.require_control and dep.require_unused.count() == 0) continue;
-                if (r.kind == .call) if (s.units.getPtr(r.target)) |callee| {
+                if (r.kind == .call) if (s.units.getIndex(r.target)) |target| {
+                    const callee = &units[target];
+                    if (try s.consumesDispatch(scratch, u, dep, target)) {
+                        try receivers.put(scratch, dep, {});
+                        continue;
+                    }
                     if (s.consumesTable(u, dep, callee)) continue;
                     const non_destinations = callee.retention.unused_inputs.unionWith(callee.retention.constructor_handles);
                     if ((!dep.require_view or callee.retention.returns_view) and
@@ -1180,13 +1303,23 @@ const Snapshot = struct {
                 if (u.retention.check_expanded) |site| if (graph.retainsLocal(i)) break :blk site;
                 if (u.retention.check_indirect) |site| if (graph.retains(indirect)) break :blk site;
                 const closed = s.closedFrame(u);
+                var checked_factory: ?u32 = null;
                 for (u.bindings(), u.relocations) |*dep, r| {
                     const origin = dep.check_expanded orelse dep.check_retention orelse continue;
                     const target = s.units.getIndex(r.target) orelse break :blk origin;
                     const private = dep.record_arguments != .other and u.retention.writes == .frame and units[target].retention.writes == .inputs;
-                    if (dep.check_expanded) |site| if (r.kind != .call or (!private and graph.retains(target))) break :blk site;
+                    if (dep.check_expanded) |site| {
+                        if (r.kind != .call) break :blk site;
+                        if (!private and graph.retains(target)) {
+                            const factory = dep.receiver_factory orelse break :blk site;
+                            if (factory != checked_factory and !try s.consumesReceiver(scratch, u, .{ .expanded = .{ .factory = factory, .graph = graph } })) break :blk site;
+                            checked_factory = factory;
+                        }
+                    }
                     const site = dep.check_retention orelse continue;
+                    if (receivers.contains(dep)) continue;
                     if (r.kind == .call and s.consumesTable(u, dep, &units[target])) continue;
+                    if (dep.receiver_loan) |loan| if (try s.consumesReceiver(scratch, u, .{ .address = loan })) continue;
                     // An opaque write need not be a typed descriptor store.
                     // Check even graphs without publishers on every replay.
                     const proof = dep.sources;
@@ -1194,7 +1327,7 @@ const Snapshot = struct {
                     if (private or closed or !graph.retains(target)) if (proof.fallback) |slots| {
                         if (slots.subsetOf(unused)) continue;
                     };
-                    if (dep.loan) |slot| if (r.kind == .call and try s.consumesLoan(scratch, &units[target], slot)) continue;
+                    if (dep.loan) |slot| if (r.kind == .call and try s.consumesAddress(scratch, target, slot)) continue;
                     if (r.kind != .call or !proof.unused.subsetOf(unused)) break :blk site;
                     if (!proof.records.subsetOf(units[target].retention.record_inputs)) break :blk site;
                     if (proof.bytes.count() != 0) {
