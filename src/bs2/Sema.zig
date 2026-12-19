@@ -17801,6 +17801,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
                 if (try s.pointedUnion(ptr)) |slot| return try s.loadVariant(.{ .union_slot = slot }, name);
                 const f = try s.pointerField(ptr.identity, name);
                 if (f.value == .record_pointer) return try s.loadOptionalRecordPointer(f.owner, f.value.record_pointer, ptr.ptr, f.offset, ptr.local);
+                if (f.value == .packed_record) return try s.loadPackedField(ptr.ptr, f.offset, f.value.packed_record);
                 if (f.enumeration) |e| return try s.loadTag(ptr.ptr, f.offset, e);
                 if (f.value == .slice and !f.value.slice.optional) return try f.loadSlice(s, ptr, base);
                 if (try f.alignedSlice(s, ptr, base)) |slice| return slice;

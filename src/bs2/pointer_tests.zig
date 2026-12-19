@@ -2511,6 +2511,21 @@ test "incomplete pointer reads retain the declared packed field type" {
         try testing.expectEqual(0x812345ab, try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 16 }, &mem));
         s.cancel();
     }
+    files[0].bytes = head ++ " if (!p.mask.active) p.prefix else p.tail; }";
+    try s.beginFiles(&files, "start");
+    for ([_]u32{ 0xffffff7f, 0x80 }) |mask| {
+        var cells: [128]memory.Cell = undefined;
+        var mem = memory.Memory.init(&cells);
+        const graph = try tests.prepareGraph(&s, "root.zig:read", &mem);
+        const ptr = try mem.alloc(12, 4);
+        try mem.store(ptr + 4, 4, mask);
+        // Leave the unselected operand uninitialized.
+        if (mask == 0x80) try mem.store(ptr + 8, 4, 513) else try mem.store(ptr, 1, 37);
+        var frames: [4]ir.Frame = undefined;
+        var scratch: [64]u64 = undefined;
+        try testing.expectEqual(@as(u64, if (mask == 0x80) 513 else 37), try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 16 }, &mem));
+    }
+    s.cancel();
     files[0].bytes = head ++ " other(p.mask); } const Other = packed struct(u32) { bits: u32 }; fn other(x: Other) u32 { return @bitCast(x); }";
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
     files[0].bytes = head ++ " @bitCast(p.mask); }";
