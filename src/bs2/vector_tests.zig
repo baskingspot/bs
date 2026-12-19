@@ -286,6 +286,27 @@ test "pointer slice parameters preserve lane addresses and pointee permissions" 
         \\    return forward(v) + forward(@Vector(0, *const u8){});
         \\}
     , "start", 8199);
+    try tests.checkSource(&s,
+        \\fn View(comptime T: type) type { return struct { items: []const T }; }
+        \\fn same(a: anytype, b: @TypeOf(a)) bool {
+        \\    if (@typeInfo(@TypeOf(a)).pointer.size != .one) unreachable;
+        \\    return a == b;
+        \\}
+        \\fn check(comptime T: type, a: []const T) u8 {
+        \\    const v = View(T){ .items = a };
+        \\    if (same(v.items[0], a[1])) return 1;
+        \\    if (!same(v.items[1], a[1])) return 2;
+        \\    return 0;
+        \\}
+        \\fn probe() u8 {
+        \\    var bits: @Vector(2, usize) = .{ 42, 56 };
+        \\    _ = &bits;
+        \\    const v: @Vector(2, *anyopaque) = @ptrFromInt(bits);
+        \\    const a: [2]*anyopaque = v;
+        \\    return check(*anyopaque, &a);
+        \\}
+        \\export fn start() u8 { return probe() + comptime probe(); }
+    , "start", 0);
 }
 
 test "anytype borrows the selected vector lane at runtime and comptime" {

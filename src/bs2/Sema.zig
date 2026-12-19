@@ -42152,6 +42152,10 @@ fn localShape(s: *Sema, local: Local) !?Local {
         return pointerTypeValue(try .init(child.type_value, word.size, .{ .is_const = true, .is_volatile = false, .allow_zero = false }, null));
     }
     if (local == .optional_single) return optionalPointerShape(local.optional_single.ty);
+    if (local == .incomplete_pointer and local.incomplete_pointer.identity == null) {
+        const ptr = local.incomplete_pointer;
+        return .{ .type_value = .{ .single_pointer = .{ .child = .{ .incomplete = null }, .writable = ptr.writable, .is_volatile = false, .optional = ptr.optional, .alignment = ptr.alignment } } };
+    }
     if (local == .pointer) return .{ .type_value = .{ .single_pointer = .{ .child = .{ .scalar = .{ .integer = local.pointer.ty } }, .writable = local.pointer.writable, .is_volatile = local.pointer.is_volatile, .allow_zero = local.pointer.allow_zero, .optional = false, .alignment = local.pointer.field_alignment } } };
     if (local == .scalar_ptr) return .{ .type_value = .{ .single_pointer = .{ .child = .{ .scalar = local.scalar_ptr.ty }, .writable = local.scalar_ptr.writable, .is_volatile = false, .optional = false, .alignment = local.scalar_ptr.alignment } } };
     if (local == .empty_tuple_ptr) return .{ .type_value = .{ .single_pointer = .{ .child = .empty_tuple, .writable = false, .is_volatile = false, .optional = false, .alignment = null } } };
@@ -45243,7 +45247,7 @@ const CallOperand = struct {
     enum_type: ?*const Enum = null,
     require_writable: bool = false,
     // Inferring an anytype can already have executed the expression.
-    inferred: union(enum) { none, word: ir.Ref, wide: Wide, record: RecordValue, sequence: Sequence, many: Many, single: Pointer } = .none,
+    inferred: union(enum) { none, word: ir.Ref, wide: Wide, record: RecordValue, sequence: Sequence, many: Many, single: Pointer, erased: RecordAddress } = .none,
 
     fn node(op: *const CallOperand, s: *const Sema) Ast.Node.Index {
         const p = &s.file.program;
@@ -45624,7 +45628,7 @@ const CallArguments = struct {
                     }
                 },
                 .record, .incomplete => {
-                    const address: RecordAddress = if (ty.elem.isOpaque()) blk: {
+                    const address: RecordAddress = if (op.inferred == .erased) op.inferred.erased else if (ty.elem.isOpaque()) blk: {
                         const value = try s.opaqueValue(ty.singleType(), arg, depth);
                         const ptr = value.incomplete_pointer;
                         break :blk .{ .ptr = ptr.ptr, .base = ptr.base, .local = ptr.local };
@@ -46986,6 +46990,12 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 }
                 if (value == .incomplete_pointer) {
                     const ptr = &value.incomplete_pointer;
+                    if (ptr.identity == null and !ptr.optional) {
+                        op.inferred = .{ .erased = .{ .ptr = ptr.ptr, .base = ptr.base, .local = ptr.local } };
+                        var one = Program.Result.Single.init(.{ .incomplete = null }, .forSingle(ptr.writable, false));
+                        one.alignment = ptr.alignment;
+                        break :blk .{ .inferred_single = one };
+                    }
                     const slot = ptr.union_slot orelse return error.UnsupportedSignature;
                     if (ptr.optional or ptr.base != null or slot.ty.reified()) return error.UnsupportedSignature;
                     if (ptr.local) frame.local.data = true;
@@ -47912,7 +47922,7 @@ fn checkFactoryArgs(instance: []const Program.Argument) !void {
             .small => {},
             .layout_int => |int| if (!int.isWordPair()) return error.UnsupportedSignature,
             .pointer => |ptr| if (ptr.size != .slice) return error.UnsupportedSignature,
-            .single_pointer => |ptr| if (ptr.child != .scalar) return error.UnsupportedSignature,
+            .single_pointer => |ptr| _ = try ptr.address(),
             else => return error.UnsupportedSignature,
         },
         else => return error.UnsupportedSignature,

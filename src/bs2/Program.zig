@@ -3389,7 +3389,7 @@ pub const Result = union(enum) {
             return init(.{ .scalar = child }, passing);
         }
 
-        fn init(child: Element, passing: pointer.Passing) Single {
+        pub fn init(child: Element, passing: pointer.Passing) Single {
             assert(passing.isSingle());
             return .{ .child = child, .writable = passing.writableSingle(), .inner_const = false, .is_volatile = passing.isVolatile(), .allow_zero = passing.allowZero(), .alignment = null, .array_len = null };
         }
@@ -3403,7 +3403,7 @@ pub const Result = union(enum) {
                 .sentinel = null,
             } };
             return .{ .single_pointer = .{
-                .child = .{ .scalar = ptr.child.scalar },
+                .child = if (ptr.child == .incomplete) .{ .incomplete = ptr.child.incomplete } else .{ .scalar = ptr.child.scalar },
                 .writable = ptr.writable,
                 .is_volatile = ptr.is_volatile,
                 .allow_zero = ptr.allow_zero,
@@ -4861,6 +4861,7 @@ pub const Factory = struct {
             return .{ .slice = .{ .elem = .{ .slice = try Element.Slice.fromInfo(ty.pointer) }, .passing = ptr.passing } };
         if (ptr.passing.isSingle()) return .{ .single = .scalar(.{ .integer = try ty.integer() }, ptr.passing) };
         if (!ptr.passing.isSlice()) return error.UnsupportedSignature;
+        if (ty == .single_pointer and !ptr.passing.terminated()) return .{ .slice = .{ .elem = .{ .address = try ty.single_pointer.address() }, .passing = ptr.passing } };
         if (ty.extendedFloat() and !ptr.passing.terminated()) return .{ .slice = .{ .elem = .{ .extended = ty.ref }, .passing = ptr.passing } };
         return .{ .slice = .{ .elem = .{ .scalar = try ty.scalar() }, .passing = ptr.passing } };
     }
@@ -6459,11 +6460,7 @@ pub const Signature = struct {
                 const i = param.ty.type_of;
                 const source = sig.instance[i];
                 if (source == .inferred_pointer and !param.optional) return sig.pointerParameter(index, source.inferred_pointer);
-                if (source == .inferred_single and !param.optional) {
-                    sig.passing[index] = sig.passing[i];
-                    sig.alignments[index] = sig.alignments[i];
-                    break :blk sig.scalars[i];
-                }
+                if (source == .inferred_single and !param.optional) return sig.singleParameter(index, source.inferred_single);
                 if (source == .inferred_vector) break :blk try sig.vectorParameter(index, i, source.inferred_vector);
                 if ((source == .fixed or source == .inferred_record) and sig.passing[i] == .value and !sig.callbacks.isSet(i) and !sig.named_params.isSet(i)) {
                     const elem = sig.parameter(i).elem;
@@ -6543,8 +6540,9 @@ pub const Signature = struct {
 
     fn singleParameter(sig: *Signature, index: usize, ptr: anytype) !void {
         sig.passing[index] = try pointer.Passing.forSingle(ptr.writable, ptr.is_volatile).qualified(ptr.allow_zero);
-        sig.scalars[index] = ptr.child.scalar;
         sig.alignments[index] = ptr.alignment;
+        if (@TypeOf(ptr) == Result.Single) return sig.setElement(index, ptr.child);
+        sig.scalars[index] = ptr.child.scalar;
     }
 
     fn pointerParameter(sig: *Signature, index: usize, ptr: pointer.Info) void {
