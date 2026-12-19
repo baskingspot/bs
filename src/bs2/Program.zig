@@ -1038,12 +1038,18 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
     const layouts = try arena.alloc(Layout, count);
     for (raw, fields, layouts) |f, *field, *layout| {
         if (f.fixed and (f.default_body == null or f.align_body != null or context != null)) return null;
-        const padded = if (container.layout == .auto and
-            (f.type_body.len == 1 or (f.type_body.len == 2 and f.ty == f.type_body[0].toRef()))) p.countType(f.ty) else null;
+        const direct_auto = container.layout == .auto and
+            (f.type_body.len == 1 or (f.type_body.len == 2 and f.ty == f.type_body[0].toRef()));
+        const padded = if (direct_auto) p.countType(f.ty) else null;
+        // Keep padded file structs on PointerLayout's incomplete borrow and alignment path.
+        const full_pair = f.type_body.len == 1 and (f.ty == .i128_type or f.ty == .u128_type);
+        const pair = if (f.default_body == null and (full_pair or (direct_auto and value != .main_struct_inst))) p.typeValue(f.ty).wordPair() else null;
         const ty: Record.FieldType = if (@TypeOf(resolver) != @TypeOf(null) and container.layout == .@"packed")
             try resolver.factoryPacked(context.?, f)
         else if (padded) |int|
             .{ .scalar = .{ .integer = int } }
+        else if (pair) |int|
+            .{ .wide = int }
         else if (p.capturedPointerField(value, f)) |ptr|
             ptr
         else if (p.alignedSelf(f.ty)) |ptr| blk: {
@@ -1059,8 +1065,6 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             .{ .scalar = .{ .float = width } }
         else if (f.ty == .u0_type)
             .{ .scalar = .{ .integer = zero_bit } }
-        else if (f.type_body.len == 1 and (f.ty == .i128_type or f.ty == .u128_type) and f.default_body == null)
-            .{ .wide = p.typeValue(f.ty).wordPair().? }
         else if (f.type_body.len == 1)
             .{ .scalar = Scalar.fromRef(f.ty) catch return null }
         else if (p.vectorField(f.ty) catch return null) |ty| blk: {

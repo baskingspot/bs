@@ -14040,14 +14040,18 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 if (obj != .record) return error.TypeMismatch;
                 const ty = obj.record.ty;
                 const index = try ty.fieldIndex(p.zir.nullTerminatedString(field.field_name_start));
-                const member = ty.fields[index];
+                var member = ty.fields[index];
                 if (member.fixed) return error.UnsupportedBody;
                 if (s.evaluation.depth != 0 and obj.record.opaqueView()) return .{ .symbolic_field = .{ .base = obj.record.ptr, .ty = ty, .index = index } };
-                if (member.ty == .layout_only and ty.factory == null) {
+                if (member.ty == .layout_only and ty.factory == null) resolve: {
                     // Taking an embedded address needs its identity, not its default.
                     const storage = try PointerLayout.recordMember(s, ty, index);
-                    const child = storage.nested orelse return error.TypeMismatch;
                     if (storage.underaligned) return error.TypeMismatch;
+                    if (storage.value == .record) {
+                        member.ty = storage.value;
+                        break :resolve;
+                    }
+                    const child = storage.nested orelse return error.TypeMismatch;
                     if (obj.record.field_alignment) |a| if (a.toByteUnits() < (try PointerLayout.resolve(s, child, 0)).layout.alignment) return error.TypeMismatch;
                     var params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = null };
                     return .{ .incomplete_pointer = .{
@@ -27033,7 +27037,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = field.ptr, .offset = field.offset, .value = addr.ptr } } });
             return;
         }
-        if (field.ty == .tagged and field.record == null) {
+        if (field.ty == .tagged) {
             if (try s.initVariant(field.ptr, field.offset, field.ty.tagged, store.rhs, null, 0)) return error.UnsupportedBody;
             return;
         }
@@ -41084,7 +41088,11 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
             const opt = try s.loadOptional(record.ptr, f.offset, .{ .integer = tag.ty });
             break :blk .{ .optional_enum = .{ .ty = e, .ref = opt.optional.ref } };
         },
-        .wide => |int| s.loadWide(try s.fieldPtr(record.ptr, f.offset), int),
+        .wide => |int| blk: {
+            // Borrowed storage need not contain the register pair's sign or zero extension.
+            const pair = (try s.loadWide(try s.fieldPtr(record.ptr, f.offset), int)).wide;
+            break :blk .{ .wide = try s.maskPair(int, pair.lo, pair.hi) };
+        },
         .optional => |payload| try s.loadOptional(record.ptr, f.offset, payload),
         .optional_record => |child| s.loadOptionalRecord(try s.fieldPtr(record.ptr, f.offset), child),
         .optional_error => |codes| try s.loadOptionalError(record.ptr, f.offset, codes),

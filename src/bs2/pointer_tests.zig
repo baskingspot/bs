@@ -1672,6 +1672,48 @@ test "opaque context cast preserves incomplete file identity and checks alignmen
     try tests.checkSource(&s, "n: usize align(16), " ++ source, "start", error.ReachedUnreachable);
 }
 
+test "wide record fields preserve both words and ignore integer padding" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const R = struct { n: i96, u: u65, tag: u8 };
+        \\fn make(n: i96) R { return .{ .n = n, .u = 0x10000000000000005, .tag = 42 }; }
+        \\fn check(r: *const R) u8 {
+        \\    if (r.n != -0x800000000000000000000000) return 1;
+        \\    if (r.u != 0x10000000000000005) return 2;
+        \\    return r.tag;
+        \\}
+        \\export fn start() u8 {
+        \\    if (make(-1).n != -1) return 3;
+        \\    if (make(0x7fffffffffffffffffffffff).n != 0x7fffffffffffffffffffffff) return 4;
+        \\    const r = make(-0x800000000000000000000000);
+        \\    return check(&r);
+        \\}
+    ;
+    try s.begin(source, "start");
+    const R = struct { n: i96, u: u65, tag: u8 };
+    var cells: [@sizeOf(R)]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const ptr = try mem.alloc(@sizeOf(R), @alignOf(R));
+    try mem.store(ptr + @offsetOf(R, "n"), 8, 0);
+    try mem.store(ptr + @offsetOf(R, "n") + 8, 8, 0x80000000);
+    try mem.store(ptr + @offsetOf(R, "u"), 8, 5);
+    try mem.store(ptr + @offsetOf(R, "u") + 8, 8, 0xffffffffffffffff);
+    try mem.store(ptr + @offsetOf(R, "tag"), 1, 73);
+    const unit = s.state.building.units.get("root.zig:check").?;
+    var scratch: [64]u64 = undefined;
+    try testing.expectEqual(73, try unit.state.ready.executeMemory(&.{ptr}, &.{}, &scratch, 8, &mem, &.{}));
+    // Changing the top value bit, unlike the padding above it, must be visible.
+    try mem.store(ptr + @offsetOf(R, "u") + 8, 8, 0xfffffffffffffffe);
+    try testing.expectEqual(2, try unit.state.ready.executeMemory(&.{ptr}, &.{}, &scratch, 8, &mem, &.{}));
+    try mem.store(ptr + @offsetOf(R, "n") + 8, 8, 0);
+    try testing.expectEqual(1, try unit.state.ready.executeMemory(&.{ptr}, &.{}, &scratch, 8, &mem, &.{}));
+    try s.generate();
+    const image = try s.finish();
+    defer testing.allocator.free(image);
+    try tests.checkImage(&.{.{ .path = "root.zig", .bytes = source }}, "start", 42, image);
+}
+
 test "a caught pointer result retains its method namespace and access" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
