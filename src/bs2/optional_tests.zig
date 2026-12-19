@@ -46,6 +46,24 @@ test "recursive aligned slices retain their element declaration" {
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "Peer" ++ suffix, "start"));
 }
 
+test "optional field through a type function keeps its recursive sibling" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        fn Identity(comptime T: type) type { return T; }
+        \\        const A = struct { b: Identity(?*B) };
+        \\        const B = struct { a: ?*A };
+        \\    };
+        \\    var a: S.A = .{ .b = null };
+        \\    var b: S.B = .{ .a = &a };
+        \\    a.b = &b;
+        \\    return if (a.b == &b and b.a == &a) 42 else 0;
+        \\}
+    , "start", 42);
+}
+
 test "optional indirect record arguments preserve depth, identity and null" {
     var s = Session.init(gpa);
     defer s.deinit();

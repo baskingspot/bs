@@ -1162,7 +1162,8 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
     const record = try arena.create(Record);
     const fields = try arena.alloc(Record.Field, count);
     const layouts = try arena.alloc(Layout, count);
-    for (raw, fields, layouts) |f, *field, *layout| {
+    for (raw, fields, layouts) |input, *field, *layout| {
+        const f = if (@TypeOf(resolver) != @TypeOf(null) and context == null and container.captures.len != 0) try resolver.identityField(value, input) else input;
         if (f.fixed and (f.default_body == null or f.align_body != null or context != null)) return null;
         const direct_auto = container.layout == .auto and
             (f.type_body.len == 1 or (f.type_body.len == 2 and f.ty == f.type_body[0].toRef()));

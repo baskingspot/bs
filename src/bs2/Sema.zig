@@ -12688,7 +12688,7 @@ const NamedParams = struct {
         return child;
     }
 
-    fn siblingContainer(params: *const NamedParams, owner: Inst.Index, slot: u16) !?Inst.Index {
+    fn siblingDecl(params: *const NamedParams, owner: Inst.Index, slot: u16) !?Program.Decl {
         const s = params.sema;
         const p = &params.file.program;
         if (params.file != s.file) return null;
@@ -12704,9 +12704,37 @@ const NamedParams = struct {
         };
         const member = try names.findMember(&p.zir, .checked, decls, p.zir.nullTerminatedString(cap.decl_val)) orelse return null;
         const decl = try p.nestedAlias(.checked, decls, p.zir.getDeclaration(member), s.files.abi);
+        return decl;
+    }
+
+    fn siblingContainer(params: *const NamedParams, owner: Inst.Index, slot: u16) !?Inst.Index {
+        const s = params.sema;
+        const p = &params.file.program;
+        const decl = try params.siblingDecl(owner, slot) orelse return null;
         const child = namespace.container(&p.zir, decl) orelse return null;
         try s.checkLocal(child);
         return child;
+    }
+
+    // A type identity needs no layout for its argument. Keep the argument's
+    // capture slots relative to the field, even across a recursive edge.
+    pub fn identityField(params: *const NamedParams, owner: Inst.Index, field: aggregate.Field) !aggregate.Field {
+        const p = &params.file.program;
+        const body = field.type_body;
+        if (body.len != 4 or p.tag(body[1]) != .dbg_stmt or p.tag(body[2]) != .call or field.ty != body[2].toRef()) return field;
+        const slot = Program.generic.captureSlot(p.zir, body[0]) orelse return field;
+        const call = p.zir.extraData(Inst.Call, p.data(body[2]).pl_node.payload_index);
+        if (call.data.callee != body[0].toRef() or call.data.flags.args_len != 1) return field;
+        const decl = try params.siblingDecl(owner, slot) orelse return field;
+        if (!p.isFunctionDecl(decl)) return field;
+        const func = (try p.result(decl.value_body.?)).toIndex() orelse return field;
+        var buf: [1]Program.generic.Parameter = undefined;
+        const result = try Program.generic.typeFunction(p.zir, func, &buf);
+        if (result != .parameter or result.parameter != 0) return field;
+        var resolved = field;
+        resolved.type_body = p.zir.bodySlice(call.end + 1, p.zir.extra[call.end] - 1);
+        resolved.ty = try Program.generic.operand(p.zir, body[2], resolved.type_body[resolved.type_body.len - 1]);
+        return resolved;
     }
 
     // A field type can refer to runtime locals in its declaring frame. Bind
@@ -27659,7 +27687,9 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
                 };
             }
         }
-        if (!field.optional and (field.local_child != null or (record.factory != null and field.target != null))) {
+        const p = &s.file.program;
+        const sibling_address = field.local_child != null and (!field.optional or isAddress(p, operand.toIndex() orelse return error.TypeMismatch));
+        if (sibling_address or (!field.optional and record.factory != null and field.target != null)) {
             const elem: Program.Element = child_type: {
                 if (field.local_child) |child| {
                     if (!std.mem.eql(u8, record.file, s.file.program.file_path)) return error.UnsupportedSignature;
@@ -27673,13 +27703,12 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
                 local = v.incomplete_pointer.local;
                 break :blk v.incomplete_pointer.ptr;
             }
-            const addr = try s.recordAddress(operand, elem, field.writable, false, field.alignment, depth);
+            const addr = try s.recordAddress(operand, elem, field.writable, field.optional, field.alignment, depth);
             local = addr.local;
             break :blk addr.ptr;
         }
         // Only the return slot transfers the borrow to the caller. A store
         // through an unrelated destination could outlive the input owner.
-        const p = &s.file.program;
         if (field.optional and record.factory != null and field.target == null) {
             const value = try s.optionalSingleValue(.recordPointer(record, field.writable), operand, depth);
             local = value.local_storage;
@@ -39729,6 +39758,17 @@ fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, dept
         if (!TupleStorage.same(left, right)) return error.TypeMismatch;
         return .{ .scalar = try s.compare(op, lhs.ptr, TupleStorage.get(right).?.ptr, usize_type) };
     };
+    if ((op == .eq or op == .neq) and ((left == .record and right == .optional_single) or (right == .record and left == .optional_single))) {
+        const record, const ref, const opt = if (left == .record) .{ left.record, bin.lhs, right.optional_single } else .{ right.record, bin.rhs, left.optional_single };
+        if (record.borrow == .none and !isAddress(p, ref.toIndex().?)) return error.TypeMismatch;
+        if (opt.ty.passing.isMany() or opt.ty.tagged()) return error.TypeMismatch;
+        switch (opt.ty.child) {
+            .record => |child| if (!record.ty.sameType(child)) return error.TypeMismatch,
+            .incomplete => |id| if (!s.identifiesRecord(id orelse return error.TypeMismatch, record.ty)) return error.TypeMismatch,
+            else => return error.TypeMismatch,
+        }
+        return .{ .scalar = try s.compare(op, record.ptr, opt.ptr, usize_type) };
+    }
     if ((op == .eq or op == .neq) and left == .record and right == .record) {
         if (!left.record.ty.sameType(right.record.ty)) return error.TypeMismatch;
         if (left.record.borrow == .none and !isAddress(p, bin.lhs.toIndex().?)) return error.TypeMismatch;
