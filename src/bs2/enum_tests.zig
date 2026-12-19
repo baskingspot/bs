@@ -44,6 +44,49 @@ test "optional enum parameters preserve imported identity, null and all tag bits
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "file constants pass record and scalar payloads through the same union" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const Point = struct { x: i32, y: i32 };
+        \\const U = union(enum) { empty, small: u8, pair: Point };
+        \\const small = U{ .small = 13 };
+        \\fn read(u: U) u8 {
+        \\    return switch (u) {
+        \\        U.pair => |pt| @intCast(pt.x - pt.y),
+        \\        U.small => |n| n,
+        \\        else => unreachable,
+        \\    };
+        \\}
+        \\export fn start() u8 { return read(pair) + read(small); }
+    ;
+    try tests.checkSource(&s, "const pair = U{ .pair = Point{ .x = 32, .y = 3 } };" ++ body, "start", 42);
+    try tests.checkSource(&s, "const pair = U{ .pair = Point{ .x = 32, .y = 7 } };" ++ body, "start", 38);
+}
+
+test "array literals preserve sparse enum tags and declaration identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\export fn start() u8 {
+        \\    const Items = enum(u8) { one = 5, two = 37 };
+        \\    const array = [_]Items{ .one, .two };
+        \\    if (array[0] != .one or array[1] != .two) return 1;
+        \\    return @backingInt(array[0]) + @backingInt(array[1]);
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(
+        \\export fn start() u8 {
+        \\    const Items = enum(u8) { one = 5, two = 37 };
+        \\    const Other = enum(u8) { one = 5, two = 37 };
+        \\    const array = [_]Items{ .one, Other.two };
+        \\    return @backingInt(array[1]);
+        \\}
+    , "start"));
+    try tests.checkSource(&s, source, "start", 42);
+}
+
 test "computed enum tags reach namespace checks again after edits" {
     var s = Session.init(gpa);
     defer s.deinit();

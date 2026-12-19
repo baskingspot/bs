@@ -954,6 +954,7 @@ const Local = union(enum) {
     function_record: FunctionRecord,
     factory: *const Files.Decl.Enclosing,
     enum_type: *const Enum,
+    enum_array: struct { ty: *const Enum, storage: Sequence },
     optional_enum_type: *const Enum,
     union_type: *const UnionType,
     union_slot: UnionSlot,
@@ -8328,14 +8329,22 @@ fn recordConstant(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk) !?Local 
             if (ty.kind != .tagged or literal.fields.len != 1) return error.UnsupportedUnionType;
             const field = literal.fields[0];
             const active = ty.fields.getIndex(field.name) orelse return error.MissingMember;
-            const scalar = try unionScalar(&def.file.program, ty.fields.values()[active]);
-            if (scalar != .integer and scalar != .float and scalar != .boolean) return error.UnsupportedUnionType;
-            // The initializer belongs to the file, even inside a method.
-            walk.container = null;
-            walk.captures = null;
-            const value = try s.scalarExpr(bound.file, field.operand, walk, 0, decl.src_node);
+            const member = ty.fields.values()[active];
             const payload = try s.arena.create(Local);
-            payload.* = try s.scalarLocal(try s.coerceScalar(value, scalar));
+            if (namespace.structIndex(&def.file.program.zir, member)) |index| {
+                const record = try def.file.program.recordType(index) orelse return error.UnsupportedUnionType;
+                const value = field.operand.toIndex() orelse return error.TypeMismatch;
+                const frozen = try s.frozenReceiver(bound.file.declaration(bound.index.?), value, record);
+                payload.* = .{ .record = .{ .ptr = try s.materializeRecord(frozen), .ty = record } };
+            } else {
+                const scalar = try unionScalar(&def.file.program, member);
+                if (scalar != .integer and scalar != .float and scalar != .boolean) return error.UnsupportedUnionType;
+                // The initializer belongs to the file, even inside a method.
+                walk.container = null;
+                walk.captures = null;
+                const value = try s.scalarExpr(bound.file, field.operand, walk, 0, decl.src_node);
+                payload.* = try s.scalarLocal(try s.coerceScalar(value, scalar));
+            }
             try s.visit(walk.reached.items);
             return .{ .union_value = .{ .ty = ty, .active = active, .payload = payload } };
         }
@@ -21219,6 +21228,17 @@ fn arrayLiteral(s: *Sema, i: Inst.Index, depth: u32, declared: ?Inst.Ref, refere
     const literal = try p.arrayInit(i);
     if (declared == null or declared.? == literal.ty) {
         if (try LiteralView.shape(s, literal.ty)) |dims| return LiteralView.init(s, dims, literal.operands, null, depth);
+        if (!referenced) if (literal.ty.toIndex()) |ty| if (p.tag(ty) == .array_type) {
+            const array = try p.arrayType(literal.ty);
+            if (try s.enumTarget(array.elem_type)) |e| {
+                const len = try query.length(array.len, 0);
+                if (len != literal.operands.len) return error.ArrayLengthMismatch;
+                const storage = try s.arrayStorage(.{ .scalar = .{ .integer = try e.runtimeTag() } }, len, null);
+                const stride = storage.elem.layout().size;
+                for (literal.operands, 0..) |operand, index| try s.storeTag(storage.ptr, @intCast(index * stride), e, operand, depth);
+                return .{ .enum_array = .{ .ty = e, .storage = storage } };
+            }
+        };
     }
     if (try s.tupleType(literal.ty)) |fields| return s.typedTuple(fields, .{ .positional = literal.operands }, declared, depth);
     if (try s.literalVector(literal.ty)) |v| {
@@ -24418,11 +24438,13 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (ptr.ty.isWordPair()) return s.loadWide(ptr.ptr, ptr.ty);
         return s.loadScalar(ptr.ptr, .{ .integer = ptr.ty });
     }
-    if (base == .vector_storage and op == .elem_ptr_load) {
-        const seq = base.vector_storage;
+    if ((base == .vector_storage or base == .enum_array) and op == .elem_ptr_load) {
+        const seq = if (base == .enum_array) base.enum_array.storage else base.vector_storage;
         const index = try s.coerce(try s.expression(start_ref, depth + 1, usize_type), usize_type);
         try s.checkBound(index, .lt, seq.len);
-        return s.loadScalar(try s.elementPtr(seq, index), seq.elem.scalar);
+        const ptr = try s.elementPtr(seq, index);
+        if (base == .enum_array) return s.loadTag(ptr, 0, base.enum_array.ty);
+        return s.loadScalar(ptr, seq.elem.scalar);
     }
     if (base == .wide_vector and op == .elem_ptr_load) {
         const v = base.wide_vector;
@@ -41496,6 +41518,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (obj == .anonymous_storage) return obj.anonymous_storage.slots.read(s, try obj.anonymous_storage.ty.index(name));
     if (obj == .tuple or obj == .tuple_storage) return s.tupleMember(obj, name);
     if (std.mem.eql(u8, name, "len")) {
+        if (obj == .enum_array) return .typed(.{ .integer = usize_type }, obj.enum_array.storage.len);
         if (obj == .function_array) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.function_array.len, usize_type)));
         if (obj == .function_records) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.function_records.len, usize_type)));
         if (ReflectedList.from(obj)) |list| return .typed(.{ .integer = usize_type }, try s.add(try s.constant(list.len(), usize_type)));
