@@ -9,6 +9,38 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional enum fields preserve full-width tags across orelse and error capture" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const limits =
+        \\pub const Limit = enum(usize) {
+        \\    nothing = 0, unlimited = 0xffffffffffffffff, _,
+        \\    pub fn limited(n: usize) Limit { return @fromBackingInt(n); }
+        \\};
+    ;
+    const root =
+        \\const io = @import("limits.zig");
+        \\const Options = struct { limit: ?io.Limit = null };
+        \\const Result = struct { limit: io.Limit };
+        \\fn count(ok: bool) error{Missing}!usize {
+        \\    if (!ok) return error.Missing;
+        \\    return 38;
+        \\}
+        \\fn compute(options: Options, ok: bool) usize {
+        \\    const n = count(ok);
+        \\    const result: Result = .{ .limit = options.limit orelse if (n) |v| .limited(v - 1) else |_| .nothing };
+        \\    return @backingInt(result.limit);
+        \\}
+        \\export fn start() u8 {
+        \\    if (compute(.{}, false) != 0) return 1;
+        \\    if (compute(.{ .limit = .unlimited }, true) != 0xffffffffffffffff) return 2;
+        \\    if (compute(.{ .limit = .nothing }, true) != 0) return 3;
+        \\    return @intCast(compute(.{}, true));
+        \\}
+    ;
+    try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "limits.zig", .bytes = limits } }, "start", 37);
+}
+
 test "switch prongs initialize sibling optional records and their nested flags" {
     var s = Session.init(gpa);
     defer s.deinit();

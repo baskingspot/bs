@@ -1272,6 +1272,7 @@ const Local = union(enum) {
     indexed_enum: EnumValue,
     enum_slot: struct { ty: *const Enum, ptr: ir.Ref, alignment: ?std.mem.Alignment = null, writable: bool = true },
     optional_enum: EnumValue,
+    indirect_optional_enum: struct { payload: EnumValue, status: ir.Ref },
     info_type,
     type_info: *const Local,
     function_type: *const FunctionType,
@@ -20634,6 +20635,7 @@ fn inferPayload(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             if (value == .optional_union_slot) return .{ .union_slot = value.optional_union_slot };
             if (value == .optional_array) return .{ .sequence = value.optional_array.payload };
             if (value == .optional_tuple) return value.optional_tuple.payload.snapshot(s);
+            if (value == .indirect_optional_enum) return .{ .enum_value = value.indirect_optional_enum.payload };
             if (value == .optional_enum) {
                 const e = value.optional_enum;
                 return .{ .enum_value = .{ .ty = e.ty, .ref = try s.unpackPayload(e.ref, Program.storageWidth(e.ty.tag)) } };
@@ -32578,8 +32580,20 @@ fn storeField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record
                 .{ .enum_literal = name }
             else |_|
                 try s.infer(operand, depth + 1, null);
-            const opt = try s.optionalEnum(s.baseline, e, value);
-            try s.storeOptional(ptr, offset, .{ .ty = .{ .integer = tag.ty }, .ref = opt.optional_enum.ref });
+            const payload: Program.Payload = .{ .integer = tag.ty };
+            const opt: Local.Optional = blk: {
+                if (Program.storageWidth(tag.ty) != .qword)
+                    break :blk .{ .ty = payload, .ref = (try s.optionalEnum(s.baseline, e, value)).optional_enum.ref };
+                // Full-width tags leave no room for a presence byte in the payload.
+                const v = value orelse break :blk (try s.optionalScalarConstant(payload, null)).optional;
+                if (v == .indirect_optional_enum) {
+                    const src = v.indirect_optional_enum;
+                    if (src.payload.ty != e) return error.TypeMismatch;
+                    break :blk .{ .ty = payload, .ref = src.payload.ref, .status = src.status };
+                }
+                break :blk .{ .ty = payload, .ref = (try s.enumValue(s.baseline, e, v)).enum_value.ref, .status = try s.coerce(.{ .literal = 0 }, byte) };
+            };
+            try s.storeOptional(ptr, offset, opt);
         },
         .tag => try s.storeTag(ptr, offset, try s.fieldEnum(record.?, ty), operand, depth),
         .void_value => try s.storeScalar(ptr, offset, .void_value, operand, depth),
@@ -39398,10 +39412,9 @@ const PointerLayout = struct {
                         return recordFieldStorage(s, member.container(s.files, index), true, field, depth, reached);
                     if (member.file.program.data(index).extended.opcode != .enum_decl) return err;
                     const e = try s.fileEnum(member.file, index, try siblingEnumName(s, file, scope, member, index));
-                    // Only file-level names can replay directly. Wider tags lack
-                    // room for optionalEnum's presence byte in the register.
+                    // Only file-level names can replay directly.
                     if (field) |f| if (member.prefix) |name| {
-                        if (sibling == null and e.tag.bits() > 0 and e.tag.bits() <= 32 and member.file.program.decls.contains(name)) {
+                        if (sibling == null and e.tag.bits() > 0 and e.tag.bits() <= 64 and member.file.program.decls.contains(name)) {
                             f.value = .{ .optional_tag = .{ .file = member.file.path, .name = name, .ty = e.tag, .inst = index } };
                             return payloadLayout(integerLayout(s, e.tag), true);
                         }
@@ -50836,6 +50849,7 @@ fn optionalCompare(s: *Sema, op: std.math.CompareOperator, local: Local) !Edge {
         .optional_tuple => |tuple| .{ .ref = tuple.present, .ty = byte },
         .optional_error => |err| .{ .ref = err.ref, .ty = byte },
         .optional_enum => |e| .{ .ref = e.ref, .absent = 1 },
+        .indirect_optional_enum => |e| .{ .ref = e.status, .ty = byte, .absent = 1 },
         .optional_packed => |v| .{ .ref = v.status orelse v.ref, .ty = if (v.status != null) byte else usize_type, .absent = 1 },
         .optional_union => |u| .{ .ref = u.value, .absent = 1 },
         .optional_presence => |present| .{ .ref = present, .ty = byte },
@@ -64552,6 +64566,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
         .optional_tag => |tag| blk: {
             const e = try s.fieldEnum(record.ty, .{ .tag = tag });
             const opt = try s.loadOptional(record.ptr, f.offset, .{ .integer = tag.ty });
+            if (opt.optional.status) |status| break :blk .{ .indirect_optional_enum = .{ .payload = .{ .ty = e, .ref = opt.optional.ref }, .status = status } };
             break :blk .{ .optional_enum = .{ .ty = e, .ref = opt.optional.ref } };
         },
         .wide => |int| blk: {
