@@ -77,6 +77,38 @@ test "indexed stores through an optional many pointer follow its current payload
     , "start", 42);
 }
 
+test "forwarding an optional pointer through anytype retains its type and borrow" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(bytes: [*:0]const u8) u8 { return bytes[1]; }
+        \\fn inspect(p: anytype) u8 {
+        \\    if (@TypeOf(p) == ?*u8) {
+        \\        const x = p orelse return 1;
+        \\        x.* += 2;
+        \\        return x.*;
+        \\    }
+        \\    if (@typeInfo(@TypeOf(p)) != .optional) unreachable;
+        \\    const bytes = p orelse return 3;
+        \\    return read(bytes);
+        \\}
+        \\fn forward(args: anytype) u8 {
+        \\    return inspect(@field(args, "0"));
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 4;
+        \\    var a: ?*u8 = &n;
+        \\    var b: ?[*:0]const u8 = "a ";
+        \\    const x = forward(.{a});
+        \\    const y = forward(.{b});
+        \\    a = null;
+        \\    b = null;
+        \\    if (n != 6) return 0;
+        \\    return x + y + forward(.{a}) + forward(.{b});
+        \\}
+    , "start", 42);
+}
+
 test "optional many pointers require and retain the zero sentinel" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -2015,6 +2015,10 @@ test "error and optional address peers preserve failure, null and a nonzero addr
     var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s,
+        \\fn address(comptime T: type, value: T) usize {
+        \\    const ptr = value catch return 1;
+        \\    return @intFromPtr(ptr.?);
+        \\}
         \\export fn start() usize {
         \\    const E = error{Z,A};
         \\    var a: E = error.Z;
@@ -2032,11 +2036,16 @@ test "error and optional address peers preserve failure, null and a nonzero addr
         \\    if (@TypeOf(err) != T or err != error.Z) return 4;
         \\    const absent = nil catch return 5;
         \\    if (absent != null) return 6;
-        \\    const present = ptr catch return 7;
-        \\    return @intFromPtr(present.?);
+        \\    return address(@TypeOf(err, ptr), ptr);
         \\}
     , "start", 4096);
     try tests.checkSource(&s,
+        \\fn check(comptime T: type, x: T, y: T) u8 {
+        \\    if (x != error.X) return 2;
+        \\    const ptr = y catch return 3;
+        \\    if (ptr != null) return 4;
+        \\    return 42;
+        \\}
         \\export fn start() u8 {
         \\    const E = error{X};
         \\    var a: E!*u8 = error.X;
@@ -2046,10 +2055,7 @@ test "error and optional address peers preserve failure, null and a nonzero addr
         \\    if (@TypeOf(a,b) != E!?*u8 or @TypeOf(b,a) != E!?*u8) return 1;
         \\    const x = if (t) a else b;
         \\    const y = if (t) b else a;
-        \\    if (x != error.X) return 2;
-        \\    const ptr = y catch return 3;
-        \\    if (ptr != null) return 4;
-        \\    return 42;
+        \\    return check(@TypeOf(x, y), x, y);
         \\}
     , "start", 42);
     try testing.expectError(error.TypeMismatch, s.begin(

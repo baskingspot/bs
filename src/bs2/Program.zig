@@ -3372,7 +3372,7 @@ pub const Result = union(enum) {
         };
     }
 
-    fn same(a: Result, b: Result) bool {
+    pub fn same(a: Result, b: Result) bool {
         if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
         if (a == .scalar) return std.meta.eql(a.scalar, b.scalar);
         if (a == .wide) return a.wide == b.wide;

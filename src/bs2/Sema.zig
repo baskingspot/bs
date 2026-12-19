@@ -38474,19 +38474,11 @@ const AddressJoin = struct {
     fn shape(set: Program.ErrorSet, ty: Program.Result.OptionalSingle, s: *Sema) !Local {
         if (ty.child != .scalar or ty.child.scalar != .integer or ty.tagged()) return error.UnsupportedSignature;
         const child = try s.arena.create(Local);
-        if (ty.passing.isMany()) {
-            const info = try pointer.Info.fromPassing(ty.child.scalar.integer, ty.passing, ty.alignment);
-            child.* = .{ .optional_pointer_type = try .init(try scalarTypeValue(ty.child.scalar), .many, info.attrs, info.sentinel) };
-        } else {
-            var ptr = Program.Result.Single.scalar(ty.child.scalar, ty.passing).typeValue();
-            ptr.single_pointer.alignment = ty.alignment;
-            ptr.single_pointer.optional = true;
-            child.* = .{ .type_value = ptr };
-        }
+        child.* = try optionalPointerShape(ty) orelse return error.UnsupportedSignature;
         return .{ .error_union_type = .{ .set = .{ .explicit = set.explicit() }, .payload = child } };
     }
 
-    fn cast(s: *Sema, eu: ErrorUnionType, ref: Inst.Ref, depth: u32) !Local {
+    fn fromType(eu: ErrorUnionType) !AddressJoin {
         if (eu.set != .explicit) return error.UnsupportedSignature;
         const set = closedSet(eu.set.explicit) orelse return error.UnsupportedSignature;
         const child = eu.payload.*;
@@ -38499,7 +38491,15 @@ const AddressJoin = struct {
         else
             return error.TypeMismatch;
         if (ty.tagged()) return error.UnsupportedSignature;
-        var j: AddressJoin = .{ .set = set, .payload = ty };
+        return .{ .set = set, .payload = ty };
+    }
+
+    fn result(j: AddressJoin) Program.Result {
+        return .{ .error_optional_single = .{ .payload = j.payload, .errors = j.set } };
+    }
+
+    fn cast(s: *Sema, eu: ErrorUnionType, ref: Inst.Ref, depth: u32) !Local {
+        var j = try fromType(eu);
         const pair = try j.convert(s, try s.infer(ref, depth, null));
         return j.finish(s, pair);
     }
@@ -38525,7 +38525,7 @@ const AddressJoin = struct {
 
     fn finish(j: AddressJoin, s: *Sema, pair: [2]ir.Ref) !Local {
         return .{ .fallible = .{
-            .ty = .{ .error_optional_single = .{ .payload = j.payload, .errors = j.set } },
+            .ty = j.result(),
             .value = pair[0],
             .result_ptr = try s.stackScalar(.{ .integer = usize_type }, pair[1], 8),
             .borrows_local = j.local,
@@ -39029,6 +39029,28 @@ fn recordIdentity(local: Local) ?*const Program.Record {
     };
 }
 
+fn optionalPointerShape(ty: Program.Result.OptionalSingle) !?Local {
+    if (ty.nested) return null;
+    if (ty.passing.isMany()) {
+        if (ty.child != .scalar or ty.child.scalar != .integer) return null;
+        const info = try pointer.Info.fromPassing(ty.child.scalar.integer, ty.passing, ty.alignment);
+        return .{ .optional_pointer_type = try .init(try scalarTypeValue(ty.child.scalar), info.size, info.attrs, info.sentinel) };
+    }
+    if (!ty.passing.isSingle()) return null;
+    return .{ .type_value = .{ .single_pointer = .{
+        .child = switch (ty.child) {
+            .scalar => |child| .{ .scalar = child },
+            .incomplete => |id| .{ .incomplete = id },
+            else => return null,
+        },
+        .writable = ty.writable(),
+        .is_volatile = ty.passing.isVolatile(),
+        .allow_zero = ty.passing.allowZero(),
+        .optional = true,
+        .alignment = ty.alignment,
+    } } };
+}
+
 fn localShape(s: *Sema, local: Local) !?Local {
     if (local == .literal_view and local.literal_view.pointer and local.literal_view.dims.len == 0)
         return pointerTypeValue(.{ .child = .{ .ref = .comptime_int_type }, .size = .one, .attrs = .{ .is_const = true, .is_volatile = false, .allow_zero = false } });
@@ -39054,22 +39076,7 @@ fn localShape(s: *Sema, local: Local) !?Local {
         if (child != .type_value) return null;
         return pointerTypeValue(try .init(child.type_value, word.size, .{ .is_const = true, .is_volatile = false, .allow_zero = false }, null));
     }
-    if (local == .optional_single) {
-        const ty = local.optional_single.ty;
-        if (ty.nested or !ty.passing.isSingle()) return null;
-        return .{ .type_value = .{ .single_pointer = .{
-            .child = switch (ty.child) {
-                .scalar => |child| .{ .scalar = child },
-                .incomplete => |id| .{ .incomplete = id },
-                else => return null,
-            },
-            .writable = ty.writable(),
-            .is_volatile = false,
-            .allow_zero = ty.passing.allowZero(),
-            .optional = true,
-            .alignment = ty.alignment,
-        } } };
-    }
+    if (local == .optional_single) return optionalPointerShape(local.optional_single.ty);
     if (local == .pointer) return .{ .type_value = .{ .single_pointer = .{ .child = .{ .scalar = .{ .integer = local.pointer.ty } }, .writable = local.pointer.writable, .is_volatile = local.pointer.is_volatile, .allow_zero = local.pointer.allow_zero, .optional = false, .alignment = local.pointer.field_alignment } } };
     if (local == .scalar_ptr) return .{ .type_value = .{ .single_pointer = .{ .child = .{ .scalar = local.scalar_ptr.ty }, .writable = local.scalar_ptr.writable, .is_volatile = false, .optional = false, .alignment = local.scalar_ptr.alignment } } };
     if (local == .empty_tuple_ptr) return .{ .type_value = .{ .single_pointer = .{ .child = .empty_tuple, .writable = false, .is_volatile = false, .optional = false, .alignment = null } } };
@@ -40178,8 +40185,10 @@ fn inferredTupleFields(s: *Sema, elements: []const Local) !?[]const TupleField {
                 if (element == .slice_ptr and (element.slice_ptr.elem != .scalar or element.slice_ptr.elem.scalar != .integer)) return null;
                 field.* = .{ .ty = if (element == .slice_ptr)
                     .{ .pointer = try element.slice_ptr.info() }
-                else
-                    (try s.localShape(element) orelse return null).type_value };
+                else switch (try s.localShape(element) orelse return null) {
+                    .type_value => |ty| ty,
+                    else => return null,
+                } };
                 continue;
             },
             .sequence => |seq| {
@@ -43443,6 +43452,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     op.inferred = .{ .many = value.slice_ptr };
                     break :blk .{ .inferred_pointer = try value.slice_ptr.info() };
                 }
+                if (value == .optional_single) {
+                    if (value.optional_single.local_storage) frame.local.data = true;
+                    break :blk try named.inlineLocal(index, value);
+                }
                 if (value == .lane_ptr) {
                     if (value.lane_ptr.slot.local_storage) frame.local.data = true;
                     break :blk try named.inlineLocal(index, value);
@@ -43607,6 +43620,17 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     s.includeSequence(&frame.local, arg, value.sequence);
                     instance[index] = try named.inlineLocal(index, value);
                     continue;
+                }
+                if (binding == .error_union_type) {
+                    const child = binding.error_union_type.payload.*;
+                    if (child == .optional_pointer_type or (child == .type_value and child.type_value == .single_pointer)) {
+                        const join = try AddressJoin.fromType(binding.error_union_type);
+                        const value = try s.inferArgument(i, arg, depth + 1);
+                        if (value != .fallible or !join.result().same(value.fallible.ty)) return error.TypeMismatch;
+                        if (value.fallible.borrows_local) frame.local.data = true;
+                        instance[index] = try named.inlineLocal(index, value);
+                        continue;
+                    }
                 }
                 const ty = try s.arena.create(Program.Result);
                 ty.* = switch (binding) {
