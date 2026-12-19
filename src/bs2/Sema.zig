@@ -9866,6 +9866,7 @@ const LayoutQuery = struct {
                         return .{ .layout = try PointerLayout.nestedLayout(q.sema, ns, depth), .bits = null };
                     }
                 }
+                if (local == .function_pointer_type) return pointerShape(false, false);
                 if (local == .optional_error_type) return .{ .layout = Program.ErrorSet.layout, .bits = null };
                 if (local == .optional_pointer_type) {
                     const ptr = local.optional_pointer_type;
@@ -67649,19 +67650,117 @@ fn labelLimit(zir: *const frontend.Zir, i: Inst.Index, depth: u32) u32 {
     return @max(zir.getSwitchBlock(i).totalItemsLen(), 63 - depth);
 }
 
+fn switchNote(s: *Sema, node: Ast.Node.Index, message: []const u8) Diagnostic.Note {
+    const d = sourceDiagnostic(s.file, s.file.program.tree.nodeToSpan(node), .{ .lowering = message });
+    return .{ .location = d.location, .span = d.span, .message = message };
+}
+
+fn switchEnumNode(s: *Sema, ty: *const Enum) ?Ast.Node.Index {
+    const p = &s.file.program;
+    if (ty.key.file != s.file or p.tag(ty.key.index) != .extended or p.data(ty.key.index).extended.opcode != .enum_decl) return null;
+    return p.zir.getEnumDecl(ty.key.index).src_node;
+}
+
+fn missingSwitchLabels(labels: SwitchLabels, node: Ast.Node.Index, coverage: switch_cases.Coverage) !void {
+    const s = labels.sema;
+    const alloc = s.evaluation.scratch;
+    var notes: std.ArrayList(Diagnostic.Note) = .empty;
+    switch (labels.ty) {
+        .errors => |set| {
+            if (set.open) return s.enumDiagnostic(node, "else prong required when switching on type 'anyerror'", .{});
+            for (labels.errorNames(), 1..) |name, code| {
+                if (!coverage.contains(code)) try notes.append(alloc, s.switchNote(node, try alloc.print("unhandled error value: 'error.{s}'", .{name})));
+            }
+        },
+        .enumeration => |ty| {
+            if (ty.nonexhaustive and !s.file.program.zir.getSwitchBlock(labels.owner).has_under) {
+                for (ty.fields.values()) |tag| {
+                    if (!coverage.contains(tag)) break;
+                } else return s.enumDiagnostic(node, "switch on non-exhaustive enum must include 'else' or '_' prong or both", .{});
+            }
+            const decl = s.switchEnumNode(ty) orelse return;
+            const tree = &s.file.program.tree;
+            var buf: [2]Ast.Node.Index = undefined;
+            var index: usize = 0;
+            for (tree.fullContainerDecl(&buf, decl).?.ast.members) |member| {
+                if (tree.fullContainerField(member) == null) continue;
+                if (index == ty.fields.count()) break;
+                defer index += 1;
+                if (coverage.contains(ty.fields.values()[index])) continue;
+                const name = ty.fields.keys()[index];
+                try notes.append(alloc, s.switchNote(member, try alloc.print("unhandled enumeration value: '{s}'", .{name})));
+            }
+            const name = s.containerName(s.file, ty.key.index) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => ty.name orelse "(anonymous)",
+            };
+            try notes.append(alloc, s.switchNote(decl, try alloc.print("enum '{s}' declared here", .{name})));
+        },
+    }
+    s.diagnostic.?.notes = notes.items;
+}
+
+fn duplicateSwitchLabel(labels: anytype, node: Ast.Node.Index, coverage: switch_cases.Coverage) !void {
+    const s = labels.sema;
+    const tree = s.file.program.tree;
+    const alloc = s.evaluation.scratch;
+    const pair = coverage.duplicate orelse return s.enumDiagnostic(node, "duplicate switch value", .{});
+    const previous = switch_cases.itemNode(tree, node, pair.previous) orelse return s.enumDiagnostic(node, "duplicate switch value", .{});
+    const current = switch_cases.itemNode(tree, node, pair.current) orelse return s.enumDiagnostic(node, "duplicate switch value", .{});
+    const a = coverage.ranges[pair.previous];
+    const b = coverage.ranges[pair.current];
+    const first = @max(a.first, b.first);
+    const last = @min(a.last, b.last);
+    var notes: std.ArrayList(Diagnostic.Note) = .empty;
+    if (first != last) {
+        try s.enumDiagnostic(current, "duplicate switch ranges", .{});
+        if (std.meta.eql(a, b)) {
+            try notes.append(alloc, s.switchNote(previous, "previous range here"));
+        } else {
+            try notes.append(alloc, s.switchNote(previous, "overlaps with previous range here"));
+            try notes.append(alloc, s.switchNote(previous, try alloc.print("ranges overlap from '{d}' to '{d}'", .{ first, last })));
+        }
+    } else {
+        try notes.append(alloc, s.switchNote(previous, if (a.first != a.last) "previous value inside range here" else "previous value here"));
+        if (@TypeOf(labels).named) switch (labels.ty) {
+            .errors => try s.enumDiagnostic(current, "duplicate switch value 'error.{s}'", .{labels.errorNames()[@intCast(first - 1)]}),
+            .enumeration => |ty| {
+                if (std.mem.findScalar(Literal, ty.fields.values(), first)) |index|
+                    try s.enumDiagnostic(current, "duplicate switch value '.{s}'", .{ty.fields.keys()[index]})
+                else
+                    try s.enumDiagnostic(current, "duplicate switch value '{d}'", .{first});
+                if (s.switchEnumNode(ty)) |decl| try notes.append(alloc, s.switchNote(decl, "enum declared here"));
+            },
+        } else if (labels.boolean) {
+            try s.enumDiagnostic(current, "duplicate switch value '{}'", .{first != 0});
+        } else if (labels.record != null or labels.address != null) {
+            try s.enumDiagnostic(current, "duplicate switch value", .{});
+        } else try s.enumDiagnostic(current, "duplicate switch value '{d}'", .{first});
+    }
+    s.diagnostic.?.notes = notes.items;
+}
+
 fn decodeLabels(labels: anytype, depth: u32, mode: switch_cases.Mode) !switch_cases.Switch {
     const s = labels.sema;
     const i = labels.owner;
-    return switch_cases.decodeCases(s.arena, s.file.program.zir, i, labelLimit(&s.file.program.zir, i, depth), labels, mode) catch |err| {
+    const p = &s.file.program;
+    var coverage: switch_cases.Coverage = .{};
+    return switch_cases.decodeChecked(s.arena, p.zir, i, labelLimit(&p.zir, i, depth), labels, mode, &coverage) catch |err| {
+        const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
         switch (err) {
-            error.DuplicateSwitchValue => try s.enumDiagnostic(i, "duplicate switch value", .{}),
-            error.MissingSwitchCase => if (!@TypeOf(labels).named or labels.count() != null or s.file.program.zir.getSwitchBlock(i).has_under)
-                try s.enumDiagnostic(i, "switch must handle all possibilities", .{})
-            else switch (labels.ty) {
-                .enumeration => try s.enumDiagnostic(i, "switch on non-exhaustive enum must include 'else' or '_' prong or both", .{}),
-                .errors => try s.enumDiagnostic(i, "else prong required when switching on type 'anyerror'", .{}),
+            error.DuplicateSwitchValue => try duplicateSwitchLabel(labels, node, coverage),
+            error.MissingSwitchCase => {
+                try s.enumDiagnostic(node, "switch must handle all possibilities", .{});
+                if (@TypeOf(labels).named) try missingSwitchLabels(labels, node, coverage);
             },
-            error.UnreachableElse => try s.enumDiagnostic(i, "unreachable else prong; all cases already handled", .{}),
+            error.UnreachableElse => {
+                const sw = p.tree.fullSwitch(node) orelse return err;
+                for (sw.ast.cases) |case| {
+                    if (p.tree.fullSwitchCase(case).?.ast.values.len != 0) continue;
+                    try s.enumDiagnostic(case, "unreachable else prong; all {s}cases already handled", .{if (p.zir.getSwitchBlock(i).has_under) "explicit " else ""});
+                    break;
+                }
+            },
             else => {},
         }
         return err;

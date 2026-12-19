@@ -2104,7 +2104,7 @@ test "integer switch rechecks translated enumerators used only as labels" {
         try tests.checkFiles(&s, &.{ caller, .{ .path = "api.zig", .bytes = edit[0] } }, "main", edit[1]);
         try testing.expectEqual(edit[2], s.committed.?.reused);
     }
-    try testing.expectError(error.UnsupportedExpression, s.compileFiles(&.{
+    try testing.expectError(error.DuplicateSwitchValue, s.compileFiles(&.{
         caller,
         .{ .path = "api.zig", .bytes =
         \\pub const failed: c_int = 42; pub const first: c_int = 42; pub const last: c_int = 900;

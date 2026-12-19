@@ -66,15 +66,35 @@ pub const Case = struct {
 /// Inclusive. A single item has equal endpoints.
 pub const Range = struct { first: i128, last: i128 };
 
+/// Borrows the arena's explicit labels in ZIR order, even on failure.
+pub const Coverage = struct {
+    ranges: []const Range = &.{},
+    duplicate: ?struct { previous: usize, current: usize } = null,
+
+    pub fn contains(c: Coverage, value: i130) bool {
+        for (c.ranges) |r| if (r.first <= value and value <= r.last) return true;
+        return false;
+    }
+};
+
 /// Endpoints have already been coerced to the operand type. Check the
 /// bounded comparison chain in place, without reordering arms. A comptime
 /// integer has no finite width and always needs a fallback.
 fn coversDomain(ranges: []const Range, bits: ?u7) !bool {
+    var coverage: Coverage = .{};
+    return checkCoverage(ranges, bits, &coverage);
+}
+
+fn checkCoverage(ranges: []const Range, bits: ?u7, coverage: *Coverage) !bool {
+    coverage.* = .{ .ranges = ranges };
     var covered: i128 = 0;
     for (ranges, 0..) |item, n| {
         if (item.first > item.last) return error.UnsupportedExpression;
-        for (ranges[0..n]) |prev| {
-            if (item.first <= prev.last and prev.first <= item.last) return error.DuplicateSwitchValue;
+        for (ranges[0..n], 0..) |prev, j| {
+            if (item.first <= prev.last and prev.first <= item.last) {
+                coverage.duplicate = .{ .previous = j, .current = n };
+                return error.DuplicateSwitchValue;
+            }
         }
         if (bits != null) covered += item.last - item.first + 1;
     }
@@ -132,6 +152,28 @@ pub const Selection = struct {
         return (try reader.arm(sel.body, sel.index, false)).result;
     }
 };
+
+/// AstGen emits scalar prongs first, then groups with singles before ranges.
+/// `_` consumes no slot in the decoded ranges.
+pub fn itemNode(tree: frontend.Ast, node: frontend.Ast.Node.Index, index: usize) ?frontend.Ast.Node.Index {
+    const sw = tree.fullSwitch(node) orelse return null;
+    var ordinal: usize = 0;
+    for ([_]bool{ true, false }) |scalar| {
+        for (sw.ast.cases) |case| {
+            const values = tree.fullSwitchCase(case).?.ast.values;
+            if (scalar != (values.len == 1 and tree.nodeTag(values[0]) != .switch_range)) continue;
+            for ([_]bool{ false, true }) |range| {
+                for (values) |value| {
+                    if (range != (tree.nodeTag(value) == .switch_range)) continue;
+                    if (tree.nodeTag(value) == .identifier and std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(value)), "_")) continue;
+                    if (ordinal == index) return value;
+                    ordinal += 1;
+                }
+            }
+        }
+    }
+    return null;
+}
 
 /// AstGen numbers single and grouped cases independently in source order.
 pub fn statement(prong: ?Zir.UnwrappedSwitchBlock.Case.Index, tree: frontend.Ast, node: frontend.Ast.Node.Index) !frontend.Ast.Node.Index {
@@ -409,7 +451,12 @@ pub const Transition = union(enum) {
     }
 };
 
-pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, labels: anytype, mode: Mode) !Switch {
+fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, labels: anytype, mode: Mode) !Switch {
+    var coverage: Coverage = .{};
+    return decodeChecked(arena, zir, i, max_items, labels, mode, &coverage);
+}
+
+pub fn decodeChecked(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, labels: anytype, mode: Mode, coverage: *Coverage) !Switch {
     const named = @TypeOf(labels) != @TypeOf(null) and @TypeOf(labels).named;
     const tag = zir.instructions.items(.tag)[@backingInt(i)];
     const by_ref = tag == .switch_block_ref and !named and mode == .returns;
@@ -541,12 +588,16 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
         }
     }
     const bits = if (scalar) try labels.validate(ranges[0..used]) else null;
-    const covered = coversDomain(ranges[0..used], bits) catch |err| return if (named or boolean or record) err else error.UnsupportedExpression;
+    const covered = checkCoverage(ranges[0..used], bits, coverage) catch |err| {
+        if (!named and !scalar) return error.UnsupportedExpression;
+        if (outside_set != null) coverage.duplicate = null;
+        return err;
+    };
     // Without `_`, an open enum uses the ordinary fallback for unnamed tags.
     if (!named or (value_operand and open_tags == null)) {
         const complete = if (closed_tags) |values| used == values.len else covered;
         if (complete != (other == null)) {
-            if (!named and !boolean and !record) return error.UnsupportedExpression;
+            if (!named and !scalar) return error.UnsupportedExpression;
             return if (complete) error.UnreachableElse else error.MissingSwitchCase;
         }
         if (complete and used == 0) return error.UnsupportedExpression;
@@ -1364,11 +1415,16 @@ test "interval coverage agrees with marking each i3 value" {
             duplicate = duplicate or seen[i];
             seen[i] = true;
         }
+        var coverage: Coverage = .{};
         if (duplicate) {
-            try testing.expectError(error.DuplicateSwitchValue, coversDomain(&ranges, 3));
+            try testing.expectError(error.DuplicateSwitchValue, checkCoverage(&ranges, 3, &coverage));
+            try testing.expectEqual(0, coverage.duplicate.?.previous);
+            try testing.expectEqual(1, coverage.duplicate.?.current);
         } else {
-            try testing.expectEqual(std.mem.allEqual(bool, &seen, true), try coversDomain(&ranges, 3));
+            try testing.expectEqual(std.mem.allEqual(bool, &seen, true), try checkCoverage(&ranges, 3, &coverage));
+            try testing.expect(coverage.duplicate == null);
         }
+        for (seen, 0..) |present, i| try testing.expectEqual(present, coverage.contains(@as(i130, i) - 4));
     };
     const zero = [_]Range{.{ .first = 0, .last = 0 }};
     try testing.expect(try coversDomain(&zero, 0));
@@ -1414,7 +1470,7 @@ test "inline else specializes the complement of every pair of disjoint i3 ranges
         @memset(expected[a .. b + 1], .specialized);
         @memset(expected[c .. d + 1], .ordinary);
         if (std.mem.findScalar(Kind, &expected, .missing) == null) {
-            try testing.expectError(error.UnsupportedExpression, decodeCases(alloc, f.zir, f.index, 8, Labels{}, .expression));
+            try testing.expectError(error.UnreachableElse, decodeCases(alloc, f.zir, f.index, 8, Labels{}, .expression));
             continue;
         }
         const limit: u32 = @intCast(1 + expected.len - std.mem.countScalar(Kind, &expected, .ordinary));

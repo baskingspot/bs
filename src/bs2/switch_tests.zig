@@ -3981,7 +3981,7 @@ test "nested comptime switches return or continue through the selected prong onl
     , "answer"));
     const prefix = "export fn answer() u8 { switch (@as(u8, 1)) { 1 => return 7, ";
     const suffix = " => {}, else => {} } return 9; }";
-    try testing.expectError(error.UnsupportedExpression, s.compile(prefix ++ "0...1" ++ suffix, "answer"));
+    try testing.expectError(error.DuplicateSwitchValue, s.compile(prefix ++ "0...1" ++ suffix, "answer"));
     try testing.expectError(error.OutOfRange, s.compile(prefix ++ "256" ++ suffix, "answer"));
 }
 
@@ -5427,7 +5427,14 @@ test "integer switch labels fold enum backing values and bit casts before range 
     inline for (.{ "@backingInt(E.below)", "1...@backingInt(E.above)" }) |label| {
         try testing.expectError(error.OutOfRange, s.begin(prefix ++ label ++ suffix, "start"));
     }
-    try testing.expectError(error.UnsupportedExpression, s.begin(prefix ++ "-128...-1, @backingInt(E.low)" ++ suffix, "start"));
+    const overlap = prefix ++ "-128...-1, @backingInt(E.low)" ++ suffix;
+    try testing.expectError(error.DuplicateSwitchValue, s.begin(overlap, "start"));
+    const d = s.diagnostic.?;
+    try testing.expectEqualStrings("duplicate switch value '-128'", d.reason.lowering);
+    try testing.expectEqualStrings("-128...-1", overlap[d.span.start..d.span.end]);
+    try testing.expectEqual(1, d.notes.len);
+    const previous = d.notes[0].span;
+    try testing.expectEqualStrings("@backingInt(E.low)", overlap[previous.start..previous.end]);
 }
 
 test "unnamed enum items match their bits without covering missing named tags" {
@@ -5452,22 +5459,28 @@ test "unnamed enum items match their bits without covering missing named tags" {
     try tests.checkSource(&s, head ++ ".a => 1, else => |tag| @backingInt(tag)" ++ tail, "start", 83);
     try tests.checkSource(&s, head ++ ".a => 1, .b => 2, @fromBackingInt(@intCast(5)) => 3, _ => 4" ++ tail, "start", 49);
     try testing.expectError(error.MissingSwitchCase, s.begin(head ++ ".a => 1, @fromBackingInt(5) => 3, _ => 4" ++ tail, "start"));
+    try testing.expectEqual(2, s.diagnostic.?.notes.len);
+    try testing.expectEqualStrings("unhandled enumeration value: 'b'", s.diagnostic.?.notes[0].message);
     try testing.expectError(error.DuplicateSwitchValue, s.begin(head ++ ".a => 1, @fromBackingInt(3) => 2, else => 4" ++ tail, "start"));
     try testing.expectError(error.DuplicateSwitchValue, s.begin(head ++ ".a => 1, .alias => 2, else => 4" ++ tail, "start"));
+    try testing.expectEqualStrings("duplicate switch value '.a'", s.diagnostic.?.reason.lowering);
+    try testing.expectEqualStrings("enum declared here", s.diagnostic.?.notes[1].message);
     try testing.expectError(error.TypeMismatch, s.begin("const F = enum(u8) { a = 3, _ };" ++ head ++ "F.a => 1, else => 4" ++ tail, "start"));
 }
 
 test "switch checks every label before selecting a constant arm" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    try testing.expectError(error.UnsupportedExpression, s.compile("export fn answer() u8 { return switch (@as(u2, 0)) { 0...2 => 1 }; }", "answer"));
+    try testing.expectError(error.MissingSwitchCase, s.compile("export fn answer() u8 { return switch (@as(u2, 0)) { 0...2 => 1 }; }", "answer"));
     try testing.expectError(error.OutOfRange, s.compile("export fn answer() u8 { return switch (@as(u2, 0)) { 0...2 => 1, 4 => 2 }; }", "answer"));
     try testing.expectError(error.ExpressionTooDeep, s.compile("export fn answer() u8 { return switch (@as(u64, 0)) { inline 0...18446744073709551615 => 1 }; }", "answer"));
     const prefix = "export fn answer() u8 { return switch (@as(i8, 1)) { 1 => 7, ";
     const suffix = " => 8, else => 9 }; }";
-    inline for (.{ "1", "2, 2", "-3...1", "2...6, 6...9", "9...2", "-128...0, 2...127" }) |labels| {
-        try testing.expectError(error.UnsupportedExpression, s.compile(prefix ++ labels ++ suffix, "answer"));
+    inline for (.{ "1", "2, 2", "-3...1", "2...6, 6...9" }) |labels| {
+        try testing.expectError(error.DuplicateSwitchValue, s.compile(prefix ++ labels ++ suffix, "answer"));
     }
+    try testing.expectError(error.UnsupportedExpression, s.compile(prefix ++ "9...2" ++ suffix, "answer"));
+    try testing.expectError(error.UnreachableElse, s.compile(prefix ++ "-128...0, 2...127" ++ suffix, "answer"));
     inline for (.{ "-129", "128", "2...128", "-129...-2" }) |labels| {
         try testing.expectError(error.OutOfRange, s.compile(prefix ++ labels ++ suffix, "answer"));
     }
