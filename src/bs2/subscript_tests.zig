@@ -993,6 +993,20 @@ test "anonymous array references give casts their element type and retain only c
             \\export fn main() u8 { return check(513, 65992); }
         , "main", 42);
     }
+    try tests.checkSource(&s,
+        \\export fn main() u16 {
+        \\    const a: [:999]const u16 = comptime &.{ @intCast(65535), @truncate(@as(u64, 0x100000007)) };
+        \\    if (a.len != 2 or a[0] != 65535 or a[1] != 7) return 0;
+        \\    return a[a.len];
+        \\}
+    , "main", 999);
+    try testing.expectError(error.RuntimeArgument, s.begin(
+        \\fn read(n: u32) u16 {
+        \\    const a: *const [1]u16 = comptime &.{ @truncate(n) };
+        \\    return a[0];
+        \\}
+        \\export fn main() u16 { return read(1); }
+    , "main"));
     inline for (.{ "[]const u16", "[*]const u16", "*const [2]u16" }) |ty| {
         try tests.checkSource(&s, "fn get() " ++ ty ++
             \\ { return &.{ @intCast(513), @truncate(@as(u32, 65992)) }; }

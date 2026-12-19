@@ -45097,9 +45097,26 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
     // A declaration can name a scalar as well as an array. Infer its address
     // so the singleton view inherits the global's alignment and mutability.
     if (p.tag(i) == .decl_ref and target.passing.isArray()) return s.infer(arg, depth + 1, null);
-    if (try aggregate.referenceOperands(&p.zir, i)) |operands| {
+    // `comptime &.{ ... }` still takes its element type and sentinel from
+    // the enclosing pointer. Only look through pure literal construction.
+    const initializer = if (p.tag(i) == .block_comptime and !s.locals.contains(arg)) blk: {
+        const block = p.zir.extraData(Inst.BlockComptime, p.data(i).pl_node.payload_index);
+        const body = p.zir.bodySlice(block.end, block.data.body_len);
+        if (block.data.reason != .comptime_keyword or body.len < 2) break :blk i;
+        const literal = body[body.len - 2];
+        if (p.tag(literal) != .array_init_ref or try p.result(body) != literal.toRef()) break :blk i;
+        for (body[0 .. body.len - 2]) |step| switch (p.tag(step)) {
+            .validate_ref_ty, .validate_array_init_ref_ty, .array_init_elem_type => {},
+            .int, .as_node, .int_cast, .truncate => {},
+            else => break :blk i,
+        };
+        break :blk literal;
+    } else i;
+    if (try aggregate.referenceOperands(&p.zir, initializer)) |operands| {
         if (target.passing.isC()) return error.TypeMismatch;
-        return arrayAddress((try s.immutableArray(.literal(target.elem, operands, target.sentinel()), depth)).sequence);
+        const seq = (try s.immutableArray(.literal(target.elem, operands, target.sentinel()), depth)).sequence;
+        if (initializer != i) _ = try s.knownStorage(seq);
+        return arrayAddress(seq);
     }
     const value = if (p.tag(i) == .array_init_ref)
         try s.aggregateInit(i, depth, null)
