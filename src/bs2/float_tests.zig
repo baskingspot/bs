@@ -608,6 +608,24 @@ test "wide integer vectors round each binary128 lane independently" {
     try testing.expectEqual(42, try graph.execute(&.{}, &frames, &scratch, .{ .blocks = 128 }, &mem));
 }
 
+test "bitCast into a mutable wide result location preserves the last significand bit" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn previous(comptime T: type, x: T) T {
+        \\    const Bits = @Int(.unsigned, @bitSizeOf(T));
+        \\    var bits: Bits = @bitCast(x);
+        \\    bits -= 1;
+        \\    return @bitCast(bits);
+        \\}
+        \\export fn start() u8 {
+        \\    const x = comptime previous(f128, 128);
+        \\    if (@as(i8, @intFromFloat(x)) != 127) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "comptime float vector calls preserve lanes across distinct input and result parameters" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

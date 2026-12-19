@@ -15309,7 +15309,7 @@ fn wideValue(s: *Sema, ref: Inst.Ref, depth: u32, ty: Int) !Wide {
         .bitcast => blk: {
             errdefer s.expressionFailure(s.file, s.baseline, ref);
             const cast = p.storeOperands(i);
-            if (cast.lhs.toIndex()) |dest| if (p.tag(dest) == .ret_type)
+            if (cast.lhs.toIndex()) |dest| if (p.tag(dest) == .ret_type or p.tag(dest) == .elem_type)
                 return s.wideOperand(try s.wideBitCast(cast.rhs, ty, depth), ty);
             break :blk null;
         },
