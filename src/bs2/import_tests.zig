@@ -1861,6 +1861,44 @@ test "test discovery visits intermediate aliases in the project and excludes lib
     }
 }
 
+test "testing std shares its import identity and discovers only its own tests" {
+    const sources = std.StaticStringMap([:0]const u8).initComptime(.{
+        .{
+            "std:std.zig",
+            \\const unused = @import("unused.zig");
+            \\pub fn value() u8 { return 42; }
+            \\test { if (@import("sub/leaf.zig").get() != 42) return error.Bad; }
+        },
+        .{
+            "std:sub/leaf.zig",
+            \\pub fn get() u8 { return @import("std").value(); }
+            \\test "selected" { if (@import("root").answer != get()) return error.Bad; }
+            \\test "hidden" {}
+        },
+        .{ "compiler:test_runner.zig", "pub const answer: u8 = 42; test { @compileError(\"runner\"); }" },
+    });
+    var s = Session.init(gpa);
+    defer s.deinit();
+    for ([_][]const []const u8{ &.{}, &.{"sub.leaf.test.selected"}, &.{} }) |filters| {
+        var requested: ?[]const u8 = try s.requestSelectedTests("std:std.zig", .{ .filters = filters });
+        var count: usize = 0;
+        while (requested) |path| {
+            count += 1;
+            requested = try s.supply(sources.get(path) orelse return error.UnexpectedFile);
+        }
+        try testing.expectEqual(3, count);
+        try s.generate();
+        gpa.free(try s.finish());
+        const expected = [_][]const u8{ "std.test_0", "sub.leaf.test.selected", "sub.leaf.test.hidden" };
+        const tests = s.committed.?.tests.?;
+        try testing.expectEqual(if (filters.len == 0) @as(usize, 3) else 2, tests.len);
+        for (tests, 0..) |t, i| try testing.expectEqualStrings(expected[i], t.name);
+    }
+    for ([_][]const u8{ "std:../std.zig", "std:/std.zig", "compiler:test_runner.zig", "mod:user:std.zig" }) |path| {
+        try testing.expectError(error.UnsupportedImport, s.requestSelectedTests(path, .{ .filters = &.{} }));
+    }
+}
+
 test "runner hooks follow the selected allocator cell across revisions" {
     const plain = "test { try @import(\"std\").testing.expect(true); }";
     const user =

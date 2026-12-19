@@ -310,7 +310,20 @@ const Revision = struct {
         if (r.root.len == 0) return host.linkInputs(r, &command.build_lib);
         const basename = Dir.path.basename(r.root);
         var requested: ?[]const u8 = switch (command) {
-            .@"test" => |t| try session.requestTests(basename, t.filters),
+            .@"test" => |t| tests: {
+                if (std.mem.eql(u8, basename, "std.zig")) {
+                    const cwd = try host.currentPath(r.arena);
+                    const root = try Dir.path.resolveAlloc(r.arena, &.{ cwd, r.root });
+                    if (std.mem.endsWith(u8, root, "/std/std.zig")) {
+                        const lib = try host.library(r, t.zig_lib_dir);
+                        r.zig_lib_dir = lib;
+                        const standard = try Dir.path.resolveAlloc(r.arena, &.{ cwd, lib, "std", "std.zig" });
+                        if (std.mem.eql(u8, root, standard))
+                            break :tests try session.requestSelectedTests("std:std.zig", .{ .filters = t.filters });
+                    }
+                }
+                break :tests try session.requestTests(basename, t.filters);
+            },
             .build_obj => try session.request(basename, null),
             .build_lib => try session.requestLibrary(basename),
             // -fentry selects a linker symbol. A check still analyzes Zig's main.
@@ -450,6 +463,10 @@ const Host = struct {
     process: std.process.Init,
     history: ?*c_sources.History = null,
 
+    fn currentPath(h: Host, arena: Allocator) ![]const u8 {
+        return std.process.currentPathAlloc(h.process.io, arena);
+    }
+
     fn library(h: Host, r: *Revision, flag: ?[]const u8) ![]const u8 {
         if (try toolchain.libraryOverride(flag, h.process.environ_map.get("ZIG_LIB_DIR"))) |lib| return lib;
         return (try zigEnv(r.arena, h.process.io, try r.upstream(h.process))).lib_dir;
@@ -564,6 +581,10 @@ test "listener retries publication after an edit, independent of earlier diagnos
             if (h.full) return error.NoSpaceLeft;
         }
 
+        fn currentPath(_: *Self, _: Allocator) ![]const u8 {
+            unreachable;
+        }
+
         fn library(_: *Self, _: *Revision, _: ?[]const u8) ![]const u8 {
             unreachable;
         }
@@ -653,6 +674,10 @@ test "check-only replies replace watches across failed updates and hash bytes af
         }
 
         fn publishCache(_: Self, _: []const u8, _: []const u8, _: std.builtin.OutputMode) !void {
+            unreachable;
+        }
+
+        fn currentPath(_: Self, _: Allocator) ![]const u8 {
             unreachable;
         }
 

@@ -262,14 +262,18 @@ const Snapshot = struct {
                 }
             }
             const selection = q.selection orelse return;
-            if (!import_path.isMain(file.path)) return;
+            // The module under test can be std itself. Keep one file identity
+            // for imports and symbols, but report module-relative test names.
+            const path = if (import_path.stdRelative(s.files.by_path.keys()[0]) != null)
+                import_path.stdRelative(file.path) orelse return
+            else if (import_path.isMain(file.path)) file.path else return;
             if (owner == null) try q.exports(s, file);
             const a = s.arena.allocator();
             const tests = switch (selection) {
-                .filters => |filters| try runner.discoverNamespace(a, zir, index, file.path, container, owner, filters),
+                .filters => |filters| try runner.discoverNamespace(a, zir, index, path, container, owner, filters),
                 .root_decl => |decl| blk: {
                     if (index != 0 or owner != null) return;
-                    break :blk try runner.discoverRoot(a, zir, file.path, decl);
+                    break :blk try runner.discoverRoot(a, zir, path, decl);
                 },
             };
             for (tests) |t| {
@@ -1676,11 +1680,12 @@ pub fn requestTests(s: *Session, root: []const u8, filters: []const []const u8) 
     return s.requestSelectedTests(root, .{ .filters = filters });
 }
 
-/// Test discovery can start at a file inside the main module. Its ZIR
-/// still owns file zero, but imports and names use its module-relative path.
+/// Test discovery can start inside the main module or std. Its ZIR still
+/// owns file zero, but imports and names use its module-relative path.
 pub fn requestSelectedTests(s: *Session, root: []const u8, selection: TestSelection) ![]const u8 {
-    if (!import_path.isMain(root) or !import_path.canonical(root)) return error.UnsupportedImport;
-    try Files.checkPath(Io.Dir.path.basename(root));
+    const relative = import_path.stdRelative(root) orelse root;
+    if (!import_path.isMain(relative) or !import_path.canonical(relative)) return error.UnsupportedImport;
+    try Files.checkPath(Io.Dir.path.basename(relative));
     const path = try s.startRequest(root, ":tests");
     errdefer s.cancel();
     const d = &s.state.discovering;
