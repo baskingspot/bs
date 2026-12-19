@@ -108,6 +108,41 @@ test "a returning initializer runs the selected stores and defers without bindin
     , "start", 40);
 }
 
+test "a mutable catch binding can skip a labeled loop body or propagate the error" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Iter = struct { n: u8 };
+        \\fn read(path: u8) error{Missing,Bad}!Iter {
+        \\    if (path == 1) return error.Missing;
+        \\    if (path == 2) return error.Bad;
+        \\    return .{ .n = 5 };
+        \\}
+        \\fn run(path: u8) error{Missing,Bad}!u8 {
+        \\    var total: u8 = 1;
+        \\    var i: u8 = 0;
+        \\    while (i < 2) : (i += 1) {
+        \\        done: {
+        \\            var iter = read(path) catch |err| {
+        \\                if (err != error.Missing) return err;
+        \\                break :done;
+        \\            };
+        \\            iter.n += i;
+        \\            total += iter.n;
+        \\        }
+        \\        total += 1;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 {
+        \\    if ((run(0) catch 0) != 14) return 1;
+        \\    if ((run(1) catch 0) != 3) return 2;
+        \\    if (run(2)) |_| return 3 else |err| if (err != error.Bad) return 4;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
 test "catch break leaves a selected branch and runs the label's defer once" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1103,6 +1138,63 @@ test "destructuring an error union if joins the payload expression and fallback 
     , "start", 42);
 }
 
+test "error union destructuring uses the wider integer peer for wrapping arithmetic" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn size(n: u8) error{Unknown}!u8 {
+        \\    if (n == 0) return error.Unknown;
+        \\    return n;
+        \\}
+        \\fn read(n: u8) u16 {
+        \\    const extra, const exact = if (size(n)) |len|
+        \\        .{ len, true }
+        \\    else |_|
+        \\        .{ @as(u16, 4), false };
+        \\    if (exact) return (extra +% 255) / 10;
+        \\    return extra;
+        \\}
+        \\export fn start() u16 { return read(3) + read(0); }
+    , "start", 29);
+}
+
+test "error union destructuring widens floats and takes an integer peer from the fallback" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn size(n: u8) error{Unknown}!u8 {
+        \\    if (n == 0) return error.Unknown;
+        \\    return n;
+        \\}
+        \\fn read(n: u8) u8 {
+        \\    const x, const y = if (size(n)) |v|
+        \\        .{ @as(f32, @floatFromInt(v)), 7 }
+        \\    else |_|
+        \\        .{ @as(f64, 4), n };
+        \\    if (@sizeOf(@TypeOf(x)) != 8) return 0;
+        \\    return @as(u8, @intFromFloat(x)) + y;
+        \\}
+        \\export fn start() u8 { return read(3) + read(0); }
+    , "start", 14);
+}
+
+test "returning an error capture leaves only the success tuple live" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn size(n: u8) error{A, B}!u8 {
+        \\    if (n == 0) return error.A;
+        \\    if (n == 1) return error.B;
+        \\    return n;
+        \\}
+        \\fn read(n: u8) u8 {
+        \\    const a, const b = if (size(n)) |v| .{ v, true } else |err| return if (err == error.A) 11 else 17;
+        \\    return if (b) a else 1;
+        \\}
+        \\export fn start() u8 { return read(0) + read(1) + read(3); }
+    , "start", 31);
+}
+
 test "typed if destructure joins both fields and propagates errors only from the selected arm" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -1390,6 +1482,27 @@ test "a labeled block break rejoins the loop body before its step" {
         \\}
         \\export fn start() u8 { return sum(3); }
     , "start", 23);
+}
+
+test "typed destructuring keeps an enum beside a widened integer on both exits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Kind = enum(u32) { small = 3, large = 300, _ };
+        \\fn read(wide: bool) u8 {
+        \\    const kind: Kind, const size: u64 = if (wide) a: {
+        \\        const n: u64 = 0x100000001;
+        \\        break :a .{ Kind.large, n };
+        \\    } else b: {
+        \\        const n: u32 = 19;
+        \\        break :b .{ Kind.small, n };
+        \\    };
+        \\    if (kind == .large and size == 0x100000001) return 35;
+        \\    if (kind == .small and size == 19) return 7;
+        \\    return 0;
+        \\}
+        \\export fn start() u8 { return read(false) + read(true); }
+    , "start", 42);
 }
 
 test "loop destructures join typed block exits before the next iteration" {

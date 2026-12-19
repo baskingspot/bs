@@ -127,7 +127,7 @@ pub fn decode(tree: Ast, zir: Zir, syntax: Ast.full.For, baseline: Node, loop: I
     var exhaustion: []const Inst.Index = &.{};
     if (syntax.ast.else_expr.unwrap()) |other| {
         fallback = valueFallback(tree, zir, other, loop, exit);
-        if (unroll and fallback == null and tree.nodeTag(ungroup(tree, other)) != .@"return") return error.UnsupportedBody;
+        if (unroll and fallback == null and tree.nodeTag(ungroup(tree, other)) != .@"return" and !continuesOuter(tree, other)) return error.UnsupportedBody;
         exhaustion = no;
     } else if (no.len != 1 or !z.voidBreak(exit, loop)) return error.UnsupportedBody;
     // Comptime scopes have neither a trace restore nor debug bindings.
@@ -547,7 +547,11 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
             if (z.tag(ptr) != expected or pos == body.len or z.tag(body[pos]) != .dbg_var_ptr or z.data(body[pos]).str_op.operand != ptr.toRef()) return error.UnsupportedBody;
         } else if (tag == .dbg_var_val and counter) {
             const inner = z.data(inst).str_op.operand.toIndex() orelse return error.UnsupportedBody;
-            if (tree.nodeTag(stmt) != .simple_var_decl or z.tag(inner) != .loop or z.data(inner).pl_node.src_node.toAbsolute(scope.runtime_body) != tree.simpleVarDecl(stmt).ast.init_node.unwrap()) return error.UnsupportedBody;
+            if (tree.nodeTag(stmt) != .simple_var_decl) return error.UnsupportedBody;
+            const initializer = tree.simpleVarDecl(stmt).ast.init_node.unwrap() orelse return error.UnsupportedBody;
+            const loop = tree.fullFor(initializer) orelse return error.UnsupportedBody;
+            const expected: Inst.Tag = if (loop.inline_token == null) .loop else .block_inline;
+            if (z.tag(inner) != expected or z.data(inner).pl_node.src_node.toAbsolute(scope.runtime_body) != initializer) return error.UnsupportedBody;
             counter = false;
         } else if (tag == .store_node and scope != .step and (tree.fullFor(stmt) != null or
             (scope == .runtime_body and tree.nodeTag(stmt) == .assign_destructure and tree.fullFor(ungroup(tree, tree.assignDestructure(stmt).ast.value_expr)) != null)))

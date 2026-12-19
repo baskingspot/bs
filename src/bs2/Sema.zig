@@ -7569,6 +7569,9 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                         const value = try s.conditionalArms(init_store.rhs.toIndex().?, result, cond, depth, null, null) orelse return true;
                         break :blk try s.inferredValue(ref, init_store.rhs, value, .empty) orelse continue;
                     }
+                    if (isCapture(p.tree, init_node)) {
+                        if (try s.capturedCatch(init_node, init_store.rhs, result, depth, .{ .binding = null })) return true;
+                    }
                     break :blk (s.inferVariable(ref, init_store.rhs) catch |err| return s.localTypeFailure(local, err)) orelse continue;
                 },
                 else => return unsupported,
@@ -34410,8 +34413,19 @@ fn destructureBlock(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, suffix: [
             try s.errorBranch(selection, &cond, depth)
         else
             .{ .edge = try s.conditionBranch(block, cond.condition, depth) };
-        try split.bindSuccess(s);
-        const edge = split.edge;
+        var edge = split.edge;
+        if (edge == .runtime and selection.error_token != null) {
+            const node = ungroup(p.tree, ds.value_expr);
+            if (valueTarget(p, cond.yes) == null) {
+                try split.bindSuccess(s);
+                try s.valueExit(block, node, edge, cond.yes, true, depth);
+                edge = .{ .known = false };
+            } else if (valueTarget(p, cond.no) == null) {
+                try s.valueExit(block, node, edge, cond.no, false, depth);
+                edge = .{ .known = true };
+            }
+        }
+        if (edge == .runtime or edge.known) try split.bindSuccess(s);
         const first = try s.tupleStores(block, if (edge == .known and !edge.known) cond.no else cond.yes, ds.variables);
         const outer = s.variables.count();
         const inferred = selection.error_token != null and first.block == null and first.inferredConstants(p);
@@ -34470,20 +34484,55 @@ fn destructureBlock(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, suffix: [
     return next;
 }
 
-// A typed success operand supplies the peer for a literal fallback. Evaluate
-// all of one arm before switching blocks, then publish the joined values.
+// Each field has its own peer type. Reserve numeric conversions in the
+// success arm: a multi-value jump cannot widen individual operands.
 fn joinInferredTuple(s: *Sema, split: ir.Ref, first: []const Destructure.FieldStore, second: []const Destructure.FieldStore, depth: u32) !void {
     if (first.len > ir.max_join_values) return error.UnsupportedBody;
     const pending = s.early_returns.items.len;
     var types: [ir.max_join_values]Program.Scalar = undefined;
+    var integers: [ir.max_join_values]?Operand = @splat(null);
     var left: [ir.max_join_values]ir.Ref = undefined;
     var right: [ir.max_join_values]ir.Ref = undefined;
     for (first, 0..) |field, i| {
-        types[i], left[i] = try s.localWord(try s.infer(field.rhs, depth + 1, null));
+        const value = try s.infer(field.rhs, depth + 1, null);
+        if (value == .integer) integers[i] = value.integer;
+        if (value == .integer and value.integer == .literal) {
+            left[i] = try s.add(undefined);
+            continue;
+        }
+        types[i], left[i] = try s.localWord(value);
+        const width = types[i].storage();
+        if ((value == .integer or value == .float) and width != .qword)
+            left[i] = try s.add(.{ .width = width, .kind = .{ .copy = left[i] } });
     }
     const yes = try s.endArm(left[0]);
     try s.beginElse(split);
-    for (second, 0..) |field, i| right[i] = try s.scalarValue(types[i], field.rhs, depth + 1);
+    for (second, 0..) |field, i| {
+        const lhs = integers[i] orelse {
+            if (types[i] == .float) {
+                const rhs = try s.infer(field.rhs, depth + 1, null);
+                const width = s.floatPeer(.{ .float = left[i] }, rhs).?;
+                if (width != types[i].float) {
+                    const slot = &s.values.items[left[i]];
+                    const src = slot.kind.copy;
+                    slot.* = .{ .width = width, .kind = .{ .float_cast = src } };
+                    types[i] = .{ .float = width };
+                }
+                right[i] = try s.coerceFloat(rhs, width);
+            } else right[i] = try s.scalarValue(types[i], field.rhs, depth + 1);
+            continue;
+        };
+        const rhs = try s.expression(field.rhs, depth + 1, null);
+        const ty = try commonType(lhs, rhs) orelse return error.UnsupportedExpression;
+        types[i] = .{ .integer = ty };
+        switch (lhs) {
+            .literal => |n| s.values.items[left[i]] = try s.constant(n, ty),
+            .value => |v| if (Program.storageWidth(v.ty) != Program.storageWidth(ty)) {
+                s.values.items[left[i]] = .{ .width = Program.storageWidth(ty), .kind = if (v.ty.signedness() == .signed) .{ .widen_signed = v.ref } else .{ .widen = v.ref } };
+            },
+        }
+        right[i] = try s.coerce(rhs, ty);
+    }
     if (s.early_returns.items.len != pending) return error.UnsupportedBody;
     const no = try s.endArm(right[0]);
     try s.joinOperands(yes, no, left[0..first.len], right[0..first.len]);
@@ -34622,8 +34671,13 @@ fn prepareDestructure(s: *Sema, nodes: []const Ast.Node.Index, suffix: []const I
             try s.variables.put(s.arena, field.lhs, .{ .ty = .{ .integer = record.carrier }, .packed_type = record, .ref = null });
             continue;
         };
-        const ty = try s.localScalar(try s.boundType(operand));
-        try s.variables.put(s.arena, field.lhs, .{ .ty = ty, .ref = null });
+        const binding = try s.typeBinding(operand);
+        const variable: Variable = switch (binding) {
+            .enum_type => |ty| try .fromEnum(ty, null, false),
+            .type_value => |ty| .{ .ty = try s.localScalar(ty), .ref = null },
+            else => return error.TypeMismatch,
+        };
+        try s.variables.put(s.arena, field.lhs, variable);
     }
     return next;
 }
@@ -34644,7 +34698,12 @@ fn publishDestructure(s: *Sema, fields: []const Destructure.FieldStore) !void {
         const v = s.variables.get(field.lhs) orelse return error.UnsupportedBody;
         _ = s.variables.orderedRemove(field.lhs);
         const ref = v.ref orelse return error.Uninitialized;
-        try s.bindConst(field.binding, if (v.packed_type) |ty| .{ .packed_value = .{ .ty = ty, .ref = ref } } else .typed(v.ty, ref));
+        try s.bindConst(field.binding, if (v.enum_type) |ty|
+            .{ .enum_value = .{ .ty = ty, .ref = ref } }
+        else if (v.packed_type) |ty|
+            .{ .packed_value = .{ .ty = ty, .ref = ref } }
+        else
+            .typed(v.ty, ref));
     }
 }
 
@@ -34754,7 +34813,7 @@ fn storeDestructureArm(s: *Sema, fields: []const Destructure.FieldStore) !void {
 }
 
 fn destructurable(value: Local) bool {
-    return value == .integer or value == .wide or value == .boolean or value == .float or value == .void_value or value == .optional_error or
+    return value == .integer or value == .wide or value == .boolean or value == .float or value == .void_value or value == .enum_value or value == .optional_error or
         (value == .sequence and !value.sequence.array and !value.sequence.array_ptr);
 }
 
@@ -42719,6 +42778,12 @@ fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.
         const lhs = if (p.tree.fullIf(node)) |b| b.ast.cond_expr else p.tree.nodeData(node).node_and_node[0];
         break :blk if (error_flow.callSyntax(p.tree, lhs)) try s.saveCallTrace() else null;
     } else try s.saveTrace((try p.conditional(block)).no);
+    const label = s.catch_label;
+    const previous = if (label) |l| l.trace else null;
+    if (label) |l| l.trace = previous orelse saved;
+    defer if (label) |l| {
+        l.trace = previous;
+    };
     return s.resumeTrace(saved, try s.capturedArms(node, ref, result, depth, use));
 }
 
@@ -43113,7 +43178,13 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
                 return false;
             }
         };
-        if (try s.catchArm(block, edge, body[1..], result, depth, is_statement or use == .discard)) return true;
+        // A mutable initializer needs the ordinary variable binding on the
+        // success edge. Leave the break pending until the label closes.
+        const label = if (use == .binding and edge == .runtime) s.catch_label else null;
+        if (label != null and valueTarget(p, body) == @backingInt(label.?.target)) {
+            const handler = p.tree.nodeData(node).node_and_node[1];
+            try label.?.breakArm(s, edge.runtime, handler, body[1..], result, depth);
+        } else if (try s.catchArm(block, edge, body[1..], result, depth, is_statement or use == .discard)) return true;
     }
     if (use == .returned) {
         try s.bindPayload(unwrap.payload, call);
@@ -44518,7 +44589,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             if (updates.exhaustion.len != 0 and value == null and (e.ends_break or handler == null or p.tree.nodeTag(handler.?) != .@"return")) return error.UnsupportedBody;
             const count = s.knownInt(.typed(usize_type, limit.?)) orelse return error.UnsupportedCondition;
             if (count != 0) try iteration.validateStatements(p.tree, p.zir, e.body, e.statements, .{ .inline_body = s.baseline });
-            return s.unrollLoop(updates, result, e.statements, null, .{ .count = @intCast(count), .captures = captures }, value);
+            return s.unrollLoop(updates, result, e.statements, null, .{ .count = @intCast(count), .captures = captures, .handler = handler }, value);
         }
         if (value != null and handler == null and e.fallback == null) return error.UnsupportedExpression;
         if (s.knownInt(.typed(usize_type, limit.?)) == 0) switch (flow.exhaustion(false)) {
@@ -45220,6 +45291,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
 const InlineRange = struct {
     count: usize,
     captures: ForInputs,
+    handler: ?Ast.Node.Index,
 };
 
 const InlineLoop = struct {
@@ -45447,6 +45519,17 @@ fn unrollLoop(s: *Sema, updates: Program.LoopUpdates, result: Program.Result, bo
     if (value) |v| {
         if (updates.exhaustion.len != 0 or updates.fallback == .unreachable_value) {
             if (loop.pending.items.len == 0) return error.UnsupportedExpression;
+            if (range != null and range.?.handler != null and iteration.continuesOuter(tree, range.?.handler.?)) {
+                // Only the exhausted path runs the outer step. The other path
+                // keeps the selected value and the bindings at its break.
+                const found, v.ref = try loop.liveArm(s, 0);
+                const split = (try s.runtimeCompare(.eq, found, try s.coerce(.{ .literal = 0 }, byte), byte)).runtime;
+                s.inline_loop = loop.parent;
+                s.trace_targets.on_transfer = outer_trace;
+                if (try s.statementArm(updates.block, range.?.handler.?, updates.exhaustion, result, 0, null) != null) return error.UnsupportedBody;
+                try s.afterGuard(split);
+                return false;
+            }
             try loop.terminate(s, if (updates.exhaustion.len == 0) null else updates.exhaustion[updates.exhaustion.len - 1], result);
             return false;
         }

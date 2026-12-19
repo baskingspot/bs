@@ -5949,6 +5949,25 @@ test "inline tuple pointer captures project each field in declaration order" {
     , "main", 729012);
 }
 
+test "an inline for initializer can continue the surrounding runtime loop" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn scan(n: u8) u8 {
+        \\    var i: u8 = 0;
+        \\    var total: u8 = 0;
+        \\    while (i < n) : (i += 1) {
+        \\        const x: u8 = inline for ([_]u8{1, 3, 4}) |a| {
+        \\            if (i == a) break a + 10;
+        \\        } else continue;
+        \\        total += x;
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() u8 { return scan(6); }
+    , "start", 38);
+}
+
 test "inline value break skips later trips without an else" {
     var s = Session.init(gpa);
     defer s.deinit();
