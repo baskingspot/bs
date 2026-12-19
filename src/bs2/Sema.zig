@@ -31773,7 +31773,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     };
     if (each == null) {
         const last = p.tag(parts[0][parts[0].len - 1]);
-        ends_return = last == .ret_node;
+        ends_return = updates.return_start != null;
         // Without an earlier loop transfer a terminating body is a guard.
         // Let the condition select it, including during interpretation.
         if ((ends_return or last == .compile_error) and !writes.local_break and !writes.has_continue and updates.poll == null and candidate == null) {
@@ -31950,6 +31950,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             }
             try s.deferred.append(s.arena, registration);
         }
+        if (pos == updates.return_start) break;
         switch (p.tag(inst)) {
             .compile_error => return s.compileError(inst),
             .switch_block, .switch_block_err_union => {
@@ -32117,8 +32118,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                         try s.intCast(try s.expression(store.rhs, 0, ty.integer), ty.integer, true)
                     else
                         try s.initialScalar(ty, store.rhs);
-                    const variable: Variable = .{ .ty = ty, .ref = seed_ref };
-                    if (seed_ref != null and p.addresses.contains(store.lhs)) try s.borrowVariable(store.lhs, variable) else s.variables.putAssumeCapacityNoClobber(store.lhs, variable);
+                    try s.bindVariable(store.lhs, .{ .ty = ty, .ref = seed_ref });
                 } else {
                     // A scalar local has no address evaluation to reorder
                     // across the call. Only its success edge reaches assign.
@@ -32232,7 +32232,9 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         }
         s.exit_defers = cleanup;
         s.error_defers = null;
-        try s.lowerReturn(parts[0][parts[0].len - 1], result);
+        if (updates.return_start) |start| {
+            if (!try s.lowerStatements(statements[statements.len - 1 ..], parts[0][start..], result, 1)) return error.UnsupportedBody;
+        } else try s.lowerReturn(parts[0][parts[0].len - 1], result);
         break :ret @intCast(s.blocks.items.len - 1);
     } else repeat: {
         // A taken local guard bypasses the terminal transfer. Only the

@@ -349,6 +349,36 @@ test "wide switch items retain grouped ranges and captures at runtime and compti
     try testing.expectEqual(42, try graph.execute(&.{}, &frames, &scratch, .{ .blocks = 128 }, &mem));
 }
 
+test "a retry loop initializes its terminal result before unwinding" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const R = struct { inner: struct { n: u8 }, m: u8 };
+        \\var calls: u8 = 0;
+        \\fn mark() void { calls += 1; }
+        \\fn fill(buf: []u8) u8 {
+        \\    buf[0] = 37;
+        \\    return buf[0] + @as(u8, @intCast(buf.len));
+        \\}
+        \\fn pick(start: u8) error{Bad}!R {
+        \\    var i = start;
+        \\    while (true) {
+        \\        defer mark();
+        \\        var word: u64 = undefined;
+        \\        const m = fill(@ptrCast(&word));
+        \\        if (i == 0) { i += 1; continue; }
+        \\        if (i == 2) return error.Bad;
+        \\        return .{ .inner = .{ .n = calls }, .m = m };
+        \\    }
+        \\}
+        \\export fn probe() u8 {
+        \\    const r = pick(0) catch return 0;
+        \\    _ = pick(2) catch return r.inner.n * 10 + r.m + calls;
+        \\    return 1;
+        \\}
+    , "probe", 58);
+}
+
 test "wide switch items validate both endpoints even after a constant match" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -166,7 +166,12 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
         .validate_ptr_struct_init => {
             const dest = aggregate.Stores.destination(&p.zir, inst);
             if (memorySlot(input, dest, bindings)) continue;
-            if (input.snapshot == .none and p.tag(dest.toIndex() orelse return error.UnsupportedBody) == .ref_deref) continue;
+            const tag = p.tag(dest.toIndex() orelse return error.UnsupportedBody);
+            // The return slot never feeds the next iteration. Writes in the
+            // field expressions still contribute to the loop summary.
+            // The enclosing initializer checks the destination of nested fields.
+            if (tag == .ret_ptr or tag == .struct_init_field_ptr or tag == .array_init_elem_ptr) continue;
+            if (input.snapshot == .none and tag == .ref_deref) continue;
             const target = bindings.elementTarget(dest) orelse return error.UnsupportedBody;
             if (target.lhs == input.snapshot) return error.UnsupportedBody;
         },
