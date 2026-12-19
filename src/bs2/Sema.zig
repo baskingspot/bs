@@ -9252,7 +9252,7 @@ fn observeDefault(s: *Sema, read: DefaultField, order: u32) !Observation {
             const bits = try s.packedNumber(.{ .record = ty }, file, initializer, &walk, 0, record.baseline, record.inst.toRef());
             break :blk .{ .integer = .{ .number = bits.small, .ty = r.int } };
         },
-        .wide, .vector, .record, .optional_record, .error_union, .optional_single, .optional_many, .many => return error.UnsupportedBody,
+        .wide, .vector, .record, .optional_record, .empty_error_record, .error_union, .optional_single, .optional_many, .many => return error.UnsupportedBody,
         .record_pointer, .context, .optional_context, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .callback, .optional_error, .optional_storage, .layout_only => unreachable,
     };
     return .{ .read = .{ .target = .decl(record.name), .source = .{ .default_field = read }, .value = value, .order = order }, .reached = walk.reached.items };
@@ -25920,6 +25920,13 @@ fn storeField(s: *Sema, ptr: ir.Ref, offset: u32, record: ?*const Program.Record
             try s.storePair(ptr, offset, value.lo, value.hi);
         },
         .optional_record => |child| try s.storeOptionalRecordValue(try s.fieldPtr(ptr, offset), child, operand, null),
+        .empty_error_record => {
+            const p = &s.file.program;
+            if (operand.toIndex()) |i| if (p.tag(i) == .struct_init_empty_result)
+                return s.storeScalar(ptr, offset, .{ .integer = error_int }, .zero, depth);
+            const code = try s.intFromError(try s.infer(operand, depth + 1, null));
+            _ = try s.add(.{ .width = .word, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = try s.coerce(code, error_int) } } });
+        },
         .many => |many| {
             const address = (try s.manyArgument(operand, many, depth)).slice_ptr;
             if (address.local_storage) {
@@ -26620,7 +26627,7 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
                 defer if (init_field.field_type != .none) assert(s.locals.swapRemove(init_field.field_type));
                 try s.storeTag(ptr, offset + field.offset, ty, init_field.operand, depth);
             },
-            .scalar, .wide, .optional, .optional_many, .many, .optional_error, .optional_storage, .optional_tag, .slice_string, .callback => try s.storeField(ptr, offset + field.offset, record, field.ty, init_field.operand, depth),
+            .scalar, .wide, .optional, .optional_many, .many, .optional_error, .empty_error_record, .optional_storage, .optional_tag, .slice_string, .callback => try s.storeField(ptr, offset + field.offset, record, field.ty, init_field.operand, depth),
             .vector => |v| {
                 const p = &s.file.program;
                 if (init_field.operand.toIndex()) |rhs| if (p.tag(rhs) == .validate_ptr_array_init) {
@@ -26941,6 +26948,15 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
             const dst = try s.fieldPtr(ptr, offset + field.offset);
             const len = try s.coerce(.{ .literal = a.len }, usize_type);
             try s.initSplat(.{ .ptr = dst, .len = len, .elem = a.elem, .array = true, .sentinel = a.sentinel }, (try s.file.program.result(body)).toIndex().?, depth + 1);
+            continue;
+        }
+        if (field.ty == .empty_error_record) {
+            const p = &s.files.by_path.get(record.file).?.program;
+            const body = field.default_body.?;
+            if (body.len != 2 or try p.result(body) != body[0].toRef() or p.tag(body[0]) != .struct_init_empty_result) return error.UnsupportedBody;
+            if (overridden) continue;
+            try s.storeScalar(ptr, offset + field.offset, .{ .integer = error_int }, .zero, depth);
+            initialized += 1;
             continue;
         }
         if (field.ty == .optional_record) {
@@ -35209,6 +35225,20 @@ fn errorBranch(s: *Sema, branch_ast: Ast.full.If, cond: *iteration.Branch, depth
     const token = branch_ast.error_token.?;
     const unsupported = error.UnsupportedBody;
     const test_inst = cond.condition.toIndex() orelse return unsupported;
+    if (p.tag(test_inst) == .is_non_err_ptr) {
+        const ref = p.data(test_inst).un_node.operand;
+        const payload = cond.yes[0];
+        if (p.tag(payload) != .err_union_payload_unsafe_ptr or p.data(payload).un_node.operand != ref or !std.mem.eql(u8, p.tree.tokenSlice(token), "_")) return unsupported;
+        const field = try s.fieldTarget(ref, false) orelse return unsupported;
+        if (field.ty != .empty_error_record) return unsupported;
+        cond.yes = try p.afterCapture(cond.yes);
+        // The status occupies the entire field. Borrow its address for the
+        // zero-byte receiver without loading or copying a payload.
+        const ptr = try s.fieldPtr(field.ptr, field.offset);
+        try s.bindConst(payload.toRef(), .{ .record = .{ .ty = field.ty.empty_error_record, .ptr = ptr, .borrow = .writable } });
+        const status = try s.add(.{ .width = .word, .kind = .{ .load = .{ .ptr = ptr, .offset = 0 } } });
+        return .{ .edge = try s.compare(.eq, status, try s.coerce(.{ .literal = 0 }, error_int), error_int) };
+    }
     if (p.tag(test_inst) != .is_non_err) return unsupported;
     const ref = p.data(test_inst).un_node.operand;
     const call_inst = ref.toIndex() orelse return unsupported;
@@ -47745,7 +47775,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
         else => {},
     };
     return switch (f.ty) {
-        .layout_only, .optional_storage, .record_slice, .error_union => error.UnsupportedBody,
+        .layout_only, .optional_storage, .record_slice, .error_union, .empty_error_record => error.UnsupportedBody,
         .vector => |v| s.loadLanes(try s.fieldPtr(record.ptr, f.offset), try v.storageLane(), v.len, false),
         .packed_record => |r| s.loadPackedField(record.ptr, f.offset, r),
         .tagged => |ty| blk: {

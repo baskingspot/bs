@@ -516,6 +516,17 @@ fn packedRecordField(p: *const Program, f: aggregate.Field, inst: Inst.Index) !?
     return .{ .packed_record = .{ .file = p.file_path, .inst = inst, .int = int } };
 }
 
+fn fieldRecordChild(p: *const Program, container: Inst.Index, child: Inst.Index, parent: ?Enclosing) !?*const Record {
+    if (p.tag(child) == .decl_val) {
+        const name = try p.declName(child.toRef());
+        const decl = p.decls.get(name) orelse return null;
+        const inst = p.recordDecl(decl) catch return null;
+        return p.namedRecord(name, inst);
+    }
+    if (p.tag(child) == .extended and p.data(child).extended.opcode == .struct_decl) return p.namedRecord("", child);
+    return p.capturedRecord(container, child.toRef(), parent);
+}
+
 fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container: Inst.Index, prefix: []const u8, resolver: anytype) !Record.FieldType {
     const parent = if (@TypeOf(resolver) == @TypeOf(null)) null else resolver.enclosing;
     if (try p.optionalRecordPointer(f, container, resolver)) |ty| return ty;
@@ -588,24 +599,20 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
         }
     }
     const steps = f.type_body[0 .. f.type_body.len - 1];
+    if (steps.len == 2 and steps[1].toRef() == f.ty and p.tag(steps[1]) == .error_union_type) {
+        const bin = p.storeOperands(steps[1]);
+        if (bin.lhs != .anyerror_type or bin.rhs != steps[0].toRef()) return error.UnsupportedSignature;
+        const r = try p.fieldRecordChild(container, steps[0], parent) orelse return error.UnsupportedSignature;
+        if (r.fields.len != 0) return error.UnsupportedSignature;
+        return .{ .empty_error_record = r };
+    }
     if (steps.len >= 2 and steps[steps.len - 1].toRef() == f.ty and p.tag(steps[steps.len - 1]) == .optional_type) {
         const child = steps[steps.len - 2];
         if (p.data(steps[steps.len - 1]).un_node.operand != child.toRef()) return error.UnsupportedSignature;
-        if (steps.len == 2) {
-            const record = if (p.tag(child) == .decl_val) blk: {
-                const name = try p.declName(child.toRef());
-                const decl = p.decls.get(name) orelse break :blk null;
-                const inst = p.recordDecl(decl) catch break :blk null;
-                break :blk try p.namedRecord(name, inst);
-            } else if (p.tag(child) == .extended and p.data(child).extended.opcode == .struct_decl)
-                try p.namedRecord("", child)
-            else
-                try p.capturedRecord(container, child.toRef(), parent);
-            if (record) |r| {
-                if (r.hasBorrow(.any)) return error.UnsupportedSignature;
-                return .{ .optional_record = r };
-            }
-        }
+        if (steps.len == 2) if (try p.fieldRecordChild(container, child, parent)) |r| {
+            if (r.hasBorrow(.any)) return error.UnsupportedSignature;
+            return .{ .optional_record = r };
+        };
         if (f.default_body) |body| if (body.len != 1 or try p.result(body) != .null_value) return error.UnsupportedSignature;
         if (p.tag(child) == .error_set_decl or p.tag(child) == .decl_val or p.tag(child) == .field_ptr_load) {
             _ = try names.setPrefix(&p.zir, steps, child.toRef());
@@ -1247,7 +1254,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
                 if (p.data(body[1]).un_node.operand != body[0].toRef() or generic.captureSlot(p.zir, body[0]) != slot) return null;
             }
         };
-        if (ty == .optional_record and f.default_body != null) observe_source = true;
+        if ((ty == .optional_record or ty == .empty_error_record) and f.default_body != null) observe_source = true;
         // Inline enums and unions have no declaration of their own to observe on replay.
         if (ty == .tag and ty.tag.name.len == 0) observe_source = true;
         if (ty == .tagged and ty.tagged.name.len == 0) observe_source = true;
@@ -1276,7 +1283,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             .optional_tag => |backing| try (Payload{ .integer = backing.ty }).optionalLayout(),
             .optional_record => |r| .{ .size = try std.math.add(u32, r.layout.size, r.layout.alignment), .alignment = r.layout.alignment },
             .optional_storage => |storage| storage.layout,
-            .optional_error => ErrorSet.layout,
+            .optional_error, .empty_error_record => ErrorSet.layout,
             .error_union => |eu| eu.layout,
             .tag => |backing| (Scalar{ .integer = backing.ty }).layout(),
             .slice, .slice_string, .record_slice, .sentinel_slice => .{ .size = 16, .alignment = 8 },
@@ -1605,6 +1612,7 @@ pub const Record = struct {
         array: FieldArray,
         optional: Payload,
         optional_record: *const Record,
+        empty_error_record: *const Record,
         optional_single: Result.OptionalSingle,
         // Copy and null initialization only. A null offset means the pointer itself encodes null.
         optional_storage: struct { layout: Layout, presence: ?u32 },
@@ -1677,6 +1685,7 @@ pub const Record = struct {
             }
             if (a == .record) return b == .record and a.record.same(b.record);
             if (a == .optional_record) return b == .optional_record and a.optional_record.same(b.optional_record);
+            if (a == .empty_error_record) return b == .empty_error_record and a.empty_error_record.same(b.empty_error_record);
             if (a == .array) return b == .array and a.array.len == b.array.len and a.array.sentinel == b.array.sentinel and a.array.elem.same(b.array.elem);
             if (a == .record_slice) return b == .record_slice and a.record_slice.writable == b.record_slice.writable and sameTarget(a.record_slice.target, b.record_slice.target);
             if (a == .slice) return b == .slice and a.slice.writable == b.slice.writable and a.slice.optional == b.slice.optional and a.slice.alignment == b.slice.alignment and a.slice.elem.same(b.slice.elem);
@@ -1724,7 +1733,7 @@ pub const Record = struct {
                 .packed_record => |r| storageWidth(r.int),
                 .scalar => |scalar| scalar.storage(),
                 .record_pointer, .context, .optional_context, .optional_single, .optional_many, .many => .qword,
-                .optional_error => .word,
+                .optional_error, .empty_error_record => .word,
                 .tag => |backing| storageWidth(backing.ty),
                 .optional_storage, .optional_tag => error.UnsupportedBody,
                 .wide, .optional, .optional_record, .tagged, .record, .vector, .array, .slice, .slice_string, .record_slice, .sentinel_slice, .void_value, .error_union, .layout_only => error.UnsupportedBody,

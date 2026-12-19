@@ -799,6 +799,25 @@ test "optional empty record capture follows the presence byte" {
     , "start", 37);
 }
 
+test "empty error union pointer capture follows the field status" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(fail: bool) u8 {
+        \\    const B = struct {
+        \\        fn read(_: *@This()) u8 { return 7; }
+        \\    };
+        \\    const A = struct { n: u32 = 1234, b: anyerror!B = .{}, other: ?B = .{} };
+        \\    var a: A = .{};
+        \\    const ptr = &a;
+        \\    if (fail) ptr.b = error.Bad;
+        \\    if (ptr.n != 1234 or ptr.other == null) unreachable;
+        \\    if (ptr.b) |*p| return p.read() else |_| return 3;
+        \\}
+        \\export fn start() u8 { return check(true) * 10 + check(false); }
+    , "start", 37);
+}
+
 test "optional pointer preserves the identity of an empty record" {
     var s = Session.init(gpa);
     defer s.deinit();
