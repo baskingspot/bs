@@ -296,6 +296,31 @@ test "a hint belongs to one branch entry and needs a BranchHint member" {
     try tests.checkSource(&s, "export fn start() u8 { if (true" ++ rhs, "start", 7);
 }
 
+test "a guarded scalar initializer exits its label, not the switch arm's loop" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn wait(n: u8, ready: bool) i32 {
+        \\    var total: i32 = 1;
+        \\    switch (n) {
+        \\        0 => return 3,
+        \\        1 => {},
+        \\        else => while (true) {
+        \\            const timeout: i32 = t: {
+        \\                if (ready) { break :t 0; }
+        \\                break :t 17;
+        \\            };
+        \\            total += timeout + 4;
+        \\            break;
+        \\        },
+        \\    }
+        \\    return total;
+        \\}
+        \\export fn start() i32 { return wait(0, false) + wait(1, true) + wait(2, true) + wait(3, false); }
+    ;
+    try tests.checkSource(&s, source, "start", 31);
+}
+
 test "guarded breaks join in the declared enum type on both sides of the boundary" {
     const source =
         \\export fn pick(n: u8) u16 {

@@ -87,6 +87,7 @@ pub fn dispatch(input: Input, block: Inst.Index, bindings: anytype) !LoopWrites 
 const Body = struct {
     block: Inst.Index,
     continue_block: Inst.Index,
+    enclosing_block: ?Inst.Index = null,
     parts: [2][]const Inst.Index,
     ends_break: bool,
 
@@ -228,6 +229,7 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
             var arms = updates;
             arms.ends_break = false;
             if (p.tree.blockStatements(&buf, node) != null) {
+                arms.enclosing_block = inst;
                 arms.parts = .{ p.blockBody(inst), &.{} };
             } else if (iteration.fallbackTag(p.tree, node) == .@"break") {
                 has_break = true;
@@ -242,6 +244,8 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
                 const action = (try p.ifBlock(inst)).action;
                 if (p.tag(action) == .break_inline or p.tag(action) == .switch_continue) continue;
                 const target = try p.breakTarget(action);
+                // A guarded break can yield a local initializer without exiting the loop.
+                if (target == updates.enclosing_block) continue;
                 if (depth == 0 and target == input.outer_block) {
                     w.outer_break = true;
                     continue;
