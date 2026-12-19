@@ -12667,6 +12667,12 @@ fn discardCall(s: *Sema, inst: Inst.Index) !bool {
 
 fn bindDiscard(s: *Sema, ref: Inst.Ref) !void {
     const zir = &s.file.program.zir;
+    if (ref.toIndex()) |i| if (s.file.program.tag(i) == .field_ptr_named) {
+        const field = try s.file.program.namedField(i);
+        if (try s.localAt(field.object, 0)) |value| if (s.nominalIdentity(value)) |ty| {
+            if (ty.pointer_mutable == null) return s.demandMember(ty, try s.stringArgument(field.name.toRef(), 0));
+        };
+    };
     if (namespace.structIndex(zir, ref)) |owner| {
         const decl = zir.getStructDecl(owner);
         for (decl.decls) |member| if (zir.getDeclaration(member).linkage == .@"export") {
@@ -12715,6 +12721,65 @@ fn bindDiscard(s: *Sema, ref: Inst.Ref) !void {
     if (s.locals.get(ref)) |value| {
         if (value == .error_literal or value == .captured_error or value == .error_identity or value == .fallible or value == .identity_union or value == .slice_success or value == .undef_union) return error.TypeMismatch;
     }
+}
+
+// Taking a declaration's address needs its initializer, not storage for the
+// discarded pointer. Resolve aliases in the type's file, not the generic's.
+fn demandMember(s: *Sema, ty: NominalType, name: []const u8) !void {
+    const file = ty.file;
+    const p = &file.program;
+    const scope: ?names.Container = if (ty.index == .main_struct_inst) null else .{ .owner = ty.index, .scope = .file };
+    const index = if (scope == null) p.decls.getIndex(name) orelse return error.MissingMember else null;
+    const decl = if (index) |i| p.decls.values()[i] else blk: {
+        const member = try names.findMember(&p.zir, .file, p.zir.typeDecls(ty.index), name) orelse return error.MissingMember;
+        break :blk p.zir.getDeclaration(member);
+    };
+    if (file != s.file and !decl.is_pub) return error.PrivateFunction;
+    try p.checkDecl(decl);
+    if (p.isFunctionDecl(decl)) {
+        if (index) |i| return s.demandFunction(file.declaration(i));
+        if (try needsBody(p, decl)) _ = try s.functionQuery(try s.bindFunctionAddress(.decl(name), try s.containerMethodScope(file.path, ty.index), .address));
+        return;
+    }
+    var walk: ScalarWalk = .{ .container = scope };
+    if (decl.type_body == null) if (namespace.container(&p.zir, decl)) |child| {
+        const prefix = if (scope == null) name else try s.arena.print("{s}.{s}", .{ try fileContainerName(file, ty.index), name });
+        try walk.reached.append(s.arena, .init(s.files.by_path.getIndex(file.path).?, child, prefix));
+        return s.visit(walk.reached.items);
+    };
+    var origin: Files.Origin = .empty;
+    const ns = s.files.bindScoped(.alias, s.arena, file, scope, .decl(name), &walk.reached, &origin) catch |err| switch (err) {
+        error.ExpectedNamespace, error.ExpectedName, error.UnsupportedExpression => {
+            _ = try s.resolveScalar(.{ .file = file, .decl = decl, .index = index, .owner = walk.owner() }, &walk, 0);
+            return s.visit(walk.reached.items);
+        },
+        else => return err,
+    };
+    try s.visit(walk.reached.items);
+    if (ns == null) {
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        const f = try s.files.bindScoped(.call, s.arena, file, scope, .decl(name), &reached, &origin);
+        if (f.member != null or f.receiver != null or f.factory_method != null) return error.UnsupportedExpression;
+        try s.demandFunction(f.file.declaration(f.index));
+    }
+}
+
+// An address alone gives no arguments with which to expand an inline or generic body.
+fn needsBody(p: *const Program, decl: Program.Decl) !bool {
+    const body = decl.value_body orelse return true;
+    const func = (try p.result(body)).toIndex() orelse return error.ExpectedFunction;
+    return !Program.generic.hasGenericParameters(p.zir, func) and !Program.generic.isInline(p.zir, func) and
+        !Program.generic.comptimeOnly(p.zir, p.zir.getFnInfo(func).ret_ty_ref);
+}
+
+fn demandFunction(s: *Sema, bound: Files.Decl) !void {
+    const p = &bound.file.program;
+    if (!try needsBody(p, bound.decl)) return;
+    // A public alias may resolve to a private function. Visibility was checked
+    // at the alias, so use the resolved declaration rather than looking it up again.
+    const scope: CallScope = .{ .file_namespace = .init(s.files.by_path.getIndex(bound.file.path).?, .main_struct_inst, null) };
+    const target: names.Path = .decl(p.zir.nullTerminatedString(bound.decl.name));
+    _ = try s.functionQuery(try s.resolvedFunctionAddress(target, scope, .address, bound, .empty));
 }
 
 fn sealSnapshot(s: *Sema, src: ir.Ref, layout: Layout, ty: Comptime.Snapshot) !ir.Ref {
@@ -24147,6 +24212,11 @@ fn bindFunctionAddress(s: *Sema, target: names.Path, scope: CallScope, use: Func
     var reached: std.ArrayList(Files.Namespace) = .empty;
     var origin: Files.Origin = .empty;
     const bound = try s.resolve(target, scope, &reached, &origin, null);
+    return s.resolvedFunctionAddress(target, scope, use, bound, reached);
+}
+
+fn resolvedFunctionAddress(s: *Sema, target: names.Path, scope: CallScope, use: FunctionUse, bound: Files.Decl, path: std.ArrayList(Files.Namespace)) !Binding {
+    var reached = path;
     var named: NamedParams = .{ .sema = s, .file = bound.file, .enclosing = bound.enclosing, .call = &reached };
     var site: Program.generic.Site = .declaration;
     var info = bound.file.program.resolveFunction(s.symbols, bound.decl, &.{}, null, &named, bound.context(s.symbols), &site) catch |err| return s.signatureFailure(bound, site, err);
@@ -53016,6 +53086,11 @@ fn typeArgument(s: *Sema, call: Inst.Index, arg: Inst.Ref, returns_names: bool, 
         }
     };
     if (try s.packedDeclaration(ref)) |fields| return .{ .inline_struct = fields };
+    if (names.isThis(&p.zir, ref)) {
+        const owner = if (s.caller.enclosing) |scope| scope.owner else .main_struct_inst;
+        if (namespace.structIndex(&p.zir, owner.toRef()) != null)
+            return .{ .inline_struct = .{ .declared = .{ .file = s.file, .inst = owner } } };
+    }
     if (namespace.ownerIndex(&p.zir, ref)) |owner| if (hasFactoryField(p, owner) and namespace.captures(&p.zir, owner).len == 0) {
         const local = try s.arena.create(Local);
         local.* = .{ .nominal_type = .{ .file = s.file, .index = owner } };

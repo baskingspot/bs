@@ -1315,6 +1315,39 @@ fn build(s: *Session, router: [:0]const u8, filters: []const []const u8) ![]u8 {
     return s.finish();
 }
 
+test "reflected declaration addresses reach public imports in declaration order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.requestTests("main.zig", &.{});
+    var next = try s.supply(
+        \\pub const z = first;
+        \\const first = @import("z.zig");
+        \\const hidden = @import("hidden.zig");
+        \\pub fn generic(_: anytype) void { @compileError("uninstantiated"); }
+        \\pub const alias = touch;
+        \\fn touch() void { _ = @import("body.zig"); }
+        \\pub const E = enum { item, test {} };
+        \\pub const a = @import("a.zig");
+        \\test "root" { @import("visitor.zig").visit(@This()); }
+    );
+    const visitor =
+        \\pub fn visit(comptime T: type) void {
+        \\    inline for (comptime names(T)) |name| _ = &@field(T, name);
+        \\}
+        \\fn names(comptime T: type) []const [:0]const u8 {
+        \\    return switch (@typeInfo(T)) {
+        \\        .@"struct" => |info| info.decl_names,
+        \\        else => comptime unreachable,
+        \\    };
+        \\}
+    ;
+    while (next) |path| next = try s.supply(if (std.mem.eql(u8, path, "visitor.zig")) visitor else "test {}");
+    const selected = s.state.building.tests.?;
+    const expected = [_][]const u8{ "main.test.root", "z.test_0", "main.E.test_0", "a.test_0", "body.test_0" };
+    try testing.expectEqual(expected.len, selected.len);
+    for (selected, expected) |t, name| try testing.expectEqualStrings(name, t.name);
+}
+
 test "a scalar read reaches the imported struct's tests without resolving its fields, including on replay" {
     const names = [_][]const u8{ "root.test_0", "lib.test_0", "lib.Box.test_0", "lib.Box.test.inner" };
     var s = Session.init(testing.allocator);
