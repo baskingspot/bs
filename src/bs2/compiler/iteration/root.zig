@@ -393,6 +393,14 @@ pub fn validateStatements(tree: Ast, zir: Zir, body: []const Inst.Index, stateme
             .call, .field_call, .builtin_call => if (!callStatement(zir, inst)) continue,
             .extended => {
                 const ext = z.data(inst).extended;
+                if (ext.opcode == .branch_hint) {
+                    if (scope == .step or n != 0 or statements.len == 0) return error.UnsupportedBody;
+                    const baseline = if (scope == .runtime_body) scope.runtime_body else scope.inline_body;
+                    const hint = zir.extraData(Inst.UnNode, ext.operand).data;
+                    if (hint.node.toAbsolute(baseline) != statements[0]) return error.UnsupportedBody;
+                    n += 1;
+                    continue;
+                }
                 if (ext.opcode != .prefetch) continue;
                 const data = zir.extraData(Inst.BinNode, ext.operand).data;
                 if (scope != .runtime_body or n == statements.len or data.node.toAbsolute(scope.runtime_body) != statements[n]) return error.UnsupportedBody;

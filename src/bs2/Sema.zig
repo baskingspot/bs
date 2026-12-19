@@ -30466,8 +30466,13 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             .@"defer" => if (cleanup.len == 0) {
                 cleanup = cleanups.firstRun(p.zir, parts[0][pos..]);
             },
-            .extended => if (p.data(inst).extended.opcode == .prefetch) {
-                try s.prefetch(p.data(inst).extended.operand, statements[count], 0);
+            .extended => {
+                const ext = p.data(inst).extended;
+                switch (ext.opcode) {
+                    .prefetch => try s.prefetch(ext.operand, statements[count], 0),
+                    .branch_hint => try s.branchHint(ext.operand, statements[0]),
+                    else => continue,
+                }
                 count += 1;
             },
             .memset, .memcpy, .memmove, .atomic_store => {

@@ -134,6 +134,25 @@ test "hinted catch reads the assigned payload or evaluates the fallback" {
     , "start", 702);
 }
 
+test "loop entry hints preserve continue and break targets" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn run(x: u8) u8 {
+        \\    var n = x;
+        \\    while (n > 0) {
+        \\        @branchHint(.unlikely);
+        \\        n -= 1;
+        \\        if (n == 2) continue;
+        \\        if (n <= 2) break;
+        \\    }
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return run(4) + run(0); }
+    , "start", 1);
+    try testing.expectError(error.MissingMember, s.begin("export fn start() u8 { while (true) { @branchHint(.hot); break; } return 0; }", "start"));
+}
+
 test "a hint belongs to one branch entry and needs a BranchHint member" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -141,6 +160,8 @@ test "a hint belongs to one branch entry and needs a BranchHint member" {
         "export fn start() void { @branchHint(.cold); @branchHint(.likely); }",
         "export fn start() void { { @branchHint(.cold); } }",
         "export fn start() void { _ = 1; @branchHint(.cold); }",
+        "export fn start() void { while (true) { _ = 1; @branchHint(.cold); break; } }",
+        "export fn start() void { while (true) : ({ @branchHint(.likely); }) {} }",
         "export fn start() bool { return (b: { @branchHint(.cold); break :b false; }) or true; }",
     }) |src| try testing.expectError(error.Lowering, s.begin(src, "start"));
     try testing.expectError(error.MissingMember, s.begin("export fn start() u8 { @branchHint(.hot); return 1; }", "start"));
