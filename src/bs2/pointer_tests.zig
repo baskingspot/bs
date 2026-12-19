@@ -8984,16 +8984,16 @@ test "a callback loan reaches only compatible targets on each revision" {
         \\const View = struct { saved: []const u8, original: []const u8 };
         \\const Table = struct {
         \\    read: *const fn (*View, []const u8) u8,
-        \\    reset: *const fn (*View) void,
+        \\    reset: *const fn (*View, []const u8) void,
         \\};
-        \\fn reset(v: *View) void { v.saved = v.original; }
+        \\fn reset(v: *View, bytes: []const u8) void { v.saved = bytes; }
         \\fn lend(v: *View, table: *const Table) u8 {
         \\    return table.read(v, &.{ v.original[0], 7 });
         \\}
         \\export fn start() u8 {
         \\    const table: *const Table = &.{ .read = read, .reset = reset };
         \\    var v = View{ .saved = "?", .original = "#" };
-        \\    table.reset(&v);
+        \\    table.reset(&v, "#");
         \\    return lend(&v, table);
         \\}
         \\fn read(v: *View, bytes: []const u8) u8 {
@@ -9002,7 +9002,13 @@ test "a callback loan reaches only compatible targets on each revision" {
     defer s.deinit();
     const safe = head ++ "return v.saved[0] + bytes[1]; }";
     try tests.checkSource(&s, safe, "start", 42);
+    try s.begin(head ++ "return v.saved[0] + bytes[1] - 1; }", "start");
+    try testing.expect(s.state.building.units.get("root.zig:lend").?.state == .done);
+    try s.generate();
+    testing.allocator.free(try s.finish());
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "v.saved = bytes; return bytes[1]; }", "start"));
+    // The matching read address must not hide the cast of reset.
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "const cb: *const fn (*View, []const u8) u8 = @ptrCast(&reset); return cb(v, bytes); }", "start"));
     try tests.checkSource(&s, safe, "start", 42);
 }
 

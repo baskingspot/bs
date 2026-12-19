@@ -1719,9 +1719,9 @@ pub const Retention = struct {
     returns_slot: bool,
     stores_descriptor: bool,
     forwards_descriptor: bool,
-    callback_words: ?u8,
-    calls_indirect: call_borrow.Callbacks.Set,
-    guarded_calls: call_borrow.Callbacks.Set,
+    callback_shape: ?call_borrow.Callbacks.Shape,
+    calls_indirect: std.ArrayList(call_borrow.Callbacks.Call),
+    casts_callback: bool,
     check_indirect: ?Location,
     check_expanded: ?Location,
 
@@ -1746,9 +1746,9 @@ pub const Retention = struct {
         .returns_slot = false,
         .stores_descriptor = false,
         .forwards_descriptor = false,
-        .callback_words = null,
+        .callback_shape = null,
         .calls_indirect = .empty,
-        .guarded_calls = .empty,
+        .casts_callback = false,
         .check_indirect = null,
         .check_expanded = null,
     };
@@ -5883,7 +5883,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     }
     var input = try s.functionBody(info.body, result);
     if (known == null and !info.signature.variadic and !info.signature.c_abi) {
-        s.retention.callback_words = layout.count;
+        s.retention.callback_shape = callbackShape(&info.signature, layout.count);
         if (check_unused or loans.count() != 0) s.retention.loans = try call_borrow.Loans.analyze(s.symbols, input, s.bindings.items, loans, check_unused);
         if (handles.isSet(1)) s.retention.receiver_dispatch = call_borrow.receiverDispatch(input, layout.count);
         for (s.bindings.items) |*binding| {
@@ -21103,7 +21103,7 @@ fn inferCastOrExtended(s: *Sema, i: Inst.Index, depth: u32, expected: ?Program.S
                     const decl = try s.localMember(try s.localOrdinal(member.owner), member.name);
                     if (try p.optionalCallbackDecl(decl)) |ptr| {
                         const sig = try s.containerCallback(s.file, member.owner, ptr);
-                        return .{ .optional_callback = .{ .signature = sig, .ptr = try s.addressFromInt(op, sig.codeAlignmentBytes(), depth, true) } };
+                        return .{ .optional_callback = .{ .signature = sig, .ptr = try s.callbackFromInt(op, sig, depth, true) } };
                     }
                 }
                 if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .ptr_type and p.data(dest).ptr_type.size == .one)
@@ -23874,7 +23874,12 @@ fn callbackConstant(s: *Sema, arg: Inst.Ref, depth: u32) !?FunctionPointer {
     try p.checkDecl(decl);
     try s.reads.append(s.arena, .declSource(p, found.file));
     try s.reads.append(s.arena, .declSource(p, p.decls.getIndex(try p.declName(cast.dest_type)).?));
-    return .{ .signature = sig, .ptr = try s.addressFromInt(op, sig.codeAlignmentBytes(), depth, false) };
+    return .{ .signature = sig, .ptr = try s.callbackFromInt(op, sig, depth, false) };
+}
+
+fn callbackFromInt(s: *Sema, op: Inst.Index, sig: *const Program.Signature, depth: u32, optional: bool) !ir.Ref {
+    if (!sig.c_abi) s.retention.casts_callback = true;
+    return s.addressFromInt(op, sig.codeAlignmentBytes(), depth, optional);
 }
 
 fn optionalCallbackValue(s: *Sema, ty: Inst.Ref, arg: Inst.Ref, depth: u32) !?Local {
@@ -23898,8 +23903,9 @@ fn callbackArgument(s: *Sema, arg: Inst.Ref, expected: *const Program.Signature,
 fn callbackAddress(s: *Sema, arg: Inst.Ref, expected: *const Program.Signature, depth: u32, optional: bool) !ir.Ref {
     const p = &s.file.program;
     if (optional and arg == .null_value) return s.coerce(.{ .literal = 0 }, usize_type);
-    if (arg.toIndex()) |i| if (p.tag(i) == .ptr_from_int) return s.addressFromInt(i, expected.codeAlignmentBytes(), depth, optional);
+    if (arg.toIndex()) |i| if (p.tag(i) == .ptr_from_int) return s.callbackFromInt(i, expected, depth, optional);
     if (PointerCast.read(p, arg)) |cast| {
+        if (!expected.c_abi) s.retention.casts_callback = true;
         const source = try cast.operand(s, depth);
         if (source == .function_pointer or source == .function) {
             if (source == .function and !isAddress(p, cast.source.toIndex().?)) return error.TypeMismatch;
@@ -57200,6 +57206,13 @@ fn callbackBacking(s: *const Sema, sig: *const Program.Signature, args: *const C
     return local;
 }
 
+// acceptsCallback permits error widening and representation-identical
+// scalars but preserves parameter count and the resolved result tag.
+fn callbackShape(sig: *const Program.Signature, words: u8) ?call_borrow.Callbacks.Shape {
+    if (sig.c_abi or sig.variadic or sig.naked) return null;
+    return .{ .words = words, .params = sig.count, .result = @backingInt(sig.result) };
+}
+
 fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *CallOperands, depth: u32, ctx: CallContext) !CallResult {
     if (callee.signature.naked) return error.UnsupportedCallConv;
     const params = try s.callbackParams(callee.signature);
@@ -57264,12 +57277,11 @@ fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *Call
     }
     if (frame.extended_result) |result| output.result_ptr = try s.fieldPtr(result.ptr, 8);
     if (s.query_depth == 0) {
-        const slot = if (sig.c_abi or sig.variadic) call_borrow.Callbacks.any else frame.layout.count;
-        s.retention.calls_indirect.set(slot);
-        if (output.borrow.check) |site| {
-            s.retention.guarded_calls.set(slot);
-            if (s.retention.check_indirect == null) s.retention.check_indirect = site;
-        }
+        try s.retention.calls_indirect.append(s.symbols, .{
+            .shape = callbackShape(sig, frame.layout.count),
+            .guarded = output.borrow.check != null,
+        });
+        if (s.retention.check_indirect == null) s.retention.check_indirect = output.borrow.check;
     }
     const saved = try s.callTrace(call, args, sig.result);
     const raw = try s.callValue(callee.ptr, sig, &frame);
@@ -57408,13 +57420,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     // inside this body to its arguments, then union them back for enclosing
     // expansions and callers of the unit. Nesting is bounded by inline_depth.
     const stored = s.retention.stores_descriptor;
-    const indirect = s.retention.calls_indirect;
+    const indirect_start = s.retention.calls_indirect.items.len;
     s.retention.stores_descriptor = false;
-    s.retention.calls_indirect = .empty;
-    defer {
-        s.retention.stores_descriptor = stored or s.retention.stores_descriptor;
-        s.retention.calls_indirect.setUnion(indirect);
-    }
+    defer s.retention.stores_descriptor = stored or s.retention.stores_descriptor;
     var expanded = try s.expand(pending.decl, pending.info, sig, named, frame.words(), pending.kind, pending.tuples, pending.codes, payload, pending.inline_result, pending.discard_result);
     const dispatch: Dispatch = if (expanded == .emitted) expanded.emitted.dispatch else .none;
     if (dispatch == .checked) s.dispatch = dispatch;
@@ -57489,8 +57497,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     }
     if (check) |site| {
         if (s.retention.stores_descriptor and s.retention.check_expanded == null) s.retention.check_expanded = site;
-        if (s.retention.calls_indirect.count() != 0) {
-            s.retention.guarded_calls.setUnion(s.retention.calls_indirect);
+        const calls = s.retention.calls_indirect.items[indirect_start..];
+        if (calls.len != 0) {
+            for (calls) |*call| call.guarded = true;
             if (s.retention.check_indirect == null) s.retention.check_indirect = site;
         }
     }

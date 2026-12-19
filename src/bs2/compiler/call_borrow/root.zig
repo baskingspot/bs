@@ -1871,74 +1871,95 @@ pub const Retention = struct {
     }
 };
 
-// Fixed private calls and targets must agree on the lowered word count,
-// including result storage. Unknown ABIs overlap every class. If the
-// matching class is empty, keep the full address-taken set.
+// Intern only shapes actually called in this revision. Unknown targets
+// overlap every shape; a call without a matching body reaches all targets.
 pub const Callbacks = struct {
-    pub const any = ir.max_arguments + 1;
-    pub const Set = std.bit_set.Static(any + 1);
-    pub const nodes = any + 2;
+    pub const Shape = struct { words: u8, params: u8, result: u8 };
+    pub const Call = struct { shape: ?Callbacks.Shape, guarded: bool };
 
-    first: usize,
-    targets: Set,
+    all: usize,
+    matched: std.array_hash_map.Auto(Callbacks.Shape, bool),
+    has_target: bool,
+    cast: bool,
 
-    pub fn add(c: *Callbacks, g: *Retention, scratch: Allocator, arity: ?u8, target: ?usize) !void {
-        c.targets.set(arity orelse any);
-        const slot = c.first + (arity orelse any + 1);
+    pub fn init(first: usize) Callbacks {
+        return .{ .all = first, .matched = .empty, .has_target = false, .cast = false };
+    }
+
+    pub fn end(c: *const Callbacks) usize {
+        return c.all + 2 + c.matched.count();
+    }
+
+    pub fn add(c: *Callbacks, g: *Retention, scratch: Allocator, shape: ?Callbacks.Shape, target: ?usize) !void {
+        c.has_target = true;
+        const slot = if (shape) |key| blk: {
+            const index = c.matched.getIndex(key) orelse break :blk c.all;
+            c.matched.values()[index] = true;
+            break :blk c.all + 2 + index;
+        } else c.all + 1;
         if (target) |to| {
             try g.call(scratch, slot, to);
         } else g.publish(slot);
     }
 
-    pub fn connect(c: Callbacks, g: *Retention, scratch: Allocator) !void {
-        const all = c.first + any;
-        const wildcard = all + 1;
-        try g.call(scratch, all, wildcard);
-        if (c.targets.count() == 0) g.publish(all);
-        for (0..any) |n| {
-            if (c.targets.isSet(n)) {
-                try g.call(scratch, all, c.first + n);
-                if (c.targets.isSet(any)) try g.call(scratch, c.first + n, wildcard);
-            } else try g.call(scratch, c.first + n, all);
+    pub fn connect(c: *const Callbacks, g: *Retention, scratch: Allocator) !void {
+        const wildcard = c.all + 1;
+        try g.call(scratch, c.all, wildcard);
+        if (!c.has_target) g.publish(c.all);
+        for (c.matched.values(), c.all + 2..) |found, slot| {
+            if (found) {
+                try g.call(scratch, c.all, slot);
+                try g.call(scratch, slot, wildcard);
+            } else try g.call(scratch, slot, c.all);
         }
     }
 
-    pub fn node(c: Callbacks, slot: usize) usize {
-        return c.first + slot;
+    pub fn node(c: *const Callbacks, shape: ?Callbacks.Shape) usize {
+        if (c.cast) return c.all;
+        return c.all + 2 + c.matched.getIndex(shape orelse return c.all).?;
     }
 
-    pub fn retains(c: Callbacks, g: Retention, calls: Set) bool {
-        var it = calls.iterator(.{});
-        while (it.next()) |slot| if (g.retains(c.node(slot))) return true;
+    pub fn retains(c: *const Callbacks, g: Retention, calls: []const Call) bool {
+        for (calls) |call| if (call.guarded and g.retains(c.node(call.shape))) return true;
         return false;
     }
 };
 
 test "callback publication agrees with filtering the current address list" {
-    const classes = [_]?u8{ 0, 3, ir.max_arguments, null };
+    const classes = [_]?Callbacks.Shape{
+        .{ .words = 3, .params = 2, .result = 0 },
+        .{ .words = 3, .params = 3, .result = 0 },
+        .{ .words = 3, .params = 2, .result = 1 },
+        .{ .words = 4, .params = 2, .result = 0 },
+        null,
+    };
     var buf: [16384]u8 = undefined;
     for (classes) |first| for (classes) |second| for (0..4) |writes| {
         var storage = std.heap.FixedBufferAllocator.init(&buf);
         const scratch = storage.allocator();
-        var g = try Retention.init(scratch, 2 + Callbacks.nodes);
-        var callbacks: Callbacks = .{ .first = 2, .targets = .empty };
-        const targets = [_]?u8{ first, second };
-        for (targets, 0..) |arity, i| {
+        var callbacks: Callbacks = .init(2);
+        const calls = classes[0..3].* ++ classes[4..].*;
+        for (calls) |call| if (call) |key| try callbacks.matched.put(scratch, key, false);
+        var g = try Retention.init(scratch, callbacks.end());
+        const targets = [_]?Callbacks.Shape{ first, second };
+        for (targets, 0..) |shape, i| {
             if (writes & (@as(usize, 1) << @intCast(i)) != 0) g.publish(i);
-            try callbacks.add(&g, scratch, arity, i);
+            try callbacks.add(&g, scratch, shape, i);
         }
         try callbacks.connect(&g, scratch);
         g.propagate();
-        for (classes) |call| {
-            const use_all = call == null or (call != first and call != second);
+        for (calls) |call| {
+            const use_all = call == null or (!std.meta.eql(call, first) and !std.meta.eql(call, second));
             var retained = false;
-            for (targets, 0..) |arity, i| {
-                if (!use_all and arity != null and call != arity) continue;
+            for (targets, 0..) |shape, i| {
+                if (!use_all and shape != null and !std.meta.eql(call, shape)) continue;
                 retained = retained or writes & (@as(usize, 1) << @intCast(i)) != 0;
             }
-            var calls: Callbacks.Set = .empty;
-            calls.set(call orelse Callbacks.any);
-            try testing.expectEqual(retained, callbacks.retains(g, calls));
+            const guarded = [_]Callbacks.Call{.{ .shape = call, .guarded = true }};
+            try testing.expectEqual(retained, callbacks.retains(g, &guarded));
+            callbacks.cast = true;
+            try testing.expectEqual(writes != 0, callbacks.retains(g, &guarded));
+            callbacks.cast = false;
         }
     };
 }
