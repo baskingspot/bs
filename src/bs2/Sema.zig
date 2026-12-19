@@ -17275,6 +17275,13 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
                     return recordBorrow(elem, try s.fieldPtr(obj.record.ptr, member.offset), obj.record.writable(field.lhs), obj.record.borrow == .none or obj.record.local_projection);
                 }
                 if (member.ty == .tagged) return taggedField(obj.record, member);
+                if (member.ty == .tag and !member.fixed and member.alignment == null and obj.record.field_alignment == null) {
+                    return .{ .enum_slot = .{
+                        .ty = try s.fieldEnum(ty, member.ty),
+                        .ptr = try s.fieldPtr(obj.record.ptr, member.offset),
+                        .writable = obj.record.writable(field.lhs),
+                    } };
+                }
                 if (member.ty == .vector and p.tag(inst) == .field_ptr) {
                     return .{ .vector_storage = try s.vectorField(obj.record, member, field.lhs, base) };
                 }

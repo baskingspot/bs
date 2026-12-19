@@ -972,6 +972,46 @@ test "nested enum borrows require the declared type and writable storage" {
     try testing.expectError(error.TypeMismatch, s.compile(prefix ++ middle ++ other ++ suffix, "start"));
 }
 
+test "an enum method reads the record field before replacing it" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\    fn next(m: @This()) @This() {
+        \\        return switch (m) { .cold => .hot, .hot => .cold };
+        \\    }
+        \\};
+        \\const State = struct { pad: u32, mode: Mode };
+        \\fn edit(p: *State) void { p.mode = p.mode.next(); }
+        \\export fn start() u8 {
+        \\    var state = State{ .pad = 7, .mode = .cold };
+        \\    edit(&state);
+        \\    return @backingInt(state.mode);
+        \\}
+    ;
+    try tests.checkSource(&s, "const Mode = enum(u8) { cold, hot = 42," ++ body, "start", 42);
+    try tests.checkSource(&s, "const Mode = enum(u8) { cold, hot = 19," ++ body, "start", 19);
+}
+
+test "an enum method borrows a field only as writable as its parent" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Mode = enum(u8) { cold, hot = 42, fn heat(m: *@This()) void { m.* = .hot; } };
+        \\const State = struct { pad: u32, mode: Mode };
+        \\fn edit(p: *
+    ;
+    const suffix =
+        \\State) void { p.mode.heat(); }
+        \\export fn start() u8 {
+        \\    var state = State{ .pad = 7, .mode = .cold };
+        \\    edit(&state);
+        \\    return @backingInt(state.mode);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ suffix, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "const " ++ suffix, "start"));
+}
+
 test "enum method @This() follows the declaring enum across same-width tag edits" {
     var s = Session.init(gpa);
     defer s.deinit();
