@@ -4879,6 +4879,14 @@ pub fn scalarOption(p: *const Program, ty: Scalar, ref: Inst.Ref) !Option.Value 
     return .{ .integer = .{ .ty = ty.integer, .number = n } };
 }
 
+fn signatureAlignment(p: *const Program, ref: Inst.Ref) !std.mem.Alignment {
+    if (ref.toIndex()) |i| if (p.tag(i) == .align_of) {
+        const elem = try p.element(p.data(i).un_node.operand);
+        return pointer.byteAlignment(elem.layout().alignment);
+    };
+    return pointer.byteAlignment(try p.integer(ref));
+}
+
 fn alignedPointer(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?struct { ty: pointer.Aligned, alignment: std.mem.Alignment } {
     if (body.len < 2 or body.len > 4) return null;
     const last = body[body.len - 2];
@@ -4889,7 +4897,7 @@ fn alignedPointer(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?
         if (ptr.child == i.toRef() and ptr.size == .one and p.tag(i) == .ptr_type and p.data(i).ptr_type.size == .slice) continue;
         if (ptr.child != i.toRef() or (p.tag(i) != .optional_type and !names.isThis(&p.zir, ptr.child) and p.tag(i) != .decl_val)) return error.UnsupportedSignature;
     }
-    return .{ .ty = ptr, .alignment = try pointer.byteAlignment(try p.integer(ptr.alignment)) };
+    return .{ .ty = ptr, .alignment = try p.signatureAlignment(ptr.alignment) };
 }
 
 /// A direct call with constant arguments and an unconditional struct return.
@@ -5880,13 +5888,7 @@ pub const Signature = struct {
             const ptr = param.ty.pointer;
             if (param.is_comptime or arg != .fixed) return error.UnsupportedSignature;
             sig.passing[index] = if (ptr.writable) .writable else .read_only;
-            if (ptr.alignment) |a| sig.alignments[index] = blk: {
-                if (a.toIndex()) |i| if (p.tag(i) == .align_of) {
-                    const elem = try p.element(p.data(i).un_node.operand);
-                    break :blk try pointer.byteAlignment(elem.layout().alignment);
-                };
-                break :blk try pointer.byteAlignment(try p.integer(a));
-            };
+            if (ptr.alignment) |a| sig.alignments[index] = try p.signatureAlignment(a);
             if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.enumPointer(index, ptr.child)) |elem| return sig.setElement(index, elem);
             if (ptr.child == .capture) {
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;

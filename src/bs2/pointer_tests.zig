@@ -834,6 +834,8 @@ test "pointer casts in callback arguments respect enum storage qualifiers" {
         \\export fn start() u32 { var b: State = .ready; return read(@ptrCast(&b)); }
     ;
     try tests.checkSource(&s, direct ++ "1" ++ body, "start", 42);
+    try tests.checkSource(&s, direct ++ "@alignOf(u32)" ++ body, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(direct ++ "@alignOf(u64)" ++ body, "start"));
     try testing.expectError(error.TypeMismatch, s.begin(direct ++ "8" ++ body, "start"));
 }
 
