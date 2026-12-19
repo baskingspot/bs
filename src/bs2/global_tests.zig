@@ -2110,6 +2110,55 @@ test "nested global defaults select only the live arm in the declaring scope acr
     try tests.checkFiles(&s, &files, "start", 19);
 }
 
+test "forwarded factories bind nested element types and recheck the selected initializer" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const factory =
+        \\pub const Mode = enum { special };
+        \\pub fn Make(comptime T: type, comptime mode: ?Mode) type {
+        \\    if (mode) |_| @compileError("inactive");
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Slice = if (mode) |_| []const T else []T;
+        \\        items: Slice,
+        \\        capacity: usize,
+        \\        pub const empty: Self = .{ .items = &.{}, .capacity =
+    ;
+    const end = " }; }; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const api = @import("api.zig");
+        \\const Part = struct { id: u8, const Range = struct { size: usize }; };
+        \\parts: api.List(Part),
+        \\ranges: api.List(Part.Range),
+        \\var state: @This() = .{ .parts = .empty, .ranges = .empty };
+        \\export fn start() usize {
+        \\    state.parts.capacity += 2;
+        \\    return state.parts.capacity + state.ranges.capacity + state.ranges.items.len;
+        \\}
+        },
+        .{ .path = "api.zig", .bytes =
+        \\const lib = @import("lib.zig");
+        \\pub fn List(comptime T: type) type { return lib.Make(T, null); }
+        },
+        .{ .path = "lib.zig", .bytes = factory ++ " 20" ++ end },
+    };
+    const before = try s.compileFiles(&files, "start");
+    defer testing.allocator.free(before);
+    if (tests.native) try tests.execute(before, .{ .exited = 42 });
+    files[2].bytes = factory ++ " -1" ++ end;
+    try testing.expectError(error.OutOfRange, s.compileFiles(&files, "start"));
+    files[2].bytes = factory ++ " 7" ++ end;
+    const after = try s.compileFiles(&files, "start");
+    defer testing.allocator.free(after);
+    if (tests.native) try tests.execute(after, .{ .exited = 16 });
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    const clean = try fresh.compileFiles(&files, "start");
+    defer testing.allocator.free(clean);
+    try testing.expectEqualSlices(u8, clean, after);
+}
+
 test "nested global enum defaults and overrides use their own files on replay" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

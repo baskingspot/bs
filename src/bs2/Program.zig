@@ -4527,7 +4527,14 @@ pub const Factory = struct {
     fn capturedPointer(f: *const Factory, p: *const Program, elem: Inst.Index, ref: Inst.Ref) !Result {
         const ptr = try pointer.decode(&p.zir, ref) orelse return error.UnsupportedSignature;
         if (ptr.elem != elem.toRef()) return error.UnsupportedSignature;
-        const ty = try f.capturedArgument(p, elem);
+        const arg = try f.capture(p, generic.captureSlot(p.zir, elem) orelse return error.UnsupportedSignature);
+        if (arg == .inline_struct and arg.inline_struct == .declared and (ptr.passing == .slice or ptr.passing == .mutable_slice)) {
+            const d = arg.inline_struct.declared;
+            const key = &d.file.program.zir.instructions.items(.data)[@backingInt(d.inst)];
+            return .{ .slice = .{ .elem = .{ .incomplete = key }, .passing = ptr.passing } };
+        }
+        if (arg != .type_arg) return error.UnsupportedSignature;
+        const ty = arg.type_arg;
         if (ty == .pointer and ptr.passing == .writable)
             return .{ .descriptor_ptr = try Element.Slice.fromInfo(ty.pointer) };
         if (ty == .pointer and ptr.passing.isSlice() and !ptr.passing.terminated())
@@ -4693,7 +4700,7 @@ pub const Factory = struct {
         return record;
     }
 
-    fn memberSlice(f: *const Factory, p: *const Program, body: []const Inst.Index) !?Result.Slice {
+    pub fn memberSlice(f: *const Factory, p: *const Program, body: []const Inst.Index) !?Result.Slice {
         if (body.len != 2 or try p.result(body) != body[0].toRef()) return null;
         if (generic.captureSlot(p.zir, body[0])) |slot| {
             const arg = try f.capture(p, slot);

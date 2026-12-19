@@ -422,7 +422,6 @@ const GlobalWriter = struct {
         const call = if (source.tag(i) == .call) try names.inferredCall(&source.zir, i) else null;
         const callee = if (call) |c| c.callee else i;
         if (call != null or source.tag(i) == .decl_literal) {
-            if (call == null and child.factory != null) return error.UnsupportedSignature;
             const literal = source.zir.extraData(Inst.Field, source.data(callee).pl_node.payload_index).data;
             const lhs = literal.lhs.toIndex() orelse return error.TypeMismatch;
             switch (source.tag(lhs)) {
@@ -436,7 +435,10 @@ const GlobalWriter = struct {
                 return w.construct(scratch, bytes, child, owner, decl, try argumentValue(source, i, argument));
             }
             const ty = decl.type_body orelse return error.UnsupportedDeclaration;
-            try w.checkType(scratch, owner, .{ .owner = child.inst, .scope = .file }, try defaults.scalarBody(ty), child);
+            const ref = try defaults.scalarBody(ty);
+            if (child.factory) |factory| {
+                if (!try factory.isSelf(defaults, ref)) return error.TypeMismatch;
+            } else try w.checkType(scratch, owner, .{ .owner = child.inst, .scope = .file }, ref, child);
             next.tags = .{ .nested = child.inst };
             value = (try defaults.globalInit(decl.value_body orelse return error.UnsupportedDeclaration, null, child)).operand;
             next.scope = child;
@@ -819,6 +821,12 @@ fn writeRecord(scratch: Allocator, p: *const Program, defaults: *const Program, 
             if (item.operand == .null_value and optionalSlice(field.ty)) continue;
             const i = item.operand.toIndex() orelse return error.TypeMismatch;
             if (writer.empty_slice != item.operand and p.tag(i) != .struct_init_empty_ref_result) return error.UnsupportedExpression;
+            if (field.ty == .slice and field.ty.slice.elem == .incomplete) {
+                // A zero-length array needs no backing bytes. Use a non-null
+                // address aligned for every representable element layout.
+                writeBits(row[field.offset..][0..8], 1 << 31);
+                continue;
+            }
             if (field.ty == .slice and field.ty.slice.elem.layout().alignment > 8) return error.UnsupportedSignature;
             var slot = field;
             slot.offset += writer.offset;
