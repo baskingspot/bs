@@ -136,6 +136,7 @@ const Frame = struct {
                         // A later call in the loop precedes even the guard on re-entry.
                         if (i == start and f.args_intact) for (f.values[i..input.blocks[loop.back].end]) |body| {
                             if (body.kind == .call or body.kind == .divmod or body.kind == .extended_binary or body.kind == .extended_unary or body.kind == .extended_mul_add or body.kind == .extended_widen or body.kind == .extended_narrow or body.kind == .word_math or body.kind == .mul_add or body.kind == .syscall or body.kind == .poison or body.kind == .copy_bytes or body.kind == .binary_dwords or
+                                body.kind == .cast_vector or
                                 (body.kind == .float_unary and body.kind.float_unary.op.libcall(body.width) != null) or
                                 (body.kind == .float_binary and body.kind.float_binary.op.libcall(body.width) != null))
                             {
@@ -172,13 +173,22 @@ const Frame = struct {
                     },
                     .comptime_branch, .comptime_quota, .comptime_move, .comptime_snapshot => return error.UnsupportedExecution,
                     .abs_vector => |r| try f.use(r.ptr, false),
-                    .binary_dwords => |r| {
+                    inline .binary_dwords, .cast_vector => |r, tag| {
                         // XMM2 through XMM4 can hold incoming arguments.
                         if (floats_in.args.count() > 2) f.args_intact = false;
                         f.rax = null;
-                        for (input.arguments[r.start..][0..8]) |ref| try f.use(ref, false);
-                        try f.reserve(r.dst);
+                        const count = if (tag == .cast_vector) r.op.lanes() else 8;
+                        for (input.arguments[r.start..][0..count]) |ref| try f.use(ref, false);
+                        if (tag == .binary_dwords) {
+                            try f.reserve(r.dst);
+                        } else {
+                            // A single XMM store defines every lane's scalar home.
+                            f.size += 16;
+                            if (f.size > 0x7fff_fff0) return error.FrameTooLarge;
+                            for (0..count) |j| f.slots[i + j] = -@as(i32, @intCast(f.size - j * (@backingInt(v.width) / 8)));
+                        }
                     },
+                    .cast_lane => continue,
                     inline .snapshot_bytes, .store_widened_bytes => |r| {
                         try f.use(r.src, false);
                         try f.reserve(r.dst);
@@ -488,6 +498,73 @@ const Emitter = struct {
         try e.toXmm(.dword, .xmm3);
         try e.packedOp(.punpckldq, .xmm2, .xmm3);
         try e.packedOp(.punpcklqdq, dst, .xmm2);
+    }
+
+    fn splatSingle(e: *Emitter, dst: x86.Xmm, x: f32) !void {
+        try e.put(.{ .mov_eax = @bitCast(x) });
+        try e.toXmm(.dword, dst);
+        try e.put(.{ .pshufd = .{ .dst = dst, .src = dst, .mask = 0 } });
+    }
+
+    fn castVector(e: *Emitter, op: ir.VectorCast, lanes: []const ir.Ref) !void {
+        if (lanes.len == 2) {
+            try e.load(lanes[0]);
+            try e.toXmm(op.input(), .xmm0);
+            try e.load(lanes[1]);
+            try e.toXmm(op.input(), .xmm1);
+            try e.packedOp(if (op == .widen) .punpckldq else .punpcklqdq, .xmm0, .xmm1);
+            return e.put(if (op == .widen) .cvtps2pd_xmm0 else .cvtpd2ps_xmm0);
+        }
+        // A preceding conversion already spilled its result in lane order.
+        if (e.frame.values[lanes[0]].kind == .cast_vector and e.frame.values[lanes[0]].kind.cast_vector.op.lanes() == 4 and
+            lanes[1] == lanes[0] + 1 and lanes[2] == lanes[0] + 2 and lanes[3] == lanes[0] + 3)
+        {
+            try e.memory(.{ .lea_rax_rbp = e.frame.slots[lanes[0]] });
+            try e.loadVector(.word, .xmm0);
+        } else try e.packDwords(.xmm0, lanes[0..4]);
+        if (op == .from_i32) return e.put(.{ .cvtdq2ps = .xmm0 });
+        if (op == .from_u32) {
+            // Both halves convert exactly. Only the final addition rounds.
+            try e.packedOp(.movdqa, .xmm1, .xmm0);
+            try e.put(.{ .psrld_16 = .xmm1 });
+            try e.packedOp(.pcmpeqd, .xmm2, .xmm2);
+            try e.put(.{ .psrld_16 = .xmm2 });
+            try e.packedOp(.pand, .xmm0, .xmm2);
+            try e.put(.{ .cvtdq2ps = .xmm0 });
+            try e.put(.{ .cvtdq2ps = .xmm1 });
+            try e.splatSingle(.xmm2, 0x1p16);
+            try e.put(.mulps_xmm1_xmm2);
+            return e.put(.addps_xmm0_xmm1);
+        }
+
+        // Test all lanes before truncating. The next f32 below -2^31 is
+        // already out of range, while unsigned accepts fractions above -1.
+        const signed = op == .to_i32;
+        try e.packedOp(.movdqa, .xmm1, .xmm0);
+        try e.splatSingle(.xmm2, if (signed) -0x1p31 else -1);
+        try e.put(.{ .cmpps = .{ .dst = .xmm1, .src = .xmm2, .predicate = if (signed) .lt else .lte } });
+        try e.splatSingle(.xmm2, if (signed) 0x1p31 else 0x1p32);
+        try e.put(.{ .cmpps = .{ .dst = .xmm2, .src = .xmm0, .predicate = .lte } });
+        try e.packedOp(.por, .xmm1, .xmm2);
+        try e.put(.{ .movmskps_eax = .xmm1 });
+        try e.put(.test_eax_eax);
+        try e.put(.{ .je_rel8 = 2 });
+        try e.put(.ud2);
+        if (signed) return e.put(.cvttps2dq_xmm0);
+
+        // Subtract 2^31 exactly in upper-half lanes and restore bit 31.
+        // Zig 0.17.1 x86 Debug maps unordered vector lanes to maxInt(u32).
+        try e.packedOp(.movdqa, .xmm3, .xmm0);
+        try e.put(.{ .cmpps = .{ .dst = .xmm3, .src = .xmm0, .predicate = .unordered } });
+        try e.splatSingle(.xmm1, 0x1p31);
+        try e.packedOp(.movdqa, .xmm2, .xmm1);
+        try e.put(.{ .cmpps = .{ .dst = .xmm1, .src = .xmm0, .predicate = .lte } });
+        try e.packedOp(.pand, .xmm2, .xmm1);
+        try e.put(.{ .pslld_31 = .xmm1 });
+        try e.put(.subps_xmm0_xmm2);
+        try e.put(.cvttps2dq_xmm0);
+        try e.packedOp(.por, .xmm0, .xmm1);
+        try e.packedOp(.por, .xmm0, .xmm3);
     }
 
     // SSE2 multiplies even lanes to full qwords. Collect the low halves
@@ -1437,6 +1514,14 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.load(r.dst);
                     try e.put(.{ .movdqu_m128_rax_xmm = .xmm0 });
                 },
+                .cast_vector => |r| {
+                    try e.castVector(r.op, input.arguments[r.start..][0..r.op.lanes()]);
+                    try e.memory(.{ .lea_rax_rbp = slot });
+                    try e.put(.{ .movdqu_m128_rax_xmm = .xmm0 });
+                    if (v.line) |line| try e.record(offset_before, line);
+                    continue;
+                },
+                .cast_lane => continue,
                 .binary_dwords => |r| {
                     const lanes = input.arguments[r.start..][0..8];
                     try e.packDwords(.xmm0, lanes[0..4]);

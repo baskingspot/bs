@@ -1584,6 +1584,53 @@ test "vector constants check array elements before widening and every lane befor
     try tests.checkSource(&s, prefix ++ "43" ++ suffix ++ "+% b; return v[1]; }", "main", 42);
 }
 
+test "packed unsigned conversions round once and preserve upper-half lanes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    _ = try s.request("root.zig", null);
+    try testing.expectEqual(null, try s.supply(
+        \\export fn probe(x: u32, a: f32, b: f32, c: f32, i: u8) u32 {
+        \\    const f: @Vector(3, f32) = @floatFromInt(@Vector(3, u32){ 1, x, 3 });
+        \\    const wide: @Vector(3, f64) = f;
+        \\    const narrow: @Vector(3, f32) = @floatCast(wide);
+        \\    const u: @Vector(3, u32) = @intFromFloat(@Vector(3, f32){ a, b, c });
+        \\    if (i == 0) return @bitCast(narrow[1]);
+        \\    if (i == 1) return u[0];
+        \\    if (i == 2) return u[1];
+        \\    return u[2];
+        \\}
+    ));
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const page = try mapLeaf((try s.next(arena.allocator())).?);
+    defer std.posix.munmap(page);
+    inline for (.{ "\x0f\x5b\xc9", "\x0f\x5a\xc0", "\x66\x0f\x5a\xc0", "\xf3\x0f\x5b\xc0" }) |opcode|
+        try testing.expect(std.mem.find(u8, page, opcode) != null);
+    const run: *const fn (u32, f32, f32, f32, u8) callconv(.c) u32 = @ptrCast(page.ptr);
+    var rng = std.Random.DefaultPrng.init(0x32f);
+    for (0..1024) |_| {
+        const x = rng.random().int(u32);
+        const f: f32 = @floatFromInt(x);
+        try testing.expectEqual(@as(u32, @bitCast(f)), run(x, -0.75, 0x1p31, 4294967040, 0));
+        if (f < 0x1p32) try testing.expectEqual(@as(u32, @intFromFloat(f)), run(x, -0.75, f, 4294967040, 2));
+    }
+    try testing.expectEqual(0, run(0, -0.75, 0x1p31, 4294967040, 1));
+    try testing.expectEqual(4294967040, run(0, -0.75, 0x1p31, 4294967040, 3));
+    try testing.expectEqual(0xffffffff, run(0, 0, std.math.nan(f32), 0, 2));
+}
+
+test "packed float to integer checks even an unused tail lane" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    inline for (.{ .{ "i32", "-2147483904.0" }, .{ "i32", "0x1p31" }, .{ "u32", "-1.0" }, .{ "u32", "0x1p32" } }) |case| {
+        const source = "fn probe(x: f32) u8 { const v: @Vector(5, " ++ case[0] ++ ") = @intFromFloat(@Vector(5, f32){ 42.25, 1, 2, 3, x }); return @intCast(v[0]); } export fn main() u8 { return probe(" ++ case[1] ++ "); }";
+        const image = try s.compile(source, "main");
+        defer testing.allocator.free(image);
+        try tests.checkImage(&.{.{ .path = "root.zig", .bytes = source }}, "main", error.OutOfRange, image);
+        if (tests.native) try tests.execute(image, .{ .signal = .ILL });
+    }
+}
+
 test "packed products preserve even and odd lanes and live XMM arguments" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

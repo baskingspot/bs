@@ -17232,6 +17232,44 @@ fn vectorInteger(v: Program.Vector) !Int {
     return if (lane == .integer) lane.integer else error.UnsupportedVectorValue;
 }
 
+fn packedCast(s: *Sema, value: Local, to: Program.Scalar, refs: []ir.Ref) !?Local {
+    if (s.evaluation.depth != 0) return null;
+    const lanes = switch (value) {
+        .int_vector => |v| v.refs,
+        .float_vector => |v| v,
+        else => return null,
+    };
+    const from = s.values.items[lanes[0]].width;
+    const op: ir.VectorCast = if (value == .int_vector) blk: {
+        const ty = value.int_vector.lane;
+        if (ty.bits() != 32 or to.float != .dword) return null;
+        break :blk if (ty.signedness() == .signed) .from_i32 else .from_u32;
+    } else if (to == .integer) blk: {
+        if (from != .dword or to.integer.bits() != 32) return null;
+        break :blk if (to.integer.signedness() == .signed) .to_i32 else .to_u32;
+    } else if (from == .dword and to.float == .qword) .widen else if (from == .qword and to.float == .dword) .narrow else return null;
+    for (lanes) |ref| {
+        if (s.values.items[ref].kind != .constant) break;
+    } else return null;
+
+    var first: usize = 0;
+    while (first < lanes.len) : (first += op.lanes()) {
+        const count = @min(op.lanes(), lanes.len - first);
+        const start = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
+        try s.arguments.appendSlice(s.arena, lanes[first..][0..count]);
+        if (count < op.lanes()) {
+            const zero = try s.add(.{ .width = from, .kind = .{ .constant = 0 } });
+            try s.arguments.appendNTimes(s.arena, zero, op.lanes() - count);
+        }
+        refs[first] = try s.add(.{ .width = op.output(), .kind = .{ .cast_vector = .{ .start = start, .op = op } } });
+        for (1..op.lanes()) |j| {
+            const ref = try s.add(.{ .width = op.output(), .kind = .{ .cast_lane = @intCast(j) } });
+            if (j < count) refs[first + j] = ref;
+        }
+    }
+    return Local.lanes(to, refs);
+}
+
 fn vectorCast(s: *Sema, tag: Inst.Tag, dest: Program.Vector, value: Local) !Local {
     const elem = try vectorScalar(dest);
     if (tag == .truncate and elem == .integer and (value == .vector_arg or value == .indirect_vector)) {
@@ -17261,6 +17299,7 @@ fn vectorCast(s: *Sema, tag: Inst.Tag, dest: Program.Vector, value: Local) !Loca
         },
         .float_from_int => {
             if (elem != .float or !value.integerVector()) return error.TypeMismatch;
+            if (try s.packedCast(value, elem, refs)) |result| return result;
             for (refs, 0..) |*r, n| {
                 const lane: Operand = .typed(vectorInt(value), try s.vectorLane(value, @intCast(n)));
                 r.* = try s.floatFromInteger(.{ .integer = lane }, elem.float, true);
@@ -17268,6 +17307,7 @@ fn vectorCast(s: *Sema, tag: Inst.Tag, dest: Program.Vector, value: Local) !Loca
         },
         .float_cast => {
             if (elem != .float or value != .float_vector) return error.TypeMismatch;
+            if (try s.packedCast(value, elem, refs)) |result| return result;
             for (refs, value.float_vector) |*r, lane| r.* = try s.castFloat(.{ .float = lane }, elem.float, true);
         },
         else => unreachable,
@@ -17359,6 +17399,7 @@ fn coerceLanes(s: *Sema, source: Local, len: u32, elem: Program.Scalar) !Local {
     if (value == .float_vector) {
         if (elem != .float) return error.TypeMismatch;
         const refs = try s.arena.alloc(ir.Ref, len);
+        if (elem.float == .qword) if (try s.packedCast(value, elem, refs)) |result| return result;
         for (refs, value.float_vector) |*r, lane| r.* = try s.coerceFloat(.{ .float = lane }, elem.float);
         return .{ .float_vector = refs };
     }
@@ -48204,6 +48245,7 @@ fn intFromFloat(s: *Sema, target: Program.TypeValue, expected: ?Int, value: Loca
         if (value != .float_vector or value.float_vector.len != v.len) return error.TypeMismatch;
         const ty = try vectorInteger(v);
         const refs = try s.arena.alloc(ir.Ref, v.len);
+        if (round == null) if (try s.packedCast(value, .{ .integer = ty }, refs)) |result| return result;
         for (refs, value.float_vector) |*r, lane| {
             const result = try s.intFromFloat(v.lane.child(), null, .{ .float = lane }, round);
             r.* = result.integer.value.ref;

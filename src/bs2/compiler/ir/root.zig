@@ -619,6 +619,42 @@ pub const ByteVector = struct {
 
 pub const AtomicRmw = enum { Xchg, Add, Sub, And, Nand, Or, Xor, Min, Max, FAdd, FSub, FMin, FMax };
 
+pub const VectorCast = enum {
+    widen,
+    narrow,
+    from_i32,
+    from_u32,
+    to_i32,
+    to_u32,
+
+    pub fn input(op: VectorCast) Width {
+        return if (op == .narrow) .qword else .dword;
+    }
+
+    pub fn output(op: VectorCast) Width {
+        return if (op == .widen) .qword else .dword;
+    }
+
+    pub fn lanes(op: VectorCast) usize {
+        return if (op == .widen or op == .narrow) 2 else 4;
+    }
+
+    fn convert(op: VectorCast, bits: u64, folded: bool) !u64 {
+        switch (op) {
+            .widen, .narrow => return floatCastBits(op.input(), op.output(), bits, folded),
+            .from_i32, .from_u32 => {
+                const n: i64 = if (op == .from_i32) Width.dword.signedValue(bits) else @intCast(bits);
+                return @as(u32, @bitCast(@as(f32, @floatFromInt(n))));
+            },
+            .to_i32, .to_u32 => {
+                const x = floatValue(.dword, bits);
+                if (!folded and std.math.isNan(x)) return if (op == .to_i32) 0x80000000 else 0xffffffff;
+                return intFromFloat(.dword, if (op == .to_i32) .signed else .unsigned, x);
+            },
+        }
+    }
+};
+
 /// A definition's index in Function.values is its Ref. All uses point back.
 pub const Value = struct {
     /// Relative to the declaration. Synthetic values inherit the last row.
@@ -699,6 +735,9 @@ pub const Value = struct {
         abs_vector: struct { ptr: Ref, lane: Width },
         /// Four lhs lanes followed by four rhs lanes in arguments. Return dst.
         binary_dwords: struct { start: Ref, dst: Ref, op: Op },
+        /// First result of one zero-padded chunk. Remaining lanes immediately follow.
+        cast_vector: struct { start: Ref, op: VectorCast },
+        cast_lane: u8,
         /// Bit i records equality at lane i at this point, independent of later writes.
         eq_bytes: struct { lhs: ByteVector, rhs: ByteVector },
         reduce_mask: struct { mask: Ref, op: Reduce },
@@ -1099,6 +1138,21 @@ pub const Function = struct {
                     try f.vectorAddress(chain, index, i, r.ptr, .word);
                     if (f.values[r.ptr].kind != .alloc) return error.InvalidRef;
                 },
+                .cast_vector => |r| {
+                    if (v.width != r.op.output()) return error.WidthMismatch;
+                    const count = r.op.lanes();
+                    if (r.start > f.arguments.len or f.arguments.len - r.start < count or f.blocks[index].end - i < count) return error.InvalidRef;
+                    for (f.arguments[r.start..][0..count]) |ref| if (try f.widthOf(chain, index, i, ref) != r.op.input()) return error.WidthMismatch;
+                    for (1..count) |j| {
+                        const lane = f.values[i + j];
+                        if (lane.kind != .cast_lane or lane.kind.cast_lane != j or lane.width != v.width) return error.InvalidRef;
+                    }
+                },
+                .cast_lane => |j| {
+                    if (j == 0 or j > i - f.start(index)) return error.InvalidRef;
+                    const head = f.values[i - j].kind;
+                    if (head != .cast_vector or j >= head.cast_vector.op.lanes()) return error.InvalidRef;
+                },
                 .binary_dwords => |r| {
                     if (v.width != .qword) return error.WidthMismatch;
                     try f.vectorAddress(chain, index, i, r.dst, .word);
@@ -1489,6 +1543,13 @@ pub const Function = struct {
                         }
                         break :blk ptr;
                     },
+                    .cast_vector => |r| blk: {
+                        for (f.arguments[r.start..][0..r.op.lanes()], 0..) |ref, j| {
+                            scratch[i + j] = try r.op.convert(scratch[ref], folded);
+                        }
+                        break :blk scratch[i];
+                    },
+                    .cast_lane => scratch[i],
                     .binary_dwords => |r| blk: {
                         frame.overflow_site = 0;
                         const ptr = scratch[r.dst];
