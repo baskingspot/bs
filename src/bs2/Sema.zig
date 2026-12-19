@@ -6702,7 +6702,7 @@ const LayoutQuery = struct {
         const scope: ?names.Container = if (owner) |o| .{ .owner = o, .scope = .checked } else null;
         const record = try PointerLayout.factoryCallRecord(q.sema, q.sema.evaluation.symbols, q.file, scope, i, &q.scalar.?.walk.reached);
         if (record.layout.size == 0) return error.UnsupportedSignature;
-        for (record.fields) |field| if (field.ty != .scalar and field.ty != .slice) return error.UnsupportedSignature;
+        for (record.fields) |field| if (field.ty != .scalar and field.ty != .slice and field.ty != .record) return error.UnsupportedSignature;
         return record;
     }
 
@@ -8059,6 +8059,37 @@ fn selectedScalar(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Scala
     const ref = try p.result(body);
     errdefer s.expressionFailure(file, baseline, ref);
     return p.scalarResult(body, ref);
+}
+
+// A constructor copies the argument's value. Keep the defining file for
+// its operands and check nominal annotations even on intermediate aliases.
+pub fn constructorRecord(s: *Sema, caller: Files.Decl, arg: Inst.Ref, expected: *const Program.Record) !struct { decl: Files.Decl, value: Inst.Ref } {
+    var walk: ScalarWalk = .{ .container = if (caller.enclosing) |e| e.container() else null };
+    var file = caller.file;
+    var value = arg;
+    var depth: u32 = 0;
+    for (0..Program.alias_limit) |_| {
+        var fields: [names.max_fields][]const u8 = undefined;
+        const path = try names.read(&file.program.zir, value, null, &fields);
+        const bound = try s.bindConstant(file, path, &walk, null);
+        if (bound.field != null or bound.receiver != null or bound.decl.kind != .@"const" or bound.decl.linkage != .normal or bound.decl.is_threadlocal) return error.UnsupportedExpression;
+        file = bound.file;
+        const p = &file.program;
+        value = try s.selectedInitializer(bound, &walk, &depth);
+        if (bound.decl.type_body) |body| {
+            const ty = try names.read(&p.zir, try p.scalarBody(body), null, &fields);
+            var origin: Files.Origin = .empty;
+            const actual = try s.files.memberType(s.arena, file, walk.container, ty, &walk.reached, &origin);
+            if (actual.ref != expected.inst.toRef() or !std.mem.eql(u8, actual.file.path, expected.file)) return error.TypeMismatch;
+        }
+        if (value.toIndex()) |i| switch (p.tag(i)) {
+            .decl_val, .field_ptr_load => continue,
+            else => {},
+        };
+        try s.visit(walk.reached.items);
+        return .{ .decl = if (bound.index) |index| file.declaration(index) else .init(file, bound.decl, caller.symbol), .value = value };
+    }
+    return error.ExpressionTooDeep;
 }
 
 // Select in the declaration's namespace, whether the consumer needs one

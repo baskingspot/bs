@@ -1209,6 +1209,47 @@ test "local factory statics retain the captured slice element and constructor ar
     try tests.checkSource(&s, head ++ " List(u32).init(29)" ++ tail, "start", 31);
 }
 
+test "factory statics copy nominal record arguments and nested defaults across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Mode = enum { other };
+        \\const Handle = struct { code: usize };
+        \\const Other = struct { code: usize };
+        \\const Lock = struct { state: usize = 7 };
+        \\fn List(comptime T: type) type { return Make(T, null); }
+        \\fn Make(comptime T: type, comptime mode: ?Mode) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        const Slice = if (mode) |_| []const T else []T;
+        \\        items: Slice,
+        \\        handle: Handle,
+        \\        lock: Lock,
+        \\        pub fn init(h: Handle) Self { return Self{ .items = &[_]T{}, .handle = h, .lock = .{} }; }
+        \\    };
+        \\}
+        \\var data: [4]u32 = undefined;
+        \\const seed:
+    ;
+    const tail =
+        \\ };
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        const handle = seed;
+        \\        var list = List(u32).init(handle);
+        \\    };
+        \\    if (S.list.items.len != 0) return 1;
+        \\    S.list.items = data[0..];
+        \\    S.list.items.len = 2;
+        \\    data[1] = 11;
+        \\    return @intCast(S.list.items[1] + S.list.handle.code + S.list.lock.state);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " Handle = .{ .code = 19" ++ tail, "start", 37);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ " Other = .{ .code = 19" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ " Handle = .{ .code = 23" ++ tail, "start", 41);
+}
+
 test "a static record owns the slice length even when the elements are const" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

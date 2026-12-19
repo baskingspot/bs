@@ -561,7 +561,7 @@ const GlobalWriter = struct {
             const end = info.body[info.body.len - 3 ..];
             if (p.tag(info.body[0]) != .ret_type or p.tag(end[0]) != .restore_err_ret_index_unconditional or p.tag(end[1]) != .dbg_stmt) return error.UnsupportedExpression;
             for (info.body[1 .. info.body.len - 3]) |step| switch (p.tag(step)) {
-                .dbg_stmt, .block_comptime, .validate_struct_init_ty, .struct_init_field_type, .int, .struct_init => {},
+                .dbg_stmt, .block_comptime, .validate_struct_init_ty, .struct_init_field_type, .int, .struct_init, .struct_init_empty_result => {},
                 .validate_ref_ty, .array_type, .struct_init_empty, .coerce_ptr_elem_ty, .ref => if (child.factory == null) return error.UnsupportedExpression,
                 else => return error.UnsupportedExpression,
             };
@@ -599,10 +599,12 @@ const GlobalWriter = struct {
             return writeRecord(scratch, p, defaults, bytes, child, items, next);
         }
         const arg = argument.operand;
+        const record_param = body.len == 2 and p.tag(body[0]) == .decl_val;
         var nominal: ?Program.Factory.Nominal = null;
         const scalar: ?Program.Scalar = if (body.len == 1) try .fromRef(ref) else blk: {
             if (body.len != 2 or body[0].toRef() != ref) return error.UnsupportedSignature;
             const factory = child.factory orelse return error.UnsupportedSignature;
+            if (record_param) break :blk null;
             const slot = Program.generic.captureSlot(p.zir, body[0]) orelse return error.UnsupportedSignature;
             const captured = try factory.capture(p, slot);
             if (captured != .type_arg) return error.UnsupportedSignature;
@@ -620,7 +622,35 @@ const GlobalWriter = struct {
             if (field.fixed or field.default_body != null) return error.UnsupportedSignature;
             if (item.operand == param.toRef()) {
                 used = true;
-                if (nominal) |target| {
+                if (record_param) {
+                    if (field.ty != .record) return error.TypeMismatch;
+                    const nested_ty = field.ty.record;
+                    try w.checkType(scratch, owner, .{ .owner = child.inst, .scope = .file }, ref, nested_ty);
+                    var caller = w;
+                    var value = arg;
+                    const source = &w.decl.file.program;
+                    const target = bytes[field.offset..][0..nested_ty.layout.size];
+                    if (arg.toIndex()) |i| switch (source.tag(i)) {
+                        .decl_val, .field_ptr_load => {
+                            const sema = w.sema orelse return error.UnsupportedExpression;
+                            const init = try sema.constructorRecord(w.decl, arg, nested_ty);
+                            caller.decl = init.decl;
+                            value = init.value;
+                        },
+                        .struct_init => {
+                            const literal = try aggregate.structInit(&source.zir, i, try scratch.alloc(aggregate.InitField, nested_ty.fields.len));
+                            if (source.tag(literal.ty.toIndex() orelse return error.TypeMismatch) != .field_call) return error.TypeMismatch;
+                            caller.tags = .{ .nested = null };
+                            caller.source = .nested_literal;
+                            caller.offset += field.offset;
+                            const defaults = w.files.by_path.get(nested_ty.file) orelse return error.UnsupportedSignature;
+                            try writeRecord(scratch, source, &defaults.program, target, nested_ty, literal.fields, caller);
+                            continue;
+                        },
+                        else => return error.UnsupportedExpression,
+                    };
+                    try caller.nested(scratch, target, nested_ty, value, null, field.offset);
+                } else if (nominal) |target| {
                     if (field.ty != .layout_only) return error.TypeMismatch;
                     const sema = w.sema orelse return error.UnsupportedSignature;
                     const bits = try sema.constructorBits(w.decl.file, target, arg);
@@ -650,11 +680,14 @@ const GlobalWriter = struct {
                 if (captured != .type_arg or captured.type_arg != .ref or !field.ty.slice.elem.same(try p.element(captured.type_arg.ref))) return error.TypeMismatch;
                 try w.emptySliceAddress(scratch, field);
             } else {
-                if (field.ty != .scalar) return error.TypeMismatch;
                 var callee = w;
                 callee.decl = .init(owner, decl, w.decl.symbol);
                 callee.scope = child;
-                try writeField(callee, p, bytes[field.offset..], field, item.operand, null);
+                switch (field.ty) {
+                    .scalar => try writeField(callee, p, bytes[field.offset..], field, item.operand, null),
+                    .record => |r| try callee.nested(scratch, bytes[field.offset..][0..r.layout.size], r, item.operand, child.inst, field.offset),
+                    else => return error.TypeMismatch,
+                }
             }
         }
         if (!used) return error.UnsupportedExpression;
