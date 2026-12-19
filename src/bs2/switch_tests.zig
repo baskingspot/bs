@@ -703,6 +703,36 @@ test "nested switch returns unwind once instead of stepping the retry loop" {
     }
 }
 
+test "a switch arm runs its effects before breaking with a loop value" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\fn finish(count: *u32) void { count.* += 5; }
+        \\fn poll(input: u32) u32 {
+        \\    var count: u32 = 0;
+        \\    var n = input;
+        \\    const value = while (true) {
+        \\        const rc = n + 7;
+        \\        switch (n) {
+        \\            0 => { finish(&count); break rc; },
+        \\            1 => { count += 2; n -= 1; continue; },
+        \\            else => { finish(&count); return count; },
+        \\        }
+        \\    };
+        \\    return count * 100 + value;
+        \\}
+        \\export fn start() u32 { return poll(0); }
+    , "start");
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    var cells: [64]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "root.zig:poll", &mem);
+    for ([_]u64{ 507, 707, 5 }, 0..) |expected, input| {
+        try testing.expectEqual(expected, try graph.execute(&.{input}, &frames, &scratch, .{ .blocks = 32 }, &mem));
+    }
+}
+
 test "a switch supplying a labeled break can also break directly to that label" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

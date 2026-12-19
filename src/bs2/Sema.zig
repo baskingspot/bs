@@ -1623,7 +1623,7 @@ inline_line: ?u32,
 inline_result: ?ir.Ref,
 loop_return: ?struct { header: ir.Ref, carried: []const *ir.Ref, limit: ?ir.Ref, slot: u8 } = null,
 switch_loop: ?*SwitchLoop = null,
-loop_continue: ?struct { header: ir.Ref, target: Inst.Index, exit: ?Inst.Index, outer_value: ?*LoopValue, flow: iteration.Flow, limit: ?ir.Ref, step: []const Inst.Index, carried: []const *ir.Ref, keys: []const Inst.Ref, base: usize } = null,
+loop_continue: ?struct { header: ir.Ref, target: Inst.Index, exit: ?Inst.Index, value: ?*LoopValue, flow: iteration.Flow, limit: ?ir.Ref, step: []const Inst.Index, carried: []const *ir.Ref, keys: []const Inst.Ref, base: usize } = null,
 error_names: ?*ErrorNames = null,
 body_result: ?Program.Result = null,
 trace: @FieldType(ir.Function, "trace"),
@@ -31805,8 +31805,8 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         .limit = limit,
         .step = parts[1],
         .target = updates.continue_block,
-        .exit = if (writes.local_break and value == null) updates.block else null,
-        .outer_value = if (writes.outer_break) value else null,
+        .exit = if (value) |v| v.outer orelse updates.block else if (writes.local_break) updates.block else null,
+        .value = value,
         .flow = flow,
     };
     var closed: ?ir.Ref = null;
@@ -33217,9 +33217,8 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
         return true;
     }
     const terminal = iteration.loopExit(p.tree, inner);
-    const outer_value = if (to_label and s.loop_continue != null) s.loop_continue.?.outer_value else null;
-    const exits = (outer_value != null and outer_value.?.outer == s.value_block) or (terminal == .@"break" and s.loop_continue != null and
-        p.tag(last) == .@"break" and try p.breakTarget(last) == s.loop_continue.?.exit);
+    const exits = (to_label or terminal == .@"break") and s.loop_continue != null and
+        p.tag(last) == .@"break" and try p.breakTarget(last) == s.loop_continue.?.exit;
     if (exits or terminal == .@"continue") {
         const loop = s.loop_continue orelse return error.UnsupportedBody;
         if (!exits and try p.voidTarget(last) != loop.target) return error.UnsupportedBody;
@@ -33228,11 +33227,12 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
         defer s.deferred.shrinkRetainingCapacity(base);
         if (try s.statementsBeforeReturn(inner[0 .. inner.len - 1], body, ty, depth + 1, null)) return true;
         // Only this edge supplies the payload. Sibling arms still see the header.
-        const saved = if (outer_value) |v| v.ref else null;
-        defer if (outer_value) |v| {
+        const payload = if (exits) loop.value else null;
+        const saved = if (payload) |v| v.ref else null;
+        defer if (payload) |v| {
             v.ref = saved.?;
         };
-        if (outer_value) |v| {
+        if (payload) |v| {
             v.ref = try v.arm(s, p.data(last).@"break".operand);
         } else if (exits) try s.voidBreakOperand(last);
         try s.leaveScope(loop.base);
