@@ -447,6 +447,53 @@ test "optional pointer fields check null, child type, const and escaping borrows
     }
 }
 
+test "conditional optional field initializes only the selected record payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Child = struct { n: u8 };
+        \\const Parent = struct { before: u8, item: ?Child, after: u8 };
+        \\var calls: u8 = 0;
+        \\fn tick() u8 { calls += 1; return calls; }
+        \\fn decide(skip: bool) bool { if (tick() != 2) unreachable; return skip; }
+        \\fn make(skip: bool) Parent {
+        \\    return .{ .before = tick(), .item = if (decide(skip)) null else .{ .n = tick() }, .after = tick() };
+        \\}
+        \\export fn start() u8 {
+        \\    const p = make(
+    ;
+    const tail =
+        \\    );
+        \\    const middle: u8 = if (p.item) |v| v.n else 0;
+        \\    return p.before * 100 + middle * 10 + p.after;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "true" ++ tail, "start", 103);
+    try tests.checkSource(&s, source ++ "false" ++ tail, "start", 134);
+}
+
+test "conditional optional field resolves the payload in the declaring file" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const Parent = @import("parent.zig").Parent;
+        \\var calls: u8 = 0;
+        \\fn tick() u8 { calls += 1; return calls; }
+        \\fn make(set: bool) Parent {
+        \\    return .{ .item = if (set) .{ .n = tick() } else null, .after = tick() };
+        \\}
+        \\export fn start() u8 { const p = make(
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = source ++ "true); return p.after; }" },
+        .{ .path = "parent.zig", .bytes = "pub const Parent = struct { item: ?@import(\"child.zig\").Child, after: u8 };" },
+        .{ .path = "child.zig", .bytes = "pub const Child = struct { n: u8 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 2);
+    files[0].bytes = source ++ "false); return p.after; }";
+    try tests.checkFiles(&s, &files, "start", 1);
+}
+
 test "nested optional record field owns its payload" {
     var s = Session.init(gpa);
     defer s.deinit();

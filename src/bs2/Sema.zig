@@ -4975,6 +4975,11 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
             },
             .block => {
                 const node = p.data(inst).pl_node.src_node.toAbsolute(s.baseline);
+                // Defer the branch until its turn in the field initializer order.
+                if (OptionalFieldInit.read(p, inst, node)) |field| {
+                    try components.values.putNoClobber(s.arena, field.dest, inst.toRef());
+                    continue;
+                }
                 if (p.tree.nodeTag(node) == .@"orelse" and count < statements.len and discardRhs(p.tree, statements[count]) == node) {
                     if (discarded != 0 or store != null) return unsupported;
                     const cond = try p.conditional(inst);
@@ -21258,6 +21263,66 @@ fn loadOptionalRecord(s: *Sema, ptr: ir.Ref, ty: *const Program.Record) !Local {
     return .{ .optional_record = .{ .ty = ty, .ptr = try s.merge(split, yes, no, .qword) } };
 }
 
+// With a result pointer both arms break with void. One stores null and
+// the other's validation names the same field through opt_eu_base_ptr_init.
+const OptionalFieldInit = struct {
+    dest: Inst.Ref,
+    condition: Inst.Ref,
+    payload: []const Inst.Index,
+    inverted: bool,
+
+    fn read(p: *const Program, block: Inst.Index, syntax: Ast.Node.Index) ?OptionalFieldInit {
+        const node = p.tree.fullIf(syntax) orelse return null;
+        if (node.payload_token != null) return null;
+        const other = node.ast.else_expr.unwrap() orelse return null;
+        const cond = iteration.Branch.read(p.zir, block) catch return null;
+        const inverted = cond.yes.len == 2 and p.tag(cond.yes[0]) == .store_node;
+        const absent = if (inverted) cond.yes else cond.no;
+        const present = if (inverted) cond.no else cond.yes;
+        if (absent.len != 2 or p.tag(absent[0]) != .store_node or present.len < 2) return null;
+        const store = p.storeOperands(absent[0]);
+        if (store.rhs != .null_value or p.tag(store.lhs.toIndex() orelse return null) != .struct_init_field_ptr) return null;
+        if ((p.voidTarget(absent[1]) catch return null) != block or (p.voidTarget(present[present.len - 1]) catch return null) != block) return null;
+        const validation = present[present.len - 2];
+        if (p.tag(validation) != .validate_ptr_struct_init or aggregate.Stores.destination(&p.zir, validation) != store.lhs) return null;
+        var buf: [2]Ast.Node.Index = undefined;
+        const literal = p.tree.fullStructInit(&buf, ungroup(p.tree, if (inverted) other else node.ast.then_expr)) orelse return null;
+        if (literal.ast.type_expr != .none) return null;
+        return .{ .dest = store.lhs, .condition = cond.condition, .payload = present[0 .. present.len - 1], .inverted = inverted };
+    }
+
+    fn emit(field: OptionalFieldInit, s: *Sema, ptr: ir.Ref, record: *const Program.Record, member: Program.Record.Field, i: Inst.Index, depth: u32) !void {
+        const p = &s.file.program;
+        const ty = if (member.ty == .optional_record) member.ty.optional_record else blk: {
+            // Imported optionals retain only their storage until a payload is needed.
+            const storage = member.ty.optional_storage;
+            const info = try PointerLayout.recordMember(s, record, try record.fieldIndex(member.name));
+            const owner = &s.files.by_path.get(record.file).?.program;
+            const opt = info.raw.ty.toIndex() orelse return error.TypeMismatch;
+            if (owner.tag(opt) != .optional_type) return error.TypeMismatch;
+            var parts: [names.max_fields][]const u8 = undefined;
+            const path = try names.read(&owner.zir, owner.data(opt).un_node.operand, null, &parts);
+            const child = (try s.fieldRecord(record, try path.clone(s.arena), .value)).record;
+            if (storage.presence != child.layout.size or !std.meta.eql(storage.layout, try PointerLayout.payloadLayout(child.layout, true))) return error.TypeMismatch;
+            break :blk child;
+        };
+        var edge = try s.conditionBranch(i, field.condition, depth);
+        if (field.inverted) switch (edge) {
+            .known => |*v| v.* = !v.*,
+            .runtime => |split| s.invertBranch(split),
+        };
+        if (edge == .runtime or edge.known) {
+            var components: aggregate.Stores = .empty;
+            try s.collectComponents(&components, field.payload);
+            const validation = (try components.take(field.dest)).toIndex().?;
+            const fields = try components.record(&p.zir, validation, try s.arena.alloc(aggregate.InitField, ty.fields.len));
+            if (try s.initRecord(ptr, 0, ty, fields, &components, depth + 1)) return error.UnsupportedBody;
+            if (components.values.count() != 0) return error.UnsupportedBody;
+        }
+        return s.storeRecordPresence(ptr, ty, edge);
+    }
+};
+
 fn storeOptionalRecordValue(s: *Sema, ptr: ir.Ref, ty: *const Program.Record, rhs: Inst.Ref, stores: ?*aggregate.Stores) !void {
     const value = try s.optionalRecordValue(ty, rhs, stores);
     if (value.borrows_local) return error.UnsupportedBody;
@@ -23842,6 +23907,15 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
             try s.checkFixed(record, field, init_field.operand, stores, depth);
             continue;
         }
+        if (stores != null and (field.ty == .optional_record or field.ty == .optional_storage)) {
+            const p = &s.file.program;
+            if (init_field.operand.toIndex()) |i| if (p.tag(i) == .block) {
+                if (OptionalFieldInit.read(p, i, p.data(i).pl_node.src_node.toAbsolute(s.baseline))) |conditional| {
+                    try conditional.emit(s, try s.fieldPtr(ptr, offset + field.offset), record, field, i, depth);
+                    continue;
+                }
+            };
+        }
         switch (field.ty) {
             .record_slice, .sentinel_slice => return error.UnsupportedBody,
             .packed_record => |r| {
@@ -25978,13 +26052,17 @@ fn collectSelected(s: *Sema, stores: *aggregate.Stores, body: []const Inst.Index
             return s.collectSelected(stores, inner, expr, depth + 1);
         }
         if (operand != .void_value or (p.tag(last) != .validate_ptr_struct_init and p.tag(last) != .validate_ptr_array_init)) return error.UnsupportedExpression;
-        for (inner) |inst| switch (p.tag(inst)) {
-            .store_node, .validate_ptr_struct_init, .validate_ptr_array_init => if (!try stores.collect(s.arena, &p.zir, inst)) return error.UnsupportedExpression,
-            else => {},
-        };
-        return;
+        return s.collectComponents(stores, inner);
     }
     return error.UnsupportedExpression;
+}
+
+fn collectComponents(s: *Sema, stores: *aggregate.Stores, body: []const Inst.Index) !void {
+    const p = &s.file.program;
+    for (body) |inst| switch (p.tag(inst)) {
+        .store_node, .validate_ptr_struct_init, .validate_ptr_array_init => if (!try stores.collect(s.arena, &p.zir, inst)) return error.UnsupportedExpression,
+        else => {},
+    };
 }
 
 // A nested initializer completes a field or element, not the statement.
