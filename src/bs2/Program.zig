@@ -5445,7 +5445,7 @@ pub fn namedField(p: *const Program, i: Inst.Index) !struct { object: Inst.Ref, 
         if (body.len == 1) return .{ .object = field.lhs, .name = name };
         if (body[body.len - 2] != name) return error.UnsupportedExpression;
         for (body[0 .. body.len - 2]) |inst| switch (p.tag(inst)) {
-            .ref, .int, .dbg_stmt => {},
+            .ref, .int, .dbg_stmt, .str, .array_cat => {},
             else => return error.UnsupportedExpression,
         };
     }

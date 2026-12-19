@@ -28851,7 +28851,7 @@ fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     const p = &s.file.program;
     const field = try p.namedField(i);
     if (try s.namedErrorField(field.object, field.name, depth)) |value| return value;
-    const obj = if (s.variables.contains(field.object)) try s.loadVariable(field.object) else try s.localAt(field.object, depth + 1) orelse return error.UnsupportedExpression;
+    const storage = if (s.variables.contains(field.object)) try s.loadVariable(field.object) else try s.localAt(field.object, depth + 1);
     const name = if (s.locals.get(field.name.toRef())) |capture| blk: {
         if (capture != .sequence) return error.TypeMismatch;
         break :blk try s.knownBytes(capture.sequence);
@@ -28863,13 +28863,19 @@ fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             if (list != .field_names) return error.UnsupportedExpression;
             const fields = list.field_names;
             const index = try s.tupleIndex(access.rhs, depth, fields.len());
-            if ((obj == .tuple or obj == .tuple_storage) and fields == .tuple) {
+            if (storage) |obj| if ((obj == .tuple or obj == .tuple_storage) and fields == .tuple) {
                 if (index >= tupleLen(obj)) return error.IndexOutOfBounds;
                 return s.tupleElement(obj, index);
-            }
+            };
             break :blk try s.fieldName(fields, index);
         },
         else => try s.stringArgument(field.name.toRef(), depth + 1),
+    };
+    const obj = storage orelse {
+        if (try s.localUnion(field.object)) |u| if (u.tag) |tag| {
+            if (u.fields.contains(name)) return s.enumValue(i, tag, .{ .enum_literal = name });
+        };
+        return s.rootMember(i, field.object, name);
     };
     // A different record may declare the same fields in another order.
     if (UnionType.of(obj) != null) return s.loadVariant(obj, name);

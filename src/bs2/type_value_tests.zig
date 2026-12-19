@@ -24,6 +24,27 @@ test "tagName reads the active type info field" {
     , "start", 53);
 }
 
+test "computed field names select storage, declarations and union tags" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const S = struct { value: u8, const answer = 42; };
+        \\const U = union(enum) { first: void, second: u8 };
+        \\export fn start() u8 {
+        \\    var s = S{ .value = 9 };
+        \\    if (@field(s, "va" ++ "l" ++ "ue") != 9) return 0;
+        \\    if (@field(U, "sec" ++ "ond") != U.second) return 1;
+        \\    @field(s, "val" ++ "ue") = @field(S, "an" ++ "swer");
+        \\    return s.value;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(
+        \\const U = union(enum) { first: void, second: u8 };
+        \\const V = union(enum) { first: void, second: u8 };
+        \\export fn start() u8 { return @intFromBool(@field(U, "sec" ++ "ond") == V.second); }
+    , "start"));
+}
+
 test "a namespace constant retains its declared type when undefined" {
     var s = Session.init(gpa);
     defer s.deinit();
