@@ -4229,6 +4229,37 @@ test "a void catch remaps or forwards before unwinding in reverse order" {
     , "start", 192);
 }
 
+test "a conditional tagged constructor fills a fallible caller's success slot" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const lib = @import("enumlib.zig");
+        \\const U = union(enum) { code: lib.Code, number: u8, other: u32 };
+        \\fn make(n: u8) U {
+        \\    return if (n == 0) .{ .number = 7 } else if (n == 1) .{ .code = .stop } else .{ .other = n };
+        \\}
+    ;
+    const main =
+        \\export fn start() u8 {
+        \\    const a = wrap(0) catch return 1;
+        \\    const b = wrap(1) catch return 2;
+        \\    const c = wrap(30) catch return 3;
+        \\    if (b.code != .stop or c.other != 30) return 4;
+        \\    return a.number;
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = head ++ "fn wrap(n: u8) error{Bad}!U { return make(n); }" ++ main },
+        .{ .path = "enumlib.zig", .bytes = "pub const Code = enum(u32) { stop = 513, go = 17 };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 7);
+    files[0].bytes = head ++
+        \\const Other = union(enum) { code: lib.Code, number: u8, other: u32 };
+        \\fn wrap(n: u8) error{Bad}!Other { return make(n); }
+    ++ main;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "fallible tagged returns separate status from the active field" {
     var s = Session.init(gpa);
     defer s.deinit();

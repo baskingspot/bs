@@ -3685,6 +3685,97 @@ test "conditional union payload selects only the live type after predicate edits
     if (tests.native) try tests.execute(after, .{ .exited = 42 });
 }
 
+test "target-selected enum predicates use the declaration's sibling type across edits" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head =
+        \\const builtin = @import("builtin");
+        \\const U = union(enum) {
+        \\    data: if (S.mode != .ideal) u16 else u8,
+        \\    other: u8,
+        \\    const Mode = enum { unrelated };
+        \\};
+        \\const S = struct {
+        \\    const Mode = enum { ideal, unsafe };
+        \\    const mode: Mode = switch (builtin.target.cpu.arch) {
+        \\        .x86_64 => .
+    ;
+    const tail =
+        \\, else => @compileError("dead"),
+        \\    };
+        \\};
+        \\export fn start() u8 {
+        \\    const x = U{ .data = 38 };
+        \\    return @intCast(x.data + @sizeOf(U));
+        \\}
+    ;
+    inline for (.{ "unsafe", "ideal", "unsafe" }, .{ 42, 40, 42 }) |tag, expected| {
+        const source = head ++ tag ++ tail;
+        const image = try session.compile(source, "start");
+        defer gpa.free(image);
+        var clean = Session.init(gpa);
+        defer clean.deinit();
+        const fresh = try clean.compile(source, "start");
+        defer gpa.free(fresh);
+        try testing.expectEqualSlices(u8, fresh, image);
+        if (tests.native) try tests.execute(image, .{ .exited = expected });
+    }
+    try testing.expectError(error.MissingMember, session.compile(head ++ "missing" ++ tail, "start"));
+}
+
+test "a typed union initializer call copies the declared result before mutation" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head =
+        \\const Other = union(enum) { data: u8, other: u16 };
+        \\const U = union(enum) {
+        \\    data: if (enabled) u8 else u16,
+        \\    other: u16,
+        \\    const enabled = true;
+        \\    inline fn init(n: u8)
+    ;
+    const tail =
+        \\ { return .{ .data = n }; }
+        \\};
+        \\export fn start() u8 {
+        \\    var x: U = .init(38);
+        \\    const copy = x;
+        \\    x.data += 2;
+        \\    return x.data + (x.data - copy.data);
+        \\}
+    ;
+    const image = try session.compile(head ++ " U" ++ tail, "start");
+    defer gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+    try testing.expectError(error.TypeMismatch, session.compile(head ++ " Other" ++ tail, "start"));
+}
+
+test "a returned union reserves storage for the selected pointer alias" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head =
+        \\const C = struct { const Native = u8; };
+        \\const Ptr = if (C.Native == noreturn) *const C.Missing else *const C.
+    ;
+    const tail =
+        \\;
+        \\const U = union(enum) {
+        \\    data: if (enabled) u8 else u16,
+        \\    other: Ptr,
+        \\    const enabled = true;
+        \\    inline fn init(n: u8) U { return .{ .data = n }; }
+        \\};
+        \\export fn start() u8 {
+        \\    var x: U = .init(38);
+        \\    x.data += 4;
+        \\    return x.data + @sizeOf(U);
+        \\}
+    ;
+    try tests.checkSource(&session, head ++ "Native" ++ tail, "start", 58);
+    try testing.expectError(error.MissingMember, session.compile(head ++ "Missing" ++ tail, "start"));
+    try tests.checkSource(&session, head ++ "Native" ++ tail, "start", 58);
+}
+
 test "bare tags initialize single-valued union payloads" {
     var session = Session.init(gpa);
     defer session.deinit();
