@@ -39511,6 +39511,10 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             const b = if (right == .reflected_type) right.reflected_type else &right;
             return .{ .known = try FunctionType.sameSlot(s, cmp, a, b) == (op == .eq) };
         }
+        if (left == .record_array_type or right == .record_array_type) {
+            const equal = if (left == .record_array_type) try left.record_array_type.same(right) else try right.record_array_type.same(left);
+            return .{ .known = equal == (op == .eq) };
+        }
         if (left == .function_pointer_type or right == .function_pointer_type) {
             const equal = left == .function_pointer_type and right == .function_pointer_type and try left.function_pointer_type.same(right.function_pointer_type, s, cmp);
             return .{ .known = equal == (op == .eq) };
@@ -40469,6 +40473,17 @@ const RecordArrayType = struct {
         if (!value.arrayValue() or value.sequence.elem != .record or
             !ty.elem.sameType(value.sequence.elem.record) or try value.sequence.fixedLen(s) != ty.len)
             return error.TypeMismatch;
+    }
+
+    fn same(ty: RecordArrayType, other: Local) !bool {
+        if (other == .record_array_type) return ty.len == other.record_array_type.len and ty.elem.sameType(other.record_array_type.elem);
+        if (other != .type_value or other.type_value != .record_array) {
+            _ = try typeId(other);
+            return false;
+        }
+        const a = other.type_value.record_array;
+        if (ty.elem.factory != null or ty.elem.reified != null) return error.UnsupportedSignature;
+        return ty.len == a.len and ty.elem.inst == a.inst and std.mem.eql(u8, ty.elem.file, a.file);
     }
 };
 

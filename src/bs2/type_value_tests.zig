@@ -1180,6 +1180,20 @@ test "an anonymous namespace in a local method names its own type" {
     , "start", 0);
 }
 
+test "tuple concatenation with a record array preserves its element identity" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const R = struct { n: f32 = 42 };
+        \\    const Other = struct { n: f32 = 42 };
+        \\    const a = .{R{ .n = 7 }} ++ @as([2]R, @splat(.{}));
+        \\    if (@TypeOf(a) != [3]R or @TypeOf(a) == [2]R or @TypeOf(a) == [3]Other) return 1;
+        \\    return if (a[0].n == 7 and a[2].n == 42) 0 else 2;
+        \\}
+    , "start", 0);
+}
+
 test "record reflection reads typed defaults in field order across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
