@@ -1592,12 +1592,15 @@ test "typed error union locals keep the full payload and switch by error name" {
         \\    if (first != n) return 3;
         \\    x = error.Z;
         \\    const second: u64 = if (x) |*v| v.* else |e| switch (e) {
-        \\        error.A => 4, error.M, error.Z => |err| @intFromError(err),
+        \\        error.A => 4, error.M, error.Z => |err| @intFromError(@as(error{Z,M}, err)),
         \\    };
         \\    if (second != @intFromError(error.Z) or second == @intFromError(error.A)) return 5;
         \\    x = error.M;
-        \\    const third: u64 = x catch |e| switch (e) { error.A => 6, error.Z => 7, error.M => 42 };
-        \\    return @intCast(third);
+        \\    const third: u64 = x catch |e| switch (e) {
+        \\        error.A => 6, else => |err| @intFromError(@as(error{M,Z}, err)),
+        \\    };
+        \\    if (third != @intFromError(error.M)) return 7;
+        \\    return 42;
         \\}
         \\export fn start() u8 {
         \\    if (check(0xfedcba9876543210) != 42) return 8;
