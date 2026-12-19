@@ -619,6 +619,23 @@ pub const ByteVector = struct {
 
 pub const AtomicRmw = enum { Xchg, Add, Sub, And, Nand, Or, Xor, Min, Max, FAdd, FSub, FMin, FMax };
 
+pub const PackedFloat = enum {
+    add,
+    sub,
+    mul,
+    abs,
+    negate,
+
+    pub fn unary(op: PackedFloat) bool {
+        return op == .abs or op == .negate;
+    }
+
+    pub fn lanes(width: Width) usize {
+        // Half values occupy the low word of each dword, like scalar homes.
+        return if (width == .qword) 2 else 4;
+    }
+};
+
 pub const VectorCast = enum {
     widen,
     narrow,
@@ -737,7 +754,9 @@ pub const Value = struct {
         binary_dwords: struct { start: Ref, dst: Ref, op: Op },
         /// First result of one zero-padded chunk. Remaining lanes immediately follow.
         cast_vector: struct { start: Ref, op: VectorCast },
-        cast_lane: u8,
+        /// One packed input for sign changes, two for arithmetic, in source order.
+        float_chunk: struct { start: Ref, op: PackedFloat },
+        packed_lane: u8,
         /// Bit i records equality at lane i at this point, independent of later writes.
         eq_bytes: struct { lhs: ByteVector, rhs: ByteVector },
         reduce_mask: struct { mask: Ref, op: Reduce },
@@ -1138,20 +1157,30 @@ pub const Function = struct {
                     try f.vectorAddress(chain, index, i, r.ptr, .word);
                     if (f.values[r.ptr].kind != .alloc) return error.InvalidRef;
                 },
-                .cast_vector => |r| {
-                    if (v.width != r.op.output()) return error.WidthMismatch;
-                    const count = r.op.lanes();
-                    if (r.start > f.arguments.len or f.arguments.len - r.start < count or f.blocks[index].end - i < count) return error.InvalidRef;
-                    for (f.arguments[r.start..][0..count]) |ref| if (try f.widthOf(chain, index, i, ref) != r.op.input()) return error.WidthMismatch;
+                inline .cast_vector, .float_chunk => |r, tag| {
+                    const cast = tag == .cast_vector;
+                    if (cast) {
+                        if (v.width != r.op.output()) return error.WidthMismatch;
+                    } else if (v.width == .byte or (v.width == .word and !r.op.unary())) return error.WidthMismatch;
+                    const count = if (cast) r.op.lanes() else PackedFloat.lanes(v.width);
+                    const inputs = if (cast or r.op.unary()) count else 2 * count;
+                    const width = if (cast) r.op.input() else v.width;
+                    if (r.start > f.arguments.len or f.arguments.len - r.start < inputs or f.blocks[index].end - i < count) return error.InvalidRef;
+                    for (f.arguments[r.start..][0..inputs]) |ref| if (try f.widthOf(chain, index, i, ref) != width) return error.WidthMismatch;
                     for (1..count) |j| {
                         const lane = f.values[i + j];
-                        if (lane.kind != .cast_lane or lane.kind.cast_lane != j or lane.width != v.width) return error.InvalidRef;
+                        if (lane.kind != .packed_lane or lane.kind.packed_lane != j or lane.width != v.width) return error.InvalidRef;
                     }
                 },
-                .cast_lane => |j| {
+                .packed_lane => |j| {
                     if (j == 0 or j > i - f.start(index)) return error.InvalidRef;
                     const head = f.values[i - j].kind;
-                    if (head != .cast_vector or j >= head.cast_vector.op.lanes()) return error.InvalidRef;
+                    const count = switch (head) {
+                        .cast_vector => |r| r.op.lanes(),
+                        .float_chunk => PackedFloat.lanes(v.width),
+                        else => return error.InvalidRef,
+                    };
+                    if (j >= count) return error.InvalidRef;
                 },
                 .binary_dwords => |r| {
                     if (v.width != .qword) return error.WidthMismatch;
@@ -1549,7 +1578,21 @@ pub const Function = struct {
                         }
                         break :blk scratch[i];
                     },
-                    .cast_lane => scratch[i],
+                    .float_chunk => |r| blk: {
+                        const count = PackedFloat.lanes(v.width);
+                        const args = f.arguments[r.start..];
+                        const sign = (v.width.mask() >> 1) + 1;
+                        for (args[0..count], 0..) |ref, j| {
+                            const x = scratch[ref];
+                            scratch[i + j] = switch (r.op) {
+                                .abs => x & (sign - 1),
+                                .negate => x ^ sign,
+                                inline .add, .sub, .mul => |op| evalFloat(v.width, @field(FloatOp, @tagName(op)), x, scratch[args[count + j]], folded),
+                            };
+                        }
+                        break :blk scratch[i];
+                    },
+                    .packed_lane => scratch[i],
                     .binary_dwords => |r| blk: {
                         frame.overflow_site = 0;
                         const ptr = scratch[r.dst];

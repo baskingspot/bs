@@ -1613,6 +1613,56 @@ test "vector constants check array elements before widening and every lane befor
     try tests.checkSource(&s, prefix ++ "43" ++ suffix ++ "+% b; return v[1]; }", "main", 42);
 }
 
+test "packed float operators preserve operand order, signs and partial chunks" {
+    inline for (.{ f16, f32, f64 }) |T| {
+        const U = @Int(.unsigned, @bitSizeOf(T));
+        const source = std.fmt.comptimePrint(
+            \\export fn probe(bits: {0s}, i: u8) {0s} {{
+            \\    const a: @Vector(5, {1s}) = .{{ -3, 4, -5, 6, @bitCast(bits) }};
+            \\    const b: @Vector(5, {1s}) = .{{ 2, -1, 3, -2, 4 }};
+            \\    const r = (a - b) * b + a;
+            \\    if (i == 0) return @bitCast(r[0]);
+            \\    if (i == 1) return @bitCast(r[1]);
+            \\    if (i == 2) return @bitCast(r[2]);
+            \\    if (i == 3) return @bitCast(r[3]);
+            \\    if (i == 4) return @bitCast(r[4]);
+            \\    if (i == 5) return @bitCast(@abs(a)[4]);
+            \\    if (i == 6) return @bitCast((-a)[4]);
+            \\    return @bitCast((b - a)[4]);
+            \\}}
+        , .{ @typeName(U), @typeName(T) });
+        var s = Session.init(testing.allocator);
+        defer s.deinit();
+        _ = try s.request("root.zig", null);
+        try testing.expectEqual(null, try s.supply(source));
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const job = (try s.next(arena.allocator())).?;
+        const page = try mapLeaf(job);
+        defer std.posix.munmap(page);
+        const prefix = if (T == f64) "\x66\x0f" else "\x0f";
+        inline for (.{ "\x58", "\x5c", "\x59" }) |op| try testing.expect(std.mem.find(u8, page, prefix ++ op ++ "\xc1") != null);
+        const run: *const fn (U, u8) callconv(.c) U = @ptrCast(page.ptr);
+        const replay = try job.input.prepareReplay();
+        const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+        for ([_]T{ -13, -1, -29, -10, 24 }, 0..) |expected, i| {
+            const x: U = @bitCast(@as(T, 8));
+            try testing.expectEqual(@as(U, @bitCast(expected)), run(x, @intCast(i)));
+            try testing.expectEqual(@as(U, @bitCast(expected)), try replay.execute(&.{ x, i }, &.{}, scratch, 32));
+        }
+        const sign = @as(U, 1) << (@bitSizeOf(T) - 1);
+        for ([_]U{ 0, sign, sign | 1, @bitCast(std.math.snan(T)), @bitCast(-std.math.inf(T)) }) |bits| {
+            try testing.expectEqual(bits & ~sign, run(bits, 5));
+            try testing.expectEqual(bits ^ sign, run(bits, 6));
+        }
+        if (T == f16) {
+            // Zig's vector subtraction quiets the right NaN without flipping its sign.
+            try testing.expectEqual(0x7f23, run(0x7d23, 7));
+            try testing.expectEqual(0x7f23, try replay.execute(&.{ 0x7d23, 7 }, &.{}, scratch, 32));
+        }
+    }
+}
+
 test "packed unsigned conversions round once and preserve upper-half lanes" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

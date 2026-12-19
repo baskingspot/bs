@@ -16554,6 +16554,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
             }
             if (value == .float_vector) {
                 const refs = try s.arena.alloc(ir.Ref, value.float_vector.len);
+                if (try s.packedFloat(if (tag == .abs) .abs else .negate, value.float_vector, &.{}, refs)) return .{ .float_vector = refs };
                 for (value.float_vector, refs) |lane, *r| r.* = try s.floatSign(lane, tag == .abs);
                 return .{ .float_vector = refs };
             }
@@ -17968,6 +17969,10 @@ fn binaryValue(s: *Sema, i: Inst.Index, tag: Inst.Tag, lhs: Local, rhs: Local) a
     if (lhs == .float_vector and rhs == .float_vector) {
         if (lhs.float_vector.len != rhs.float_vector.len) return error.TypeMismatch;
         const refs = try s.arena.alloc(ir.Ref, lhs.float_vector.len);
+        switch (float_op) {
+            inline .add, .sub, .mul => |op| if (try s.packedFloat(@field(ir.PackedFloat, @tagName(op)), lhs.float_vector, rhs.float_vector, refs)) return .{ .float_vector = refs },
+            else => {},
+        }
         for (lhs.float_vector, rhs.float_vector, refs) |a, b, *lane| {
             const width = widerFloat(s.values.items[a].width, s.values.items[b].width);
             lane.* = try s.floatBinary(float_op, width, .{ .float = a }, .{ .float = b });
@@ -18035,6 +18040,46 @@ fn vectorInteger(v: Program.Vector) !Int {
     return if (lane == .integer) lane.integer else error.UnsupportedVectorValue;
 }
 
+fn packedFloat(s: *Sema, op: ir.PackedFloat, lhs: []const ir.Ref, rhs: []const ir.Ref, refs: []ir.Ref) !bool {
+    if (s.evaluation.depth != 0 or lhs.len == 0) return false;
+    for (lhs, 0..) |ref, i| {
+        if (s.values.items[ref].kind != .constant or (!op.unary() and s.values.items[rhs[i]].kind != .constant)) break;
+    } else return false;
+
+    const left = s.values.items[lhs[0]].width;
+    const target = if (op.unary()) left else widerFloat(left, s.values.items[rhs[0]].width);
+    // SSE has no half arithmetic. Widen exactly, then round the result once.
+    const width = if (target == .word and !op.unary()) ir.Width.dword else target;
+    const n = ir.PackedFloat.lanes(width);
+    var first: usize = 0;
+    while (first < refs.len) : (first += n) {
+        const count = @min(n, refs.len - first);
+        const start = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
+        for ([_][]const ir.Ref{ lhs, rhs }) |input| {
+            if (input.len == 0) continue;
+            for (input[first..][0..count]) |ref| try s.arguments.append(s.arena, try s.coerceFloat(.{ .float = ref }, width));
+            if (count < n) {
+                const zero = try s.add(.{ .width = width, .kind = .{ .constant = 0 } });
+                try s.arguments.appendNTimes(s.arena, zero, n - count);
+            }
+        }
+        const chunk = refs[first..][0..count];
+        chunk[0] = try s.add(.{ .width = width, .kind = .{ .float_chunk = .{ .start = start, .op = op } } });
+        try s.packedLanes(width, n, chunk);
+        if (target != width) for (chunk) |*ref| {
+            ref.* = try s.castFloat(.{ .float = ref.* }, target, true);
+        };
+    }
+    return true;
+}
+
+fn packedLanes(s: *Sema, width: ir.Width, count: usize, refs: []ir.Ref) !void {
+    for (1..count) |j| {
+        const ref = try s.add(.{ .width = width, .kind = .{ .packed_lane = @intCast(j) } });
+        if (j < refs.len) refs[j] = ref;
+    }
+}
+
 fn packedCast(s: *Sema, value: Local, to: Program.Scalar, refs: []ir.Ref) !?Local {
     if (s.evaluation.depth != 0) return null;
     const lanes = switch (value) {
@@ -18065,10 +18110,7 @@ fn packedCast(s: *Sema, value: Local, to: Program.Scalar, refs: []ir.Ref) !?Loca
             try s.arguments.appendNTimes(s.arena, zero, op.lanes() - count);
         }
         refs[first] = try s.add(.{ .width = op.output(), .kind = .{ .cast_vector = .{ .start = start, .op = op } } });
-        for (1..op.lanes()) |j| {
-            const ref = try s.add(.{ .width = op.output(), .kind = .{ .cast_lane = @intCast(j) } });
-            if (j < count) refs[first + j] = ref;
-        }
+        try s.packedLanes(op.output(), op.lanes(), refs[first..][0..count]);
     }
     return Local.lanes(to, refs);
 }

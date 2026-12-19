@@ -136,7 +136,7 @@ const Frame = struct {
                         // A later call in the loop precedes even the guard on re-entry.
                         if (i == start and f.args_intact) for (f.values[i..input.blocks[loop.back].end]) |body| {
                             if (body.kind == .call or body.kind == .divmod or body.kind == .extended_binary or body.kind == .extended_unary or body.kind == .extended_mul_add or body.kind == .extended_widen or body.kind == .extended_narrow or body.kind == .word_math or body.kind == .mul_add or body.kind == .syscall or body.kind == .poison or body.kind == .copy_bytes or body.kind == .binary_dwords or
-                                body.kind == .cast_vector or
+                                body.kind == .cast_vector or body.kind == .float_chunk or
                                 (body.kind == .float_unary and body.kind.float_unary.op.libcall(body.width) != null) or
                                 (body.kind == .float_binary and body.kind.float_binary.op.libcall(body.width) != null))
                             {
@@ -173,22 +173,24 @@ const Frame = struct {
                     },
                     .comptime_branch, .comptime_quota, .comptime_move, .comptime_snapshot => return error.UnsupportedExecution,
                     .abs_vector => |r| try f.use(r.ptr, false),
-                    inline .binary_dwords, .cast_vector => |r, tag| {
+                    inline .binary_dwords, .cast_vector, .float_chunk => |r, tag| {
                         // XMM2 through XMM4 can hold incoming arguments.
                         if (floats_in.args.count() > 2) f.args_intact = false;
                         f.rax = null;
-                        const count = if (tag == .cast_vector) r.op.lanes() else 8;
-                        for (input.arguments[r.start..][0..count]) |ref| try f.use(ref, false);
+                        const count = if (tag == .cast_vector) r.op.lanes() else if (tag == .float_chunk) ir.PackedFloat.lanes(v.width) else 8;
+                        const inputs = if (tag == .float_chunk and !r.op.unary()) count * 2 else count;
+                        for (input.arguments[r.start..][0..inputs]) |ref| try f.use(ref, false);
                         if (tag == .binary_dwords) {
                             try f.reserve(r.dst);
                         } else {
                             // A single XMM store defines every lane's scalar home.
                             f.size += 16;
                             if (f.size > 0x7fff_fff0) return error.FrameTooLarge;
-                            for (0..count) |j| f.slots[i + j] = -@as(i32, @intCast(f.size - j * (@backingInt(v.width) / 8)));
+                            const stride: usize = if (v.width == .qword) 8 else 4;
+                            for (0..count) |j| f.slots[i + j] = -@as(i32, @intCast(f.size - j * stride));
                         }
                     },
-                    .cast_lane => continue,
+                    .packed_lane => continue,
                     inline .snapshot_bytes, .store_widened_bytes => |r| {
                         try f.use(r.src, false);
                         try f.reserve(r.dst);
@@ -500,6 +502,60 @@ const Emitter = struct {
         try e.packedOp(.punpcklqdq, dst, .xmm2);
     }
 
+    fn packFloats(e: *Emitter, width: ir.Width, dst: x86.Xmm, lanes: []const ir.Ref, live: ?usize) !void {
+        if (e.frame.values[lanes[0]].kind == .float_chunk) {
+            for (lanes[0..ir.PackedFloat.lanes(width)], 0..) |lane, j| {
+                if (lane != lanes[0] + j) break;
+            } else {
+                if (live == lanes[0]) return;
+                try e.memory(.{ .lea_rax_rbp = e.frame.slots[lanes[0]] });
+                return e.loadVector(.word, dst);
+            }
+        }
+        if (width != .qword) {
+            var bits: [4]u64 = undefined;
+            for (lanes[0..4], &bits) |lane, *word| {
+                const k = e.frame.values[lane].kind;
+                if (k != .constant) return e.packDwords(dst, lanes[0..4]);
+                word.* = k.constant;
+            }
+            try e.put(.{ .mov_rax = bits[0] | bits[1] << 32 });
+            try e.toXmm(.qword, dst);
+            if (bits[0] == bits[2] and bits[1] == bits[3]) return e.packedOp(.punpcklqdq, dst, dst);
+            try e.put(.{ .mov_rax = bits[2] | bits[3] << 32 });
+            try e.toXmm(.qword, .xmm2);
+            return e.packedOp(.punpcklqdq, dst, .xmm2);
+        }
+        try e.load(lanes[0]);
+        try e.toXmm(.qword, dst);
+        try e.load(lanes[1]);
+        try e.toXmm(.qword, .xmm2);
+        try e.packedOp(.punpcklqdq, dst, .xmm2);
+    }
+
+    fn floatChunk(e: *Emitter, width: ir.Width, op: ir.PackedFloat, lanes: []const ir.Ref, live: ?usize) !void {
+        try e.packFloats(width, .xmm0, lanes, live);
+        if (op.unary()) {
+            const signs: u64 = switch (width) {
+                .word => 0x0000800000008000,
+                .dword => 0x8000000080000000,
+                .qword => 0x8000000000000000,
+                .byte => unreachable,
+            };
+            try e.put(.{ .mov_rax = if (op == .abs) ~signs else signs });
+            try e.toXmm(.qword, .xmm1);
+            try e.packedOp(.punpcklqdq, .xmm1, .xmm1);
+            return e.packedOp(if (op == .abs) .pand else .pxor, .xmm0, .xmm1);
+        }
+        try e.packFloats(width, .xmm1, lanes[ir.PackedFloat.lanes(width)..], null);
+        try e.put(.{ .packed_float_xmm0_xmm1 = .{ .double = width == .qword, .op = switch (op) {
+            .add => .add,
+            .sub => .sub,
+            .mul => .mul,
+            else => unreachable,
+        } } });
+    }
+
     fn splatSingle(e: *Emitter, dst: x86.Xmm, x: f32) !void {
         try e.put(.{ .mov_eax = @bitCast(x) });
         try e.toXmm(.dword, dst);
@@ -534,7 +590,7 @@ const Emitter = struct {
             try e.put(.{ .cvtdq2ps = .xmm1 });
             try e.splatSingle(.xmm2, 0x1p16);
             try e.put(.mulps_xmm1_xmm2);
-            return e.put(.addps_xmm0_xmm1);
+            return e.put(.{ .packed_float_xmm0_xmm1 = .{ .double = false, .op = .add } });
         }
 
         // Test all lanes before truncating. The next f32 below -2^31 is
@@ -1514,14 +1570,20 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                     try e.load(r.dst);
                     try e.put(.{ .movdqu_m128_rax_xmm = .xmm0 });
                 },
-                .cast_vector => |r| {
-                    try e.castVector(r.op, input.arguments[r.start..][0..r.op.lanes()]);
+                inline .cast_vector, .float_chunk => |r, tag| {
+                    if (tag == .cast_vector) {
+                        try e.castVector(r.op, input.arguments[r.start..][0..r.op.lanes()]);
+                    } else {
+                        // The preceding chunk in this block still occupies XMM0.
+                        const n = ir.PackedFloat.lanes(v.width);
+                        try e.floatChunk(v.width, r.op, input.arguments[r.start..], if (i - start >= n) i - n else null);
+                    }
                     try e.memory(.{ .lea_rax_rbp = slot });
                     try e.put(.{ .movdqu_m128_rax_xmm = .xmm0 });
                     if (v.line) |line| try e.record(offset_before, line);
                     continue;
                 },
-                .cast_lane => continue,
+                .packed_lane => continue,
                 .binary_dwords => |r| {
                     const lanes = input.arguments[r.start..][0..8];
                     try e.packDwords(.xmm0, lanes[0..4]);
