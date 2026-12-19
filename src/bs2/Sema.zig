@@ -2920,6 +2920,10 @@ fn capturedScalar(s: *Sema, owner: Inst.Index, slot: u16) !Local {
         return switch (binding.arg) {
             .source_location => |loc| .{ .source_location = loc },
             .type_arg => |ty| .{ .type_value = ty },
+            .string => |str| if (p.tag(binding.param) == .param_comptime)
+                try s.comptimeBytes(str.view())
+            else
+                try s.inlineString(.{ .literal = str.view() }),
             .vector_array_arg => |a| blk: {
                 const elem = a.ty.element();
                 const ptr = try s.dataAddress(s.inlineData(.{ .literal_aggregate = .{ .bytes = a.bytes, .alignment = elem.layout().alignment, .slots = &.{} } }));
@@ -14252,6 +14256,27 @@ fn probeErrorSet(s: *Sema, path: names.Path) !?error_flow.Set {
 }
 
 fn errorField(s: *Sema, target: Inst.Ref, name: []const u8, depth: u32) !?Local {
+    const set = try s.errorFieldSet(target, depth) orelse return null;
+    return .{ .error_literal = try .field(set, name) };
+}
+
+fn namedErrorField(s: *Sema, target: Inst.Ref, name: Inst.Index, depth: u32) !?Local {
+    const set = try s.errorFieldSet(target, depth) orelse return null;
+    var bytes = try s.stringArgument(name.toRef(), depth + 1);
+    // The syntax scan cannot see computed names. Keep the new spelling
+    // for this revision and re-evaluate its producer if the mapping changes.
+    if (set.members == null and s.file.program.tag(name) != .str) {
+        bytes = (try s.errorCodes()).names.getKey(bytes) orelse blk: {
+            const arena = s.evaluation.symbols;
+            const owned = try arena.dupe(u8, bytes);
+            try s.files.codes.add(arena, owned);
+            break :blk owned;
+        };
+    }
+    return .{ .error_literal = try .field(set, bytes) };
+}
+
+fn errorFieldSet(s: *Sema, target: Inst.Ref, depth: u32) !?error_flow.Set {
     const p = &s.file.program;
     const i = target.toIndex() orelse return null;
     const ref = if (p.tag(i) == .ref) p.data(i).un_tok.operand else target;
@@ -14266,7 +14291,7 @@ fn errorField(s: *Sema, target: Inst.Ref, name: []const u8, depth: u32) !?Local 
         },
         else => return null,
     };
-    return .{ .error_literal = try .field(set, name) };
+    return set;
 }
 
 fn localReifiedEnum(s: *Sema, owner: Inst.Index, name: []const u8) !?*const Enum {
@@ -27519,7 +27544,7 @@ fn indexedField(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (depth >= 64) return error.ExpressionTooDeep;
     const p = &s.file.program;
     const field = try p.namedField(i);
-    if (p.tag(field.name) == .str) if (try s.errorField(field.object, p.data(field.name).str.get(p.zir), depth)) |value| return value;
+    if (try s.namedErrorField(field.object, field.name, depth)) |value| return value;
     const obj = if (s.variables.contains(field.object)) try s.loadVariable(field.object) else try s.localAt(field.object, depth + 1) orelse return error.UnsupportedExpression;
     const name = if (s.locals.get(field.name.toRef())) |capture| blk: {
         if (capture != .sequence) return error.TypeMismatch;
@@ -36189,8 +36214,7 @@ fn returnErrorValue(s: *Sema, i: Inst.Index, result: Program.Result, node: Ast.N
         },
         .field_ptr_named_load => blk: {
             const field = try p.namedField(i);
-            if (p.tag(field.name) != .str) return false;
-            break :blk try s.errorField(field.object, p.data(field.name).str.get(p.zir), depth) orelse return false;
+            break :blk try s.namedErrorField(field.object, field.name, depth) orelse return false;
         },
         else => return false,
     };
@@ -44808,6 +44832,8 @@ fn vectorArrayCapture(s: *Sema, i: Inst.Index) ?*Sema {
 
 // Keep runtime slots opaque until demanded, just like runtime parameters.
 fn frozenCapture(s: *Sema, i: Inst.Index) Program.Argument {
+    const p = &s.file.program;
+    if (p.tag(i) == .str) return .{ .string = .whole(p.data(i).str.get(p.zir)) };
     const value = s.locals.get(i.toRef()) orelse return .fixed;
     if (value == .source_location) return .{ .source_location = value.source_location };
     if (value == .integer and value.integer == .literal) return .{ .literal = value.integer.literal };

@@ -1299,6 +1299,25 @@ test "returning a stored error union copies an indirect enum only on success" {
     try tests.checkSource(&s, source, "start", 42);
 }
 
+test "computed error identities follow captured string edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\    const S = struct {
+        \\        fn read(fail: bool) !u8 {
+        \\            if (fail) return @field(anyerror, name);
+        \\            return 9;
+        \\        }
+        \\    };
+        \\    return S.read(b) catch |err| return @errorName(err)[8];
+        \\}
+        \\export fn start() u8 { return probe(true) + probe(false); }
+    ;
+    inline for (.{ "New name!", "New name!", "New name?" }) |name| {
+        try tests.checkSource(&s, "fn probe(b: bool) u8 { const name = \"" ++ name ++ "\";" ++ body, "start", name[8] + 9);
+    }
+}
+
 test "error name views follow relocated identities and keep the terminator outside the length" {
     var s = Session.init(gpa);
     defer s.deinit();
