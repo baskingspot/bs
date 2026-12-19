@@ -1507,6 +1507,7 @@ inline_transfer: ?InlineLoop.Transfer = null,
 return_ptr: ?ir.Ref,
 record_result: ?ir.Width,
 return_enum: ?*const Enum = null,
+return_union: ?*const UnionType = null,
 return_packed: ?*const PackedParam = null,
 contextual_enum: ?struct { target: Inst.Ref, ty: *const Enum },
 extended_argument: ?struct { call: Inst.Ref, ty: Inst.Ref } = null,
@@ -4547,6 +4548,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
     var discarded: usize = 0;
     var store: ?Inst.Bin = null;
     var components: aggregate.Stores = .empty;
+    const aggregate_return = s.return_union != null or result.recordPayload() != null or result == .error_tagged or result.arrayPayload() != null;
     var index: usize = 0;
     while (index < body.len) : (index += 1) {
         const inst = body[index];
@@ -4816,7 +4818,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     const node = p.data(inst).pl_node.src_node.toAbsolute(s.baseline);
                     if (p.tree.fullFor(node) != null) continue;
                 }
-                if ((result.recordPayload() != null or result == .error_tagged or result.arrayPayload() != null) and count == statements.len and store == null and p.tag(body[body.len - 1]) == .ret_load) {
+                if (aggregate_return and count == statements.len and store == null and p.tag(body[body.len - 1]) == .ret_load) {
                     if (p.tag(inst) == .store_to_inferred_ptr) return unsupported;
                     if (!try components.collect(s.arena, &p.zir, inst)) store = p.storeOperands(inst);
                     continue;
@@ -4843,7 +4845,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 continue;
             },
             .ret_load => {
-                if ((result.recordPayload() == null and result != .error_tagged and result.arrayPayload() == null) or count != statements.len or inst != body[body.len - 1]) return unsupported;
+                if (!aggregate_return or count != statements.len or inst != body[body.len - 1]) return unsupported;
                 // Contextual literals initialize ret_ptr just like a typed local.
                 const ret = p.data(inst).un_node;
                 s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(ret.src_node.toAbsolute(s.baseline)))).?;
@@ -4851,6 +4853,16 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     if (bin.lhs != ret.operand or p.tag(bin.rhs.toIndex() orelse return unsupported) != .struct_init_empty_result) return unsupported;
                     break :blk null;
                 } else (try components.take(ret.operand)).toIndex() orelse return unsupported;
+                if (s.return_union) |ty| {
+                    const v = validation orelse return error.TypeMismatch;
+                    if (p.tag(v) != .validate_ptr_struct_init) return unsupported;
+                    var fields: [1]aggregate.InitField = undefined;
+                    const value = try s.unionInit(ty, try components.record(&p.zir, v, &fields), &components, depth);
+                    if (components.values.count() != 0) return unsupported;
+                    try s.bindConst(inst.toRef(), value);
+                    s.folded_return.?.* = inst.toRef();
+                    return true;
+                }
                 if (result.arrayPayload()) |array| {
                     if (validation) |v| if (p.tag(v) != .validate_ptr_array_init) return error.TypeMismatch;
                     const ptrs = if (validation) |v| aggregate.Stores.components(&p.zir, v) else &.{};
@@ -11435,6 +11447,10 @@ fn reifyUnion(s: *Sema, i: Inst.Index) !Local {
 fn localUnion(s: *Sema, ty: Inst.Ref) !?*const UnionType {
     const p = &s.file.program;
     const ref = Program.generic.castTarget(p.zir, ty) catch return null;
+    if (ref.toIndex()) |i| if (p.tag(i) == .ret_type) return s.return_union;
+    if (names.isThis(&p.zir, ref)) if (s.localOwner()) |owner| {
+        if (p.tag(owner) == .extended and p.data(owner).extended.opcode == .union_decl and !isPacked(p, owner.toRef())) return try s.localUnionDecl(owner);
+    };
     if (ref.toIndex()) |i| if (p.tag(i) == .extended and p.data(i).extended.opcode == .union_decl) {
         if (isPacked(p, ref)) return null;
         if (try s.findLocal(ref)) |local| return if (local == .union_type) local.union_type else null;
@@ -20176,7 +20192,9 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
             return v;
         }
         if (v == .union_slot) {
-            if (try s.localUnion(ty) != v.union_slot.ty) return error.TypeMismatch;
+            // Only a union destination needs a copy. Its enum takes the tag.
+            const dest = try s.localUnion(ty) orelse return null;
+            if (dest != v.union_slot.ty) return error.TypeMismatch;
             const copy = try s.unionCopy(v.union_slot);
             return copy;
         }
@@ -20928,8 +20946,8 @@ fn enumFieldValue(s: *Sema, ty: *const Enum, ref: Inst.Ref, depth: u32) !ir.Ref 
             s.contextual_enum = .{ .target = target, .ty = ty };
         };
     }
-    const local = try s.infer(ref, depth + 1, null);
-    if (local != .enum_value or local.enum_value.ty != ty) return error.TypeMismatch;
+    const local = try s.enumValue(i, ty, try s.infer(ref, depth + 1, null));
+    if (local != .enum_value) return error.TypeMismatch;
     return local.enum_value.ref;
 }
 
@@ -33316,6 +33334,21 @@ fn optionalScalarType(ty: Program.TypeValue) !?Program.TypeValue {
 fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
     const p = &s.file.program;
     const ref = try Program.generic.castTarget(p.zir, target);
+    // Evaluate a sibling type alias such as Tag(U) in this scope so the
+    // result shares U's nominal tag with calls returning that union.
+    if (s.localOwner()) |owner| if (p.declName(ref) catch null) |name| {
+        if (try names.findMember(&p.zir, .checked, p.zir.typeDecls(owner), name)) |member| {
+            const decl = p.zir.getDeclaration(member);
+            if (decl.kind == .@"const" and decl.type_body == null) if (decl.value_body) |body| {
+                const root = try p.result(body);
+                if (Program.generic.directCall(p.zir, body[0 .. body.len - 1], root, &.{}) catch null) |_| {
+                    try p.checkDecl(decl);
+                    try s.bindLocal(root);
+                    return s.locals.get(root) orelse error.TypeMismatch;
+                }
+            };
+        }
+    };
     if (ref == .anyerror_type) return .{ .error_set = .all };
     if (s.extended_argument) |arg| if (arg.call == ref) return .{ .type_value = .{ .ref = arg.ty } };
     if (s.extended_result) |ty| if (ref.toIndex()) |i| {
@@ -37676,11 +37709,13 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
     const statements = p.tree.blockStatements(&buf, p.tree.nodeData(node).node_and_node[1]) orelse return error.UnsupportedBody;
     if (named.union_result) |ref| {
         const ty = try child.localUnion(ref) orelse return error.TypeMismatch;
+        child.return_union = ty;
         var returned: ?Inst.Ref = null;
         child.folded_return = &returned;
         if (!try child.lowerStatements(statements, info.body, .plain_void, 0)) return error.UnsupportedBody;
         const last = (returned orelse return error.UnsupportedBody).toIndex().?;
-        const value = try child.infer(p.data(last).un_node.operand, 0, null);
+        const operand = if (p.tag(last) == .ret_load) last.toRef() else p.data(last).un_node.operand;
+        const value = try child.infer(operand, 0, null);
         if (value != .union_value or value.union_value.ty != ty) return error.TypeMismatch;
         var leaf = value.union_value.payload;
         while (leaf.* == .union_value) leaf = leaf.union_value.payload;
@@ -43308,25 +43343,35 @@ fn joinValues(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: Inst.Ref, else
     // the defined arm's cast so it still gets the destination width.
     if (s.armOperand(then_ref) == .undef) then_ref = .undef;
     if (s.armOperand(else_ref) == .undef) else_ref = .undef;
-    // Lower the typed peer first so a literal can take its optional type.
-    if (then_ref == .undef or then_ref == .null_value or ((then_ref == .bool_true or then_ref == .bool_false) and else_ref.toIndex() != null) or
+    // Lower the typed peer first so a literal can take its type.
+    const literal = then_ref == .bool_true or then_ref == .bool_false or (if (then_ref.toIndex()) |t| p.tag(t) == .enum_literal else false);
+    if (then_ref == .undef or then_ref == .null_value or (literal and else_ref.toIndex() != null) or
         (s.optionalPeer(else_ref) and !s.optionalPeer(then_ref)))
     {
         s.invertBranch(split);
         std.mem.swap(Inst.Ref, &then_ref, &else_ref);
     }
     var arm_value = try s.conditionalOperand(then_ref, depth + 1, arg_type, slice);
-    if (arm_value == .union_slot) {
-        const slot = arm_value.union_slot;
+    if (arm_value == .union_value or arm_value == .union_slot) {
+        const ty = if (arm_value == .union_value) arm_value.union_value.ty else arm_value.union_slot.ty;
+        if (ty.kind != .tagged) return error.UnsupportedExpression;
+        var slot = try s.unionSlot(ty, null);
+        try s.storeUnion(slot, arm_value);
         const yes = try s.endArm(slot.ptr);
         try s.beginElse(split);
         const other = try s.conditionalOperand(else_ref, depth + 1, null, null);
-        if (other != .tagged_field) return error.TypeMismatch;
-        const field = other.tagged_field;
-        if (!field.ty.declaredBy(slot.ty.file.path, slot.ty.owner)) return error.TypeMismatch;
-        if (field.ty.has_slice or !std.meta.eql(field.ty.layout, slot.storage.layout)) return error.UnsupportedUnionLayout;
-        const no = try s.endArm(try s.fieldPtr(field.ptr, field.offset));
-        return s.snapshotVariant(try s.merge(split, yes, no, .qword), 0, field.ty, false);
+        if (other == .tagged_field) {
+            const field = other.tagged_field;
+            if (!field.ty.declaredBy(ty.file.path, ty.owner)) return error.TypeMismatch;
+            if (field.ty.has_slice or !std.meta.eql(field.ty.layout, slot.storage.layout)) return error.UnsupportedUnionLayout;
+            const no = try s.endArm(try s.fieldPtr(field.ptr, field.offset));
+            return s.snapshotVariant(try s.merge(split, yes, no, .qword), 0, field.ty, false);
+        }
+        const second = try s.unionSlot(ty, null);
+        try s.storeUnion(second, if (other == .enum_literal) try s.unionFromTag(ty, other, depth) else other);
+        const no = try s.endArm(second.ptr);
+        slot.ptr = try s.merge(split, yes, no, .qword);
+        return .{ .union_slot = slot };
     }
     if (arm_value == .void_value) {
         // Keep the control flow for effects, using the branch operand as

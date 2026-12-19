@@ -2732,7 +2732,7 @@ pub const ErrorSet = struct {
             .ret_ptr, .opt_eu_base_ptr_init, .struct_init_field_ptr, .store_node, .validate_ptr_struct_init, .ret_load => {},
             .ref, .field_ptr_load, .elem_ptr_load, .slice_start => {},
             .restore_err_ret_index_fn_entry, .restore_err_ret_index_unconditional => {},
-            .int, .int_type, .as_node, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
+            .int, .int_type, .bool_not, .as_node, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {},
             else => return error.TypeMismatch,
         };
         return null;

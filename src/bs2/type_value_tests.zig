@@ -2611,6 +2611,24 @@ const reflect_tag =
     \\}
 ;
 
+test "union result peers keep the payload and coerce to the declared tag" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const source =
+        \\const E = enum(u8) { off = 9, on = 41 };
+        \\const U = union(E) { off, on: u8 };
+        \\fn read(c: bool) u8 {
+        \\    const x = if (c) .off else U{ .on = 7 };
+        \\    var tag: E = x;
+        \\    _ = &tag;
+        \\    if (tag == .off) return @backingInt(tag);
+        \\    return @backingInt(tag) + x.on;
+        \\}
+        \\export fn start() u8 { return read(true) * 2 + read(false); }
+    ;
+    try tests.checkSource(&session, source, "start", 66);
+}
+
 test "generic tag queries preserve a union argument's identity during expansion" {
     var session = Session.init(gpa);
     defer session.deinit();
