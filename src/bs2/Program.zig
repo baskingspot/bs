@@ -1695,10 +1695,12 @@ pub const Record = struct {
     };
     pub const Field = struct { name: []const u8, ty: FieldType, offset: u32, alignment: ?std.mem.Alignment = null, default_body: ?[]const Inst.Index, fixed: bool };
 
-    pub fn hasBorrow(r: *const Record, access: enum { any, writable, scalar_pointer, record_address, descriptor, slice, context, writable_context, table, writable_table }) bool {
+    pub fn hasBorrow(r: *const Record, access: enum { any, writable, scalar_pointer, record_address, descriptor, address_word, slice, context, writable_context, table, writable_table }) bool {
         for (r.fields) |field| switch (field.ty) {
             .tagged => |t| if ((access == .any or access == .slice) and t.has_slice) return true,
             .record => |child| if (child.hasBorrow(access)) return true,
+            .many => if (access == .descriptor) return true,
+            .scalar => |ty| if (access == .address_word and ty == .integer and ty.integer.bits() >= 64) return true,
             .optional_single => |ptr| if (access == .any or access == .scalar_pointer or (access == .writable and ptr.writable())) return true,
             .record_pointer => |ptr| if ((ptr.array_len != null or (!ptr.optional and (ptr.target == null or ptr.writable))) and
                 (access == .any or access == .record_address or (access == .writable and ptr.writable))) return true,
@@ -1709,14 +1711,14 @@ pub const Record = struct {
             .context, .optional_context => |writable| if (switch (access) {
                 .any, .context => true,
                 .writable, .writable_context => writable,
-                .scalar_pointer, .record_address, .descriptor, .slice, .table, .writable_table => false,
+                .scalar_pointer, .record_address, .descriptor, .address_word, .slice, .table, .writable_table => false,
             }) return true,
             .slice => |slice| if (switch (access) {
                 .any, .slice, .descriptor => true,
                 .writable => slice.writable or (slice.elem == .slice and slice.elem.slice.writable),
                 .table => slice.elem == .slice,
                 .writable_table => slice.writable and slice.elem == .slice,
-                .scalar_pointer, .record_address, .context, .writable_context => false,
+                .scalar_pointer, .record_address, .address_word, .context, .writable_context => false,
             }) return true,
             .slice_string, .sentinel_slice => if (access == .any or access == .slice) return true,
             .record_slice => |slice| if (access == .any or access == .slice or access == .descriptor or (access == .writable and slice.writable)) return true,

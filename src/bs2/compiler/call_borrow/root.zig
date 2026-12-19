@@ -100,8 +100,10 @@ pub fn plan(records: anytype, local: LocalArguments, result: anytype) !Plan {
                 (sources > @intFromBool(arg.local) or !ty.onlyTable())) p.check_table = true;
             // The children may outlive the temporary table. Even a read-only
             // table field can retain the table itself.
+            // A caller-owned integer field can save either address.
             if (arg.writable and ((sources != 0 and ty.hasBorrow(.descriptor)) or
-                (local.table and ty.hasBorrow(.table))))
+                (local.table and ty.hasBorrow(.table)) or
+                (!arg.owned and ty.hasBorrow(.address_word))))
             {
                 p.mark.set(i);
             }
@@ -253,6 +255,7 @@ test "retention follows exactly those paths that reach a descriptor store" {
 
 const Shape = enum {
     scalar,
+    address_word,
     descriptor,
     table,
     table_with_slice,
@@ -265,8 +268,9 @@ const Shape = enum {
         return self == .table;
     }
 
-    pub fn hasBorrow(self: Shape, access: enum { descriptor, slice, context, writable_context, table, writable_table }) bool {
+    pub fn hasBorrow(self: Shape, access: enum { descriptor, address_word, slice, context, writable_context, table, writable_table }) bool {
         return switch (access) {
+            .address_word => self == .address_word,
             .descriptor => self == .descriptor or self == .table or self == .table_with_slice,
             .table, .writable_table => self == .table or self == .table_with_slice,
             .slice => self == .descriptor or self == .table or self == .table_with_slice or self == .tagged_slice or self == .handle_with_slice,
@@ -297,6 +301,7 @@ fn transfer(expected: *Plan, records: []const Argument, source: ?usize, kind: en
         }
         switch (dest.ty.?) {
             .scalar, .const_handle, .tagged_slice => {},
+            .address_word => if (dest.writable and !dest.owned) expected.mark.set(i),
             .handle => if (source != i) return error.UnsupportedBody,
             .handle_with_slice => return error.UnsupportedBody,
             .descriptor, .table, .table_with_slice => {
@@ -330,7 +335,7 @@ fn model(records: []const Argument, sequences: []const Sequence, result: ?Shape)
             .handle, .const_handle, .handle_with_slice => {
                 expected.local = true;
                 if (result == .handle and records.len == 1 and src.owned and src.writable) switch (src.ty.?) {
-                    .scalar, .descriptor, .table, .table_with_slice, .tagged_slice => expected.owns_context = true,
+                    .scalar, .address_word, .descriptor, .table, .table_with_slice, .tagged_slice => expected.owns_context = true,
                     else => {},
                 };
             },
@@ -359,7 +364,7 @@ fn check(records: []const Argument, sequences: []const Sequence, result: ?Shape)
 }
 
 test "call effects match every possible source to destination transfer" {
-    const shapes = [_]?Shape{ null, .scalar, .descriptor, .table, .table_with_slice, .tagged_slice, .const_handle, .handle, .handle_with_slice };
+    const shapes = [_]?Shape{ null, .scalar, .address_word, .descriptor, .table, .table_with_slice, .tagged_slice, .const_handle, .handle, .handle_with_slice };
     const inputs = [_][]const Sequence{
         &.{},
         &.{.external},

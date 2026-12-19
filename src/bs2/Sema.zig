@@ -15026,6 +15026,9 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
         .int_from_ptr => blk: {
             const operand = p.data(i).un_node.operand;
             if (operand.toIndex()) |idx| if (isAddress(p, idx)) break :blk false;
+            // Integer operations lose the borrow's origin. Count exposure here
+            // so a later store through an alias or helper cannot hide it.
+            if (s.query_depth == 0) s.retention.stores_descriptor = true;
             const previous = s.address_bits;
             s.address_bits = operand;
             defer s.address_bits = previous;
@@ -27493,6 +27496,7 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
         const src = try s.infer(store.rhs, 0, null);
         if (src != .record or src.record.borrow != .none or !dest.record.ty.sameType(src.record.ty)) return error.TypeMismatch;
         if (src.record.borrows_local) return error.UnsupportedBody;
+        if (dest.record.ty.hasBorrow(.descriptor)) s.retention.stores_descriptor = true;
         try s.copyRecordFields(dest.record.ptr, src.record);
         return true;
     };
@@ -29409,6 +29413,7 @@ fn assignRecordElement(s: *Sema, inst: Inst.Index, components: *aggregate.Stores
 
 fn initRecordAt(s: *Sema, dest: RecordValue, inst: Inst.Index, components: *aggregate.Stores) !void {
     const fields = try components.record(&s.file.program.zir, inst, try s.arena.alloc(aggregate.InitField, dest.ty.fields.len));
+    if (dest.borrow != .none and dest.ty.hasBorrow(.descriptor)) s.retention.stores_descriptor = true;
     // Zig passes the destination through to each field in source order.
     if (try s.initRecord(dest.ptr, 0, dest.ty, fields, components, 0)) {
         const base = dest.writer orelse return error.UnsupportedBody;
@@ -29668,6 +29673,10 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
             if (local) try owner.borrowLocal(s.in_loop);
             if (owner.borrow != .none) s.retention.stores_descriptor = true;
             return;
+        }
+        if (field.ty == .many) {
+            const root = s.locals.get(field.base).?;
+            if (root != .record or root.record.borrow != .none) s.retention.stores_descriptor = true;
         }
         if (field.ty != .array) return s.storeField(field.ptr, field.offset, field.record, field.ty, store.rhs, 0);
     }
@@ -45629,6 +45638,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
             const operand = d.un_node.operand;
             if (operand.toIndex()) |idx| if (isAddress(p, idx)) {
                 if (s.evaluation.depth != 0) return error.RuntimeArgument;
+                if (s.query_depth == 0) s.retention.stores_descriptor = true;
                 if (try s.functionBinding(operand, null)) |binding| return Operand.typed(usize_type, try s.dataAddress(binding));
                 if (try s.packedTarget(operand, 0)) |ptr| return Operand.typed(usize_type, ptr.ptr);
                 if (s.localProjection(operand)) |projection| if (projection.obj == .union_value or projection.obj == .union_slot or TupleStorage.get(projection.obj) != null) {

@@ -2161,6 +2161,36 @@ test "a handle to one local owner can save a local slice only in that frame" {
     try testing.expectError(error.UnsupportedBody, s.begin(prefix ++ "var h = make(&r); h.ptr = foreign; const copy = h; save(copy, &buf); return foreign.buf;" ++ suffix, "start"));
 }
 
+test "a direct consumer cannot publish borrowed bytes through a caller's record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\export fn start() u8 {
+        \\    var r: R = undefined;
+        \\    r.count = 3;
+        \\    forward(&r);
+        \\    return r.count;
+        \\}
+        \\fn forward(r: *R) void {
+        \\    var bytes = [_]u8{39};
+        \\    consume(r, &bytes);
+        \\}
+        \\fn consume(r: *R, bytes: []u8) void {
+    ;
+    const pointer = "const R = struct { count: u8, ptr: [*]u8 };";
+    const address = "const R = struct { count: u8, address: usize };";
+    const slice = "const R = struct { count: u8, saved: ?[]u8 };";
+    const read = slice ++ head ++ "r.count += bytes[0]; }";
+    try tests.checkSource(&s, read, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(pointer ++ head ++ "r.ptr = bytes.ptr; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(address ++ head ++ "const addr = @intFromPtr(bytes.ptr); r.address = addr; }", "start"));
+    inline for (.{
+        "r.* = .{ .count = 3, .saved = bytes };",
+        "r.saved = bytes;",
+    }) |store| try testing.expectError(error.UnsupportedBody, s.begin(slice ++ head ++ store ++ " }", "start"));
+    try tests.checkSource(&s, read, "start", 42);
+}
+
 test "a copied handle cannot retain a shorter lived slice through its context" {
     const source =
         \\const R = struct { buf: ?[]u8 };
