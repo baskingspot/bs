@@ -45237,6 +45237,7 @@ const ForInputs = struct {
                     if (item.borrow != .none) {
                         if (seq.elem == .incomplete) break :blk (try s.incompleteElementAddress(seq, item.borrow, index)).value();
                         if (seq.elem == .enumeration) break :blk .{ .enum_slot = try s.enumElement(seq, item.borrow, index) };
+                        if (seq.elem == .packed_record) break :blk .{ .packed_ptr = try s.packedElement(seq, item.borrow, index) };
                         if (seq.elem == .record) {
                             if (try s.recordElementAddress(seq, item.borrow, index)) |address| break :blk address.value();
                             if (underaligned(seq.elem, seq.alignment)) return error.TypeMismatch;

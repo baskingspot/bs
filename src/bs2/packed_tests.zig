@@ -128,6 +128,23 @@ test "packed array rows preserve the element type and row stride" {
     , "start", 42);
 }
 
+test "for captures pointers to packed slice elements at their backing stride" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = packed struct(u16) { value: u12, bits: u4 };
+        \\fn run(n: usize) u8 {
+        \\    var rows: [1][2]Item = undefined;
+        \\    rows[0][0] = .{ .value = 37, .bits = 1 };
+        \\    rows[0][1] = .{ .value = 2, .bits = 5 };
+        \\    var sum: u8 = 0;
+        \\    for (rows[0][0..n]) |*item| sum += @intCast(item.value);
+        \\    return sum;
+        \\}
+        \\export fn start() u8 { return run(2); }
+    , "start", 39);
+}
+
 test "nested packed fields use their factory's captured widths" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
