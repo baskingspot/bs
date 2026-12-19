@@ -980,7 +980,7 @@ const Reader = struct {
             },
             .validate_ref_ty => if (r.zir.instructions.items(.data)[@backingInt(i)].un_tok.operand != destination) return error.UnsupportedExpression,
             .coerce_ptr_elem_ty => if (coercion != i.toRef()) return error.UnsupportedExpression,
-            .array_init, .array_init_ref => if (array != i.toRef()) return error.UnsupportedExpression,
+            .array_init, .array_init_ref, .array_init_anon => if (array != i.toRef()) return error.UnsupportedExpression,
             .slice_start => if (source != i.toRef()) return error.UnsupportedExpression,
             .splat_op_result_ty => {},
             .validate_struct_init_ty, .struct_init_field_type => if (r.mode != .return_expression) return error.UnsupportedExpression,

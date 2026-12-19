@@ -38845,6 +38845,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
                 .vector => |v| .{ .type_value = try vectorTypeValue(v.len, v.elem) },
                 .record => (try s.localShape(local)).?,
                 .tuple => |fields| .{ .struct_type = .{ .tuple = .{ .count = fields.len, .fields = fields } } },
+                .tuple_len => unreachable,
             };
         };
         if (args.len == 1 and local == .void_value) {
@@ -50297,9 +50298,13 @@ fn boundPeer(s: *Sema, ref: Inst.Ref) !Program.AggregatePeer {
     const ty = switch (p.tag(i)) {
         .load => blk: {
             const local = s.locals.get(p.data(i).un_node.operand) orelse return error.TypeMismatch;
+            if (local.hasLanes()) return (try s.aggregatePeer(local)).?;
             break :blk try s.aggregateLoadType(local) orelse return error.TypeMismatch;
         },
         .array_init => try s.boundType(try p.typeOperand((try p.arrayInit(i)).ty)),
+        // Check length now, then check field types in the tuple's own
+        // arm so element expressions and their bounds checks stay there.
+        .array_init_anon => return .{ .tuple_len = (try aggregate.arrayInit(&p.zir, i)).operands.len },
         // Shifts preserve the left operand's type. Emit count and lost-bit
         // checks only when lowering the arm that performs the shift.
         .shl, .shr, .shl_exact, .shr_exact, .shl_sat => {
@@ -50337,6 +50342,7 @@ const AggregateJoin = struct {
         if (value.arrayValue() and !j.vector) return value.sequence.ptr;
         const seq = try s.arrayStorage(.{ .scalar = elem }, j.shape.len, j.sentinel);
         if (value == .tuple) {
+            if (!TupleField.arrayLike(value.tuple.fields orelse return error.UnsupportedSignature)) return error.TypeMismatch;
             for (value.tuple.values, 0..) |item, index| {
                 const ref = try s.payloadBits(try .fromScalar(elem), item);
                 _ = try s.add(.{ .width = elem.storage(), .kind = .{ .store = .{ .ptr = seq.ptr, .offset = @intCast(index * elem.layout().size), .value = ref } } });

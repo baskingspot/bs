@@ -4346,6 +4346,35 @@ test "array joins check both lengths but execute only the selected initializer" 
     , "start"));
 }
 
+test "later array and vector peers select the shape without evaluating tuple arms" {
+    var s: Session = .init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(x: u8) u8 {
+        \\    const a = [2]u8{ 10, 20 };
+        \\    const v: @Vector(2, u8) = .{ 30, 40 };
+        \\    const t = .{ 1, 2 };
+        \\    const u = .{ @as(u8, 3), @as(u8, 4) };
+        \\    comptime if (@TypeOf(t, u, a) != [2]u8) @compileError("peer");
+        \\    const r = if (x == 2) a else .{ a[x], a[0] };
+        \\    const q = switch (x) { 0 => a, 1 => .{ 6, 7 }, else => v };
+        \\    if (@TypeOf(r) != [2]u8 or @TypeOf(q) != @Vector(2, u8)) return 0;
+        \\    return r[0] + q[1];
+        \\}
+        \\export fn start() u8 {
+        \\    if (choose(0) != 30 or choose(1) != 27 or choose(2) != 50) return 0;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    inline for (.{ ".{ 1 }", ".{ x, 1 }" }) |tuple| {
+        try testing.expectError(error.TypeMismatch, s.begin(
+            \\fn choose(x: u8) u8 {
+            \\    const a = [2]u8{ 10, 20 };
+            \\    const r = if (x == 2) a else
+        ++ tuple ++ "; return r[0]; } export fn start() u8 { return choose(2); }", "start"));
+    }
+}
+
 test "vector joins widen array lanes and select each switch prong" {
     var s: Session = .init(gpa);
     defer s.deinit();
@@ -4381,6 +4410,9 @@ test "aggregate peers keep only shared sentinels and fixed fields" {
     defer arena.deinit();
     const scratch = arena.allocator();
     try testing.expectEqual(array.array, (try Peer.resolve(&.{ array, array }, scratch)).array);
+    const mixed: Peer = .{ .tuple = &.{ yes, .{ .ty = .{ .ref = .u8_type } } } };
+    try testing.expectError(error.TypeMismatch, Peer.resolve(&.{ mixed, plain }, scratch));
+    try testing.expectError(error.TypeMismatch, Peer.resolve(&.{ .{ .vector = plain.array.ty }, mixed }, scratch));
     for ([_]Peer{ plain, tuple }) |other| {
         try testing.expectEqual(plain.array, (try Peer.resolve(&.{ array, other }, scratch)).array);
         try testing.expectEqual(plain.array, (try Peer.resolve(&.{ other, array }, scratch)).array);

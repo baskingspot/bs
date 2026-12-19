@@ -3749,6 +3749,12 @@ pub const TupleField = struct {
         return true;
     }
 
+    pub fn arrayLike(fields: []const TupleField) bool {
+        if (fields.len == 0) return true;
+        for (fields[1..]) |field| if (!std.meta.eql(field.ty, fields[0].ty)) return false;
+        return true;
+    }
+
     pub fn layout(field: TupleField) !Layout {
         if (field.fixed != null or field.ty.is(.void_type) or field.ty == .zero_enum or (field.ty == .small and field.ty.small == zero_bit)) return .{ .size = 0, .alignment = 1 };
         if (field.ty == .tuple_record) return field.ty.tuple_record.layout orelse error.EmptyUnion;
@@ -3765,29 +3771,44 @@ pub const AggregatePeer = union(enum) {
     vector: FixedArray,
     record: *const Record,
     tuple: []const TupleField,
+    tuple_len: usize,
 
     pub fn resolve(operands: []const AggregatePeer, scratch: Allocator) !AggregatePeer {
-        // A later vector can reconcile unequal array elements, and a wider
-        // signed lane can reconcile earlier signed and unsigned lanes.
-        for (operands) |operand| if (operand == .vector) {
-            const len = operand.vector.len;
+        // An array supplies the element type even after unrelated tuples.
+        // A vector takes precedence and reconciles all non-tuple lanes.
+        var merged = operands[0];
+        for (operands) |operand| {
+            if (operand == .array or operand == .vector) merged = operand;
+            if (operand == .vector) break;
+        }
+        if (merged == .vector or merged == .array) {
+            const vector = merged == .vector;
+            const len = if (vector) merged.vector.len else merged.array.ty.len;
             var lanes: ScalarPeers = .empty;
             for (operands) |peer| {
                 const shape = switch (peer) {
                     .record => return error.TypeMismatch,
-                    .tuple => |fields| {
-                        if (len != fields.len) return error.TypeMismatch;
+                    .tuple, .tuple_len => {
+                        const count = if (peer == .tuple) peer.tuple.len else peer.tuple_len;
+                        if (len != count) return error.TypeMismatch;
+                        if (peer == .tuple and !TupleField.arrayLike(peer.tuple)) return error.TypeMismatch;
+                        if (!vector) merged.array.sentinel = null;
                         continue;
                     },
-                    .array => |array| array.ty,
-                    .vector => |vector| vector,
+                    .array => |a| a.ty,
+                    .vector => |v| v,
                 };
-                if (shape.len != len) return error.TypeMismatch;
-                try lanes.add(shape.elem, false);
+                if (vector) {
+                    if (shape.len != len) return error.TypeMismatch;
+                    try lanes.add(shape.elem, false);
+                } else {
+                    if (!std.meta.eql(merged.array.ty, shape)) return error.TypeMismatch;
+                    if (merged.array.sentinel != peer.array.sentinel) merged.array.sentinel = null;
+                }
             }
-            return .{ .vector = .{ .len = len, .elem = (try lanes.result()).? } };
-        };
-        var merged = operands[0];
+            if (vector) merged.vector.elem = (try lanes.result()).?;
+            return merged;
+        }
         for (operands[1..]) |other| merged = try merged.combine(other, scratch);
         return merged;
     }
@@ -3797,19 +3818,7 @@ pub const AggregatePeer = union(enum) {
             if (a != .record or b != .record or !a.record.sameType(b.record)) return error.TypeMismatch;
             return a;
         }
-        if (a == .array or b == .array) {
-            var array = if (a == .array) a.array else b.array;
-            const other = if (a == .array) b else a;
-            if (other == .tuple) {
-                if (array.ty.len != other.tuple.len) return error.TypeMismatch;
-                // Zig checks element coercions when the tuple is consumed.
-                array.sentinel = null;
-            } else {
-                if (!std.meta.eql(array.ty, other.array.ty)) return error.TypeMismatch;
-                if (array.sentinel != other.array.sentinel) array.sentinel = null;
-            }
-            return .{ .array = array };
-        }
+        if (a == .tuple_len or b == .tuple_len) return error.UnsupportedExpression;
         if (TupleField.same(a.tuple, b.tuple)) return a;
         if (a.tuple.len != b.tuple.len) return error.TypeMismatch;
         const fields = try scratch.dupe(TupleField, a.tuple);
