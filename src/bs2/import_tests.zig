@@ -370,6 +370,37 @@ test "ZON pointer vectors preserve literal identity and nullable lanes across ed
     try testing.expectEqual(2, s.committed.?.reused);
 }
 
+test "ZON const pointer chains preserve the optional layer across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\fn read() u8 {
+        \\    const x = @as(*const *const *const u8, @import("a.zon")).*.*.*;
+        \\    if (@as(*const ?*const u8, @import("a.zon")).*.?.* != x) return 1;
+        \\    if (@as(?*const *const u8, @import("a.zon")).?.*.* != x) return 2;
+        \\    if (@as(*const *const ?u8, @import("a.zon")).*.*.? != x) return 3;
+        \\    return x;
+        \\}
+        \\export fn main() u8 {
+        \\    if (@as(?*const *const u8, @import("none.zon")) != null) return 7;
+        \\    if (@as(*const ?*const u8, @import("none.zon")).* != null) return 5;
+        \\    if (@as(*const *const ?u8, @import("none.zon")).*.* != null) return 6;
+        \\    const a = @as(*const [3]u8, @import("arr.zon")).*;
+        \\    return read() + a[1];
+        \\}
+    };
+    const none: Session.Source = .{ .path = "none.zon", .bytes = "null" };
+    const arr: Session.Source = .{ .path = "arr.zon", .bytes = ".{ 2, 4, 6 }" };
+    try helpers.checkFiles(&s, &.{ root, none, arr, .{ .path = "a.zon", .bytes = "'a'" } }, "main", 101);
+    try helpers.checkFiles(&s, &.{ root, none, arr, .{ .path = "a.zon", .bytes = "0" } }, "main", 4);
+    try testing.expectEqual(1, s.committed.?.reused);
+    for ([_]struct { [:0]const u8, anyerror }{
+        .{ "null", error.TypeMismatch },
+        .{ "256", error.OutOfRange },
+        .{ "1.5", error.TypeMismatch },
+    }) |bad| try testing.expectError(bad[1], s.compileFiles(&.{ root, none, arr, .{ .path = "a.zon", .bytes = bad[0] } }, "main"));
+}
+
 test "ZON unions distinguish void tags from payloads and recheck only the importer" {
     var s = Session.init(gpa);
     defer s.deinit();

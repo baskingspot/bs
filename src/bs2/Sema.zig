@@ -1009,6 +1009,7 @@ const Local = union(enum) {
     identity_union: struct { call: Emitted, identity: ir.Ref },
     union_success: *const Local,
     optional_present: *const Local,
+    constant_pointer: *const Local,
     optional_union: Emitted,
     union_status: CapturedError,
     slice_success: struct { set: error_flow.Set, value: Sequence },
@@ -8053,26 +8054,100 @@ fn zonDocument(s: *Sema, i: Inst.Index, scalar_pointer: bool) !?*const Zoir {
     return z;
 }
 
-fn zonAddress(s: *Sema, node: Zoir.Node, int: Int, optional: bool) !ir.Ref {
-    if (optional and node == .null) return s.coerce(.{ .literal = 0 }, usize_type);
+fn zonIntegerBits(s: *Sema, node: Zoir.Node, int: Int) !u64 {
     const value = try zonConvert(.{ .integer = int }, try zonLeaf(node));
     if (value != .integer) return error.TypeMismatch;
-    return s.integerLiteralAddress(int, (try s.constant(value.integer.number, int)).kind.constant);
+    return (try s.constant(value.integer.number, int)).kind.constant;
+}
+
+fn zonAddress(s: *Sema, node: Zoir.Node, int: Int, optional: bool) !ir.Ref {
+    if (optional and node == .null) return s.coerce(.{ .literal = 0 }, usize_type);
+    return s.integerLiteralAddress(int, try s.zonIntegerBits(node, int));
+}
+
+fn zonChild(p: *const Program, ty: Inst.Ref) Inst.Ref {
+    const i = ty.toIndexAllowNone() orelse return ty;
+    return if (p.tag(i) == .optional_type) p.data(i).un_node.operand else ty;
+}
+
+// A single pointer is transparent in ZON. Validate the whole chain even
+// for null, which belongs to the one optional layer, wherever it occurs.
+fn zonPointer(s: *Sema, z: *const Zoir, node: Zoir.Node, elem: Inst.Ref, optional: bool) !Local {
+    const p = &s.file.program;
+    var depth: usize = 1;
+    var opt: ?usize = if (optional) 0 else null;
+    var child = elem;
+    while (true) {
+        const unwrapped = zonChild(p, child);
+        if (child != unwrapped) {
+            if (opt != null) return error.TypeMismatch;
+            opt = depth;
+            child = unwrapped;
+        }
+        const inner = try pointer.decode(&p.zir, child) orelse break;
+        if (inner.passing != .read_only) return error.TypeMismatch;
+        if (depth == 64) return error.ExpressionTooDeep;
+        depth += 1;
+        child = inner.elem;
+    }
+    if (child.toIndex()) |i| if (try s.isArrayType(i)) {
+        if (opt != null or depth != 1) return error.UnsupportedSignature;
+        return arrayAddress(try s.zonSequence(z, node, child));
+    };
+    const scalar = try p.scalarCastType(child);
+    if (scalar != .integer or scalar.integer.bits() == 0 or scalar.integer.bits() > 64) return error.UnsupportedSignature;
+    const int = scalar.integer;
+    var value: Local = if (opt == depth) blk: {
+        const bits = if (node == .null) null else try s.zonIntegerBits(node, int);
+        break :blk try s.optionalConstant(.{ .ty = int, .bits = bits });
+    } else blk: {
+        depth -= 1;
+        if (node == .null and opt != null and opt.? < depth) {
+            depth = opt.?;
+            break :blk .null_value;
+        }
+        const addr = try s.zonAddress(node, int, opt == depth);
+        if (opt == depth) break :blk .{ .optional_single = .{ .ptr = addr, .ty = .{ .child = .{ .scalar = scalar }, .passing = .read_only, .nested = false } } };
+        break :blk .{ .pointer = .{ .ptr = addr, .ty = int, .writable = false, .local_storage = false } };
+    };
+    while (depth != 0) {
+        depth -= 1;
+        const payload = try s.arena.create(Local);
+        payload.* = value;
+        value = .{ .constant_pointer = payload };
+        if (opt == depth) {
+            const ptr = try s.arena.create(Local);
+            ptr.* = value;
+            value = .{ .optional_present = ptr };
+        }
+    }
+    return value;
+}
+
+fn zonSequence(s: *Sema, z: *const Zoir, root: Zoir.Node, ref: Inst.Ref) !Sequence {
+    const query: LayoutQuery = .{ .sema = s, .file = s.file };
+    const spec = try query.arraySpec(ref);
+    const seq = try s.arrayStorage(spec.elem, spec.len, spec.sentinel);
+    try s.zonArray(z, root, seq.ptr, 0, spec.elem, spec.len);
+    if (spec.sentinel) |bits| try s.storeSentinel(seq.ptr, spec.elem, @intCast(spec.len), bits);
+    return seq;
 }
 
 fn zonValue(s: *Sema, i: Inst.Index, ty: Inst.Ref) !?Local {
     const p = &s.file.program;
-    const dest = pointer.decode(&p.zir, ty) catch null;
+    const target_ty = zonChild(p, ty);
+    const dest = pointer.decode(&p.zir, target_ty) catch null;
     const single = dest != null and dest.?.passing == .read_only;
     const z = try s.zonDocument(i, single) orelse return null;
     const root = Zoir.Node.Index.root.get(z);
     if (single) {
-        const child = try p.scalarCastType(dest.?.elem);
-        if (child != .integer or child.integer.bits() == 0) return error.UnsupportedSignature;
-        const addr = try s.zonAddress(root, child.integer, false);
-        return .{ .pointer = .{ .ptr = addr, .ty = child.integer, .writable = false, .local_storage = false } };
+        const value = try s.zonPointer(z, root, dest.?.elem, target_ty != ty);
+        return value;
     }
-    if (ty != .none) if (try s.localUnion(ty)) |owner| return try s.zonUnion(z, root, owner);
+    if (ty != .none) if (try s.localUnion(ty)) |owner| {
+        const value = try s.zonUnion(z, root, owner);
+        return value;
+    };
     if (root == .enum_literal) {
         const value: Local = .{ .enum_literal = root.enum_literal.get(z) };
         if (ty == .none or ty == .enum_literal_type) return value;
@@ -8094,12 +8169,7 @@ fn zonValue(s: *Sema, i: Inst.Index, ty: Inst.Ref) !?Local {
     }
     const target = ref.toIndex();
     if (target != null and try s.isArrayType(target.?)) {
-        const query: LayoutQuery = .{ .sema = s, .file = s.file };
-        const spec = try query.arraySpec(ref);
-        const seq = try s.arrayStorage(spec.elem, spec.len, spec.sentinel);
-        try s.zonArray(z, root, seq.ptr, 0, spec.elem, spec.len);
-        if (spec.sentinel) |bits| try s.storeSentinel(seq.ptr, spec.elem, @intCast(spec.len), bits);
-        return .{ .sequence = seq };
+        return .{ .sequence = try s.zonSequence(z, root, ref) };
     }
     if (target == null) return error.UnsupportedZonValue;
     if (try s.tupleType(ref)) |fields| {
@@ -14893,6 +14963,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
             if (base == .record_slot_ptr) return s.loadRecordSlot(base.record_slot_ptr.slot);
             if (base == .literal_view and base.literal_view.pointer) return base.literal_view.load();
             if (base == .comptime_address) return base.comptime_address.load(s);
+            if (base == .constant_pointer) return base.constant_pointer.*;
             if (base == .pointer_word) return base.pointer_word.load();
             if (base == .single_payload) return (try s.loadOptionalSingle(base.single_payload.*)).optional_single.payload();
             if (base == .address_slot) return s.loadCursor(ref, &base.address_slot);
@@ -18035,8 +18106,13 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
             break :blk try s.loadCursor(ptr, s.cursorAt(ptr) orelse return null);
         },
         .deref => blk: {
-            if (s.sliceAliasAddress(p.data(inst).un_node.operand)) |addr| return try addr.load(s);
-            const local = s.pointerLocal(p.data(inst).un_node.operand) orelse return null;
+            const operand = p.data(inst).un_node.operand;
+            if (s.sliceAliasAddress(operand)) |addr| return try addr.load(s);
+            const local = s.pointerLocal(operand) orelse switch (p.tag(operand.toIndex() orelse return null)) {
+                .as_node, .deref, .optional_payload_safe => return try s.infer(base, depth + 1, null),
+                else => return null,
+            };
+            if (local == .constant_pointer) return local.constant_pointer.*;
             if (local == .undef or local == .pointer_word or local == .single_payload or local == .address_slot) return try s.infer(base, depth + 1, null);
             if (local != .descriptor) return null;
             break :blk try s.loadDescriptor(local.descriptor, base);
