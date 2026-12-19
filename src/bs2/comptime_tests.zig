@@ -11,6 +11,25 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a comptime error switch returns a record with a slice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\const View = struct { bytes: []const u8 };
+        \\fn parse(bytes: []const u8) !View {
+        \\    if (bytes.len == 0) return error.Empty;
+        \\    return .{ .bytes = bytes };
+        \\}
+        \\inline fn view(comptime bytes: []const u8) View {
+        \\    return comptime if (parse(bytes)) |v| v else |err| switch (err) {
+        \\        error.Empty => @compileError("empty"),
+        \\    };
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "export fn start() u8 { return view(\"a*\").bytes[1]; }", "start", 42);
+    try testing.expectError(error.ComptimeError, s.begin(source ++ "export fn start() u8 { return view(\"\").bytes[1]; }", "start"));
+}
+
 test "a file constant rebinds its factory receiver after comptime initialization" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -8,6 +8,21 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a comptime callback checks a qualified error set" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Sink = struct { pub const Error = error{Full,Closed}; };
+        \\fn run(comptime write: fn () Sink.Error!void) u8 {
+        \\    write() catch return 42;
+        \\    return 1;
+        \\}
+        \\export fn start() u8 { return run(send); }
+    ;
+    try tests.checkSource(&s, prefix ++ "fn send() error{Full}!void { return error.Full; }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "fn send() error{Other}!void { return error.Other; }", "start"));
+}
+
 test "an array pointer result uses the enclosing factory's element type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

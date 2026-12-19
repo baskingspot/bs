@@ -6626,7 +6626,7 @@ pub const Signature = struct {
                         break :expected .{ .error_void = try resolver.parameterSet(slot, sig.instance[slot]) };
                     };
                 }
-                break :expected try p.callbackResult(info.ret_ty_ref, null, null, &.{}, null);
+                break :expected try p.callbackResult(info.ret_ty_ref, resolver, null, &.{}, null);
             };
             // A comptime callback is called directly, so widening the error
             // set doesn't require matching indirect-call status codes.
@@ -7549,6 +7549,24 @@ pub const Signature = struct {
         };
         const set = if (spec.error_parameter) |slot| blk: {
             if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
+            const i = spec.error_set.toIndex().?;
+            if (p.tag(i) == .switch_block) {
+                const arg = sig.instance[slot];
+                if (arg != .enum_arg) return error.UnsupportedSignature;
+                const owner = try p.enumDecl(spec.params[slot].ty.ref);
+                const sel = try p.selectCapturedEnum(resolver.sema.arena, p.zir.getSwitchBlock(i), p, owner.inst, arg.enum_arg) orelse return error.UnsupportedSignature;
+                if (sel.capture != .none or try p.breakTarget(sel.body[sel.body.len - 1]) != i) return error.UnsupportedSignature;
+                var expr = try p.result(sel.body);
+                var prefix = sel.body[0 .. sel.body.len - 1];
+                if (expr.toIndex()) |cast| if (p.tag(cast) == .as_node) {
+                    const as = p.zir.extraData(Inst.As, p.data(cast).pl_node.payload_index).data;
+                    if (as.dest_type != .type_type or prefix.len == 0 or prefix[prefix.len - 1] != cast) return error.UnsupportedSignature;
+                    expr = as.operand;
+                    prefix = prefix[0 .. prefix.len - 1];
+                };
+                if ((try names.setPrefix(&p.zir, prefix, expr)).len != 0) return error.UnsupportedSignature;
+                break :blk try p.errorSet(expr, resolver);
+            }
             break :blk try resolver.parameterSet(slot, sig.instance[slot]);
         } else try p.errorSet(spec.error_set, resolver);
         if (spec.result == .pointer and spec.result.pointer.child == .parameter) {

@@ -9,6 +9,27 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a comptime enum selects a generic result error set" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum { checked, trusted };
+        \\const Errors = error{Invalid};
+        \\fn read(comptime mode: Mode) (switch (mode) {
+        \\    .checked => Errors,
+        \\    .trusted => error{},
+        \\})!usize {
+        \\    if (mode == .checked) return error.Invalid;
+        \\    return 40;
+        \\}
+        \\export fn start() usize {
+        \\    const a = read(.trusted) catch unreachable;
+        \\    const b = read(.checked) catch 2;
+        \\    return a + b;
+        \\}
+    , "start", 42);
+}
+
 test "anytype keeps an indirect integer payload with its error status" {
     var s = Session.init(gpa);
     defer s.deinit();

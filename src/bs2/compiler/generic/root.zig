@@ -349,9 +349,17 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site, captu
             };
         }
         // A type parameter is already bound and emits no return-type prefix.
-        const set_param = if (bin.lhs.toIndex()) |i| std.mem.findScalar(Inst.Index, params, i) else null;
+        var set_param = if (bin.lhs.toIndex()) |i| std.mem.findScalar(Inst.Index, params, i) else null;
         if (set_param) |slot| {
             if (!buf[slot].isTypeArgument()) return error.UnsupportedSignature;
+        } else if (payload.len >= 2 and tags[@backingInt(payload[0])] == .dbg_stmt and
+            tags[@backingInt(payload[1])] == .switch_block and payload[1].toRef() == bin.lhs)
+        {
+            const key = zir.getSwitchBlock(payload[1]).main_operand.toIndex() orelse return error.UnsupportedSignature;
+            const slot = std.mem.findScalar(Inst.Index, params, key) orelse return error.UnsupportedSignature;
+            if (!buf[slot].is_comptime or buf[slot].ty != .ref) return error.UnsupportedSignature;
+            set_param = slot;
+            payload = payload[2..];
         } else payload = try names.setPrefix(&zir, payload, bin.lhs);
         var result = try fallibleResult(zir, payload, bin.rhs, bin.lhs, params, buf[0..params.len]);
         result.error_parameter = set_param;

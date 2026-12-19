@@ -2607,6 +2607,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
     var buf: [2]Ast.Node.Index = undefined;
     var block_value: ?Local = null;
     switch (p.tag(root)) {
+        .switch_block_err_union => s.body_result = .plain_void,
         .declaration => {
             const decl = try comptime_call.decodeDeclaration(p.tree, p.zir, root, &buf);
             result.* = .{ .direct = .{ .word = .plain_void } };
@@ -2806,6 +2807,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
         if (value == .extended_float) break :blk .{ .extended_float = value.extended_float };
         if (literalNumber(value)) |n| break :blk .{ .literal = n };
         if (value == .packed_value) break :blk .{ .packed_value = value.packed_value };
+        if (value == .record and value.record.borrow == .none) break :blk .{ .emitted = .{ .ty = .{ .record = value.record.ty }, .value = value.record.ptr } };
         const ty, const ref = try s.localWord(value);
         break :blk .{ .emitted = .{ .ty = .{ .scalar = ty }, .value = ref } };
     };
@@ -54470,7 +54472,7 @@ fn recordOperand(s: *Sema, arg: Inst.Ref, ty: *const Program.Record, depth: u32)
         .decl_val => try s.rootLocal(inst),
         .field_ptr_load => try s.fieldLocal(inst, depth),
         .field_ptr_named_load => try s.indexedField(inst, depth),
-        .optional_payload_unsafe, .@"try", .try_ptr, .deref, .block, .switch_block_err_union => try s.infer(arg, depth, null),
+        .optional_payload_unsafe, .@"try", .try_ptr, .deref, .block, .block_comptime, .switch_block_err_union => try s.infer(arg, depth, null),
         .call, .field_call, .builtin_call => try s.contextualCall(inst, depth, .{ .record = ty }),
         .struct_init, .struct_init_empty => try s.aggregateInit(inst, depth, null),
         else => return error.TypeMismatch,
@@ -70348,7 +70350,7 @@ fn armOperand(s: *Sema, ref: Inst.Ref) Inst.Ref {
         const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
         if (cast.dest_type.toIndex()) |dest| switch (p.tag(dest)) {
             .call, .field_call, .elem_type, .array_init_elem_type, .struct_init_field_type => return cast.operand,
-            .ret_type => if (s.folded_return != null) return cast.operand,
+            .ret_type => if (s.folded_return != null or (s.outer != null and s.evaluation.depth != 0)) return cast.operand,
             else => {},
         };
     };
