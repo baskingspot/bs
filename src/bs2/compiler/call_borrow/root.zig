@@ -743,9 +743,25 @@ pub const Handles = struct {
     }
 
     // Until this use, neither spelling of the fresh result may escape.
-    // Earlier checked calls on the same handle have their own obligations.
+    // Only after the entire interval checks out, require each earlier
+    // direct user to consume the same handle on every replay. Repeated
+    // arguments share the factory but must each pass the read check.
     pub fn factory(f: ir.Function, bindings: anytype, site: ir.Ref, input: usize) ?u32 {
-        return findFactory(f, bindings, site, input, false);
+        const maker = findFactory(f, bindings, site, input, false) orelse return null;
+        const ref = bindings[maker].call_ref.?;
+        const proof = bindings[bindingIndex(bindings, site).?].dependency.require_reads.?;
+        for (bindings) |*b| {
+            const use = b.call_ref orelse continue;
+            if (use <= ref or use >= site or b.dependency.require_reads != null) continue;
+            const c = f.values[use].kind.call;
+            var handles: Inputs = .empty;
+            for (f.arguments[c.start..][0..c.len], 0..) |arg, slot| {
+                if (arg == ref) handles.set(slot);
+            }
+            if (handles.count() == 0) continue;
+            b.dependency.require_reads = .{ .site = proof.site, .slots = .empty, .handles = handles, .writer = null, .factory = maker };
+        }
+        return maker;
     }
 
     pub fn findFactory(f: ir.Function, bindings: anytype, site: ir.Ref, input: usize, comptime loan: bool) ?u32 {
@@ -783,8 +799,9 @@ pub const Handles = struct {
                     if (slot == 1 and bindings[binding].dependency.dispatch_loan) continue;
                     return null;
                 }
-                const proof = bindings[binding].dependency.require_reads orelse return null;
-                if (!proof.handles.isSet(slot)) return null;
+                if (bindings[binding].dependency.require_reads) |proof| {
+                    if (!proof.handles.isSet(slot)) return null;
+                } else if (i >= site or c.variadic) return null;
             }
         }
         return bindingIndex(bindings, ref);

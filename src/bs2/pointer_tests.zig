@@ -176,6 +176,52 @@ test "a forwarded handle rechecks the callback before lending its local context"
     try tests.checkSource(&s, reader, "start", 42);
 }
 
+test "a reused local handle checks earlier calls before resolving its callback" {
+    const source =
+        \\const Ops = struct { read: *const fn (*anyopaque) u8 };
+        \\const Handle = struct { ptr: *anyopaque, ops: *const Ops };
+        \\const Owner = struct {
+        \\    child: Handle,
+        \\    n: u8,
+        \\    fn handle(self: *Owner) Handle { return .{ .ptr = self, .ops = &.{ .read = read } }; }
+        \\};
+        \\const Section = struct { bytes: []const u8 };
+        \\export fn start() u8 {
+        \\    var n: u8 = 23;
+        \\    return run(.{ .ptr = &n, .ops = &.{ .read = read } });
+        \\}
+        \\fn run(child: Handle) u8 {
+        \\    var owner = Owner{ .child = child, .n = 42 };
+        \\    const h = owner.handle();
+        \\    if (before(1, h) == 0) return 0;
+        \\    const s = load(h) catch return 1;
+        \\    return s.bytes[0];
+        \\}
+        \\fn load(h: Handle) error{Bad}!Section {
+        \\    if (h.ops.read(h.ptr) != 42) return error.Bad;
+        \\    return .{ .bytes = "*" };
+        \\}
+        \\fn read(p: *anyopaque) u8 {
+        \\    const owner: *Owner = @ptrCast(@alignCast(p));
+        \\    return owner.n;
+        \\}
+        \\var saved: []const u8 = "";
+        \\fn before(n: u8, h: Handle) u8 {
+    ;
+    const reader = source ++ "return n * h.ops.read(h.ptr); }";
+    const publisher = source ++ "const p: [*]const u8 = @ptrCast(h.ptr); saved = p[0..1]; return n; }";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, reader, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(publisher, "start"));
+    try testing.expectEqual(17, s.diagnostic.?.location.line);
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(publisher, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    try tests.checkSource(&s, reader, "start", 42);
+}
+
 test "a callback can save the input bytes but not the local cursor address across edits" {
     const source =
         \\const Ops = struct { next: *const fn (*Cursor, *Row) u8 };
@@ -299,7 +345,7 @@ test "a private copy checks the constructor and helpers reached through its embe
         \\    if (relay(&buf.child) == 0) return error.Bad;
         \\    return bytes;
         \\}
-        \\fn relay(c: *Child) u8 { return c.methods.drain(c); }
+        \\fn relay(c: *Child) u8 { return c.methods.drain(c) * @as(u8, @intCast(c.n)); }
         \\fn drain(c: *Child) u8 {
         \\    const buf: *Buffer = @fieldParentPtr("child", c);
         \\    return consume(buf);

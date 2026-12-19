@@ -166,6 +166,7 @@ pub fn analyze(scratch: Allocator, a: Allocator, f: ir.Function, bindings: anyty
         },
         .bounds => |b| if (tags[b.index] != .plain or tags[b.len] != .plain) return null,
         .shift => |s| if (tags[s.operand] != .plain or tags[s.count] != .plain) return null,
+        .narrow => |n| if (tags[n.operand] != .plain) return null,
         .widen, .trace_push, .trace_restore => |r| if (tags[r] != .plain) return null,
         else => return null,
     };
