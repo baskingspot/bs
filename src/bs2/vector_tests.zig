@@ -684,6 +684,8 @@ test "pointer vector casts preserve each address and snapshot mutable lanes" {
         \\    var a: @Vector(3, usize) = .{ 1, 0x8000000000000000, 0xffffffffffffffff };
         \\    _ = &a;
         \\    const p: @Vector(3, *anyopaque) = @ptrFromInt(a);
+        \\    const expected = @Vector(3, *anyopaque){ @ptrFromInt(1), @ptrFromInt(0x8000000000000000), @ptrFromInt(0xffffffffffffffff) };
+        \\    if (p[0] == expected[1] or p[2] != expected[2]) return 4;
         \\    if (@intFromPtr(p[0]) != 1 or @intFromPtr(p[1]) != 0x8000000000000000 or @intFromPtr(p[2]) != 0xffffffffffffffff) return 1;
         \\    var q: @Vector(3, *u16) = .{ @ptrFromInt(2), @ptrFromInt(4), @ptrFromInt(8) };
         \\    const before: @Vector(3, usize) = @intFromPtr(q);

@@ -1319,7 +1319,7 @@ const Local = union(enum) {
     enum_array_type: struct { elem: *const Enum, len: u32, sentinel: ?u64 },
     vector_storage: Sequence,
     // Target bits in a comptime vector are not interpreter addresses.
-    target_address: ir.Ref,
+    target_address: struct { lane: Program.Lane, ptr: ir.Ref },
     vector_ptr: struct { slots: Sequence, is_volatile: bool },
     // All lanes share the vector address. Only dereference selects a slot.
     lane_ptr: struct { base: ir.Ref, slot: ScalarPointer },
@@ -50113,6 +50113,12 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
         return s.scalarComparison(cmp, op, a.?, b.?);
     }
     if (op == .eq or op == .neq) {
+        if (left == .target_address and right == .target_address) {
+            const a = left.target_address;
+            const b = right.target_address;
+            if (!std.meta.eql(a.lane, b.lane)) return error.TypeMismatch;
+            return s.compare(op, a.ptr, b.ptr, usize_type);
+        }
         if (left == .comptime_address and right == .comptime_address and left.comptime_address == .view and right.comptime_address == .view) {
             const a = left.comptime_address.view;
             const b = right.comptime_address.view;
@@ -55819,7 +55825,7 @@ const IndirectVector = struct {
         const ty = v.ty.lane.child();
         if (v.ty.lane.isPointer()) {
             const address = try s.wordAt(v.ptr, j);
-            if (s.evaluation.depth != 0 and !v.address_lanes) return .{ .target_address = address };
+            if (s.evaluation.depth != 0 and !v.address_lanes) return .{ .target_address = .{ .lane = v.ty.lane, .ptr = address } };
             const word: PointerWord = .{
                 .value = .{ .ty = try pointerLane(v.ty.lane), .ptr = address, .local_storage = s.mayBorrowLocal(address) },
                 .optional = ty == .single_pointer and ty.single_pointer.optional,
@@ -65221,7 +65227,7 @@ fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Oper
 }
 
 fn pointerInteger(s: *Sema, value: Local) !Operand {
-    if (value == .target_address) return Operand.typed(usize_type, value.target_address);
+    if (value == .target_address) return Operand.typed(usize_type, value.target_address.ptr);
     if (TupleStorage.get(value)) |t| return Operand.typed(usize_type, t.ptr);
     const address = switch (value) {
         .optional_single => |ptr| if (!ptr.ty.tagged()) ptr.ptr else return error.TypeMismatch,
