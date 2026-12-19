@@ -9,6 +9,15 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an empty error switch returns the successful payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn value() error{}!usize { return 42; }
+        \\export fn start() usize { return value() catch |err| switch (err) {}; }
+    , "start", 42);
+}
+
 test "a comptime enum selects a generic result error set" {
     var s = Session.init(gpa);
     defer s.deinit();

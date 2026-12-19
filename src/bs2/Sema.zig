@@ -44936,6 +44936,11 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         if (binds and !value_binding and !record_arg and success.body.len != 1) return error.UnsupportedBody;
         const binding = value_binding or use == .value_tail;
         const address = success.operand_is_ref and (body.len == 1 or p.tag(body[0]) == .ref_deref);
+        // An exhaustive switch on an empty error set has no fallback arm.
+        if (use == .returned and codes.count() == 0 and sw.totalItemsLen() == 0 and sw.else_case == null and !address) {
+            if (!statement) try s.bindPayload(ref, call);
+            return false;
+        }
         if (record_arg and binds and known_success) {
             try s.bindPayload(ref, call);
             return false;
