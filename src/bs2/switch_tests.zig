@@ -2357,6 +2357,81 @@ test "exhaustive scalar switches capture the one evaluated operand" {
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
 }
 
+test "grouped captures bind a payload and tag while else keeps the union" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn answer() u8 {
+        \\    const U = union(enum) { a: u8, b: u8, c: u16 };
+        \\    const S = struct {
+        \\        fn read(u: U) u8 {
+        \\            switch (u) {
+        \\                .a, .b => |v, t| return if (t == .b) v else 0,
+        \\                else => |x, t| return if (t == .c) @intCast(x.c) else 0,
+        \\            }
+        \\        }
+        \\    };
+        \\    return S.read(.{ .b = 29 }) + S.read(.{ .c = 13 });
+        \\}
+    , "answer", 42);
+}
+
+test "grouped runtime captures widen only the active payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn answer() u8 {
+        \\    const U = union(enum) { a: u32, b: u64 };
+        \\    var u: U = undefined;
+        \\    u = .{ .b = 0xFFFF_FFFF_0000_0000 };
+        \\    var n: u32 = 42;
+        \\    _ = &n;
+        \\    u = .{ .a = n };
+        \\    const v = switch (u) { .b, .a => |x| x };
+        \\    if (@TypeOf(v) != u64) return 1;
+        \\    return if (v == 42) 42 else 2;
+        \\}
+    , "answer", 42);
+}
+
+test "range capture indexes a mutable slice of narrow integers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn put(b: []u3, i: u3) void {
+        \\    switch (i) {
+        \\        0...3 => unreachable,
+        \\        4...7 => |j| b[j] = i,
+        \\    }
+        \\}
+        \\export fn answer() u8 {
+        \\    var buf: [8]u3 = @splat(0);
+        \\    put(&buf, 6);
+        \\    return buf[6];
+        \\}
+    , "answer", 6);
+}
+
+test "grouped pointer captures borrow the method receiver across integer peers" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn answer() u8 {
+        \\    const U = union(enum) {
+        \\        a: c_int, b: i32,
+        \\        fn ptr(u: *@This()) *c_int {
+        \\            switch (u.*) { .a, .b => |*v| return v }
+        \\        }
+        \\    };
+        \\    var a: U = .{ .a = 100 };
+        \\    var b: U = .{ .b = 200 };
+        \\    a.ptr().* = 11;
+        \\    b.ptr().* = 31;
+        \\    return @intCast(a.a + b.b);
+        \\}
+    , "answer", 42);
+}
+
 test "inline union captures preserve the selected payload, tag and address" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

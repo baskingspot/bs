@@ -11182,6 +11182,8 @@ const NamedParams = struct {
                     var walk: ScalarWalk = .{};
                     return .{ .packed_type = try s.packedType(.{ .file = params.file, .ref = capture.instruction.toRef() }, &walk) };
                 }
+                if (capture == .instruction and params.file == s.file and p.tag(capture.instruction) == .extended and p.data(capture.instruction).extended.opcode == .union_decl)
+                    return .{ .union_type = try s.localUnionDecl(capture.instruction) };
                 if (try params.capturedRecord(p.data(i).extended.small)) |record| return .{ .record = record };
             }
         };
@@ -11803,7 +11805,7 @@ const NamedParams = struct {
                 break :blk params.records[index].?.carrier();
             },
             .union_type => |fields| {
-                if (passing.* != .value and (passing.* != .read_only or sig.c_abi)) return error.UnsupportedSignature;
+                if (passing.* != .value and (sig.c_abi or (passing.* != .read_only and passing.* != .writable))) return error.UnsupportedSignature;
                 if (sig.c_abi) try params.checkCUnion(fields);
                 return params.unionParameter(index, fields, false);
             },
@@ -15575,6 +15577,8 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
             if (p.tag(i) == .switch_block_ref) return error.UnsupportedExpression;
             const block = p.zir.getSwitchBlock(i);
             const operand = try s.infer(block.main_operand, depth + 1, null);
+            if (operand == .union_slot and switch_cases.hasCapture(block))
+                return s.unionExpression(i, operand.union_slot, depth, expected);
             const key, const sw = try s.typedSwitch(i, depth, if (expected == null) .inferred else .expression, operand);
             if (sw.fallback.result == .void_value) return s.voidPeerSwitch(i, key, sw, depth);
             for (sw.cases) |case| if (case.arm.result == .void_value) return s.voidPeerSwitch(i, key, sw, depth);
@@ -30205,7 +30209,7 @@ fn catchBinding(s: *Sema, block: Inst.Index, call: *const Emitted, status: ir.Re
         _ = try s.guardReturn(edge, cond.yes, result, true, depth);
         arm.result = try p.result(cond.no);
     }
-    try s.bindConst(ref, try s.switchArms(key, sw, depth, context));
+    try s.bindConst(ref, try s.switchArms(key, sw, depth, context, null));
     return false;
 }
 
@@ -33814,13 +33818,12 @@ fn taggedArms(s: *Sema, i: Inst.Index, obj: Local, depth: u32) !struct { ir.Ref,
     var fields: switch_cases.UnionFields = .empty;
     for (field.ty.variants) |v| try fields.put(s.arena, v.name, v.ty);
     const arms = try switch_cases.unionArms(s.arena, zir, block, &fields, 63 - depth, null);
-    for (arms) |arm| if (arm.selection.tag_capture or arm.selection.capture == .by_ref) return error.UnsupportedExpression;
+    for (arms) |arm| if (arm.selection.tag_capture or arm.selection.capture == .by_ref or (arm.selection.whole_union and arm.selection.capture != .none)) return error.UnsupportedExpression;
     const tag = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = field.ptr, .offset = field.offset + pos } } });
     return .{ tag, arms };
 }
 
-fn taggedStatement(s: *Sema, i: Inst.Index, obj: Local, result: Program.Result, node: Ast.Node.Index, depth: u32) !bool {
-    const tag, const arms = try s.taggedArms(i, obj, depth);
+fn unionCases(s: *Sema, i: Inst.Index, arms: []const switch_cases.UnionArm, expression_tag: ?*const Enum) !switch_cases.Switch {
     const block = s.file.program.zir.getSwitchBlock(i);
     const ranges = try s.arena.alloc(switch_cases.Range, arms.len);
     const cases = try s.arena.alloc(switch_cases.Case, arms.len - 1);
@@ -33829,14 +33832,22 @@ fn taggedStatement(s: *Sema, i: Inst.Index, obj: Local, result: Program.Result, 
     // inhabited field is the fallback after unionArms checks coverage.
     for (arms, ranges, 0..) |arm, *range, n| {
         const sel = arm.selection;
-        range.* = .{ .first = arm.field, .last = arm.field };
-        var prong = switch_cases.Arm.init(sel.body, .void_value, sel.index);
+        const number: i128 = if (expression_tag) |tag| @intCast(tag.fields.values()[arm.field]) else arm.field;
+        range.* = .{ .first = number, .last = number };
+        const result = if (expression_tag != null) try sel.expression(s.file.program.zir, i) else .void_value;
+        var prong = switch_cases.Arm.init(sel.body, result, sel.index);
         if (sel.capture == .by_val) {
             sw.capture = .{ .ref = (block.payload_capture_placeholder.unwrap() orelse i).toRef(), .boolean = false };
             prong.capture_item = range;
         }
         if (n == cases.len) sw.fallback = prong else cases[n] = .{ .ranges = ranges[n..][0..1], .arm = prong };
     }
+    return sw;
+}
+
+fn taggedStatement(s: *Sema, i: Inst.Index, obj: Local, result: Program.Result, node: Ast.Node.Index, depth: u32) !bool {
+    const tag, const arms = try s.taggedArms(i, obj, depth);
+    const sw = try s.unionCases(i, arms, null);
     return s.dispatchStatements(i, .{ .node = node, .key = .typed(byte, tag), .cases = sw, .tagged = &obj }, result, depth);
 }
 
@@ -40040,6 +40051,12 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 target = .decl(member);
                 break :field try p.arguments(call.end, call.data.flags.args_len, &buf);
             }
+            if (obj == .union_value and obj.union_value.ty.file == s.file) {
+                scope = try s.localMethodScope(obj.union_value.ty.owner);
+                namespace_receiver = obj;
+                target = .decl(member);
+                break :field try p.arguments(call.end, call.data.flags.args_len, &buf);
+            }
             if (obj != .record) return error.UnsupportedExpression;
             for (obj.record.ty.fields) |f| {
                 if (f.ty != .callback or !std.mem.eql(u8, f.name, member)) continue;
@@ -40239,7 +40256,16 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     var first_table: ?struct { index: usize, table: Table } = null;
     var inline_only = named.union_result != null;
     if (namespace_receiver) |obj| {
-        if (obj == .packed_value or obj == .packed_words) {
+        if (obj == .union_value) {
+            const u = named.unions[0] orelse return error.TypeMismatch;
+            const v = obj.union_value;
+            const slot = v.address orelse return error.TypeMismatch;
+            if (sig.passing[0] != .writable or u.fields != v.ty or !slot.writable) return error.TypeMismatch;
+            if (sig.alignments[0] != null or slot.alignment != null) return error.UnsupportedSignature;
+            u.value = .{ .union_pointer = v };
+            frame.local.data = true;
+            inline_only = true;
+        } else if (obj == .packed_value or obj == .packed_words) {
             if (spec) |g| {
                 const param = g.params[0];
                 if (param.is_comptime or param.ty != .ref) return error.UnsupportedSignature;
@@ -41019,6 +41045,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         };
         if (op.value != null and (named.unions[index] != null or named.records[index] != null or named.vectors[index] != null or named.widened.isSet(index))) return error.UnsupportedSignature;
         if (named.unions[index]) |u| {
+            if (sig.passing[index] == .writable) return error.UnsupportedSignature;
             u.value = if (sig.passing[index] == .slice)
                 try s.unionSlice(u.fields, arg, null, depth + 1)
             else if (sig.passing[index] == .read_only)
@@ -43835,13 +43862,13 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         }
     };
     if (s.sliceField(i.toRef())) |addr| return addr.load(s);
-    if (s.switch_loop) |loop| if (loop.dispatch) |d| if (field.lhs.toIndex()) |lhs| {
+    if (field.lhs.toIndex()) |lhs| {
         const ref = if (p.tag(lhs) == .ref) p.data(lhs).un_tok.operand else field.lhs;
-        if (names.isThis(&p.zir, ref) and try s.localTypeOperand(ref) == d.ty.owner.toRef()) {
+        if (names.isThis(&p.zir, ref)) if (try s.localUnion(ref)) |u| if (u.tag) |tag| {
             const name = p.zir.nullTerminatedString(field.field_name_start);
-            if (d.ty.fields.contains(name)) return s.enumValue(i, d.ty.tag.?, .{ .enum_literal = name });
-        }
-    };
+            if (u.fields.contains(name)) return s.enumValue(i, tag, .{ .enum_literal = name });
+        };
+    }
     if (try s.nestedEnum(field.lhs)) |ty| return s.enumValue(i, ty, .{ .enum_literal = p.zir.nullTerminatedString(field.field_name_start) });
     if (try s.siblingType(i)) |ty| return ty;
     // Keep the returned namespace in the evaluation that owns its captures.
@@ -45787,6 +45814,30 @@ fn switchSource(s: *const Sema, i: Inst.Index) Inst.Ref {
     return if (p.tag(operand) == .ref) p.data(operand).un_tok.operand else ref;
 }
 
+fn capturePeer(s: *Sema, owner: *const Program, fields: *const switch_cases.UnionFields, sel: switch_cases.Selection, value: Local) !Local {
+    if (sel.capture_items.len < 2) return value;
+    const p = &s.file.program;
+    const first = p.zir.nullTerminatedString(sel.capture_items[0].unwrap().enum_literal);
+    const initial = fields.get(first).?;
+    var peer: ?Int = null;
+    for (sel.capture_items[1..]) |item| {
+        const name = p.zir.nullTerminatedString(item.unwrap().enum_literal);
+        const field = fields.get(name).?;
+        if (field == initial) continue;
+        if (value != .integer and value != .pointer) return error.UnsupportedUnionType;
+        // Equally wide C and Zig integers keep the first label's identity.
+        const current = peer orelse try owner.typeValue(initial).integer();
+        const ty = try owner.typeValue(field).integer();
+        if (value == .pointer and (!ty.canCoerceTo(current) or !current.canCoerceTo(ty))) return error.TypeMismatch;
+        peer = if (ty.canCoerceTo(current)) current else if (current.canCoerceTo(ty)) ty else return error.UnsupportedMixedSign;
+    }
+    const ty = peer orelse return value;
+    if (value == .integer) return .typed(.{ .integer = ty }, try s.coerce(value.integer, ty));
+    var ptr = value.pointer;
+    ptr.ty = ty;
+    return .{ .pointer = ptr };
+}
+
 fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
     const p = &s.file.program;
     const block = p.zir.getSwitchBlock(i);
@@ -45823,16 +45874,16 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
         // An allocation without the load is a pointer, not its contents.
         if (!by_ref and (p.tag(operand) == .alloc_mut or p.tag(operand) == .resolve_inferred_alloc or p.tag(operand) == .make_ptr_const)) return error.UnsupportedExpression;
         var variants: switch_cases.UnionFields = .empty;
-        const fields, const active, const selected = if (local == .tagged_field) blk: {
+        const owner, const fields, const active, const selected = if (local == .tagged_field) blk: {
             const index = frozenTag(local) orelse return null;
             for (local.tagged_field.ty.variants) |v| try variants.put(s.arena, v.name, v.ty);
-            break :blk .{ &variants, index, try switch_cases.selectUnion(s.arena, p.zir, block, &variants, index, null) };
+            break :blk .{ p, &variants, index, try switch_cases.selectUnion(s.arena, p.zir, block, &variants, index, null) };
         } else blk: {
             const ty = if (local == .union_slot) local.union_slot.ty else local.union_value.ty;
             if (ty.tag == null) return error.UnsupportedUnionTag;
             const tag = knownTag(local) orelse return null;
             const labels: SwitchLabels = .{ .sema = s, .owner = i, .ty = .{ .enumeration = tag.ty } };
-            break :blk .{ &ty.fields, tag.index, try switch_cases.selectUnion(s.arena, p.zir, block, &ty.fields, tag.index, labels) };
+            break :blk .{ &ty.file.program, &ty.fields, tag.index, try switch_cases.selectUnion(s.arena, p.zir, block, &ty.fields, tag.index, labels) };
         };
         if (selected.tag_capture) {
             const tag = knownTag(local) orelse return error.UnsupportedUnionTag;
@@ -45841,7 +45892,10 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
         }
         if (selected.capture != .none) {
             const capture = block.payload_capture_placeholder.unwrap() orelse i;
-            var payload: Local = if (selected.capture == .by_ref) blk: {
+            const payload: Local = if (selected.whole_union) blk: {
+                if (selected.capture == .by_ref) return error.UnsupportedExpression;
+                break :blk if (local == .union_value) try local.union_value.snapshot(s) else local;
+            } else if (selected.capture == .by_ref) blk: {
                 if (!by_ref) return error.UnsupportedExpression;
                 const slot = switch (local) {
                     .union_slot => |slot| slot,
@@ -45849,28 +45903,15 @@ fn typeSwitch(s: *Sema, i: Inst.Index) !?switch_cases.Selection {
                     else => return error.UnsupportedExpression,
                 };
                 var value = try slot.field(s, fields.keys()[active], source);
-                if (value == .pointer) slot.ty.captureAlignment(p, slot.storage, slot.alignment, &value.pointer, selected);
+                if (value == .pointer) {
+                    // A receiver's storage belongs to the caller. The call
+                    // restores the local borrow on the returned pointer.
+                    if (p.tag(operand) == .ref_deref and slot.writable) value.pointer.local_storage = false;
+                    slot.ty.captureAlignment(p, slot.storage, slot.alignment, &value.pointer, selected);
+                }
                 break :blk value;
             } else if (local == .tagged_field) try s.variantPayload(local, active) else try s.loadVariant(local, fields.keys()[active]);
-            if (selected.capture_items.len > 1) {
-                if (payload != .integer and payload != .pointer) return error.UnsupportedUnionType;
-                // Equal-width C and Zig integers keep the first label's
-                // identity, independent of which field is active.
-                const first = p.zir.nullTerminatedString(selected.capture_items[0].unwrap().enum_literal);
-                var peer = try p.typeValue(fields.get(first).?).integer();
-                for (selected.capture_items[1..]) |item| {
-                    const name = p.zir.nullTerminatedString(item.unwrap().enum_literal);
-                    const ty = try p.typeValue(fields.get(name).?).integer();
-                    if (payload == .pointer and (!ty.canCoerceTo(peer) or !peer.canCoerceTo(ty))) return error.TypeMismatch;
-                    if (ty.canCoerceTo(peer)) continue;
-                    if (!peer.canCoerceTo(ty)) return error.UnsupportedMixedSign;
-                    peer = ty;
-                }
-                if (payload == .integer) {
-                    payload = .typed(.{ .integer = peer }, try s.coerce(payload.integer, peer));
-                } else payload.pointer.ty = peer;
-            }
-            try s.locals.put(s.arena, capture.toRef(), payload);
+            try s.locals.put(s.arena, capture.toRef(), try s.capturePeer(owner, fields, selected, payload));
         }
         return selected;
     };
@@ -46357,11 +46398,12 @@ const UnionDispatch = struct {
                     } else try s.loadScalar(d.payload, scalar);
                 }
                 if (sel.whole_union) {
+                    if (sel.capture == .by_ref) return error.UnsupportedUnionType;
                     const payload = try s.arena.create(Local);
                     payload.* = value;
                     value = .{ .union_value = .{ .ty = d.ty, .active = index, .payload = payload } };
                 }
-                try s.locals.put(s.arena, (block.payload_capture_placeholder.unwrap() orelse owner).toRef(), value);
+                try s.locals.put(s.arena, (block.payload_capture_placeholder.unwrap() orelse owner).toRef(), try s.capturePeer(&d.ty.file.program, &d.ty.fields, sel, value));
             }
             const target = try switch_cases.statement(sel.index, p.tree, node);
             if (try s.statementArm(owner, target, sel.body, s.body_result orelse .plain_void, depth, null) != null) return error.UnsupportedBody;
@@ -46938,7 +46980,7 @@ fn switchValue(s: *Sema, key: Operand, sw: switch_cases.Switch, depth: u32, cont
         if (context == .scalar and context.scalar == null) if (try s.selectedImport(selected.result)) |value| return value;
         return context.value(s, selected.result, depth + 1);
     }
-    return s.switchArms(key, sw, depth, context);
+    return s.switchArms(key, sw, depth, context, null);
 }
 
 // In `if (ok) break :label value; ... return fallback;` only the break
@@ -47027,7 +47069,7 @@ fn guardedSwitch(s: *Sema, i: Inst.Index, ret: Inst.Index, result: Program.Resul
     const last = sw.cases.len - 1;
     sw.fallback = sw.cases[last].arm;
     sw.cases = sw.cases[0..last];
-    try s.bindConst(i.toRef(), try s.switchArms(key, sw, 0, .{ .scalar = null }));
+    try s.bindConst(i.toRef(), try s.switchArms(key, sw, 0, .{ .scalar = null }, null));
     return false;
 }
 
@@ -47207,7 +47249,34 @@ const IdentityJoin = struct {
     }
 };
 
-fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32, context: ArmContext) anyerror!Local {
+const UnionExpression = struct {
+    slot: UnionSlot,
+    arms: []const switch_cases.UnionArm,
+
+    fn bind(u: UnionExpression, s: *Sema, sw: switch_cases.Switch, index: usize) !void {
+        const active = u.arms[index];
+        if (active.selection.capture == .none) return;
+        const fields = &u.slot.ty.fields;
+        const name = fields.keys()[active.field];
+        // Read only the active member's bytes before widening to the peer.
+        const value = try u.slot.read(s, try s.unionMemberType(u.slot.ty, name), name);
+        try s.locals.put(s.arena, sw.capture.?.ref, try s.capturePeer(&u.slot.ty.file.program, fields, active.selection, value));
+    }
+};
+
+fn unionExpression(s: *Sema, owner: Inst.Index, slot: UnionSlot, depth: u32, expected: ?Program.Scalar) !Local {
+    const zir = s.file.program.zir;
+    const block = zir.getSwitchBlock(owner);
+    const tag = slot.ty.tag orelse return error.UnsupportedUnionTag;
+    const labels: SwitchLabels = .{ .sema = s, .owner = owner, .ty = .{ .enumeration = tag } };
+    const arms = try switch_cases.unionArms(s.arena, zir, block, &slot.ty.fields, 63 - depth, labels);
+    for (arms) |arm| if (arm.selection.tag_capture or arm.selection.capture == .by_ref or (arm.selection.whole_union and arm.selection.capture != .none)) return error.UnsupportedExpression;
+    const sw = try s.unionCases(owner, arms, tag);
+    const key = try s.loadTag(slot.ptr, slot.storage.tag_offset orelse return error.UnsupportedUnionTag, tag);
+    return s.switchArms(.typed(tag.tag, key.enum_value.ref), sw, depth, .{ .scalar = expected }, .{ .slot = slot, .arms = arms });
+}
+
+fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32, context: ArmContext, captured: ?UnionExpression) anyerror!Local {
     var sw = original;
     defer s.endSwitchCapture(sw);
     // Traps contribute no peer or join operand. If the default traps,
@@ -47252,7 +47321,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
         }
         const arm = &arms[live];
         live += 1;
-        try s.bindSwitchCapture(key, sw, case.arm);
+        if (captured) |u| try u.bind(s, sw, index) else try s.bindSwitchCapture(key, sw, case.arm);
         if (address_join) |*j| {
             const pair = try j.arm(s, case.arm.result, depth + 1);
             arm.* = .{ .split = split, .yes = try s.endArm(pair[0]), .second = pair[1] };
@@ -47341,7 +47410,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
     arms.len = live;
     if (enumeration != null and (word != null or plain_enum != null)) return error.TypeMismatch;
     if (plain_enum != null and word != null) return error.TypeMismatch;
-    try s.bindSwitchCapture(key, sw, sw.fallback);
+    if (captured) |u| try u.bind(s, sw, sw.cases.len - @intFromBool(trap_default)) else try s.bindSwitchCapture(key, sw, sw.fallback);
     if (live == 0) return context.value(s, sw.fallback.result, depth + 1);
     if (address_join != null or identities != null or (float != null and Program.floatWidth(float.?) == null)) {
         var pair = if (address_join) |*j| try j.arm(s, sw.fallback.result, depth + 1) else blk: {

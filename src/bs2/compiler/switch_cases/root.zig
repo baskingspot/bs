@@ -188,8 +188,9 @@ pub fn unionArms(arena: Allocator, zir: Zir, block: Zir.UnwrappedSwitchBlock, fi
         if (ty == .noreturn_type) continue;
         const sel = try selectUnion(arena, zir, block, fields, field, labels);
         if (sel.body.len == 0) return error.UnsupportedBody;
-        // A grouped non-inline capture must have a single peer type.
-        if (sel.capture != .none and sel.capture_items.len > 1) for (sel.capture_items) |item| {
+        // Embedded variants require identical storage. For standalone
+        // unions Sema coerces each active field to the group's peer type.
+        if (@TypeOf(labels) == @TypeOf(null) and sel.capture != .none and sel.capture_items.len > 1) for (sel.capture_items) |item| {
             const name = zir.nullTerminatedString(item.unwrap().enum_literal);
             if (fields.get(name).? != ty) return error.UnsupportedUnionType;
         };
@@ -240,7 +241,6 @@ fn selectNamed(zir: Zir, block: Zir.UnwrappedSwitchBlock, members: anytype, seen
             if (seen.isSet(index)) return error.UnsupportedExpression;
             seen.set(index);
             if (is_union) {
-                if (!block.has_continue and !info.is_inline and c.item_infos.len != 1 and (info.has_tag_capture or (info.capture != .none and members.values()[index] == .void_type))) return error.UnsupportedExpression;
                 if (index != key) continue;
             } else {
                 if (members.values()[index] != key) continue;
@@ -255,7 +255,7 @@ fn selectNamed(zir: Zir, block: Zir.UnwrappedSwitchBlock, members: anytype, seen
     const covered = exhaustive and seen.count() == seen.capacity();
     if (covered != (block.else_case == null)) return error.UnsupportedExpression;
     if (block.else_case) |other| {
-        if (!(is_union and (other.is_inline or block.has_continue)) and (is_union or selected == null) and (other.capture != .none or other.has_tag_capture)) return error.UnsupportedExpression;
+        if (!is_union and selected == null and (other.capture != .none or other.has_tag_capture)) return error.UnsupportedExpression;
     }
     if (selected) |sel| return sel;
     const other = block.else_case.?;

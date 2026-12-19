@@ -7660,6 +7660,8 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             .{ .record = self.? }
         else if (external or (decl.linkage == .@"export" and passing.isC()))
             try p.externType(ref, passing)
+        else if (passing.isSlice() and p.countType(ref) != null)
+            .{ .scalar = .{ .integer = p.countType(ref).? } }
         else if (ref.toIndex() != null and (passing == .slice or passing == .mutable_slice or
             ((passing == .many or passing == .mutable_many) and p.namedSignatureType(ref.toIndex().?))))
         blk: {
@@ -7687,7 +7689,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             if (p.tag(i) == .decl_val) if (try resolver.siblingResult(ref)) |sibling| if (sibling == .record) break :blk .{ .record = sibling.record };
             if (try resolver.packedPointee(ref, index == 0 and passing == .writable))
                 break :blk try resolver.resolve(&sig, index, ref, &passing);
-            if (!c_abi and passing == .read_only and names.isThis(&p.zir, ref)) {
+            if (!c_abi and names.isThis(&p.zir, ref)) {
                 if (resolver.enclosing) |scope| if (p.data(scope.owner).extended.opcode == .union_decl)
                     break :blk try resolver.resolve(&sig, index, ref, &passing);
             }
