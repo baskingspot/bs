@@ -3226,6 +3226,30 @@ test "nested value blocks keep the break value on either side of a return" {
     , "start", 23);
 }
 
+test "a loop fallback in an inline function can return without crossing the break join" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try checkSource(&s,
+        \\inline fn find(n: u8, stop: u8) usize {
+        \\    const x: u8 = found: {
+        \\        var i: u8 = 0;
+        \\        while (i < n) : (i += 1) {
+        \\            if (i == stop) break :found i;
+        \\        }
+        \\        break :found if (n == stop) return 0 else i;
+        \\    };
+        \\    return x + 10;
+        \\}
+        \\fn run(n: u8, stop: u8) usize { return find(n, stop); }
+        \\export fn start() u8 {
+        \\    if (run(3, 1) != 11) return 1;
+        \\    if (run(3, 3) != 0) return 2;
+        \\    if (run(3, 4) != 13) return 3;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
 test "a while saves the enclosing block result before cleanup and skips the fallback" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

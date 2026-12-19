@@ -44647,11 +44647,27 @@ const LoopValue = struct {
                 try s.endTrap();
                 try s.beginElse(split);
             } else {
-                const yes = try s.endArm(try v.arm(s, operand));
-                try s.beginElse(split);
-                const no = try s.endArm(param);
+                const pending = s.early_returns.items.len;
+                const value = try v.arm(s, operand);
                 const ty = v.ty orelse return error.UnsupportedExpression;
-                v.ref = try s.merge(split, yes, no, ty.storage());
+                if (pending == s.early_returns.items.len) {
+                    const yes = try s.endArm(value);
+                    try s.beginElse(split);
+                    v.ref = try s.merge(split, yes, try s.endArm(param), ty.storage());
+                } else {
+                    // Only exhaustion evaluates the fallback. Carry its inline
+                    // return past the break join before resuming it.
+                    s.values.items[param].width = ty.storage();
+                    const width = s.body_result.?.storage().integer();
+                    const live = [3]ir.Ref{ zero, try s.coerce(.{ .literal = 0 }, width), value };
+                    const words = try s.joinReturnArms(pending, 3, .{ active, undefined, param }, live, s.variables);
+                    const yes = try s.endArm(words[0]);
+                    try s.beginElse(split);
+                    const skipped = [3]ir.Ref{ zero, try s.coerce(.{ .literal = 0 }, width), param };
+                    const joined = try s.mergeWords(split, yes, try s.endArm(zero), 3, words, skipped);
+                    try s.resumeGuardedReturn(joined[0], joined[1]);
+                    v.ref = joined[2];
+                }
             }
         }
         const ty = try v.resolveLiterals(s);
