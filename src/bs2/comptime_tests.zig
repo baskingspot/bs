@@ -1765,6 +1765,30 @@ test "comptime ranges check discarded prototypes and charge each repeat" {
     try testing.expectEqual(prefix.len + 4, s.diagnostic.?.span.start);
 }
 
+test "a folded return iterates reflected names in declaration order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn Box(comptime V: type) type {
+        \\    return struct {
+        \\        inline fn read() usize {
+        \\            comptime {
+        \\                const names = @typeInfo(V).@"enum".field_names;
+        \\                var n: usize = 0;
+        \\                for (names) |name| n = n * 10 + name.len;
+        \\                return n;
+        \\            }
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() usize {
+        \\    const E = @Enum(u8, .exhaustive, &.{"red", "green", "blue"}, &.{3, 7, 12});
+        \\    return Box(E).read();
+        \\}
+    ;
+    try tests.checkSource(&s, source, "start", 354);
+}
+
 test "quota operands fold calls inside comptime blocks only" {
     var s = Session.init(gpa);
     defer s.deinit();

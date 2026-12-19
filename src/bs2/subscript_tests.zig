@@ -10,6 +10,50 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "folded enum arrays retain the nominal lane through reflected pointer captures" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\fn Box(comptime V: type) type {
+        \\    return struct {
+        \\        inline fn read() u8 {
+        \\            comptime {
+        \\                const names = @typeInfo(V).@"enum".field_names;
+        \\                var vals: [names.len]V = undefined;
+        \\                for (&vals, @typeInfo(V).@"enum".field_values) |*x, i| x.* =
+    ;
+    const cast = " @fromBackingInt(@intCast(i))";
+    const suffix = "; return @backingInt(vals[";
+    const entry = "]); } } }; } export fn start() u8 { const E = ";
+    const ty = "@Enum(u8, .exhaustive, &.{\"red\", \"green\", \"blue\"}, &.{3, 7, 12})";
+    const end = "; return Box(E).read(); }";
+    const read = suffix ++ "1" ++ entry ++ ty ++ end;
+    try tests.checkSource(&s, prefix ++ cast ++ read, "start", 7);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ " @as(" ++ ty ++ "," ++ cast ++ ")" ++ read, "start"));
+    try testing.expectError(error.InvalidEnumTag, s.begin(prefix ++ " @fromBackingInt(@as(u8, @intCast(i)) + 1)" ++ read, "start"));
+    try tests.checkSource(&s, prefix ++ cast ++ suffix ++ "0" ++ entry ++ "@Enum(u0, .exhaustive, &.{\"one\"}, &.{0})" ++ end, "start", 0);
+}
+
+test "a reflected name subrange copies descriptors without changing the original" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u8 {
+        \\    const E = @Enum(u8, .exhaustive, &.{"red", "green", "blue"}, &.{3, 7, 12});
+        \\    const names = @typeInfo(E).@"enum".field_names;
+        \\    var a: [2][]const u8 = names[1..
+    ;
+    const suffix =
+        \\].*;
+        \\    a[0] = a[1];
+        \\    return a[0][2] + names[1][0];
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "names.len" ++ suffix, "start", 'u' + 'g');
+    try testing.expectError(error.ArrayLengthMismatch, s.begin(prefix ++ "2" ++ suffix, "start"));
+    try testing.expectError(error.IndexOutOfBounds, s.begin(prefix ++ "4" ++ suffix, "start"));
+}
+
 test "tuple array reads use padded stride and copy the element before mutation" {
     var s = Session.init(gpa);
     defer s.deinit();

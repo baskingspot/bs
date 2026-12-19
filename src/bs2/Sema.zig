@@ -2587,11 +2587,15 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                     if (array.sentinel != .none) return error.UnsupportedBody;
                     const query: LayoutQuery = .{ .sema = s, .file = s.file };
                     const len = try query.length(array.len, 0);
-                    const lane = try (try s.boundType(array.elem_type)).integer();
+                    const enumeration = try s.enumTarget(array.elem_type);
+                    const lane = if (enumeration) |e| e.tag else try (try s.boundType(array.elem_type)).integer();
                     if (lane.bits() > 64 or len > max_vector_lanes) return error.UnsupportedBody;
                     const values = try s.arena.alloc(?Literal, len);
                     @memset(values, null);
-                    try s.locals.put(s.arena, store.lhs, .{ .comptime_array = .{ .runtime_depth = s.runtime_depth, .slots = .{ .integers = .{ .lane = lane, .values = values } } } });
+                    try s.locals.put(s.arena, store.lhs, .{ .comptime_array = .{
+                        .runtime_depth = s.runtime_depth,
+                        .slots = if (enumeration) |e| .{ .tags = .{ .ty = e, .values = values } } else .{ .integers = .{ .lane = lane, .values = values } },
+                    } });
                     continue;
                 };
                 const initial_value = try s.typedAggregate(target, store.rhs, &components);
@@ -13869,6 +13873,7 @@ fn enumTarget(s: *Sema, target: Inst.Ref) anyerror!?*const Enum {
         const ptr = s.resultLocationPtr(i) catch return null;
         if (s.variables.get(ptr)) |v| return v.enum_type;
         if (s.locals.get(ptr)) |v| if (v == .enum_slot) return v.enum_slot.ty;
+        if (s.pointerLocal(ptr)) |v| if (v == .comptime_element and v.comptime_element.array.slots == .tags) return v.comptime_element.array.slots.tags.ty;
         if (try s.resultField(ptr, 0)) |field| if (field.ty == .tag) return s.fieldEnum(field.record, field.ty);
     };
     if (ref.toIndex()) |i| if (isTypeQuery(p, i)) try s.bindLocal(ref);
@@ -22454,6 +22459,23 @@ fn arrayInitializer(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref) !Local {
     const p = &s.file.program;
     const i = rhs.toIndex().?;
     const bound = s.locals.get(rhs);
+    // Copy the descriptors straight into the destination. The reflected
+    // names themselves remain immutable, with no temporary array address.
+    if (bound == null and p.tag(i) == .deref) names_copy: {
+        const slice = p.data(i).un_node.operand.toIndex() orelse break :names_copy;
+        if (p.tag(slice) != .slice_end or s.locals.contains(slice.toRef())) break :names_copy;
+        const op = subscript.read(&p.zir, slice).?;
+        const source = s.locals.get(referenceBase(p, op.slice_end.lhs)) orelse break :names_copy;
+        if (source != .field_names) break :names_copy;
+        const fields = source.field_names;
+        const start, const end = try s.comptimeSliceBounds(op, op.slice_end.start, 2, fields.len());
+        const seq = try s.arrayStorage(string_element, end - start, null);
+        for (start..end, 0..) |index, slot| {
+            const name = (try s.fieldNameValue(fields, index)).sequence;
+            try s.storePair(seq.ptr, @intCast(slot * string_element.layout().size), name.ptr, name.len);
+        }
+        return s.checkArrayValue(ty, .{ .sequence = seq });
+    }
     // Borrow a direct dereference so coercion drops an erased sentinel before allocation.
     const value = bound orelse if (p.tag(i) == .deref)
         Local{ .sequence = try borrowArray(try s.infer(p.data(i).un_node.operand, 2, null)) }
@@ -27210,6 +27232,12 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         const index = try s.tupleIndex(start_ref, depth, base.function_records.len);
         return .{ .function_record = base.function_records[index] };
     }
+    if (base == .comptime_array and base.comptime_array.slots == .tags and op == .elem_ptr_load) {
+        const tags = base.comptime_array.slots.tags;
+        const index = try s.tupleIndex(start_ref, depth, tags.values.len);
+        const value = tags.values[index] orelse return error.Uninitialized;
+        return .{ .enum_value = .{ .ty = tags.ty, .ref = try s.add(try s.constant(value, tags.ty.tag)) } };
+    }
     if (base == .array_snapshot and op == .slice_end) {
         const cell = base.array_snapshot.cell;
         if (cell.contents == .types) return error.UnsupportedExpression;
@@ -27871,11 +27899,16 @@ const LiteralView = struct {
 const InlineArray = struct {
     const Type = struct { ref: Inst.Ref, scope: ?names.Container = null };
     runtime_depth: u32,
-    slots: union(enum) { integers: struct { lane: Int, values: []?Literal }, names: []?[]const u8, types: []?Type },
+    slots: union(enum) {
+        integers: struct { lane: Int, values: []?Literal },
+        tags: struct { ty: *const Enum, values: []?Literal },
+        names: []?[]const u8,
+        types: []?Type,
+    },
 
     fn len(a: InlineArray) usize {
         return switch (a.slots) {
-            .integers => |ints| ints.values.len,
+            inline .integers, .tags => |items| items.values.len,
             .names => |items| items.len,
             .types => |items| items.len,
         };
@@ -31261,6 +31294,10 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
                     const ref = try s.scalarValue(.{ .integer = ints.lane }, store.rhs, 0);
                     ints.values[elem.index] = s.knownInt(.typed(ints.lane, ref)) orelse return error.RuntimeArgument;
                 },
+                .tags => |tags| {
+                    const ref = try s.enumFieldValue(tags.ty, store.rhs, 0);
+                    tags.values[elem.index] = s.knownInt(.typed(tags.ty.tag, ref)) orelse return error.RuntimeArgument;
+                },
                 .names => |items| items[elem.index] = try s.stringArgument(store.rhs, 0),
                 .types => |items| {
                     const value = try s.typeInitializer(store.rhs) orelse return error.Uninitialized;
@@ -32924,7 +32961,7 @@ const ForInputs = struct {
             const iterable = if (f.unroll) try s.infer(elem.iterable, 0, null) else try s.loopInput(base);
             if (elem.by_ref) item.borrow = elem.iterable;
             if (ReflectedList.from(iterable)) |list| {
-                if (s.type_result) f.unroll = true;
+                if (s.type_result or s.folded_return != null) f.unroll = true;
                 if (!f.unroll or elem.by_ref) return error.UnsupportedBody;
                 item.len = try s.coerce(.{ .literal = list.len() }, usize_type);
                 item.value = .{ .reflected = list };
