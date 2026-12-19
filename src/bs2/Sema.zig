@@ -2638,6 +2638,13 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                     }
                     const lane = try (try s.boundType(array.elem_type)).scalar();
                     if (lane != .float and (lane != .integer or lane.integer.bits() > 64)) return error.UnsupportedBody;
+                    // A wrapper executes stores and borrows in one frame. A
+                    // folded expansion discards its IR and needs literal lanes.
+                    if (s.outer != null and lane == .integer) {
+                        const seq = try s.arrayStorage(.{ .scalar = lane }, len, null);
+                        try s.bindMutableAggregate(store.lhs, .{ .sequence = seq });
+                        continue;
+                    }
                     if (len > max_vector_lanes) return error.UnsupportedBody;
                     const values = try s.arena.alloc(?u64, len);
                     @memset(values, null);
@@ -6665,7 +6672,13 @@ const LayoutQuery = struct {
             const value = try q.sema.scalarExpr(q.file, ref, ctx.walk, depth, ctx.baseline);
             if (value != .integer) return error.TypeMismatch;
             break :blk value.integer.number;
-        } else q.sema.knownInt(try q.sema.expression(ref, depth, usize_type)) orelse return error.RuntimeArgument;
+        } else blk: {
+            const s = q.sema;
+            const value = try s.expression(ref, depth, usize_type);
+            if (s.knownInt(value)) |known| break :blk known;
+            if (s.outer == null or s.evaluation.depth == 0 or s.query_depth != 0 or s.replaying) return error.RuntimeArgument;
+            break :blk try s.evaluation.dimension(s, try s.coerce(value, usize_type));
+        };
         return std.math.cast(u64, n) orelse error.Overflow;
     }
 
@@ -12515,7 +12528,7 @@ const NamedParams = struct {
         return params.runtimeResult(try params.computedType(decl, call, instance));
     }
 
-    pub fn runtimeResult(params: *NamedParams, result: CallResult) !Program.Result {
+    fn runtimeResult(params: *NamedParams, result: CallResult) !Program.Result {
         if (result == .factory) return .{ .record = try params.sema.factoryLayout(result.factory) };
         if (result != .type_value) return error.UnsupportedSignature;
         if (result.type_value == .array_pointer) {
@@ -28655,7 +28668,7 @@ fn memoryLoop(s: *Sema, seq: Sequence, input: MemoryInput, reverse: bool) anyerr
     const header = std.math.cast(ir.Ref, s.blocks.items.len + 1) orelse return error.FunctionTooLarge;
     const initial = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
     try s.arguments.append(s.arena, if (reverse) seq.len else zero);
-    const index = try s.add(.{ .width = .qword, .kind = .{ .loop_param = undefined } });
+    const index = try s.add(.{ .width = .qword, .kind = .{ .loop_param = .{ .entry = header - 1, .guard = 0, .back = 0 } } });
     try s.blocks.append(s.arena, .{ .line = s.debugLine(), .end = index, .exit = .{ .enter = .carry(header, initial, 1) } });
     const guard = (try s.compare(if (reverse) .gt else .lt, index, if (reverse) zero else seq.len, usize_type)).runtime;
     const at = if (reverse) (try s.binary(.sub, usize_type, .typed(usize_type, index), .{ .literal = 1 })).value.ref else index;
@@ -33729,7 +33742,7 @@ fn enterLoop(s: *Sema, header: ir.Ref, carried: []const *ir.Ref) !ir.Ref {
     for (carried) |current| {
         try s.arguments.append(s.arena, current.*);
         const width = s.values.items[current.*].width;
-        current.* = try s.add(.{ .width = width, .kind = .{ .loop_param = undefined } });
+        current.* = try s.add(.{ .width = width, .kind = .{ .loop_param = .{ .entry = header - 1, .guard = 0, .back = 0 } } });
     }
     try s.blocks.append(s.arena, .{ .line = s.debugLine(), .end = end, .exit = .{ .enter = .carry(header, initial, @intCast(carried.len)) } });
     return end;
@@ -37993,7 +38006,8 @@ fn compare(s: *Sema, op: std.math.CompareOperator, left: ir.Ref, right: ir.Ref, 
 fn runtimeCompare(s: *Sema, op: std.math.CompareOperator, left: ir.Ref, right: ir.Ref, ty: Int) !Edge {
     const end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
     const first = std.math.cast(ir.Ref, s.blocks.items.len + 1) orelse return error.FunctionTooLarge;
-    try s.blocks.append(s.arena, .{ .line = s.debugLine(), .end = end, .exit = .{ .branch = .{ .op = op, .signed = ty.signedness() == .signed, .lhs = left, .rhs = right, .yes = first, .no = undefined } } });
+    // Zero cannot be a forward edge. A layout query can see this open arm.
+    try s.blocks.append(s.arena, .{ .line = s.debugLine(), .end = end, .exit = .{ .branch = .{ .op = op, .signed = ty.signedness() == .signed, .lhs = left, .rhs = right, .yes = first, .no = 0 } } });
     return .{ .runtime = first - 1 };
 }
 
@@ -38276,7 +38290,7 @@ fn intCast(s: *Sema, input: Operand, to: Int, checked: bool) !ir.Ref {
 fn endArm(s: *Sema, value: ir.Ref) !ir.Ref {
     const index = std.math.cast(ir.Ref, s.blocks.items.len) orelse return error.FunctionTooLarge;
     const end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
-    try s.blocks.append(s.arena, .{ .line = s.debugLine(), .end = end, .exit = .{ .jump = .{ .value = value, .target = undefined } } });
+    try s.blocks.append(s.arena, .{ .line = s.debugLine(), .end = end, .exit = .{ .jump = .{ .value = value, .target = 0 } } });
     return index;
 }
 
@@ -42955,12 +42969,20 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             receiver_writable = obj.record.writable(base);
             if (obj.record.ty.factory) |factory| {
                 const self = if (s.caller.context(s.symbols)) |c| c.factory.record else null;
-                if (factory.origin == .local or factory.parent != null) {
+                const borrowed = self != obj.record.ty and borrowsEnum(factory.args);
+                if (factory.origin == .local or factory.parent != null or borrowed) {
                     const file = s.files.by_path.get(obj.record.ty.file).?;
-                    const e = try s.symbols.create(Files.Decl.Enclosing);
+                    // The method expands here. As at the factory call, a
+                    // borrowed enum cannot enter a persistent linkage name.
+                    const e = try (if (borrowed) s.arena else s.symbols).create(Files.Decl.Enclosing);
                     e.* = .{
                         .source = if (factory.origin == .local) factory.origin.local.source else file.declaration(factory.origin.file).source(),
-                        .prefix = if (factory.parent != null) (try s.recordTypeArgument(obj.record.ty)).symbol else factory.origin.local.prefix,
+                        .prefix = if (factory.parent != null)
+                            (try s.recordTypeArgument(obj.record.ty) orelse return error.UnsupportedSignature).symbol
+                        else if (factory.origin == .local)
+                            factory.origin.local.prefix
+                        else
+                            try s.arena.print(":name:{s}:{d}", .{ s.caller.symbol, @backingInt(i) }),
                         .owner = factory.owner,
                         .factory = factory,
                         .factory_file = file,
@@ -51735,7 +51757,7 @@ fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, second: V
     if (arm_value == .record and arm_value.record.borrow != .none) {
         var a = try FieldAddress.fromLocal(arm_value);
         const yes = try s.endArm(a.ptr);
-        try s.beginElse(split);
+        try second.beginElse(s, split);
         const b = try FieldAddress.fromLocal(try s.conditionalOperand(else_ref, depth + 1, null, null));
         if (!a.matches(b.elem)) return error.TypeMismatch;
         a.ptr = try s.merge(split, yes, try s.endArm(b.ptr), .qword);

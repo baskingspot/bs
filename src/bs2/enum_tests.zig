@@ -1139,6 +1139,31 @@ test "borrowed enum factories read their sibling pointer defaults across edits" 
     try tests.checkSource(&s, prefix ++ "15" ++ suffix, "start", 15);
 }
 
+test "a method on a comptime result returns its factory's optional enum" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        n: u8,
+        \\        inline fn make() @This() {
+        \\            comptime { return .{ .n = 3 }; }
+        \\        }
+        \\        fn get(self: @This()) ?T {
+        \\            if (self.n == 3) return .ok;
+        \\            return null;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    const E = @Enum(u8, .exhaustive, &.{"ok"}, &.{
+    ;
+    const tail = " = Box(E).make().get().?; return @backingInt(x); }";
+    try tests.checkSource(&s, head ++ "4}); const x: E" ++ tail, "start", 4);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "4}); const B = @Enum(u8, .exhaustive, &.{\"ok\"}, &.{4}); const x: B" ++ tail, "start"));
+    try tests.checkSource(&s, head ++ "9}); const x: E" ++ tail, "start", 9);
+}
+
 test "returned structs borrow enum identities through a forwarding factory" {
     var s = Session.init(gpa);
     defer s.deinit();

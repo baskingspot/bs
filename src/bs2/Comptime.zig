@@ -335,6 +335,59 @@ pub const Outputs = struct {
 
 pub const Initializer = struct { ty: ?*const Program.Record, local: bool };
 
+// A wrapper can need a layout before its final return exists. Only a closed
+// prefix has a unique execution up to the query. Never inspect open loop IR.
+pub fn dimension(ctx: *Comptime, s: *Sema, result: ir.Ref) anyerror!u64 {
+    for (s.blocks.items) |block| switch (block.exit) {
+        .branch => |b| if (b.no == 0) return error.RuntimeArgument,
+        .jump => |j| if (j.target == 0) return error.RuntimeArgument,
+        .trap, .enter, .repeat => {},
+        .ret => return error.RuntimeArgument,
+    };
+    const values = s.values.items;
+    if (ctx.remaining == 0 or values.len > max_values) return error.BudgetExceeded;
+    ctx.remaining -= 1;
+    for (values) |v| switch (v.kind) {
+        .parameter => return error.RuntimeArgument,
+        .loop_param => |p| if (p.back == 0) return error.RuntimeArgument,
+        else => {},
+    };
+    var arena = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const blocks = try a.alloc(ir.Block, s.blocks.items.len + 1);
+    @memcpy(blocks[0..s.blocks.items.len], s.blocks.items);
+    blocks[blocks.len - 1] = .{ .end = @intCast(values.len), .exit = .{ .ret = result } };
+    const body: ir.Function = .{ .values = values, .arguments = s.arguments.items, .blocks = blocks, .result = .qword };
+    // Calls may fill the wrapper's factory caches, so lower in its arena.
+    // Only execution storage is temporary. The full run owns the visits,
+    // queued queries and branch charges; both runs spend lowering fuel.
+    var graph: Graph = .{ .arena = s.arena, .seals = .{ .arena = a }, .file_initializer = null };
+    graph.mem = .initComptime(try a.alloc(memory.Cell, 65536));
+    graph.mem.seals = &graph.seals;
+    const quota = ctx.quota;
+    const left = ctx.branches_left;
+    const checked = ctx.checked_namespaces;
+    ctx.checked_namespaces = try checked.clone(ctx.scratch);
+    const templates = ctx.templates.items.len;
+    const queries = ctx.queries.items.len;
+    const sites = ctx.overflow_sites.items.len;
+    const snapshots = ctx.snapshots.items.len;
+    defer {
+        ctx.checked_namespaces = checked;
+        ctx.templates.shrinkRetainingCapacity(templates);
+        ctx.queries.shrinkRetainingCapacity(queries);
+        ctx.overflow_sites.shrinkRetainingCapacity(sites);
+        ctx.snapshots.shrinkRetainingCapacity(snapshots);
+    }
+    const wrapper = try graph.bind(s, body);
+    const run = try execute(a, &graph, s, wrapper);
+    // Keep the active quota on failure for the diagnostic.
+    ctx.quota = quota;
+    ctx.branches_left = left;
+    return run.bits;
+}
+
 pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Index, initializer: ?Initializer) anyerror!Value {
     // Nested explicit expressions recurse through Sema. Ordinary recursion
     // uses the interpreter's bounded frame stack instead of the host stack.
@@ -367,6 +420,12 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
     };
     var graph: Graph = .{ .arena = a, .seals = .{ .arena = a }, .file_initializer = if (receiver != null) .{ .path = owner.file.path, .root = root } else null };
     const wrapper = try graph.lower(parent, owner, .{ .wrapper = .{ .root = root, .initializer = initializer } });
+    const run = try execute(a, &graph, parent, wrapper);
+    return finish(ctx, parent, &graph, run.bits, run.slots);
+}
+
+fn execute(a: Allocator, graph: *Graph, parent: *Sema, wrapper: ir.Program.Definition) anyerror!struct { bits: u64, slots: []const u64 } {
+    const ctx = parent.evaluation;
     const frames = try a.alloc(ir.Frame, 4);
     const scratch = try a.alloc(u64, @min(max_values, @max(64, wrapper.body.values.len + ir.max_arguments)));
     // Forward branches (including short-circuit predicates) consume fuel
@@ -422,6 +481,11 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
             try machine.enter(@intCast(slot.index + 1), def.body, def.data);
         },
     };
+    return .{ .bits = bits, .slots = machine.scratch };
+}
+
+fn finish(ctx: *Comptime, parent: *Sema, graph: *Graph, bits: u64, slots: []const u64) !Value {
+    const a = graph.arena;
     // Qualified namespace names can belong to the evaluation arena.
     const reached = try parent.arena.dupe(Files.Namespace, graph.reached.items);
     for (reached) |*ns| if (ns.name) |name| {
@@ -443,7 +507,7 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
         .words => |ty| .{ .result = .{ .words = .{ .ty = ty, .bytes = try readBytes(parent.symbols, &graph.mem, bits, Program.wordBytes(ty)) } }, .bits = 0 },
         .optional_bytes => |slot| blk: {
             if (bits == 0) break :blk .{ .result = .{ .optional_bytes = null }, .bits = 0 };
-            const len = try graph.mem.load(machine.scratch[slot], 8);
+            const len = try graph.mem.load(slots[slot], 8);
             if (len > max_values) return error.NoSpaceLeft;
             break :blk .{ .result = .{ .optional_bytes = try readBytes(parent.arena, &graph.mem, bits, len) }, .bits = 0 };
         },
@@ -458,11 +522,11 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
             break :blk .{ .result = .{ .vector = .{ .numbers = .{ .ty = v, .lanes = lanes } } }, .bits = 0 };
         },
         .extended => |x| blk: {
-            const raw = @as(u128, machine.scratch[x.hi]) << 64 | bits;
+            const raw = @as(u128, slots[x.hi]) << 64 | bits;
             break :blk .{ .result = .{ .extended_float = .fromBits(x.ty, raw) }, .bits = 0 };
         },
         .wide => |w| blk: {
-            const absent = try graph.mem.load(machine.scratch[w.status], 1) != 0;
+            const absent = try graph.mem.load(slots[w.status], 1) != 0;
             break :blk .{ .result = .{ .optional_int = .{ .ty = w.ty, .bits = if (absent) null else bits } }, .bits = 0 };
         },
         .array => |arr| blk: {
@@ -476,7 +540,7 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
             // fields alongside the literals in the caller's type storage.
             const fields = try ctx.scratch.dupe(Program.TupleField, out.shape.fields);
             for (fields, out.refs) |*field, ref| if (ref) |slot| {
-                const word = machine.scratch[slot];
+                const word = slots[slot];
                 field.fixed = switch (field.ty) {
                     .layout_int => |int| .{ .bytes = try readBytes(parent.symbols, &graph.mem, word, Program.wordBytes(int)) },
                     .vector => |v| vector: {
@@ -491,7 +555,7 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
         .record => |ty| blk: {
             const out = try parent.arena.create(RecordOutput);
             out.* = .{ .ty = ty, .words = .empty };
-            try out.read(parent.arena, parent, &graph, bits);
+            try out.read(parent.arena, parent, graph, bits);
             break :blk .{ .result = .{ .record = out }, .bits = 0 };
         },
     };
@@ -499,7 +563,7 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
         // Stage writeback in scratch. Keep only changed bytes in the caller:
         // an iterator often retains its entire input across every poll.
         var next: RecordOutput = .{ .ty = r.state.ty, .words = .empty };
-        try next.read(a, parent, &graph, machine.scratch[r.ptr]);
+        try next.read(a, parent, graph, slots[r.ptr]);
         for (r.state.words.items, next.words.items) |old, *word| {
             const bytes = word.bytes orelse continue;
             word.bytes = if (std.mem.eql(u8, old.bytes.?, bytes)) old.bytes else try parent.arena.dupe(u8, bytes);
@@ -627,8 +691,6 @@ const Graph = struct {
             }
             return err;
         };
-        // Block addresses are stable once lowering finishes, through evaluation.
-        for (sema.failures.items) |failure| try g.failures.put(a, &body.blocks[failure.block], failure);
         try sema.orderedTargets(&g.targets);
         for (g.targets.items) |target| try g.reached.appendSlice(a, target);
         // @TypeOf and table slots demand bodies without executing a call.
@@ -643,6 +705,13 @@ const Graph = struct {
             decl.instance = try Program.Argument.cloneForQuery(ctx.symbols, decl.instance, &owner.file.program);
             try ctx.queries.append(ctx.scratch, decl.*);
         }
+        return g.bind(&sema, body);
+    }
+
+    fn bind(g: *Graph, sema: *Sema, body: ir.Function) !ir.Program.Definition {
+        const a = g.arena;
+        const ctx = sema.evaluation;
+        for (sema.failures.items) |failure| try g.failures.put(a, &body.blocks[failure.block], failure);
         var calls: std.ArrayList(ir.Program.Target) = .empty;
         var data: []u64 = &.{};
         var cursor: usize = 0;
@@ -699,9 +768,9 @@ const Graph = struct {
                     // Identities are opaque, never dereferenced. The virtual
                     // table can start at zero since no error has offset zero.
                     .error_base => 0,
-                    .error_name => |name| try (try parent.files.errorCodes(ctx.symbols)).encode(name),
+                    .error_name => |name| try (try sema.files.errorCodes(ctx.symbols)).encode(name),
                     .error_strings => g.error_strings orelse blk: {
-                        const codes = try parent.files.errorCodes(ctx.symbols);
+                        const codes = try sema.files.errorCodes(ctx.symbols);
                         g.error_strings = try g.mem.input(try codes.nameTable(a), 8);
                         break :blk g.error_strings.?;
                     },

@@ -11,6 +11,76 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "array layout observes the executed field stores at the query across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const State = struct { max: u32 };
+        \\inline fn size() usize {
+        \\    comptime {
+        \\        var state: State = undefined;
+        \\        state.max = 1;
+        \\        state.max =
+    ;
+    const tail =
+        \\;
+        \\        state.max = if (state.max == 3) 5 else 8;
+        \\        return @sizeOf([state.max + 1]u32);
+        \\    }
+        \\}
+        \\export fn start() usize { return size(); }
+    ;
+    try tests.checkSource(&s, head ++ "3" ++ tail, "start", 24);
+    try tests.checkSource(&s, head ++ "4" ++ tail, "start", 36);
+    try tests.checkSource(&s, head ++ "3" ++ tail, "start", 24);
+}
+
+test "a layout query runs calls against private storage without charging the prefix twice" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const State = struct { max: u32 };
+        \\inline fn size() usize {
+        \\    comptime {
+        \\        var state: State = undefined;
+        \\        set(&state);
+        \\        return @sizeOf([state.max + 1]u32);
+        \\    }
+        \\}
+        \\export fn start() usize { return size(); }
+        \\fn set(p: *State) void {
+    ;
+    const loop = head ++ "var i: usize = 0; while (i < ";
+    const tail = ") : (i += 1) { p.max = 3; } }";
+    try tests.checkSource(&s, loop ++ "600" ++ tail, "start", 16);
+    try tests.checkSource(&s, head ++ "p.max = 6; }", "start", 28);
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(head ++ "set(p); }", "start"));
+    try testing.expectError(error.BranchQuotaExceeded, s.begin(loop ++ "1100" ++ tail, "start"));
+    try tests.checkSource(&s, loop ++ "600" ++ tail, "start", 16);
+}
+
+test "a wrapper lends its computed integer array to a slice parameter" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const State = struct { max: u32 };
+        \\inline fn read() usize {
+        \\    comptime {
+        \\        var state: State = undefined;
+        \\        state.max = 3;
+        \\        var slots: [state.max + 1]u32 = undefined;
+        \\        fill(&slots);
+        \\        return slots[2];
+        \\    }
+        \\}
+        \\export fn start() usize { return read(); }
+        \\fn fill(a: []u32) void {
+    ;
+    try tests.checkSource(&s, head ++ "a[2] = 7; }", "start", 7);
+    try testing.expectError(error.OutOfBounds, s.begin(head ++ "a[4] = 7; }", "start"));
+    try tests.checkSource(&s, head ++ "a[2] = 11; }", "start", 11);
+}
+
 test "a frozen slice table preserves repeated string addresses and rejects mutable backing" {
     var s = Session.init(gpa);
     defer s.deinit();

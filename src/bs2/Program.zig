@@ -7164,7 +7164,10 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
     if (context) |c| if (!info.inferred_error_set and body.len == 3 and generic.captureSlot(p.zir, body[0]) != null and try p.result(body) == body[1].toRef()) {
         if (decl.linkage != .normal or info.ret_ty_is_generic) return error.UnsupportedSignature;
         if (p.tag(body[1]) == .optional_type and p.data(body[1]).un_node.operand == body[0].toRef()) {
-            const elem = try c.factory.capturedArgument(p, body[0]);
+            const arg = try c.factory.capture(p, generic.captureSlot(p.zir, body[0]).?);
+            if (@TypeOf(resolver) != @TypeOf(null) and arg == .inline_enum) return resolver.enumResult(arg.inline_enum, true);
+            if (arg != .type_arg) return error.UnsupportedSignature;
+            const elem = arg.type_arg;
             if (elem == .pointer) return .{ .optional_slice = Result.fromSlice(elem.pointer).slice };
             return .{ .scalar = .{ .optional = if (elem.is(.void_type)) .void_value else try Payload.fromScalar(try elem.scalar()) } };
         }
