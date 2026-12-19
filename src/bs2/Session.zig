@@ -1394,7 +1394,9 @@ const Snapshot = struct {
             if (u.retention.privateOutput() != null) outputs = true;
             if (u.retention.check_frame) |site| {
                 if (frames == null) frames = try s.frameProofs(scratch);
-                if (!frames.?[index].closed()) {
+                const frame = frames.?[index];
+                const lent = u.retention.lent_inputs;
+                if (!frame.closed() or (lent.count() != 0 and frame.published(null).intersectWith(lent).count() != 0)) {
                     if (live == null) live = try s.runtimeSymbols(scratch, queue);
                     if (live.?.contains(name)) return s.rejectRetention(session, name, site);
                     _ = try s.deferred_retention.getOrPutValue(s.arena.allocator(), name, site);

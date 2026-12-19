@@ -1748,6 +1748,7 @@ pub const Retention = struct {
     check_indirect: ?Location,
     // An erased destination can hide a write from the descriptor graph.
     check_frame: ?Location,
+    lent_inputs: call_borrow.Inputs,
     check_expanded: ?Location,
 
     pub const empty: Retention = .{
@@ -1778,6 +1779,7 @@ pub const Retention = struct {
         .callback_casts = .empty,
         .check_indirect = null,
         .check_frame = null,
+        .lent_inputs = .empty,
         .check_expanded = null,
     };
 
@@ -56850,6 +56852,27 @@ const CallArguments = struct {
         return proof.lendsInputs(a.inputs[handle]);
     }
 
+    fn lentByteInput(a: *const CallArguments, s: *const Sema, proof: call_borrow.Expansion, sig: *const Program.Signature) ?u8 {
+        if (sig.result != .plain_void or (s.body_result orelse return null) != .plain_void) return null;
+        // Only the byte view may carry a second borrow into the handle.
+        if (sig.instance.len != 0 or sig.count < 2 or sig.callbacks.count() != 0 or sig.named_params.count() != 0) return null;
+        for (2..sig.count) |i| {
+            if (!sig.runtime(i) or sig.passing[i] != .value or sig.parameter(i).elem != .scalar) return null;
+        }
+        if (a.local_bytes.count() != 1 or !a.local_bytes.isSet(1) or proof.required.count() != 1 or !proof.required.isSet(0)) return null;
+        if (a.records.items.len != 1 or a.records.items[0].local or a.records.items[0].value_slot != 0) return null;
+        if (a.local_scalar or a.local.table or a.local.writable_table or s.values.items[a.inputs[0]].kind != .parameter) return null;
+        const base = s.callbackBase(a.inputs[1]) orelse return null;
+        const input = s.values.items[base].kind;
+        if (input != .parameter) return null;
+        for (proof.values, proof.first..) |v, site| {
+            if (v.kind != .call) continue;
+            if (!proof.dispatches(@intCast(site), a.inputs[1], a.inputs[0])) return null;
+            return input.parameter;
+        }
+        return null;
+    }
+
     // The callback may save an address for use while the caller is live.
     // It must receive the named owner, not a temporary or a projection.
     fn delegates(a: *const CallArguments, s: *const Sema, proof: call_borrow.Expansion, site: ir.Ref) bool {
@@ -57690,6 +57713,18 @@ fn pointerCallback(s: *Sema, ns: Files.Namespace, base: ir.Ref, name: []const u8
     return null;
 }
 
+// Subslice offsets preserve the allocation. Follow only checked
+// pointer arithmetic, not an arbitrary integer expression.
+fn callbackBase(s: *const Sema, ref: ir.Ref) ?ir.Ref {
+    var ptr = ref;
+    while (s.values.items[ptr].kind == .binary) {
+        const op = s.values.items[ptr].kind.binary;
+        if (op.pointer_check != .offset) return null;
+        ptr = op.lhs;
+    }
+    return ptr;
+}
+
 // A runtime callback may save an address and use it while the caller is
 // still active. Only admit the original storage, never a snapshot or an
 // argument temporary. A result that could expose a saved address through
@@ -57709,14 +57744,7 @@ fn callbackBacking(s: *const Sema, sig: *const Program.Signature, args: *const C
         const ty = sig.parameter(index);
         if (ty.passing == .value and ty.elem == .scalar) continue;
         if (ty.passing == .array_value or !(ty.passing.isSingle() or ty.passing.isSlice() or ty.passing.isArray() or ty.passing.isMany())) return false;
-        // Subslice offsets preserve the allocation. Follow only checked
-        // pointer arithmetic, not an arbitrary integer expression.
-        var ptr = frame.inputs[span.start];
-        while (s.values.items[ptr].kind == .binary) {
-            const op = s.values.items[ptr].kind.binary;
-            if (op.pointer_check != .offset) return false;
-            ptr = op.lhs;
-        }
+        const ptr = s.callbackBase(frame.inputs[span.start]) orelse return false;
         switch (s.values.items[ptr].kind) {
             .parameter, .data, .constant => continue,
             .alloc => {
@@ -58032,8 +58060,12 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         if (delegated) {
             check = null;
             if (dispatch == .candidate) s.dispatch = .{ .checked = .{ .start = body_start, .end = s.values.items.len, .handle = frame.inputs[1] } };
-        } else {
-            if (!proof.unused() and !frame.lendsRecords(s, proof, sig.result)) return error.UnsupportedBody;
+        } else if (!proof.unused() and !frame.lendsRecords(s, proof, sig.result)) {
+            // An incoming pointer can name a caller's stack. Closing this
+            // frame alone does not prove the callback leaves it unpublished.
+            const input = frame.lentByteInput(s, proof, sig) orelse return error.UnsupportedBody;
+            if (s.retention.check_frame == null) s.retention.check_frame = check.?;
+            s.retention.lent_inputs.set(input);
         }
         // A helper can start forwarding to an unknown callback on replay.
         for (s.bindings.items[binding_start..]) |*binding| {

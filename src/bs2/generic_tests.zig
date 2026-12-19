@@ -70,6 +70,45 @@ test "fallible generic single pointers keep their lifetime through anytype and b
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "var y: u8 = 1; pool.destroy(&y); return y; }", "start"));
 }
 
+test "an inline vtable dispatch can lend a scalar parameter but cannot publish it" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const View = struct { bytes: []u8, address: usize };
+        \\const Ops = struct { release: *const fn (*anyopaque, []u8) void };
+        \\const Pool = struct {
+        \\    ctx: *anyopaque,
+        \\    ops: *const Ops,
+        \\    inline fn free(self: Pool, buf: []u8) void { self.ops.release(self.ctx, buf); }
+        \\    fn destroy(self: Pool, ptr: anytype) void {
+        \\        const bytes: [*]u8 = @ptrCast(ptr);
+        \\        self.free(bytes[0..1]);
+        \\    }
+        \\};
+        \\fn lend(pool: Pool) u8 {
+        \\    var x: u8 = 40;
+        \\    pool.destroy(&x);
+        \\    return x;
+        \\}
+        \\export fn start() u8 {
+        \\    var dst: View = undefined;
+        \\    return lend(.{ .ctx = &dst, .ops = &.{ .release = release } });
+        \\}
+        \\fn release(ctx: *anyopaque, buf: []u8) void {
+    ;
+    const consume = head ++ "_ = ctx; buf[0] += 2; }";
+    const publish = head ++ "const dst: *View = @ptrCast(@alignCast(ctx)); ";
+    try tests.checkSource(&s, consume, "start", 42);
+    inline for (.{ "dst.bytes = buf; }", "dst.address = @intFromPtr(buf.ptr); }" }) |store| {
+        try testing.expectError(error.UnsupportedBody, s.begin(publish ++ store, "start"));
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        try testing.expectError(error.UnsupportedBody, fresh.begin(publish ++ store, "start"));
+        try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+        try tests.checkSource(&s, consume, "start", 42);
+    }
+}
+
 test "a local method retains its inline caller's type and value after lowering" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
