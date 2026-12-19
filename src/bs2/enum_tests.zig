@@ -1944,6 +1944,24 @@ test "record layout includes a sibling scalar alias and a tagged union of record
     try tests.checkSource(&s, "const Long = struct { bytes: [4]u8, port: u32 };" ++ body, "start", 20);
 }
 
+test "record copies preserve a returned union with an opaque record alternative" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const body =
+        \\const Address = union(enum) { long: Long, short: u16 };
+        \\const Socket = struct { handle: Handle, address: Address, const Handle = u32; };
+        \\fn make(n: u16) Socket { return .{ .handle = 7, .address = .{ .short = n } }; }
+        \\export fn start() u32 {
+        \\    const item = make(513);
+        \\    var copy = item;
+        \\    copy.handle = 11;
+        \\    return item.handle + copy.address.short + @sizeOf(Socket);
+        \\}
+    ;
+    try tests.checkSource(&s, "const Long = struct { bytes: [16]u8, port: u32 };" ++ body, "start", 548);
+    try tests.checkSource(&s, "const Long = struct { bytes: [4]u8, port: u32 };" ++ body, "start", 536);
+}
+
 test "sibling union storage follows imported fields of an inline record payload" {
     var s = Session.init(gpa);
     defer s.deinit();

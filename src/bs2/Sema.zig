@@ -23721,7 +23721,7 @@ fn initVariant(s: *Sema, ptr: ir.Ref, offset: u32, tagged: *const Program.Record
         return false;
     }
     const i = operand.toIndex() orelse return error.TypeMismatch;
-    if (s.locals.contains(operand) or p.tag(i) == .field_ptr_load or p.tag(i) == .block) {
+    if (s.locals.contains(operand) or p.tag(i) == .field_ptr_load or p.tag(i) == .block or p.tag(i) == .call or p.tag(i) == .field_call) {
         const value = try s.infer(operand, depth + 1, null);
         if (value != .tagged_field or !value.tagged_field.ty.sameType(tagged)) return error.TypeMismatch;
         const src = value.tagged_field;
@@ -27045,44 +27045,43 @@ const PointerLayout = struct {
             if (variant.value != null) return error.UnsupportedUnionTag;
             if ((try seen.getOrPut(s.arena, variant.name)).found_existing) return error.DuplicateName;
             var ref = variant.payload;
+            var record: ?Files.Namespace = null;
             if (ref.toIndex()) |i| if (p.tag(i) == .decl_val) {
-                const member = try names.findMember(&p.zir, .file, p.zir.typeDecls(owner), try p.declName(ref)) orelse {
-                    // Record payloads contribute storage but cannot be read as scalar variants.
+                if (try names.findMember(&p.zir, .file, p.zir.typeDecls(owner), try p.declName(ref))) |member| {
+                    const alias = p.zir.getDeclaration(member);
+                    try p.checkDecl(alias);
+                    if (alias.kind != .@"const" or alias.type_body != null or alias.linkage != .normal) return error.UnsupportedSignature;
+                    // A record's declarations do not participate in its storage.
+                    ref = if (namespace.container(&p.zir, alias)) |inst| inst.toRef() else blk: {
+                        const initializer = try p.result(alias.value_body orelse return error.UnsupportedSignature);
+                        if (initializer.toIndex()) |idx| if (p.tag(idx) == .switch_block)
+                            break :blk try s.unionPayloadType(file, owner, ref);
+                        var alias_depth: u32 = 0;
+                        break :blk try s.selectedInitializer(.{ .file = file, .decl = alias, .index = null, .owner = owner }, &walk, &alias_depth);
+                    };
+                } else {
                     var origin: Files.Origin = .empty;
-                    const ns = try s.files.bind(.alias, s.arena, file, .decl(try p.declName(ref)), reached, &origin) orelse return error.UnsupportedSignature;
-                    const layout = try recordStorage(s, ns, null, depth, reached);
-                    variants = null;
-                    payload.size = @max(payload.size, layout.size);
-                    payload.alignment = @max(payload.alignment, layout.alignment);
-                    continue;
-                };
-                const alias = p.zir.getDeclaration(member);
-                try p.checkDecl(alias);
-                if (alias.kind != .@"const" or alias.type_body != null or alias.linkage != .normal) return error.UnsupportedSignature;
-                // A record's declarations do not participate in its storage.
-                ref = if (namespace.container(&p.zir, alias)) |inst| inst.toRef() else blk: {
-                    const initializer = try p.result(alias.value_body orelse return error.UnsupportedSignature);
-                    if (initializer.toIndex()) |idx| if (p.tag(idx) == .switch_block)
-                        break :blk try s.unionPayloadType(file, owner, ref);
-                    var alias_depth: u32 = 0;
-                    break :blk try s.selectedInitializer(.{ .file = file, .decl = alias, .index = null, .owner = owner }, &walk, &alias_depth);
-                };
+                    record = try s.files.bind(.alias, s.arena, file, .decl(try p.declName(ref)), reached, &origin) orelse return error.UnsupportedSignature;
+                }
             };
             if (variants) |items| items[seen.count() - 1] = .{ .name = variant.name, .ty = ref };
             if (ref == .void_type or ref == .noreturn_type) continue;
-            const layout = if (namespace.structIndex(&p.zir, ref)) |inst| blk: {
-                variants = null;
-                const ns: Files.Namespace = .{ .file = s.files.by_path.getIndex(file.path).?, .container = inst, .parent = owner, .name = null };
-                break :blk try recordStorage(s, ns, null, depth, reached);
-            } else if (try pointer.decode(&p.zir, ref)) |ptr| blk: {
-                variants = null;
-                break :blk (try LayoutQuery.pointerShape(ptr.passing.isSlice(), ptr.passing.acceptsZero())).layout;
-            } else if (ref.toIndex() != null and p.tag(ref.toIndex().?) == .field_ptr_load) blk: {
+            if (namespace.structIndex(&p.zir, ref)) |inst| {
+                record = .{ .file = s.files.by_path.getIndex(file.path).?, .container = inst, .parent = owner, .name = null };
+            } else if (ref.toIndex() != null and p.tag(ref.toIndex().?) == .field_ptr_load) {
                 var fields: [names.max_fields][]const u8 = undefined;
                 const path = try names.read(&p.zir, ref, null, &fields);
                 var origin: Files.Origin = .empty;
-                const ns = try s.files.bind(.alias, s.arena, file, path, reached, &origin) orelse return error.UnsupportedUnionType;
-                break :blk try recordStorage(s, ns, null, depth, reached);
+                record = try s.files.bind(.alias, s.arena, file, path, reached, &origin) orelse return error.UnsupportedUnionType;
+            }
+            const layout = if (record) |ns| blk: {
+                // Copy the whole union without exposing the record as a scalar payload.
+                const storage_layout = try recordStorage(s, ns, null, depth, reached);
+                if (variants) |items| items[seen.count() - 1].layout_only = storage_layout;
+                break :blk storage_layout;
+            } else if (try pointer.decode(&p.zir, ref)) |ptr| blk: {
+                variants = null;
+                break :blk (try LayoutQuery.pointerShape(ptr.passing.isSlice(), ptr.passing.acceptsZero())).layout;
             } else (try Program.Scalar.fromRef(ref)).layout();
             payload.size = @max(payload.size, layout.size);
             payload.alignment = @max(payload.alignment, layout.alignment);
@@ -42682,7 +42681,9 @@ fn loadVariant(s: *Sema, obj: Local, name: []const u8) !Local {
 
 fn variantType(s: *Sema, tagged: *const Program.Record.Tagged, index: usize) !Program.Record.FieldType {
     const v = tagged.variants[index];
-    if (v.resolved == null and v.layout_only == null) if (v.ty.toIndex()) |i| {
+    // Forwarding a union needs only storage. A capture or initializer also
+    // needs the qualified record in its declaring file.
+    if (v.resolved == null) if (v.ty.toIndex()) |i| {
         const file = s.files.by_path.get(tagged.file).?;
         if (file.program.tag(i) == .field_ptr_load) {
             const owner = try s.namedUnion(file, tagged.inst);
