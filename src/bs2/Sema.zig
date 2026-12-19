@@ -14890,7 +14890,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 if (try s.resultField(try s.resultLocationPtr(index))) |field| if (field.ty == .tag) {
                     return s.enumValue(i, try s.fieldEnum(field.record, field.ty), try s.infer(cast.operand, depth + 1, null));
                 };
-                const ty = try s.resultLocationType(index, null);
+                const ty = try s.resultLocationType(index, expected);
                 if (ty == .optional) return .{ .optional = try s.optionalValue(ty.optional, cast.operand, depth + 1) };
                 return .typed(ty, try s.scalarValue(ty, cast.operand, depth + 1));
             };

@@ -90,6 +90,27 @@ test "error fallback copies the suffix only when its labeled arm runs" {
     , "start"));
 }
 
+test "switch arms inherit the destination tuple element type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum { small, large };
+        \\fn pair(mode: Mode) !struct { u8, u32 } {
+        \\    return .{
+        \\        switch (mode) { .small => 20, .large => 22 },
+        \\        switch (mode) { .small => 513, .large => 0xffffffff },
+        \\    };
+        \\}
+        \\fn read() !u8 {
+        \\    const a, const b = try pair(.small);
+        \\    const c, const d = try pair(.large);
+        \\    if (b != 513 or d != 0xffffffff) return 1;
+        \\    return a + c;
+        \\}
+        \\export fn start() u8 { return read() catch return 2; }
+    , "start", 42);
+}
+
 test "try destructures tuple results only on success" {
     var s = Session.init(gpa);
     defer s.deinit();
