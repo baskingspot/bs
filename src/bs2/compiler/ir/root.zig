@@ -690,7 +690,7 @@ pub const Value = struct {
         /// Copy into disjoint storage, preserving undefined bytes. Returns dst.
         copy_bytes: struct { src: Ref, dst: Ref, bytes: u32 },
         /// Fresh byte array on each execution, owned by this evaluation.
-        comptime_snapshot: struct { src: Ref, len: Ref },
+        comptime_snapshot: struct { src: Ref, len: Ref, seal: ?struct { ty: u32, alignment: u32 } = null },
         /// Copy one unaligned vector into a private allocation and return its address.
         snapshot_bytes: struct { src: Ref, dst: Ref, mask_width: Width },
         store_widened_bytes: struct { src: Ref, dst: Ref },
@@ -1456,6 +1456,7 @@ pub const Function = struct {
                     },
                     .comptime_snapshot => |r| blk: {
                         const len = scratch[r.len];
+                        if (r.seal) |s| break :blk try mem.seal(scratch[r.src], len, s.alignment, s.ty);
                         const dst = try mem.alloc(@max(1, len), 1);
                         try mem.move(dst, scratch[r.src], len);
                         break :blk dst;

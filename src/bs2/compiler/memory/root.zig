@@ -20,6 +20,12 @@ pub const Memory = struct {
     // displaced address must still belong to that same allocation, even
     // after the pointer itself has been stored and reloaded.
     tagged: bool,
+    seals: ?*Seals = null,
+
+    pub const Seals = struct {
+        arena: std.mem.Allocator,
+        types: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    };
 
     /// Tagged addresses above this boundary name storage available only at runtime.
     pub const runtime_start: u64 = 1 << 63;
@@ -37,6 +43,7 @@ pub const Memory = struct {
     pub fn reset(m: *Memory) void {
         m.base += m.used;
         m.used = 0;
+        if (m.seals) |s| s.types.clearRetainingCapacity();
     }
 
     /// Allocate uninitialized bytes. Only padding between objects costs cells.
@@ -67,6 +74,21 @@ pub const Memory = struct {
             cell.read_only = true;
         }
         return address;
+    }
+
+    /// Seal a fresh copy. The source and any pointers in its contents
+    /// retain their original permissions.
+    pub fn seal(m: *Memory, src: u64, len: usize, alignment: usize, ty: u32) !u64 {
+        const s = m.seals orelse return error.InvalidSize;
+        const from = try m.range(src, len);
+        try s.types.ensureUnusedCapacity(s.arena, 1);
+        const dst = try m.alloc(len, alignment);
+        for (m.cells[m.used - len .. m.used], from) |*cell, source| {
+            cell.value = source.value;
+            cell.read_only = true;
+        }
+        s.types.putAssumeCapacity(dst, ty);
+        return dst;
     }
 
     /// Copy storage without interpreting undefined bytes as reads.
@@ -146,6 +168,32 @@ pub const Memory = struct {
         for (cells, 0..) |*cell, i| cell.value = @truncate(value >> @intCast(i * 8));
     }
 };
+
+test "sealed snapshots own exact bases across repeated execution and failure" {
+    var cells: [16]Cell = undefined;
+    var m: Memory = .initComptime(&cells);
+    var seals: Memory.Seals = .{ .arena = testing.allocator };
+    defer seals.types.deinit(testing.allocator);
+    m.seals = &seals;
+    const src = try m.alloc(3, 1);
+    try m.store(src, 1, 9);
+    const a = try m.seal(src, 3, 4, 17);
+    try m.store(src, 1, 10);
+    const b = try m.seal(src, 3, 4, 17);
+    try testing.expect(a != b and a % 4 == 0 and b % 4 == 0);
+    try testing.expectEqual(9, try m.load(a, 1));
+    try testing.expectEqual(10, try m.load(b, 1));
+    try testing.expectEqual(17, seals.types.get(a).?);
+    try testing.expect(!seals.types.contains(src) and !seals.types.contains(a + 1));
+    try testing.expectError(error.ReadOnly, m.store(a + 1, 1, 0));
+    try testing.expectError(error.Uninitialized, m.load(a + 1, 1));
+    const used = m.used;
+    try testing.expectError(error.OutOfBounds, m.seal(src + 1, 3, 1, 42));
+    try testing.expectEqual(used, m.used);
+    try testing.expectEqual(2, seals.types.count());
+    m.reset();
+    try testing.expectEqual(0, seals.types.count());
+}
 
 test "adjacent objects, partial writes and reuse" {
     var cells: [10]Cell = undefined;

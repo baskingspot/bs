@@ -9851,6 +9851,18 @@ fn bindDiscard(s: *Sema, ref: Inst.Ref) !void {
     }
 }
 
+fn sealSnapshot(s: *Sema, src: ir.Ref, layout: Layout, ty: Comptime.Snapshot) !ir.Ref {
+    const types = &s.evaluation.snapshots;
+    const index = types.items.len;
+    try types.append(s.arena, ty);
+    const len = try s.coerce(.{ .literal = layout.size }, usize_type);
+    return s.add(.{ .width = .qword, .kind = .{ .comptime_snapshot = .{
+        .src = src,
+        .len = len,
+        .seal = .{ .ty = @intCast(index), .alignment = layout.alignment },
+    } } });
+}
+
 fn bindLocal(s: *Sema, ref: Inst.Ref) !void {
     // AstGen reuses the initializer reference for an alias. Its calls
     // already ran when the original binding was lowered.
@@ -9860,6 +9872,22 @@ fn bindLocal(s: *Sema, ref: Inst.Ref) !void {
         return;
     }
     if (try s.tryImport(ref, null) != null) return;
+    // A by-value load into an addressed const creates a new object. A
+    // read-only pointer or slice into the same variable does not.
+    const p = &s.file.program;
+    if (s.evaluation.depth != 0 and s.query_depth == 0 and p.addresses.contains(ref)) if (ref.toIndex()) |i| if (p.tag(i) == .load) {
+        if (s.locals.get(p.data(i).un_node.operand)) |source| if (source.arrayValue()) {
+            const seq = source.sequence;
+            if (seq.sentinel == null and (seq.elem == .scalar or seq.elem == .enumeration or seq.elem == .slice)) {
+                const len = try seq.fixedLen(s);
+                const layout = try seq.elem.layout().array(len);
+                if (layout.size != 0) {
+                    const ptr = try s.sealSnapshot(seq.ptr, layout, .{ .array = .{ .elem = seq.elem, .len = len } });
+                    return s.bindConst(ref, .{ .sequence = .{ .elem = seq.elem, .ptr = ptr, .len = seq.len, .array = true, .local_storage = true } });
+                }
+            }
+        };
+    };
     try s.bindConst(ref, try s.bindingValue(ref, 0));
 }
 

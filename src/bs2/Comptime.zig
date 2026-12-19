@@ -23,6 +23,11 @@ const Sema = @import("Sema.zig");
 const Comptime = @This();
 pub const max_values = 65536;
 
+pub const Snapshot = union(enum) {
+    array: struct { elem: Program.Element, len: u32 },
+    record: *const Program.Record,
+};
+
 // Folded literals can exceed a machine word. Only the wrapper's status
 // travels through the interpreter in that case.
 pub const OptionalInt = struct { ty: Int, bits: ?u64 };
@@ -70,6 +75,7 @@ pub const Vector = union(enum) {
 };
 pub const Value = struct { result: Result, bits: u64, global: ?*const Sema.Binding = null, returned: bool = false };
 
+snapshots: std.ArrayList(Snapshot) = .empty,
 gpa: Allocator,
 scratch: Allocator,
 symbols: Allocator,
@@ -243,7 +249,10 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
     var arena = std.heap.ArenaAllocator.init(ctx.gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    var graph: Graph = .{ .arena = a, .file_initializer = if (receiver != null) .{ .path = owner.file.path, .root = root } else null };
+    const outer_snapshots = ctx.snapshots;
+    ctx.snapshots = .empty;
+    defer ctx.snapshots = outer_snapshots;
+    var graph: Graph = .{ .arena = a, .seals = .{ .arena = a }, .file_initializer = if (receiver != null) .{ .path = owner.file.path, .root = root } else null };
     const wrapper = try graph.lower(parent, owner, .{ .wrapper = .{ .root = root, .initializer = initializer } });
     const frames = try a.alloc(ir.Frame, 4);
     const scratch = try a.alloc(u64, @min(max_values, @max(64, wrapper.body.values.len + ir.max_arguments)));
@@ -414,6 +423,7 @@ const Graph = struct {
     instances: std.array_hash_map.Custom(Key, ir.Program.Definition, Context, true) = .empty,
     failures: std.AutoHashMapUnmanaged(*const ir.Block, Sema.DeferredError) = .empty,
     mem: memory.Memory = .init(&.{}),
+    seals: memory.Memory.Seals,
     error_strings: ?u64 = null,
     inputs: std.array_hash_map.String(u64) = .empty,
     globals: std.array_hash_map.String(*const Sema.Binding) = .empty,
@@ -526,6 +536,7 @@ const Graph = struct {
             if (v.kind == .tls_address) return error.RuntimeArgument;
             if ((v.kind == .alloc or v.kind == .comptime_snapshot or v.kind == .data) and g.mem.cells.len == 0) {
                 g.mem = .initComptime(try a.alloc(memory.Cell, 65536));
+                g.mem.seals = &g.seals;
             }
             if (v.kind != .data and v.kind != .call) continue;
             if (v.kind == .call and v.kind.call.target != null) continue;
