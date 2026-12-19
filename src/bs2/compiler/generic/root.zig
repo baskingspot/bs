@@ -52,6 +52,10 @@ pub const Slice = struct {
     fn isString(slice: Slice) bool {
         return slice.parameter == null and slice.sentinel == null and slice.elem == .u8_type and !slice.writable;
     }
+
+    pub fn namedChild(slice: Slice) bool {
+        return slice.parameter == null and slice.aligned == null and slice.elem.toIndex() != null;
+    }
 };
 
 pub const Array = struct {
@@ -387,7 +391,11 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
         }
         break :result try typeBody(zir, func, body, params);
     };
-    if (result == .pointer and (result.pointer.writable or result.pointer.child != .type_of or info.inferred_error_set)) return error.UnsupportedSignature;
+    if (result == .pointer) {
+        const child = result.pointer.child;
+        if (result.pointer.writable or info.inferred_error_set) return error.UnsupportedSignature;
+        if (child != .type_of and !(child == .ref and child.ref == .slice_const_u8_type)) return error.UnsupportedSignature;
+    }
     return .{
         .params = buf[0..params.len],
         .result = result,
@@ -659,12 +667,12 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
     const inst = zir.instructions.get(@backingInt(last));
     if (body.len == 2 and inst.tag == .block) return addressChoice(zir, body[0], last, params);
     if (body.len != 1 and inst.tag != .ptr_type) return error.UnsupportedSignature;
-    if (body.len == 2 and inst.tag == .ptr_type and (inst.data.ptr_type.size == .many or inst.data.ptr_type.size == .slice)) {
+    if (body.len == 2 and inst.tag == .ptr_type and inst.data.ptr_type.flags.has_sentinel and (inst.data.ptr_type.size == .many or inst.data.ptr_type.size == .slice)) {
         const ptr = inst.data.ptr_type;
         var flags = ptr.flags;
         flags.has_sentinel = false;
         if (ptr.size == .slice) flags.is_mutable = false;
-        if (!ptr.flags.has_sentinel or @as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
+        if (@as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
         const info = zir.extraData(Inst.PtrType, ptr.payload_index);
         const first = zir.instructions.get(@backingInt(body[0]));
         if (first.tag != .as_node or zir.extra[info.end] != @backingInt(body[0].toRef())) return error.UnsupportedSignature;
@@ -713,13 +721,20 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
             if (body.len != 1) {
                 const child_expr = body[0 .. body.len - 1];
                 const end = child_expr[child_expr.len - 1];
-                if (ptr.size != .one or elem != end.toRef()) return error.UnsupportedSignature;
+                if (elem != end.toRef()) return error.UnsupportedSignature;
+                if (ptr.size == .slice and body.len == 2 and zir.instructions.items(.tag)[@backingInt(end)] == .decl_val)
+                    return .{ .slice = .{ .parameter = null, .elem = elem, .writable = ptr.flags.is_mutable } };
+                if (ptr.size != .one) return error.UnsupportedSignature;
                 if (zir.instructions.items(.tag)[@backingInt(end)] == .field_ptr_load) {
                     _ = try typeExpr(zir, child_expr, elem, params);
                     return .{ .pointer = .{ .child = .{ .named = end }, .writable = ptr.flags.is_mutable } };
                 }
                 if (body.len != 2) return error.UnsupportedSignature;
                 const child = zir.instructions.get(@backingInt(body[0]));
+                if (child.tag == .ptr_type) {
+                    const inner = try typeExpr(zir, child_expr, elem, params);
+                    if (inner == .slice and inner.slice.isString()) return .{ .pointer = .{ .child = .{ .ref = .slice_const_u8_type }, .writable = ptr.flags.is_mutable } };
+                }
                 if (child.tag == .block_inline and !ptr.flags.is_mutable)
                     return .{ .callback = .{ .ptr = last, .outer = params } };
                 if (child.tag == .typeof_builtin) {
@@ -733,6 +748,7 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
                 return .{ .pointer = .{ .child = .{ .named = body[0] }, .writable = ptr.flags.is_mutable } };
             }
             if (ptr.size == .one) {
+                if (elem == .slice_const_u8_type) return .{ .pointer = .{ .child = .{ .ref = elem }, .writable = ptr.flags.is_mutable } };
                 const child = try direct(elem, params);
                 if (child == .ref) return .{ .pointer = .{ .child = .{ .ref = elem }, .writable = ptr.flags.is_mutable } };
                 if (child != .parameter) return error.UnsupportedSignature;

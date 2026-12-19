@@ -3878,7 +3878,8 @@ pub const Argument = union(enum) {
     void_value,
     singleton: Singleton,
     function: *const Callback,
-    string: []const u8,
+    string: String,
+    record_slice: RecordSlice,
     vector_array_arg: struct { ty: TypeValue.VectorArray, bytes: []const u8 },
     options: struct { schema: []const u8, fields: []const Option },
     // Expanded tuple arguments borrow the caller's fields. A reference
@@ -3918,6 +3919,20 @@ pub const Argument = union(enum) {
     pub const Singleton = enum { null, undefined };
     pub const PackedPointer = struct { carrier: Int, child: Int, offset: u16, in_host: bool, alignment: ?std.mem.Alignment };
     pub const RecordType = struct { record: *const Record, symbol: []const u8 };
+    pub const RecordSlice = struct { ty: RecordType, owner: Inst.Index, symbol: []const u8, len: usize };
+    pub const String = struct {
+        base: []const u8,
+        start: usize,
+        len: usize,
+
+        pub fn whole(bytes: []const u8) String {
+            return .{ .base = bytes, .start = 0, .len = bytes.len };
+        }
+
+        pub fn view(str: String) []const u8 {
+            return str.base[str.start..][0..str.len];
+        }
+    };
 
     // Keep the declared type and mathematical value without an IR carrier.
     pub const WideInt = struct { ty: Int, number: Int.Literal };
@@ -3960,7 +3975,8 @@ pub const Argument = union(enum) {
 
     fn sameCapture(a: Argument, b: Argument) bool {
         return switch (a) {
-            .string => b == .string and std.mem.eql(u8, a.string, b.string),
+            .string => |x| b == .string and x.start == b.string.start and x.len == b.string.len and std.mem.eql(u8, x.base, b.string.base),
+            .record_slice => |x| b == .record_slice and x.len == b.record_slice.len and std.mem.eql(u8, x.symbol, b.record_slice.symbol) and std.mem.eql(u8, x.ty.symbol, b.record_slice.ty.symbol),
             .source_location => |x| b == .source_location and x.line == b.source_location.line and x.column == b.source_location.column and
                 std.mem.eql(u8, x.module, b.source_location.module) and std.mem.eql(u8, x.file, b.source_location.file) and std.mem.eql(u8, x.fn_name, b.source_location.fn_name),
             .vector_array_arg => |x| b == .vector_array_arg and std.meta.eql(x.ty, b.vector_array_arg.ty) and std.mem.eql(u8, x.bytes, b.vector_array_arg.bytes),
@@ -4019,7 +4035,8 @@ pub const Argument = union(enum) {
                 arg.function = key;
             }
             if (arg.* == .source_location) arg.source_location = try arg.source_location.clone(arena);
-            if (arg.* == .string) arg.string = try arena.dupe(u8, arg.string);
+            if (arg.* == .string) arg.string.base = try arena.dupe(u8, arg.string.base);
+            if (arg.* == .record_slice) return error.UnsupportedSignature;
             if (arg.* == .vector_array_arg) arg.vector_array_arg.bytes = try arena.dupe(u8, arg.vector_array_arg.bytes);
             if (arg.* == .enum_arg) arg.enum_arg = try arena.dupe(u8, arg.enum_arg);
             if (arg.* == .options) {
@@ -4617,6 +4634,16 @@ pub const Factory = struct {
     }
 
     pub fn capture(f: *const Factory, p: *const Program, slot: u16) !Argument {
+        // A returned namespace can close over both the slice and the
+        // sibling declaration naming its element. Only the former is a
+        // formal parameter, but both participate in type identity.
+        const item = namespace.captures(&p.zir, f.owner)[slot].unwrap();
+        if (item == .decl_val) for (f.args) |arg| {
+            if (arg != .record_slice) continue;
+            const slice = arg.record_slice;
+            const member = try names.findMember(&p.zir, .checked, p.zir.typeDecls(slice.owner), p.zir.nullTerminatedString(item.decl_val)) orelse continue;
+            if (namespace.container(&p.zir, p.zir.getDeclaration(member)) == slice.ty.record.inst) return .{ .record_type = slice.ty };
+        };
         return (try f.captureBinding(p, slot)).arg;
     }
 
@@ -5608,6 +5635,16 @@ pub const Signature = struct {
             return;
         }
         if (param.ty == .slice) {
+            if (param.ty.slice.namedChild()) {
+                const record = try p.resultRecord(param.ty.slice.elem, resolver, null) orelse return error.UnsupportedSignature;
+                if (param.is_comptime) {
+                    if (arg != .record_slice or param.ty.slice.writable or !record.sameType(arg.record_slice.ty.record)) return error.TypeMismatch;
+                    return;
+                }
+                if (arg != .fixed) return error.UnsupportedSignature;
+                sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
+                return sig.setElement(index, .{ .record = record });
+            }
             if (param.is_comptime or (arg != .fixed and arg != .shared_table)) return error.UnsupportedSignature;
             if (param.ty.slice.aligned) |inst| {
                 const ptr = try pointer.aligned(&p.zir, p.data(inst).ptr_type);
@@ -6016,7 +6053,7 @@ pub const Signature = struct {
     pub fn runtime(sig: *const Signature, index: usize) bool {
         if (sig.void_params.isSet(index)) return false;
         return sig.instance.len == 0 or switch (sig.instance[index]) {
-            .vector_array_arg => false,
+            .vector_array_arg, .record_slice => false,
             .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record => true,
             .source_location, .target_cpu, .type_arg, .record_type, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
         };
@@ -6246,8 +6283,6 @@ pub const Signature = struct {
                     const y = b.instance[index].vector_arg;
                     if (!std.meta.eql(x.ty, y.ty)) return false;
                     for (x.lanes, y.lanes) |lhs, rhs| if (lhs.order(rhs) != .eq) return false;
-                } else if (a.instance[index] == .string) {
-                    if (b.instance[index] != .string or !std.mem.eql(u8, a.instance[index].string, b.instance[index].string)) return false;
                 } else if (a.instance[index] == .tuple) {
                     const fields = a.instance[index].tuple;
                     if (b.instance[index] != .tuple or fields.len != b.instance[index].tuple.len) return false;

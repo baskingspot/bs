@@ -2726,6 +2726,47 @@ test "always_inline cannot expand a noinline function" {
     , "start"));
 }
 
+test "comptime byte slice identity includes the interval, not just the selected bytes" {
+    const prefix =
+        \\fn address(comptime data: []const u8) *const []const u8 {
+        \\    return &struct { const held: []const u8 = data; }.held;
+        \\}
+        \\export fn start() u8 {
+        \\    const word = "abab";
+        \\    return if (address(word[0..2]) == address(word[
+    ;
+    const suffix = "])) 31 else 43; }";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, prefix ++ "0..2" ++ suffix, "start", 31);
+    try tests.checkSource(&s, prefix ++ "2..4" ++ suffix, "start", 43);
+    try tests.checkSource(&s, prefix ++ "0..1" ++ suffix, "start", 43);
+}
+
+test "captured slices retain the array declaration and nominal child across edits" {
+    const pool =
+        \\export fn start() u8 {
+        \\    const Pool = struct {
+        \\        const Item = struct { n: u16 };
+        \\        const Other = struct { n: u16 };
+        \\        const red: [3]Item = undefined;
+        \\        const blue: [3]Item = undefined;
+        \\        const wrong: [3]Other = undefined;
+        \\        fn Handle(items: []const Item) type {
+        \\            return struct { const base: [*]const
+    ;
+    const bind = " = items.ptr; }; } }; const H = Pool.Handle(&Pool.";
+    const compare = "); return if (H.base == &Pool.red) 17 else 29; }";
+    const valid = pool ++ " Item" ++ bind;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, valid ++ "red" ++ compare, "start", 17);
+    try tests.checkSource(&s, valid ++ "blue" ++ compare, "start", 29);
+    try testing.expectError(error.TypeMismatch, s.begin(valid ++ "wrong" ++ compare, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(pool ++ " Other" ++ bind ++ "red" ++ compare, "start"));
+    try tests.checkSource(&s, valid ++ "red); return if (H == Pool.Handle(&Pool.blue)) 17 else 29; }", "start", 29);
+}
+
 test "anytype slice results preserve mutability and stride on replay" {
     const caller =
         \\fn pass(xs: anytype) @TypeOf(xs) { return part(xs); }

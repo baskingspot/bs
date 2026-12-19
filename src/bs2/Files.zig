@@ -313,7 +313,8 @@ pub const Decl = struct {
                 if (v.ty) |ty| try name.writer.print("W{d}:", .{@backingInt(ty)}) else try name.writer.writeByte('L');
                 try v.number.writeKey(&name.writer);
             },
-            .string => |bytes| try name.writer.print("s{x}:", .{bytes}),
+            .string => |str| try name.writer.print("s{d}:{d}:{x}:", .{ str.start, str.len, str.base }),
+            .record_slice => |r| try name.writer.print("R{d}:{s}{d}:{s}{d}:", .{ r.ty.symbol.len, r.ty.symbol, r.symbol.len, r.symbol, r.len }),
             .vector_array_arg => |a| {
                 try writeType(&name.writer, .{ .vector_array = a.ty });
                 try name.writer.print("={x}:", .{a.bytes});
