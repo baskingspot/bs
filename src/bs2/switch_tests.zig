@@ -7,6 +7,53 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a terminal conditional fallback joins only the live switch arms" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(n: u8) u8 {
+        \\    var value: u8 = 0;
+        \\    switch (n) {
+        \\        1 => value = 3,
+        \\        2 => value = 7,
+        \\        else => {
+        \\            if (n == 0) return 11 else return 17;
+        \\        },
+        \\    }
+        \\    return value + 2;
+        \\}
+        \\export fn start() u8 {
+        \\    if (choose(0) != 11 or choose(1) != 5) return 1;
+        \\    if (choose(2) != 9 or choose(3) != 17) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "an else redispatch leaves only the then assignment live" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(n: u8) u8 {
+        \\    var value: u8 = 0;
+        \\    again: switch (@as(u8, 0)) {
+        \\        0 => {
+        \\            if (n == 1) {
+        \\                value = 3;
+        \\            } else {
+        \\                continue :again 1;
+        \\            }
+        \\        },
+        \\        else => value = 7,
+        \\    }
+        \\    return value;
+        \\}
+        \\export fn start() u8 {
+        \\    return choose(1) * 7 + choose(0) * 3;
+        \\}
+    , "start", 42);
+}
+
 test "a selected type switch block can return a scalar from the function" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

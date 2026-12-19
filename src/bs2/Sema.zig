@@ -48381,8 +48381,9 @@ fn statementBranches(s: *Sema, block: Inst.Index, branch_ast: Ast.full.If, cond:
     const fallback_node = branch_ast.ast.else_expr.unwrap();
     const then_last = cond.yes[cond.yes.len - 1];
     const last = cond.no[cond.no.len - 1];
-    // A return through the result pointer also leaves only the then arm live.
-    const invert = fallback_node != null and p.tag(then_last) == .@"break" and (exitsFunction(p.tag(last)) or p.tag(last) == .ret_load);
+    // A return or switch redispatch leaves only the then arm live.
+    const invert = fallback_node != null and p.tag(then_last) == .@"break" and
+        (exitsFunction(p.tag(last)) or p.tag(last) == .ret_load or p.tag(last) == .switch_continue);
     if (s.catch_label) |label| if (label.slice_exit) |dest| {
         if (fallback_node == null and p.tree.nodeTag(branch_ast.ast.then_expr) == .@"break" and
             p.tag(then_last) == .@"break" and try p.breakTarget(then_last) == dest.owner and
@@ -48897,7 +48898,7 @@ fn labeledStatement(s: *Sema, block: Inst.Index, statements: []const Ast.Node.In
             if (s.inline_result != null or s.inline_transfer != null) return error.UnsupportedBody;
             const edge = label.pending.pop().?;
             for (s.variables.keys(), s.variables.values()) |key, *v| v.* = edge.left.get(key) orelse return error.UnsupportedBody;
-            s.blocks.items[edge.yes].exit.jump = .{ .target = std.math.cast(ir.Ref, s.blocks.items.len) orelse return error.FunctionTooLarge, .len = 0, .value = 0 };
+            try s.resumeJump(edge.yes);
         }
         try label.join(s);
         return false;
@@ -52006,6 +52007,10 @@ fn endArm(s: *Sema, value: ir.Ref) !ir.Ref {
     const end = std.math.cast(ir.Ref, s.values.items.len) orelse return error.FunctionTooLarge;
     try s.blocks.append(s.arena, .{ .line = s.debugLine(), .end = end, .exit = .{ .jump = .{ .value = value, .target = 0 } } });
     return index;
+}
+
+fn resumeJump(s: *Sema, from: ir.Ref) !void {
+    s.blocks.items[from].exit.jump = .{ .target = std.math.cast(ir.Ref, s.blocks.items.len) orelse return error.FunctionTooLarge, .len = 0, .value = 0 };
 }
 
 fn merge(s: *Sema, split: ir.Ref, yes: ir.Ref, no: ir.Ref, width: ir.Width) !ir.Ref {
@@ -68638,7 +68643,14 @@ fn dispatchStatements(s: *Sema, block: Inst.Index, dispatch: StatementSwitch, re
     // Close its inline returns with the remaining statements, not a peer arm.
     const before = s.early_returns.items.len;
     const right = try s.switchStatementArm(block, dispatch, final, result, depth, if (n == 0 or exits != null) .continuation else .isolated) orelse {
-        if (n != 0) return error.UnsupportedBody;
+        if (n != 0) {
+            // A conditional can exit on both paths despite AstGen's trailing
+            // break. Resume the last live arm as the sole incoming edge.
+            if (exits != null or s.inline_result != null or s.inline_transfer != null) return error.UnsupportedBody;
+            const last = pending[n - 1];
+            try s.resumeJump(last.yes);
+            return s.joinSwitchArms(pending[0 .. n - 1], last.vars, null);
+        }
         // The final arm has no split of its own. Its stores supply the
         // fallthrough definitions when earlier break arms close.
         if (s.inline_transfer) |exit| for (s.variables.keys(), s.variables.values()) |key_ref, *variable| {
