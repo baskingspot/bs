@@ -6986,6 +6986,33 @@ test "under-aligned stores update the original bytes without promising a natural
     }
 }
 
+test "single integer views read a slice prefix and retain its access and lifetime" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn read(xs: []align(2) const u8) u16 {
+        \\    const p: *const u16 = @ptrCast(xs);
+        \\    return p.*;
+        \\}
+        \\export fn start() u16 {
+        \\    var a align(2) = [_]u8{ 0x34, 0x12, 0xfe };
+    ;
+    try tests.checkSource(&s, head ++ "return read(&a); }", "start", 0x1234);
+    try tests.checkSource(&s, head ++ "return read(a[0..1]); }", "start", error.OutOfBounds);
+    const slice = "const xs: []align(2) const u8 = &a; const p: ";
+    inline for (.{ "*u16", "*align(4) const u16" }) |ty|
+        try testing.expectError(error.TypeMismatch, s.begin(head ++ slice ++ ty ++ " = @ptrCast(xs); return p.*; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn leak() *u16 {
+        \\    var a align(2) = [_]u8{ 1, 2 };
+        \\    const xs: []align(2) u8 = &a;
+        \\    const p: *u16 = @ptrCast(xs);
+        \\    return p;
+        \\}
+        \\export fn start() u16 { return leak().*; }
+    , "start"));
+}
+
 test "slice casts preserve const and cannot return views into the current frame" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
