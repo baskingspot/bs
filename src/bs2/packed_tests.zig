@@ -81,6 +81,21 @@ test "a packed carrier view uses its bit width and preserves the original fields
     , "start", 4);
 }
 
+test "exported packed pointers read typed temporaries and reject a layout twin" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const P = packed struct { a: u8, b: u8 };
+        \\const Other = packed struct { a: u8, b: u8 };
+        \\const U = packed union { a: packed struct(u32) { a: u8, b: u24 = 0 }, b: u32 };
+        \\export fn readPair(p: *const P, u: *const U) u32 { return @as(u32, p.b) + u.b; }
+        \\export fn probe() u32 { return readPair(&(
+    ;
+    const suffix = "{ .a = 12, .b = 17 }), &(U{ .a = .{ .a = 29 } })); }";
+    try tests.checkSource(&s, prefix ++ "P" ++ suffix, "probe", 46);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "Other" ++ suffix, "probe"));
+}
+
 test "packed Self returns a nested union between nonzero neighbors" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

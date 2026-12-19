@@ -8070,7 +8070,10 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
         } else if (self) |r| blk: {
             if (passing.isSlice() or passing.isMany()) return error.UnsupportedSignature;
             break :blk .{ .record = r };
-        } else if (decl.linkage == .normal and (passing == .read_only or passing == .writable)) blk: {
+        } else if (decl.linkage == .@"export" and (passing == .read_only or passing == .writable) and
+            @TypeOf(resolver) != @TypeOf(null) and ref.toIndex() != null and try resolver.packedPointee(ref, false))
+            try resolver.resolve(&sig, index, ref, &passing)
+        else if (decl.linkage == .normal and (passing == .read_only or passing == .writable)) blk: {
             if (ref.toIndex()) |i| if (p.tag(i) == .optional_type) {
                 if (try pointer.decode(&p.zir, p.data(i).un_node.operand)) |ptr| {
                     var elem = try Element.sliceType(ptr);

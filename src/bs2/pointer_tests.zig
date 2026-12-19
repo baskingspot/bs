@@ -1542,7 +1542,9 @@ test "volatile scalar accesses retain order and discarded reads through x86" {
     defer s.deinit();
     _ = try s.request("root.zig", null);
     try testing.expectEqual(null, try s.supply(
+        \\const io = @as([*]volatile u8, @ptrFromInt(0x20000000))[0..8];
         \\export fn step(p: *volatile u32, q: *const volatile u8) u32 {
+        \\    io[3] = 'X';
         \\    _ = @TypeOf(p.*);
         \\    _ = q.*;
         \\    p.* = 7;
@@ -1562,7 +1564,7 @@ test "volatile scalar accesses retain order and discarded reads through x86" {
         .store => |w| try trace.append(arena.allocator(), if (w.is_volatile) 'W' else 'w'),
         else => {},
     };
-    try testing.expectEqualStrings("BWRBRWr", trace.items);
+    try testing.expectEqualStrings("WBWRBRWr", trace.items);
 
     // This leaf has no other indirect accesses. Inspect the actual MOVs,
     // since final memory alone can't distinguish a missing discarded read.

@@ -6,6 +6,34 @@ const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 const x86 = @import("x86.zig");
 
+test "local function exports alias the C entry even after an unrelated edit" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\export fn probe() u32 {
+        \\    _ = struct {
+        \\        fn add(n: u32) callconv(.c) u32 { return n + 11; }
+        \\        export const original = add;
+        \\        export const alternate = add;
+        \\    };
+        \\    const Import = struct { extern fn alternate(n: u32) u32; };
+        \\    return Import.alternate(91);
+        \\}
+    ;
+    inline for (.{ "", "const moved = 5;" }) |prefix| {
+        const image = try s.compile(prefix ++ source, "probe");
+        defer testing.allocator.free(image);
+        try checkAlias(image);
+        if (tests.native) try tests.execute(image, .{ .exited = 102 });
+    }
+    try testing.expectError(error.UnsupportedSignature, s.begin(
+        \\export fn probe() u8 {
+        \\    _ = struct { fn internal() void {} export const bad = internal; };
+        \\    return 0;
+        \\}
+    , "probe"));
+}
+
 test "register outputs preserve packed fields, union views and snapshots" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

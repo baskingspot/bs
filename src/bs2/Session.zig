@@ -261,6 +261,11 @@ const Snapshot = struct {
         }
 
         fn follow(q: *Queue, s: *Snapshot, sema: *const Sema, targets: *std.ArrayList(Sema.Target)) !void {
+            for (sema.function_aliases.keys(), sema.function_aliases.values()) |name, target| {
+                if (q.assembly.contains(name)) return error.DuplicateSymbol;
+                try q.assembly.put(q.scratch, name, .{ .global = true, .function = true, .target = target.symbol });
+                try q.demand(target, 0);
+            }
             try sema.orderedTargets(targets);
             for (targets.items) |target| for (target) |ns| {
                 try q.reach(s, ns.file, ns.container, ns.name);

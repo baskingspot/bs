@@ -1755,6 +1755,7 @@ exit_defers: []const Inst.Index,
 error_defers: ?[]const Inst.Index = null,
 early_returns: std.ArrayList(struct { split: ir.Ref, yes: ir.Ref }),
 namespaces: std.ArrayList(namespace.Namespace),
+function_aliases: std.array_hash_map.String(Files.Decl),
 laying_out: std.ArrayList(Inst.Index),
 packed_statics: std.StringHashMapUnmanaged(*PackedInitialization),
 files: *Files,
@@ -1916,6 +1917,7 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .exit_defers = &.{},
         .early_returns = .empty,
         .namespaces = .empty,
+        .function_aliases = .empty,
         .laying_out = .empty,
         .packed_statics = .empty,
         .files = files,
@@ -4539,14 +4541,29 @@ fn registerLocal(s: *Sema, ns: namespace.Namespace) !void {
     try s.checkLocal(ns.owner);
 }
 
-fn checkLocal(s: *Sema, owner: Inst.Index) !void {
-    for (s.file.program.zir.typeDecls(owner)) |i| {
-        const decl = s.file.program.zir.getDeclaration(i);
+fn checkLocal(s: *Sema, owner: Inst.Index) anyerror!void {
+    const p = &s.file.program;
+    for (p.zir.typeDecls(owner)) |i| {
+        const decl = p.zir.getDeclaration(i);
         if (decl.linkage == .@"export") {
             // A closed local namespace can use the same export queue as a
             // file container. Captures need the enclosing specialization.
             const ns = s.namespaces.items[try s.localOrdinal(owner)];
             if (ns.captures.len != 0 or s.caller.instance.len != 0) return error.UnsupportedDeclaration;
+            if (!p.isFunctionDecl(decl)) {
+                try p.checkDecl(decl);
+                const body = decl.value_body orelse return error.UnsupportedDeclaration;
+                if (decl.kind != .@"const" or decl.type_body != null or body.len != 2 or p.tag(body[0]) != .decl_val or try p.result(body) != body[0].toRef()) return error.UnsupportedDeclaration;
+                const index = try names.findMember(&p.zir, .file, ns.decls, try p.declName(body[0].toRef())) orelse return error.UnknownFunction;
+                const target = try s.bindMethod(s.file, try s.localScope(try s.localOrdinal(owner)), index);
+                if (target.decl.linkage == .@"extern" or !(try s.declSignature(target)).c_abi) return error.UnsupportedSignature;
+                const name = p.zir.nullTerminatedString(decl.name);
+                if (std.mem.findScalar(u8, name, ':') != null) return error.UnsupportedName;
+                if (s.function_aliases.contains(name)) return error.DuplicateSymbol;
+                try s.function_aliases.put(s.arena, name, target);
+                try s.visit(&.{});
+                continue;
+            }
             const reached = try s.arena.alloc(Files.Namespace, 1);
             reached[0] = .init(s.files.by_path.getIndex(s.file.path).?, owner, ns.name);
             return s.visit(reached);
@@ -10229,6 +10246,13 @@ fn discardCall(s: *Sema, inst: Inst.Index) !bool {
 }
 
 fn bindDiscard(s: *Sema, ref: Inst.Ref) !void {
+    const zir = &s.file.program.zir;
+    if (namespace.structIndex(zir, ref)) |owner| {
+        const decl = zir.getStructDecl(owner);
+        for (decl.decls) |member| if (zir.getDeclaration(member).linkage == .@"export") {
+            return s.registerLocal(.{ .name = "", .owner = owner, .decls = decl.decls, .captures = decl.captures });
+        };
+    }
     if (try s.functionBinding(ref, null)) |binding| {
         _ = try s.functionQuery(binding);
         return;
@@ -18759,6 +18783,7 @@ fn declaredSequence(s: *Sema, index: usize, depth: u32) anyerror!?Local {
     s.caller.enclosing = null;
     if (slice) {
         const result = try s.lowerSubscript(root, depth + 1);
+        if (result == .qualified_address and result.qualified_address.peer.len != null and try s.staticAddress(result.qualified_address.ptr) != null) return result;
         if (result != .sequence or !result.sequence.array_ptr or try s.staticAddress(result.sequence.ptr) == null) return error.RuntimeArgument;
         return result;
     }
@@ -21845,6 +21870,15 @@ fn laneAddress(s: *Sema, seq: Sequence, lhs: Inst.Ref, index: ir.Ref) !@FieldTyp
 fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !ElementAddress {
     const storage = TupleStorage.address(try s.localAt(target.lhs, depth + 1) orelse return error.TypeMismatch);
     const base = if (storage == .slice_address) try storage.slice_address.load(s) else try s.projectionBase(target.lhs, storage);
+    if (base == .qualified_address) {
+        const addr = base.qualified_address;
+        const peer = addr.peer;
+        const len = peer.len orelse return error.UnsupportedExpression;
+        if (!peer.elem.same(.byte) or !peer.is_volatile or peer.allow_zero or !peer.writable or use != .store) return error.UnsupportedExpression;
+        const index = try s.coerce(try s.expression(target.rhs, depth + 1, usize_type), usize_type);
+        try s.checkBound(index, .lt, try s.coerce(.{ .literal = len }, usize_type));
+        return .{ .integer = .{ .ty = byte, .ptr = try s.indexPtr(addr.ptr, index, 1), .writable = true, .is_volatile = true, .local_storage = peer.local_storage } };
+    }
     if (base == .indirect_vector_slot and use == .borrow) return .{ .lane = try base.indirect_vector_slot.borrow(s, target.rhs, depth) };
     if (base == .literal_view) {
         if (use == .store) return error.TypeMismatch;
@@ -28416,6 +28450,17 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
             try s.checkBound(index, if (env) .lte else .lt, base.process.len);
         }
         return s.stringAt(if (base == .process) base.process.ptr else base.many_string, index, env);
+    }
+    if (base == .qualified_address and op == .slice_end) {
+        var addr = base.qualified_address;
+        const peer = &addr.peer;
+        if (!peer.is_volatile or peer.size() != .many or peer.sentinel != null or !peer.elem.same(.byte)) return error.UnsupportedExpression;
+        const start = try s.expression(start_ref, depth + 1, usize_type);
+        const end = try s.expression(op.slice_end.end, depth + 1, usize_type);
+        if (s.knownInt(start) != 0) return error.UnsupportedExpression;
+        peer.len = std.math.cast(u32, s.knownInt(end) orelse return error.RuntimeArgument) orelse return error.OutOfRange;
+        peer.sizes = .initOne(.one);
+        return .{ .qualified_address = addr };
     }
     if (base != .sequence and base != .slice_ptr) return error.TypeMismatch;
     const start = try s.coerce(try s.expression(start_ref, depth + 1, usize_type), usize_type);
@@ -44927,7 +44972,16 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             inline_only = true;
         } else if (named.records[index]) |record| {
             if (sig.passing[index].isSingle()) {
-                const ptr = try s.packedTarget(arg, depth) orelse return error.TypeMismatch;
+                const ptr = try s.packedTarget(arg, depth) orelse blk: {
+                    const ref = arg.toIndex() orelse return error.TypeMismatch;
+                    if (p.tag(ref) != .ref or record.* != .record or sig.passing[index] != .read_only) return error.TypeMismatch;
+                    const operand = pointerInitializer(p, p.data(ref).un_tok.operand);
+                    if (p.tag(operand.toIndex() orelse return error.TypeMismatch) != .struct_init) return error.TypeMismatch;
+                    const ty = record.record;
+                    const value = try s.packedInput(ty, operand, null, depth + 1, null);
+                    const addr = if (ty.carrier.bits() > 64) value else (try s.stackInteger(.{ .ty = ty.carrier, .ref = value }, false)).ptr;
+                    break :blk PackedPointer{ .ptr = addr, .carrier = ty.carrier, .slot = .{ .ty = .{ .record = ty }, .offset = 0 }, .writable = false };
+                };
                 frame.inputs[span.start] = try ptr.argument(s, record.*, sig.passing[index]);
                 frame.local.data = true;
                 continue;
