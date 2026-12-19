@@ -13,6 +13,42 @@ const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
+test "a borrowed builtin target selects the architecture in the callee" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const std = @import("std");
+        \\const builtin = @import("builtin");
+        \\fn matches(t: *const std.Target) bool {
+        \\    return switch (t.cpu.arch) {
+    ;
+    const suffix =
+        \\        => true, else => false,
+        \\    };
+        \\}
+        \\export fn start() u8 { return if (matches(&builtin.target)) 42 else 17; }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = prefix ++ ".x86_64" ++ suffix },
+        .{ .path = "std:std.zig", .bytes = "pub const Target = @import(\"Target.zig\");" },
+        .{ .path = "std:Target.zig", .bytes = "cpu: Cpu, pub const Cpu = struct { arch: enum { x86_64, aarch64 } };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = prefix ++ ".aarch64" ++ suffix;
+    try tests.checkFiles(&s, &files, "start", 17);
+    files[0].bytes = prefix ++ ".x86_64, .invalid" ++ suffix;
+    try testing.expectError(error.UnsupportedExpression, s.beginFiles(&files, "start"));
+    inline for (.{ "*std.Target", "*const Other" }) |ty| {
+        files[0].bytes =
+            \\const std = @import("std");
+            \\const builtin = @import("builtin");
+            \\const Other = struct { cpu: std.Target.Cpu };
+            \\fn matches(t:
+        ++ ty ++ ") bool { return switch (t.cpu.arch) { .x86_64" ++ suffix;
+        try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    }
+}
+
 test "target searches check every selected element and skip dead lists across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

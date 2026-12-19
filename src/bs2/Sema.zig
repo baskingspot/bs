@@ -1154,6 +1154,7 @@ const Local = union(enum) {
     comptime_integer: struct { value: *Number, runtime_depth: u32 },
     comptime_float_cell: struct { value: *f128, runtime_depth: u32 },
     comptime_optional: struct { value: *?Number, runtime_depth: u32 },
+    target_pointer,
     target_cpu,
     options: []const Program.Option,
     optional_bytes: ?[]const u8,
@@ -10835,6 +10836,7 @@ const NamedParams = struct {
     inline_namespace: ?usize = null,
     vectors: [Program.max_parameters]?ir.Width = @splat(null),
     widened: std.bit_set.Static(Program.max_parameters) = .empty,
+    target_pointers: std.bit_set.Static(Program.max_parameters) = .empty,
     splats: std.bit_set.Static(Program.max_parameters) = .empty,
     enums: [Program.max_parameters]?*const Enum = @splat(null),
     records: [Program.max_parameters]?*const PackedParam = @splat(null),
@@ -35297,12 +35299,46 @@ fn edgeValue(s: *Sema, edge: Edge) !ir.Ref {
     return s.merge(edge.runtime, yes, no, .byte);
 }
 
+fn targetPointer(s: *Sema, arg: Inst.Ref, sig: *const Program.Signature, index: usize, reached: *std.ArrayList(Files.Namespace)) !bool {
+    const p = &s.file.program;
+    if (p.tag(arg.toIndex() orelse return false) != .field_ptr) return false;
+    var fields: [1][]const u8 = undefined;
+    const path = names.read(&p.zir, arg, null, &fields) catch return false;
+    if (path.fields.len != 1 or !std.mem.eql(u8, path.fields[0], "target") or !p.builtinNamespace(path.start)) return false;
+    if (path.start == .decl) {
+        if (s.caller.enclosing) |e| if (try names.lookup(&p.zir, &p.decls, e.container(), path.start.decl) != .file) return false;
+        try s.reads.append(s.arena, .{ .owner = "", .name = path.start.decl, .fact = .builtin });
+    }
+    if (!sig.runtime(index) or sig.callbacks.isSet(index) or sig.named_params.isSet(index) or sig.optional_pointers.isSet(index)) return error.TypeMismatch;
+    const param = sig.parameter(index);
+    if (param.passing != .read_only or param.alignment != null) return error.TypeMismatch;
+    var origin: Files.Origin = .empty;
+    const ns = try s.files.bind(.alias, s.arena, s.file, .init(.{ .import = "std" }, &.{"Target"}), reached, &origin) orelse return error.TypeMismatch;
+    switch (param.elem) {
+        .record => |record| if (!ns.identifies(s.files, record)) return error.TypeMismatch,
+        .incomplete => |id| {
+            const zir = &s.files.by_path.values()[ns.file].program.zir;
+            if (id != &zir.instructions.items(.data)[@backingInt(ns.container)]) return error.TypeMismatch;
+        },
+        else => return error.TypeMismatch,
+    }
+    return true;
+}
+
 fn targetCpu(s: *Sema, operand: Inst.Ref, use: enum { value, receiver }) !bool {
     const p = &s.file.program;
     const i = operand.toIndex() orelse return false;
     if (use == .value and (p.tag(i) == .field_ptr or p.tag(i) == .decl_ref or p.tag(i) == .ref)) return false;
     const ref = if (p.tag(i) == .ref) p.data(i).un_tok.operand else operand;
     if (try s.findLocal(ref)) |local| return local == .target_cpu;
+    if (p.tag(i) == .field_ptr or p.tag(i) == .field_ptr_load) {
+        const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+        if (std.mem.eql(u8, p.zir.nullTerminatedString(field.field_name_start), "cpu")) {
+            const lhs = field.lhs.toIndex() orelse return false;
+            const base = if (p.tag(lhs) == .ref) p.data(lhs).un_tok.operand else field.lhs;
+            if (s.locals.get(base)) |local| if (local == .target_pointer) return true;
+        }
+    }
     var buffer: [Program.alias_limit]usize = undefined;
     var aliases: std.ArrayList(usize) = .initBuffer(&buffer);
     const start = try p.cpuNamespace(ref, if (s.caller.enclosing) |e| e.container() else null, &aliases) orelse return false;
@@ -42004,6 +42040,13 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             inline_only = true;
             continue;
         }
+        // Keep the target borrow in the expansion instead of materializing
+        // the entire target record just to read its CPU.
+        if (spec == null and op.value == null and try s.targetPointer(arg, &sig, index, &reached)) {
+            named.target_pointers.set(index);
+            inline_only = true;
+            continue;
+        }
         const span = sig.place(&frame.layout, index) catch |err|
             return s.signatureFailure(decl, .{ .parameter = index }, err);
         if ((ordinary or sig.discarded.isSet(index)) and op.value == null and spec != null and spec.?.params[index].ty == .parameter) {
@@ -42564,6 +42607,10 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
     const body_start = child.values.items.len;
     var layout: Program.CallLayout = .empty;
     for (params, 0..) |param, index| {
+        if (named.target_pointers.isSet(index)) {
+            try child.locals.put(s.arena, param.toRef(), .target_pointer);
+            continue;
+        }
         if (decl.instance.len != 0 and decl.instance[index] == .inline_local) {
             try child.locals.put(s.arena, param.toRef(), named.inline_locals[index].*);
             continue;
