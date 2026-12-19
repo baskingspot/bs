@@ -34708,7 +34708,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 const operand = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data.rhs;
                 if (s.returnGuard(operand)) |block| if (try s.guardPayload(block, result, depth)) return;
             }
-            if (p.tag(i) == .switch_block and (result.recordPayload() != null or result == .wide or result == .error_wide or result == .error_scalar or result == .error_slice or (result == .scalar and hasTrapProng(p.tree, node)))) {
+            if (p.tag(i) == .switch_block and (result.recordPayload() != null or result == .wide or result == .error_wide or result == .error_scalar or result == .slice or result == .error_slice or (result == .scalar and hasTrapProng(p.tree, node)))) {
                 if (try s.typeSwitch(i)) |sel| {
                     defer s.endSelection(i, sel);
                     // An explicit return exits the function instead of breaking

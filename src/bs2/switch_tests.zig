@@ -2011,6 +2011,29 @@ test "returned switches on runtime union fields capture only the selected payloa
     , "start", 42);
 }
 
+test "returned switches coerce the selected string to the slice result" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Level = enum {
+        \\    short, long,
+        \\    fn text(comptime level: Level) []const u8 {
+        \\        return switch (level) { .short => "x", .long => "warning" };
+        \\    }
+        \\};
+        \\fn choose(n: u8) []const u8 {
+        \\    return switch (n) { 1 => "a", else => "longer" };
+        \\}
+        \\export fn start() u8 {
+        \\    const a = Level.text(.long);
+        \\    const b = choose(1);
+        \\    const c = choose(2);
+        \\    if (a.len != 7 or b.len != 1 or c.len != 6) return 0;
+        \\    return if (a[6] == 'g' and b[0] == 'a' and c[5] == 'r') 42 else 1;
+        \\}
+    , "start", 42);
+}
+
 test "returned switches forward record slots and fallible status from the selected call" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
