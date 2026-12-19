@@ -2318,6 +2318,13 @@ fn initializerOperand(s: *Sema, ref: Inst.Ref) !Local {
     if (statements.len == 0 or p.tree.nodeTag(statements[statements.len - 1]) != .@"break" or
         body.len == 0 or try p.breakTarget(body[body.len - 1]) != i) return error.UnsupportedBody;
 
+    if (try p.targetSearch(s.baseline, i, body, statements)) |search| {
+        const selection = try s.platformSwitch(p.zir.getSwitchBlock(search.sw)) orelse return error.UnsupportedExpression;
+        const needle = try s.platformOperand(search.subject) orelse return error.UnsupportedExpression;
+        const arm = if (try p.targetListContains(search, selection.body, needle)) search.found else search.exhausted;
+        return s.infer(try p.scalarBody(arm), 0, null);
+    }
+
     const base = s.deferred.items.len;
     defer s.deferred.shrinkRetainingCapacity(base);
     var work: std.ArrayList(Ast.Node.Index) = .empty;

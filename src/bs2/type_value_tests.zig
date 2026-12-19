@@ -13,6 +13,48 @@ const tests = @import("tests.zig");
 
 const id = "fn id(comptime T: type, x: T) T { return x; }\n";
 
+test "target searches check every selected element and skip dead lists across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const std = @import("std");
+        \\const b = @import("builtin");
+        \\const found: bool = search: {
+        \\    const allowed: []const std.Target.Cpu.Arch = switch (b.target.os.tag) {
+        \\        .windows => &.{ .invalid },
+        \\        .linux => &.{
+    ;
+    const suffix =
+        \\        },
+        \\        else => @compileError("inactive"),
+        \\    };
+        \\    for (allowed) |a| {
+        \\        if (a == b.target.cpu.arch) break :search true;
+        \\    }
+        \\    break :search false;
+        \\};
+        \\export fn start() u8 { return if (found) 42 else 17; }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = prefix ++ ".arm, .x86_64" ++ suffix },
+        .{ .path = "std:std.zig", .bytes = "" },
+    };
+    const hit = try s.compileFiles(&files, "start");
+    defer gpa.free(hit);
+    if (tests.native) try tests.execute(hit, .{ .exited = 42 });
+    files[0].bytes = prefix ++ ".x86_64, .invalid" ++ suffix;
+    try testing.expectError(error.InvalidBackendMember, s.compileFiles(&files, "start"));
+    files[0].bytes = prefix ++ ".arm, .aarch64" ++ suffix;
+    const miss = try s.compileFiles(&files, "start");
+    defer gpa.free(miss);
+    if (tests.native) try tests.execute(miss, .{ .exited = 17 });
+    var fresh = Session.init(gpa);
+    defer fresh.deinit();
+    const clean = try fresh.compileFiles(&files, "start");
+    defer gpa.free(clean);
+    try testing.expectEqualSlices(u8, clean, miss);
+}
+
 test "target type functions select the nominal pointee across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

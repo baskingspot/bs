@@ -8327,6 +8327,89 @@ fn stdPath(p: *const Program, ref: Inst.Ref, expected: []const []const u8) bool 
     return true;
 }
 
+fn targetEnumType(p: *const Program, ref: Inst.Ref, operand: backend.Operand) bool {
+    return switch (operand.field) {
+        .os => p.stdPath(ref, &.{ "Target", "Os", "Tag" }),
+        .arch => p.stdPath(ref, &.{ "Target", "Cpu", "Arch" }),
+        else => false,
+    };
+}
+
+// A contextual &.{ ... } is fully typed before the first iteration, even
+// when the loop exits on its first element. Other switch arms stay lazy.
+pub fn targetListContains(p: *const Program, search: TargetSearch, arm: []const Inst.Index, needle: backend.Operand) !bool {
+    const ty = search.ty;
+    const slice = try pointer.decode(&p.zir, ty) orelse return error.UnsupportedExpression;
+    if (slice.passing != .slice or !p.targetEnumType(try p.unalias(slice.elem, null), needle)) return error.TypeMismatch;
+    if (arm.len < 4 or try p.breakTarget(arm[arm.len - 1]) != search.sw) return error.UnsupportedExpression;
+    const cast = arm[arm.len - 2];
+    if (p.tag(cast) != .as_node or try p.result(arm) != cast.toRef()) return error.UnsupportedExpression;
+    const as = p.zir.extraData(Inst.As, p.data(cast).pl_node.payload_index).data;
+    if (as.dest_type != ty or as.operand != arm[arm.len - 3].toRef()) return error.UnsupportedExpression;
+    const items = try aggregate.referenceOperands(&p.zir, arm[arm.len - 3]) orelse return error.UnsupportedExpression;
+    if (p.tag(arm[0]) != .validate_ref_ty or p.data(arm[0]).un_tok.operand != ty) return error.UnsupportedExpression;
+    if (items.len == 0) return if (arm.len == 4) false else error.UnsupportedExpression;
+    if (arm.len != 5 + items.len * 2 or p.tag(arm[1]) != .validate_array_init_ref_ty) return error.UnsupportedExpression;
+    var found = false;
+    for (items, 0..) |item, n| {
+        const elem = arm[2 + n * 2];
+        if (p.tag(elem) != .array_init_elem_type or item != arm[3 + n * 2].toRef()) return error.UnsupportedExpression;
+        const name = try CpuQuery.literal(p, item);
+        const cmp: backend.Comparison = .{ .namespace = needle.namespace, .kind = .{ .member = .{ .field = needle.field, .name = name, .unequal = false } } };
+        if ((try cmp.resolve(.builtin)).?) found = true;
+    }
+    return found;
+}
+
+pub const TargetSearch = struct {
+    ty: Inst.Ref,
+    sw: Inst.Index,
+    subject: Inst.Ref,
+    found: []const Inst.Index,
+    exhausted: []const Inst.Index,
+};
+
+// Recognize a single for over a switch-selected slice with a guarded
+// labeled exit. The ordinary loop decoder checks the induction and capture.
+pub fn targetSearch(p: *const Program, baseline: Ast.Node.Index, outer: Inst.Index, body: []const Inst.Index, statements: []const Ast.Node.Index) !?TargetSearch {
+    if (statements.len != 3 or body.len < 12) return null;
+    const syntax = p.tree.fullFor(statements[1]) orelse return null;
+    const tail = body[body.len - 10 ..];
+    const sw = tail[0];
+    const loop = tail[6];
+    if (p.tag(sw) != .switch_block or p.tag(loop) != .loop or syntax.ast.inputs.len != 1 or syntax.ast.else_expr != .none) return null;
+    if (p.tag(tail[1]) != .validate_const or p.data(tail[1]).un_node.operand != sw.toRef() or
+        p.tag(tail[2]) != .save_err_ret_index or p.tag(tail[3]) != .alloc or p.tag(tail[4]) != .store_node or p.tag(tail[5]) != .for_len or
+        p.tag(tail[7]) != .ensure_result_used or p.data(tail[7]).un_node.operand != loop.toRef()) return error.UnsupportedExpression;
+    const init = p.storeOperands(tail[4]);
+    if (init.lhs != tail[3].toRef() or init.rhs != .zero_usize) return error.UnsupportedExpression;
+    var ty: Inst.Ref = .none;
+    for (body[0 .. body.len - tail.len]) |step| switch (p.tag(step)) {
+        .decl_ref, .decl_val, .field_ptr, .field_ptr_load, .dbg_stmt, .import, .ref => {},
+        .ptr_type => if (ty == .none) {
+            ty = step.toRef();
+        } else return error.UnsupportedExpression,
+        else => return error.UnsupportedExpression,
+    };
+    if (ty == .none) return null;
+    var buf: [2]Ast.Node.Index = undefined;
+    var inputs: [1]iteration.Input = undefined;
+    const each = try iteration.decode(p.tree, p.zir, syntax, baseline, loop, &buf, &inputs);
+    const input = inputs[0];
+    if (input.source != .element or input.source.element.iterable != sw.toRef() or input.source.element.by_ref or input.capture == .none) return error.UnsupportedExpression;
+    const steps = each.body;
+    if (steps.len == 3 and (p.tag(steps[2]) != .extended or p.data(steps[2]).extended.opcode != .dbg_empty_stmt)) return error.UnsupportedExpression;
+    if ((steps.len != 2 and steps.len != 3) or p.tag(steps[0]) != .block or p.tag(steps[1]) != .ensure_result_used or p.data(steps[1]).un_node.operand != steps[0].toRef()) return error.UnsupportedExpression;
+    const cond = try iteration.Branch.read(p.zir, steps[0]);
+    if (cond.no.len != 1 or try p.voidTarget(cond.no[0]) != steps[0] or try p.breakTarget(cond.yes[cond.yes.len - 1]) != outer) return error.UnsupportedExpression;
+    const eq = cond.condition.toIndex() orelse return error.UnsupportedExpression;
+    if (p.tag(eq) != .cmp_eq) return error.UnsupportedExpression;
+    try p.checkSelector(p.blockBody(steps[0]), eq);
+    const bin = p.storeOperands(eq);
+    const subject = if (bin.lhs == input.capture) bin.rhs else if (bin.rhs == input.capture) bin.lhs else return error.UnsupportedExpression;
+    return .{ .ty = ty, .sw = sw, .subject = subject, .found = cond.yes, .exhausted = tail[8..] };
+}
+
 fn targetFormat(p: *const Program, subject: Inst.Index, params: []const Inst.Index, args: [2]backend.Operand) ?std.Target.ObjectFormat {
     if (p.tag(subject) != .field_call or args[0].field != .os or args[1].field != .arch) return null;
     const method = p.zir.extraData(Inst.FieldCall, p.data(subject).pl_node.payload_index);
@@ -8362,11 +8445,7 @@ pub fn targetTypeBody(p: *const Program, abi: std.Target.Abi, steps: []const Ins
         const value = generic.operand(p.zir, call.inst, arg[arg.len - 1]) catch return null;
         p.checkSelector(arg, call.inst) catch return null;
         args[n] = (p.platformOperand(abi, value, null) catch return null) orelse return null;
-        switch (args[n].field) {
-            .os => if (!p.stdPath(ref, &.{ "Target", "Os", "Tag" })) return null,
-            .arch => if (!p.stdPath(ref, &.{ "Target", "Cpu", "Arch" })) return null,
-            else => return null,
-        }
+        if (!p.targetEnumType(ref, args[n])) return null;
     }
     const end = info.body.len;
     if (end < 3 or p.tag(info.body[end - 1]) != .ret_node or p.tag(info.body[end - 2]) != .restore_err_ret_index_fn_entry) return null;
