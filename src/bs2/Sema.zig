@@ -62,6 +62,9 @@ const RecordValue = struct {
     ty: *const Program.Record,
     ptr: ir.Ref,
     frozen: ?*const Comptime.RecordOutput = null,
+    // Unlike frozen, the backing allocation can omit undefined words or
+    // have a different field layout. Only materialize it, never index it.
+    backing: ?*const Comptime.RecordOutput = null,
     producer: ?usize = null,
     // Even a read-only projection can observe later writes through this binding.
     writer: ?Inst.Ref = null,
@@ -83,6 +86,11 @@ const RecordValue = struct {
 
     fn contextOwner(r: RecordValue) ?Inst.Ref {
         return if (r.writer == null and r.borrow == .none) r.context_owner else null;
+    }
+
+    fn opaqueView(r: RecordValue) bool {
+        const source = r.backing orelse return false;
+        return (source.ty.kind == .auto or r.ty.kind == .auto) and !source.ty.sameType(r.ty);
     }
 
     fn constAddress(r: RecordValue) Local {
@@ -1056,6 +1064,8 @@ const Local = union(enum) {
     mutable_overflow: [2]Pointer,
     record: RecordValue,
     cast_record: CastRecord,
+    // A cast across an auto layout can name a field, but cannot read it.
+    symbolic_field: struct { base: ir.Ref, ty: *const Program.Record, index: usize },
     packed_value: struct { ty: PackedType, ref: ir.Ref, address: ?ir.Ref = null },
     packed_ptr: PackedPointer,
     packed_words: struct { ty: PackedParam, ptr: ir.Ref },
@@ -2724,16 +2734,22 @@ fn findLocal(s: *Sema, ref: Inst.Ref) !?Local {
         return .{ .optional_record = .{ .ty = r.ty, .ptr = try s.captureWord(outer.values.items[r.ptr]) } };
     }
     const frozen = switch (local) {
-        .record => |r| if (r.writer == null) r.frozen else null,
+        .record => |r| if (r.writer == null) r.frozen orelse r.backing else null,
         .tagged_field => |field| field.frozen,
         else => null,
     };
     if (frozen) |output| {
-        // The snapshot survives the call, but the parent's IR addresses don't.
-        const ptr = try s.materializeRecord(output);
+        // Rebase once per allocation, even when two views name different fields.
+        const base = if (local == .record) local.record.ptr else local.tagged_field.ptr;
+        const ptr = s.captured_literals.get(base) orelse blk: {
+            const address = try s.materializeRecord(output);
+            if (s.query_depth == 0) try s.captured_literals.put(s.arena, base, address);
+            break :blk address;
+        };
         var captured = local;
         if (local == .record) {
-            captured.record = .{ .ty = output.ty, .ptr = ptr, .frozen = output };
+            captured.record.ptr = ptr;
+            captured.record.producer = null;
         } else captured.tagged_field.ptr = ptr;
         try s.locals.put(s.arena, ref, captured);
         return captured;
@@ -13506,8 +13522,8 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
     if (depth >= 64) return error.ExpressionTooDeep;
     if (try s.findLocal(ref)) |local| {
         if (local == .cursor and local.cursor.passing.isSlice() and !local.cursor.optional) return .{ .slice_address = .{ .base = ref, .writable = true } };
-        if (local == .tuple or local == .anonymous) if (ref.toIndex()) |i| {
-            if (s.file.program.tag(i) == .make_ptr_const) return TupleStorage.address(local);
+        if (local == .tuple or local == .anonymous or local == .record) if (ref.toIndex()) |i| {
+            if (s.file.program.tag(i) == .make_ptr_const) return if (local == .record) local.record.constAddress() else TupleStorage.address(local);
         };
         if (PackedPointer.constant(local)) |ptr| if (isAddress(&s.file.program, ref.toIndex().?)) return .{ .packed_ptr = ptr };
         if ((local == .union_value or local == .union_slot) and isAddress(&s.file.program, ref.toIndex().?)) {
@@ -13980,6 +13996,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 const index = try ty.fieldIndex(p.zir.nullTerminatedString(field.field_name_start));
                 const member = ty.fields[index];
                 if (member.fixed) return error.UnsupportedBody;
+                if (s.evaluation.depth != 0 and obj.record.opaqueView()) return .{ .symbolic_field = .{ .base = obj.record.ptr, .ty = ty, .index = index } };
                 if (member.ty == .layout_only and ty.factory == null) {
                     // Taking an embedded address needs its identity, not its default.
                     const storage = try PointerLayout.recordMember(s, ty, index);
@@ -14621,7 +14638,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     }
                     if (source == .pointer_word) return source.pointer_word.view(p, one, true);
                     if (one.child == .void_type) return ptr.voidView(s, one, source);
-                    if (try ptr.record(types, one, source)) |view| return .{ .cast_record = view };
+                    if (try ptr.record(types, one, source)) |view| return view;
                     return ptr.single(s, ref, source, try types.singlePointerType(one, depth));
                 }
                 if (pointer.decode(&p.zir, ptr.dest) catch null) |ty| {
@@ -14911,6 +14928,15 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     if (!std.meta.eql(record.def, ptr.slot.ty.record.def)) return error.TypeMismatch;
                     return source;
                 };
+                if (ty.passing == .read_only and ty.elem.toIndex() != null) {
+                    const elem = try s.recordElement(ty.elem);
+                    if (elem == .record) {
+                        const value = try s.infer(cast.operand, depth + 1, null);
+                        if (value != .record or value.record.borrow != .read_only or !value.record.ty.sameType(elem.record)) return error.TypeMismatch;
+                        try checkAlignment(elem, value.record.field_alignment, null);
+                        return value;
+                    }
+                }
                 return s.coerceSingle(cast.operand, depth, .scalar(try Program.singleChild(ty.elem, ty.passing), ty.passing));
             }
             break :blk s.boolType(dest);
@@ -18932,7 +18958,7 @@ const PointerCast = struct {
         return p.zir.extraData(Inst.BinNode, ext.operand).data.rhs;
     }
 
-    fn record(cast: PointerCast, q: LayoutQuery, one: LayoutQuery.Single, source: Local) !?CastRecord {
+    fn record(cast: PointerCast, q: LayoutQuery, one: LayoutQuery.Single, source: Local) !?Local {
         const s = q.sema;
         const p = &q.file.program;
         const i = (try s.localTypeOperand(one.child)).toIndex() orelse return null;
@@ -18942,7 +18968,7 @@ const PointerCast = struct {
         if (one.is_volatile or cast.flags.const_cast or cast.flags.align_cast) return error.UnsupportedExpression;
         var view: CastRecord = undefined;
         const kind = if (is_union) p.zir.getUnionDecl(inst).kind.layout() else p.zir.getStructDecl(inst).layout;
-        if (kind == .auto and (is_union or source != .slice_ptr)) return null;
+        if (kind == .auto and (is_union or (source != .slice_ptr and source != .record))) return null;
         const layout = switch (kind) {
             .auto, .@"extern" => blk: {
                 if (is_union) {
@@ -18963,6 +18989,22 @@ const PointerCast = struct {
         };
         const required = if (one.alignment) |a| a.toByteUnits() else layout.alignment;
         switch (source) {
+            .record => |r| {
+                if (r.borrow != .read_only or one.writable or one.allow_zero) return error.TypeMismatch;
+                if (view.child != .record) return error.UnsupportedExpression;
+                if ((r.ty.kind != .@"extern" or kind != .@"extern") and r.frozen == null and r.backing == null) return error.UnsupportedExpression;
+                if (required > alignmentBytes(.{ .record = r.ty }, r.field_alignment) or layout.size > r.ty.layout.size) return error.TypeMismatch;
+                return .{ .record = .{
+                    .ptr = r.ptr,
+                    .ty = view.child.record,
+                    .borrow = .read_only,
+                    .backing = r.frozen orelse r.backing,
+                    .field_alignment = one.alignment,
+                    .local_projection = r.local_projection,
+                    .writer = r.writer,
+                    .borrows_local = r.borrows_local,
+                } };
+            },
             .slice_ptr => |ptr| {
                 const original = ptr.record_array orelse return error.UnsupportedExpression;
                 if (view.child != .record or !original.sameType(view.child.record)) return error.TypeMismatch;
@@ -18986,7 +19028,7 @@ const PointerCast = struct {
             },
             else => return error.UnsupportedExpression,
         }
-        return view;
+        return .{ .cast_record = view };
     }
 
     fn voidView(cast: PointerCast, s: *Sema, one: LayoutQuery.Single, source: Local) !Local {
@@ -19011,8 +19053,9 @@ const PointerCast = struct {
         // A byte view includes the physical sentinel, unlike iteration.
         if ((source == .extern_snapshot or source == .record or (source == .sequence and source.sequence.array_ptr)) and target == .array_pointer and target.array_pointer.ty.elem == .integer and target.array_pointer.ty.elem.integer == byte) {
             const dst = target.array_pointer;
-            if (dst.sentinel != null or (dst.alignment != null and source != .record)) return error.UnsupportedExpression;
+            if (dst.sentinel != null) return error.UnsupportedExpression;
             if (source == .extern_snapshot) {
+                if (dst.alignment != null) return error.UnsupportedExpression;
                 const cell = source.extern_snapshot;
                 if (dst.mode != .writable or dst.ty.len != cell.spec.len) return error.TypeMismatch;
                 return .{ .array_snapshot = .{ .cell = cell } };
@@ -19025,6 +19068,7 @@ const PointerCast = struct {
             } else blk: {
                 const seq = source.sequence;
                 if (seq.elem != .scalar or seq.elem.scalar != .integer) return error.UnsupportedExpression;
+                if (dst.alignment != null) try checkAlignment(seq.elem, seq.alignment, dst.alignment);
                 const count = try Program.Array.storageCount(try seq.fixedLen(s), seq.sentinel);
                 break :blk .{ seq.ptr, count * seq.elem.layout().size, seq.writer != .none, seq.local_storage };
             };
@@ -19034,9 +19078,9 @@ const PointerCast = struct {
                 .ptr = ptr,
                 .len = try s.coerce(.{ .literal = dst.ty.len }, usize_type),
                 .elem = .byte,
+                .alignment = dst.alignment,
                 .array = false,
                 .array_ptr = true,
-                .alignment = dst.alignment,
                 .local_storage = local,
                 .writer = if (dst.mode == .writable) owner else .none,
             } };
@@ -22150,11 +22194,9 @@ fn recordInit(s: *Sema, elem: Program.Element, fields: []const aggregate.InitFie
         if (input.kind != .constant) return .{ .record = record };
         try words.append(s.arena, .{ .offset = v.kind.store.offset, .width = v.width, .bits = input.kind.constant, .bytes = null });
     }
-    if (words.items.len == word_count) {
-        const output = try s.arena.create(Comptime.RecordOutput);
-        output.* = .{ .ty = elem.record, .words = words };
-        record.frozen = output;
-    }
+    const output = try s.arena.create(Comptime.RecordOutput);
+    output.* = .{ .ty = elem.record, .words = words };
+    if (words.items.len == word_count) record.frozen = output else record.backing = output;
     return .{ .record = record };
 }
 
@@ -25328,6 +25370,7 @@ fn recordArgument(s: *Sema, record: RecordValue) !ir.Ref {
 fn recordCopy(s: *Sema, record: RecordValue) !Local {
     var copy = record;
     copy.frozen = null;
+    copy.backing = null;
     copy.ptr = try s.stackSpace(record.ty.layout);
     copy.context_owner = record.contextOwner();
     copy.writer = null;
@@ -32086,6 +32129,25 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
     if ((op == .eq or op == .neq) and left == .packed_ptr and right == .packed_ptr) {
         if (!left.packed_ptr.view().matches(s, right.packed_ptr)) return error.TypeMismatch;
         return s.compare(op, left.packed_ptr.ptr, right.packed_ptr.ptr, usize_type);
+    }
+    if ((op == .eq or op == .neq) and (left == .symbolic_field or right == .symbolic_field)) {
+        const a = if (left == .symbolic_field) left.symbolic_field else right.symbolic_field;
+        const other = if (left == .symbolic_field) right else left;
+        const field = a.ty.fields[a.index];
+        const elem = field.ty.addressElement() orelse return error.TypeMismatch;
+        if (other != .symbolic_field) {
+            if (!(try FieldAddress.fromLocal(other)).matches(elem)) return error.TypeMismatch;
+            return .{ .known = op == .neq };
+        }
+        const b = other.symbolic_field;
+        const peer = b.ty.fields[b.index];
+        if (!elem.same(peer.ty.addressElement() orelse return error.TypeMismatch)) return error.TypeMismatch;
+        const same = if (a.ty.kind == .auto or b.ty.kind == .auto)
+            a.ty.sameType(b.ty) and a.index == b.index
+        else
+            field.offset == peer.offset;
+        if (!same) return .{ .known = op == .neq };
+        return s.compare(op, a.base, b.base, usize_type);
     }
     if ((op == .eq or op == .neq) and left == .field_address and right == .field_address) {
         if (!left.field_address.matches(right.field_address.elem)) return error.TypeMismatch;
@@ -40745,6 +40807,7 @@ fn variantPayload(s: *Sema, obj: Local, index: usize) !Local {
 }
 
 fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, base: Inst.Ref, owner: Inst.Ref) !Local {
+    if (s.evaluation.depth != 0 and record.opaqueView()) return error.UnsupportedExpression;
     var f = declared;
     f.ty = try s.fieldValueType(record.ty, declared.ty);
     if (f.fixed) return switch (f.ty) {

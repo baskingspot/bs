@@ -222,6 +222,55 @@ test "array field borrows keep nominal element, length and mutability without st
     , "start", 0);
 }
 
+test "comptime pointer casts preserve allocation identity and byte offsets" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(ok: bool) void { if (!ok) unreachable; }
+        \\export fn start() u32 {
+        \\    const A = extern struct { x: u32, y: u32 };
+        \\    const B = extern struct { lo: u16, hi: u16, last: u32 };
+        \\    const a: A = .{ .x = undefined, .y = 29 };
+        \\    const other: A = .{ .x = 7, .y = 29 };
+        \\    const ap: *const A = &a;
+        \\    const b: *const B = @ptrCast(ap);
+        \\    comptime check(&b.last == &ap.y);
+        \\    comptime check(&ap.x != &b.last);
+        \\    comptime check(&b.last != &other.y);
+        \\    comptime check(b.last == 29);
+        \\    const words: [3]u32 = .{ 11, 13, 13 };
+        \\    const bytes: *align(4) const [12]u8 = @ptrCast(&words);
+        \\    const p: *const u32 = @ptrCast(bytes[8..12]);
+        \\    comptime check(p == &words[2]);
+        \\    comptime check(&words[1] != p);
+        \\    comptime check(p.* == 13);
+        \\    return b.last + p.*;
+        \\}
+    , "start", 42);
+}
+
+test "comptime auto fields use the parent type and field identity even at the same offset" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(ok: bool) void { if (!ok) unreachable; }
+        \\export fn start() u32 {
+        \\    const A = struct { x: u32, y: u32 };
+        \\    const B = extern struct { lo: u16, hi: u16, last: u32 };
+        \\    const C = struct { first: u32, last: u32 };
+        \\    const a: A = .{ .x = 1, .y = 29 };
+        \\    const b: *const B = @ptrCast(&a);
+        \\    const c: *const C = @ptrCast(&a);
+        \\    comptime check(&b.last != &a.y);
+        \\    comptime check(&a.y != &c.last);
+        \\    comptime check(&b.last != &c.last);
+        \\    comptime check(&c.last == &c.last);
+        \\    comptime check(&c.first != &c.last);
+        \\    return a.y;
+        \\}
+    , "start", 29);
+}
+
 test "type queries on an aligned array do not read undefined slice bounds" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
