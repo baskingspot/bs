@@ -1560,6 +1560,14 @@ switch_loop: ?*SwitchLoop = null,
 loop_continue: ?struct { header: ir.Ref, target: Inst.Index, exit: ?Inst.Index, flow: iteration.Flow, limit: ?ir.Ref, step: []const Inst.Index, carried: []const *ir.Ref, keys: []const Inst.Ref, base: usize } = null,
 error_names: ?*ErrorNames = null,
 body_result: ?Program.Result = null,
+trace: @FieldType(ir.Function, "trace"),
+trace_targets: struct { on_return: ?ir.Ref = null, on_transfer: ?ir.Ref = null },
+trace_args: ?*CallOperands = null,
+trace_scope: struct {
+    body: []const Inst.Index = &.{},
+    initializer: Inst.Ref = .none,
+    saved: ?ir.Ref = null,
+},
 variadic_prefix: ?u8 = null,
 extended_result: ?Inst.Ref = null,
 vector_result: ?Program.Vector = null,
@@ -1727,6 +1735,9 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .type_result = false,
         .inline_line = null,
         .inline_result = null,
+        .trace = null,
+        .trace_targets = .{},
+        .trace_scope = .{},
         .optional_literal_result = false,
         .widened_result = false,
         .field_names_result = false,
@@ -4167,7 +4178,7 @@ fn replayBindings(s: *Sema, previous: []const Dependency, dest: *std.ArrayList(B
                 if (old.function_address and (decl.decl.linkage != .normal or named.unsupportedCallback())) break;
                 // Only arguments emitted as placeholders require a discard.
                 current.signature.discarded.setIntersection(sig.discarded);
-                if (s.evaluations.items.len != 0 or !sig.sameCall(&current.signature, old.function_address)) break;
+                if (s.evaluations.items.len != 0 or !sig.eql(&current.signature)) break;
                 if (old.assigned_from) |earlier| {
                     const other = dest.items[earlier].dependency.kind.call.result.recordPayload() orelse break;
                     if (!other.sameType(current.signature.result.recordPayload() orelse break)) break;
@@ -4268,6 +4279,7 @@ fn zeroParameter(s: *Sema, ty: Program.Parameter, named: *const NamedParams, ind
 }
 
 pub fn analyzeMain(s: *Sema, main: Program.Main) !ir.Function {
+    s.trace = .inherited;
     s.beginFunction();
     try s.locals.put(s.arena, main.param.toRef(), try s.minimalParameter(0));
     return s.functionBody(main.body, main.result);
@@ -4281,6 +4293,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     var site: Program.generic.Site = .declaration;
     const info = p.resolveFunction(decl, s.caller.instance, inline_body, &named, s.caller.context(s.symbols), &site) catch |err| return s.signatureFailure(s.caller, site, err);
     s.return_enum = named.result;
+    if (!info.signature.c_abi and s.evaluation.depth == 0) s.trace = .inherited;
     s.beginFunction();
     var tuples: [Program.max_parameters][]Local = undefined;
     var pending_slots: [Program.max_parameters]ir.Ref = undefined;
@@ -5545,6 +5558,11 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 continue;
             }
         };
+        // Only the statement list that owns this binding can restore it.
+        // A prefix lowered separately may end on a different control edge.
+        if (body.ptr == s.trace_scope.body.ptr and index + 1 < body.len and p.tag(body[index + 1]) == .save_err_ret_index)
+            s.trace_scope.initializer = p.data(body[index + 1]).save_err_ret_index.operand;
+        defer s.trace_scope.initializer = .none;
         s.bindLocal(ref) catch |err| {
             if (ref.toIndex()) |i| if (p.tag(i) == .as_node) {
                 const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
@@ -14671,6 +14689,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (opcode == .@"asm") return s.assembly(i, depth);
             if (opcode == .builtin_extern) return s.externAddress(i, depth);
             if (opcode == .c_va_arg) return s.vaArg(i);
+            if (opcode == .error_return_trace) return s.errorReturnTrace();
             if (opcode == .cmpxchg) return s.lowerCmpxchg(i, depth);
             if (opcode == .struct_decl and p.zir.getStructDecl(i).captures.len == 0)
                 return .{ .nominal_type = .{ .file = s.file, .index = i } };
@@ -15039,7 +15058,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 if (ty == .optional) return .{ .optional = try s.optionalValue(ty.optional, cast.operand, depth + 1) };
                 return .typed(ty, try s.scalarValue(ty, cast.operand, depth + 1));
             };
-            if (try p.optionalPointer(dest)) |opt| return switch (opt) {
+            if (try s.localOptionalPointer(dest)) |opt| return switch (opt) {
                 .optional_slice => |slice| .{ .optional_slice = try s.optionalSliceValue(slice, cast.operand, depth + 1) },
                 .optional_single => |ty| .{ .optional_single = try s.optionalSingleValue(ty, cast.operand, depth + 1) },
                 else => error.UnsupportedSignature,
@@ -17366,6 +17385,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
                 const f = try s.pointerField(ptr.identity, name);
                 if (f.value == .record_pointer) return try s.loadOptionalRecordPointer(f.owner, f.value.record_pointer, ptr.ptr, f.offset, ptr.local);
                 if (f.enumeration) |e| return try s.loadTag(ptr.ptr, f.offset, e);
+                if (f.value == .slice and !f.value.slice.optional) return try f.loadSlice(s, ptr, base);
                 if (try s.loadRecordPointer(f.owner, f.ty, ptr.ptr, f.offset, ptr.local, base)) |value| return value;
                 return f.embedded(s, ptr);
             }
@@ -17433,6 +17453,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
         },
         .elem_ptr_node, .elem_ptr_load, .slice_start, .slice_end, .slice_sentinel, .slice_length => try s.lowerSubscript(inst, depth),
         .extended => switch (p.data(inst).extended.opcode) {
+            .error_return_trace => try s.errorReturnTrace(),
             .builtin_src, .ptr_cast_no_dest => try s.infer(base, depth + 1, null),
             else => try s.overflowPair(inst, depth),
         },
@@ -17812,6 +17833,24 @@ const PointerWord = struct {
     }
 };
 
+fn errorReturnTrace(s: *Sema) !Local {
+    const child = try s.importRecord(.init(.{ .import = "std" }, &.{ "lang", "StackTrace" }), s.next_order, null, .value, .identity);
+    const ptr = if (s.trace == null) try s.coerce(.{ .literal = 0 }, usize_type) else try s.add(.{ .width = .qword, .kind = .error_trace });
+    return .{ .optional_single = .{
+        .ty = .{ .child = child, .passing = .forSingle(true, false), .nested = false },
+        .ptr = ptr,
+    } };
+}
+
+fn localOptionalPointer(s: *Sema, ref: Inst.Ref) !?Program.Result {
+    const p = &s.file.program;
+    return p.optionalPointer(ref) catch |err| {
+        if (err != error.IncompleteResult) return err;
+        var named: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
+        return p.decodeOptionalPointer(ref, &named, null, &.{});
+    };
+}
+
 const OptionalSingle = struct {
     ty: Program.Result.OptionalSingle,
     ptr: ir.Ref,
@@ -18163,7 +18202,7 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
         }
         return null;
     }
-    if (try p.optionalPointer(operand)) |opt| {
+    if (try s.localOptionalPointer(operand)) |opt| {
         switch (opt) {
             .optional_single => |ty| try s.bindOptionalSingle(store.lhs, try s.optionalSingleValue(ty, store.rhs, 0)),
             .optional_slice => |slice| try s.bindCursor(store.lhs, try s.optionalSliceValue(slice, store.rhs, 0), true),
@@ -26772,6 +26811,18 @@ const PointerField = struct {
     enumeration: ?*const Enum,
     field: *const PointerLayout.Field,
 
+    fn loadSlice(f: PointerField, s: *Sema, ptr: @FieldType(Local, "incomplete_pointer"), owner: Inst.Ref) !Local {
+        const slice = f.value.slice;
+        return .{ .sequence = .{
+            .elem = slice.elem,
+            .array = false,
+            .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset } } }),
+            .len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset + 8 } } }),
+            .writer = if (slice.writable) owner else .none,
+            .local_storage = ptr.local,
+        } };
+    }
+
     fn embedded(f: PointerField, s: *Sema, ptr: @FieldType(Local, "incomplete_pointer")) !?Local {
         const elem = try f.field.embeddedElement(s, f.file) orelse return null;
         return recordBorrow(elem, try s.fieldPtr(ptr.ptr, f.offset), ptr.writable, ptr.local);
@@ -26872,6 +26923,14 @@ fn bindFieldElement(s: *Sema, ref: Inst.Ref) !?Inst.Ref {
     const root = referenceBase(p, address);
     if (s.locals.contains(root)) return null;
     const i = root.toIndex() orelse return null;
+    if (p.tag(i) == .optional_payload_unsafe) {
+        const source = s.locals.get(p.data(i).un_node.operand) orelse return null;
+        if (source != .optional_single or source.optional_single.ty.nested) return null;
+        const payload = source.optional_single.payload();
+        if (payload != .incomplete_pointer and payload != .record) return null;
+        try s.locals.put(s.arena, root, payload);
+        return root;
+    }
     if (p.tag(i) == .decl_ref or p.tag(i) == .import) {
         // Stop at the storage declaration, leaving the remaining fields to fieldTarget.
         var base = ref;
@@ -27804,15 +27863,23 @@ const TryJoin = struct {
         const i = ref.toIndex() orelse return error.TypeMismatch;
         if (!s.locals.contains(ref) and p.tag(i) == .block) {
             const cond = try p.conditional(i);
+            const outer = s.trace_targets;
+            defer s.trace_targets = outer;
+            const saved = try s.saveTrace(cond.no);
             const split = try s.valueBranch(i, cond, depth);
             try split.bindSuccess(s);
-            if (split.edge == .known) return j.word(s, try p.result(if (split.edge.known) cond.yes else cond.no), depth + 1);
+            if (split.edge == .known) {
+                const selected = try j.word(s, try p.result(if (split.edge.known) cond.yes else cond.no), depth + 1);
+                if (saved) |index| try s.restoreTrace(index, try s.intCast(.typed(usize_type, selected), byte, false));
+                return selected;
+            }
             s.runtime_depth += 1;
             defer s.runtime_depth -= 1;
             const yes = try s.endArm(try j.word(s, try p.result(cond.yes), depth + 1));
             try s.beginElse(split.edge.runtime);
-            const no = try s.endArm(try j.word(s, try p.result(cond.no), depth + 1));
-            return s.merge(split.edge.runtime, yes, no, .qword);
+            const fallback = try j.word(s, try p.result(cond.no), depth + 1);
+            if (saved) |index| try s.restoreTrace(index, try s.intCast(.typed(usize_type, fallback), byte, false));
+            return s.merge(split.edge.runtime, yes, try s.endArm(fallback), .qword);
         }
         if (p.tag(i) == .error_value) {
             j.infallible = false;
@@ -27875,7 +27942,7 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, result: ?Program.R
             };
             if (failure.ty != .error_never) return error.TypeMismatch;
             const word = try s.bareErrorWord(result.?.bare_error, .{ .captured_error = .{ .names = codes, .ref = failure.value } });
-            try s.endExit(word, defers);
+            try s.endExit(word, defers, word);
             return true;
         }
         switch (decoded.source) {
@@ -27926,7 +27993,7 @@ fn lowerTry(s: *Sema, node: Ast.Node.Index, inst: Inst.Index, result: ?Program.R
         if (result) |r| {
             if (!r.fallible()) return error.TypeMismatch;
             try s.checkPropagation(r, call, node);
-            try s.endExit(try s.coerce(Operand.typed(byte, status), r.storage().integer()), defers);
+            try s.endExit(try s.coerce(Operand.typed(byte, status), r.storage().integer()), defers, status);
         } else {
             const site = @as(i128, @backingInt(inst.toRef())) << 8;
             const failure = try s.binary(.bit_or, usize_type, .{ .literal = site }, Operand.typed(byte, status));
@@ -27945,8 +28012,12 @@ fn failureEdge(s: *Sema, ty: Program.Result, status: ir.Ref) !Edge {
 }
 
 fn errorStatus(s: *Sema, call: Emitted) !ir.Ref {
-    if (call.ty.storage() == .byte) return call.value;
-    return s.intCast(Operand.typed(ir.Width.qword.integer(), call.value), byte, false);
+    return s.statusByte(call.ty.storage(), call.value);
+}
+
+fn statusByte(s: *Sema, width: ir.Width, value: ir.Ref) !ir.Ref {
+    if (width == .byte) return value;
+    return s.intCast(Operand.typed(ir.Width.qword.integer(), value), byte, false);
 }
 
 fn payloadPointer(call: Emitted, storage: Inst.Tag) !Local {
@@ -28217,6 +28288,9 @@ fn errorLoopBinding(s: *Sema, block: Inst.Index, node: Ast.Node.Index, depth: u3
         if (!dispatch.has_continue) return false;
         const code = dispatch.main_operand.toIndex() orelse return error.UnsupportedBody;
         if (p.tag(code) != .err_union_code or p.data(code).un_node.operand != ref) return error.UnsupportedBody;
+        const outer = s.trace_targets;
+        defer s.trace_targets = outer;
+        const saved = try s.saveTrace(cond.no);
         const call, const codes = if (error_flow.isCall(p.tag(operand)) and !s.locals.contains(ref))
             try s.callWithErrorNames(operand, depth)
         else
@@ -28232,6 +28306,7 @@ fn errorLoopBinding(s: *Sema, block: Inst.Index, node: Ast.Node.Index, depth: u3
         var value: LoopValue = .{ .depth = depth, .arg_type = ty, .outer = block };
         const other, const failure = try s.localWord(try s.switchLoop(loop, depth, &value));
         if (!std.meta.eql(ty, other)) return error.TypeMismatch;
+        if (saved) |index| try s.restoreTrace(index, null);
         const no = try s.endArm(failure);
         try s.bindConst(block.toRef(), .typed(ty, try s.merge(split, yes, no, ty.storage())));
         return true;
@@ -28239,7 +28314,107 @@ fn errorLoopBinding(s: *Sema, block: Inst.Index, node: Ast.Node.Index, depth: u3
     return false;
 }
 
-fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.Result, depth: u32, use: union(enum) { discard, statement, binding: ?LabelTail, returned, inplace }) !bool {
+// AstGen marks the failure arm when the operand can append frames. Take
+// the snapshot before evaluating that operand. A nested recovery returns
+// to this handler, but a successful function exit leaves all handlers.
+fn saveTrace(s: *Sema, failure: []const Inst.Index) !?ir.Ref {
+    const p = &s.file.program;
+    if (p.tag(failure[0]) != .save_err_ret_index or p.data(failure[0]).save_err_ret_index.operand != .none) return null;
+    const last = p.tag(failure[failure.len - 1]);
+    if (last == .@"unreachable" or last == .ret_err_value) {
+        for (failure[1 .. failure.len - 1]) |i| {
+            if (p.tag(i) != .dbg_stmt) break;
+        } else return null;
+    }
+    return s.saveCallTrace();
+}
+
+fn saveCallTrace(s: *Sema) !?ir.Ref {
+    if (s.folded_return != null or s.evaluation.depth != 0) return null;
+    const saved = try s.add(.{ .width = .qword, .kind = .trace_save });
+    s.rememberTrace(saved);
+    return saved;
+}
+
+fn rememberTrace(s: *Sema, saved: ir.Ref) void {
+    if (s.trace_targets.on_return == null) s.trace_targets.on_return = saved;
+    if (s.trace_targets.on_transfer == null) s.trace_targets.on_transfer = saved;
+}
+
+const CallTrace = struct {
+    saved: ir.Ref,
+    check: ?ir.Width = null,
+
+    fn finish(trace: CallTrace, s: *Sema, raw: ir.Ref) !void {
+        const status = if (trace.check) |width| try s.statusByte(width, raw) else null;
+        try s.restoreTrace(trace.saved, status);
+    }
+};
+
+// A const keeps a failed initializer's frames until scope exit. A call
+// whose context consumes the error as data pops them immediately.
+fn callTrace(s: *Sema, i: Inst.Index, args: *const CallOperands, result: Program.Result) !?CallTrace {
+    if (s.evaluation.depth != 0 or s.folded_return != null or s.query_depth != 0) return null;
+    const returns_error = result.fallible() or result == .bare_error or result == .bare_status;
+    if (!returns_error and args.saved == null) return null;
+    const p = &s.file.program;
+    const flags = switch (p.tag(i)) {
+        .call => p.zir.extraData(Inst.Call, p.data(i).pl_node.payload_index).data.flags,
+        .field_call => p.zir.extraData(Inst.FieldCall, p.data(i).pl_node.payload_index).data.flags,
+        else => return null,
+    };
+    // The first fallible argument owns the pre-call index. Pass that
+    // snapshot outwards for f(g(h())), before any of the calls can fail.
+    if (returns_error) if (args.parent) |parent| {
+        if (parent.saved == null and std.mem.findScalar(Inst.Ref, parent.refs, i.toRef()) != null)
+            parent.saved = args.saved orelse try s.add(.{ .width = .qword, .kind = .trace_save });
+    };
+    if (flags.pop_error_return_trace) return .{ .saved = args.saved orelse try s.add(.{ .width = .qword, .kind = .trace_save }) };
+    if (returns_error and i.toRef() == s.trace_scope.initializer and s.trace_scope.saved == null) {
+        const saved = args.saved orelse try s.add(.{ .width = .qword, .kind = .trace_save });
+        s.rememberTrace(saved);
+        s.trace_scope.saved = saved;
+    }
+    if (result == .bare_error or result == .bare_status or result == .never) return null;
+    return .{ .saved = args.saved orelse return null, .check = if (returns_error) result.storage() else null };
+}
+
+fn restoreTrace(s: *Sema, saved: ir.Ref, status: ?ir.Ref) !void {
+    // A forwarded union can still be an error. Its low byte, not the
+    // payload or the fact that control reached the join, decides this.
+    const success: Edge = if (status) |code|
+        try s.compare(.eq, code, try s.coerce(.{ .literal = 0 }, byte), byte)
+    else
+        .{ .known = true };
+    if (success == .known and !success.known) return;
+    _ = try s.add(.{ .width = .qword, .kind = .{ .trace_restore = saved } });
+    if (success == .runtime) {
+        const yes = try s.endArm(saved);
+        try s.beginElse(success.runtime);
+        _ = try s.merge(success.runtime, yes, try s.endArm(saved), .qword);
+    }
+}
+
+fn resumeTrace(s: *Sema, saved: ?ir.Ref, terminated: bool) !bool {
+    if (!terminated) if (saved) |index| try s.restoreTrace(index, null);
+    return terminated;
+}
+
+const CatchUse = union(enum) { discard, statement, binding: ?LabelTail, returned, inplace };
+
+fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.Result, depth: u32, use: CatchUse) !bool {
+    const p = &s.file.program;
+    const block = ref.toIndex() orelse return error.UnsupportedBody;
+    const outer = s.trace_targets;
+    defer s.trace_targets = outer;
+    const saved = if (p.tag(block) == .switch_block_err_union) blk: {
+        const lhs = if (p.tree.fullIf(node)) |b| b.ast.cond_expr else p.tree.nodeData(node).node_and_node[0];
+        break :blk if (error_flow.callSyntax(p.tree, lhs)) try s.saveCallTrace() else null;
+    } else try s.saveTrace((try p.conditional(block)).no);
+    return s.resumeTrace(saved, try s.capturedArms(node, ref, result, depth, use));
+}
+
+fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.Result, depth: u32, use: CatchUse) !bool {
     const p = &s.file.program;
     const block = ref.toIndex() orelse return error.UnsupportedBody;
     if (p.tag(block) == .switch_block_err_union) {
@@ -28475,6 +28650,9 @@ pub fn returnGuard(s: *const Sema, ref: Inst.Ref) ?Inst.Index {
 fn guardPayload(s: *Sema, block: Inst.Index, result: Program.Result, depth: u32) !bool {
     const p = &s.file.program;
     const cond = try p.conditional(block);
+    const outer = s.trace_targets;
+    defer s.trace_targets = outer;
+    _ = try s.saveTrace(cond.no);
     const split = try s.valueBranch(block, cond, depth);
     if (try s.guardReturn(split.edge, cond.no, result, false, depth)) return true;
     try split.bindSuccess(s);
@@ -28631,7 +28809,16 @@ fn catchStatement(s: *Sema, block: Inst.Index, result: ?Program.Result, depth: u
     const cond = try p.conditional(block);
     const unwrap = try error_flow.catchOperand(p.tree, p.zir, s.baseline, cond.condition, cond.yes) orelse return error.UnsupportedBody;
     if (!unwrap.traps and (unwrap.capture or result == null)) return error.UnsupportedBody;
-    const status = try s.catchStatus(unwrap, depth, use == .discard) orelse return false;
+    const outer = s.trace_targets;
+    defer s.trace_targets = outer;
+    const saved = if (unwrap.source == .chain) try s.saveCallTrace() else try s.saveTrace(cond.no);
+    const status = try s.catchStatus(unwrap, depth, use == .discard) orelse return s.resumeTrace(saved, false);
+    // A successful retry consumes the earlier failure even when the final
+    // handler exits. A failed retry keeps both calls visible to the handler.
+    const guard = s.returnGuard(block.toRef()) != null;
+    if (unwrap.source == .chain and (guard or unwrap.traps)) {
+        if (saved) |index| try s.restoreTrace(index, status.ref);
+    }
     if (unwrap.traps) {
         if (status.ty == .error_never) {
             try s.endTrap();
@@ -28641,9 +28828,9 @@ fn catchStatement(s: *Sema, block: Inst.Index, result: ?Program.Result, depth: u
         return false;
     }
     const failed = try s.failureEdge(status.ty, status.ref);
-    if (s.returnGuard(block.toRef()) != null) return s.guardReturn(failed, cond.no, result.?, true, depth);
-    if (failed == .known and !failed.known) return false;
-    return s.catchArm(block, failed, cond.no, result.?, depth, true);
+    if (guard) return s.guardReturn(failed, cond.no, result.?, true, depth);
+    if (failed == .known and !failed.known) return s.resumeTrace(saved, false);
+    return s.resumeTrace(saved, try s.catchArm(block, failed, cond.no, result.?, depth, true));
 }
 
 fn trapOnStatus(s: *Sema, status: ir.Ref) !void {
@@ -29432,6 +29619,14 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
     defer s.snapshot_loop = outer_snapshot;
     // A return leaves every scope. A back edge leaves only the current
     // iteration, after reading any break value and before running the step.
+    const outer_trace = s.trace_targets;
+    const outer_scope = s.trace_scope;
+    defer {
+        s.trace_targets = outer_trace;
+        s.trace_scope = outer_scope;
+    }
+    s.trace_scope = .{ .body = parts[0] };
+    s.trace_targets.on_transfer = null;
     const base = s.deferred.items.len;
     defer s.deferred.shrinkRetainingCapacity(base);
     var count: usize = 0;
@@ -29525,6 +29720,9 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
             .dbg_var_val => {
                 count += 1;
                 const ref = p.data(inst).str_op.operand;
+                if (pos + 1 < parts[0].len and p.tag(parts[0][pos + 1]) == .save_err_ret_index)
+                    s.trace_scope.initializer = p.data(parts[0][pos + 1]).save_err_ret_index.operand;
+                defer s.trace_scope.initializer = .none;
                 const initializer = p.tree.simpleVarDecl(statements[count - 1]).ast.init_node.unwrap().?;
                 if (isCapture(p.tree, initializer)) {
                     const block_ref = ref.toIndex() orelse return error.UnsupportedBody;
@@ -29714,6 +29912,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
                     v.ref = try v.arm(s, p.data(cond.action).@"break".operand);
                 }
                 try s.emitActions(base, actions, false);
+                if (s.trace_targets.on_transfer) |saved_trace| try s.restoreTrace(saved_trace, null);
                 _ = try s.repeatLoop(header, carried[0..len], parts[1], limit, taken, result);
                 for (carried[0..len], 0..) |current, j| current.* = saved[j];
                 try s.beginElse(test_edge.runtime);
@@ -29745,6 +29944,7 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         const unwind = if (transfer != null and terminal == null) enclosing.?.base else base;
         try s.emitActions(unwind, cleanup, false);
         s.deferred.shrinkRetainingCapacity(base);
+        if (s.trace_targets.on_transfer) |saved| try s.restoreTrace(saved, null);
         break :repeat try s.repeatLoop(header, carried[0..len], parts[1], limit, tail, result);
     };
     // A copy early in the body can read a local view stored later on the
@@ -29757,6 +29957,8 @@ fn lowerLoop(s: *Sema, stmt: Ast.Node.Index, block: Inst.Index, result: Program.
         break;
     }
     try s.closeLoop(carried[0..len], end, header, edge.runtime, back);
+    s.trace_targets = outer_trace;
+    s.trace_scope = outer_scope;
     // No definition enters the header for an initially undefined local.
     // Each iteration must define it before use, and the loop may not run.
     for (writes.scratch.slice()) |key| s.variables.getPtr(key).?.ref = null;
@@ -29913,6 +30115,9 @@ const InlineLoop = struct {
 };
 
 fn unrollLoop(s: *Sema, updates: Program.LoopUpdates, result: Program.Result, body: []const Ast.Node.Index, step: ?Ast.Node.Index, range: ?InlineRange, value: ?*LoopValue) !bool {
+    const outer_trace = s.trace_targets.on_transfer;
+    defer s.trace_targets.on_transfer = outer_trace;
+    s.trace_targets.on_transfer = null;
     var loop: InlineLoop = .{ .parent = s.inline_loop, .target = updates.block, .step = updates.continue_block, .base = s.deferred.items.len, .value = value, .runtime_depth = s.runtime_depth };
     s.inline_loop = &loop;
     defer s.inline_loop = loop.parent;
@@ -30116,6 +30321,7 @@ fn repeatFromArm(s: *Sema, exits: bool, result: Program.Result) !void {
     @memcpy(refs[0..loop.carried.len], loop.carried);
     try s.armDefinitions(refs[@intFromBool(loop.limit != null)..], loop.keys);
     const edge = loop.flow.edge(if (exits) .@"break" else .@"continue");
+    if (s.trace_targets.on_transfer) |saved| try s.restoreTrace(saved, null);
     _ = try s.repeatLoop(loop.header, refs[0..loop.carried.len], loop.step, loop.limit, edge, result);
 }
 
@@ -30213,12 +30419,34 @@ fn runActions(s: *Sema, base: usize, actions: []const Inst.Index, failure: bool)
 }
 
 fn endReturn(s: *Sema, result: ir.Ref) !void {
-    try s.endExit(result, null);
+    // Bare errors have no success case. In particular, anyerror can be a
+    // symbol address whose low byte is zero.
+    const bare = if (s.body_result) |ty| ty == .bare_error or ty == .bare_status else false;
+    try s.endExit(result, null, if (bare) result else null);
 }
 
-fn endExit(s: *Sema, result: ir.Ref, failure: ?[]const Inst.Index) !void {
+fn tracesReturns(s: *const Sema) bool {
+    return s.evaluation.depth == 0 and !s.comptime_argument and s.query_depth == 0;
+}
+
+// Earlier @errorReturnTrace queries in a C entry have already resolved to null.
+fn traceCall(s: *Sema, sig: *const Program.Signature) void {
+    if (!sig.c_abi and s.trace == null and s.evaluation.depth == 0) s.trace = .owner;
+}
+
+fn endExit(s: *Sema, result: ir.Ref, failure: ?[]const Inst.Index, status: ?ir.Ref) !void {
     // The result is now an IR value. Deferred writes must not change it.
     try s.emitActions(0, failure orelse s.exit_defers, failure != null);
+    // Push at the source return, after its cleanups. Loop exits and inline
+    // joins can relay the result through finishExit more than once.
+    if (status) |code| if (s.tracesReturns()) {
+        if (s.trace == null) s.trace = .owner;
+        _ = try s.add(.{ .width = .qword, .kind = .{ .trace_push = code } });
+    };
+    if (failure == null) if (s.trace_targets.on_return) |saved| {
+        const ty = s.body_result orelse .plain_void;
+        if (ty != .bare_error and ty != .bare_status) try s.restoreTrace(saved, status);
+    };
     try s.finishExit(result);
 }
 
@@ -30247,7 +30475,13 @@ fn endTrap(s: *Sema) !void {
 }
 
 fn finish(s: *Sema, width: ir.Width) !ir.Function {
-    const f: ir.Function = .{ .values = s.values.items, .arguments = s.arguments.items, .blocks = s.blocks.items, .result = width };
+    // A catch saves before analyzing its operand. If the operand folded
+    // away, there may never have been a trace to save or restore.
+    if (s.trace == null) for (s.values.items) |*v| switch (v.kind) {
+        .trace_save, .trace_restore => v.kind = .{ .constant = 0 },
+        else => {},
+    };
+    const f: ir.Function = .{ .values = s.values.items, .arguments = s.arguments.items, .blocks = s.blocks.items, .result = width, .trace = s.trace };
     try f.validate();
     return f;
 }
@@ -30256,6 +30490,7 @@ fn finish(s: *Sema, width: ir.Width) !ir.Function {
 // bodies whose effects we can preserve, including the implicit void return.
 pub fn analyzeTest(s: *Sema, decl: Inst.Declaration.Unwrapped, name: []const u8) !ir.Function {
     const p = &s.file.program;
+    s.trace = .inherited;
     s.test_name = name;
     s.baseline = decl.src_node;
     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(decl.src_node))).?;
@@ -30446,11 +30681,14 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
         return s.selectedStatements(block, p.tree.nodeData(stmt).node_and_node[1], cond.no, result, depth);
     }
     const branch_ast = p.tree.fullIf(stmt) orelse return unsupported;
+    const outer = s.trace_targets;
+    defer s.trace_targets = outer;
     if (p.tag(block) == .switch_block_err_union) {
         const sw = p.zir.getSwitchBlock(block);
         const success = sw.non_err_case.?;
         if (sw.catch_or_if_src_node_offset.unwrap().?.toAbsolute(s.baseline) != stmt or
             !error_flow.callSyntax(p.tree, branch_ast.ast.cond_expr) or success.operand_is_ref) return unsupported;
+        const saved = try s.saveCallTrace();
         const call, const codes = try s.callWithErrorNames(sw.main_operand.toIndex() orelse return unsupported, depth);
         var body = success.body;
         if (p.tag(body[0]) == .ensure_err_union_payload_void) {
@@ -30465,23 +30703,24 @@ fn statementIf(s: *Sema, block: Inst.Index, stmt: Ast.Node.Index, result: ?Progr
         defer _ = s.locals.swapRemove(block.toRef());
         if (call.ty == .error_never) {
             try s.locals.put(s.arena, block.toRef(), .{ .captured_error = .{ .names = codes, .ref = key.value.ref } });
-            return s.statementSwitch(block, branch_ast.ast.else_expr.unwrap().?, key, cases, ty, depth);
+            return s.resumeTrace(saved, try s.statementSwitch(block, branch_ast.ast.else_expr.unwrap().?, key, cases, ty, depth));
         }
-        return s.dispatchStatements(block, .{
+        return s.resumeTrace(saved, try s.dispatchStatements(block, .{
             .node = stmt,
             .key = key,
             .cases = try cases.withSuccess(s.arena, body),
             .errors = codes,
             .payload = if (success.capture == .by_val) &call else null,
-        }, ty, depth);
+        }, ty, depth));
     }
     if (p.tag(block) != .block) return unsupported;
     var cond = try p.conditional(block);
+    const saved = try s.saveTrace(cond.no);
     const split: ValueBranch = if (branch_ast.error_token != null) blk: {
         if (result == null) return unsupported;
         break :blk try s.errorBranch(branch_ast, &cond, depth);
     } else .{ .edge = try s.conditionBranch(block, cond.condition, 0) };
-    return s.statementBranches(block, branch_ast, cond, split, result, depth);
+    return s.resumeTrace(saved, try s.statementBranches(block, branch_ast, cond, split, result, depth));
 }
 
 fn errorBranch(s: *Sema, branch_ast: Ast.full.If, cond: *iteration.Branch, depth: u32) !ValueBranch {
@@ -30756,6 +30995,7 @@ fn selectedStatements(s: *Sema, block: Inst.Index, syntax: Ast.Node.Index, body:
             ref = try loop.value.?.arm(s, p.data(last).@"break".operand);
         } else try s.voidBreakOperand(last);
         try s.leaveScope(loop.base);
+        if (s.trace_targets.on_transfer) |saved| try s.restoreTrace(saved, null);
         s.inline_transfer = .{ .loop = loop, .step = is_step, .ref = ref, .vars = s.variables };
         return true;
     }
@@ -30803,8 +31043,13 @@ fn lowerStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const I
 }
 
 fn scopedStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32, label: ?*BreakScope) anyerror!bool {
+    const outer = s.trace_targets;
+    const scope = s.trace_scope;
+    defer s.trace_scope = scope;
+    s.trace_scope = .{ .body = body };
     const base = s.deferred.items.len;
     defer if (depth != 0) {
+        s.trace_targets = outer;
         s.deferred.shrinkRetainingCapacity(base);
         s.exit_defers = &.{};
         s.error_defers = null;
@@ -30820,7 +31065,7 @@ fn scopedStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const 
     if (try s.statementsBeforeReturn(statements[0 .. statements.len - @intFromBool(explicit)], body, result, depth, label)) return true;
     if (label != null and label.?.ends_break) {
         try s.leaveScope(base);
-        return false;
+        return s.resumeTrace(s.trace_scope.saved, false);
     }
     if (explicit) {
         if (body.len == 0) return error.UnsupportedTest;
@@ -30842,7 +31087,10 @@ fn scopedStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const 
             try s.endTrap();
         } else try s.lowerReturn(last, result);
     }
-    if (!explicit and depth != 0) try s.leaveScope(base);
+    if (!explicit and depth != 0) {
+        try s.leaveScope(base);
+        if (s.trace_scope.saved) |saved| try s.restoreTrace(saved, null);
+    }
     return explicit;
 }
 
@@ -31194,7 +31442,7 @@ fn returnErrorValue(s: *Sema, i: Inst.Index, result: Program.Result, node: Ast.N
     }
     if (value != .captured_error) return false;
     const code = try s.mapCapture(value.captured_error, .{ .result = result });
-    try s.endExit(try s.coerce(.typed(byte, code), result.storage().integer()), s.error_defers orelse s.exit_defers);
+    try s.endExit(try s.coerce(.typed(byte, code), result.storage().integer()), s.error_defers orelse s.exit_defers, code);
     return true;
 }
 
@@ -31214,7 +31462,8 @@ fn returnNamedError(s: *Sema, name: []const u8, result: Program.Result, span: As
     }
     if (result == .optional_error) return s.endReturn(try s.optionalErrorWord(result.optional_error, .{ .error_literal = .{ .name = name } }));
     const status = try s.checkedStatus(name, result, span);
-    try s.endExit(try s.coerce(.{ .literal = status }, result.storage().integer()), s.error_defers orelse s.exit_defers);
+    const code = try s.coerce(.{ .literal = status }, result.storage().integer());
+    try s.endExit(code, s.error_defers orelse s.exit_defers, code);
 }
 
 fn checkedStatus(s: *Sema, name: []const u8, result: Program.Result, span: Ast.Span) !u8 {
@@ -31304,7 +31553,7 @@ fn returnBareCall(s: *Sema, call: Emitted, result: Program.Result, node: Ast.Nod
         const code = try s.errorStatus(call);
         break :blk try s.translateErrors(call.ty, code, .byte, .{ .names = s.error_names, .dest = result.errors() });
     };
-    try s.endExit(try s.coerce(.typed(byte, status), result.storage().integer()), s.error_defers orelse s.exit_defers);
+    try s.endExit(try s.coerce(.typed(byte, status), result.storage().integer()), s.error_defers orelse s.exit_defers, status);
 }
 
 fn returnFallibleCall(s: *Sema, call: Emitted, result: Program.Result) !void {
@@ -31313,13 +31562,16 @@ fn returnFallibleCall(s: *Sema, call: Emitted, result: Program.Result) !void {
         const status = try s.errorStatus(call);
         const failed = try s.failureEdge(call.ty, status);
         if (failed == .runtime or failed.known) {
-            try s.endExit(value, actions);
+            try s.endExit(value, actions, status);
             if (failed == .known) return;
             try s.afterGuard(failed.runtime);
         }
     }
     if (call.result_ptr) |ptr| if (ptr != s.return_ptr) try s.copyPresentPayload(s.return_ptr.?, call);
-    try s.endReturn(value);
+    // Without separate error cleanups the same exit forwards both cases.
+    // Only the low byte distinguishes an error from a packed success.
+    const status = if (s.error_defers == null and s.tracesReturns()) try s.errorStatus(call) else null;
+    try s.endExit(value, null, status);
 }
 
 fn lowerReturn(s: *Sema, last: Inst.Index, result: Program.Result) !void {
@@ -31698,6 +31950,9 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 p.tree.nodeData(node).node_and_node[1]
             else
                 node;
+            const outer = s.trace_targets;
+            defer s.trace_targets = outer;
+            _ = try s.saveTrace(cond.no);
             const split = try s.valueBranch(i, cond, depth);
             try split.bindSuccess(s);
             switch (split.edge) {
@@ -35954,6 +36209,7 @@ fn callValue(s: *Sema, target: ?ir.Ref, sig: *const Program.Signature, frame: *C
     };
     const start = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
     try s.arguments.appendSlice(s.arena, inputs);
+    s.traceCall(sig);
     const raw = try s.add(.{ .width = sig.record_result orelse sig.result.storage(), .kind = .{ .call = .{
         .target = target,
         .extended_result = frame.extended_result,
@@ -36591,6 +36847,8 @@ fn finishBorrows(s: *Sema, records: []RecordPointer, local: LocalArguments, resu
 // operands). A tuple expression instead supplies one snapshot, never the
 // expressions that initialized it. Resolve the callee before taking it.
 const CallOperands = struct {
+    parent: ?*CallOperands = null,
+    saved: ?ir.Ref = null,
     refs: []const Inst.Ref = &.{},
     nodes: []const Ast.Node.Index = &.{},
     tuple: ?Inst.Ref = null,
@@ -37199,7 +37457,9 @@ fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *Call
     if (frame.extended_result) |result| output.result_ptr = try s.fieldPtr(result.ptr, 8);
     if (s.query_depth == 0) s.retention.calls_indirect = true;
     if (s.retention.check_indirect == null) s.retention.check_indirect = output.borrow.check;
+    const saved = try s.callTrace(call, args, sig.result);
     const raw = try s.callValue(callee.ptr, sig, &frame);
+    if (saved) |trace| try trace.finish(s, raw);
     if (params.result_enum) |ty| if (!sig.result.fallible()) return .enumResult(ty, sig.result, raw);
     const value = if (ctx.names != null) try s.translateErrors(sig.result, raw, sig.result.storage(), ctx) else raw;
     return .{ .emitted = .{ .ty = sig.result, .value = value, .payload_enum = params.result_enum, .result_ptr = output.result_ptr, .borrows_local = output.borrow.local, .context_owner = output.borrow.context_owner, .owns_table = output.owns_table } };
@@ -37222,7 +37482,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     const node = d.pl_node.src_node.toAbsolute(s.baseline);
     var builtin_buf: [2]Ast.Node.Index = undefined;
     var tuple_buf: [2]Ast.Node.Index = undefined;
-    var args: CallOperands = .{};
+    var args: CallOperands = .{ .parent = s.trace_args };
+    s.trace_args = &args;
+    defer s.trace_args = args.parent;
     var selected: ?Callback = null;
     args.refs = if (builtin_call) builtin: {
         const call = p.zir.extraData(Inst.BuiltinCall, d.pl_node.payload_index).data;
@@ -38578,6 +38840,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         // Expansion must not make ordinary runtime arguments comptime-known.
         const runtime_call = ordinary and (kind == .emitted or kind == .widened_bytes or kind == .inline_vector or kind == .packed_value);
         if (runtime_call) {
+            s.traceCall(&sig);
             for (frame.words()) |*input| input.* = try s.runtimeValue(input.*);
         }
         const payload = if (kind == .function or kind == .optional_int or kind == .extended_float or kind == .float_literal or kind == .vector or kind == .inline_optional or kind == .packed_value) &spec.? else computed;
@@ -38605,7 +38868,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 try s.chargeBranch(i);
         }
         if (forward_error) sig.result = .bare_status;
+        const saved = if (runtime_result) try s.callTrace(i, &args, sig.result) else null;
         var expanded = try s.expand(decl, expansion.?, &sig, &named, frame.words(), kind, &tuples, codes, payload, inline_result);
+        if (saved) |trace| if (expanded == .emitted) try trace.finish(s, expanded.emitted.value);
         // An inferred caller also propagates declared errors that the expanded
         // body never emits. Explicit anyerror cannot be exhausted by name.
         if (codes) |set| if (!expansion.?.inferred_error_set) {
@@ -38650,7 +38915,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         .decl = decl,
         .reached = reached.items,
     });
+    const saved = try s.callTrace(i, &args, sig.result);
     const raw = try s.callValue(null, &sig, &frame);
+    if (saved) |trace| try trace.finish(s, raw);
     if (infer_frame) {
         if (sig.result != .error_void) return error.UnsupportedSignature;
         sig.result.error_void = try s.frameErrors(decl);
@@ -38688,6 +38955,7 @@ fn frameErrors(s: *Sema, decl: Files.Decl) !Program.ErrorSet {
 // Only one frame writes the IR and ordered dependencies at a time. Pointer
 // identities are revision-wide; bare ZIR references stay local to the file.
 fn resumeOutput(s: *Sema, from: *const Sema) void {
+    s.trace = from.trace;
     s.snapshot_loop = from.snapshot_loop;
     s.retention = from.retention;
     s.resolved_enums = from.resolved_enums;
@@ -41154,6 +41422,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (f.value == .record_pointer) return s.loadOptionalRecordPointer(f.owner, f.value.record_pointer, ptr.ptr, f.offset, ptr.local);
         if (f.value == .record) return s.recordCopy(.{ .ty = f.value.record, .ptr = try s.fieldPtr(ptr.ptr, f.offset) });
         if (f.value == .array) return s.copyArrayField(ptr.ptr, f.offset, f.value.array);
+        if (f.value == .slice and !f.value.slice.optional) return f.loadSlice(s, ptr, i.toRef());
         if (f.aligned_bytes) |bytes| {
             const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset } } });
             const len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset + 8 } } });
@@ -44702,6 +44971,18 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
             return payloadPointer(call, p.tag(stored));
         }
     };
+    const outer = s.trace_targets;
+    defer s.trace_targets = outer;
+    const saved = try s.saveTrace(cond.no);
+    const value = try s.conditionalArms(i, node, cond, depth, arg_type, slice);
+    if (saved) |index| if (value != .error_literal and value != .captured_error) {
+        try s.restoreTrace(index, if (value == .fallible) try s.errorStatus(value.fallible) else null);
+    };
+    return value;
+}
+
+fn conditionalArms(s: *Sema, i: Inst.Index, node: Ast.Node.Index, cond: iteration.Branch, depth: u32, arg_type: ?Program.Scalar, slice: ?Program.Result.Slice) anyerror!Local {
+    const p = &s.file.program;
     const value_branch = try s.valueBranch(i, cond, depth);
     const edge = value_branch.edge;
     const flow = value_flow.plan(if (edge == .known) edge.known else null, @backingInt(i), valueTarget(p, cond.yes), valueTarget(p, cond.no));

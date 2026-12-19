@@ -970,6 +970,7 @@ fn rollback(s: *Session) void {
 
 fn copyInput(arena: Allocator, input: ir.Function) !ir.Function {
     return .{
+        .trace = input.trace,
         .values = try arena.dupe(ir.Value, input.values),
         .arguments = try arena.dupe(ir.Ref, input.arguments),
         .blocks = try arena.dupe(ir.Block, input.blocks),

@@ -27,6 +27,16 @@ fn argument(cursor: *sysv.Arguments, abi: ir.FloatAbi, index: usize) sysv.Locati
     return cursor.next(abi.args.isSet(index));
 }
 
+// x86_64 std.lang.StackTrace: index, slice pointer, slice length.
+const Trace = struct {
+    const index = 0;
+    const ptr = 8;
+    const len = 16;
+    const pcs = 24;
+    const capacity = 32;
+    const saved = pcs + capacity * 8;
+};
+
 // Calls, arithmetic and widening replace RAX. Constants can be rematerialized
 // and incoming parameters stay in their registers until the first clobber.
 // Scalar arithmetic uses RDX, RCX and XMM0/1; packed dwords also use XMM2–4.
@@ -35,6 +45,7 @@ const Frame = struct {
     values: []const ir.Value,
     slots: []i32,
     size: u32 = 0,
+    trace_base: i32 = 0,
     relocations: usize = 0,
     args_intact: bool = true,
     first_unnamed: u8 = sysv.gp_count,
@@ -96,6 +107,8 @@ const Frame = struct {
                     },
                     .va_copy => try f.reserve(@intCast(i)),
                     .va_arg => {}, // The cursor always has its own slot.
+                    .error_trace, .trace_save => {},
+                    .trace_push, .trace_restore => |ref| try f.use(ref, false),
                     .return_address => {
                         // CALL saved RIP just above the prologue's saved RBP.
                         f.slots[i] = 8;
@@ -272,6 +285,11 @@ const Frame = struct {
             }
             start = block.end;
         }
+        if (input.trace == .owner) {
+            f.size = std.mem.alignForward(u32, f.size, 8) + Trace.saved + 8;
+            if (f.size > 0x7fff_fff0) return error.FrameTooLarge;
+            f.trace_base = -@as(i32, @intCast(f.size));
+        }
         // All calls share the bottom of the frame. Padding goes above the arguments.
         f.size += outgoing * 8;
         if (f.size > 0x7fff_fff0) return error.FrameTooLarge;
@@ -343,6 +361,33 @@ const Emitter = struct {
         if (after == 0) return;
         const distance = std.math.cast(i32, @as(i128, target) - after) orelse return error.FunctionTooLarge;
         std.mem.writeInt(i32, e.bytes.items[after - 4 ..][0..4], distance, .little);
+    }
+
+    fn tracePush(e: *Emitter, ref: ir.Ref) !void {
+        try e.load(ref);
+        const width = e.frame.values[ref].width;
+        if (width == .qword) {
+            try e.put(.mov_rcx_rax);
+            try e.put(.test_rcx_rcx);
+        } else {
+            if (width != .dword) try e.widen(width);
+            try e.put(.test_eax_eax);
+        }
+        try e.put(.{ .jcc_rel32 = .{ .condition = .eq, .displacement = 0 } });
+        const success = e.bytes.items.len;
+        // Count omitted frames too, but only store PCs inside the slice.
+        try e.put(.{ .load_rcx_r15 = Trace.index });
+        try e.put(.{ .inc_qword_r15 = Trace.index });
+        try e.put(.{ .cmp_rcx_m64_r15 = Trace.len });
+        try e.put(.{ .jcc_rel32 = .{ .condition = .above_equal, .displacement = 0 } });
+        const full = e.bytes.items.len;
+        try e.memory(.{ .lea_rax_rip = 0 });
+        try e.put(.mov_r10_rax);
+        try e.put(.{ .load_rax_r15 = Trace.ptr });
+        try e.put(.store_r10_rax_rcx8);
+        try e.bind(success, e.bytes.items.len);
+        try e.bind(full, e.bytes.items.len);
+        try e.put(.{ .mov_eax = 0 });
     }
 
     fn loadRcx(e: *Emitter, ref: usize) !void {
@@ -1222,6 +1267,17 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
     try e.put(.mov_rbp_rsp);
     if (e.frame.size != 0) {
         try e.put(.{ .sub_rsp = e.frame.size });
+        if (input.trace == .owner) {
+            const base = e.frame.trace_base;
+            try e.put(.{ .store_r15_rbp = base + Trace.saved });
+            try e.put(.{ .lea_r15_rbp = base });
+            try e.put(.{ .mov_eax = 0 });
+            try e.put(.{ .store_rax_r15 = Trace.index });
+            try e.memory(.{ .lea_rax_rbp = base + Trace.pcs });
+            try e.put(.{ .store_rax_r15 = Trace.ptr });
+            try e.put(.{ .mov_eax = Trace.capacity });
+            try e.put(.{ .store_rax_r15 = Trace.len });
+        }
         for (e.frame.first_unnamed..sysv.gp_count) |index| {
             try e.put(.{ .mov_rax_arg = @intCast(index) });
             try e.put(.{ .store_rax_rbp = sysv.gpOffset(@intCast(index)) });
@@ -1263,6 +1319,14 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
             const slot = e.frame.slots[i];
             switch (v.kind) {
                 .parameter, .constant, .return_address => continue,
+                .error_trace => try e.put(.mov_rax_r15),
+                .trace_save => try e.put(.{ .load_rax_r15 = Trace.index }),
+                .trace_restore => |ref| {
+                    try e.load(ref);
+                    try e.put(.{ .store_rax_r15 = Trace.index });
+                    try e.put(.{ .mov_eax = 0 });
+                },
+                .trace_push => |ref| try e.tracePush(ref),
                 .va_start => |prefix| try e.memory(.{ .lea_rax_rbp = sysv.gpOffset(prefix) }),
                 .va_copy => |cursor| try e.load(cursor),
                 .va_arg => |cursor| {
@@ -1820,6 +1884,7 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
                 try e.load(ref);
                 if (input.result_extension) |sign| try e.extendAbi(input.result, sign == .signed);
                 if (input.floats) |abi| if (abi.result) try e.toXmm(input.result, .xmm0);
+                if (input.trace == .owner) try e.put(.{ .load_r15_rbp = e.frame.trace_base + Trace.saved });
                 if (e.frame.size != 0) try e.put(.{ .add_rsp = e.frame.size });
                 try e.put(.pop_rbp);
                 try e.put(.ret);
@@ -1828,6 +1893,77 @@ pub fn emit(arena: Allocator, input: ir.Function) !Code {
         if (block.line) |line| try e.record(exit_offset, line);
     }
     return .{ .bytes = e.bytes.items, .rows = e.rows.items, .rel32 = rel32 };
+}
+
+test "native error trace crosses a call, counts dropped PCs and preserves R15" {
+    const testing = std.testing;
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const Probe = struct {
+        fn check(trace: *std.lang.StackTrace, owner: usize, start: usize, end: usize, pushed: usize, restored: usize, stack: usize) callconv(.c) usize {
+            if (@intFromPtr(trace) != owner or trace.index != 33 or trace.instruction_addresses.len != 32) return 0;
+            if (pushed != 0 or restored != 0 or stack != 0xface) return 0;
+            var last = start;
+            for (trace.instruction_addresses) |pc| {
+                if (pc <= last or pc >= end) return 0;
+                last = pc;
+            }
+            return 1;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var values: [47]ir.Value = undefined;
+    for (values[0..7], 0..) |*v, i| v.* = .{ .width = .qword, .kind = .{ .parameter = @intCast(i) } };
+    // Ignore dirty high bits on zero, then save a nonzero index and discard one failure.
+    values[3].width = .byte;
+    values[4].width = .word;
+    values[5].width = .dword;
+    values[7] = .{ .width = .qword, .kind = .{ .trace_push = 3 } };
+    values[8] = .{ .width = .qword, .kind = .{ .trace_push = 4 } };
+    values[9] = .{ .width = .qword, .kind = .trace_save };
+    values[10] = .{ .width = .qword, .kind = .{ .trace_push = 5 } };
+    values[11] = .{ .width = .qword, .kind = .{ .trace_restore = 9 } };
+    values[12] = .{ .width = .qword, .kind = .{ .constant = 1 << 40 } };
+    values[13] = .{ .width = .qword, .kind = .{ .trace_push = 12 } };
+    for (values[14..45]) |*v| v.* = .{ .width = .qword, .kind = .{ .trace_push = 5 } };
+    values[45] = .{ .width = .qword, .kind = .error_trace };
+    values[46] = .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 7 } } };
+    const child = try emit(arena.allocator(), .{
+        .trace = .inherited,
+        .values = &values,
+        .arguments = &.{ 45, 0, 1, 2, 13, 11, 6 },
+        .blocks = &.{.{ .end = 47, .exit = .{ .ret = 46 } }},
+        .result = .qword,
+    });
+    const body = try testWrapper(child, @intFromPtr(&Probe.check));
+    defer std.posix.munmap(body);
+    const owner = try emit(arena.allocator(), .{
+        .trace = .owner,
+        .values = &.{
+            .{ .width = .qword, .kind = .error_trace },
+            .{ .width = .qword, .kind = .{ .constant = @intFromPtr(body.ptr) } },
+            .{ .width = .qword, .kind = .{ .constant = @intFromPtr(body.ptr) + child.bytes.len } },
+            .{ .width = .qword, .kind = .{ .constant = 0xff00 } },
+            .{ .width = .qword, .kind = .{ .constant = 0x100 } },
+            .{ .width = .qword, .kind = .{ .constant = 0x10000 } },
+            .{ .width = .qword, .kind = .{ .constant = 0xface } },
+            .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 7 } } },
+        },
+        .arguments = &.{ 0, 1, 2, 3, 4, 5, 6 },
+        .blocks = &.{.{ .end = 8, .exit = .{ .ret = 7 } }},
+        .result = .qword,
+    });
+    const entry = try testWrapper(owner, @intFromPtr(body.ptr));
+    defer std.posix.munmap(entry);
+    // push r15; mov $42,r15d; call owner; cmp $42,r15; pop r15; je ok; xor eax,eax; ok: ret
+    const page = try testWrapper(.{
+        .bytes = "\x41\x57\x41\xbf\x2a\x00\x00\x00\xe8\x00\x00\x00\x00\x49\x83\xff\x2a\x41\x5f\x74\x02\x31\xc0\xc3",
+        .rows = &.{},
+        .rel32 = &.{9},
+    }, @intFromPtr(entry.ptr));
+    defer std.posix.munmap(page);
+    const run: *const fn () callconv(.c) usize = @ptrCast(page.ptr);
+    try testing.expectEqual(1, run());
 }
 
 test "TLS patches only the LEA displacement in mixed binding order" {

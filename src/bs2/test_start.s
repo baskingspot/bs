@@ -56,7 +56,7 @@
     call .Lwrite
     lea (%rbx,%rbx,4), %rax
     add %r14, %rax
-    call *%rax
+    call .Ltest
     mov %al, 12(%rsp)
     mov %rsp, %rsi
     mov $20, %edx
@@ -102,7 +102,7 @@
     jne .Lbad
 .Lbegin:
     xor %ebx, %ebx
-    xor %r15d, %r15d
+    xor %r13d, %r13d              # standalone doesn't need metadata length
 .Lnext:
     cmp 12(%r12), %ebx
     jae .Ldone
@@ -113,9 +113,10 @@
     mov $1, %edx
     call .Lreceive
 .Lcall:
-    call *%r14
+    mov %r14, %rax
+    call .Ltest
     mov %al, (%rsp)
-    or %al, %r15b                 # only failure (1) sets bit zero
+    or %al, %r13b                 # only failure (1) sets bit zero
     mov 16(%rsp), %edi
     mov %rsp, %rsi
     mov $1, %edx
@@ -124,7 +125,7 @@
     inc %ebx
     jmp .Lnext
 .Ldone:
-    mov %r15b, %al
+    mov %r13b, %al
     and $1, %al
 .Lreturn:
     add $40, %rsp
@@ -132,6 +133,15 @@
 .Lbad:
     mov $1, %al
     jmp .Lreturn
+
+# A test can mutate the entire StackTrace. Reuse _start's storage, but
+# restore the header before each invocation, including repeated requests.
+.Ltest:
+    movq $0, (%r15)
+    lea 24(%r15), %rdx
+    mov %rdx, 8(%r15)
+    movq $32, 16(%r15)
+    jmp *%rax
 
 .Lread:
     xor %edi, %edi

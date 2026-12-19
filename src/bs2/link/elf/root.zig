@@ -29,15 +29,23 @@ pub const Startup = struct {
     const vectors = "\x48\x8d\x7c\x24\x08\x48\x8b\x34\x24" ++ // lea 8(%rsp),%rdi; mov (%rsp),%rsi
         "\x48\x8d\x54\xf7\x08" ++ // lea 8(%rdi,%rsi,8),%rdx (skip argv's null)
         "\x31\xc9" ++ // xor %ecx,%ecx
-        "\x48\x83\x3c\xca\x00\x74\x05" ++ // cmpq $0,(%rdx,%rcx,8); je call
+        "\x48\x83\x3c\xca\x00\x74\x05" ++ // cmpq $0,(%rdx,%rcx,8); je trace
         "\x48\xff\xc1\xeb\xf4"; // inc %rcx; jmp cmpq
 
+    // After borrowing the kernel vectors, build std.lang.StackTrace below
+    // them. 32 undefined addresses, one padding word and the three header
+    // words keep RSP aligned for the call. test_start.s reuses this frame.
+    const trace = "\x48\x81\xec\x08\x01\x00\x00" ++ // sub $264,%rsp
+        "\x48\x89\xe0" ++ // mov %rsp,%rax
+        "\x6a\x20\x50\x6a\x00" ++ // push $32; push %rax; push $0
+        "\x49\x89\xe7"; // mov %rsp,%r15
+
     pub fn callOffset(mode: Startup) u32 {
-        return if (mode.args) vectors.len + 1 else 1;
+        return if (mode.args) vectors.len + trace.len + 1 else trace.len + 1;
     }
 
     pub fn bytes(mode: Startup) []const u8 {
-        const call = vectors ++ "\xe8\x00\x00\x00\x00";
+        const call = vectors ++ trace ++ "\xe8\x00\x00\x00\x00";
         const exit = "\xb8\x3c\x00\x00\x00\x0f\x05";
         const code: []const u8 = switch (mode.result) {
             .status => call ++ "\x0f\xb6\xf8" ++ exit, // movzbl %al, %edi
@@ -489,6 +497,7 @@ test "generated calls reach the named function in shuffled ELF layouts" {
             try testing.expectEqualSlices(u8, &.{ 0x48, 0x8d, 0x7c, 0x24, 8, 0x48, 0x8b, 0x34, 0x24 }, bytes[entry..][0..9]);
             call_pc += 28;
         }
+        call_pc += 18; // StackTrace setup
         var pc = call_pc + 15;
         var addresses: [labels.len]i64 = undefined;
         for (shuffled) |atom| {
@@ -577,7 +586,7 @@ test "decoded RIP target matches the aligned object and read-only mapping" {
         try testing.expectEqualStrings("\xad\x01", payload[pos..]);
 
         const bytes = image[rx.offset..][0..rx.filesz];
-        const pc: usize = @intCast(try callDestination(bytes, h.entry - rx.vaddr));
+        const pc: usize = @intCast(try callDestination(bytes, h.entry - rx.vaddr + Startup.trace.len));
         try testing.expectEqualStrings("\x8a\x05", bytes[pc..][0..2]);
         const disp = std.mem.readInt(i32, bytes[pc + 2 ..][0..4], .little);
         const next: i64 = @intCast(rx.vaddr + pc + 6);
@@ -642,7 +651,7 @@ test "interleaved input groups by permission; only memory pays for BSS alignment
         try testing.expectEqual(addr, s.value);
     }
     try testing.expectEqual(1 << 24, syms[6].size);
-    const pc: usize = @intCast(try callDestination(image, 288));
+    const pc: usize = @intCast(try callDestination(image, 288 + Startup.trace.len));
     const disp = std.mem.readInt(i32, image[pc + 2 ..][0..4], .little);
     try testing.expectEqual(0x404000, @as(i64, @intCast(0x400000 + pc + 6)) + disp);
     try testing.expectError(error.ImageTooLarge, linkWithData(a, &.{load_atom}, &.{
@@ -663,7 +672,7 @@ test "undefined weak references encode virtual address zero, not the load base" 
     });
     const image = try linkWithData(testing.allocator, &.{load}, &.{slot}, "main");
     defer testing.allocator.free(image);
-    const pc: usize = @intCast(try callDestination(image, 64 + 3 * 56));
+    const pc: usize = @intCast(try callDestination(image, 64 + 3 * 56 + Startup.trace.len));
     try testing.expectEqual(-0x400000, try callDestination(image, pc));
     try testing.expectEqual(0, std.mem.readInt(i32, image[pc + 8 ..][0..4], .little));
     try testing.expectEqual(-3, std.mem.readInt(i64, image[pc + 14 ..][0..8], .little));
@@ -679,7 +688,7 @@ test "signed absolute data addresses include the load base before checking range
     var ref = TextReloc.data("answer", 3, last, 0);
     ref.kind = .abs32s;
     load.calls = (&ref)[0..1];
-    const code = 64 + 3 * 56 + 15;
+    const code = 64 + 3 * 56 + Startup.plain.bytes().len;
     const image = try linkWithData(testing.allocator, &.{load}, &data, "main");
     defer testing.allocator.free(image);
     try testing.expectEqualSlices(u8, "\xff\xff\xff\x7f\xc3", image[code + 3 .. code + 8]);
@@ -702,8 +711,7 @@ test "jump table offsets from a nonzero table base reach the case labels" {
         }),
     }, "main");
     defer testing.allocator.free(image);
-    // ELF header, three program headers and the 15-byte startup precede main.
-    const main = 64 + 3 * 56 + 15;
+    const main: i32 = comptime 64 + 3 * 56 + Startup.plain.bytes().len;
     try testing.expectEqualStrings("keep", image[0x1000..0x1004]);
     try testing.expectEqual(main + 6, 0x1004 + std.mem.readInt(i32, image[0x1004..0x1008], .little));
     try testing.expectEqual(main, 0x1004 + std.mem.readInt(i32, image[0x1008..0x100c], .little));
@@ -724,8 +732,7 @@ test "absolute slots use final virtual addresses across RX, R, RW and zero fill"
         }),
     }, "main");
     defer gpa.free(image);
-    // Four program headers follow the ELF header, then the 15-byte startup.
-    try testing.expectEqual(0x40012f, std.mem.readInt(u64, image[0x2001..0x2009], .little));
+    try testing.expectEqual(0x400000 + 64 + 4 * 56 + Startup.plain.bytes().len, std.mem.readInt(u64, image[0x2001..0x2009], .little));
     try testing.expectEqual(0x40100c, std.mem.readInt(u64, image[0x2009..0x2011], .little));
     try testing.expectEqual(0x402000, std.mem.readInt(u64, image[0x1000..0x1008], .little));
     try testing.expectEqual(0x402028, std.mem.readInt(u64, image[0x1008..0x1010], .little));
@@ -843,7 +850,7 @@ test "mixed TLS has block-relative symbols, file padding and a separate zero-fil
         try testing.expectEqual(value, s.value);
         try testing.expectEqual(index == 9 or index == 10, s.info.type == .TLS);
     }
-    const pc: usize = @intCast(try callDestination(image, 344 + tls_start.len));
+    const pc: usize = @intCast(try callDestination(image, 344 + tls_start.len + Startup.trace.len));
     try testing.expectEqual(syms[1].size, pc - 344);
     try testing.expectEqual(-118, std.mem.readInt(i32, image[pc..][0..4], .little));
     try testing.expectEqual(-52, std.mem.readInt(i32, image[pc + 4 ..][0..4], .little));

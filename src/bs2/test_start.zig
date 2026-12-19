@@ -36,6 +36,29 @@ pub fn make(arena: Allocator, file: []const u8, tests: []const Test, symbols: []
     return .{ .name = ":tests", .file = file, .line = 1, .code = code, .calls = calls };
 }
 
+// Return nonzero for a stale index or wrong capacity. Write the last address
+// and corrupt all three words so the next call needs a fresh header.
+const probe_trace = "\x49\x8b\x47\x10\x48\x83\xf0\x20" ++ // mov 16(%r15),%rax; xor $32,%rax
+    "\x49\x0b\x07\x0f\x95\xc0" ++ // or (%r15),%rax; setne %al
+    "\x49\x8b\x57\x08\x48\x89\x82\xf8\x00\x00\x00" ++ // mov 8(%r15),%rdx; mov %rax,248(%rdx)
+    "\x49\xff\x07\x49\x89\x47\x08\x49\x89\x47\x10\xc3"; // incq (%r15); clear slice; ret
+
+test "main inherits an empty writable trace with and without process arguments" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const main: Atom = .{ .name = "main", .code = probe_trace, .calls = &.{}, .file = "t.zig", .line = 1 };
+    for ([_]elf.Startup{ .plain, .with_args }) |mode| {
+        const image = try elf.linkExecutable(a, &.{main}, &.{}, "main", mode);
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "app", .data = image, .flags = .{ .permissions = .executable_file } });
+        const result = try std.process.run(a, testing.io, .{ .argv = &.{ "./app", "arg" }, .cwd = .{ .dir = tmp.dir } });
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+    }
+}
+
 test "ELF runner reports every status in order and distinguishes test and write failures" {
     if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -45,6 +68,7 @@ test "ELF runner reports every status in order and distinguishes test and write 
     defer tmp.cleanup();
     for ([_]struct { []const []const u8, []const u8, u8 }{
         .{ &.{}, "", 0 },
+        .{ &.{ "trace", "trace" }, "\x00\x00", 0 },
         .{ &.{ "pass", "skip", "pass" }, "\x00\x02\x00", 0 },
         .{ &.{ "fail", "pass", "skip" }, "\x01\x00\x02", 1 },
         .{ &.{ "pass", "fail", "fail" }, "\x00\x01\x01", 1 },
@@ -55,6 +79,7 @@ test "ELF runner reports every status in order and distinguishes test and write 
         for (tests, case[0]) |*t, name| t.* = .{ .name = name, .function_start = 0, .decl = .main_struct_inst, .file_index = 0, .container = .main_struct_inst };
         const image = try elf.linkExecutable(a, &.{
             try make(a, "t.zig", tests, case[0]),
+            .{ .name = "trace", .code = probe_trace, .calls = &.{}, .file = "t.zig", .line = 6 },
             // Return (rsp & 15) ^ 8: zero only on a SysV-aligned call.
             .{ .name = "pass", .code = "\x89\xe0\x24\x0f\x34\x08\xc3", .calls = &.{}, .file = "t.zig", .line = 1 },
             .{ .name = "high", .code = "\xb0\xff\xc3", .calls = &.{}, .file = "t.zig", .line = 2 },
@@ -84,7 +109,7 @@ test "listen accepts run before metadata and after failure, rejects incomplete o
     };
     const image = try elf.linkExecutable(a, &.{
         try make(a, "t.zig", &tests, &.{ "a", "b" }),
-        .{ .name = "a", .code = "\x31\xc0\xc3", .calls = &.{}, .file = "t.zig", .line = 1 },
+        .{ .name = "a", .code = probe_trace, .calls = &.{}, .file = "t.zig", .line = 1 },
         .{ .name = "b", .code = "\xb0\x01\xc3", .calls = &.{}, .file = "t.zig", .line = 2 },
     }, &.{}, ":tests", .with_args);
     try tmp.dir.writeFile(io, .{ .sub_path = "app", .data = image, .flags = .{ .permissions = .executable_file } });
@@ -92,8 +117,10 @@ test "listen accepts run before metadata and after failure, rejects incomplete o
     const one = "\x01\x00\x00\x00".*;
     const zero = "\x00\x00\x00\x00".*;
     const reply = protocol.started ++ protocol.result[0..8].*;
+    const pass = reply ++ zero ++ zero ++ zero;
     for ([_]struct { []const u8, []const u8, u8 }{
-        .{ &(run ++ one ++ run ++ zero ++ protocol.exit), &(reply ++ one ++ one ++ zero ++ reply ++ zero ++ zero ++ zero), 0 },
+        .{ &(run ++ one ++ run ++ zero ++ protocol.exit), &(reply ++ one ++ one ++ zero ++ pass), 0 },
+        .{ &(run ++ zero ++ run ++ zero ++ protocol.exit), &(pass ++ pass), 0 },
         .{ run[0..7], "", 2 },
         .{ run ++ "\x01\x00\x00", "", 2 },
         .{ run ++ "\x02\x00\x00\x00", "", 1 },

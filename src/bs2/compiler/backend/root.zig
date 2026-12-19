@@ -112,6 +112,7 @@ pub const Query = struct {
             var scratch: [1][]const u8 = undefined;
             const path = names.read(zir, q.subject, null, &scratch) catch return null;
             if (pathIs(path.fields, &.{"is_test"})) return Comparison.boolean(path.start, is_test orelse return null);
+            if (pathIs(path.fields, &.{"have_error_return_tracing"})) return Comparison.boolean(path.start, true);
             // Zig enables client requests for unstripped Debug on x86_64-linux
             // except for the ILP32 ABIs, independently of CPU extensions.
             if (pathIs(path.fields, &.{"valgrind_support"})) return Comparison.boolean(path.start, switch (abi orelse return null) {

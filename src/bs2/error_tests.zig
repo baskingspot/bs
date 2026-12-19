@@ -31,6 +31,65 @@ test "inline error set merges preserve both sides of a fallible result" {
     , "start", 42);
 }
 
+fn traceFiles(source: [:0]const u8) [3]Session.Source {
+    return .{
+        .{ .path = "root.zig", .bytes = source },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes = "pub const StackTrace = struct { index: usize, instruction_addresses: []usize };" },
+    };
+}
+
+test "a C entry owns a trace from its first Zig call and a C leaf has none" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.beginFiles(&traceFiles(
+        \\export fn leaf() u8 {
+        \\    if (@errorReturnTrace()) |_| return 1;
+        \\    return 0;
+        \\}
+        \\fn inspect() u8 {
+        \\    if (@errorReturnTrace()) |t| return @intCast(t.instruction_addresses.len);
+        \\    return 2;
+        \\}
+        \\export fn start() u8 {
+        \\    if (!@import("builtin").have_error_return_tracing) return 3;
+        \\    if (leaf() != 0) return 4;
+        \\    if (@errorReturnTrace()) |_| return 5;
+        \\    const len = inspect();
+        \\    const trace: ?*@import("std").lang.StackTrace = @errorReturnTrace();
+        \\    if (trace) |t| {
+        \\        t.index += 7;
+        \\        return len + @as(u8, @intCast(t.index));
+        \\    }
+        \\    return 6;
+        \\}
+    ), "start");
+    const units = &s.state.building.units;
+    try testing.expectEqual(null, units.get("leaf").?.state.ready.trace);
+    try testing.expectEqual(.owner, units.get("start").?.state.ready.trace);
+    try testing.expectEqual(.inherited, units.get("root.zig:inspect").?.state.ready.trace);
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    var cells: [1024]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "start", &mem);
+    try testing.expectEqual(39, try graph.execute(&.{}, &frames, &scratch, .{ .blocks = 64 }, &mem));
+}
+
+test "an inline failure starts a trace in a C entry at the error return" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &traceFiles(
+        \\inline fn has() bool { return @errorReturnTrace() != null; }
+        \\inline fn fail() error{Oops}!void { return error.Oops; }
+        \\export fn start() u8 {
+        \\    if (has()) return 2;
+        \\    fail() catch return @intCast(@errorReturnTrace().?.index);
+        \\    return 3;
+        \\}
+    ), "start", 1);
+}
+
 test "zero-bit error payload keeps calls and failures" {
     var s = Session.init(gpa);
     defer s.deinit();
@@ -244,6 +303,119 @@ test "a returned error set call compares by name in both operand orders" {
         \\    return @intFromBool(matches(error.Other, 1));
         \\}
     , "start", 1);
+}
+
+test "call restores argument frames only on success" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &traceFiles(
+        \\fn fail() error{Bad}!u8 { return error.Bad; }
+        \\fn consume(x: error{Bad}!u8) u8 { return x catch 21; }
+        \\fn pass(x: error{Bad}!u8, bad: bool) error{Bad}!u8 {
+        \\    const n = x catch 21;
+        \\    if (bad) return error.Bad;
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = consume(fail());
+        \\    if (@errorReturnTrace().?.index != 0) return 11;
+        \\    const b = pass(fail(), false) catch return 12;
+        \\    if (@errorReturnTrace().?.index != 0) return 13;
+        \\    _ = pass(fail(), true) catch {
+        \\        if (@errorReturnTrace().?.index != 2) return 14;
+        \\        _ = consume(fail());
+        \\        if (@errorReturnTrace().?.index != 2) return 15;
+        \\    };
+        \\    if (@errorReturnTrace().?.index != 0) return 16;
+        \\    return a + b;
+        \\}
+    ), "start", 42);
+}
+
+test "continue and break discard only the current iteration's frames" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &traceFiles(
+        \\fn read(n: u8) error{Bad}!u8 {
+        \\    if (n != 1) return error.Bad;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 {
+        \\    const prior = read(0);
+        \\    _ = prior catch 0;
+        \\    var sum: u8 = 0;
+        \\    var i: u8 = 0;
+        \\    while (i < 3) : (i += 1) {
+        \\        if (@errorReturnTrace().?.index != 1) return 11;
+        \\        const n = read(i) catch continue;
+        \\        sum += n;
+        \\    }
+        \\    if (@errorReturnTrace().?.index != 1) return 12;
+        \\    while (i < 5) : (i += 1) {
+        \\        const x = read(i);
+        \\        const n = x catch break;
+        \\        sum += n;
+        \\    }
+        \\    if (@errorReturnTrace().?.index != 1) return 13;
+        \\    return sum;
+        \\}
+    ), "start", 42);
+}
+
+test "nested catch restores the enclosing trace and rethrow preserves both frames" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &traceFiles(
+        \\fn fail() error{Bad}!void { return error.Bad; }
+        \\fn recover(propagate: bool) error{Bad}!void {
+        \\    fail() catch |err| {
+        \\        if (propagate) return err;
+        \\        return;
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    fail() catch {
+        \\        if (@errorReturnTrace().?.index != 1) return 1;
+        \\        fail() catch {
+        \\            if (@errorReturnTrace().?.index != 2) return 2;
+        \\        };
+        \\        if (@errorReturnTrace().?.index != 1) return 3;
+        \\        recover(false) catch return 4;
+        \\        if (@errorReturnTrace().?.index != 1) return 5;
+        \\    };
+        \\    if (@errorReturnTrace().?.index != 0) return 6;
+        \\    recover(true) catch {
+        \\        if (@errorReturnTrace().?.index != 2) return 7;
+        \\    };
+        \\    if (@errorReturnTrace().?.index != 0) return 8;
+        \\    return 42;
+        \\}
+    ), "start", 42);
+}
+
+test "fallback values and a successful retry consume the failed call's trace" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkFiles(&s, &traceFiles(
+        \\fn number() error{Bad}!u8 { return error.Bad; }
+        \\fn fail() error{Bad}!void { return error.Bad; }
+        \\fn again() error{Bad}!void { return; }
+        \\fn fallback() u8 { return number() catch 21; }
+        \\export fn start() u8 {
+        \\    const n = number() catch 21;
+        \\    if (@errorReturnTrace().?.index != 0) return 11;
+        \\    if (fail()) |_| return 12 else |_| {
+        \\        if (@errorReturnTrace().?.index != 1) return 13;
+        \\        const m = number() catch 22;
+        \\        if (m != 22) return 14;
+        \\        if (@errorReturnTrace().?.index != 1) return 15;
+        \\    }
+        \\    if (@errorReturnTrace().?.index != 0) return 16;
+        \\    (fail() catch again()) catch return 17;
+        \\    if (@errorReturnTrace().?.index != 0) return 18;
+        \\    return n + fallback();
+        \\}
+    ), "start", 42);
 }
 
 test "nested catch maps the last failure without reading a record" {
@@ -4661,6 +4833,44 @@ test "try separates successful scalar bits from failure and skip across calls" {
     );
     defer gpa.free(image);
     if (tests.native) try tests.executeOutput(image, .{ .exited = 1 }, "\x00\x01\x02\x02");
+}
+
+test "direct forwarding traces only the status after deferred work" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectEqual(null, try s.supply(
+        \\fn read(x: u8) error{Bad}!u8 { if (x == 0) return error.Bad; return x; }
+        \\fn log() void {}
+        \\fn forward(x: u8) error{Bad}!u8 { defer log(); return read(x); }
+        \\test { _ = try forward(42); }
+    ));
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    while (try s.next(arena.allocator())) |job| {
+        if (!std.mem.eql(u8, s.state.building.units.keys()[job.ticket.index], "root.zig:forward")) continue;
+        const scratch = try arena.allocator().alloc(u64, job.input.values.len);
+        var calls: usize = 0;
+        var status: ?ir.Ref = null;
+        for (job.input.values) |v| switch (v.kind) {
+            .call => calls += 1,
+            .trace_push => |ref| {
+                try testing.expectEqual(2, calls);
+                try testing.expectEqual(null, status);
+                status = ref;
+            },
+            else => {},
+        };
+        for ([_]u64{ 251 << 8, 1 }) |word| {
+            try testing.expectEqual(word, try job.input.execute(&.{42}, &.{
+                .{ .arguments = &.{42}, .result = word },
+                .{ .arguments = &.{}, .result = 0 },
+            }, scratch, 1));
+            try testing.expectEqual(word & 255, scratch[status orelse return error.MissingPush]);
+        }
+        return;
+    }
+    return error.MissingForward;
 }
 
 test "nested try evaluates arguments once and stops at the first failed operand" {

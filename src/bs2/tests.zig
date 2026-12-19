@@ -1502,16 +1502,22 @@ test "relink observes replacement objects and failed links preserve the last Zig
     try testing.expect(s.state == .relink);
     s.cancel();
 
-    for ([_]u8{ 7, 93 }) |answer| {
+    for ([_]u8{ 7, 93 }, 0..) |answer, revision_index| {
         const code = [_]u8{ 0xb0, answer, 0xc3 };
         const obj = try elf_relocatable.link(gpa, &.{.{ .name = "leaf", .code = &code, .calls = &.{}, .file = "leaf.s", .line = 1 }}, &.{});
         defer gpa.free(obj);
         const input: Session.LinkInput = .{ .name = "leaf.o", .bytes = obj };
         try s.begin(src, "main");
+        // Switching from a Zig leaf to a C symbol removes main's trace.
+        // Replacing only the object still needs no code generation.
+        if (revision_index == 0) {
+            try testing.expectEqual(null, s.state.building.units.get("main").?.state.ready.trace);
+            try s.generate();
+        }
         try testing.expectEqual(null, try s.next(gpa));
         const image = try s.finishWithInputs(&.{input}, &.{});
         defer gpa.free(image);
-        try testing.expectEqual(1, s.committed.?.reused);
+        try testing.expectEqual(revision_index, s.committed.?.reused);
         try testing.expectEqual(1, s.committed.?.units.count());
         try testing.expect(std.mem.find(u8, image, &code) != null);
         try s.begin(src, "main");
@@ -1525,7 +1531,7 @@ test "relink observes replacement objects and failed links preserve the last Zig
     const restored = try s.compile(local, "main");
     defer gpa.free(restored);
     try testing.expectEqualSlices(u8, baseline, restored);
-    try testing.expectEqual(1, s.committed.?.reused);
+    try testing.expectEqual(0, s.committed.?.reused);
 }
 
 test "unreachable traps on exactly the taken branch" {
@@ -1794,16 +1800,17 @@ fn checkLines(image: []const u8, expected: [4]i64) !void {
     const h = std.mem.bytesAsValue(Elf.Ehdr, image[0..@sizeOf(Elf.Ehdr)]);
     const sh = std.mem.bytesAsSlice(Elf.Shdr, image[h.shoff..][0 .. @as(usize, h.shnum) * h.shentsize]);
     const strings = image[sh[h.shstrndx].offset..];
-    var main: ?u64 = null;
-    for (sh) |section| {
+    const addresses: [4]u64 = for (sh) |section| {
         const name = std.mem.sliceTo(strings[section.name..], 0);
         if (!std.mem.eql(u8, name, ".text")) continue;
         const text = image[section.offset..][0..section.size];
-        const start = std.mem.find(u8, text, "\x55\x48\x89\xe5\xe8") orelse return error.MissingCall;
-        try testing.expectEqual(0xe8, text[start + 9]);
-        try testing.expectEqualSlices(u8, "\xb0\x07", text[start + 14 ..][0..2]);
-        main = section.addr + start;
-    }
+        // A C entry can set up the error trace between its prologue and ping.
+        const mov = std.mem.find(u8, text, "\xb0\x07") orelse return error.MissingReturn;
+        if (mov < 10 or text[mov - 10] != 0xe8 or text[mov - 5] != 0xe8) return error.MissingCall;
+        const start = std.mem.findLast(u8, text[0 .. mov - 10], "\x55\x48\x89\xe5") orelse return error.MissingPrologue;
+        const ret = section.addr + mov;
+        break .{ section.addr + start, ret - 10, ret - 5, ret };
+    } else return error.MissingText;
     var r = Io.Reader.fixed(lineSection(image));
     r.toss(6);
     const header = try r.takeInt(u32, .little);
@@ -1814,8 +1821,8 @@ fn checkLines(image: []const u8, expected: [4]i64) !void {
     var actual: [4]i64 = @splat(0);
     while (true) switch (try r.takeByte()) {
         0 => break,
-        1 => for ([_]usize{ 0, 4, 9, 14 }, &actual) |offset, *at| {
-            if (pc <= main.? + offset) at.* = line;
+        1 => for (addresses, &actual) |address, *at| {
+            if (pc <= address) at.* = line;
         },
         2 => pc += try r.takeLeb128(u64),
         3 => line += try r.takeLeb128(i64),

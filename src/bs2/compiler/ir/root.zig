@@ -646,6 +646,13 @@ pub const Value = struct {
         atomic_store: struct { ptr: Ref, value: Ref, seq_cst: bool },
         atomic_rmw: struct { ptr: Ref, value: Ref, op: AtomicRmw, signed: bool },
         cmpxchg: struct { ptr: Ref, expected: Ref, value: Ref },
+        /// Pointer to the active std.lang.StackTrace and its current index.
+        error_trace,
+        trace_save,
+        /// Restore a saved qword index. Both trace effects return qword zero.
+        trace_restore: Ref,
+        /// Record this site on nonzero failure, regardless of operand width.
+        trace_push: Ref,
         /// Charge an expanded call or unrolled repeat on the executed path.
         comptime_branch,
         /// Raise the shared quota only if execution reaches this directive.
@@ -769,6 +776,8 @@ pub const Function = struct {
     result_extension: ?std.lang.Signedness = null,
     /// Only exported functions receive arguments in the SysV float registers.
     floats: ?FloatAbi = null,
+    /// Entry and C boundaries calling auto own 32 addresses. Auto inherits.
+    trace: ?enum { owner, inherited } = null,
 
     fn start(f: *const Function, block: usize) Ref {
         return if (block == 0) 0 else f.blocks[block - 1].end;
@@ -994,6 +1003,15 @@ pub const Function = struct {
                 },
                 .constant => |n| if (n > v.width.mask()) return error.OutOfRange,
                 .comptime_branch, .comptime_quota => {},
+                .error_trace, .trace_save, .trace_restore, .trace_push => {
+                    if (f.trace == null) return error.InvalidRef;
+                    if (v.width != .qword) return error.WidthMismatch;
+                    switch (v.kind) {
+                        .trace_restore => |ref| if (try f.widthOf(chain, index, i, ref) != .qword) return error.WidthMismatch,
+                        .trace_push => |ref| _ = try f.widthOf(chain, index, i, ref),
+                        else => {},
+                    }
+                },
                 .alloc => |a| {
                     if (v.width != .qword) return error.WidthMismatch;
                     if (a.size == 0) return error.InvalidSize;
@@ -1261,10 +1279,11 @@ pub const Function = struct {
             try f.checkArity(parameters.len);
             f.clearAllocations(scratch);
             var frame: Frame = .init(0, f, data);
+            var pending: Trace.Addresses = @splat(0);
             var budget: Budget = .{ .blocks = fuel };
             var remaining = calls;
             while (true) {
-                if (try f.runUntilCall(&frame, parameters, scratch, &budget, mem, data, false)) |result| {
+                if (try f.runUntilCall(&frame, parameters, scratch, &budget, mem, data, false, &frame.trace, &pending)) |result| {
                     if (remaining.len != 0) return error.CallMismatch;
                     return result;
                 }
@@ -1318,7 +1337,7 @@ pub const Function = struct {
     }
 
     /// Null suspends at a call. Write its result to next - 1 before resuming.
-    fn runUntilCall(f: *const Function, frame: *Frame, parameters: []const u64, scratch: []u64, budget: *Budget, mem: *memory.Memory, data: []const u64, folded: bool) !?u64 {
+    fn runUntilCall(f: *const Function, frame: *Frame, parameters: []const u64, scratch: []u64, budget: *Budget, mem: *memory.Memory, data: []const u64, folded: bool, trace: *Trace, pending: ?*Trace.Addresses) !?u64 {
         var index = frame.block;
         // Merges and loop parameters always precede the first possible call.
         var incoming: [max_join_values]u64 = undefined;
@@ -1335,6 +1354,20 @@ pub const Function = struct {
                 const value: u64 = switch (v.kind) {
                     .parameter => |slot| parameters[slot],
                     .constant => |n| n,
+                    .error_trace => if (folded) 0 else try trace.expose(mem, pending),
+                    .trace_save => if (folded) 0 else try trace.index(mem),
+                    .trace_restore => |ref| blk: {
+                        if (!folded) try trace.setIndex(mem, scratch[ref]);
+                        break :blk 0;
+                    },
+                    .trace_push => |ref| blk: {
+                        if (!folded and scratch[ref] != 0) {
+                            // Model the PC immediately after this site, independent of host addresses.
+                            const pc = (@as(u64, frame.function) << 32) | (i + 1);
+                            try trace.push(mem, pending, pc);
+                        }
+                        break :blk 0;
+                    },
                     .alloc => |a| if (scratch[i] != 0) scratch[i] else try mem.alloc(a.size, a.alignment),
                     .data, .tls_address => |slot| if (slot < data.len) data[slot] else return error.InvalidRef,
                     .load => |l| blk: {
@@ -1598,6 +1631,62 @@ pub const Budget = struct {
     }
 };
 
+const Trace = struct {
+    const Addresses = [32]u64;
+    const header = @sizeOf(std.lang.StackTrace);
+    const count = @offsetOf(std.lang.StackTrace, "index");
+    const slice = @offsetOf(std.lang.StackTrace, "instruction_addresses");
+
+    address: u64 = 0,
+    saved: u64 = 0,
+
+    fn index(t: Trace, mem: *memory.Memory) !u64 {
+        return if (t.address == 0) t.saved else mem.load(t.address + count, 8);
+    }
+
+    fn setIndex(t: *Trace, mem: *memory.Memory, n: u64) !void {
+        if (t.address == 0) t.saved = n else try mem.store(t.address + count, 8, n);
+    }
+
+    fn expose(t: *Trace, mem: *memory.Memory, pending: ?*Addresses) !u64 {
+        if (t.address != 0) return t.address;
+        const ptr = try mem.alloc(header + @sizeOf(Addresses), 8);
+        try mem.store(ptr + count, 8, t.saved);
+        try mem.store(ptr + slice, 8, ptr + header);
+        try mem.store(ptr + slice + 8, 8, 32);
+        if (pending) |pcs| {
+            // Restoring the index never clears previously written addresses.
+            for (pcs, 0..) |pc, i| {
+                if (pc != 0) try mem.store(ptr + header + i * 8, 8, pc);
+            }
+        }
+        t.address = ptr;
+        return ptr;
+    }
+
+    fn push(t: *Trace, mem: *memory.Memory, pending: ?*Addresses, pc: u64) !void {
+        const n = try t.index(mem);
+        if (t.address != 0) {
+            // Once exposed, the caller may replace or resize the slice.
+            if (n < try mem.load(t.address + slice + 8, 8)) {
+                const base = try mem.load(t.address + slice, 8);
+                const offset = std.math.mul(u64, n, 8) catch return error.OutOfBounds;
+                const dst = std.math.add(u64, base, offset) catch return error.OutOfBounds;
+                try mem.checkOffset(base, dst);
+                try mem.store(dst, 8, pc);
+            }
+        } else if (n < 32) {
+            if (pending) |pcs| {
+                pcs[n] = pc;
+            } else {
+                const ptr = try t.expose(mem, pending);
+                try mem.store(ptr + header + n * 8, 8, pc);
+            }
+        }
+        try t.setIndex(mem, n +% 1);
+    }
+};
+
 pub const Frame = struct {
     function: Ref,
     block: Ref,
@@ -1606,9 +1695,11 @@ pub const Frame = struct {
     overflow_site: u32,
     body: Function,
     data: []const u64,
+    owner: usize,
+    trace: Trace,
 
     fn init(function: Ref, body: Function, data: []const u64) Frame {
-        return .{ .function = function, .block = 0, .next = null, .overflow_site = 0, .body = body, .data = data };
+        return .{ .function = function, .block = 0, .next = null, .overflow_site = 0, .body = body, .data = data, .owner = 0, .trace = .{} };
     }
 };
 
@@ -1637,6 +1728,9 @@ fn validateCall(caller: Function, site: Ref, callee: Function) !void {
 /// Discard after failure or completion. Memory effects and quota charges survive.
 pub const Machine = struct {
     folded: bool,
+    /// Even zero-cell replays can propagate errors until a program requests
+    /// the entry trace pointer. Nested owners use Memory on first failure.
+    pending: Trace.Addresses,
     parameters: []const u64,
     frames: []Frame,
     scratch: []u64,
@@ -1668,6 +1762,7 @@ pub const Machine = struct {
         if (frames.len == 0) return error.DepthExceeded;
         var m: Machine = .{
             .folded = false,
+            .pending = @splat(0),
             .parameters = parameters,
             .frames = frames,
             .scratch = scratch,
@@ -1685,6 +1780,7 @@ pub const Machine = struct {
         if (body.values.len > m.scratch.len - m.used) return error.NoSpaceLeft;
         body.clearAllocations(m.scratch[m.used..]);
         m.frames[m.depth] = Frame.init(id, body, data);
+        m.frames[m.depth].owner = if (body.trace == .inherited and m.depth != 0) m.frames[m.depth - 1].owner else m.depth;
         m.depth += 1;
         m.used += body.values.len;
         m.state = .running;
@@ -1709,7 +1805,9 @@ pub const Machine = struct {
             const f = &frame.body;
             const slots = m.scratch[m.used - f.values.len .. m.used];
             const args = if (m.depth == 1) m.parameters else slots;
-            if (try f.runUntilCall(frame, args, slots, &m.budget, m.mem, frame.data, m.folded)) |result| {
+            const trace = &m.frames[frame.owner].trace;
+            const pending = if (frame.owner == 0) &m.pending else null;
+            if (try f.runUntilCall(frame, args, slots, &m.budget, m.mem, frame.data, m.folded, trace, pending)) |result| {
                 if (m.depth == 1) return .{ .done = result };
                 m.depth -= 1;
                 m.used -= slots.len;
@@ -1958,6 +2056,165 @@ fn branches(end: Ref, lhs: Ref, op: std.math.CompareOperator, rhs: Ref, yes: Ref
 
 fn definition(body: Function, calls: []const Program.Target) Program.Definition {
     return .{ .body = body, .calls = calls, .data = &.{} };
+}
+
+test "nested auto failures share the entry trace and a C boundary starts independently" {
+    const call: Value = .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 0 } } };
+    const entry: Function = .{
+        .trace = .owner,
+        .values = &.{
+            call,
+            .{ .width = .qword, .kind = .error_trace },
+            .{ .width = .qword, .kind = .trace_save },
+            call,
+            .{ .width = .qword, .kind = .trace_save },
+            .{ .width = .qword, .kind = .{ .trace_restore = 2 } },
+            .{ .width = .qword, .kind = .{ .load = .{ .ptr = 1, .offset = 0 } } },
+        },
+        .arguments = &.{},
+        .blocks = &.{returns(7, 6)},
+        .result = .qword,
+    };
+    const middle: Function = .{
+        .trace = .inherited,
+        .values = &.{ call, .{ .width = .qword, .kind = .{ .trace_push = 0 } } },
+        .arguments = &.{},
+        .blocks = &.{returns(2, 0)},
+        .result = .qword,
+    };
+    const leaf: Function = .{
+        .trace = .inherited,
+        .values = &.{
+            .{ .width = .byte, .kind = .{ .constant = 1 } },
+            .{ .width = .qword, .kind = .{ .trace_push = 0 } },
+            .{ .width = .qword, .kind = .{ .trace_push = 1 } },
+            .{ .width = .qword, .kind = .error_trace },
+        },
+        .arguments = &.{},
+        .blocks = &.{returns(4, 3)},
+        .result = .qword,
+    };
+    var stack: [3]Frame = undefined;
+    var words: [13]u64 = undefined;
+    var cells: [560]memory.Cell = undefined;
+    for ([_]bool{ false, true }) |independent| {
+        var boundary = middle;
+        if (independent) boundary.trace = .owner;
+        const p: Program = .{ .functions = &.{
+            definition(entry, &.{ .{ .site = 0, .function = 1 }, .{ .site = 3, .function = 3 } }),
+            definition(middle, &.{.{ .site = 0, .function = 2 }}),
+            definition(leaf, &.{}),
+            definition(boundary, &.{.{ .site = 0, .function = 2 }}),
+        } };
+        var mem = memory.Memory.init(if (independent) &cells else cells[0..280]);
+        try testing.expectEqual(2, try p.execute(0, &.{}, &stack, &words, .{ .blocks = 5 }, &mem));
+        try testing.expectEqual(words[0], words[1]);
+        try testing.expectEqual(independent, words[0] != words[3]);
+        try testing.expectEqual(@as(u64, if (independent) 2 else 4), words[4]);
+        try testing.expectEqual(0, words[5]);
+        try testing.expectEqual(2, try mem.load(words[3], 8));
+        const pcs = try mem.load(words[1] + 8, 8);
+        try testing.expectEqual(32, try mem.load(words[1] + 16, 8));
+        try testing.expectEqual(0x200000002, try mem.load(pcs, 8));
+        try testing.expectEqual(0x100000002, try mem.load(pcs + 8, 8));
+    }
+}
+
+test "exhausted error trace keeps its first 32 PCs and counts every failure" {
+    var values: [37]Value = undefined;
+    values[0] = .{ .width = .dword, .kind = .{ .constant = 0x80000000 } };
+    @memset(values[1..36], .{ .width = .qword, .kind = .{ .trace_push = 0 } });
+    values[36] = .{ .width = .qword, .kind = .trace_save };
+    const f: Function = .{
+        .trace = .inherited,
+        .values = &values,
+        .arguments = &.{},
+        .blocks = &.{returns(37, 36)},
+        .result = .qword,
+    };
+    var words: [37]u64 = undefined;
+    try testing.expectEqual(35, try f.execute(&.{}, &.{}, &words, 1));
+    values[36].kind = .error_trace;
+    var cells: [280]memory.Cell = undefined;
+    var mem = memory.Memory.init(cells[0..279]);
+    try testing.expectError(error.Exhausted, f.executeMemory(&.{}, &.{}, &words, 1, &mem, &.{}));
+    try testing.expectEqual(0, mem.used);
+    var stack: [1]Frame = undefined;
+    var m = try Machine.init(0, f, &.{}, &.{}, &stack, &words, .{ .blocks = 1 }, &mem);
+    m.folded = true;
+    try testing.expectEqual(0, (try m.step()).done);
+    try testing.expectEqual(0, mem.used);
+    mem = .init(&cells);
+    const ptr = try f.executeMemory(&.{}, &.{}, &words, 1, &mem, &.{});
+    try testing.expectEqual(35, try mem.load(ptr, 8));
+    const pcs = try mem.load(ptr + 8, 8);
+    for (0..32) |i| try testing.expectEqual(i + 2, try mem.load(pcs + i * 8, 8));
+    values[1].kind = .error_trace;
+    mem.reset();
+    const early = try f.executeMemory(&.{}, &.{}, &words, 1, &mem, &.{});
+    try testing.expectEqual(34, try mem.load(early, 8));
+    const addresses = try mem.load(early + 8, 8);
+    for (0..32) |i| try testing.expectEqual(i + 3, try mem.load(addresses + i * 8, 8));
+}
+
+test "exposed trace follows the live address slice and checks virtual offsets" {
+    const f: Function = .{
+        .trace = .owner,
+        .values = &.{
+            .{ .width = .qword, .kind = .{ .parameter = 0 } },
+            .{ .width = .qword, .kind = .{ .parameter = 1 } },
+            .{ .width = .qword, .kind = .{ .parameter = 2 } },
+            .{ .width = .qword, .kind = .error_trace },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 3, .offset = 8, .value = 0 } } },
+            .{ .width = .qword, .kind = .{ .store = .{ .ptr = 3, .offset = 16, .value = 1 } } },
+            .{ .width = .qword, .kind = .{ .trace_restore = 2 } },
+            .{ .width = .qword, .kind = .{ .trace_push = 3 } },
+            .{ .width = .qword, .kind = .{ .trace_push = 3 } },
+            .{ .width = .qword, .kind = .trace_save },
+        },
+        .arguments = &.{},
+        .blocks = &.{returns(10, 9)},
+        .result = .qword,
+    };
+    var words: [10]u64 = undefined;
+    var cells: [280 + 34 * 8]memory.Cell = undefined;
+    for ([_]u64{ 0, 32 }) |start| {
+        var mem = memory.Memory.init(&cells);
+        const dst = try mem.alloc(34 * 8, 8);
+        try mem.store(dst + (start + 1) * 8, 8, 99);
+        try testing.expectEqual(start + 2, try f.executeMemory(&.{ dst, start + 1, start }, &.{}, &words, 1, &mem, &.{}));
+        try testing.expectEqual(8, try mem.load(dst + start * 8, 8));
+        try testing.expectEqual(99, try mem.load(dst + (start + 1) * 8, 8));
+    }
+    const max = std.math.maxInt(u64);
+    // Wrapping either operation would target the trace itself at address 8.
+    var mem = memory.Memory.init(&cells);
+    try testing.expectError(error.OutOfBounds, f.executeMemory(&.{ max - 7, 3, 2 }, &.{}, &words, 1, &mem, &.{}));
+    mem = .init(&cells);
+    try testing.expectError(error.OutOfBounds, f.executeMemory(&.{ 8, max, 1 << 61 }, &.{}, &words, 1, &mem, &.{}));
+}
+
+test "trace effects require a trace, a qword result and a dominating operand" {
+    var values = [_]Value{
+        .{ .width = .word, .kind = .{ .constant = 256 } },
+        .{ .width = .qword, .kind = .{ .trace_push = 0 } },
+    };
+    var f: Function = .{
+        .values = &values,
+        .arguments = &.{},
+        .blocks = &.{returns(2, 1)},
+        .result = .qword,
+    };
+    try testing.expectError(error.InvalidRef, f.validate());
+    f.trace = .owner;
+    try f.validate();
+    values[1].kind = .{ .trace_restore = 0 };
+    try testing.expectError(error.WidthMismatch, f.validate());
+    values[1].kind = .{ .trace_push = 1 };
+    try testing.expectError(error.InvalidRef, f.validate());
+    values[1] = .{ .width = .byte, .kind = .trace_save };
+    f.result = .byte;
+    try testing.expectError(error.WidthMismatch, f.validate());
 }
 
 test "direct calls match a triangular sum at exact stack and block limits" {

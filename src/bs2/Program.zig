@@ -6166,19 +6166,13 @@ pub const Signature = struct {
     }
 
     pub fn eql(a: *const Signature, b: *const Signature) bool {
-        return a.sameCall(b, true);
-    }
-
-    // A direct call can relink to another convention if its slots agree.
-    // Taking the address observes the convention even for integer-only calls.
-    pub fn sameCall(a: *const Signature, b: *const Signature, address: bool) bool {
-        if (address and a.c_abi != b.c_abi) return false;
         return a.code_alignment == b.code_alignment and a.result.same(b.result) and a.sameParameters(b, .replay);
     }
 
     fn sameParameters(a: *const Signature, b: *const Signature, comptime mode: enum { replay, callback }) bool {
         if (a.named_result != null or b.named_result != null or a.named_params.count() != 0 or b.named_params.count() != 0) return a == b;
-        if (mode == .callback and a.c_abi != b.c_abi) return false;
+        // Even a direct call observes whether it must supply a trace.
+        if (a.c_abi != b.c_abi) return false;
         if (a.record_result != b.record_result or !a.record_slots.eql(b.record_slots)) return false;
         if (a.variadic != b.variadic or a.count != b.count or a.instance.len != b.instance.len) return false;
         if (!a.void_params.eql(b.void_params)) return false;
@@ -6570,7 +6564,7 @@ pub fn optionalPointer(p: *const Program, ref: Inst.Ref) !?Result {
     return p.decodeOptionalPointer(ref, null, null, &.{});
 }
 
-fn decodeOptionalPointer(p: *const Program, ref: Inst.Ref, resolver: anytype, parameter: ?usize, outer: []const generic.Callback.Binding) !?Result {
+pub fn decodeOptionalPointer(p: *const Program, ref: Inst.Ref, resolver: anytype, parameter: ?usize, outer: []const generic.Callback.Binding) !?Result {
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) != .optional_type) return null;
     var child = p.data(i).un_node.operand;
