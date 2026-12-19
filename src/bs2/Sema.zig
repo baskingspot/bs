@@ -4247,8 +4247,8 @@ fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
         const member = try s.localMember(try s.localOrdinal(outer), p.zir.nullTerminatedString(parent.field_name_start));
         break :nested namespace.container(&p.zir, member) orelse return null;
     };
-    if (try s.anonymousVariable(i, owner, p.zir.nullTerminatedString(field.field_name_start))) |value| return value;
     const name_ref = p.zir.nullTerminatedString(field.field_name_start);
+    if (try s.anonymousVariable(i, owner, name_ref)) |value| return value;
     const index = try names.findMember(&p.zir, .checked, p.zir.typeDecls(owner), name_ref) orelse return error.MissingMember;
     if (s.exported_members.get(index)) |cell| {
         const v = cell.value;
@@ -4261,8 +4261,17 @@ fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
         else
             .{ .integer = .{ .value = v } };
     }
-    const ordinal = try s.localOrdinal(owner);
     const external = p.zir.getDeclaration(index);
+    const ordinal = s.localOrdinal(owner) catch |err| {
+        // A namespace used directly in a subexpression has no local binding.
+        if (p.tag(i) != .field_ptr_load or external.kind != .@"const" or external.type_body != null) return err;
+        const body = external.value_body orelse return err;
+        if (body.len != 3 or !names.isThis(&p.zir, body[0].toRef()) or p.tag(body[1]) != .type_name or
+            p.data(body[1]).un_node.operand != body[0].toRef() or try p.result(body) != body[1].toRef()) return err;
+        try p.checkDecl(external);
+        const value = try s.inlineString(.{ .literal = try s.localTypeName(owner) });
+        return value;
+    };
     if (external.linkage == .@"extern" and !p.isFunctionDecl(external)) {
         if (s.evaluation.depth != 0) return error.ComptimeExtern;
         if (external.kind != .@"const" or external.lib_name != .empty or external.is_threadlocal or external.align_body != null or
@@ -19491,7 +19500,21 @@ fn typeNamePath(s: *Sema, ref: Inst.Ref) !?names.Path {
 fn lexicalTypePrefix(s: *Sema) ![]const u8 {
     if (s.file != s.caller.file) return error.UnsupportedExpression;
     const prefix = try s.file.typePrefix(s.arena);
-    if (s.caller.enclosing == null) return prefix;
+    const scope = s.caller.enclosing orelse return prefix;
+    if (scope.source) |source| {
+        if (scope.factory != null) return error.UnsupportedExpression;
+        // Local methods borrow the enclosing declaration's source, including
+        // tests which don't appear in the file's named declaration map.
+        const p = &s.file.program;
+        for (p.zir.typeDecls(.main_struct_inst)) |idx| {
+            const parent = p.zir.getDeclaration(idx);
+            if (p.tree.getNodeSource(parent.src_node).ptr != source.ptr) continue;
+            const func = (try p.result(parent.value_body orelse break)).toIndex() orelse break;
+            if (!Program.generic.isRegular(p.zir, func)) break;
+            return namespace.localName(&p.zir, s.arena, prefix, parent, func, scope.owner);
+        }
+        return error.UnsupportedExpression;
+    }
     return s.arena.print("{s}.{s}", .{ prefix, try s.methodOwnerName() });
 }
 

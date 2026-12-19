@@ -1162,6 +1162,24 @@ test "tuple string fields can be indexed in a comptime call" {
     , "start", 'i');
 }
 
+test "an anonymous namespace in a local method names its own type" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        fn get() []const u8 { return struct { const name = @typeName(@This()); }.name; }
+        \\    };
+        \\    const name = S.get();
+        \\    const prefix = "root.start.S.get__struct_";
+        \\    if (name.len <= prefix.len) return 1;
+        \\    for (prefix, 0..) |c, i| if (name[i] != c) return 2;
+        \\    for (name[prefix.len..]) |c| if (c < '0' or c > '9') return 3;
+        \\    return 0;
+        \\}
+    , "start", 0);
+}
+
 test "record reflection reads typed defaults in field order across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
