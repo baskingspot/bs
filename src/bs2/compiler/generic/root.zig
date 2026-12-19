@@ -590,6 +590,43 @@ pub fn typeInfoMember(zir: Zir, i: Inst.Index, kind: []const u8, name: []const u
     return typeInfoOperand(zir, field);
 }
 
+// AstGen shares a single ref for both uses of &x in a type body. Only
+// that identity is known here: distinct comptime parameters can alias.
+fn addressChoice(zir: Zir, addr: Inst.Index, block: Inst.Index, params: []const Inst.Index) Error!Type {
+    const tags = zir.instructions.items(.tag);
+    const data = zir.instructions.items(.data);
+    if (tags[@backingInt(addr)] != .ref) return error.UnsupportedSignature;
+    const param = data[@backingInt(addr)].un_tok.operand.toIndex() orelse return error.UnsupportedSignature;
+    switch (tags[@backingInt(param)]) {
+        .param_comptime, .param_anytype_comptime => {},
+        else => return error.UnsupportedSignature,
+    }
+    if (std.mem.findScalar(Inst.Index, params, param) == null) return error.UnsupportedSignature;
+
+    const info = zir.extraData(Inst.Block, data[@backingInt(block)].pl_node.payload_index);
+    if (info.data.body_len != 2) return error.UnsupportedSignature;
+    const steps = zir.bodySlice(info.end, 2);
+    const equal = switch (tags[@backingInt(steps[0])]) {
+        .cmp_eq => true,
+        .cmp_neq => false,
+        else => return error.UnsupportedSignature,
+    };
+    const bin = zir.extraData(Inst.Bin, data[@backingInt(steps[0])].pl_node.payload_index).data;
+    if (bin.lhs != addr.toRef() or bin.rhs != addr.toRef() or tags[@backingInt(steps[1])] != .condbr) return error.UnsupportedSignature;
+    const branch = zir.extraData(Inst.CondBr, data[@backingInt(steps[1])].pl_node.payload_index);
+    if (branch.data.condition != steps[0].toRef()) return error.UnsupportedSignature;
+    const arm = if (equal)
+        zir.bodySlice(branch.end, branch.data.then_body_len)
+    else
+        zir.bodySlice(branch.end + branch.data.then_body_len, branch.data.else_body_len);
+    if (arm.len != 1) return error.UnsupportedSignature;
+    const end = zir.instructions.get(@backingInt(arm[0]));
+    if (end.tag != .@"break") return error.UnsupportedSignature;
+    const br = end.data.@"break";
+    if (zir.extraData(Inst.Break, br.payload_index).data.block_inst != block) return error.UnsupportedSignature;
+    return direct(br.operand, params);
+}
+
 fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []const Inst.Index) Error!Type {
     if (body.len == 0) return direct(result, params);
     if (try fixedArray(zir, body, result, params)) |array| return .{ .array = array };
@@ -620,6 +657,7 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
     }
     if (result != last.toRef()) return error.UnsupportedSignature;
     const inst = zir.instructions.get(@backingInt(last));
+    if (body.len == 2 and inst.tag == .block) return addressChoice(zir, body[0], last, params);
     if (body.len != 1 and inst.tag != .ptr_type) return error.UnsupportedSignature;
     if (body.len == 2 and inst.tag == .ptr_type and (inst.data.ptr_type.size == .many or inst.data.ptr_type.size == .slice)) {
         const ptr = inst.data.ptr_type;
@@ -1029,6 +1067,10 @@ test "concrete references survive alongside comptime values" {
 
 test "do not erase work in type bodies or calling conventions" {
     for ([_][:0]const u8{
+        "fn f(x: u8, _: if (&x == &x) u8 else u16) void {}",
+        "fn f(comptime x: u8, comptime y: u8) if (&x == &y) u8 else u16 { unreachable; }",
+        "fn f(comptime x: u8) if (&x != &x) u8 else unreachable { unreachable; }",
+        "fn f(comptime x: u8) if (&x == &x) get() else u16 { unreachable; } fn get() type { return u8; }",
         "fn f(x: anytype, _: @TypeOf(x + 1)) void {}",
         "fn f(x: anytype) @TypeOf(x, x + 1) { return x; }",
         "fn f(x: anytype) @TypeOf(x, 1) { return x; }",

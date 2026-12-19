@@ -30,6 +30,23 @@ test "generic tuple forwarding preserves C and many pointer fields" {
     try tests.checkSource(&s, source, "start", 42);
 }
 
+test "comptime parameter address selects both argument and result types" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pass(comptime x: u8, y: if (&x == &x) u16 else u8) if (&x != &x) unreachable else u16 {
+        \\    return y;
+        \\}
+        \\fn trap() u16 { unreachable; }
+        \\export fn start() u16 {
+        \\    if (@TypeOf(pass(1, trap())) != u16) return 0;
+        \\    var value: u16 = 300;
+        \\    _ = &value;
+        \\    return pass(1, value);
+        \\}
+    , "start", 300);
+}
+
 test "qualified array parameter bounds follow edits in the declaring namespace" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
