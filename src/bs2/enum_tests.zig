@@ -1810,6 +1810,34 @@ test "computed enum tags follow edits in their declaring file's imports" {
     try tests.checkFiles(&s, &files, "start", 42);
 }
 
+test "inferred enum calls use the destination field and run in field order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\var calls: u8 = 0;
+        \\fn tick() u8 { calls += 1; return calls; }
+        \\const Other = enum(u8) { zero = 0, _ };
+        \\const Mode = enum(u8) {
+        \\    zero = 0, _,
+        \\    pub fn fromMode(n: u8)
+    ;
+    const tail =
+        \\    { return @fromBackingInt(n * 10 + tick()); }
+        \\};
+        \\const Result = struct { before: u8, mode: Mode, after: u8 };
+        \\fn make() Result {
+        \\    return .{ .before = tick(), .mode = .fromMode(tick()), .after = tick() };
+        \\}
+        \\export fn start() u8 {
+        \\    const r = make();
+        \\    if (r.before != 1 or r.after != 4) return 0;
+        \\    return @backingInt(r.mode);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " @This()" ++ tail, "start", 23);
+    try testing.expectError(error.TypeMismatch, s.compile(head ++ " Other" ++ tail, "start"));
+}
+
 test "contextual enum calls check the result declaration even for identical computed tags" {
     var s = Session.init(gpa);
     defer s.deinit();

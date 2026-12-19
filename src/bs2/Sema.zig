@@ -12755,6 +12755,7 @@ fn enumTarget(s: *Sema, target: Inst.Ref) anyerror!?*const Enum {
         const ptr = s.resultLocationPtr(i) catch return null;
         if (s.variables.get(ptr)) |v| return v.enum_type;
         if (s.locals.get(ptr)) |v| if (v == .enum_slot) return v.enum_slot.ty;
+        if (try s.resultField(ptr)) |field| if (field.ty == .tag) return s.fieldEnum(field.record, field.ty);
     };
     if (ref.toIndex()) |i| if (isTypeQuery(p, i)) try s.bindLocal(ref);
     if (try s.findLocal(ref)) |local| return if (local == .enum_type) local.enum_type else null;
