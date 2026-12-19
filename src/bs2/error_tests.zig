@@ -6086,7 +6086,7 @@ test "comptime payloads separate successful data, propagated errors and failed u
 }
 
 test "local record literals use the same @This alias as the error payload" {
-    var s = Session.init(testing.allocator);
+    var s = Session.init(gpa);
     defer s.deinit();
     try tests.checkSource(&s,
         \\export fn run() u8 {

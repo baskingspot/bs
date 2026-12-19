@@ -4304,7 +4304,8 @@ fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
     var value = try s.dataLocal(binding);
     if (slice == null and p.tag(i) == .field_ptr_load) {
         if (binding.dependency.sequence_form != .mutable_array) return error.UnsupportedExpression;
-        return try s.arrayCopy(value.sequence);
+        const copy = try s.arrayCopy(value.sequence);
+        return copy;
     }
     if (slice) |ty| {
         if (!value.sequence.elem.same(try p.element(ty.elem))) return error.TypeMismatch;
@@ -4355,7 +4356,8 @@ fn staticArraySource(s: *Sema, query: LayoutQuery, scope: CallScope, decl: Progr
             const literal = operand.toIndex() orelse return error.TypeMismatch;
             if (p.tag(literal) != .struct_init) return error.UnsupportedExpression;
             const owner = if (query.scalar.?.owner.?.enclosing) |e| e.owner else null;
-            return try constant_data.recordSplat(s.symbols, s.arena, p, spec.elem.record, spec.len, operand, owner);
+            const array = try constant_data.recordSplat(s.symbols, s.arena, p, spec.elem.record, spec.len, operand, owner);
+            return array;
         }
         if (scope != .local) return null;
         if (spec.sentinel != null or spec.elem != .scalar or spec.elem.scalar != .integer) return error.UnsupportedSignature;
@@ -8565,7 +8567,8 @@ fn factoryProjection(s: *Sema, file: *const Files.File, i: Inst.Index, walk: *Sc
     defer walk.captures = captures;
     walk.container = .{ .owner = inner.owner, .scope = inner.scope };
     walk.captures = .{ .file = target.file, .factory = &inner };
-    return try s.resolveScalar(.{ .file = target.file, .decl = found, .index = null, .owner = inner.owner }, walk, depth + 1);
+    const scalar = try s.resolveScalar(.{ .file = target.file, .decl = found, .index = null, .owner = inner.owner }, walk, depth + 1);
+    return scalar;
 }
 
 // Resolve the annotation in the constant's namespace, not the caller's.
@@ -44423,7 +44426,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 named.inline_locals[index] = info;
                 break :blk .inline_local;
             } else if (sig.boundOptionalScalarPointer(param)) |one| blk: {
-                const ty = try pointerLane(.{ .single_pointer = one });
+                const ty = try pointerLane(one);
                 const ptr = try s.optionalSingleValue(ty, arg, depth + 1);
                 if (ptr.local_storage) frame.local.data = true;
                 break :blk try named.inlineLocal(index, .{ .optional_single = ptr });

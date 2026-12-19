@@ -5915,12 +5915,12 @@ pub const Signature = struct {
         return arg.inline_struct.tuple.fields;
     }
 
-    pub fn boundOptionalScalarPointer(sig: *const Signature, param: generic.Parameter) ?TypeValue.SinglePointer {
+    pub fn boundOptionalScalarPointer(sig: *const Signature, param: generic.Parameter) ?Lane {
         if (param.ty != .parameter or param.is_comptime or param.optional) return null;
         const arg = sig.instance[param.ty.parameter];
         if (arg != .type_arg or arg.type_arg != .single_pointer) return null;
         const ptr = arg.type_arg.single_pointer;
-        return if (ptr.optional and ptr.child == .scalar and !ptr.is_volatile) ptr else null;
+        return if (ptr.optional and ptr.child == .scalar and !ptr.is_volatile) .{ .single_pointer = ptr } else null;
     }
 
     pub fn boundArray(sig: *const Signature, param: generic.Parameter) ?ArrayInfo {
@@ -6996,7 +6996,8 @@ fn taggedResult(p: *const Program, ref: Inst.Ref, resolver: anytype) !?*const Re
             if (try names.findMember(&p.zir, e.container().scope, p.zir.typeDecls(e.owner), name)) |member| {
                 const child = namespace.container(&p.zir, p.zir.getDeclaration(member)) orelse return null;
                 if (p.data(child).extended.opcode != .union_decl) return null;
-                return try resolver.declaredTagged(resolver.file, name, child);
+                const tagged = try resolver.declaredTagged(resolver.file, name, child);
+                return tagged;
             }
         };
         const index = p.decls.getIndex(name) orelse return null;
