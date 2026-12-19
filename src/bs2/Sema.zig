@@ -6246,6 +6246,9 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     if (addressed_comptime) {
                         if (aligned == null and p.tag(alloc) != .alloc_inferred_comptime_mut) return unsupported;
                         if (try s.bindComptimeRecord(ref, init_node, null, init_store.rhs, if (aligned) |a| a.alignment else null)) continue;
+                    }
+                    if (addressed_comptime or p.tag(alloc) == .alloc_inferred_comptime_mut) {
+                        if (try s.bindComptimeStorage(ref, init_store.rhs, if (aligned) |a| a.alignment else null)) continue;
                         if (aligned != null) return unsupported;
                     }
                     if (aligned) |a| {
@@ -28374,6 +28377,7 @@ fn undefinedMany(s: *Sema, source: Inst.Ref, depth: u32) !?struct { scalar: Prog
 fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (depth >= 64) return error.ExpressionTooDeep;
     const op = subscript.read(&s.file.program.zir, i) orelse return error.UnsupportedExpression;
+    if (op == .elem_ptr_load) if (try s.comptimeElementAddress(op.elem_ptr_load)) |addr| return addr.load(s);
     switch (op) {
         .elem_ptr_load, .elem_ptr_node => |element| if (try s.declaredUnionElement(element, depth)) |value| return value,
         else => {},
@@ -29469,6 +29473,35 @@ pub fn elementTarget(s: *const Sema, lhs: Inst.Ref) ?Inst.Bin {
         if (p.tag(operand.toIndex() orelse return target) == .param) target.lhs = operand;
     }
     return target;
+}
+
+fn bindComptimeStorage(s: *Sema, ref: Inst.Ref, operand: Inst.Ref, alignment: ?std.mem.Alignment) !bool {
+    const p = &s.file.program;
+    const block = operand.toIndex() orelse return false;
+    if (p.tag(block) != .block_comptime) return false;
+    const extra = p.zir.extraData(Inst.BlockComptime, p.data(block).pl_node.payload_index);
+    const body = p.zir.bodySlice(extra.end, extra.data.body_len);
+    for (body) |it| switch (p.tag(it)) {
+        .array_type, .int, .array_init, .break_inline, .ptr_type, .ptr_cast, .as_node, .size_of, .decl_val => {},
+        else => return false,
+    };
+    const result = try p.result(body);
+    const rhs = result.toIndex() orelse return false;
+    const addr: ComptimeAddress = switch (p.tag(rhs)) {
+        .array_init => blk: {
+            const literal = try aggregate.arrayInit(&p.zir, rhs);
+            const query: LayoutQuery = .{ .sema = s, .file = s.file };
+            const array = try query.array(literal, null);
+            if (!array.elem.same(.byte) or array.sentinel != null) return false;
+            const data = try s.arena.alloc(u8, literal.operands.len);
+            for (data, literal.operands) |*b, item| b.* = std.math.cast(u8, try p.integer(item)) orelse return error.Overflow;
+            break :blk .{ .bytes = .{ .data = data, .alignment = alignment, .runtime_depth = s.runtime_depth } };
+        },
+        .as_node => try s.comptimeAddress(result) orelse return false,
+        else => return false,
+    };
+    try s.locals.put(s.arena, ref, .{ .comptime_address = addr });
+    return true;
 }
 
 fn bindComptimeRecord(s: *Sema, ref: Inst.Ref, node: Ast.Node.Index, declared: ?Inst.Ref, operand: Inst.Ref, alignment: ?std.mem.Alignment) !bool {
@@ -32561,14 +32594,14 @@ const RecordState = struct {
     runtime_depth: u32,
     alignment: ?std.mem.Alignment,
 
-    // A cast can rename a word, but cannot expose padding or split or
-    // combine words. The evaluator retains no byte image of the record.
+    // Record-to-record projections require matching words. Only an
+    // explicit byte view can address part of an integer field.
     fn project(state: RecordState, offset: u32, ty: Program.Scalar, writable: bool) !ComptimeAddress {
         if (ty != .integer or ty.zeroBit()) return error.UnsupportedExpression;
         for (state.value.ty.fields) |field| {
             if (field.offset != offset or field.ty != .scalar or field.ty.scalar != .integer or field.ty.scalar.integer != ty.integer) continue;
             const word = state.value.wordPtr(offset);
-            return .{ .field = .{ .word = word, .ty = ty, .runtime_depth = state.runtime_depth, .writable = writable } };
+            return .{ .field = .{ .storage = .{ .word = word }, .ty = ty, .runtime_depth = state.runtime_depth, .writable = writable } };
         }
         return error.TypeMismatch;
     }
@@ -32630,10 +32663,26 @@ fn typeCellAt(s: *Sema, ref: Inst.Ref) ?TypeCell {
 const ComptimeAddress = union(enum) {
     variable: Inst.Ref,
     type_cell: TypeCell,
-    field: struct { word: *Comptime.RecordOutput.Word, ty: Program.Scalar, runtime_depth: u32, writable: bool },
+    field: struct {
+        storage: union(enum) { word: *Comptime.RecordOutput.Word, data: []u8, padding },
+        ty: Program.Scalar,
+        runtime_depth: u32,
+        writable: bool,
+    },
+    bytes: struct { data: []u8, alignment: ?std.mem.Alignment, runtime_depth: u32, ty: ?*const Program.Record = null, writable: bool = true },
+    array: struct { state: RecordState, len: u64, writable: bool },
     view: struct { state: RecordState, ty: *const Program.Record, writable: bool },
 
     fn member(addr: ComptimeAddress, name: []const u8) !ComptimeAddress {
+        if (addr == .bytes) {
+            const b = addr.bytes;
+            const ty = b.ty orelse return error.TypeMismatch;
+            const f = ty.fields[try ty.fieldIndex(name)];
+            if (f.ty != .scalar or f.ty.scalar != .integer) return error.UnsupportedExpression;
+            const size = f.ty.scalar.layout().size;
+            if (size > 8 or f.ty.scalar.integer.bits() != size * 8) return error.UnsupportedExpression;
+            return .{ .field = .{ .storage = .{ .data = b.data[f.offset..][0..size] }, .ty = f.ty.scalar, .runtime_depth = b.runtime_depth, .writable = b.writable } };
+        }
         if (addr != .view) return error.TypeMismatch;
         const view = addr.view;
         const field = view.ty.fields[try view.ty.fieldIndex(name)];
@@ -32645,13 +32694,17 @@ const ComptimeAddress = union(enum) {
         return switch (addr) {
             .variable => |ref| s.loadVariable(ref),
             .type_cell => |cell| cell.load(),
-            .field => |f| .typed(f.ty, try s.add(.{ .width = f.word.width, .kind = .{ .constant = f.word.bits } })),
-            .view => error.UnsupportedExpression,
+            .field => |f| .typed(f.ty, try s.add(.{ .width = f.ty.storage(), .kind = .{ .constant = switch (f.storage) {
+                .word => |word| word.bits,
+                .data => |data| std.mem.readVarInt(u64, data, .little),
+                .padding => return error.Uninitialized,
+            } } })),
+            .view, .bytes, .array => error.UnsupportedExpression,
         };
     }
 };
 
-fn comptimeAddress(s: *Sema, ref: Inst.Ref) !?ComptimeAddress {
+fn comptimeAddress(s: *Sema, ref: Inst.Ref) anyerror!?ComptimeAddress {
     const p = &s.file.program;
     const i = ref.toIndex() orelse return null;
     switch (p.tag(i)) {
@@ -32662,9 +32715,50 @@ fn comptimeAddress(s: *Sema, ref: Inst.Ref) !?ComptimeAddress {
             if (v.comptime_depth != null and v.ty == .integer) return .{ .variable = ref };
             return null;
         },
+        .elem_ptr_node => return s.comptimeElementAddress(s.elementTarget(ref).?),
         .field_ptr, .as_node => if (s.locals.get(ref)) |obj| return if (obj == .comptime_address) obj.comptime_address else null,
         else => return null,
     }
+    return s.comptimeProjection(i);
+}
+
+fn comptimeElementAddress(s: *Sema, target: Inst.Bin) !?ComptimeAddress {
+    const p = &s.file.program;
+    const parent = target.lhs.toIndex() orelse return null;
+    const base = switch (p.tag(parent)) {
+        .load => p.data(parent).un_node.operand,
+        .ref => p.data(parent).un_tok.operand,
+        else => target.lhs,
+    };
+    const obj = s.locals.get(base) orelse return null;
+    if (obj != .comptime_address) return null;
+    const index = std.math.cast(u32, try p.integer(target.rhs)) orelse return error.Overflow;
+    const ty: Program.Scalar = .{ .integer = byte };
+    switch (obj.comptime_address) {
+        .bytes => |b| {
+            if (b.ty != null or index >= b.data.len) return error.TypeMismatch;
+            return .{ .field = .{ .storage = .{ .data = b.data[index..][0..1] }, .ty = ty, .runtime_depth = b.runtime_depth, .writable = b.writable } };
+        },
+        .array => |a| {
+            if (index >= a.len) return error.TypeMismatch;
+            for (a.state.value.ty.fields) |field| {
+                if (field.ty != .scalar or field.ty.scalar != .integer or field.offset > index) continue;
+                const offset = index - field.offset;
+                const size = field.ty.scalar.layout().size;
+                if (offset >= size or size > 8 or field.ty.scalar.integer.bits() != size * 8) continue;
+                const data = std.mem.asBytes(&a.state.value.wordPtr(field.offset).bits);
+                const pos = if (@import("builtin").cpu.arch.endian() == .little) offset else 7 - offset;
+                return .{ .field = .{ .storage = .{ .data = data[pos..][0..1] }, .ty = ty, .runtime_depth = a.state.runtime_depth, .writable = a.writable } };
+            }
+            // Taking the address is valid even when loading it isn't.
+            return .{ .field = .{ .storage = .padding, .ty = ty, .runtime_depth = a.state.runtime_depth, .writable = a.writable } };
+        },
+        else => return null,
+    }
+}
+
+fn comptimeProjection(s: *Sema, i: Inst.Index) anyerror!?ComptimeAddress {
+    const p = &s.file.program;
     if (p.tag(i) == .field_ptr) {
         const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
         const parent = field.lhs.toIndex() orelse return null;
@@ -32690,12 +32784,29 @@ fn comptimeAddress(s: *Sema, ref: Inst.Ref) !?ComptimeAddress {
     }
     const ptr = PointerCast.read(p, cast.operand) orelse return null;
     const obj = s.locals.get(ptr.source) orelse return null;
-    if (obj != .record_state) return null;
-    const ty = obj.record_state.value.ty;
-    if (ptr.dest != cast.dest_type or p.tag(cast.operand.toIndex().?) != .ptr_cast or ty.kind != .@"extern") return error.UnsupportedExpression;
+    if (obj != .record_state and !(obj == .comptime_address and obj.comptime_address == .bytes)) return null;
+    if (ptr.dest != cast.dest_type or p.tag(cast.operand.toIndex().?) != .ptr_cast) return error.UnsupportedExpression;
     const target = try pointer.decode(&p.zir, ptr.dest) orelse return error.UnsupportedExpression;
-    if (!target.passing.isSingle() or target.passing.isVolatile()) return error.UnsupportedExpression;
+    if (!target.passing.isSingle() or target.passing.isVolatile() or target.passing.allowZero()) return error.UnsupportedExpression;
     const writable = target.passing.writableSingle();
+    if (obj == .comptime_address) {
+        var b = obj.comptime_address.bytes;
+        if (b.ty != null) return error.UnsupportedExpression;
+        const elem = try s.recordElement(target.elem);
+        if (elem != .record or elem.record.kind != .@"extern") return error.TypeMismatch;
+        if (elem.layout().alignment > alignmentBytes(.byte, b.alignment) or elem.layout().size > b.data.len) return error.TypeMismatch;
+        b.ty = elem.record;
+        b.writable = writable;
+        return .{ .bytes = b };
+    }
+    const ty = obj.record_state.value.ty;
+    if (ty.kind != .@"extern") return error.UnsupportedExpression;
+    if (target.elem.toIndex()) |idx| if (p.tag(idx) == .array_type) {
+        const query: LayoutQuery = .{ .sema = s, .file = s.file };
+        const a = try query.arraySpec(target.elem);
+        if (!a.elem.same(.byte) or a.len > ty.layout.size) return error.TypeMismatch;
+        return .{ .array = .{ .state = obj.record_state, .len = a.len, .writable = writable } };
+    };
     const elem = try s.recordElement(target.elem);
     if (elem.layout().alignment > alignmentBytes(.{ .record = ty }, obj.record_state.alignment) or elem.layout().size > ty.layout.size) return error.TypeMismatch;
     if (elem == .scalar) {
@@ -32716,7 +32827,7 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
     if (conditional != null) if (s.sliceDestination(store.lhs)) |addr| if (s.cursorAt(addr.base) == null) return error.RuntimeArgument;
     const lhs = if (try s.comptimeAddress(base_ref)) |addr| blk: {
         if (s.query_depth != 0) return error.RuntimeArgument;
-        if (addr == .view) return error.UnsupportedBody;
+        if (addr == .view or addr == .bytes or addr == .array) return error.UnsupportedBody;
         if (addr == .type_cell) {
             const cell = addr.type_cell;
             if (!cell.writable) return error.TypeMismatch;
@@ -32731,7 +32842,11 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
             const rhs = try s.scalarValue(f.ty, store.rhs, 0);
             const value = s.values.items[rhs];
             if (value.kind != .constant) return error.RuntimeArgument;
-            f.word.bits = value.kind.constant;
+            switch (f.storage) {
+                .word => |word| word.bits = value.kind.constant,
+                .data => |data| constant_data.writeBits(data, value.kind.constant),
+                .padding => return error.UnsupportedBody,
+            }
             return;
         }
         break :blk addr.variable;
@@ -40837,7 +40952,7 @@ fn resultLocationType(s: *Sema, dest: Inst.Index, expected: ?Program.Scalar) !Pr
     if (try s.comptimeAddress(s.pointerBase(ptr))) |addr| return switch (addr) {
         .variable => |ref| s.variables.get(ref).?.ty,
         .field => |field| field.ty,
-        .view, .type_cell => error.UnsupportedExpression,
+        .view, .bytes, .array, .type_cell => error.UnsupportedExpression,
     };
     if (p.tag(dest) == .extended) if (s.cursorAt(ptr)) |cursor| {
         if (cursor.passing.isMany()) return .{ .integer = usize_type };

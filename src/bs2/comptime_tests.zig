@@ -744,6 +744,51 @@ test "optional array views preserve the suffix, tags and access" {
     , "start", 34);
 }
 
+test "comptime byte storage aliases extern fields with declared alignment" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "export fn start() u8 { comptime var bytes align(";
+    const body =
+        \\) = [_]u8{ 1, 2, 3, 4, 5, 6 };
+        \\    const S = extern struct { x: u32 align(2), z: u8 };
+        \\    comptime var p = @as(*
+    ;
+    const tail =
+        \\S, @ptrCast(&bytes));
+        \\    const q = &p.z;
+        \\    const old = q.*;
+        \\    q.* = 37;
+        \\    return bytes[4] + old;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "2" ++ body ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "1" ++ body ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "2" ++ body ++ "const " ++ tail, "start"));
+}
+
+test "comptime byte pointers into extern words preserve edits and reject padding" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\export fn start() u8 {
+        \\    const S = extern struct { x: u32, z: u8 };
+        \\    comptime var src = S{ .x = 0x12345678, .z = 67 };
+        \\    comptime var p = @as(*[@sizeOf(S)]u8, @ptrCast(&src));
+        \\    const q = &p[
+    ;
+    const tail =
+        \\];
+        \\    const b = &p[4];
+        \\    b.* = 37;
+        \\    return src.z + q.*;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "3" ++ tail, "start", 55);
+    try tests.checkSource(&s, head ++ "5]; _ = q; return p[3]; }", "start", 18);
+    try testing.expectError(error.Uninitialized, s.begin(head ++ "5" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "8" ++ tail, "start"));
+}
+
 test "comptime byte views initialize extern fields but not padding" {
     var s = Session.init(gpa);
     defer s.deinit();
