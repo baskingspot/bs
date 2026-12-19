@@ -1067,7 +1067,9 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         if (item == .instruction and p.tag(item.instruction) == .extended and p.data(item.instruction).extended.opcode == .enum_decl) continue;
         if (item != .instruction or namespace.ownerIndex(&p.zir, item.instruction.toRef()) == null) break false;
     } else true;
-    const raw = aggregate.structFields(&p.zir, value, try arena.alloc(aggregate.Field, count), context != null or local_decl or local_types) catch return null;
+    const query_fields = @TypeOf(resolver) != @TypeOf(null) and context == null and name.len == 0 and
+        container.layout == .auto and p == &resolver.sema.file.program and resolver.sema.query_depth != 0;
+    const raw = aggregate.structFields(&p.zir, value, try arena.alloc(aggregate.Field, count), context != null or local_decl or local_types or query_fields) catch return null;
     var observe_source = name.len == 0 and value != .main_struct_inst;
     // Pointer elements retain this identity but never read the unfinished layout.
     const record = try arena.create(Record);
@@ -1083,6 +1085,8 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         const pair = if (f.default_body == null and (full_pair or (direct_auto and value != .main_struct_inst))) p.typeValue(f.ty).wordPair() else null;
         const ty: Record.FieldType = if (@TypeOf(resolver) != @TypeOf(null) and container.layout == .@"packed")
             try resolver.factoryPacked(context.?, f)
+        else if (@TypeOf(resolver) != @TypeOf(null) and query_fields and direct_auto and f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .typeof_builtin)
+            try resolver.queriedField(value, f)
         else if (padded) |int|
             .{ .scalar = .{ .integer = int } }
         else if (pair) |int|
@@ -4104,10 +4108,21 @@ pub const Argument = union(enum) {
     // Named records borrow their file; replay rebinds them in the new
     // snapshot. Local symbols and generated layouts borrow the evaluation arena.
     pub fn clone(arena: Allocator, args: []const Argument) ![]Argument {
+        return cloneForQuery(arena, args, null);
+    }
+
+    pub fn cloneForQuery(arena: Allocator, args: []const Argument, owner: ?*const Program) ![]Argument {
         const copy = try arena.dupe(Argument, args);
         for (copy) |*arg| {
             if (arg.* == .record_type and !arg.record_type.record.fileOwned()) return error.UnsupportedSignature;
-            if (arg.* == .inferred_record and !arg.inferred_record.ty.record.fileOwned()) return error.UnsupportedSignature;
+            if (arg.* == .inferred_record and !arg.inferred_record.ty.record.fileOwned()) {
+                // A queued query may borrow a local layout cached by this file,
+                // never one synthesized in the temporary evaluation graph.
+                const p = owner orelse return error.UnsupportedSignature;
+                const ty = &arg.inferred_record.ty;
+                if ((p.local_records.types.get(ty.record.inst) orelse null) != ty.record) return error.UnsupportedSignature;
+                ty.symbol = try arena.dupe(u8, ty.symbol);
+            }
             if (arg.* == .spill) arg.spill.number = try arg.spill.number.clone(arena);
             if (arg.* == .vector_arg) {
                 const lanes = try arena.dupe(wide_literal.Number, arg.vector_arg.lanes);
@@ -7641,6 +7656,8 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             null;
         const elem: Element = nested orelse if (ref == .anyerror_type and passing == .value and decl.linkage == .normal)
             .{ .scalar = sig.errorParameter(index) }
+        else if (passing.isC() and self != null and self.?.kind == .@"extern")
+            .{ .record = self.? }
         else if (external or (decl.linkage == .@"export" and passing.isC()))
             try p.externType(ref, passing)
         else if (ref.toIndex() != null and (passing == .slice or passing == .mutable_slice or

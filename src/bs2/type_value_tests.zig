@@ -3940,6 +3940,27 @@ test "inline equality forwards peer types to a type info switch" {
     if (tests.native) try tests.executeOutput(image, .{ .exited = 1 }, "\x00\x01\x01\x01");
 }
 
+test "a namespace type query checks inline arguments without executing the call" {
+    const prefix =
+        \\export fn start() u8 {
+        \\    const N = struct {
+        \\        var calls: u8 = 0;
+        \\        inline fn measure(n: u16) u32 { calls += 1; return n; }
+        \\        const Result = @TypeOf(measure(
+    ;
+    const suffix =
+        \\));
+        \\    };
+        \\    if (N.Result != u32) return 99;
+        \\    return N.calls;
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s, prefix ++ "7" ++ suffix, "start", 0);
+    try testing.expectError(error.ArgumentCount, s.begin(prefix ++ "7, 8" ++ suffix, "start"));
+}
+
 test "nested inline queries track imported edits without emitting the queried call" {
     const root: Session.Source = .{ .path = "root.zig", .bytes =
         \\const lib = @import("lib.zig");

@@ -338,7 +338,7 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
         }
         if (body.len == 2 and captureSlot(zir, body[0]) != null and
             try operand(zir, func, body[1]) == body[0].toRef()) break :result .{ .ref = body[0].toRef() };
-        // Leave result projections to ordinary @TypeOf inference.
+        // Leave projections and calls to ordinary @TypeOf inference.
         // AstGen can hoist the address of a parameter out of the query.
         if (body.len >= 2 and tags[@backingInt(body[body.len - 2])] == .typeof_builtin) {
             const query = body[body.len - 2];
@@ -347,7 +347,7 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
                 const steps = zir.bodySlice(block.end, block.data.body_len);
                 const projection = (try operand(zir, query, steps[steps.len - 1])).toIndex() orelse return error.UnsupportedSignature;
                 const tag = tags[@backingInt(projection)];
-                if (tag != .elem_ptr_load and tag != .field_ptr_load) return error.UnsupportedSignature;
+                if (tag != .elem_ptr_load and tag != .field_ptr_load and tag != .call and tag != .field_call) return error.UnsupportedSignature;
                 for (body[0 .. body.len - 2]) |i| {
                     if (tags[@backingInt(i)] != .ref or try direct(zir.instructions.items(.data)[@backingInt(i)].un_tok.operand, params) != .parameter)
                         return error.UnsupportedSignature;

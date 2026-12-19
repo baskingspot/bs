@@ -514,7 +514,7 @@ const Graph = struct {
             if (decl.enclosing) |e| if (e.factory != null and e.factory.?.scope == .checked) return error.UnsupportedSignature;
             if (decl.enclosing) |*e| e.prefix = try ctx.symbols.dupe(u8, e.prefix);
             decl.symbol = try ctx.symbols.dupe(u8, decl.symbol);
-            decl.instance = try Program.Argument.clone(ctx.symbols, decl.instance);
+            decl.instance = try Program.Argument.cloneForQuery(ctx.symbols, decl.instance, &owner.file.program);
             try ctx.queries.append(ctx.scratch, decl.*);
         }
         var calls: std.ArrayList(ir.Program.Target) = .empty;

@@ -3178,7 +3178,9 @@ fn bindMethod(s: *Sema, file: *const Files.File, e: Files.Decl.Enclosing, index:
     const method = namespace.method(&p.zir, index) orelse {
         const decl = p.zir.getDeclaration(index);
         if (decl.linkage != .@"extern") return error.ExpectedFunction;
-        return bindExtern(file, decl);
+        var bound = try bindExtern(file, decl);
+        bound.enclosing = e;
+        return bound;
     };
     try p.checkDecl(method.decl);
     return .{
@@ -7523,7 +7525,10 @@ fn unprojectedScalar(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, depth
                 } else false,
                 else => error_flow.isCall(p.tag(root)) and !target_query,
             };
+            const call_query = p.tag(root) == .typeof_builtin and
+                if ((try p.result(p.blockBody(root))).toIndex()) |operand| error_flow.isCall(p.tag(operand)) else false;
             if ((local and p.lengthCall(init_value.operand, root, &bound.decl) != null) or
+                call_query or
                 (p.tag(root) == .reify_int and walk.factory(bound.file) != null) or
                 calls or
                 (p.tag(root) == .block and p.tree.blockStatements(&buf, p.data(root).pl_node.src_node.toAbsolute(bound.decl.src_node)) != null) or
@@ -11202,6 +11207,32 @@ const NamedParams = struct {
         if (p.data(child).extended.opcode != .struct_decl) return null;
         try s.checkLocal(child);
         return child;
+    }
+
+    // A field type can refer to runtime locals in its declaring frame. Bind
+    // their closure slots only for the duration of the discarded query IR.
+    pub fn queriedField(params: *NamedParams, owner: Inst.Index, field: aggregate.Field) !Program.Record.FieldType {
+        const s = params.sema;
+        const p = &s.file.program;
+        const query = field.ty.toIndex().?;
+        const captures = p.zir.getStructDecl(owner).captures;
+        const saved = s.locals.count();
+        defer s.locals.shrinkRetainingCapacity(saved);
+        for (p.blockBody(query)) |i| {
+            const slot = Program.generic.captureSlot(p.zir, i) orelse continue;
+            const capture = captures[slot].unwrap();
+            if (capture != .instruction) return error.UnsupportedCapture;
+            const value = s.locals.get(capture.instruction.toRef()) orelse return error.UnsupportedCapture;
+            try s.locals.putNoClobber(s.arena, i.toRef(), value);
+        }
+        const ty = try s.typeQuery(query, &.{}, &.{});
+        if (ty != .type_value) return error.UnsupportedSignature;
+        if (ty.type_value == .array) {
+            if (field.default_body) |body| if (body.len != 1 or try p.result(body) != .undef) return error.UnsupportedDeclaration;
+            const a = ty.type_value.array;
+            return .{ .array = .{ .elem = .{ .scalar = a.ty.elem }, .len = a.ty.len, .sentinel = a.sentinel } };
+        }
+        return .{ .scalar = try ty.type_value.scalar() };
     }
 
     pub fn capturedField(params: *NamedParams, owner: Inst.Index, ref: Inst.Ref) !Program.Record.FieldType {
@@ -22293,6 +22324,13 @@ fn localMethodScope(s: *Sema, owner: Inst.Index) !CallScope {
             }
         }
         const e = s.caller.enclosing orelse return error.UnknownNamespace;
+        if (s.query_depth != 0) for (namespace.captures(zir, e.owner), 0..) |capture, slot| {
+            const item = capture.unwrap();
+            if (item != .instruction or item.instruction != owner) continue;
+            const scope = try s.symbols.create(Program.Enclosing);
+            scope.* = try s.localContainerScope(owner, try s.symbols.print(":capture:{s}:{d}", .{ e.prefix, slot }), namespace.captures(zir, owner));
+            return .{ .factory = scope };
+        };
         break :blk .{ e, namespace.declaringName(zir, zir.typeDecls(e.owner), owner) orelse return error.UnknownNamespace };
     };
     const name = zir.nullTerminatedString(member);
@@ -25087,6 +25125,12 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
                 } else try s.storeField(ptr, offset + field.offset, record, field.ty, .null_value, depth);
                 initialized += 1;
             }
+            continue;
+        }
+        if (s.query_depth != 0 and !field.fixed and field.ty == .scalar and field.default_body.?.len == 1 and
+            try s.files.by_path.get(record.file).?.program.result(field.default_body.?) == .undef)
+        {
+            if (!overridden) initialized += 1;
             continue;
         }
         const default = try s.scalarDefault(.{ .layout = layout, .index = @intCast(index), .overridden = overridden });
@@ -34149,19 +34193,16 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         _ = try s.add(.{ .width = .byte, .kind = .{ .store = .{ .ptr = s.return_ptr.?, .offset = 0, .value = opt.status.? } } });
         return s.endReturn(opt.ref);
     }
-    if (result == .scalar) {
-        const ty = result.scalar;
-        if (ref == .undef and (ty == .integer or ty == .float)) {
-            if (s.evaluation.depth != 0 and !ty.zeroBit()) return error.Uninitialized;
-            return s.endReturn(try s.undefinedLane(ty));
-        }
-        return s.endReturn(try s.scalarValue(ty, ref, depth));
-    }
-    if (result.error_scalar.payload.wideOptional()) {
+    const ty = if (result == .scalar) result.scalar else result.error_scalar.payload;
+    if (result == .error_scalar and ty.wideOptional()) {
         try s.storeOptional(s.return_ptr.?, 0, try s.wideOptionalValue(result.error_scalar.payload.optional, ref, depth));
         return s.endReturn(try s.coerce(.{ .literal = 0 }, byte));
     }
-    const value = try s.scalarValue(result.error_scalar.payload, ref, depth);
+    const value = if (ref == .undef and (ty == .integer or ty == .float)) blk: {
+        if (s.evaluation.depth != 0 and !ty.zeroBit()) return error.Uninitialized;
+        break :blk try s.undefinedLane(ty);
+    } else try s.scalarValue(ty, ref, depth);
+    if (result == .scalar) return s.endReturn(value);
     try s.endReturn(try s.successWord(s.return_ptr, value, byte));
 }
 
@@ -36079,10 +36120,28 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
         try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
         return ty;
     };
-    for (formals, instance) |param, arg| if (arg == .string) {
-        const value = if (param.isStringArgument()) try s.comptimeBytes(arg.string.view()) else try s.inlineString(.{ .literal = arg.string.view() });
+    for (formals, instance) |param, arg| {
+        const value: Local = switch (arg) {
+            .string => |str| if (param.isStringArgument()) try s.comptimeBytes(str.view()) else try s.inlineString(.{ .literal = str.view() }),
+            .literal => |n| .{ .integer = .{ .literal = n } },
+            .value_arg => |v| try s.scalarBinding(v),
+            // Like captureWord, give runtime inputs an unknown value in the
+            // query's scratch IR. No caller address crosses the frame.
+            .inferred => |ty| .typed(ty, try s.add(.{ .width = ty.storage(), .kind = .{ .parameter = 0 } })),
+            .inferred_record => |r| .{ .record = .{
+                .ty = r.ty.record,
+                .ptr = try s.add(.{ .width = .qword, .kind = .{ .parameter = 0 } }),
+                .borrow = switch (r.passing) {
+                    .read_only => .read_only,
+                    .writable => .writable,
+                    .value => .none,
+                    else => return error.UnsupportedSignature,
+                },
+            } },
+            else => continue,
+        };
         try s.locals.put(s.arena, param.inst.toRef(), value);
-    };
+    }
     if (args.len > 1) if (try AddressJoin.resolve(s, args, &.{})) |j| return AddressJoin.shape(j.set, j.payload, s);
     var peers: Program.ScalarPeers = .empty;
     var extended: ?Inst.Ref = null;
@@ -36602,6 +36661,10 @@ fn recordTypeArgument(s: *Sema, record: *const Program.Record) !Program.Argument
         (try file.recordTypeArgument(record.name) orelse return error.UnsupportedSignature).symbol
     else identity: {
         if (file != s.file) return error.UnsupportedSignature;
+        if (s.query_depth != 0) {
+            const scope = try s.localMethodScope(record.inst);
+            if (scope == .factory) break :identity scope.factory.prefix;
+        }
         break :identity (try s.localScope(try s.localOrdinal(record.inst))).prefix;
     };
     return .{ .record = record, .symbol = symbol };
@@ -38025,6 +38088,7 @@ fn inferArgument(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, depth: u32) anyerro
     // AstGen gives a dot literal the call as its type, then an element
     // result location for each nested literal. Explicit arrays keep theirs.
     const p = &s.file.program;
+    if (s.query_depth != 0) if (literalAddressIndex(p, arg)) |initializer| return s.literalAddress(initializer, null, depth);
     if (arg.toIndex()) |i| literal: {
         const array: aggregate.ArrayInit = switch (p.tag(i)) {
             .decl_literal => if (call) |c| return s.enumArgument(c, arg, depth, null) else break :literal,
@@ -40054,7 +40118,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     }
     const skip: u8 = @intFromBool(receiver != null or namespace_receiver != null);
     if (sig.variadic) {
-        if (!ordinary or builtin_call or skip != 0) return error.UnsupportedSignature;
+        if ((!ordinary and s.query_depth == 0) or builtin_call or skip != 0) return error.UnsupportedSignature;
         if (args.refs.len < sig.count) return error.ArgumentCount;
     } else try args.prepare(s, i, sig.count, skip, depth);
     // Infer and emit each argument once. Nested calls precede the outer
@@ -40153,13 +40217,14 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             const ns = s.incomplete_types.get(first.elem.incomplete orelse return error.TypeMismatch) orelse return error.TypeMismatch;
             if (!ns.identifies(s.files, obj.ty)) return error.TypeMismatch;
         } else if (first.elem != .record or first.elem.record != obj.ty or first.passing == .slice) return error.TypeMismatch;
-        if (first.passing == .writable and !receiver_writable) return error.TypeMismatch;
+        const writable = first.passing == .writable or first.passing == .mutable_c;
+        if (writable and !receiver_writable) return error.TypeMismatch;
         const span = try sig.place(&frame.layout, 0);
         if (span.len != 0) {
             try frame.rememberRecord(s.arena, if (first.passing == .value) .snapshot(obj) else .{
                 .base = obj.writer,
                 .ty = obj.ty,
-                .writable = first.passing == .writable,
+                .writable = writable,
                 .local = obj.borrows_local,
                 .local_address = obj.borrow == .none or obj.local_projection,
             });
@@ -40909,8 +40974,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         }
     }
     if (sig.variadic) for (args.refs[sig.count..]) |ref| {
-        const slot = (try frame.layout.place(.{ .passing = .value })).start;
         const value = try s.inferArgument(i, ref, depth + 1);
+        // Zig checks the expression, but only an emitted call needs a C ABI slot.
+        if (s.query_depth != 0) continue;
+        const slot = (try frame.layout.place(.{ .passing = .value })).start;
         frame.inputs[slot] = switch (value) {
             .integer => |operand| blk: {
                 if (operand != .value) return error.TypeMismatch;
