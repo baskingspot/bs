@@ -18308,7 +18308,26 @@ fn wideVectorCast(s: *Sema, dest: Program.Vector, value: Local, checked: bool) !
     return .lanes(.{ .integer = to }, refs);
 }
 
+fn floatVectorInput(s: *Sema, input: Local, len: u32) !Local {
+    const value = if (input == .vector_arg and !input.vector_arg.ty.indirect()) try s.argumentLanes(input.vector_arg) else input;
+    const count = if (value.extendedVector()) |v| v.len else if (value == .float_vector) value.float_vector.len else return error.TypeMismatch;
+    if (count != len) return error.TypeMismatch;
+    return value;
+}
+
+fn floatLane(s: *Sema, value: Local, j: usize) !Local {
+    if (value == .float_vector) return .{ .float = value.float_vector[j] };
+    return s.extendedLane(value, value.extendedVector().?, j);
+}
+
 fn vectorCast(s: *Sema, tag: Inst.Tag, dest: Program.Vector, value: Local) !Local {
+    if (tag == .float_cast and dest.lane.child().extendedFloat()) {
+        const src = try s.floatVectorInput(value, dest.len);
+        const out = try IndirectVector.init(s, dest);
+        for (0..dest.len) |j| try out.write(s, j, try s.castToExtended(dest.lane.ref, try s.floatLane(src, j)));
+        return .{ .indirect_vector = out };
+    }
+    if (tag == .float_from_int) return s.floatFromIntVector(dest, value);
     if (tag == .truncate or tag == .int_cast) {
         if (value == .vector_arg and !value.vector_arg.ty.indirect())
             return s.vectorCast(tag, dest, try s.argumentLanes(value.vector_arg));
@@ -18323,18 +18342,6 @@ fn vectorCast(s: *Sema, tag: Inst.Tag, dest: Program.Vector, value: Local) !Loca
             const unsigned = try vectorTypeValue(dest.len, .{ .integer = from.magnitude() });
             return s.coerceVector(try s.vectorCast(tag, unsigned.vector, value), dest);
         }
-    }
-    if (tag == .float_from_int) return s.floatFromIntVector(dest, value);
-    if (tag == .float_cast and dest.lane.child().extendedFloat()) {
-        const src = value.extendedVector();
-        const len = if (src) |v| v.len else if (value == .float_vector) value.float_vector.len else return error.TypeMismatch;
-        if (len != dest.len) return error.TypeMismatch;
-        const out = try IndirectVector.init(s, dest);
-        for (0..len) |j| {
-            const lane: Local = if (src) |v| try s.extendedLane(value, v, j) else .{ .float = value.float_vector[j] };
-            try out.write(s, j, try s.castToExtended(dest.lane.ref, lane));
-        }
-        return .{ .indirect_vector = out };
     }
     const elem = try vectorScalar(dest);
     if (tag == .float_cast) if (value.extendedVector()) |src| {
@@ -50985,12 +50992,17 @@ fn wideFromFloat(s: *Sema, to: Int, value: Local) !Local {
 fn intFromFloat(s: *Sema, target: Program.TypeValue, expected: ?Int, value: Local, round: ?ir.FloatUnary) !Local {
     if (target == .vector) {
         const v = target.vector;
-        if (value != .float_vector or value.float_vector.len != v.len) return error.TypeMismatch;
+        const src = try s.floatVectorInput(value, v.len);
+        if (v.lane == .layout_int) {
+            const out = try IndirectVector.init(s, v);
+            for (0..v.len) |j| try out.write(s, j, try s.intFromFloat(v.lane.child(), null, try s.floatLane(src, j), round));
+            return .{ .indirect_vector = out };
+        }
         const ty = try vectorInteger(v);
         const refs = try s.arena.alloc(ir.Ref, v.len);
-        if (round == null) if (try s.packedCast(value, .{ .integer = ty }, refs)) |result| return result;
-        for (refs, value.float_vector) |*r, lane| {
-            const result = try s.intFromFloat(v.lane.child(), null, .{ .float = lane }, round);
+        if (round == null) if (try s.packedCast(src, .{ .integer = ty }, refs)) |result| return result;
+        for (refs, 0..) |*r, j| {
+            const result = try s.intFromFloat(v.lane.child(), null, try s.floatLane(src, j), round);
             r.* = result.integer.value.ref;
         }
         return .{ .int_vector = .{ .lane = ty, .refs = refs } };

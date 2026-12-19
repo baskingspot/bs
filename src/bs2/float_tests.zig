@@ -643,6 +643,26 @@ test "intFromFloat takes pair and multiword widths from the return type" {
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
 }
 
+test "intFromFloat truncates extended lanes before checking each destination width" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\inline fn cast(comptime R: type, comptime T: type, x: T) R { return @intFromFloat(x); }
+        \\fn check(comptime T: type, x: T) u8 {
+        \\    const a = cast(@Vector(2, i8), T, x);
+        \\    const b = cast(@Vector(2, i128), T, x);
+        \\    const c = cast(@Vector(2, i256), T, x);
+        \\    if (a[0] != -128 or a[1] != 127) return 1;
+        \\    if (b[0] != -128 or b[1] != 127) return 2;
+        \\    if (c[0] != -128 or c[1] != 127) return 3;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 { return check(@Vector(2, f128), @Vector(2, f128){ -128.75, 127.75 }); }
+    , "start");
+    defer testing.allocator.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
 test "comptime float predicates discard untaken branches before lowering" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
