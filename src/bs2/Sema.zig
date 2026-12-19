@@ -20795,6 +20795,10 @@ const OptionalSingle = struct {
     present: ?ir.Ref = null,
     local_storage: bool = false,
 
+    fn integerPeer(v: OptionalSingle) bool {
+        return v.ty.passing.isSingle() and !v.ty.nested and v.ty.child == .scalar and v.ty.child.scalar == .integer;
+    }
+
     fn payload(v: OptionalSingle) Local {
         if (v.ty.child == .const_indirect) return indirectRecord(v.ty.child.const_indirect, v.ptr);
         const passing = v.ty.passing;
@@ -39547,6 +39551,17 @@ const PointerPeers = struct {
     empty_tuple: bool = false,
     comptime_tuple: bool = false,
 
+    fn addQuery(peers: *PointerPeers, s: *Sema, value: Local) !void {
+        if (value == .undefined_value) return;
+        if (value != .optional_single) return peers.add(s, value);
+        const v = value.optional_single;
+        if (!v.integerPeer()) return error.UnsupportedSignature;
+        // Resolve access and alignment on the payload, without unwrapping
+        // the value. A null peer must still produce an optional type.
+        try peers.add(s, v.payload());
+        peers.resolved.?.optional = true;
+    }
+
     fn add(peers: *PointerPeers, s: *Sema, value: Local) !void {
         if (value == .null_value) {
             peers.has_null = true;
@@ -39568,7 +39583,7 @@ const PointerPeers = struct {
         var peer = peers.resolved orelse return error.TypeMismatch;
         if (peer.needs_c and !peer.sizes.contains(.c)) return error.TypeMismatch;
         if (peers.has_null and pointer_type.nullPeer(peer.size()) != .zero_address) {
-            if (peer.allow_zero) return error.TypeMismatch;
+            if (peer.allow_zero and !peer.optional) return error.TypeMismatch;
             peer.optional = true;
         }
         if (peer.optional and (peer.size() == .many or peer.size() == .c)) return error.TypeMismatch;
@@ -39685,7 +39700,9 @@ const PointerPeer = struct {
         if (a.single != null and b.single != null) {
             var single = a.single.?;
             try single.combine(b.single.?);
-            return fromSingle(single);
+            var peer = fromSingle(single);
+            peer.optional = a.optional or b.optional;
+            return peer;
         }
         if (a.single orelse b.single) |single| {
             if (sizes.contains(.one) or sizes.contains(.slice)) return error.TypeMismatch;
@@ -40138,16 +40155,20 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             return .{ .record_pointer_type = .{ .ty = ty, .passing = .forSingle(peer.writable, false) } };
         }
         const array_pointer = local == .undef and local.undef == .array_pointer;
-        if (((local == .pointer or local == .tuple_pointer or local == .empty_tuple_ptr) and args.len > 1) or array_pointer or local == .optional_slice or local.sequencePeer()) {
+        if (((local == .pointer or local == .optional_single or local == .tuple_pointer or local == .empty_tuple_ptr) and args.len > 1) or array_pointer or local == .optional_slice or local.sequencePeer()) {
             if (index != nulls) return error.TypeMismatch;
             var pointers: PointerPeers = .{ .has_null = nulls != 0 };
-            try pointers.add(s, local);
+            try pointers.addQuery(s, local);
             for (args[index + 1 ..]) |other| {
-                try pointers.add(s, try s.addressOperand(try s.queryOperand(other)));
+                try pointers.addQuery(s, try s.addressOperand(try s.queryOperand(other)));
             }
             const peer = try pointers.result();
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
-            if (peer.single) |single| return (try s.localShape(.{ .pointer = single })).?;
+            if (peer.single) |single| {
+                var ptr_type = (try s.localShape(.{ .pointer = single })).?;
+                ptr_type.type_value.single_pointer.optional = peer.optional;
+                return ptr_type;
+            }
             if (peer.elem == .row and peer.elem.row.rows == null and peer.len == null and !peer.optional) {
                 return pointerTypeValue(try .init(.{ .array = .{ .ty = peer.elem.row.leaf, .sentinel = null } }, peer.size(), .{
                     .is_const = !peer.writable,

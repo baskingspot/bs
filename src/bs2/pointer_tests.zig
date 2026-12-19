@@ -2229,6 +2229,26 @@ test "fallible optional single pointers retain alignment and the caller's borrow
     , "start"));
 }
 
+test "optional pointer peers retain null and const through type parameters" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\fn check(comptime T: type, a: T, b: T) u8 {
+        \\    if (a != null) return 1;
+        \\    if (b) |p| return p.*;
+        \\    return 3;
+        \\}
+        \\export fn start() u8 {
+        \\    const a = @as(?*u8, @ptrFromInt(0));
+        \\    const x: u8 = 45;
+        \\    const b: ?*const u8 = &x;
+    ;
+    inline for (.{ "a, b", "b, a" }) |args| {
+        try tests.checkSource(&s, head ++ "const T = @TypeOf(" ++ args ++ "); return check(T, a, b); }", "start", 45);
+    }
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "return check(?*u8, a, b); }", "start"));
+}
+
 test "integer address result locations use the qualified pointer type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

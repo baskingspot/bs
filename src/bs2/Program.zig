@@ -6306,7 +6306,10 @@ pub const Signature = struct {
                 }
                 if (ty == .type_arg and ty.type_arg == .single_pointer and !param.optional) {
                     const ptr = ty.type_arg.single_pointer;
-                    if (!ptr.optional and ptr.child == .scalar) return sig.singleParameter(index, ptr);
+                    if (ptr.child == .scalar) {
+                        if (ptr.optional) sig.optional_pointers.set(index);
+                        return sig.singleParameter(index, ptr);
+                    }
                 }
                 if (ty == .type_arg and ty.type_arg == .pointer) {
                     sig.pointerParameter(index, ty.type_arg.pointer);
