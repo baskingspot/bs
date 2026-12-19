@@ -634,6 +634,51 @@ test "tuple reference supplies each result type" {
     , "main", 0);
 }
 
+test "references pass result types to fields and optional slice elements" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(n: u32) u8 {
+        \\    const S = struct { a: u8, b: u16 };
+        \\    const p: *const *const *const S = &&&.{ .b = @intCast(n), .a = @truncate(n) };
+        \\    const x: ?*const u16 = &@intCast(n);
+        \\    const y: ?[]const u8 = &.{ @intCast(123), @truncate(n) };
+        \\    if (p.*.*.b != x.?.* or p.*.*.a != y.?[1] or y.?.len != 2) return 1;
+        \\    return y.?[0] ^ p.*.*.a;
+        \\}
+        \\export fn main() u8 { return check(0xabcd); }
+    , "main", 0xb6);
+}
+
+test "field casts through opaque pointers preserve the referenced bytes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn main() u8 {
+        \\    const S = struct { a: u8, ptr: *const anyopaque };
+        \\    const s: *const S = &.{ .ptr = @ptrCast("abc"), .a = @truncate(0x1234) };
+        \\    const bytes: *const [3]u8 = @ptrCast(s.ptr);
+        \\    return bytes[2] ^ s.a;
+        \\}
+    , "main", 0x57);
+}
+
+test "references forward optional and error union result types into initializers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(n: u32) u16 {
+        \\    const E = error{Bad};
+        \\    const T = *const ?E!struct { a: ?*const E!?u16 };
+        \\    var p: T = &.{ .a = &@truncate(n) };
+        \\    _ = &p;
+        \\    const v = p.*.? catch unreachable;
+        \\    return (v.a.?.* catch unreachable).?;
+        \\}
+        \\export fn main() u16 { return check(0x12345); }
+    , "main", 0x2345);
+}
+
 test "null sentinel follows present zero in optional slice" {
     var s = Session.init(gpa);
     defer s.deinit();

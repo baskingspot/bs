@@ -124,7 +124,9 @@ pub fn decodeFunction(zir: Zir, block: Inst.Index, buf: []Parameter, outer: []co
             out.* = .{ .callback = ty };
         } else if (try factoryPointer(&zir, body, ref)) {
             out.* = .{ .ref = ref };
-        } else if (body.len == 1 and body[0].toRef() == ref and generic.captureSlot(zir, body[0]) != null) {
+        } else if (body.len == 0 and ref.toIndex() != null and tags[@backingInt(ref.toIndex().?)] == .extended and data[@backingInt(ref.toIndex().?)].extended.opcode == .struct_decl) {
+            out.* = .{ .ref = ref };
+        } else if (body.len == 1 and body[0].toRef() == ref and (generic.captureSlot(zir, body[0]) != null or names.isThis(&zir, ref))) {
             // Only the enclosing record can identify this parameter.
             out.* = .{ .ref = ref };
         } else {

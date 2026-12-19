@@ -878,6 +878,29 @@ const Reader = struct {
             return error.UnsupportedBody;
         } else try reader.result(body, .@"break");
         if (value == .void_value) return error.UnsupportedExpression;
+        // An array reference can supply the result through a slice and a
+        // destination coercion. Neither may hide an unrelated initializer.
+        var source = value;
+        if (source.toIndex()) |i| {
+            const inst = r.zir.instructions.get(@backingInt(i));
+            if (inst.tag == .as_node) source = r.zir.extraData(Inst.As, inst.data.pl_node.payload_index).data.operand;
+        }
+        var array = source;
+        var coercion: Inst.Ref = .none;
+        var destination: Inst.Ref = .none;
+        if (source.toIndex()) |i| {
+            const inst = r.zir.instructions.get(@backingInt(i));
+            if (inst.tag == .slice_start) array = r.zir.extraData(Inst.SliceStart, inst.data.pl_node.payload_index).data.lhs;
+            if (inst.tag == .ref) if (inst.data.un_tok.operand.toIndex()) |cast| {
+                const op = r.zir.instructions.get(@backingInt(cast));
+                if (op.tag == .coerce_ptr_elem_ty) {
+                    const bin = r.zir.extraData(Inst.Bin, op.data.pl_node.payload_index).data;
+                    coercion = cast.toRef();
+                    destination = bin.lhs;
+                    array = bin.rhs;
+                }
+            };
+        }
         // Sema follows the result ref. Never let it skip an independent
         // statement, a nested block or a store through a result pointer.
         for (body[0 .. body.len - 1], 1..) |i, next| switch (r.zir.instructions.items(.tag)[@backingInt(i)]) {
@@ -940,11 +963,16 @@ const Reader = struct {
                     r.zir.getSwitchBlock(user).main_operand != i.toRef()) return error.UnsupportedExpression;
             },
             .array_type, .array_type_sentinel, .validate_array_init_ty, .array_init_elem_type => {
-                const result_inst = value.toIndex() orelse return error.UnsupportedExpression;
-                if (r.zir.instructions.items(.tag)[@backingInt(result_inst)] != .array_init) return error.UnsupportedExpression;
+                const result_inst = array.toIndex() orelse return error.UnsupportedExpression;
+                const tag = r.zir.instructions.items(.tag)[@backingInt(result_inst)];
+                if (tag != .array_init and tag != .array_init_ref) return error.UnsupportedExpression;
             },
+            .validate_ref_ty => if (r.zir.instructions.items(.data)[@backingInt(i)].un_tok.operand != destination) return error.UnsupportedExpression,
+            .coerce_ptr_elem_ty => if (coercion != i.toRef()) return error.UnsupportedExpression,
+            .array_init, .array_init_ref => if (array != i.toRef()) return error.UnsupportedExpression,
+            .slice_start => if (source != i.toRef()) return error.UnsupportedExpression,
             .splat_op_result_ty => {},
-            .switch_block, .array_init => if (value != i.toRef()) return error.UnsupportedExpression,
+            .switch_block => if (value != i.toRef()) return error.UnsupportedExpression,
             .extended => {
                 const ext = r.zir.instructions.items(.data)[@backingInt(i)].extended;
                 switch (ext.opcode) {

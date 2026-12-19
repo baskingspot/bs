@@ -575,6 +575,8 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
             const target: ?names.Path = if (p.tag(elem) == .extended and p.data(elem).extended.opcode == .this) null else blk: {
                 if (@TypeOf(resolver) != @TypeOf(null)) if (generic.captureSlot(p.zir, elem)) |slot| {
                     if (resolver.sema.capturedSelf(container, slot)) break :blk null;
+                    if (try resolver.siblingStructAt(container, slot)) |child|
+                        return .{ .record_pointer = .{ .target = null, .writable = ptr.passing == .writable, .local_child = child } };
                     const capture = namespace.captures(&p.zir, container)[slot].unwrap();
                     if (capture == .nested) if (parent) |e| if (e.parent) |outer| {
                         if (namespace.capturedSelf(&p.zir, p.zir.typeDecls(outer), e.owner, capture.nested))
@@ -675,7 +677,7 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
             }
             if (@TypeOf(resolver) != @TypeOf(null)) {
                 const ty = try resolver.capturedField(container, f.ty);
-                if (f.default_body != null and ty != .record) return error.UnsupportedSignature;
+                if (f.default_body != null and ty != .record and !(ty == .tagged and ty.tagged.tag_offset == null)) return error.UnsupportedSignature;
                 return ty;
             }
             return error.UnsupportedSignature;
@@ -689,6 +691,7 @@ fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container:
     const name = try p.declName(f.ty);
     if (container != .main_struct_inst and f.default_body == null) if (try names.findMember(&p.zir, .local, p.zir.typeDecls(container), name)) |member| {
         if (try p.alignedSelfDecl(member)) |ty| return ty;
+        if (try p.optionalCallbackDecl(p.zir.getDeclaration(member))) |ptr| return .{ .callback = .{ .optional = ptr } };
     };
     if (prefix.len != 0) {
         if (try p.nestedField(p.zir.getStructDecl(container).decls, prefix, name)) |nested| {
@@ -792,6 +795,10 @@ pub fn unionVariants(p: *const Program, arena: Allocator, name: []const u8, inst
     for (variants) |*variant| {
         if (variant.ty == .void_type or variant.ty == .noreturn_type) continue;
         const layout: Layout = variant.layout_only orelse if (try pointer.decode(&p.zir, variant.ty)) |ptr| blk: {
+            if (ptr.passing == .read_only and ptr.elem.toIndex() != null and p.tag(ptr.elem.toIndex().?) == .block_inline) {
+                variant.layout_only = .{ .size = 8, .alignment = 8 };
+                break :blk variant.layout_only.?;
+            }
             if (ptr.elem != .u8_type or ptr.passing != .slice) return error.UnsupportedSignature;
             variant.ty = .slice_const_u8_type;
             has_slice = true;
@@ -807,6 +814,7 @@ pub fn unionVariants(p: *const Program, arena: Allocator, name: []const u8, inst
                 break :blk t.layout;
             },
             .error_union => |eu| eu.layout,
+            .record_pointer => .{ .size = 8, .alignment = 8 },
             else => unreachable,
         } else (try Scalar.fromElementRef(variant.ty)).layout();
         payload.size = @max(payload.size, layout.size);
@@ -1012,6 +1020,17 @@ pub fn fieldAlignment(p: *const Program, owner: Inst.Index, body: []const Inst.I
     return pointer.byteAlignment(try p.fieldDimension(owner, ref, resolver) orelse return error.UnsupportedExpression);
 }
 
+pub fn optionalCallbackDecl(p: *const Program, decl: Decl) !?Inst.Index {
+    if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return null;
+    const body = decl.value_body orelse return null;
+    if (body.len != 4 or p.tag(body[0]) != .block_inline or p.tag(body[1]) != .ptr_type or p.tag(body[2]) != .optional_type) return null;
+    if (try p.result(body) != body[2].toRef() or p.data(body[2]).un_node.operand != body[1].toRef()) return null;
+    const ptr = try pointer.decode(&p.zir, body[1].toRef()) orelse return null;
+    if (ptr.passing != .read_only or ptr.elem != body[0].toRef()) return null;
+    try p.checkDecl(decl);
+    return body[1];
+}
+
 pub fn alignedSelfDecl(p: *const Program, member: Inst.Index) !?Record.FieldType {
     const decl = p.zir.getDeclaration(member);
     if (decl.kind != .@"const" or decl.type_body != null) return null;
@@ -1021,7 +1040,7 @@ pub fn alignedSelfDecl(p: *const Program, member: Inst.Index) !?Record.FieldType
     return ty;
 }
 
-fn alignedSelf(p: *const Program, ref: Inst.Ref) ?Record.FieldType {
+pub fn alignedSelf(p: *const Program, ref: Inst.Ref) ?Record.FieldType {
     const i = ref.toIndex() orelse return null;
     if (p.tag(i) != .ptr_type) return null;
     const ptr = pointer.aligned(&p.zir, p.data(i).ptr_type) catch return null;
@@ -1556,6 +1575,7 @@ pub const Record = struct {
     pub const CallbackField = union(enum) {
         known: struct { signature: *const Signature, default_name: []const u8 },
         deferred: []const Inst.Index,
+        optional: Inst.Index,
     };
 
     pub const FieldType = union(enum) {
@@ -1675,6 +1695,7 @@ pub const Record = struct {
                 return switch (a.callback) {
                     .known => |x| b.callback == .known and x.signature.eql(b.callback.known.signature) and std.mem.eql(u8, x.default_name, b.callback.known.default_name),
                     .deferred => |body| b.callback == .deferred and body.ptr == b.callback.deferred.ptr,
+                    .optional => |ptr| b.callback == .optional and ptr == b.callback.optional,
                 };
             }
             if (a == .optional_tag) return b == .optional_tag and a.optional_tag.eql(b.optional_tag);
@@ -2532,7 +2553,7 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
     else if (names.isThis(&p.zir, ty))
         try p.recordType(owner orelse .main_struct_inst)
     else
-        try p.argumentRecord(try p.declName(ty))) orelse blk: {
+        try p.recordType(ty.toIndex() orelse return error.UnsupportedSignature)) orelse blk: {
         if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
         if (owner) |container| {
             if (decl.kind != .@"var" or decl.type_body == null or body.len != 2 or operand != body[0].toRef() or p.tag(body[0]) != .decl_literal) return error.UnsupportedSignature;
@@ -5221,6 +5242,7 @@ pub const Signature = struct {
     const Named = struct {
         file: []const u8,
         ref: Inst.Ref,
+        identity: ?*const Inst.Data = null,
         error_set: ?Inst.Ref = null,
 
         fn create(arena: Allocator, value: Named) !*const Named {
@@ -6524,7 +6546,8 @@ pub const Signature = struct {
     }
 
     fn sameParameters(a: *const Signature, b: *const Signature, comptime mode: enum { replay, callback }) bool {
-        if (a.named_result != null or b.named_result != null or a.named_params.count() != 0 or b.named_params.count() != 0) return a == b;
+        if (a == b) return true;
+        if (a.named_result != null or b.named_result != null or !a.named_params.eql(b.named_params)) return false;
         // Even a direct call observes whether it must supply a trace.
         if (a.c_abi != b.c_abi) return false;
         if (a.record_result != b.record_result or !a.record_slots.eql(b.record_slots)) return false;
@@ -6544,6 +6567,11 @@ pub const Signature = struct {
         if (a.floats.result != b.floats.result or !a.floats.args.eql(b.floats.args)) return false;
         for (0..a.count) |index| {
             if (a.void_params.isSet(index)) continue;
+            if (a.named_params.isSet(index)) {
+                const identity = a.aggregate_info[index].named.identity orelse return false;
+                if (identity != b.aggregate_info[index].named.identity) return false;
+                continue;
+            }
             if (a.error_params.isSet(index)) {
                 const x = a.aggregate_info[index].error_type;
                 const y = b.aggregate_info[index].error_type;
@@ -7170,6 +7198,9 @@ fn functionResult(p: *const Program, decl: Decl, original: Zir.FnInfo, resolver:
             if (@TypeOf(resolver) != @TypeOf(null) and body.len == 2 and
                 (p.tag(last) == .typeof_builtin or (p.tag(last) == .extended and p.data(last).extended.opcode == .typeof_peer)))
                 return resolver.queryResult(decl, last, &.{}, &.{});
+            if (@TypeOf(resolver) != @TypeOf(null) and !c_abi and body.len == 2) if (resolver.enclosing) |scope| {
+                if (try p.selfUnionResult(scope.owner, last.toRef())) |ty| return ty;
+            };
             // Direct union results stay in the expansion, never in an external signature.
             if (@TypeOf(resolver) != @TypeOf(null) and decl.linkage == .normal and body.len == 2 and p.tag(last) == .decl_val and try resolver.unionResult(last.toRef(), c_abi)) return .plain_void;
             if (try p.namedResult(last.toRef(), .plain, resolver, context)) |ty| return ty;
@@ -7340,12 +7371,21 @@ fn errorArray(p: *const Program, array: generic.Array, record: ?*const Record, s
     return .{ .error_array = .{ .payload = try p.arrayPayload(array, record), .errors = set, .optional = optional } };
 }
 
+fn selfUnionResult(p: *const Program, owner: Inst.Index, ref: Inst.Ref) !?Result {
+    if (p.data(owner).extended.opcode != .union_decl or p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
+    const name = try p.declName(ref);
+    const member = try names.findMember(&p.zir, .local, p.zir.typeDecls(owner), name) orelse return null;
+    if (!try p.isThisAlias(member)) return null;
+    return .{ .tagged = try p.taggedField(name, owner) };
+}
+
 fn callbackResult(p: *const Program, ref: Inst.Ref, resolver: anytype, owner: ?Inst.Index, outer: []const generic.Callback.Binding, named: ?*?Signature.Named) !Result {
     if (named) |deferred| {
         if (ref == .anyerror_type) return .{ .bare_error = null };
         if (ref.toIndex()) |i| {
             if (p.tag(i) == .error_set_decl) return .{ .bare_error = try ErrorSet.literal(p, i) };
             if (p.namedSignatureType(i) or p.tag(i) == .merge_error_sets) {
+                if (owner) |container| if (try p.selfUnionResult(container, ref)) |ty| return ty;
                 if (try p.callbackRecord(ref, resolver, owner)) |r| return .{ .record = r };
                 deferred.* = .{ .file = p.file_path, .ref = ref };
                 return .plain_void;
@@ -7450,6 +7490,20 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
             continue;
         }
         const ref = param.ref;
+        if (names.isThis(&p.zir, ref) or namespace.structIndex(&p.zir, ref) != null) {
+            const child = namespace.structIndex(&p.zir, ref) orelse owner orelse return error.UnsupportedSignature;
+            if (namespace.structIndex(&p.zir, child.toRef()) == null) return error.UnsupportedSignature;
+            // Comparing a prototype needs its nominal parameter, not the
+            // record's layout. Only callbackParams places it for a call.
+            sig.passing[i] = .value;
+            sig.named_params.set(i);
+            sig.aggregate_info[i] = .{ .named = try Signature.Named.create(arena, .{
+                .file = p.file_path,
+                .ref = child.toRef(),
+                .identity = &p.zir.instructions.items(.data)[@backingInt(child)],
+            }) };
+            continue;
+        }
         if (ref == .void_type) {
             sig.void_params.set(i);
             continue;

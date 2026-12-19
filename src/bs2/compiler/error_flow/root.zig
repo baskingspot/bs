@@ -505,7 +505,7 @@ fn unionOperand(zir: Zir, ref: Inst.Ref, by_ref: bool) ?Inst.Index {
     const i = ref.toIndex() orelse return null;
     if (!by_ref) return i;
     const inst = zir.instructions.get(@backingInt(i));
-    if (mutableStorage(inst.tag) or inst.tag == .field_ptr or inst.tag == .make_ptr_const or inst.tag == .alloc_comptime_mut) return i;
+    if (mutableStorage(inst.tag) or inst.tag == .field_ptr or inst.tag == .decl_ref or inst.tag == .make_ptr_const or inst.tag == .alloc_comptime_mut) return i;
     if (inst.tag != .ref) return null;
     return inst.data.un_tok.operand.toIndex();
 }
@@ -565,7 +565,13 @@ pub fn catchOperand(tree: Ast, zir: Zir, baseline: Ast.Node.Index, condition: In
     const tag = zir.instructions.items(.tag)[@backingInt(operand)];
     var lhs = tree.nodeData(node).node_and_node[0];
     while (tree.nodeTag(lhs) == .grouped_expression) lhs = tree.nodeData(lhs).node_and_token[0];
-    const stored = tree.nodeTag(lhs) == .identifier or (tree.nodeTag(lhs) == .field_access and tag == .field_ptr);
+    const stored = switch (tree.nodeTag(lhs)) {
+        .identifier => true,
+        .field_access => tag == .field_ptr,
+        .unwrap_optional => tag == .optional_payload_safe,
+        .deref => tag == .deref,
+        else => false,
+    };
     const chain = tree.nodeTag(lhs) == .@"catch" and tag == .block;
     if (!stored and !chain and (!isCall(tag) or !callSyntax(tree, lhs))) return error.UnsupportedExpression;
     const payload = zir.instructions.get(@backingInt(yes[0]));

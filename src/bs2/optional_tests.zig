@@ -9,6 +9,20 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "switch null peers distinguish present false in either order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn score(c: u8) u8 {
+        \\    const a = switch (c) { 0 => false, 1 => true, else => null };
+        \\    const b = switch (c) { 0 => null, else => false };
+        \\    if (a) |v| return if (v) 10 else if (b == null) 2 else 0;
+        \\    return if (b orelse true) 0 else 30;
+        \\}
+        \\export fn start() u8 { return score(0) + score(1) + score(2); }
+    , "start", 42);
+}
+
 test "comptime optional payload addresses alias the pointer slot, not its pointee" {
     var s = Session.init(gpa);
     defer s.deinit();

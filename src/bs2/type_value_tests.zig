@@ -3371,6 +3371,112 @@ test "tagged union constructs and projects only the active payload" {
     try testing.expectError(error.MissingMember, session.compile(prefix ++ "return v.other; }", "start"));
 }
 
+test "constant union projections check every initializer and keep the selected variant" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const types =
+        \\const U = union(enum) { n: u64, bytes: [9]u8 };
+        \\const V = union(enum) { n: u64, bytes: [9]u8 };
+        \\const Pair = struct { first: U, second: U };
+        \\const x = U{ .n = 73 };
+        \\const y = U{ .bytes = @splat(5) };
+        \\const z = V{ .n = 44 };
+    ;
+    const array = "const data = [_]U{ x, y };";
+    const result = "const result = @as(anyerror!Pair, Pair{ .second = x, .first = y });";
+    const body =
+        \\noinline fn read(i: usize) u64 {
+        \\    switch (data[i]) {
+        \\        U.n => |n| return n,
+        \\        U.bytes => |a| return a[8],
+        \\    }
+        \\}
+        \\export fn start() u64 {
+        \\    var amount: u64 = 0;
+        \\    switch (data[1]) {
+        \\        U.bytes => |bytes| amount += bytes[8],
+        \\        else => unreachable,
+        \\    }
+        \\    switch ((result catch unreachable).second) {
+        \\        U.n => |n| amount += n,
+        \\        else => unreachable,
+        \\    }
+        \\    return amount + read(0) + read(1);
+        \\}
+    ;
+    try tests.checkSource(&session, types ++ array ++ result ++ body, "start", 156);
+    try testing.expectError(error.TypeMismatch, session.compile(types ++ "const data = [_]U{ z, y };" ++ result ++ body, "start"));
+    try testing.expectError(error.TypeMismatch, session.compile(types ++ array ++ "const result = @as(anyerror!Pair, Pair{ .second = x, .first = z });" ++ body, "start"));
+    const prefix = types ++ array ++ result ++ "export fn start() u64 { return ";
+    try testing.expectError(error.InactiveUnionField, session.compile(prefix ++ "data[1].n; }", "start"));
+    try testing.expectError(error.InactiveUnionField, session.compile(prefix ++ "(result catch unreachable).first.n; }", "start"));
+}
+
+test "union element pointer captures respect constness and local lifetimes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const U = union(enum) { n: u32, other: u64 };
+        \\const x = U{ .n = 13 };
+        \\const y = U{ .n = 29 };
+        \\const data = [_]U{ x, y };
+    ;
+    try tests.checkSource(&s, head ++
+        \\noinline fn read(i: usize) u32 {
+        \\    switch (data[i]) { .n => |*p| return p.*, else => unreachable }
+        \\}
+        \\export fn start() u32 {
+        \\    switch (data[0]) { .n => |*p| return p.* + read(1), else => unreachable }
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++
+        \\export fn start() u32 {
+        \\    switch (data[0]) { .n => |*p| p.* += 1, else => unreachable }
+        \\    return data[0].n;
+        \\}
+    , "start"));
+    const body =
+        \\    var items: [2]U = undefined;
+        \\    items[i] = U{ .n = 39 };
+        \\    switch (items[i]) { .n => |*p| { p.* += 3;
+    ;
+    try tests.checkSource(&s, head ++ "fn pick(i: usize) u32 {" ++ body ++ "}, else => unreachable } return items[i].n; } export fn start() u32 { return pick(1); }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "fn pick(i: usize) *u32 {" ++ body ++ "return p; }, else => unreachable } } export fn start() u32 { return pick(1).*; }", "start"));
+}
+
+test "union element captures snapshot nested payloads before replacement" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const types =
+        \\const B = union(enum) { big: u16, small: u8 };
+        \\const A = union(enum) { other: u8, inner: B };
+    ;
+    try tests.checkSource(&s, types ++
+        \\const x = A{ .inner = B{ .small = 17 } };
+        \\const y = A{ .inner = B{ .big = 300 } };
+        \\const data = [_]A{ x, y };
+        \\noinline fn read(i: usize) u16 {
+        \\    switch (data[i]) { .inner => |b| return b.big, else => unreachable }
+        \\}
+        \\export fn start() u16 {
+        \\    switch (data[0]) { .inner => |b| return read(1) - b.small, else => unreachable }
+        \\}
+    , "start", 283);
+    try tests.checkSource(&s, types ++
+        \\noinline fn pick(i: usize) u8 {
+        \\    var items = [_]A{ .{ .other = 11 }, A{ .inner = B{ .small = 29 } } };
+        \\    switch (items[i]) {
+        \\        .inner => |b| {
+        \\            items[i] = A{ .other = 2 };
+        \\            return b.small + items[i].other;
+        \\        },
+        \\        .other => |n| return n,
+        \\    }
+        \\}
+        \\export fn start() u8 { return pick(0) + pick(1); }
+    , "start", 42);
+}
+
 test "whole tagged union assignment replaces both tag and payload" {
     var session = Session.init(gpa);
     defer session.deinit();

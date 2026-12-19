@@ -101,6 +101,11 @@ fn result(zir: *const Zir, owner: Inst.Index, body: []const Inst.Index, comptime
             else => return unsupported,
         },
         .decl_val, .decl_ref, .field_ptr, .field_ptr_load, .int_type, .ptr_type, .array_type => if (kind != .type) return unsupported,
+        .block_inline => {
+            if (kind != .type or body.len != 3 or body[0] != i) return unsupported;
+            const ptr = zir.instructions.get(@backingInt(body[1]));
+            if (ptr.tag != .ptr_type or zir.extraData(Inst.PtrType, ptr.data.ptr_type.payload_index).data.elem_type != i.toRef()) return unsupported;
+        },
         .int => {}, // Also an array length.
         .negate => if (kind != .value) return unsupported,
         else => return unsupported,

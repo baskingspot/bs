@@ -7,6 +7,23 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "slice destinations coerce each switch arm before joining its pointer and length" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pick(c: u8) []const u8 {
+        \\    return switch (c) { 0 => &[_]u8{20}, else => &[_]u8{22, 99} };
+        \\}
+        \\fn score(c: u8) u8 {
+        \\    var x: []const u8 = undefined;
+        \\    x = switch (c) { 0 => &[_]u8{c}, else => ([_]u8{c, 33})[0..] };
+        \\    if (x.len != c + 1 or x[0] != c) return 0;
+        \\    return pick(c)[0];
+        \\}
+        \\export fn start() u8 { return score(0) + score(1); }
+    , "start", 42);
+}
+
 test "pointer switch compares whole addresses without loading the pointee" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

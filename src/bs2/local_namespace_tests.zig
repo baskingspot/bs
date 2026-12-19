@@ -5,6 +5,47 @@ const gpa = testing.allocator;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "callback parameters distinguish equal-shaped owners without laying out their wide fields" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\export fn start() u32 {
+        \\    const A = struct { const F = ?*const fn (@This()) void; bits: u321 };
+        \\    const B = struct { const F = ?*const fn (@This()) void; bits: u321 };
+        \\    const f:
+    ;
+    const tail =
+        \\.F = @ptrFromInt(0x100000);
+        \\    if (@TypeOf(f.?) == *const fn (A) void) return 41;
+        \\    if (@TypeOf(f.?) == *const fn (B) void) return 42;
+        \\    return 0;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " A" ++ tail, "start", 41);
+    try tests.checkSource(&s, head ++ " B" ++ tail, "start", 42);
+}
+
+test "aligned union self pointer survives replacement but a by-value cycle fails" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\export fn start() u32 {
+        \\    const U = union { next:
+    ;
+    const tail =
+        \\@This() };
+        \\    var a: U = undefined;
+        \\    var b: U = undefined;
+        \\    a = .{ .next = &a };
+        \\    if (a.next != &a) return 1;
+        \\    a = .{ .next = &b };
+        \\    return if (a.next == &b) 37 else 2;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "*align(1) " ++ tail, "start", 37);
+    try testing.expectError(error.UnsupportedUnionType, s.begin(head ++ tail, "start"));
+}
+
 test "captured pointer types keep explicit alignment through a const borrow" {
     var s = Session.init(gpa);
     defer s.deinit();
