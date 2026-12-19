@@ -7245,7 +7245,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 const stmt = statements[count];
                 if (p.tree.nodeTag(stmt) == .assign and (p.tag(inst) == .validate_ptr_array_init or p.tag(inst) == .validate_ptr_struct_init)) {
                     if (try s.collectNested(&components, inst)) continue;
-                    try s.assignAggregate(inst, &components);
+                    s.assignAggregate(inst, &components) catch |err| return s.assignmentFailure(stmt, aggregate.Stores.destination(&p.zir, inst), err);
                     count += 1;
                     continue;
                 }
@@ -7257,7 +7257,8 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     s.location = p.lines.location(p.tree.tokenStart(p.tree.firstToken(stmt))).?;
                     errdefer if (p.data(inst).pl_node.src_node.toAbsolute(s.baseline) == stmt) s.statementFailure(stmt);
                     errdefer s.conversionFailure(s.file, p.tree.nodeData(stmt).node_and_node[1]);
-                    if (try s.assignStatement(stmt, p.storeOperands(inst), result, depth)) return true;
+                    const operands = p.storeOperands(inst);
+                    if (s.assignStatement(stmt, operands, result, depth) catch |err| return s.assignmentFailure(stmt, operands.lhs, err)) return true;
                     count += 1;
                 } else store = p.storeOperands(inst);
                 continue;
@@ -43648,6 +43649,62 @@ fn comptimeProjection(s: *Sema, i: Inst.Index) anyerror!?ComptimeAddress {
 fn sliceDestination(s: *const Sema, ref: Inst.Ref) ?SliceAddress {
     const base = s.pointerBase(ref);
     return if (base == ref) s.sliceField(ref) else s.sliceAliasAddress(base);
+}
+
+// Refine a rejected source store without evaluating its address again. A
+// projection through a pointer uses the pointee's access, not the binding's.
+fn assignmentFailure(s: *Sema, stmt: Ast.Node.Index, dest: Inst.Ref, err: anyerror) anyerror {
+    if (err != error.TypeMismatch and err != error.UnsupportedBody) return err;
+    if (s.diagnostic != null or s.failed_expr != null or s.failed_decl != null or s.reason != null) return err;
+    const p = &s.file.program;
+    if (s.immutableDestination(dest)) {
+        const lhs = ungroup(p.tree, p.tree.nodeData(stmt).node_and_node[0]);
+        s.report(s.file, p.tree.nodeToSpan(lhs), .{ .lowering = "cannot assign to constant" });
+    }
+    return err;
+}
+
+fn immutableDestination(s: *Sema, dest: Inst.Ref) bool {
+    const p = &s.file.program;
+    const i = dest.toIndex() orelse return false;
+    return switch (p.tag(i)) {
+        .ref, .make_ptr_const, .alloc => true,
+        .resolve_inferred_alloc => switch (p.tag(p.data(i).un_node.operand.toIndex().?)) {
+            .alloc_inferred, .alloc_inferred_comptime => true,
+            else => false,
+        },
+        .decl_ref => switch (names.lookup(&p.zir, &p.decls, ScalarWalk.lexical(s).container, p.data(i).str_tok.get(p.zir)) catch return false) {
+            .file => |index| p.decls.values()[index].kind == .@"const",
+            .sibling => |index| p.zir.getDeclaration(index).kind == .@"const",
+            .missing => false,
+        },
+        .field_ptr => blk: {
+            const field = (s.recordProjection(dest) catch return false) orelse return false;
+            break :blk !field.record.writable(referenceBase(p, field.base));
+        },
+        .elem_ptr_node => blk: {
+            const base = s.elementTarget(dest).?.lhs;
+            const local = s.addressLocal(base) orelse return false;
+            break :blk switch (local) {
+                .sequence => |seq| !writableElement(seq, base),
+                .slice_ptr => |ptr| !ptr.writable,
+                .cursor => |c| !c.passing.isWritableSequence() and !c.passing.isMutableMany(),
+                else => false,
+            };
+        },
+        .ref_deref => blk: {
+            if (s.pointerLocal(dest)) |local| break :blk switch (local) {
+                .pointer => |ptr| !ptr.writable,
+                .scalar_ptr => |ptr| !ptr.writable,
+                else => false,
+            };
+            const base = s.pointerBase(dest).toIndex() orelse return false;
+            if (p.tag(base) != .load) return false;
+            const cursor = s.cursorAt(p.data(base).un_node.operand) orelse return false;
+            break :blk cursor.passing.isSingle() and !cursor.passing.writableSingle();
+        },
+        else => false,
+    };
 }
 
 fn assignStatement(s: *Sema, node: Ast.Node.Index, store: Inst.Bin, result: Program.Result, depth: u32) !bool {

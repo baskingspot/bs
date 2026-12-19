@@ -10,6 +10,43 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "assignment diagnoses the immutable destination, not the binding of a writable view" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix = "const S = struct { n: u8 }; const g: u8 = 0; export fn start() u8 { ";
+    inline for (.{
+        .{ "const x = 1;", "x", " += 2;", 1 },
+        .{ "", "g", " = 3;", 1 },
+        .{ "const x: S = .{ .n = 1 };", "x", " = .{ .n = 3 };", 1 },
+        .{ "const x = S{ .n = 1 };", "x.n", " = 3;", 2 },
+        .{ "var buf: []const u8 = \"abc\";", "buf[1]", " = 3;", 4 },
+        .{ "const x: u8 = 2; const p = &x;", "p.*", " = 3;", 2 },
+        .{ "var p = &@as(u32, 2);", "p.*", " = 3; _ = &p;", 2 },
+    }) |case| {
+        const source = prefix ++ case[0] ++ "\n" ++ case[1] ++ case[2] ++ " return 0; }";
+        if (s.begin(source, "start")) return error.ExpectedDiagnostic else |err| switch (err) {
+            error.UnsupportedBody, error.TypeMismatch => {},
+            else => return err,
+        }
+        const d = s.diagnostic orelse return error.ExpectedDiagnostic;
+        try testing.expect(d.reason == .lowering);
+        try testing.expectEqualStrings("cannot assign to constant", d.reason.lowering);
+        try testing.expectEqualStrings(case[1], source[d.span.start..d.span.end]);
+        try testing.expectEqual(2, d.location.line);
+        try testing.expectEqual(case[3], d.location.column);
+    }
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    var a = [_]u8{ 3, 4 };
+        \\    const buf: []u8 = &a;
+        \\    const p = &a[0];
+        \\    buf[1] = 37;
+        \\    p.* += 2;
+        \\    return a[0] + a[1];
+        \\}
+    , "start", 42);
+}
+
 test "a sentinel slice through a record pointer includes the endpoint" {
     var s = Session.init(gpa);
     defer s.deinit();
