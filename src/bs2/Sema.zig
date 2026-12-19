@@ -44912,6 +44912,30 @@ fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *Call
     return .{ .emitted = .{ .ty = sig.result, .value = value, .identity_in_slot = sig.result == .error_single and sig.result.errors() == null, .payload_enum = params.result_enum, .result_ptr = output.result_ptr, .borrows_local = output.borrow.local, .context_owner = output.borrow.context_owner, .owns_table = output.owns_table } };
 }
 
+// A direct comparison on known operands can select the caller's arm before
+// lowering it. Leaving a call in the graph would evaluate comptime blocks
+// in both arms, even though the interpreter only executes one.
+fn comparisonBody(decl: Files.Decl, sig: *const Program.Signature) ?frontend.Zir.FnInfo {
+    if (decl.decl.linkage != .normal or sig.result != .scalar or sig.result.scalar != .boolean) return null;
+    if (sig.count == 0 or sig.count > 2) return null;
+    for (0..sig.count) |j| {
+        if (!sig.runtime(j) or sig.passing[j] != .value or sig.vector_lens[j] != 0) return null;
+        if (sig.extended[j] == .none and sig.scalars[j] != .float) return null;
+    }
+    const p = &decl.file.program;
+    const func = (p.result(decl.decl.value_body orelse return null) catch return null).toIndex() orelse return null;
+    const info = p.zir.getFnInfo(func);
+    var comparison = false;
+    for (info.body) |inst| switch (p.tag(inst)) {
+        .dbg_stmt, .restore_err_ret_index_unconditional, .ret_node, .float, .float128, .int => {},
+        else => |tag| {
+            if (comparison or Program.comparisonOp(tag) == null) return null;
+            comparison = true;
+        },
+    };
+    return if (comparison) info else null;
+}
+
 fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) anyerror!CallResult {
     errdefer s.expressionFailure(s.file, s.baseline, i.toRef());
     const p = &s.file.program;
@@ -46683,6 +46707,14 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         return err;
     };
     const result_borrow = output.borrow;
+    if (s.evaluation.depth != 0 and runtime_result and s.inline_depth < 16) {
+        for (frame.words()) |ref| {
+            if (s.values.items[ref].kind != .constant) break;
+        } else if (comparisonBody(decl, &sig)) |body| {
+            expansion = body;
+            inline_only = true;
+        }
+    }
     // Keep inline float constructors in this frame: their constant bits can
     // decide a branch before the interpreter runs. Expansion retains effects.
     const float_constructor = runtime_result and slots == 0 and sig.result == .scalar and sig.result.scalar == .float;
@@ -47086,7 +47118,11 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
         }
         if (ty.elem != .scalar and !ty.passing.isMany() and ty.passing != .read_only and ty.passing != .writable) return error.UnsupportedSignature;
         if (ty.wideInteger()) |int| {
-            try child.locals.put(s.arena, param.toRef(), pairLocal(sig.extended[index], int, inputs[slot], inputs[slot + 1]));
+            var local = pairLocal(sig.extended[index], int, inputs[slot], inputs[slot + 1]);
+            if (child.evaluation.depth != 0 and local == .extended_pair) if (child.knownWide(local.extended_pair.bits)) |bits| {
+                local = .{ .extended_float = .fromBits(sig.extended[index], bits) };
+            };
+            try child.locals.put(s.arena, param.toRef(), local);
             continue;
         }
         if (ty.passing == .value and ty.elem.scalar.wideOptional()) {

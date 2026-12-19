@@ -626,6 +626,19 @@ test "bitCast into a mutable wide result location preserves the last significand
     , "start", 42);
 }
 
+test "comptime float predicates discard untaken branches before lowering" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn differs(x: anytype) bool { return x != x; }
+        \\fn check(x: anytype) u8 {
+        \\    if (differs(x)) { comptime unreachable; }
+        \\    return @intFromFloat(x);
+        \\}
+        \\export fn start() u8 { return comptime check(@as(f32, 19.5)) + check(@as(f128, 23.5)); }
+    , "start", 42);
+}
+
 test "comptime float vector calls preserve lanes across distinct input and result parameters" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
