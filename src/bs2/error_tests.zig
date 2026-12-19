@@ -95,6 +95,30 @@ test "a C entry owns a trace from its first Zig call and a C leaf has none" {
     try testing.expectEqual(39, try graph.execute(&.{}, &frames, &scratch, .{ .blocks = 64 }, &mem));
 }
 
+test "a catch can defer ending a copied variadic cursor without advancing the original" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const image = try s.compileFiles(&traceFiles(
+        \\fn fail() error{Bad}!void { return error.Bad; }
+        \\fn pick(_: u64, _: u64, _: u64, _: u64, _: u64, ...) callconv(.c) u64 {
+        \\    var ap = @cVaStart();
+        \\    defer @cVaEnd(&ap);
+        \\    fail() catch {
+        \\        var copy = @cVaCopy(&ap);
+        \\        defer @cVaEnd(&copy);
+        \\        if (@cVaArg(&copy, u64) != 42) return 1;
+        \\        if (@cVaArg(&copy, u64) != 91) return 2;
+        \\        if (@errorReturnTrace().?.index != 1) return 3;
+        \\    };
+        \\    if (@errorReturnTrace().?.index != 0) return 4;
+        \\    return @cVaArg(&ap, u64);
+        \\}
+        \\export fn start() u64 { return pick(1, 2, 3, 4, 5, @as(u64, 42), @as(u64, 91)); }
+    ), "start");
+    defer gpa.free(image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
 test "an inline failure starts a trace in a C entry at the error return" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -31014,6 +31014,9 @@ fn repeatLoop(s: *Sema, header: ir.Ref, carried: []const *ir.Ref, step: []const 
 fn scopedAction(tree: Ast, stmt: Ast.Node.Index, publish_locals: bool) bool {
     const action = tree.nodeData(stmt).node;
     if (error_flow.callSyntax(tree, action)) return true;
+    // Ending a SysV cursor has no SSA effect to publish across a scope exit.
+    const token = tree.nodeMainToken(action);
+    if (tree.tokenTag(token) == .builtin and std.mem.eql(u8, tree.tokenSlice(token), "@cVaEnd")) return true;
     const unconditional = tree.nodeTag(stmt) == .@"defer";
     if (discardRhs(tree, action)) |rhs| return unconditional and error_flow.callSyntax(tree, rhs);
     if (!iteration.assignment(tree, action)) return false;
