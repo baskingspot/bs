@@ -3128,6 +3128,28 @@ test "incomplete pointer field addresses retain identity and constness" {
     }
 }
 
+test "an incomplete receiver borrows an element of a qualified slice field" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const R = @import("state.zig");
+        \\const Ops = struct { edit: *const fn (*const R) void = edit };
+        \\fn ops() Ops { return .{}; }
+        \\export fn start() u8 { const o = ops(); _ = o; return 37; }
+        \\fn take(p: *@import("api.zig").Item) void { p.n = 42; }
+        \\fn edit(r: *const R) void { take(&r.items[1]); }
+    ;
+    const state = "const api = @import(\"api.zig\"); stamp: i96, items: []";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "state.zig", .bytes = state ++ "api.Item," },
+        .{ .path = "api.zig", .bytes = "pub const Item = struct { n: u32 };" },
+    };
+    testing.allocator.free(try s.compileFiles(&files, "start"));
+    files[1].bytes = state ++ "const api.Item,";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "a context cast borrows a defaulted embedded record across layout edits" {
     const head =
         \\const State = @import("state.zig");
