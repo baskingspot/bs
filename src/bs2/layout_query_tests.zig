@@ -5,6 +5,22 @@ const testing = std.testing;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "an anonymous packed field resolves its enclosing enum during comptime layout" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Packet = extern struct {
+        \\    bits: packed struct(u8) { status: Status, _: u6 = 0 },
+        \\    const Status = enum(u2) { idle, busy };
+        \\};
+        \\comptime {
+        \\    const Bits = @typeInfo(Packet).@"struct".field_types[0];
+        \\    if (@bitSizeOf(Bits) != 8) @compileError("bad size");
+        \\}
+        \\export fn start() u8 { return @sizeOf(Packet); }
+    , "start", 1);
+}
+
 test "layout query selects the platform before a returning fallback" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

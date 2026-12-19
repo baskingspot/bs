@@ -9,6 +9,31 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "noinline specializations preserve anonymous enum identity across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const prefix =
+        \\const Reader = struct {
+        \\    flag: bool,
+        \\    noinline fn read(r: *Reader, T: type) T {
+        \\        return if (r.flag) .yes else .no;
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    var r = Reader{ .flag = true };
+        \\    const a = r.read(enum { no, yes });
+        \\    const b = r.read(
+    ;
+    const suffix =
+        \\    );
+        \\    if (a != .yes) return 1;
+        \\    return @intFromEnum(b);
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "enum { yes, no }" ++ suffix, "start", 0);
+    try tests.checkSource(&s, prefix ++ "enum { no, yes }" ++ suffix, "start", 1);
+}
+
 test "inline for preserves field names in a constant slice of strings" {
     var s = Session.init(gpa);
     defer s.deinit();

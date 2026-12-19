@@ -4996,6 +4996,30 @@ pub const Argument = union(enum) {
         return arg == .literal or (arg == .spill and arg.spill.ty == null);
     }
 
+    // A queued body outlives the caller's scratch arena, but not its files.
+    // Preserve shared enum identities and borrow field names from the ZIR.
+    pub fn forCall(arena: Allocator, args: []const Argument) ![]Argument {
+        const copy = try arena.dupe(Argument, args);
+        for (copy, 0..) |*arg, i| if (arg.* == .inline_enum) {
+            const e = arg.inline_enum;
+            const p = &e.key.file.program;
+            if (e.key.capture != null or e.large_values != null or p.tag(e.key.index) != .extended or p.data(e.key.index).extended.opcode != .enum_decl) return error.UnsupportedSignature;
+            for (copy[0..i]) |prev| {
+                if (prev == .inline_enum and std.meta.eql(prev.inline_enum.key, e.key)) {
+                    arg.* = prev;
+                    break;
+                }
+            } else {
+                const saved = try arena.create(Enum);
+                saved.* = e.*;
+                saved.fields = try e.fields.clone(arena);
+                if (e.name) |name| saved.name = try arena.dupe(u8, name);
+                arg.inline_enum = saved;
+            }
+        };
+        return copy;
+    }
+
     // Named records borrow their file; replay rebinds them in the new
     // snapshot. Local symbols and generated layouts borrow the evaluation arena.
     pub fn clone(arena: Allocator, args: []const Argument) ![]Argument {
@@ -7067,7 +7091,7 @@ pub const Signature = struct {
             return;
         }
         if (sig.typeArgument(param) or (param.ty == .any_type and arg == .type_arg)) {
-            if (arg == .record_type or arg == .record_pointer_type) return;
+            if (arg == .record_type or arg == .record_pointer_type or arg == .inline_enum) return;
             if (arg != .type_arg) return error.UnsupportedSignature;
             if (arg.type_arg == .ref) _ = try arg.type_arg.identity();
             return;

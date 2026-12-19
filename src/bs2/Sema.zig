@@ -5689,6 +5689,11 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     s.beginFunction();
     // The method's text does not cover the caller's alias or its type arguments.
     if (s.caller.context(s.symbols)) |ctx| if (ctx.factory.field_scope != null) try s.visit(&.{});
+    for (s.caller.instance) |arg| if (arg == .inline_enum) {
+        // A declaration can keep its ZIR index while its tags change.
+        try s.visit(&.{});
+        try s.resolved_enums.put(s.arena, arg.inline_enum.key, arg.inline_enum);
+    };
     const inline_body = if (known != null) p.inlineBody(decl) else null;
     var named: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
     var site: Program.generic.Site = .declaration;
@@ -39174,7 +39179,7 @@ const PointerLayout = struct {
     fn lexicalScope(p: *const Program, owner: Inst.Index, path: names.Path) !?names.Container {
         if (path.start != .decl or p.decls.contains(path.start.decl)) return null;
         var stack: [64]Inst.Index = undefined;
-        const chain = ancestry(p, .main_struct_inst, owner, &stack) orelse return null;
+        const chain = containerChain(p, .main_struct_inst, owner, &stack, .lexical) orelse return null;
         var n = chain.len;
         while (n > 0) {
             n -= 1;
@@ -39185,13 +39190,34 @@ const PointerLayout = struct {
     }
 
     fn ancestry(p: *const Program, parent: Inst.Index, owner: Inst.Index, stack: []Inst.Index) ?[]Inst.Index {
+        return containerChain(p, parent, owner, stack, .named);
+    }
+
+    fn containerChain(p: *const Program, parent: Inst.Index, owner: Inst.Index, stack: []Inst.Index, comptime kind: enum { named, lexical }) ?[]Inst.Index {
         if (stack.len == 0) return null;
         for (p.zir.typeDecls(parent)) |idx| {
             const child = namespace.container(&p.zir, p.zir.getDeclaration(idx)) orelse continue;
             stack[0] = child;
             if (child == owner) return stack[0..1];
-            if (ancestry(p, child, owner, stack[1..])) |rest| return stack[0 .. rest.len + 1];
+            if (containerChain(p, child, owner, stack[1..], kind)) |rest| return stack[0 .. rest.len + 1];
         }
+        // Anonymous field types inherit the enclosing scope but contribute
+        // no declaration name to a symbol path.
+        if (kind == .lexical) switch (p.data(parent).extended.opcode) {
+            inline .struct_decl, .union_decl => |op| {
+                var fields = if (op == .struct_decl) p.zir.getStructDecl(parent).iterateFields() else p.zir.getUnionDecl(parent).iterateFields();
+                while (fields.next()) |field| {
+                    const body = if (op == .struct_decl) field.type_body else field.type_body orelse continue;
+                    for (body) |inst| {
+                        const child = namespace.containerIndex(&p.zir, inst.toRef()) orelse continue;
+                        stack[0] = child;
+                        if (child == owner) return stack[0..1];
+                        if (containerChain(p, child, owner, stack[1..], kind)) |rest| return stack[0 .. rest.len + 1];
+                    }
+                }
+            },
+            else => {},
+        };
         return null;
     }
 
@@ -59615,7 +59641,12 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
                 named.inline_locals[index] = local;
                 break :blk .inline_local;
             } else if (param.is_comptime) .{ .value_arg = undefined } else .fixed;
-            if (instance[index] == .inline_enum or instance[index] == .inline_union or instance[index] == .inline_struct or instance[index] == .inline_error or instance[index] == .inline_callback_type or instance[index] == .inline_local or (instance[index] == .extended_float and !param.is_comptime)) {
+            if (instance[index] == .inline_enum) {
+                const func = (try callee.result(decl.decl.value_body.?)).toIndex().?;
+                if (!Program.generic.isNoInline(callee.zir, func)) inline_only = true;
+                continue;
+            }
+            if (instance[index] == .inline_union or instance[index] == .inline_struct or instance[index] == .inline_error or instance[index] == .inline_callback_type or instance[index] == .inline_local or (instance[index] == .extended_float and !param.is_comptime)) {
                 inline_only = true;
                 continue;
             }
@@ -60412,7 +60443,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     sig.discarded = frame.placeholders;
     if (spec != null) {
         sig = try sig.mutableCopy(s.symbols);
-        sig.instance = try s.symbols.dupe(Program.Argument, instance);
+        sig.instance = try Program.Argument.forCall(s.symbols, instance);
         decl.instance = sig.instance;
     }
     const prove_reads = copy_reads != null or (can_check_reads and spec == null and output.temporary_addresses.count() != 0);
