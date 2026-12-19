@@ -4260,6 +4260,32 @@ test "a direct consumer cannot publish borrowed bytes through a caller's record"
     try tests.checkSource(&s, read, "start", 42);
 }
 
+test "a specialized consumer may publish incoming bytes but not a later local slice on replay" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const R = struct { count: u8, saved: []const u8 };
+        \\export fn start() u8 {
+        \\    var r = R{ .count = 0, .saved = "z" };
+        \\    forward(&r, "!");
+        \\    return r.count + r.saved[0];
+        \\}
+        \\fn forward(r: *R, incoming: []const u8) void {
+        \\    var bytes = [_]u8{6};
+        \\    consume(incoming, 3, &bytes, r);
+        \\}
+        \\fn consume(incoming: []const u8, comptime bias: u8, local: []const u8, r: *R) void {
+        \\    r.count = local[0] + bias;
+    ;
+    const safe = head ++ "r.saved = incoming; }";
+    try tests.checkSource(&s, safe, "start", 42);
+    try tests.checkSource(&s, head ++ "r.count += 1; r.saved = incoming; }", "start", 43);
+    try testing.expectEqual(2, s.committed.?.reused);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ "r.saved = local; r.count += incoming[0]; }", "start"));
+    try testing.expectEqual(9, s.diagnostic.?.location.line);
+    try tests.checkSource(&s, safe, "start", 42);
+}
+
 test "a local loop record can accompany an unused handle until the callee saves its bytes" {
     const setup =
         \\const Sink = struct { saved: []const u8 };

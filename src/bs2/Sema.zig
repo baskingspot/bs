@@ -59714,11 +59714,15 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
         };
         return null;
     }
-    const direct = result_borrow.check != null and spec == null and !sig.variadic and !sig.c_abi;
+    // After expansion, the instantiated callee sees these same ABI words,
+    // including the trailing indirect result. Only source proofs use this
+    // layout alone; keep signature-based loans restricted to ordinary calls.
+    const check_sources = result_borrow.check != null and !sig.variadic and !sig.c_abi;
+    const direct = check_sources and spec == null;
     var destinations = result_borrow.require_unused;
     const loan = if (direct) frame.addressLoan(s, destinations, output.result_ptr) else null;
     var sources: call_borrow.Sources = .empty;
-    if (direct) {
+    if (check_sources) {
         if (s.in_loop or destinations.count() != 0) {
             const snapshots = if (destinations.count() != 0) frame.snapshots else call_borrow.Inputs.empty;
             // Only lend mutable bytes when collect also checks that every
