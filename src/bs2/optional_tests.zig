@@ -9,6 +9,60 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime optional payload addresses alias the pointer slot, not its pointee" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    comptime {
+        \\        var a: u16 = 301;
+        \\        var b: u16 = 509;
+        \\        const fixed: ?*u16 = &a;
+        \\        const read = &fixed.?;
+        \\        const target = read.*;
+        \\        target.* = 702;
+        \\        if (a != 702) unreachable;
+        \\        var choice: ?*const u16 = &a;
+        \\        const first = &choice.?;
+        \\        const second = &choice.?;
+        \\        if (first != second) unreachable;
+        \\        const old = first.*;
+        \\        second.* = &b;
+        \\        if (first.*.* != 509) unreachable;
+        \\        if (choice.?.* != 509) unreachable;
+        \\        if (old.* != 702) unreachable;
+        \\        choice.? = &@as(u16, 811);
+        \\        if (second.*.* != 811) unreachable;
+        \\        choice = null;
+        \\        if (choice != null) unreachable;
+        \\    }
+        \\    return 42;
+        \\}
+    , "start", 42);
+    const head = "export fn start() u8 { comptime { var a: u16 = 23; ";
+    const tail = " } return 42; }";
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "const fixed: ?*u16 = &a; const p = &fixed.?; p.* = &a;" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "var opt: ?*const u16 = &a; const p = &opt.?; const q = p.*; q.* = 7;" ++ tail, "start"));
+    try testing.expectError(error.ReachedUnreachable, s.begin(head ++ "var opt: ?*u16 = &a; opt = null; const p = &opt.?; _ = p;" ++ tail, "start"));
+}
+
+test "indexed stores through an optional many pointer follow its current payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u16 {
+        \\    var first = [2]u16{ 1, 2 };
+        \\    var second = [2]u16{ 3, 4 };
+        \\    var p: ?[*]u16 = &first;
+        \\    p.?[1] = 30;
+        \\    p = &second;
+        \\    p.?[0] = 7;
+        \\    if (first[0] != 1 or second[1] != 4) return 0;
+        \\    return first[0] + first[1] + second[0] + second[1];
+        \\}
+    , "start", 42);
+}
+
 test "optional many pointers require and retain the zero sentinel" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -1081,6 +1081,8 @@ const Local = union(enum) {
     pointer_word: PointerWord,
     address_slot: Cursor,
     single_slot: *OptionalSingle,
+    // A checked payload address aliases the slot. Only a load snapshots the pointer.
+    single_payload: *OptionalSingle,
     field_address: FieldAddress,
     optional_array_type: Inst.Ref,
     optional_array: OptionalArray,
@@ -2451,6 +2453,10 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                     continue;
                 }
                 if (try s.bindComptimeOptional(target, store)) continue;
+                if (try p.optionalPointer(target)) |opt| if (opt == .optional_single) {
+                    try s.bindOptionalSingle(store.lhs, try s.optionalSingleValue(opt.optional_single, store.rhs, 0));
+                    continue;
+                };
                 if (try s.unionTarget(target)) |result_type| if (result_type.ty == .error_record) {
                     try s.bindErrorLocal(result_type, store, &components);
                     continue;
@@ -2545,7 +2551,7 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                         try s.assignComptimeRecord(record, store.rhs);
                         continue;
                     },
-                    .comptime_integer, .comptime_strings, .comptime_optional, .comptime_address, .optional_slot, .union_slot, .packed_ptr, .pointer, .cursor, .vector_storage => {},
+                    .comptime_integer, .comptime_strings, .comptime_optional, .comptime_address, .optional_slot, .single_slot, .single_payload, .union_slot, .packed_ptr, .pointer, .cursor, .vector_storage => {},
                     else => return error.TypeMismatch,
                 };
                 try s.assign(store, null);
@@ -14557,6 +14563,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (base == .literal_view and base.literal_view.pointer) return base.literal_view.load();
             if (base == .comptime_address) return base.comptime_address.load(s);
             if (base == .pointer_word) return base.pointer_word.load();
+            if (base == .single_payload) return (try s.loadOptionalSingle(base.single_payload.*)).optional_single.payload();
             if (base == .address_slot) return s.loadCursor(ref, &base.address_slot);
             if (base == .empty_tuple_ptr) return .{ .tuple = .{ .values = &.{}, .fields = &.{} } };
             if (base == .enum_slot) return s.loadTag(base.enum_slot.ptr, 0, base.enum_slot.ty);
@@ -14692,7 +14699,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 const elements = table.elements orelse return s.unwrapNull(d.un_node.src_node.toAbsolute(s.baseline));
                 return s.initArray(.literal(string_element, elements, null), null, depth);
             }
-            var borrowed_word = false;
+            var payload_slot: ?*OptionalSingle = null;
             const value = if (tag == .optional_payload_safe_ptr) blk: {
                 const slot = try s.localAt(d.un_node.operand, depth + 1) orelse blk_slot: {
                     const source = d.un_node.operand.toIndex() orelse return error.UnsupportedExpression;
@@ -14705,17 +14712,17 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                     return slot.optional_tuple_slot.payload.snapshot(s);
                 }
                 if (slot == .optional_tuple) break :blk slot;
-                if (slot == .pointer_word and slot.pointer_word.optional) {
-                    borrowed_word = true;
-                    break :blk slot.pointer_word.load();
-                }
+                if (slot == .pointer_word and slot.pointer_word.optional) break :blk slot.pointer_word.load();
                 if (slot == .optional_record_storage) {
                     const record = slot.optional_record_storage;
                     try s.checkOptionalPayload(record.ptr, record.ty.layout.size);
                     return .{ .record = record };
                 }
                 if (slot == .optional_present) return slot.optional_present.*;
-                if (slot == .single_slot) break :blk try s.loadOptionalSingle(slot.single_slot.*);
+                if (slot == .single_slot) {
+                    if (!slot.single_slot.ty.tagged()) payload_slot = slot.single_slot;
+                    break :blk try s.loadOptionalSingle(slot.single_slot.*);
+                }
                 if (slot == .optional_array_slot) break :blk try slot.optional_array_slot.load(s, i.toRef());
                 if (slot == .optional_vector_slot) break :blk try slot.optional_vector_slot.load(s);
                 if (slot == .optional_array or slot == .optional_wide) break :blk slot;
@@ -14783,7 +14790,8 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (value == .optional_callback) return .{ .function_pointer = value.optional_callback };
             if (value == .optional_single) {
                 var ptr = value.optional_single;
-                if (borrowed_word) return .{ .pointer_word = .{ .value = ptr, .optional = false } };
+                if (payload_slot) |slot| return .{ .single_payload = slot };
+                if (tag == .optional_payload_safe_ptr and !ptr.ty.tagged()) return .{ .pointer_word = .{ .value = ptr, .optional = false } };
                 if (ptr.ty.nested) {
                     ptr.ty.nested = false;
                     ptr.present = null;
@@ -17588,7 +17596,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
         .deref => blk: {
             if (s.sliceAliasAddress(p.data(inst).un_node.operand)) |addr| return try addr.load(s);
             const local = s.pointerLocal(p.data(inst).un_node.operand) orelse return null;
-            if (local == .undef or local == .pointer_word or local == .address_slot) return try s.infer(base, depth + 1, null);
+            if (local == .undef or local == .pointer_word or local == .single_payload or local == .address_slot) return try s.infer(base, depth + 1, null);
             if (local != .descriptor) return null;
             break :blk try s.loadDescriptor(local.descriptor, base);
         },
@@ -18172,6 +18180,15 @@ fn localOptionalPointer(s: *Sema, ref: Inst.Ref) !?Program.Result {
         var named: NamedParams = .{ .sema = s, .file = s.file, .enclosing = s.caller.enclosing };
         return p.decodeOptionalPointer(ref, &named, null, &.{});
     };
+}
+
+// AstGen also takes the payload address for field and element access.
+// Those projections consume the pointer stored there, not the slot itself.
+fn projectionBase(s: *Sema, ref: Inst.Ref, storage: Local) !Local {
+    if (storage != .pointer_word and storage != .single_payload) return storage;
+    if (s.file.program.tag(ref.toIndex().?) != .optional_payload_safe_ptr) return storage;
+    if (storage == .pointer_word) return storage.pointer_word.load();
+    return (try s.loadOptionalSingle(storage.single_payload.*)).optional_single.payload();
 }
 
 const OptionalSingle = struct {
@@ -19244,7 +19261,7 @@ fn unionElement(s: *Sema, array: @FieldType(Local, "union_array"), ref: Inst.Ref
 
 fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !ElementAddress {
     const storage = TupleStorage.address(try s.localAt(target.lhs, depth + 1) orelse return error.TypeMismatch);
-    const base = if (storage == .slice_address) try storage.slice_address.load(s) else storage;
+    const base = if (storage == .slice_address) try storage.slice_address.load(s) else try s.projectionBase(target.lhs, storage);
     if (base == .literal_view) {
         if (use == .store) return error.TypeMismatch;
         return .{ .literal_view = try base.literal_view.element(s, target.rhs, depth) };
@@ -19422,7 +19439,17 @@ fn scalarBorrow(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Pointer {
         if (addr != .integer) return error.TypeMismatch;
         return addr.integer;
     }
-    const operand = s.referencedInteger(ref) orelse return null;
+    const operand = s.referencedInteger(ref) orelse {
+        const p = &s.file.program;
+        const i = ref.toIndex() orelse return null;
+        if (p.tag(i) != .ref) return null;
+        const initial = pointerInitializer(p, p.data(i).un_tok.operand);
+        if (p.tag(initial.toIndex() orelse return null) != .as_node) return null;
+        const value = try s.infer(initial, depth + 1, null);
+        if (value != .integer or value.integer != .value) return null;
+        const address = try s.stackInteger(value.integer.value, false);
+        return address;
+    };
     if (operand != .value) return null;
     const value = operand.value;
     const ptr = value.address orelse return error.TypeMismatch;
@@ -24776,7 +24803,7 @@ fn lowerSubscript(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     };
     const base = switch (storage) {
         .descriptor => |desc| try s.loadDescriptor(desc, lhs),
-        .pointer_word => |word| if (s.file.program.tag(lhs.toIndex().?) == .optional_payload_safe_ptr) word.load() else storage,
+        .pointer_word, .single_payload => try s.projectionBase(lhs, storage),
         .slice_address => |addr| try addr.load(s),
         .pointer => if (op == .slice_end) Local{ .sequence = try s.oneElement(lhs, storage, null) } else storage,
         else => storage,
@@ -27849,7 +27876,22 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         _ = try s.add(.{ .width = .byte, .kind = .{ .store = .{ .ptr = slot.ptr, .offset = 0, .value = code } } });
         return;
     };
-    if (s.pointerLocal(store.lhs)) |dest| switch (dest) {
+    const address = s.pointerLocal(store.lhs) orelse blk: {
+        const i = store.lhs.toIndex() orelse break :blk null;
+        if (p.tag(i) != .optional_payload_safe_ptr) break :blk null;
+        const slot = s.pointerLocal(p.data(i).un_node.operand) orelse break :blk null;
+        if (slot != .single_slot or slot.single_slot.ty.tagged()) break :blk null;
+        break :blk try s.infer(store.lhs, 0, null);
+    };
+    if (address) |dest| switch (dest) {
+        .single_payload => |slot| {
+            var cursor: Cursor = .{ .slot = slot.ptr, .elem = slot.ty.child, .passing = slot.ty.passing, .field_alignment = slot.ty.alignment, .optional = false };
+            try s.storePointer(&cursor, store.rhs, 0);
+            if (s.in_loop and cursor.local_storage) return error.UnsupportedBody;
+            slot.local_storage = slot.local_storage or cursor.local_storage;
+            return;
+        },
+        .pointer_word => return error.TypeMismatch,
         .scalar_ptr, .lane_ptr => |ptr| {
             if (!ptr.writable) return error.TypeMismatch;
             return s.storeScalar(ptr.ptr, 0, ptr.ty, store.rhs, 0);
@@ -33550,6 +33592,12 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
     }
     if (op == .eq or op == .neq) {
         if (left == .optional_noreturn and right == .optional_noreturn) return .{ .known = op == .eq };
+        if (left == .single_payload and right == .single_payload) {
+            const a = left.single_payload;
+            const b = right.single_payload;
+            if (a.ty.passing != b.ty.passing or a.ty.alignment != b.ty.alignment or !a.ty.child.same(b.ty.child)) return error.TypeMismatch;
+            return s.compare(op, a.ptr, b.ptr, usize_type);
+        }
         if (left == .optional_record_address and right == .optional_record_address) {
             const a = left.optional_record_address;
             const b = right.optional_record_address;
@@ -42141,7 +42189,8 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         return .{ .integer = Operand.typed(bits, try s.add(try s.constant(ty.bits, bits))) };
     }
     if (try s.enumTarget(field.lhs)) |ty| return s.enumValue(i, ty, .{ .enum_literal = name });
-    const obj = if (s.variables.contains(field.lhs)) try s.loadVariable(field.lhs) else try s.localAt(field.lhs, depth + 1) orelse try s.staticReceiver(field.lhs) orelse return s.rootLocal(i);
+    const storage = if (s.variables.contains(field.lhs)) try s.loadVariable(field.lhs) else try s.localAt(field.lhs, depth + 1) orelse try s.staticReceiver(field.lhs) orelse return s.rootLocal(i);
+    const obj = try s.projectionBase(field.lhs, storage);
     if (obj == .namespace_ref) return s.rootMember(i, obj.namespace_ref, name);
     if (obj == .nominal_type and obj.nominal_type.pointer_mutable == null) return s.nominalMemberType(obj.nominal_type, name);
     if (obj == .source_location) return s.sourceField(obj.source_location, name);
