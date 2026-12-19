@@ -96,6 +96,21 @@ test "exported packed pointers read typed temporaries and reject a layout twin" 
     try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "Other" ++ suffix, "probe"));
 }
 
+test "comptime packed array stores preserve adjacent elements" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    return comptime blk: {
+        \\        var x: [3]packed struct { a: u8, b: void } = undefined;
+        \\        x[2] = .{ .a = 19, .b = {} };
+        \\        x[1] = .{ .a = 5, .b = {} };
+        \\        break :blk x[2].a - x[1].a;
+        \\    };
+        \\}
+    , "start", 14);
+}
+
 test "packed Self returns a nested union between nonzero neighbors" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

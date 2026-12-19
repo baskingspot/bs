@@ -1104,7 +1104,9 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
     if (container.layout == .@"packed") {
         if (count == 0) {
             if (container.backing_int_type_body) |body| if (try p.scalarBody(body) != .u0_type) return null;
-        } else if (@TypeOf(resolver) == @TypeOf(null) or context == null or count != 1) return null;
+        } else if (context != null) {
+            if (@TypeOf(resolver) == @TypeOf(null) or count != 1) return null;
+        } else if (count == 1 or name.len != 0 or container.backing_int_type_body != null or container.name_strategy != .anon) return null;
     }
     // Local defaults, self pointers and alignments can capture a declaration
     // by name. No runtime capture is available to this layout.
@@ -1126,6 +1128,17 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
     const query_fields = @TypeOf(resolver) != @TypeOf(null) and context == null and name.len == 0 and
         container.layout == .auto and p == &resolver.sema.file.program and resolver.sema.query_depth != 0;
     const raw = aggregate.structFields(&p.zir, value, try arena.alloc(aggregate.Field, count), context != null or local_decl or local_types or query_fields) catch return null;
+    if (container.layout == .@"packed" and context == null and count != 0) {
+        var carrier = false;
+        for (raw) |f| {
+            if (f.type_body.len != 1 or f.align_body != null) return null;
+            if (f.ty == .void_type) continue;
+            if (carrier) return null;
+            _ = intType(f.ty) catch return null;
+            carrier = true;
+        }
+        if (!carrier) return null;
+    }
     var observe_source = name.len == 0 and value != .main_struct_inst;
     // Pointer elements retain this identity but never read the unfinished layout.
     const record = try arena.create(Record);
@@ -1139,7 +1152,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
         // Keep padded file structs on PointerLayout's incomplete borrow and alignment path.
         const full_pair = f.type_body.len == 1 and (f.ty == .i128_type or f.ty == .u128_type);
         const pair = if (f.default_body == null and (full_pair or (direct_auto and value != .main_struct_inst))) p.typeValue(f.ty).wordPair() else null;
-        const ty: Record.FieldType = if (@TypeOf(resolver) != @TypeOf(null) and container.layout == .@"packed")
+        const ty: Record.FieldType = if (@TypeOf(resolver) != @TypeOf(null) and context != null and container.layout == .@"packed")
             try resolver.factoryPacked(context.?, f)
         else if (@TypeOf(resolver) != @TypeOf(null) and query_fields and direct_auto and f.ty.toIndex() != null and p.tag(f.ty.toIndex().?) == .typeof_builtin)
             try resolver.queriedField(value, f)
@@ -1260,10 +1273,10 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
                 error.OutOfMemory, error.MissingFile => return err,
                 else => return null,
             };
-        if (ty != .scalar and ty != .wide and ty != .array and container.layout != .auto) {
+        if (ty != .scalar and ty != .wide and ty != .array and ty != .void_value and container.layout != .auto) {
             if (container.layout != .@"extern") return null;
             switch (ty) {
-                .void_value, .many, .layout_only => {},
+                .many, .layout_only => {},
                 .callback => if (f.fixed or ty.callback != .known) return null,
                 .record_pointer => |ptr| if (!ptr.optional and ptr.local_child == null) return null,
                 .record => |r| if (r.kind != .@"extern") return null,
