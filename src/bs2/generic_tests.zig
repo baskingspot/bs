@@ -5685,6 +5685,30 @@ test "comptime enum literals distinguish scopes and reuse unchanged specializati
     try testing.expectEqual(2, s.committed.?.reused);
 }
 
+test "inferred aliases of imported factories keep their captured scope across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const lib = @import("lib.zig");
+        \\const a = lib.scoped(.red);
+        \\export fn start() u8 { return a.value(9) * 10 + b.value(9); }
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root ++ "const b = lib.scoped(.tan);" },
+        .{ .path = "lib.zig", .bytes =
+        \\pub fn scoped(comptime scope: @EnumLiteral()) type {
+        \\    return struct {
+        \\        pub fn value(arg: anytype) u8 { return if (scope == .red) arg - 5 else arg - 7; }
+        \\    };
+        \\}
+        },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = root ++ "const b = lib.scoped(.red);";
+    try tests.checkFiles(&s, &files, "start", 44);
+    try testing.expect(s.committed.?.reused != 0);
+}
+
 test "named factory methods rebind typed record captures across edits" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

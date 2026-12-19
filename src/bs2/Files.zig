@@ -1133,7 +1133,19 @@ pub fn bindScoped(files: *Files, comptime kind: BindKind, scratch: Allocator, ca
                 }
             }
             if (direct_method and (decl.type_body == null or typed)) {
-                const factory = if (typed) try selected.factory(files, scratch, file, reached) else try files.bindFactory(scratch, file, body, reached);
+                const factory = if (typed) try selected.factory(files, scratch, file, reached) else inferred: {
+                    if (ref.toIndex() == null or p.tag(ref.toIndex().?) != .field_call) break :inferred try files.bindFactory(scratch, file, body, reached);
+                    // An inferred call may construct a value rather than a type.
+                    // Leave its dependencies and diagnostics to the receiver path.
+                    const before = reached.items.len;
+                    break :inferred selected.factory(files, scratch, file, reached) catch |err| switch (err) {
+                        error.MissingFile, error.OutOfMemory => return err,
+                        else => {
+                            reached.shrinkRetainingCapacity(before);
+                            break :inferred null;
+                        },
+                    };
+                };
                 if (factory) |bound| {
                     // Sema must validate the specialization before looking up its method.
                     origin.* = origins[rest];
