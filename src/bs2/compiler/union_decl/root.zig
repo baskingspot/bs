@@ -113,6 +113,7 @@ fn result(zir: *const Zir, owner: Inst.Index, body: []const Inst.Index, comptime
             if (zir.instructions.items(.tag)[@backingInt(inner[inner.len - 1])] != .condbr) return unsupported;
         },
         .block_inline => {
+            if (kind == .payload and body.len == 2 and br.operand == i.toRef()) continue;
             if (kind == .value or body.len != 3 or body[0] != i) return unsupported;
             const ptr = zir.instructions.get(@backingInt(body[1]));
             if (ptr.tag != .ptr_type or zir.extraData(Inst.PtrType, ptr.data.ptr_type.payload_index).data.elem_type != i.toRef()) return unsupported;

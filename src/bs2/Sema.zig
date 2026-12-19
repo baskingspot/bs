@@ -748,9 +748,10 @@ const UnionValue = struct {
     active: usize,
     payload: *const Local,
     address: ?UnionSlot = null,
+    comptime_depth: ?u32 = null,
 
     fn borrow(v: *UnionValue, s: *Sema, writable: bool) anyerror!void {
-        if (v.payload.* == .type_value or v.payload.* == .union_slice) return;
+        if (v.payload.* == .type_value or v.payload.* == .function or v.payload.* == .union_slice) return;
         var slot = try s.unionSlot(v.ty, null);
         slot.writable = writable;
         try s.storeUnion(slot, .{ .union_value = v.* });
@@ -13751,6 +13752,7 @@ fn unionPayloadType(s: *Sema, file: *const Files.File, owner: Inst.Index, ref: I
         const i = ty.toIndex() orelse return if (@backingInt(ty) <= @backingInt(Inst.Ref.empty_tuple_type)) ty else error.UnsupportedUnionType;
         switch (p.tag(i)) {
             .int_type, .ptr_type, .array_type, .field_ptr_load => return ty,
+            .block_inline => if (file == s.file and try s.infer(ty, 0, null) == .function_type) return ty else return error.UnsupportedUnionType,
             .extended => return switch (p.data(i).extended.opcode) {
                 .enum_decl, .struct_decl, .tuple_decl, .union_decl => ty,
                 else => error.UnsupportedUnionType,
@@ -14232,6 +14234,11 @@ fn unionInit(s: *Sema, owner: *const UnionType, items: []const aggregate.InitFie
         payload.incomplete_pointer.writable = dest.writable;
         return .{ .union_value = .{ .ty = owner, .active = active, .payload = payload } };
     }
+    if (ty.toIndex()) |proto| if (owner.file.program.tag(proto) == .block_inline) {
+        const expected = try s.infer(ty, depth + 1, null);
+        payload.* = .{ .function = try s.functionElement(operand, expected.function_type, proto) };
+        return .{ .union_value = .{ .ty = owner, .active = active, .payload = payload } };
+    };
     if (try owner.callback(s, ty)) |sig| {
         payload.* = .{ .function_pointer = .{ .signature = sig, .ptr = try s.callbackArgument(operand, sig, depth + 1) } };
         return .{ .union_value = .{ .ty = owner, .active = active, .payload = payload } };
@@ -29730,6 +29737,14 @@ fn bindComptimeRecord(s: *Sema, ref: Inst.Ref, node: Ast.Node.Index, declared: ?
     };
     const rhs = (try p.result(items)).toIndex() orelse return error.UnsupportedBody;
     const literal = try s.readStruct(p, rhs);
+    if (try s.localUnion(declared orelse literal.ty)) |ty| {
+        if (alignment != null or initializer.ast.type_expr.unwrap() != null) return error.UnsupportedBody;
+        var value = try s.unionInit(ty, literal.fields, null, 0);
+        if (value.union_value.payload.* != .function) return error.UnsupportedBody;
+        value.union_value.comptime_depth = s.runtime_depth;
+        try s.locals.put(s.arena, ref, value);
+        return true;
+    }
     const elem = try s.recordElement(declared orelse literal.ty);
     if (elem != .record or (declared != null and initializer.ast.type_expr.unwrap() != null and !std.meta.eql(try s.recordElement(literal.ty), elem))) return error.TypeMismatch;
     for (elem.record.fields) |field| if (field.fixed or field.ty != .scalar) return error.UnsupportedBody;
@@ -33071,6 +33086,18 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
     } else store.lhs;
     const current = s.variables.getPtr(lhs) orelse {
         const p = &s.file.program;
+        if (s.localProjection(lhs)) |field| if (field.obj == .union_value) {
+            const u = field.obj.union_value;
+            if (u.comptime_depth) |level| {
+                if (conditional != null or s.query_depth != 0 or level != s.runtime_depth) return error.RuntimeArgument;
+                if (u.ty.fields.getIndex(field.name) != u.active) return error.TypeMismatch;
+                const fields = [_]aggregate.InitField{.{ .name = field.name, .operand = store.rhs, .field_type = u.ty.fields.values()[u.active] }};
+                var value = try s.unionInit(u.ty, &fields, null, 0);
+                value.union_value.comptime_depth = level;
+                try s.locals.put(s.arena, field.base, value);
+                return;
+            }
+        };
         const payload = if (store.lhs.toIndex()) |i| p.tag(i) == .optional_payload_safe_ptr else false;
         const base = if (payload) p.data(store.lhs.toIndex().?).un_node.operand else store.lhs;
         if (s.locals.get(base)) |local| if (local == .comptime_optional) {
@@ -42655,7 +42682,8 @@ fn externArgument(s: *Sema, arg: Inst.Ref, depth: u32) !?FunctionPointer {
 }
 
 fn functionArgument(s: *Sema, arg: Inst.Ref, depth: u32) !*const Program.Argument.Callback {
-    if (arg.toIndex()) |i| if (error_flow.isCall(s.file.program.tag(i)) or namespace.projection(&s.file.program.zir, arg) != null) {
+    const p = &s.file.program;
+    if (arg.toIndex()) |i| if (error_flow.isCall(p.tag(i)) or (p.tag(i) == .field_ptr_load and s.namespaceOwner(p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data.lhs) != null)) {
         const result = try s.infer(arg, depth, null);
         return if (result == .function) s.callbackKey(result.function) else error.TypeMismatch;
     };
@@ -44510,6 +44538,10 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 const ty = if (obj == .union_slot) obj.union_slot.ty else obj.union_value.ty;
                 if (ty.fields.contains(member)) {
                     const value = try s.loadVariant(obj, member);
+                    if (value == .function) {
+                        selected = value.function;
+                        break :field try p.arguments(call.end, call.data.flags.args_len, &buf);
+                    }
                     if (value != .function_pointer) return error.ExpectedFunction;
                     args.refs = try p.arguments(call.end, call.data.flags.args_len, &buf);
                     return s.indirectCall(value.function_pointer, i, &args, depth, call_context);

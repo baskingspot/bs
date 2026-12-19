@@ -3076,6 +3076,24 @@ test "union tags preserve nominal identity and sparse values across edits" {
     try testing.expectError(error.TypeMismatch, session.compile(head ++ "const x = U{ .a = 2 }; if (x == F.a) return 1; return 0; }", "start"));
 }
 
+test "union function fields keep the checked body across comptime writes" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head =
+        \\export fn start() u8 {
+        \\    const U = union {
+        \\        f: fn () u8,
+        \\        fn a() u8 { return 12; }
+        \\        fn b() u8 { return 30; }
+        \\        fn bad(_: u8) u8 { return 1; }
+        \\    };
+        \\    comptime var x: U = .{ .f = U.a };
+        \\    const first = x.f();
+    ;
+    try tests.checkSource(&session, head ++ "x.f = U.b; if (x.f == U.a) return 0; return first + x.f(); }", "start", 42);
+    try testing.expectError(error.TypeMismatch, session.compile(head ++ "x.f = U.bad; return first; }", "start"));
+}
+
 test "generated union tags continue after explicit values and check the backing range" {
     var session = Session.init(gpa);
     defer session.deinit();
