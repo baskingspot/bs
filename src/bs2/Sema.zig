@@ -22792,6 +22792,47 @@ fn caughtUnionField(s: *Sema, field: Inst.Field) !?Local {
     return selected orelse error.MissingMember;
 }
 
+// AstGen uses array_init for vectors too. Keep the lanes typed until the
+// array conversion checks the length and coerces each source lane.
+fn declaredVector(s: *Sema, index: usize, depth: u32) anyerror!?Local {
+    const p = &s.file.program;
+    const decl = p.decls.values()[index];
+    if (decl.kind != .@"const" or decl.linkage != .normal) return null;
+    const body = decl.value_body orelse return null;
+    const root = (try p.result(body)).toIndex() orelse return null;
+    const ty = switch (p.tag(root)) {
+        .array_init => (try p.arrayInit(root)).ty,
+        .splat => try p.result(decl.type_body orelse return null),
+        else => return null,
+    };
+    const t = ty.toIndex() orelse return null;
+    if (p.tag(t) != .vector_type and p.tag(t) != .decl_val) return null;
+    const enclosing = s.caller.enclosing;
+    defer s.caller.enclosing = enclosing;
+    s.caller.enclosing = null;
+    const baseline = s.baseline;
+    defer s.baseline = baseline;
+    s.baseline = decl.src_node;
+    // Only replay literals. A call or block needs comptime evaluation.
+    for ([_][]const Inst.Index{ decl.type_body orelse &.{}, body }) |instructions| for (instructions) |part| switch (p.tag(part)) {
+        .vector_type, .array_type, .array_type_sentinel, .int_type, .int, .negate, .float, .float128, .break_inline => {},
+        .validate_array_init_ty, .validate_array_init_result_ty, .array_init_elem_type, .array_init, .splat, .splat_op_result_ty, .as_node => {},
+        .decl_val => if (part != t) return null,
+        else => return null,
+    };
+    const vector = try s.literalVector(ty) orelse return null;
+    try p.checkDecl(decl);
+    try s.reads.append(s.arena, .declSource(p, index));
+    const dest = if (decl.type_body) |annotation| try p.result(annotation) else ty;
+    const value = if (p.tag(root) == .splat)
+        try s.vectorSplat(vector, p.storeOperands(root).rhs, depth + 1)
+    else if (dest != ty)
+        try s.arrayLiteral(root, depth + 1, dest, false)
+    else
+        try s.vectorLiteral(vector, (try p.arrayInit(root)).operands, depth + 1);
+    return value;
+}
+
 // Literal and embedded data rebind through bindData. Computed names and
 // pointer coercions also depend on the initializer that produced the view.
 fn declaredSequence(s: *Sema, index: usize, depth: u32) anyerror!?Local {
@@ -22801,9 +22842,24 @@ fn declaredSequence(s: *Sema, index: usize, depth: u32) anyerror!?Local {
     const body = decl.value_body orelse return null;
     const ref = p.result(body) catch return null;
     const root = ref.toIndex() orelse return null;
+    if (p.tag(root) == .array_init or p.tag(root) == .splat) return s.declaredVector(index, depth);
     const slice = p.tag(root) == .slice_start or p.tag(root) == .slice_end;
     const dest = if (decl.type_body) |ty| blk: {
         const annotation = p.result(ty) catch return null;
+        if (annotation.toIndex()) |t| if (p.tag(t) == .array_type or p.tag(t) == .array_type_sentinel) {
+            for (ty) |part| switch (p.tag(part)) {
+                .array_type, .array_type_sentinel, .int_type, .int, .negate, .break_inline => {},
+                else => return null,
+            };
+            const source = p.scalarBody(body) catch return null;
+            if (p.tag(source.toIndex() orelse return null) != .decl_val) return null;
+            const from = p.decls.getIndex(try p.declName(source)) orelse return null;
+            const vector = try s.declaredVector(from, depth) orelse return null;
+            try p.checkDecl(decl);
+            try s.reads.append(s.arena, .declSource(p, index));
+            const value = try s.checkArrayValue(annotation, vector);
+            return value;
+        };
         if (ty.len != 1 and !(ty.len == 2 and ty[0].toRef() == annotation)) return null;
         const ptr = (pointer.decode(&p.zir, annotation) catch return null) orelse return null;
         if (ptr.elem != .u8_type or !ptr.passing.isMany() or ptr.passing.isC()) return null;

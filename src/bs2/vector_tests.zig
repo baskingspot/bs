@@ -1442,6 +1442,26 @@ test "runtime array vector conversions require the entire lane range in both dir
     }
 }
 
+test "array conversions read edited file vector lanes at runtime and comptime" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\const b: [3]f64 = floats;
+        \\fn get(i: usize) u8 {
+        \\    const a: [3]i32 = ints;
+        \\    return @intCast(a[i] + @as(i32, @intFromFloat(b[i])));
+        \\}
+        \\export fn start() u8 { return get(1) + comptime get(2); }
+    ;
+    const ints = "const ints: @Vector(3, i16) = .{ 5, -2, 40 };\n";
+    const floats = "const floats = @Vector(3, f32){ 0.5, 7.5, -3.25 };\n";
+    try tests.checkSource(&s, ints ++ floats ++ body, "start", 42);
+    try tests.checkSource(&s, "const ints: @Vector(3, i16) = .{ 5, -4, 47 };\n" ++ floats ++ body, "start", 47);
+    try tests.checkSource(&s, ints ++ floats ++ body, "start", 42);
+    try tests.checkSource(&s, ints ++ "const floats = @Vector(3, f32){ 0.5, 7.5, -6.25 };\n" ++ body, "start", 39);
+    try testing.expectError(error.ArrayLengthMismatch, s.begin(ints ++ "export fn start() i16 { const a: [2]i16 = ints; return a[0]; }", "start"));
+}
+
 test "array vector conversions check length and distinguish bool from u1" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
