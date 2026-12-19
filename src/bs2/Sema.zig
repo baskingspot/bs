@@ -34713,21 +34713,26 @@ fn optionalScalarType(ty: Program.TypeValue) !?Program.TypeValue {
 fn typeBinding(s: *Sema, target: Inst.Ref) !Local {
     const p = &s.file.program;
     const ref = try Program.generic.castTarget(p.zir, target);
-    // Evaluate a sibling type alias such as Tag(U) in this scope so the
-    // result shares U's nominal tag with calls returning that union.
-    if (s.localOwner()) |owner| if (p.declName(ref) catch null) |name| {
-        if (try names.findMember(&p.zir, .checked, p.zir.typeDecls(owner), name)) |member| {
-            const decl = p.zir.getDeclaration(member);
-            if (decl.kind == .@"const" and decl.type_body == null) if (decl.value_body) |body| {
-                const root = try p.result(body);
-                if (Program.generic.directCall(p.zir, body[0 .. body.len - 1], root, &.{}) catch null) |_| {
-                    try p.checkDecl(decl);
-                    try s.bindLocal(root);
-                    return s.locals.get(root) orelse error.TypeMismatch;
-                }
-            };
-        }
-    };
+    // Resolve a sibling alias like Tag(U) in the frame that owns U.
+    if (s.localOwner() != null) alias: {
+        const name = p.declName(ref) catch break :alias;
+        const found = try s.caller.lookup(name);
+        if (found != .sibling) break :alias;
+        const decl = p.zir.getDeclaration(found.sibling);
+        if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) break :alias;
+        const body = decl.value_body orelse break :alias;
+        const root = p.result(body) catch break :alias;
+        _ = Program.generic.directCall(p.zir, body[0 .. body.len - 1], root, &.{}) catch break :alias;
+        try p.checkDecl(decl);
+        if (s.projection_depth >= 64) return error.ExpressionTooDeep;
+        s.projection_depth += 1;
+        defer s.projection_depth -= 1;
+        const baseline = s.baseline;
+        defer s.baseline = baseline;
+        s.baseline = decl.src_node;
+        try s.bindLocal(root);
+        return s.locals.get(root) orelse error.TypeMismatch;
+    }
     if (ref == .anyerror_type) return .{ .error_set = .all };
     if (s.extended_argument) |arg| if (arg.call == ref) return .{ .type_value = .{ .ref = arg.ty } };
     if (s.extended_result) |ty| if (ref.toIndex()) |i| {

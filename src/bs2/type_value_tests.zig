@@ -2814,6 +2814,35 @@ test "union result peers keep the payload and coerce to the declared tag" {
     try tests.checkSource(&session, source, "start", 66);
 }
 
+test "union call results coerce only to their own generated tag" {
+    var session = Session.init(gpa);
+    defer session.deinit();
+    const head = reflect_tag ++
+        \\export fn start() u8 {
+        \\    const S = struct {
+        \\        const U = union(enum(u8)) { off = 9, on: u8 = 33 };
+        \\        const Other = union(enum(u8)) { off = 9, on: u8 = 33 };
+        \\        fn off() U { return .off; }
+        \\        fn on() U { return .{ .on = 7 }; }
+        \\        const E = Tag(
+    ;
+    const tail =
+        \\        );
+        \\        fn read() u8 {
+        \\            var x: E = off();
+        \\            _ = &x;
+        \\            var y: E = on();
+        \\            _ = &y;
+        \\            return @backingInt(x) + @backingInt(y);
+        \\        }
+        \\    };
+        \\    return S.read();
+        \\}
+    ;
+    try tests.checkSource(&session, head ++ "U" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, session.compile(head ++ "Other" ++ tail, "start"));
+}
+
 test "explicit union parameter preserves its tag through a checked call" {
     var session = Session.init(gpa);
     defer session.deinit();
