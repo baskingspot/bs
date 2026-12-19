@@ -11726,16 +11726,19 @@ fn factoryAliasScope(s: *Sema, file: *const Files.File, factory: Program.Factory
 }
 
 fn parameterUnion(s: *Sema, param: Inst.Index, arg: Program.Argument.UnionArg, enclosing: ?Program.Enclosing) anyerror!Local {
-    const params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = enclosing };
-    const resolved = try params.namedComptimeType(try s.file.program.parameterType(param));
-    if (resolved != .value or resolved.value != .union_type) return error.TypeMismatch;
-    const ty = resolved.value.union_type;
+    const ty = if (arg.self_owner) |owner| try s.namedUnion(s.file, owner) else blk: {
+        const params: NamedParams = .{ .sema = s, .file = s.file, .enclosing = enclosing };
+        const resolved = try params.namedComptimeType(try s.file.program.parameterType(param));
+        if (resolved != .value or resolved.value != .union_type) return error.TypeMismatch;
+        break :blk resolved.value.union_type;
+    };
     const active = ty.fields.getIndex(arg.member) orelse return error.MissingMember;
     const payload = try s.arena.create(Local);
     payload.* = switch (arg.payload) {
         .empty => .void_value,
         .scalar => |v| try s.scalarBinding(v),
         .string => |str| try s.comptimeBytes(str.view()),
+        .type_value => |v| .{ .type_value = v },
     };
     return .{ .union_value = .{ .ty = ty, .active = active, .payload = payload } };
 }
@@ -42146,7 +42149,9 @@ fn comptimeUnion(s: *Sema, call: Inst.Index, arg: Inst.Ref, expected: *const Uni
         result.payload = .{ .string = try s.storageView(u.payload.sequence) };
         return .{ .union_arg = result };
     }
-    if (u.payload.* != .void_value) {
+    if (u.payload.* == .type_value) {
+        result.payload = .{ .type_value = u.payload.type_value };
+    } else if (u.payload.* != .void_value) {
         const ty, const ref = try s.localWord(u.payload.*);
         const word = s.values.items[ref];
         if (word.kind != .constant) return error.RuntimeArgument;
@@ -45009,6 +45014,17 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             } else if (param.is_comptime and !param.optional and param.ty == .parameter and instance[param.ty.parameter] == .inline_enum) blk: {
                 const e = instance[param.ty.parameter].inline_enum;
                 break :blk try named.inlineEnum(index, i, e, try s.enumArgument(i, arg, depth + 1, e));
+            } else if (param.is_comptime and !param.optional and param.ty == .ref and names.isThis(&callee.zir, param.ty.ref) and
+                decl.enclosing != null and callee.data(decl.enclosing.?.owner).extended.opcode == .union_decl)
+            blk: {
+                const owner = decl.enclosing.?.owner;
+                const union_ty = if (decl.file == s.file and s.locals.contains(owner.toRef()))
+                    try s.localUnionDecl(owner)
+                else
+                    try s.namedUnion(decl.file, owner);
+                var value = try s.comptimeUnion(i, arg, union_ty, depth + 1);
+                value.union_arg.self_owner = owner;
+                break :blk value;
             } else if (Program.Signature.namedComptime(callee, param)) blk: {
                 const resolved = try named.namedComptimeType(param.ty.ref);
                 if (resolved == .source_location) {

@@ -265,6 +265,10 @@ pub const Decl = struct {
                     .empty => try name.writer.writeByte('z'),
                     .scalar => |v| try writeValue(&name.writer, v),
                     .string => |str| try name.writer.print("s{d}:{d}:{x}:", .{ str.start, str.len, str.base }),
+                    .type_value => |ty| {
+                        try name.writer.writeByte('T');
+                        try writeType(&name.writer, ty);
+                    },
                 }
             },
             .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector => unreachable,

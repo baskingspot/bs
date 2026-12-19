@@ -4249,10 +4249,12 @@ pub const Argument = union(enum) {
     // its ordinal or storage bytes: even an extern union has an active field.
     pub const UnionArg = struct {
         member: []const u8,
-        payload: union(enum) { empty, scalar: ScalarArgument, string: String },
+        payload: union(enum) { empty, scalar: ScalarArgument, string: String, type_value: TypeValue },
+        // A captured @This() refers to the union, not the returned namespace.
+        self_owner: ?Inst.Index = null,
 
         fn same(a: UnionArg, b: UnionArg) bool {
-            if (!std.mem.eql(u8, a.member, b.member)) return false;
+            if (a.self_owner != b.self_owner or !std.mem.eql(u8, a.member, b.member)) return false;
             return switch (a.payload) {
                 .string => |str| b.payload == .string and Argument.sameCapture(.{ .string = str }, .{ .string = b.payload.string }),
                 else => std.meta.eql(a.payload, b.payload),
@@ -6019,7 +6021,8 @@ pub const Signature = struct {
             return;
         }
         if (arg == .union_arg) {
-            if (param.optional or !namedComptime(p, param)) return error.UnsupportedSignature;
+            if (param.optional or !param.is_comptime or param.ty != .ref) return error.UnsupportedSignature;
+            if (!namedComptime(p, param) and !names.isThis(&p.zir, param.ty.ref)) return error.UnsupportedSignature;
             return;
         }
         if (arg == .enum_arg) {

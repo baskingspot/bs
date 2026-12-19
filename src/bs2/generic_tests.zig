@@ -563,6 +563,26 @@ test "a type switch selects a comptime integer return before the value switch" {
     , "start", 2);
 }
 
+test "a union method specializes on the captured type even without payload bytes" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const U = union(enum) {
+        \\        T: type, N: void,
+        \\        fn Key(comptime q: @This()) type {
+        \\            return struct { fn get() type { return q.T; } };
+        \\        }
+        \\    };
+        \\    const A = U.Key(U{ .T = u32 });
+        \\    const B = U.Key(U{ .T = u64 });
+        \\    if (A == B or A != U.Key(.{ .T = u32 })) return 1;
+        \\    if (B.get() != u64 or A.get() != u32) return 2;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "comptime unions preserve the declared type, active field and payload" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
