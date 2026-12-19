@@ -517,6 +517,26 @@ test "identical factory files own distinct declarations" {
     }, "start", 42);
 }
 
+test "record array children compare unequal to primitive types in either order" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Named = struct { n: u8 };
+        \\fn choose(comptime T: type) u8 {
+        \\    const size: u8 = if (T == u8) 1 else 20;
+        \\    return if (u8 != T) size else size + 1;
+        \\}
+        \\inline fn child(a: anytype) u8 {
+        \\    const T = @TypeOf(a);
+        \\    return choose(@typeInfo(T).array.child);
+        \\}
+        \\export fn start() u8 {
+        \\    const A = struct { n: u8 };
+        \\    return child([1]A{.{ .n = 1 }}) + choose(Named) + choose(u8);
+        \\}
+    , "start", 42);
+}
+
 test "a typed function alias checks the prototype and calls the original declaration" {
     const body =
         \\export fn start() u8 {

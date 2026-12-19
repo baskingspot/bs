@@ -36307,6 +36307,11 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             const b = s.nominalIdentity(right) orelse return error.TypeMismatch;
             return .{ .known = std.meta.eql(a, b) == (op == .eq) };
         }
+        if (left == .type_value or right == .type_value) {
+            const ty = if (left == .type_value) left.type_value else right.type_value;
+            const peer = if (left == .type_value) right else left;
+            if (ty != .tuple_record and (peer == .struct_type or peer == .record_type)) return .{ .known = op == .neq };
+        }
         if (left == .struct_type or right == .struct_type) {
             if (left == .struct_type and right == .struct_type and left.struct_type == .reified and right.struct_type == .reified)
                 return .{ .known = left.struct_type.reified.sameType(right.struct_type.reified) == (op == .eq) };
