@@ -4310,6 +4310,7 @@ pub const Option = struct {
     pub const Value = union(enum) {
         boolean: bool,
         integer: struct { ty: Int, number: i128 },
+        endian: std.lang.Endian,
         tag: struct { owner: []const u8, member: []const u8 },
         optional_bytes: ?[]const u8,
     };
@@ -4763,7 +4764,7 @@ pub const Argument = union(enum) {
     many_payload: union(enum) { address: u64, literal: []const u8 },
     vector_array_arg: struct { ty: TypeValue.VectorArray, bytes: []const u8 },
     tuple_layout: struct { layout: Layout, pointers: ?[]const TuplePointer = null },
-    options: struct { schema: []const u8, fields: []const Option },
+    options: struct { schema: []const u8, fields: []const Option, borrowed: bool = false },
     // Expanded tuple arguments borrow the caller's fields. A reference
     // additionally retains the address, even for a zero-bit tuple.
     inline_tuple: ?ir.Ref,
@@ -5103,6 +5104,10 @@ pub fn genericSignature(p: *const Program, decl: Decl, scratch: Allocator, resol
                 const i = arg.ty.ref.toIndex() orelse continue;
                 if (generic.capturedName(p.zir, captures, i) != null) continue;
                 errdefer site.* = .{ .parameter = index };
+                if (generic.captureSlot(p.zir, i)) |slot| {
+                    const capture = try c.factory.capture(p, slot);
+                    if (capture == .record_type or capture == .inline_struct) continue;
+                }
                 if (try c.factory.typeCapture(p, i)) |ref| arg.ty.ref = ref;
             }
         };
@@ -5940,7 +5945,7 @@ pub fn factoryArguments(callee: *const Program, spec: generic.Signature, args: [
             const bits: u64 = switch (try p.scalarOption(ty, ref)) {
                 .boolean => |b| @intFromBool(b),
                 .integer => |v| @intCast(v.number & ty.storage().mask()),
-                .tag, .optional_bytes => unreachable,
+                .tag, .endian, .optional_bytes => unreachable,
             };
             arg.* = .{ .value_arg = .{ .ty = ty, .value = .{ .bits = bits } } };
         }
@@ -6788,7 +6793,9 @@ pub const Signature = struct {
         }
         if (param.ty != .parameter) return null;
         const arg = sig.instance[param.ty.parameter];
-        if (arg != .type_arg or arg.type_arg != .array) return null;
+        if (arg != .type_arg) return null;
+        if (arg.type_arg == .array_pointer) return arg.type_arg.array_pointer;
+        if (arg.type_arg != .array) return null;
         const array = arg.type_arg.array;
         return .{ .ty = array.ty, .mode = .value, .sentinel = array.sentinel, .alignment = null, .allow_zero = false };
     }
@@ -6996,6 +7003,14 @@ pub const Signature = struct {
                 if (ty == .type_arg and ty.type_arg == .pointer and param.ty.slice.sentinel == null) {
                     sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
                     return sig.nestedSlice(index, try Element.Slice.fromInfo(ty.type_arg.pointer));
+                }
+                if (ty == .type_arg and ty.type_arg == .array and param.ty.slice.sentinel == null) {
+                    const a = ty.type_arg.array;
+                    const shape: NestedArray = .{ .len = 0, .elem = .{ .row = .{ .leaf = a.ty, .rows = null, .sentinel = a.sentinel } } };
+                    sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
+                    sig.nested_arrays.set(index);
+                    sig.aggregate_info[index] = .{ .nested_array = try shape.intern(p.local_records) };
+                    return;
                 }
                 if (ty == .type_arg and ty.type_arg == .single_pointer and param.ty.slice.sentinel == null) {
                     sig.passing[index] = if (param.ty.slice.writable) .mutable_slice else .slice;
@@ -8224,6 +8239,7 @@ fn namedResult(p: *const Program, ref: Inst.Ref, wrapper: @FieldType(generic.Sig
     }
     if (!p.namedSignatureType(i) and namespace.structIndex(&p.zir, ref) == null) return null;
     if (@TypeOf(resolver) != @TypeOf(null) and context != null and p.tag(i) == .decl_val) {
+        if (wrapper == .plain) if (try p.taggedResult(ref, resolver)) |tagged| return .{ .tagged = tagged };
         if (try resolver.memberSignatureType(context.?.factory, ref, .result)) |ty| {
             if (ty == .vector_array) {
                 const a = ty.vector_array;

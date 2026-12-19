@@ -1158,7 +1158,7 @@ const Reader = struct {
                         if (cast.dest_type != i.toRef() and (cast.operand != i.toRef() or body[consumer].toRef() != value)) return error.UnsupportedExpression;
                     },
                     .size_of, .bit_size_of, .align_of, .type_info => if (query.data.un_node.operand != i.toRef()) return error.UnsupportedExpression,
-                    .bitcast => if (r.zir.extraData(Inst.Bin, query.data.pl_node.payload_index).data.lhs != i.toRef()) return error.UnsupportedExpression,
+                    .bitcast, .int_cast, .truncate => if (r.zir.extraData(Inst.Bin, query.data.pl_node.payload_index).data.lhs != i.toRef()) return error.UnsupportedExpression,
                     .reify_int, .vector_type => {
                         const bin = r.zir.extraData(Inst.Bin, query.data.pl_node.payload_index).data;
                         if (bin.lhs != i.toRef() and bin.rhs != i.toRef()) return error.UnsupportedExpression;

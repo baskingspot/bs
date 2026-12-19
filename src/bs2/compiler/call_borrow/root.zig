@@ -10,6 +10,48 @@ const ir = @import("ir");
 
 pub const Descriptor = enum { constant, input, unknown };
 
+// A slot accessor either projects its pointer argument directly or loads
+// the pointer from a by-value receiver. Never treat the copy as the slot.
+pub fn returnsSlot(f: ir.Function, indirect: bool) bool {
+    var found = false;
+    for (f.blocks) |block| {
+        if (block.exit != .ret) continue;
+        var base = f.values[block.exit.ret].kind;
+        if (base == .binary and base.binary.op == .add and f.values[base.binary.rhs].kind == .constant)
+            base = f.values[base.binary.lhs].kind;
+        if (indirect) {
+            if (base != .load or base.load.offset != 0) return false;
+            base = f.values[base.load.ptr].kind;
+        }
+        if (base != .parameter or base.parameter != 0) return false;
+        found = true;
+    }
+    return found;
+}
+
+// Follow the receiver's first word only while the copy is private. An
+// unrelated constructor can run between its initialization and the call.
+pub fn slotInput(values: []const ir.Value, args: []const ir.Ref, blocks: []const ir.Block, receiver: ir.Ref) ?ir.Ref {
+    if (blocks.len != 0 and blocks[blocks.len - 1].end > receiver) return null;
+    if (values[receiver].kind != .alloc) return null;
+    var input: ?ir.Ref = null;
+    for (values[receiver + 1 ..]) |v| switch (v.kind) {
+        .constant, .alloc, .data => {},
+        .store => |st| {
+            if (st.value == receiver) return null;
+            if (st.ptr != receiver) continue;
+            if (input != null or st.offset != 0 or v.width != .qword or values[st.value].kind != .parameter) return null;
+            input = st.value;
+        },
+        .call => |c| {
+            if (c.target != null or c.abi.extended_result != null) return null;
+            if (std.mem.findScalar(ir.Ref, args[c.start..][0..c.len], receiver) != null) return null;
+        },
+        else => return null,
+    };
+    return input;
+}
+
 // The hidden result follows the slice's two input words. Each return must
 // write both words verbatim. Later fields may call scalar constructors
 // or copy subrecords, but cannot overwrite the returned descriptor.
@@ -449,10 +491,39 @@ fn addressSource(f: ir.Function, ref: ir.Ref) bool {
     return f.values[ref].kind == .alloc or f.values[ref].kind == .parameter;
 }
 
+pub const Projection = struct {
+    base: ir.Ref,
+    region: union(enum) { field: u32, descriptors },
+
+    // Only one checked index, in units of complete descriptors, can
+    // produce an alias. The scan rejects any other address calculation.
+    fn names(p: Projection, f: ir.Function, ref: ir.Ref) bool {
+        if (ref == p.base) return true;
+        if (p.region == .field or ref < p.base) return false;
+        const k = f.values[ref].kind;
+        return k == .binary and k.binary.lhs == p.base;
+    }
+
+    fn passed(p: Projection, f: ir.Function, args: []const ir.Ref) bool {
+        for (args) |arg| if (p.names(f, arg)) return true;
+        return false;
+    }
+
+    fn index(p: Projection, f: ir.Function, b: @FieldType(@FieldType(ir.Value, "kind"), "binary")) bool {
+        if (p.region != .descriptors or b.lhs != p.base or b.op != .add or b.pointer_check != .offset) return false;
+        const offset = f.values[b.rhs].kind;
+        if (offset == .constant) return offset.constant % 16 == 0;
+        if (offset != .binary or offset.binary.op != .mul) return false;
+        const stride = f.values[offset.binary.rhs].kind;
+        return stride == .constant and stride.constant == 16;
+    }
+};
+
 // A mixed record may hold both stack and caller pointers. Check every
 // use of its allocation, including writes on back edges. A direct call
 // also needs the resolved callee's retention check on each revision.
-pub fn externalField(f: ir.Function, base: ir.Ref, offset: u32, bindings: anytype, site: anytype) bool {
+pub fn externalField(f: ir.Function, p: Projection, bindings: anytype, site: anytype) bool {
+    const base = p.base;
     if (f.values[base].kind != .alloc) return false;
     var found = false;
     var binding: usize = 0;
@@ -462,9 +533,10 @@ pub fn externalField(f: ir.Function, base: ir.Ref, offset: u32, bindings: anytyp
             const index = binding;
             if (c.target == null) binding += 1;
             if (i < base) continue;
-            if (c.target == base or (c.abi.extended_result != null and c.abi.extended_result.?.ptr == base)) return false;
+            if (c.target) |target| if (p.names(f, target)) return false;
+            if (c.abi.extended_result) |result| if (p.names(f, result.ptr)) return false;
             const args = f.arguments[c.start..][0..c.len];
-            if (std.mem.findScalar(ir.Ref, args, base) == null) continue;
+            if (!p.passed(f, args)) continue;
             if (c.target != null or index >= bindings.len) return false;
             const dep = &bindings[index].dependency;
             if (dep.kind != .call or dep.function_address or dep.kind.call.c_abi) return false;
@@ -472,7 +544,7 @@ pub fn externalField(f: ir.Function, base: ir.Ref, offset: u32, bindings: anytyp
             // this word as bytes. Require proof for every occurrence.
             if (site) |location| {
                 dep.check_retention = location;
-                for (args, 0..) |arg, slot| if (arg == base) {
+                for (args, 0..) |arg, slot| if (p.names(f, arg)) {
                     dep.require_unused.set(slot);
                 };
             }
@@ -480,28 +552,38 @@ pub fn externalField(f: ir.Function, base: ir.Ref, offset: u32, bindings: anytyp
         else => if (i > base) switch (v.kind) {
             .constant, .alloc, .loop_param, .merge, .load, .overflow, .return_address, .thread_pointer => {},
             .store => |st| {
-                if (st.value == base) return false;
-                if (st.ptr != base or st.offset >= offset + 8 or st.offset + @backingInt(v.width) / 8 <= offset) continue;
+                if (p.names(f, st.value)) return false;
+                if (!p.names(f, st.ptr)) continue;
+                const offset = switch (p.region) {
+                    .field => |offset| offset,
+                    .descriptors => blk: {
+                        if (st.offset % 8 != 0 or v.width != .qword) return false;
+                        break :blk st.offset & ~@as(u32, 15);
+                    },
+                };
+                if (st.offset >= offset + 8 or st.offset + @backingInt(v.width) / 8 <= offset) continue;
                 if (!st.nonlocal_pointer or st.offset != offset or v.width != .qword) return false;
                 found = true;
             },
-            .binary => |b| if (b.lhs == base or b.rhs == base) return false,
-            .shift => |b| if (b.operand == base or b.count == base) return false,
-            .bounds => |b| if (b.index == base or b.len == base) return false,
-            inline .narrow, .narrow_signed, .unary => |n| if (n.operand == base) return false,
-            .copy, .widen, .widen_signed, .nonnegative, .check_exact, .check_overflow => |ref| if (ref == base) return false,
+            .binary => |b| if (p.names(f, b.rhs) or (p.names(f, b.lhs) and !p.index(f, b))) return false,
+            .shift => |b| if (p.names(f, b.operand) or p.names(f, b.count)) return false,
+            .bounds => |b| if (p.names(f, b.index) or p.names(f, b.len)) return false,
+            inline .narrow, .narrow_signed, .unary => |n| if (p.names(f, n.operand)) return false,
+            .copy, .widen, .widen_signed, .nonnegative, .check_exact, .check_overflow => |ref| if (p.names(f, ref)) return false,
             // A failed try records the return site in the separate error trace.
-            .trace_push => |status| if (status == base) return false,
-            .copy_bytes => |c| if (c.src == base or c.dst == base) return false,
+            .trace_save, .error_trace => {},
+            .trace_push, .trace_restore => |ref| if (p.names(f, ref)) return false,
+            .copy_bytes => |c| if (p.names(f, c.src) or p.names(f, c.dst)) return false,
+            .poison => |c| if (p.names(f, c.dst) or p.names(f, c.bytes)) return false,
             else => return false,
         },
     };
     for (f.blocks) |block| switch (block.exit) {
-        .enter, .repeat => |t| if (std.mem.findScalar(ir.Ref, f.arguments[t.start..][0..t.len], base) != null) return false,
+        .enter, .repeat => |t| if (p.passed(f, f.arguments[t.start..][0..t.len])) return false,
         .jump => |j| if (j.len == 1) {
-            if (j.value == base) return false;
-        } else if (std.mem.findScalar(ir.Ref, f.arguments[j.value..][0..j.len], base) != null) return false,
-        .ret => |ref| if (ref == base) return false,
+            if (p.names(f, j.value)) return false;
+        } else if (p.passed(f, f.arguments[j.value..][0..j.len])) return false,
+        .ret => |ref| if (p.names(f, ref)) return false,
         .branch, .trap => {},
     };
     return found;
@@ -570,6 +652,46 @@ pub const Expansion = struct {
 
     pub fn unused(f: Expansion) bool {
         return f.required.subsetOf(scanInputs(f, .unused, null));
+    }
+
+    // Direct calls keep their replay checks. An indirect call has no
+    // binding to check, so require both its target and arguments to come
+    // from the live inputs, never the address of the handle copy itself.
+    pub fn lendsInputs(f: Expansion, handle: ir.Ref) bool {
+        if (f.required.subsetOf(scanInputs(f, .forward, null))) return true;
+        if (f.result == handle) return false;
+        var indirect = false;
+        for (f.values) |v| switch (v.kind) {
+            .load, .constant, .data, .bounds => {},
+            .binary => |op| if (op.lhs == handle or op.rhs == handle) return false,
+            .call => |c| {
+                if (c.variadic or c.abi.extended_result != null or !f.inputField(c.target orelse return false)) return false;
+                for (f.arguments[c.start..][0..c.len]) |arg| {
+                    if (arg == handle) return false;
+                    if (std.mem.indexOfScalar(ir.Ref, f.inputs, arg) != null or f.inputField(arg)) continue;
+                    if (arg < f.first) return false;
+                    switch (f.values[arg - f.first].kind) {
+                        .constant, .data => {},
+                        else => return false,
+                    }
+                }
+                indirect = true;
+            },
+            // Allow recording a byte returned by the callback, not
+            // publishing an address loaded from another input.
+            .store => |st| {
+                if (v.width != .byte or st.value < f.first) return false;
+                const source = f.values[st.value - f.first];
+                if (source.width != .byte or source.kind != .call) return false;
+            },
+            else => return false,
+        };
+        return indirect;
+    }
+
+    fn inputField(f: Expansion, ref: ir.Ref) bool {
+        const base = f.loadBase(ref) orelse return false;
+        return std.mem.indexOfScalar(ir.Ref, f.inputs, base) != null;
     }
 
     pub fn readsAddress(f: Expansion, slot: usize) bool {
@@ -656,7 +778,7 @@ pub const Expansion = struct {
     }
 };
 
-const Scan = enum { unused, bytes, scalar, record, address };
+const Scan = enum { unused, bytes, scalar, record, address, forward };
 
 fn scanInputs(f: anytype, comptime mode: Scan, bytes: ?*ByteUses) Inputs {
     const expanded = @TypeOf(f) == Expansion;
@@ -671,6 +793,7 @@ fn scanInputs(f: anytype, comptime mode: Scan, bytes: ?*ByteUses) Inputs {
         .call => |c| {
             if (expanded and c.target != null) return .empty;
             if (c.abi.extended_result) |result| scan.use(result.ptr);
+            if (mode == .forward) continue;
             if (!expanded) if (bytes) |uses| {
                 if (c.target != null or c.variadic or c.len == 0 or uses.len != 0) return .empty;
                 for (f.arguments[c.start..][0..c.len], 0..) |arg, i| {
@@ -710,6 +833,11 @@ fn scanInputs(f: anytype, comptime mode: Scan, bytes: ?*ByteUses) Inputs {
         },
         // The bound can trap but only the index flows to the result.
         .bounds => |b| scan.use(b.index),
+        .shift => |shift| {
+            if (mode != .forward) return .empty;
+            scan.use(shift.operand);
+            scan.use(shift.count);
+        },
         .narrow => |n| scan.use(n.operand),
         .trace_push, .trace_restore => |ref| if (expanded or mode == .scalar or mode == .address) scan.use(ref) else return .empty,
         .trace_save => if (!expanded and mode != .scalar and mode != .address) return .empty,

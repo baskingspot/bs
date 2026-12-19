@@ -359,6 +359,7 @@ pub const Decl = struct {
                     switch (field.value) {
                         .boolean => |v| try name.writer.writeByte(if (v) 't' else 'f'),
                         .integer => |v| try name.writer.print("i{d}:{d};", .{ @backingInt(v.ty), v.number }),
+                        .endian => |v| try name.writer.writeByte(if (v == .little) 'l' else 'b'),
                         .tag => |t| try name.writer.print("e{d}:{s}{d}:{s}", .{ t.owner.len, t.owner, t.member.len, t.member }),
                         .optional_bytes => |v| if (v) |bytes| try name.writer.print("s{x}:", .{bytes}) else try name.writer.writeByte('n'),
                     }

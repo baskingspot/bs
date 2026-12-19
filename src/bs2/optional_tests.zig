@@ -53,8 +53,14 @@ test "guarded null breaks skip the fallible optional record initializer" {
         \\    const p = pair orelse return 7;
         \\    return p.x + p.y;
         \\}
+        \\fn checked(n: u8) u8 {
+        \\    return read(n) catch |err| {
+        \\        if (err != error.Bad) return 100;
+        \\        return 11;
+        \\    };
+        \\}
         \\export fn start() u8 {
-        \\    return (read(0) catch 100) + (read(1) catch 100) + (read(2) catch 11) + (read(4) catch 100);
+        \\    return checked(0) + checked(1) + checked(2) + checked(4);
         \\}
     , "start", 36);
 }

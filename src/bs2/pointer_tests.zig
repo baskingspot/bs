@@ -8310,6 +8310,67 @@ test "a typed receiver can fill local bytes but cannot publish them through its 
     try tests.checkSource(&s, head ++ "b[0] = 4; b[1] = h.n; }", "start", 41);
 }
 
+test "retention follows the installed callback rather than an overridden default" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const View = struct { bytes: []u8 };
+        \\const T = struct { cb: *const fn(*anyopaque) u8 = lend };
+        \\const R = struct { ops: *const T };
+        \\fn safe(_: *anyopaque) u8 { return 42; }
+        \\fn lend(q: *anyopaque) u8 {
+        \\    var bytes = [_]u8{ 7, 42 };
+        \\    var v = View{ .bytes = &bytes };
+        \\    return save(q, &v);
+        \\}
+        \\fn save(q: *anyopaque, v: *View) u8 {
+        \\    const out: *View = @ptrCast(@alignCast(q));
+        \\    out.bytes = v.bytes;
+        \\    return v.bytes[1];
+        \\}
+        \\export fn start() u8 {
+        \\    var buf = [_]u8{ 1, 2 };
+        \\    var out = View{ .bytes = &buf };
+        \\    const r = R{ .ops = &.{
+    ;
+    const tail = "} }; return r.ops.cb(&out); }";
+    const overridden = head ++ ".cb = safe" ++ tail ++
+        \\fn expose(q: *anyopaque) callconv(.c) u8 { return lend(q); }
+    ;
+    try tests.checkSource(&s, overridden, "start", 42);
+    const gpa = testing.allocator;
+    const obj = try @import("elf_relocatable").link(gpa, &.{.{
+        .name = "external",
+        .code = &.{ 0xe8, 0, 0, 0, 0, 0xc3 },
+        .calls = &.{.call("root.zig_lend", 1)},
+        .file = "external.s",
+        .line = 1,
+    }}, &.{});
+    defer gpa.free(obj);
+    // The Zig object writer reserves ':' for local definitions. An input
+    // object can still reference that spelling as an undefined ELF symbol.
+    const label = std.mem.find(u8, obj, "root.zig_lend\x00").?;
+    obj[label + "root.zig".len] = ':';
+    const inputs = [_]Session.LinkInput{.{ .name = "external.o", .bytes = obj }};
+    for ([_][]const u8{ "safe", "lend", "safe" }) |target| {
+        @memcpy(obj[label + "root.zig:".len ..][0..4], target);
+        try s.begin(overridden, "start");
+        try testing.expect(s.state == .relink);
+        if (std.mem.eql(u8, target, "lend")) {
+            try testing.expectError(error.UnsupportedBody, s.finishWithInputs(&inputs, &.{}));
+        } else {
+            const image = try s.finishWithInputs(&inputs, &.{});
+            defer gpa.free(image);
+            if (tests.native) try tests.execute(image, .{ .exited = 42 });
+        }
+    }
+    inline for (.{ "strong", "weak" }) |linkage| {
+        try testing.expectError(error.UnsupportedBody, s.begin(overridden ++ "comptime { @export(&expose, .{ .name = \"exposed\", .linkage = ." ++ linkage ++ " }); }", "start"));
+    }
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ tail, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ ".cb = lend" ++ tail, "start"));
+}
+
 test "a reused caller lends a local view only while the opaque destination is unused" {
     const head =
         \\const View = struct { bytes: []u8 };
@@ -8525,6 +8586,74 @@ test "a checked dispatch can consume a caller-backed message slice through an ex
         try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
     }
     try tests.checkSource(&s, head ++ "dispatch(&b, h); b.bytes[0] -= 3;" ++ tail, "start", 39);
+}
+
+test "an expanded call lends a named reader beside a copied handle" {
+    const head =
+        \\const Io = struct { ctx: *anyopaque, send: *const fn (*anyopaque, []const u8) void };
+        \\const Reader = struct { buf: []u8, take: *const fn (*Reader) u8 };
+        \\fn take(r: *Reader) u8 { return r.buf[0]; }
+        \\fn send(p: *anyopaque, bytes: []const u8) void {
+        \\    const out: *u8 = @ptrCast(p);
+        \\    out.* = bytes[0];
+        \\}
+        \\inline fn parse(io: Io, r: *Reader) u8 {
+        \\    const x = r.take(r);
+    ;
+    const tail =
+        \\    return x;
+        \\}
+        \\export fn start() u8 {
+        \\    var out: u8 = 0;
+        \\    const x = read(.{ .ctx = &out, .send = send });
+        \\    return x + out;
+        \\}
+        \\fn read(io: Io) u8 {
+        \\    var buf = [_]u8{7};
+        \\    var reader = Reader{ .buf = &buf, .take = take };
+        \\    return parse(io, &reader);
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "io.send(io.ctx, r.buf);" ++ tail, "start", 14);
+    const temporary = head ++ "io.send(io.ctx, &.{x});" ++ tail;
+    try testing.expectError(error.UnsupportedBody, s.begin(temporary, "start"));
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(temporary, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    try tests.checkSource(&s, head ++ "io.send(io.ctx, \"!\");" ++ tail, "start", 40);
+}
+
+test "forwarding a copied handle beside an embedded reader rechecks the helper" {
+    const head =
+        \\const Handle = struct { ctx: *anyopaque, send: *const fn (*anyopaque, []const u8) void };
+        \\const Reader = struct { bytes: []u8 };
+        \\const Owner = struct { n: usize, reader: Reader };
+        \\fn send(_: *anyopaque, _: []const u8) void {}
+        \\export fn start() u8 {
+        \\    var out: u8 = 0;
+        \\    return run(.{ .ctx = &out, .send = send });
+        \\}
+        \\fn run(h: Handle) u8 {
+        \\    var buf = [_]u8{ 7, 42 };
+        \\    var owner = Owner{ .n = 1, .reader = .{ .bytes = &buf } };
+        \\    return parse(h, &owner.reader);
+        \\}
+        \\inline fn parse(h: Handle, r: *Reader) u8 { return relay(h, r.bytes); }
+        \\fn relay(h: Handle, bytes: []const u8) u8 {
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "_ = h; return bytes[1]; }", "start", 42);
+    const edit = head ++ "h.send(h.ctx, bytes); return bytes[1]; }";
+    try testing.expectError(error.UnsupportedBody, s.begin(edit, "start"));
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(edit, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    try tests.checkSource(&s, head ++ "_ = h; return bytes[0]; }", "start", 7);
 }
 
 test "an expanded inferred error edge can leave an incoming handle unused" {

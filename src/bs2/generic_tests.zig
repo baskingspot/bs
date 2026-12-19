@@ -2933,6 +2933,72 @@ test "only a referenced nested record runs checks even when the generic ignores 
     }
 }
 
+test "a caller slot can point at a named record during the call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Lib = @import("lib.zig");
+        \\const State = struct { raw: usize, calls: u32 };
+        \\var global: usize = 0;
+        \\const Group = struct {
+        \\    ptr: *State,
+        \\    fn slot(g: Group) **Lib.Box(u32) {
+        \\        g.ptr.calls += 1;
+    ;
+    const tail =
+        \\    }
+        \\};
+        \\fn run(state: *State) u32 {
+        \\    const g: Group = .{ .ptr = state };
+        \\    var local: Lib.Box(u32) = .{ .value = 7 };
+        \\    g.slot().* = &local;
+        \\    const ptr = g.slot().*;
+        \\    ptr.value += 33;
+        \\    return local.value + state.calls;
+        \\}
+        \\export fn start() u32 {
+        \\    var state: State = .{ .raw = 0, .calls = 0 };
+        \\    return run(&state);
+        \\}
+    ;
+    const caller = head ++ "return @ptrCast(&g.ptr.raw);" ++ tail;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = caller },
+        .{ .path = "lib.zig", .bytes = "pub fn Box(comptime T: type) type { return extern struct { value: T }; }" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = head ++ "return @ptrCast(&global);" ++ tail;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    files[0].bytes = head ++ "return @ptrFromInt(4096);" ++ tail;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    files[0].bytes = caller;
+    try tests.checkFiles(&s, &files, "start", 42);
+
+    const direct =
+        \\const Lib = @import("lib.zig");
+        \\var global: usize = 0;
+        \\fn slot(raw: *usize) **Lib.Box(u32) { return @ptrCast(raw); }
+        \\fn run(raw: *usize) u32 {
+        \\    var a: Lib.Box(u32) = .{ .value = 7 };
+        \\    var b: Lib.Box(u32) = .{ .value = 30 };
+    ;
+    const read =
+        \\    const saved = slot(raw).*;
+        \\    slot(raw).* = &b;
+        \\    saved.value += 5;
+        \\    const current = slot(raw).*;
+        \\    return a.value + current.value;
+        \\}
+        \\export fn start() u32 { var raw: usize = 0; return run(&raw); }
+    ;
+    files[0].bytes = direct ++ "slot(raw).* = &a;" ++ read;
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = direct ++ "slot(&global).* = &a;" ++ read;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+    files[0].bytes = direct ++ "a.value += 1; slot(raw).* = &Lib.Box(u32){ .value = a.value };" ++ read;
+    try testing.expectError(error.UnsupportedBody, s.beginFiles(&files, "start"));
+}
+
 test "factory pointer results distinguish the slot from its pointee" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -3481,6 +3547,58 @@ test "static factory aliases validate captures again after edits" {
     }
 }
 
+test "a generic slice of rows uses the row stride and runtime length" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(comptime T: type, rows: []const T) u8 {
+        \\    return rows[rows.len - 1][1];
+        \\}
+        \\export fn start() u8 {
+        \\    const a = [2][3]u8{ .{ 1, 2, 3 }, .{ 4, 42, 6 } };
+        \\    return read([3]u8, &a);
+        \\}
+    , "start", 42);
+}
+
+test "a generic tuple snapshots a scalar array row" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(args: anytype) u8 { return args[1][0] + args[0]; }
+        \\export fn start() u8 {
+        \\    var a = [2][2]u8{ .{ 1, 2 }, .{ 35, 4 } };
+        \\    const args = .{ @as(u8, 7), a[1] };
+        \\    a[1][0] = 0;
+        \\    return read(args);
+        \\}
+    , "start", 42);
+}
+
+test "array peers keep row and slice children through typed calls" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\inline fn pair(a: anytype, b: anytype) u8 { return inner(@TypeOf(a, b), a, b); }
+        \\fn inner(comptime T: type, a: T, b: T) u8 {
+        \\    if (@typeInfo(T).array.child != @TypeOf(a[0])) return 0;
+        \\    return a[0][1] + b[1][0];
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++
+        \\export fn start() u8 {
+        \\    const a = [2][2]u8{ .{ 1, 7 }, .{ 2, 3 } };
+        \\    const b = [2][2]u8{ .{ 4, 5 }, .{ 35, 6 } };
+        \\    return pair(a, b);
+        \\}
+    , "start", 42);
+    try tests.checkSource(&s, prefix ++
+        \\export fn start() u8 {
+        \\    return pair([_][]const u8{ "AB", "CD" }, [_][]const u8{ "EF", "GH" });
+        \\}
+    , "start", 137);
+}
+
 test "record array peers require equal lengths and nominal element identity" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -3966,6 +4084,54 @@ test "try inside an aligned many pointer cast returns a borrowed typed slice" {
         \\    return cast(Entry, &data);
         \\}
     , "weak"));
+}
+
+test "a local struct in a factory method captures the method's anytype parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        val: T,
+        \\        fn read(self: @This(), ctx: anytype) u8 {
+        \\            const pair: struct {
+        \\                sub_ctx: @TypeOf(ctx),
+        \\                n: u8,
+        \\                fn sum(p: @This()) u8 { return p.sub_ctx.x + p.n; }
+        \\            } = .{ .sub_ctx = ctx, .n = self.val };
+        \\            return pair.sum();
+        \\        }
+        \\    };
+        \\}
+        \\const C = struct { x: u8 };
+        \\export fn start() u8 {
+        \\    const a: Box(u8) = .{ .val = 5 };
+        \\    return a.read(C{ .x = 36 }) + a.read(struct { pad: u64, x: u8 }{ .pad = 1, .x = 17 });
+        \\}
+    , "start", 63);
+}
+
+test "generic methods keep captured record parameters including empty contexts" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Box(comptime Context: type) type {
+        \\    return struct {
+        \\        const Self = @This();
+        \\        fn read(_: *Self, n: anytype, ctx: Context) u8 {
+        \\            if (@sizeOf(Context) == 0) return n;
+        \\            return ctx.x + n;
+        \\        }
+        \\    };
+        \\}
+        \\const C = struct { x: u8 };
+        \\const Empty = struct {};
+        \\export fn start() u8 {
+        \\    var a: Box(C) = .{};
+        \\    var b: Box(Empty) = .{};
+        \\    return a.read(@as(u8, 6), C{ .x = 39 }) + b.read(@as(u8, 2), undefined);
+        \\}
+    , "start", 47);
 }
 
 test "generic method takes its file record by value through a This alias" {
@@ -5739,6 +5905,47 @@ test "anytype slice results preserve mutability and stride on replay" {
     try tests.checkSource(&s, caller ++ "\nfn part(xs: anytype) @TypeOf(xs) { return xs; }", "start", 352);
     try tests.checkSource(&s, caller ++ "\nfn part(xs: anytype) @TypeOf(xs) { return xs[1..]; }", "start", 725);
     try testing.expectEqual(3, s.committed.?.reused);
+}
+
+test "peer comptime integer pointers retain both pointees through a typed call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn diff(comptime T: type, a: T, b: T) u8 { return a.* - b.*; }
+        \\inline fn forward(a: anytype, b: anytype) u8 { return diff(@TypeOf(a, b), a, b); }
+        \\export fn start() u8 { return comptime forward(&49, &7); }
+    , "start", 42);
+}
+
+test "a peer function type preserves distinct declarations in a typed call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn first() void {}
+        \\fn second() void {}
+        \\fn same(comptime T: type, a: T, b: T) bool { return a == b; }
+        \\inline fn check(a: anytype, b: anytype) bool { return same(@TypeOf(a, b), a, b); }
+    ;
+    try tests.checkSource(&s, source ++
+        \\export fn start() u8 { return @intFromBool(check(first, first) and !check(first, second)); }
+    , "start", 1);
+    try testing.expectError(error.TypeMismatch, s.begin(source ++
+        \\fn other(_: u8) void {}
+        \\export fn start() u8 { return @intFromBool(same(@TypeOf(first), first, other)); }
+    , "start"));
+}
+
+test "a peer array pointer binds both parameters of a typed generic call" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn pair(comptime T: type, a: T, b: T) u8 {
+        \\    if (@TypeOf(a) != *const [2:0]u8) return 0;
+        \\    return a[0] + b[1];
+        \\}
+        \\inline fn forward(a: anytype, b: anytype) u8 { return pair(@TypeOf(a, b), a, b); }
+        \\export fn start() u8 { return forward("AB", "CD"); }
+    , "start", 133);
 }
 
 test "anytype specializes array pointers by type, not by address or bytes" {

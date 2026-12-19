@@ -2098,7 +2098,9 @@ test "an expanded list method receives a union specialized by its caller's facto
     defer s.deinit();
     const machine =
         \\const api = @import("api.zig");
-        \\const Options = struct { wide: bool };
+        \\const arch = @import("builtin").cpu.arch;
+        \\const native = arch.endian();
+        \\const Options = struct { wide: bool, order: @import("std").lang.Endian = native, size: u8 = @sizeOf(usize) };
         \\pub fn Machine(comptime options: Options) type {
         \\    const Word = if (options.wide) u64 else u32;
         \\    return struct {
@@ -2166,7 +2168,11 @@ test "an expanded list method receives a union specialized by its caller's facto
         },
         .{ .path = "machine.zig", .bytes = machine ++
             \\        const Value = union(enum) { empty, data: Word };
-            \\        pub fn run(self: *Self, x: u64) u64 { return self.list.push(.{ .data = x }); }
+            \\        fn wrap(x: anytype) Value { return .{ .data = x }; }
+            \\        pub fn run(self: *Self, x: u64) u64 {
+            \\            if (options.order != native or !options.wide or options.size != 8) @compileError("wrong options");
+            \\            return self.list.push(wrap(x));
+            \\        }
             \\    };
             \\}
         },
@@ -2175,10 +2181,15 @@ test "an expanded list method receives a union specialized by its caller's facto
         \\pub fn List(comptime T: type) type { return lib.Make(T, null); }
         },
         .{ .path = "lib.zig", .bytes = list ++ "switch (item) { .data => |x| return x + @sizeOf(T), else => {} }" ++ append },
+        .{ .path = "std:std.zig", .bytes = "pub const lang = @import(\"lang.zig\");" },
+        .{ .path = "std:lang.zig", .bytes = "pub const Endian = enum { big, little };" },
     };
     try tests.checkFiles(&s, &files, "start", 4294967338 + @sizeOf(union(enum) { empty, data: u64 }));
     files[3].bytes = backing ++ list ++ grow;
     try tests.checkFiles(&s, &files, "start", 4294967338 + @sizeOf(union(enum) { empty, data: u64 }));
+    // The method borrows the factory's scratch layout. Queuing it would
+    // leave the next analysis unit with a dangling receiver type.
+    for (s.committed.?.units.values()) |unit| try testing.expect(!std.mem.eql(u8, unit.file, "machine.zig"));
 
     // The returned slot can outlive run. Storing a static byte view is fine,
     // but retaining a view of run's stack must fail before emitting code.

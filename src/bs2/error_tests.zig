@@ -15,11 +15,18 @@ test "error optional tagged result preserves factory captures, presence and tag"
     const head =
         \\fn Machine(T: type) type { return struct {
         \\    const Value = union(enum) { num: T, other, record: struct { addr: T, bytes: []const u8 } };
+        \\    fn wrap(x: anytype) Value { return .{ .num = x }; }
         \\    pub fn read(n: u8) error{Bad}!?Value {
         \\        if (n == 0) return error.Bad;
         \\        if (n == 1) return null;
         \\        if (n == 2) return .other;
-        \\        return .{ .num = 12345 };
+        \\        return switch (n) {
+        \\            3, 4 => switch (n) {
+        \\                3 => wrap(@as(u32, 12345)),
+        \\                else => wrap(@as(u32, 42)),
+        \\            },
+        \\            else => .{ .num = 17 },
+        \\        };
         \\    }
         \\    pub fn forward(n: u8) error{Bad}!?Value {
     ;
@@ -38,6 +45,7 @@ test "error optional tagged result preserves factory captures, presence and tag"
         \\    if (check(0) != 3) return 1;
         \\    if (check(1) != 7) return 2;
         \\    if (check(2) != 9) return 3;
+        \\    if (check(4) != 42 or check(5) != 17) return 4;
         \\    return check(3);
         \\}
     ;

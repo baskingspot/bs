@@ -39,6 +39,45 @@ test "record copies preserve optional byte views and cannot publish a caller's s
     try testing.expectError(error.UnsupportedBody, s.begin(record ++ copy ++ escape, "main"));
 }
 
+test "a local descriptor table can split caller storage but cannot publish a local record view" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const split =
+        \\const Item = struct { id: u8, name: []const u8 };
+        \\const Batch = struct { n: usize, items: []Item };
+        \\fn take(items: []Item, n: usize) error{Bad}!?Batch {
+        \\    if (n == 0) return null;
+        \\    if (n > items.len) return error.Bad;
+        \\    return .{ .n = n, .items = items[0..n] };
+        \\}
+        \\fn copy(items: []Item, n: usize) u8 {
+        \\    var parts: [2][]Item = undefined;
+        \\    for (&parts, 0..) |*part, i| part.* = items[i * n ..][0..n];
+    ;
+    const use =
+        \\    const batch = (take(parts[0], n) catch return 1) orelse return 2;
+        \\    @memcpy(parts[1][0..batch.n], batch.items);
+    ;
+    const result =
+        \\    return items[n].name[1] + items[n].id;
+        \\}
+        \\export fn start() u8 {
+        \\    var entries = [_]Item{ .{ .id = 7, .name = "a#" }, .{ .id = 123, .name = "bad" } };
+        \\    return copy(&entries, 1);
+        \\}
+    ;
+    try tests.checkSource(&s, split ++ use ++ result, "start", 42);
+    const repeat = split ++ "for (0..2) |_| {" ++ use ++ "const slot = &parts[0];";
+    try tests.checkSource(&s, repeat ++ "slot.* = items[0..n]; }" ++ result, "start", 42);
+    const local =
+        \\    var label = [_]u8{ 1, 2 };
+        \\    var tmp = [_]Item{.{ .id = 31, .name = &label }};
+        \\    slot.* = &tmp;
+        \\}
+    ;
+    try testing.expectError(error.UnsupportedBody, s.begin(repeat ++ local ++ result, "start"));
+}
+
 test "factory slice append copies a tagged byte view but rejects mutable payloads" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -1855,6 +1855,33 @@ test "inline union pointer captures respect the incoming pointer alignment" {
     try testing.expectError(error.TypeMismatch, s.compile(prefix ++ " @as(*const u32, p).*," ++ suffix, "start"));
 }
 
+test "signed switch arms cast to a captured type before reinterpreting bits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn Machine(comptime Signed: type) type { return struct {
+        \\    const Value = union(enum) { num: u16, other };
+        \\    fn wrap(x: anytype) Value {
+        \\        const info = @typeInfo(@TypeOf(x)).int;
+        \\        if (@sizeOf(@TypeOf(x)) > 2) return .{ .num = switch (info.signedness) {
+        \\            .signed => @bitCast(@as(Signed, @truncate(x))),
+        \\            .unsigned => @truncate(x),
+        \\        } };
+        \\        return .{ .num = switch (info.signedness) {
+        \\            .signed => @bitCast(@as(Signed, @intCast(x))),
+        \\            .unsigned => @intCast(x),
+        \\        } };
+        \\    }
+        \\}; }
+        \\export fn start() u16 {
+        \\    const M = Machine(i16);
+        \\    if (M.wrap(@as(i8, -2)).num != 65534) return 1;
+        \\    if (M.wrap(@as(u8, 255)).num != 255) return 2;
+        \\    return M.wrap(@as(i32, -65494)).num;
+        \\}
+    , "start", 42);
+}
+
 test "wide switch items call integer limit functions with the generic type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

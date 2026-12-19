@@ -148,6 +148,7 @@ const Snapshot = struct {
     test_symbols: []const []const u8 = &.{},
     math: math_symbols.Runtime = .none,
     data_exports: bool = false,
+    deferred_retention: std.array_hash_map.String(Location) = .empty,
     reused: usize = 0,
 
     fn demandExtern(s: *Snapshot, name: []const u8) void {
@@ -760,7 +761,7 @@ const Snapshot = struct {
             const unit = s.units.getPtr(target) orelse return error.MissingSymbol;
             try unit.aliases.append(a, .{ .name = name, .weak = true });
         }
-        try s.checkRetention(session, scratch);
+        try s.checkRetention(session, scratch, queue);
         // Use this revision's reachable storage, including globals recovered
         // by replay. A user module named os/linux.zig has a different owner.
         s.startup.auxv = auxv: {
@@ -865,16 +866,68 @@ const Snapshot = struct {
         return syscall.retention.wait_body == .syscall4;
     }
 
+    const Symbols = std.array_hash_map.String(void);
+
+    // Checking an overridden callback default demands its body, but only
+    // the installed function has a relocation. Follow addresses as well as
+    // calls, including tables reached through other tables.
+    fn runtimeSymbols(s: *const Snapshot, scratch: Allocator, queue: *const Queue) !Symbols {
+        var live: Symbols = .empty;
+        if (s.entry) |entry| try live.put(scratch, entry, {});
+        for (s.units.keys(), s.units.values()) |name, *unit| {
+            const work = queue.work.getPtr(name).?;
+            if (work.* == .test_root or work.function.decl.decl.linkage == .@"export" or unit.aliases.items.len != 0) try live.put(scratch, name, {});
+        }
+        for (s.data.keys(), s.data.values()) |name, *cell| {
+            if (cell.public != null or cell.aliases.len != 0 or std.mem.findScalar(u8, name, ':') == null) try live.put(scratch, name, {});
+        }
+        try s.followSymbols(scratch, &live);
+        return live;
+    }
+
+    fn followSymbols(s: *const Snapshot, scratch: Allocator, live: *Symbols) !void {
+        var i: usize = 0;
+        while (i < live.count()) : (i += 1) {
+            const name = live.keys()[i];
+            if (s.units.getPtr(name)) |unit| {
+                for (unit.relocations) |r| try live.put(scratch, r.target, {});
+            } else if (s.data.getPtr(name)) |cell| {
+                for (cell.pointers) |ptr| try live.put(scratch, ptr.target, {});
+            }
+        }
+    }
+
+    fn rejectRetention(s: *const Snapshot, session: *Session, name: []const u8, site: Location) !void {
+        const u = s.units.getPtr(name).?;
+        try session.saveDiagnostic(.at(u.file, .{ .line = u.line + site.line, .column = site.column }, .{ .expression_failure = error.UnsupportedBody }));
+        return error.UnsupportedBody;
+    }
+
+    // External relocations can name even file-qualified Zig functions. The
+    // resolver appends input atoms and extracted archive members after Zig's
+    // atoms. Their references belong to this link, never to the cached build.
+    fn checkLinkedRetention(s: *const Snapshot, session: *Session, scratch: Allocator, text: []const Atom, data: []const Data) !void {
+        if (s.deferred_retention.count() == 0) return;
+        var live: Symbols = .empty;
+        for (text) |a| for (a.calls) |r| try live.put(scratch, r.target, {});
+        for (data) |cell| for (cell.pointers) |ptr| try live.put(scratch, ptr.target, {});
+        try s.followSymbols(scratch, &live);
+        for (s.deferred_retention.keys(), s.deferred_retention.values()) |name, site| {
+            if (live.contains(name)) return s.rejectRetention(session, name, site);
+        }
+    }
+
     // Recheck the resolved graph, including reused callers. A body edit
     // can turn a consumer into a setter without changing its signature.
-    fn checkRetention(s: *const Snapshot, session: *Session, scratch: Allocator) !void {
+    fn checkRetention(s: *Snapshot, session: *Session, scratch: Allocator, queue: *const Queue) !void {
         const units = s.units.values();
         // Even without a known descriptor store, a used opaque input can
         // expose an untracked destination. Require the current direct body.
         var guarded = false;
         var expanded_calls = false;
         var outputs = false;
-        for (units) |*u| {
+        var live: ?Symbols = null;
+        for (units, s.units.keys()) |*u, name| {
             if (u.retention.require_wait) |proof| if (!s.blockingWait(u, proof.wait, proof.decoder)) {
                 try session.saveDiagnostic(.at(u.file, .{ .line = u.line + proof.site.line, .column = proof.site.column }, .{ .lowering = "use of undefined value here causes illegal behavior" }));
                 return error.Uninitialized;
@@ -887,6 +940,13 @@ const Snapshot = struct {
                     try session.saveDiagnostic(.at(u.file, .{ .line = u.line + proof.site.line, .column = proof.site.column }, .{ .expression_failure = error.UnsupportedBody }));
                     return error.UnsupportedBody;
                 };
+                if (dep.require_slot) |site| {
+                    const callee = if (r.kind == .call) s.units.getPtr(r.target) else null;
+                    if (callee == null or !callee.?.retention.returns_slot) {
+                        try session.saveDiagnostic(.at(u.file, .{ .line = u.line + site.line, .column = site.column }, .{ .expression_failure = error.UnsupportedBody }));
+                        return error.UnsupportedBody;
+                    }
+                }
                 if (dep.require_storage) |site| {
                     const callee = if (r.kind == .call) s.units.getPtr(r.target) else null;
                     if (callee == null or !callee.?.retention.returns_storage) {
@@ -907,8 +967,9 @@ const Snapshot = struct {
                 if (r.kind == .call) if (s.units.getPtr(r.target)) |callee| {
                     if ((!dep.require_view or callee.retention.returns_view) and dep.require_unused.subsetOf(callee.retention.unused_inputs)) continue;
                 };
-                try session.saveDiagnostic(.at(u.file, .{ .line = u.line + site.line, .column = site.column }, .{ .expression_failure = error.UnsupportedBody }));
-                return error.UnsupportedBody;
+                if (live == null) live = try s.runtimeSymbols(scratch, queue);
+                if (live.?.contains(name)) return s.rejectRetention(session, name, site);
+                _ = try s.deferred_retention.getOrPutValue(s.arena.allocator(), name, site);
             }
         }
         if (outputs) try s.checkOutputs(session);
@@ -972,8 +1033,10 @@ const Snapshot = struct {
                 }
                 continue;
             };
-            try session.saveDiagnostic(.at(u.file, .{ .line = u.line + site.line, .column = site.column }, .{ .expression_failure = error.UnsupportedBody }));
-            return error.UnsupportedBody;
+            const name = s.units.keys()[i];
+            if (live == null) live = try s.runtimeSymbols(scratch, queue);
+            if (live.?.contains(name)) return s.rejectRetention(session, name, site);
+            _ = try s.deferred_retention.getOrPutValue(s.arena.allocator(), name, site);
         }
         // An erased destination requires a closed proof. Seeing no typed
         // stores among address-taken functions does not prove a callback
@@ -1381,6 +1444,7 @@ pub fn finishWithInputs(s: *Session, direct: []const LinkInput, archives: []cons
         const inputs = if (attempt.math != .none) try std.mem.concat(scratch.allocator(), LinkInput, &.{ direct, &runtime }) else direct;
         var resolved = try objects.resolveWithData(s.gpa, atoms, attempt.data.values(), inputs, archives, entry);
         defer resolved.deinit();
+        try attempt.checkLinkedRetention(s, scratch.allocator(), resolved.atoms[atoms.len..], resolved.data[attempt.data.count()..]);
         break :linked try elf.linkExecutable(s.gpa, resolved.atoms, resolved.data, entry, attempt.startup);
     } else try elf.linkExecutable(s.gpa, atoms, attempt.data.values(), attempt.entry.?, attempt.startup);
     if (s.state == .building) {
