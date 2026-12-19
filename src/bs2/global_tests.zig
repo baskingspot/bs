@@ -1481,6 +1481,34 @@ test "errdefer follows the saved result and interleaves with reached defers" {
     }
 }
 
+test "a labeled value unwinds only the scopes crossed by each exit" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\var events: u32 = 0;
+        \\fn mark(id: u32) void { events = events * 10 + id; }
+        \\fn work(path: u8) error{Bad}!u8 {
+        \\    defer mark(1);
+        \\    errdefer mark(2);
+        \\    const x: u8 = out: {
+        \\        defer mark(3);
+        \\        errdefer mark(4);
+        \\        mark(5);
+        \\        if (path == 1) return 8;
+        \\        if (path == 2) return error.Bad;
+        \\        break :out 7;
+        \\    };
+        \\    mark(6);
+        \\    if (path == 3) return error.Bad;
+        \\    return x;
+        \\}
+        \\export fn start() u8 { const n = work(
+    ;
+    inline for (.{ "0", "1", "2", "3" }, .{ "5361", "531", "54321", "53621" }, .{ 7, 8, 9, 9 }) |path, trace, expected| {
+        try tests.checkSource(&s, source ++ path ++ ") catch 9; if (events != " ++ trace ++ ") return 0; return n; }", "start", expected);
+    }
+}
+
 test "void error exits run only the actions registered before each guard" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

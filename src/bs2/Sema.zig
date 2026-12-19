@@ -1627,6 +1627,7 @@ widened_result: bool,
 field_names_result: bool,
 folded_return: ?*?Inst.Ref = null,
 value_block: ?Inst.Index = null,
+value_base: usize,
 inline_loop: ?*InlineLoop = null,
 inline_transfer: ?InlineLoop.Transfer = null,
 return_ptr: ?ir.Ref,
@@ -1792,6 +1793,7 @@ pub fn init(arena: Allocator, symbols: Allocator, files: *Files, caller: Files.D
         .optional_literal_result = false,
         .widened_result = false,
         .field_names_result = false,
+        .value_base = 0,
         .return_ptr = null,
         .record_result = null,
         .contextual_enum = null,
@@ -4789,10 +4791,12 @@ fn valueBlock(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, re
 }
 
 fn valueBody(s: *Sema, inst: Inst.Index, statements: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32) !?Local {
-    if (s.deferred.items.len != 0) return error.UnsupportedBody;
     const outer = s.value_block;
+    const base = s.value_base;
     defer s.value_block = outer;
+    defer s.value_base = base;
     s.value_block = inst;
+    s.value_base = s.deferred.items.len;
     // `if (c) break :label x; return y;` has the same two arms as
     // `if (c) break :label x else return y`. Only the break reaches the use.
     const p = &s.file.program;
@@ -5393,7 +5397,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     // A break to the enclosing label bypasses its terminal
                     // return. The exhausted path alone evaluates that return.
                     var value: LoopValue = .{ .depth = depth, .arg_type = null };
-                    var dest: InlineLoop = .{ .parent = s.inline_loop, .target = s.value_block.?, .step = null, .base = 0, .value = &value, .runtime_depth = s.runtime_depth };
+                    var dest: InlineLoop = .{ .parent = s.inline_loop, .target = s.value_block.?, .step = null, .base = s.value_base, .value = &value, .runtime_depth = s.runtime_depth };
                     s.inline_loop = &dest;
                     defer s.inline_loop = dest.parent;
                     if (try s.lowerLoop(stmt, block, result, null)) {
@@ -5420,7 +5424,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                         if (try s.lowerLoop(stmt, block, result, &value)) return true;
                         if (value.ty != null) {
                             try s.bindConst(target.toRef(), value.result());
-                            try s.emitActions(0, cleanups.firstRun(p.zir, body[index + 1 ..]), false);
+                            try s.emitActions(s.value_base, cleanups.firstRun(p.zir, body[index + 1 ..]), false);
                             return true;
                         }
                         continue;
@@ -31821,9 +31825,8 @@ fn scopedStatements(s: *Sema, statements: []const Ast.Node.Index, body: []const 
             const target = s.value_block.?;
             if (try p.breakTarget(last) != target) return error.UnsupportedBody;
             try s.bindConst(target.toRef(), try s.infer(p.data(last).@"break".operand, depth + 1, null));
-            // valueBlock starts with no pending actions. Save the break
-            // value before unwinding every scope up to that target.
-            try s.leaveScope(0);
+            // A break leaves the label's outer cleanups pending for the return.
+            try s.leaveScope(s.value_base);
         } else if (p.tree.nodeTag(tail.?) == .unreachable_literal) {
             if (p.tag(last) != .@"unreachable") return error.UnsupportedTest;
             try s.endTrap();
