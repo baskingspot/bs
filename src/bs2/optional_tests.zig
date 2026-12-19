@@ -1647,6 +1647,64 @@ test "generic arguments retain the status and payload of fallible optional slice
     , "start", 51);
 }
 
+test "writes through optional slice arguments update the caller's descriptor" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn baz() ![]const u8 { return "ok"; }
+        \\fn bar(out: *?[]const u8) !void { out.* = try baz(); }
+        \\fn empty(out: *?[]const u8) void { out.* = ""; }
+        \\fn clear(out: *?[]const u8) void { out.* = null; }
+        \\fn read(p: *const ?[]const u8) usize {
+        \\    const view = p.* orelse return 99;
+        \\    return view.len;
+        \\}
+        \\export fn start() u8 {
+        \\    var x: ?[]const u8 = null;
+        \\    const alias = &x;
+        \\    if (read(alias) != 99) return 6;
+        \\    bar(&x) catch return 1;
+        \\    const saved = alias.* orelse return 2;
+        \\    if (saved.len != 2 or saved[0] != 'o') return 3;
+        \\    empty(alias);
+        \\    if (x == null or read(&x) != 0) return 4;
+        \\    clear(&x);
+        \\    if (x != null) return 5;
+        \\    return saved[1];
+        \\}
+    , "start", 'k');
+}
+
+test "writes through optional slice arguments preserve qualifiers and reject stack escapes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const main =
+        \\export fn start() u8 {
+        \\    var x: ?[]const u8 = null;
+        \\    put(&x);
+        \\    return 0;
+        \\}
+    ;
+    inline for (.{ "*?[]u8", "*?[:0]const u8" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.begin(main ++ "fn put(_: " ++ ty ++ ") void {}", "start"));
+    }
+    try testing.expectError(error.UnsupportedBody, s.begin(main ++ "fn put(p: *const ?[]const u8) void { p.* = null; }", "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(main ++
+        \\fn put(p: *?[]const u8) void {
+        \\    var buf = [_]u8{ 1, 2 };
+        \\    p.* = &buf;
+        \\}
+    , "start"));
+    const forward = main ++
+        \\fn put(p: *?[]const u8) void {
+        \\    var buf = [_]u8{ 1, 2 };
+        \\    set(p, &buf);
+        \\}
+    ;
+    try tests.checkSource(&s, forward ++ "fn set(p: *?[]const u8, _: []const u8) void { p.* = null; }", "start", 0);
+    try testing.expectError(error.UnsupportedBody, s.begin(forward ++ "fn set(p: *?[]const u8, bytes: []const u8) void { p.* = bytes; }", "start"));
+}
+
 test "optional slice slots pass empty and null as distinct values" {
     var s = Session.init(gpa);
     defer s.deinit();

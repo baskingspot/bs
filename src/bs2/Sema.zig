@@ -15200,7 +15200,7 @@ fn floatSign(s: *Sema, operand: ir.Ref, absolute: bool) !ir.Ref {
 fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerror!Local {
     if (depth >= 64) return error.ExpressionTooDeep;
     if (try s.findLocal(ref)) |local| {
-        if (local == .cursor and local.cursor.passing.isSlice() and !local.cursor.optional) return .{ .slice_address = .{ .base = ref, .writable = true } };
+        if (local == .cursor and local.cursor.passing.isSlice()) return .{ .slice_address = .{ .base = ref, .writable = true } };
         if (local == .tuple or local == .anonymous or local == .record) if (ref.toIndex()) |i| {
             if (s.file.program.tag(i) == .make_ptr_const) return if (local == .record) local.record.constAddress() else TupleStorage.address(local);
         };
@@ -20462,7 +20462,8 @@ const SliceAddress = struct {
     part: enum { whole, ptr, len } = .whole,
 
     fn load(a: SliceAddress, s: *Sema) !Local {
-        if (a.part != .whole) if (s.cursorAt(a.base)) |cursor| {
+        if (s.cursorAt(a.base)) |cursor| {
+            if (a.part == .whole) return s.loadCursor(a.base, cursor);
             const word = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = cursor.slot, .offset = if (a.part == .len) 8 else 0 } } });
             if (a.part == .len) return .{ .integer = .typed(usize_type, word) };
             return .{ .slice_ptr = .{
@@ -20472,7 +20473,7 @@ const SliceAddress = struct {
                 .sentinel = cursor.sequenceType().sentinel(),
                 .local_storage = cursor.local_storage,
             } };
-        };
+        }
         const base = try s.localAt(a.base, 0) orelse return error.UnsupportedBody;
         const local = if (base == .descriptor) try s.loadDescriptor(base.descriptor, a.base) else base;
         if (local != .sequence) return error.TypeMismatch;
@@ -20484,6 +20485,7 @@ const SliceAddress = struct {
     }
 
     fn shape(a: SliceAddress, s: *Sema) !Local {
+        if (s.cursorAt(a.base)) |cursor| if (cursor.optional) return error.UnsupportedSignature;
         return .{ .type_value = .{ .single_pointer = .{
             .child = switch (a.part) {
                 .whole => .{ .pointer = try (try a.load(s)).sequence.sliceInfo(s) },
@@ -20550,7 +20552,7 @@ fn sliceAliasAddress(s: *const Sema, ref: Inst.Ref) ?SliceAddress {
     if (local == .slice_address) return local.slice_address;
     if (p.tag(i) == .load) return null;
     switch (local) {
-        .cursor => |cursor| if (!cursor.passing.isSlice() or cursor.optional) return null,
+        .cursor => |cursor| if (!cursor.passing.isSlice()) return null,
         .comptime_slice => {},
         .sequence => |seq| if (p.tag(i) != .ref or seq.array or seq.array_ptr) return null,
         else => return null,
@@ -20566,9 +20568,10 @@ fn sliceField(s: *const Sema, ref: Inst.Ref) ?SliceAddress {
     var addr = s.sliceAliasAddress(field.lhs) orelse blk: {
         const base = referenceBase(p, field.lhs);
         const local = s.locals.get(base) orelse return null;
-        if (local != .descriptor or local.descriptor.writable) return null;
+        if (local != .descriptor or local.descriptor.writable or local.descriptor.child.optional) return null;
         break :blk SliceAddress{ .base = base, .writable = false, .alignment = local.descriptor.alignment };
     };
+    if (s.cursorAt(addr.base)) |cursor| if (cursor.optional) return null;
     if (addr.part != .whole) return null;
     const name = p.zir.nullTerminatedString(field.field_name_start);
     addr.part = if (std.mem.eql(u8, name, "len")) .len else if (std.mem.eql(u8, name, "ptr")) .ptr else return null;
@@ -25456,14 +25459,18 @@ fn storeDescriptor(s: *Sema, slot: Descriptor, offset: u32, operand: Inst.Ref, d
         try s.poisonElement(try s.fieldPtr(slot.ptr, offset), .{ .slice = child });
         return false;
     }
-    const seq = try s.sequenceAs(operand, .{
+    const slice: Program.Result.Slice = .{
         .elem = child.element(),
         .passing = .forSlice(!child.writable, child.sentinel != null),
         .sentinel_bits = child.sentinel,
-    }, depth + 1);
+    };
+    const seq = if (child.optional) try s.optionalSliceValue(slice, operand, depth + 1) else try s.sequenceAs(operand, slice, depth + 1);
     // Different parameters can borrow from different caller frames.
     const same_table = slot.table != null and slot.table == seq.table;
-    if (slot.ownership != .owned and !same_table and !s.isDataAddress(seq.ptr)) {
+    if (child.optional and slot.ownership != .owned) {
+        if (seq.local_storage) return error.UnsupportedBody;
+        if (operand != .null_value and !s.isDataAddress(seq.ptr)) s.retention.stores_descriptor = true;
+    } else if (slot.ownership != .owned and !same_table and !s.isDataAddress(seq.ptr)) {
         // A returned address carries no table identity across the call.
         // Only a direct parameter can be checked at every caller instead.
         if (slot.ownership != .returned or seq.local_storage) return error.UnsupportedBody;
@@ -26612,7 +26619,7 @@ fn loadScalarAt(s: *Sema, ptr: ir.Ref, offset: u32, scalar: Program.Scalar, is_v
 fn loadDescriptor(s: *Sema, slot: Descriptor, owner: Inst.Ref) !Local {
     const child = slot.child;
     const ptr = slot.ptr;
-    return .{ .sequence = .{
+    const seq: Sequence = .{
         .elem = child.element(),
         .array = false,
         .sentinel = child.sentinel,
@@ -26621,7 +26628,8 @@ fn loadDescriptor(s: *Sema, slot: Descriptor, owner: Inst.Ref) !Local {
         .writer = if (child.writable) owner else .none,
         .local_storage = slot.local_storage,
         .table = slot.table,
-    } };
+    };
+    return if (child.optional) .{ .optional_slice = seq } else .{ .sequence = seq };
 }
 
 fn elementValue(s: *Sema, seq: Sequence, index: ir.Ref, owner: Inst.Ref) !Local {
@@ -41774,6 +41782,15 @@ const CallArguments = struct {
                     a.local.data = true;
                 },
                 .slice => |child| {
+                    if (child.optional) if (s.sliceAliasAddress(arg)) |addr| {
+                        const cursor = s.cursorAt(addr.base) orelse return error.TypeMismatch;
+                        if (addr.part != .whole or (writable and !addr.writable) or !cursor.optional or !cursor.elem.same(child.element()) or cursor.field_alignment != null or
+                            cursor.passing != pointer.Passing.forSlice(!child.writable, child.sentinel != null) or cursor.sequenceType().sentinel() != child.sentinel) return error.TypeMismatch;
+                        a.inputs[slot] = cursor.slot;
+                        a.local.data = a.local.data or cursor.local_storage;
+                        if (writable) a.local.writable_table = true;
+                        return null;
+                    };
                     if (!writable) if (arg.toIndex()) |i| if (s.file.program.tag(i) == .ref) {
                         const storage = try s.stackSpace(ty.elem.layout());
                         _ = try s.storeDescriptor(.{ .ptr = storage, .child = child, .ownership = .owned }, 0, referenceBase(&s.file.program, arg), depth);
@@ -46519,7 +46536,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (obj == .literal_view and obj.literal_view.dims.len != 0 and std.mem.eql(u8, name, "len")) return .typed(.{ .integer = usize_type }, try s.add(try s.constant(obj.literal_view.dims[0].len, usize_type)));
     if (obj == .tuple_attrs and std.mem.eql(u8, name, "comptime")) return .{ .boolean = try s.coerce(.{ .literal = @intFromBool(obj.tuple_attrs.fixed != null) }, byte) };
     if (obj == .enum_type) return s.enumValue(i, obj.enum_type, .{ .enum_literal = name });
-    if (obj == .sequence or obj == .descriptor) {
+    if (obj == .sequence or (obj == .descriptor and !obj.descriptor.child.optional)) {
         const seq = if (obj == .descriptor) (try s.loadDescriptor(obj.descriptor, field.lhs)).sequence else obj.sequence;
         if (std.mem.eql(u8, name, "len")) return .{ .integer = Operand.typed(usize_type, seq.len) };
         if (!seq.array and std.mem.eql(u8, name, "ptr")) return .{ .slice_ptr = seq.many(s) };

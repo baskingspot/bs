@@ -1915,6 +1915,7 @@ pub const Element = union(enum) {
         child: union(enum) { integer: Int, nested: Int, record: *const Record },
         writable: bool,
         sentinel: ?u64 = null,
+        optional: bool = false,
 
         pub fn element(s: Slice) Element {
             return switch (s.child) {
@@ -5309,6 +5310,7 @@ pub const Signature = struct {
     type_slices: std.bit_set.Static(max_parameters),
     union_slices: std.bit_set.Static(max_parameters),
     nested_slices: std.bit_set.Static(max_parameters),
+    optional_descriptors: std.bit_set.Static(max_parameters),
     slice_tables: std.bit_set.Static(max_parameters),
     writable_children: std.bit_set.Static(max_parameters),
     floats: ir.FloatAbi,
@@ -5397,6 +5399,7 @@ pub const Signature = struct {
             .type_slices = .empty,
             .union_slices = .empty,
             .nested_slices = .empty,
+            .optional_descriptors = .empty,
             .slice_tables = .empty,
             .writable_children = .empty,
             .floats = .empty,
@@ -6383,6 +6386,7 @@ pub const Signature = struct {
 
     fn nestedSlice(sig: *Signature, index: usize, child: Element.Slice) void {
         sig.nested_slices.set(index);
+        sig.optional_descriptors.setValue(index, child.optional);
         sig.slice_tables.setValue(index, child.child == .nested);
         sig.writable_children.setValue(index, child.writable);
         sig.aggregate_info[index] = .{ .record = if (child.child == .record) child.child.record else null };
@@ -6484,6 +6488,7 @@ pub const Signature = struct {
                 else
                     .{ .integer = sig.scalars[index].integer },
                 .writable = sig.writable_children.isSet(index),
+                .optional = sig.optional_descriptors.isSet(index),
                 .sentinel = if (sig.sentinel_slices.isSet(index)) sig.aggregate_info[index].sentinel else null,
             } },
             .passing = sig.passing[index],
@@ -7885,6 +7890,13 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
             if (passing.isSlice() or passing.isMany()) return error.UnsupportedSignature;
             break :blk .{ .record = r };
         } else if (decl.linkage == .normal and (passing == .read_only or passing == .writable)) blk: {
+            if (ref.toIndex()) |i| if (p.tag(i) == .optional_type) {
+                if (try pointer.decode(&p.zir, p.data(i).un_node.operand)) |ptr| {
+                    var elem = try Element.sliceType(ptr);
+                    elem.slice.optional = true;
+                    break :blk elem;
+                }
+            };
             if (try p.optionalPayload(ref)) |payload| {
                 if (payload.scalar().zeroBit()) return error.UnsupportedSignature;
                 break :blk .{ .scalar = .{ .optional = payload } };
