@@ -16383,10 +16383,12 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 if (outer.toIndex()) |dest| if (p.tag(dest) == .call or p.tag(dest) == .field_call)
                     return s.infer(cast.operand, depth + 1, null);
             }
-            // AstGen applies the return coercion inside each if or switch arm.
+            // AstGen applies the enclosing argument or field coercion in each arm.
             if (expected != null and expected.? == .boolean) {
-                if (outer.toIndex()) |dest| if (p.tag(dest) == .call or p.tag(dest) == .field_call)
-                    return .{ .boolean = try s.boolValue(cast.operand, depth + 1) };
+                if (outer.toIndex()) |dest| switch (p.tag(dest)) {
+                    .call, .field_call, .struct_init_field_type => return .{ .boolean = try s.scalarValue(.boolean, cast.operand, depth + 1) },
+                    else => {},
+                };
             }
             if (s.field_names_result) {
                 if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .ret_type) return s.infer(cast.operand, depth + 1, null);

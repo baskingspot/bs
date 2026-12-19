@@ -121,6 +121,29 @@ test "returned records store packed fields at their padded width" {
     , "start", 173);
 }
 
+test "packed boolean field supplies the switch arm type before shifting" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\const Flags = packed struct(u16) { low: u9, absolute: bool, high: u6 };
+        \\fn bits(flags: Flags) u16 { return @bitCast(flags); }
+        \\fn encode(mode: u8) u16 {
+        \\    return bits(.{ .low = 0x155, .absolute = switch (mode) {
+        \\        0, 3 => false,
+        \\        else =>
+    ;
+    const tail =
+        \\    }, .high = 0x29 });
+        \\}
+        \\export fn start() u16 {
+        \\    if (encode(0) != 0xa555 or encode(3) != 0xa555) return 0;
+        \\    return encode(1);
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ " true," ++ tail, "start", 0xa755);
+    try testing.expectError(error.UnsupportedCondition, s.begin(head ++ " 1," ++ tail, "start"));
+}
+
 test "guarded packed field stores join the whole word and skip the untaken RHS" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
