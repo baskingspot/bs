@@ -4916,6 +4916,31 @@ test "expanded returns and breaks stop polling an optional slice" {
     try testing.expectEqual(0, try graph.execute(&.{}, &frames, &scratch, .{ .blocks = 512 }, &mem));
 }
 
+test "breaking an optional tagged union loop skips the next poll" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Item = union(enum) { number: u8, stop };
+        \\var calls: u8 = 0;
+        \\fn next() ?Item {
+        \\    calls += 1;
+        \\    if (calls == 1) return .{ .number = 40 };
+        \\    if (calls == 2) return .stop;
+        \\    return null;
+        \\}
+        \\export fn start() u8 {
+        \\    var sum: u8 = 0;
+        \\    while (next()) |item| {
+        \\        switch (item) {
+        \\            .number => |n| sum += n,
+        \\            .stop => break,
+        \\        }
+        \\    }
+        \\    return sum + calls;
+        \\}
+    , "start", 42);
+}
+
 test "breaking an optional while preserves the original parameter" {
     var s = Session.init(gpa);
     defer s.deinit();

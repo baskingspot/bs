@@ -45752,6 +45752,7 @@ fn guardedOptional(s: *Sema, split: ir.Ref, source: Inst.Ref, failure: *?[2]ir.R
         .optional_slice => &value.optional_slice.ptr,
         .optional_single => &value.optional_single.ptr,
         .optional_record => &value.optional_record.ptr,
+        .optional_tagged => &value.optional_tagged.value,
         .optional_union => |*u| if (u.ty == .error_record and u.ty.error_record.wrapper == .optional) &u.result_ptr.? else return error.TypeMismatch,
         .optional_string => &value.optional_string,
         else => return error.TypeMismatch,
@@ -45781,6 +45782,9 @@ fn guardedOptional(s: *Sema, split: ir.Ref, source: Inst.Ref, failure: *?[2]ir.R
         first.* = joined[0];
         extra.* = joined[1];
     } else first.* = try s.merge(split, yes, try s.endArm(absent), .qword);
+    // A present tagged result returns its storage address. Project from the
+    // joined address, since the poll's slot only exists on the live edge.
+    if (value == .optional_tagged) value.optional_tagged.result_ptr = first.*;
     // Cache fresh polls for the projection, but don't replace an existing
     // parameter or constant with the synthetic null after a break.
     if (!cached) try s.locals.put(s.arena, source, value);
