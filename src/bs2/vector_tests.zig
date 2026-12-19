@@ -2153,6 +2153,54 @@ test "folded and mutable float vectors reach an inferred parameter through a com
     , "start", 42);
 }
 
+test "extended vector bitcasts consume logical bits across padded slots" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check() u8 {
+        \\    var x: u160 = undefined;
+        \\    x = 0xc123_fedcba9876543210_3ffe_8123456789abcdef;
+        \\    const a: @Vector(2, f80) = @bitCast(x);
+        \\    if (@as(u80, @bitCast(a[0])) != 0x3ffe_8123456789abcdef) return 1;
+        \\    if (@as(u80, @bitCast(a[1])) != 0xc123_fedcba9876543210) return 2;
+        \\    var words: @Vector(4, u64) = .{ 0x123, 0x3fff000000000000, 0xabc, 0xc000400000000000 };
+        \\    _ = &words;
+        \\    const b: @Vector(2, f128) = @bitCast(words);
+        \\    if (@as(u128, @bitCast(b[0])) != 0x3fff000000000000_0000000000000123) return 3;
+        \\    if (@as(u128, @bitCast(b[1])) != 0xc000400000000000_0000000000000abc) return 4;
+        \\    return 42;
+        \\}
+        \\export fn start() u8 {
+        \\    if (comptime check() != 42) return 5;
+        \\    return check();
+        \\}
+    , "start", 42);
+}
+
+test "elementwise bitcast preserves a float vector built through comptime captures" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn make(comptime T: type) @Vector(3, T) {
+        \\    comptime {
+        \\        var a: [3]T = undefined;
+        \\        for (&a, 0..) |*x, i| x.* = switch (@typeInfo(T)) {
+        \\            .float => @as(T, @floatFromInt(i)),
+        \\            else => unreachable,
+        \\        };
+        \\        return @as(@Vector(3, T), a);
+        \\    }
+        \\}
+        \\export fn start() u8 {
+        \\    var a: @Vector(3, f32) = make(f32);
+        \\    _ = &a;
+        \\    const bits: @Vector(3, u32) = @bitCast(a);
+        \\    if (bits[0] != 0 or bits[1] != 0x3f800000 or bits[2] != 0x40000000) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "rounding a generated extended float vector reads each initialized lane" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

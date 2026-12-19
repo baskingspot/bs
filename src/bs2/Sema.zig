@@ -2636,11 +2636,12 @@ fn wrapStatements(s: *Sema, nodes: []const Ast.Node.Index, body: []const Inst.In
                         try s.bindMutableAggregate(store.lhs, .{ .sequence = seq });
                         continue;
                     }
-                    const lane = try (try s.boundType(array.elem_type)).integer();
-                    if (lane.bits() > 64 or len > max_vector_lanes) return error.UnsupportedBody;
-                    const values = try s.arena.alloc(?Literal, len);
+                    const lane = try (try s.boundType(array.elem_type)).scalar();
+                    if (lane != .float and (lane != .integer or lane.integer.bits() > 64)) return error.UnsupportedBody;
+                    if (len > max_vector_lanes) return error.UnsupportedBody;
+                    const values = try s.arena.alloc(?u64, len);
                     @memset(values, null);
-                    try s.locals.put(s.arena, store.lhs, .{ .comptime_array = .{ .runtime_depth = s.runtime_depth, .slots = .{ .integers = .{ .lane = lane, .values = values } } } });
+                    try s.locals.put(s.arena, store.lhs, .{ .comptime_array = .{ .runtime_depth = s.runtime_depth, .slots = .{ .scalars = .{ .lane = lane, .values = values } } } });
                     continue;
                 };
                 const initial_value = try s.typedAggregate(target, store.rhs, &components);
@@ -10634,6 +10635,13 @@ const CastBits = struct {
     }
 
     fn init(s: *Sema, input: Local, bits: u64) !CastBits {
+        if (multiwordType(input)) |ty| {
+            if (bits != ty.bits()) return error.InvalidBitCast;
+            const ptr = try s.wordPointer(.{ .integer = ty }, input);
+            const refs = try s.arena.alloc(ir.Ref, Program.wordBytes(ty) / 8);
+            for (refs, 0..) |*r, i| r.* = try s.wordAt(ptr, i);
+            return .{ .refs = refs, .stride = 64 };
+        }
         const wide: ?Wide = switch (input) {
             .wide => input.wide,
             .wide_int => |v| if (v.ty.isWordPair()) try s.wideOperand(input, v.ty) else return error.UnsupportedVectorValue,
@@ -10641,9 +10649,9 @@ const CastBits = struct {
             .extended_float => |v| try s.extendedOperand(v.ref(), input),
             else => null,
         };
-        if (wide) |pair| {
-            if (bits != pair.ty.bits()) return error.InvalidBitCast;
-            return .{ .refs = try s.arena.dupe(ir.Ref, &.{ pair.lo, pair.hi }), .stride = 64 };
+        if (wide) |w| {
+            if (bits != w.ty.bits()) return error.InvalidBitCast;
+            return .{ .refs = try s.arena.dupe(ir.Ref, &.{ w.lo, w.hi }), .stride = 64 };
         }
         if (input.arrayValue()) {
             const seq = input.sequence;
@@ -10721,6 +10729,11 @@ const CastBits = struct {
         return result;
     }
 
+    fn pair(src: *CastBits, s: *Sema, ty: Int) !Wide {
+        const lo = try src.take(s, 64);
+        return s.maskPair(ty, lo, try src.take(s, ty.bits() - 64));
+    }
+
     fn scalar(src: *CastBits, s: *Sema, ty: Int) !ir.Ref {
         const word = try src.take(s, ty.bits());
         const ref = try s.intCast(.typed(usize_type, word), Program.storageWidth(ty).integer(), false);
@@ -10740,8 +10753,7 @@ fn castLanes(s: *Sema, input: Local, elem: Program.Scalar, len: u64) !Local {
 
 fn castVectorPair(s: *Sema, input: Local, ty: Int) !Wide {
     var src = try CastBits.init(s, input, ty.bits());
-    const lo = try src.take(s, 64);
-    return s.maskPair(ty, lo, try src.take(s, ty.bits() - 64));
+    return src.pair(s, ty);
 }
 
 fn bitCast(s: *Sema, value: Local, bits: u16) !ir.Ref {
@@ -15692,6 +15704,18 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
             if (tag == .bitcast and target == .vector) {
                 const v = target.vector;
                 const input = try s.bitCastInput(cast.rhs, depth + 1);
+                if (v.lane.child().extendedFloat()) {
+                    const float = v.lane.child().ref;
+                    const ty = extendedCarrier(float);
+                    const out = try IndirectVector.init(s, v);
+                    // f80 occupies 16 bytes in a slot, but consumes only 80 input bits.
+                    var src = try CastBits.init(s, input, v.len * ty.bits());
+                    for (0..v.len) |j| {
+                        const bits = try src.pair(s, ty);
+                        try out.write(s, j, pairLocal(float, ty, bits.lo, bits.hi));
+                    }
+                    return .{ .indirect_vector = out };
+                }
                 if (v.lane == .layout_int and (input == .vector_arg or input == .indirect_vector)) {
                     const src = if (input == .vector_arg) input.vector_arg.ty else input.indirect_vector.ty;
                     if (src.len != v.len or try src.lane.bits() != v.lane.layout_int.bits()) return error.InvalidBitCast;
@@ -16952,12 +16976,12 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 const elem = try vectorScalar(target.vector);
                 if (cast.operand.toIndex()) |load| if (p.tag(load) == .load) {
                     if (s.locals.get(p.data(load).un_node.operand)) |local| if (local == .comptime_array) {
-                        if (local.comptime_array.slots != .integers) return error.TypeMismatch;
-                        const array = local.comptime_array.slots.integers;
+                        if (local.comptime_array.slots != .scalars) return error.TypeMismatch;
+                        const array = local.comptime_array.slots.scalars;
                         if (array.values.len != target.vector.len) return error.TypeMismatch;
                         const refs = try s.arena.alloc(ir.Ref, array.values.len);
-                        for (array.values, refs) |v, *r| r.* = try s.add(try s.constant(v orelse return error.Uninitialized, array.lane));
-                        return s.coerceLanes(.{ .int_vector = .{ .lane = array.lane, .refs = refs } }, target.vector.len, elem);
+                        for (array.values, refs) |v, *r| r.* = try s.add(.{ .width = array.lane.storage(), .kind = .{ .constant = v orelse return error.Uninitialized } });
+                        return s.coerceLanes(.lanes(array.lane, refs), target.vector.len, elem);
                     };
                 };
                 if (cast.operand.toIndex()) |load| if (p.tag(load) == .deref) {
@@ -20666,7 +20690,7 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
             return null;
         }
         if (bound == .layout_int and bound.layout_int.bits() > 128) {
-            if (store.rhs == .undef and s.evaluation.depth == 0) {
+            if (store.rhs == .undef) {
                 const size: u32 = @intCast(indirectStride(bound));
                 const ptr = try s.stackSpace(.{ .size = size, .alignment = 8 });
                 try s.poison(ptr, try s.coerce(.{ .literal = size }, usize_type));
@@ -23568,7 +23592,7 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
     };
     const source = s.vectorSource(rhs);
     const vector_source = if (source) |local| local.vectorValue() or local.arrayValue() or local == .indirect_vector or local == .indirect_vector_slot else false;
-    if (arithmetic_result or vector_source) {
+    if (arithmetic_result or vector_source or p.tag(i) == .call or p.tag(i) == .field_call) {
         if (try s.literalVector(ty)) |dest| {
             const value = if (source == null or source.? == .indirect_vector_slot) try s.infer(rhs, 0, null) else source.?;
             const vector = try s.coerceVector(value, dest);
@@ -28351,11 +28375,11 @@ const LiteralView = struct {
 const InlineArray = struct {
     const Type = struct { ref: Inst.Ref, scope: ?names.Container = null };
     runtime_depth: u32,
-    slots: union(enum) { integers: struct { lane: Int, values: []?Literal }, names: []?[]const u8, types: []?Type },
+    slots: union(enum) { scalars: struct { lane: Program.Scalar, values: []?u64 }, names: []?[]const u8, types: []?Type },
 
     fn len(a: InlineArray) usize {
         return switch (a.slots) {
-            .integers => |ints| ints.values.len,
+            .scalars => |items| items.values.len,
             .names => |items| items.len,
             .types => |items| items.len,
         };
@@ -31804,9 +31828,13 @@ fn assign(s: *Sema, store: Inst.Bin, conditional: ?ConditionalStore) !void {
             const elem = local.comptime_element;
             if (conditional != null or s.query_depth != 0 or s.runtime_depth != elem.array.runtime_depth) return error.RuntimeArgument;
             switch (elem.array.slots) {
-                .integers => |ints| {
-                    const ref = try s.scalarValue(.{ .integer = ints.lane }, store.rhs, 0);
-                    ints.values[elem.index] = s.knownInt(.typed(ints.lane, ref)) orelse return error.RuntimeArgument;
+                .scalars => |items| {
+                    const ref = try s.scalarValue(items.lane, store.rhs, 0);
+                    const value = s.values.items[ref].kind;
+                    items.values[elem.index] = if (items.lane == .integer and items.lane.integer == Program.zero_bit) 0 else switch (value) {
+                        .constant => |bits| bits,
+                        else => return error.RuntimeArgument,
+                    };
                 },
                 .names => |items| items[elem.index] = try s.stringArgument(store.rhs, 0),
                 .types => |items| {
@@ -39681,7 +39709,7 @@ fn resultLocationType(s: *Sema, dest: Inst.Index, expected: ?Program.Scalar) !Pr
     };
     if (try s.resultField(ptr, 0)) |field| return fieldResultType(field.ty);
     if (s.pointerLocal(ptr)) |v| switch (v) {
-        .comptime_element => |elem| if (elem.array.slots == .integers) return .{ .integer = elem.array.slots.integers.lane },
+        .comptime_element => |elem| if (elem.array.slots == .scalars) return elem.array.slots.scalars.lane,
         .scalar_ptr => |addr| return addr.ty,
         .lane_ptr => |addr| return addr.slot.ty,
         else => {},
