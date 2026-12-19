@@ -11,6 +11,50 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "optional vector peers select the presence and snapshot every lane in either order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn choose(t: bool) u8 {
+        \\    var a: ?@Vector(3, u8) = .{ 0, 7, 11 };
+        \\    var b: @Vector(3, u8) = .{ 29, 3, 5 };
+        \\    if (@TypeOf(a, b) != ?@Vector(3, u8) or @TypeOf(b, a) != ?@Vector(3, u8)) return 1;
+        \\    const x = if (t) a else b;
+        \\    const y = if (t) b else a;
+        \\    a = null;
+        \\    const z = if (t) b else a;
+        \\    b[0] = 99;
+        \\    if ((z != null) != t) return 2;
+        \\    return x.?[0] + y.?[1] + x.?[2];
+        \\}
+        \\export fn start() u8 {
+        \\    if (choose(true) != 14 or choose(false) != 41) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "empty vector arithmetic resolves lanes without reading a lane" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const a = @Vector(0, i8){};
+        \\    const b = @Vector(0, i16){};
+        \\    const sum = a + b;
+        \\    const diff = b - a;
+        \\    if (@TypeOf(sum) != @Vector(0, i16) or @TypeOf(diff) != @Vector(0, i16)) return 1;
+        \\    return 42;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn start() u8 {
+        \\    _ = @Vector(0, bool){} + @Vector(0, bool){};
+        \\    return 0;
+        \\}
+    , "start"));
+}
+
 test "pointer slice parameters preserve lane addresses and pointee permissions" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

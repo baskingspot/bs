@@ -1129,7 +1129,8 @@ const Local = union(enum) {
     options: []const Program.Option,
     optional_bytes: ?[]const u8,
     optional_literal: ?Number,
-    optional_wide: struct { child: Program.TypeValue, payload: ?*const Local, runtime: bool = false },
+    optional_wide: struct { child: Program.TypeValue, payload: ?*const Local, runtime: bool = false, present: ?ir.Ref = null },
+    optional_vector_slot: OptionalVectorSlot,
     optional_string: ir.Ref,
     many_string: ir.Ref,
     process: struct {
@@ -5432,6 +5433,8 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     var value = initial;
                     if (mutable and (value == .type_list or value == .literal_view)) return error.RuntimeArgument;
                     if (mutable and initial.hasLanes()) value = .{ .vector_storage = try s.vectorArray(initial) };
+                    if (mutable and initial == .optional_wide and initial.optional_wide.child == .vector)
+                        value = .{ .optional_vector_slot = try OptionalVectorSlot.init(s, initial) };
                     if (mutable and initial == .indirect_vector and initial.indirect_vector.ty.lane.isPointer())
                         value = .{ .indirect_vector_slot = try initial.indirect_vector.snapshot(s) };
                     const needs_slots = (mutable or aligned != null) and (value == .tuple or value == .anonymous);
@@ -14611,6 +14614,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 if (local == .scalar_ptr) return s.loadScalar(local.scalar_ptr.ptr, local.scalar_ptr.ty);
                 if (local == .single_slot) return s.loadOptionalSingle(local.single_slot.*);
                 if (local == .optional_array_slot) return local.optional_array_slot.load(s, null);
+                if (local == .optional_vector_slot) return local.optional_vector_slot.load(s);
                 if (local == .optional_tuple_slot) {
                     const slot = local.optional_tuple_slot;
                     const present = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = slot.tag, .offset = 0 } } });
@@ -14711,7 +14715,8 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 if (slot == .optional_present) return slot.optional_present.*;
                 if (slot == .single_slot) break :blk try s.loadOptionalSingle(slot.single_slot.*);
                 if (slot == .optional_array_slot) break :blk try slot.optional_array_slot.load(s, i.toRef());
-                if (slot == .optional_array) break :blk slot;
+                if (slot == .optional_vector_slot) break :blk try slot.optional_vector_slot.load(s);
+                if (slot == .optional_array or slot == .optional_wide) break :blk slot;
                 if (slot == .optional_record_slot) break :blk try slot.optional_record_slot.load(s);
                 if (slot == .optional_record or slot == .optional_union_slot or slot == .optional_union or slot == .error_names or slot == .reflected_type) break :blk slot;
                 if (slot != .optional_string and slot != .optional_slice and slot != .optional_single and !slot.isC()) return error.TypeMismatch;
@@ -15444,6 +15449,16 @@ fn distanceAddress(value: Local) ?struct { ptr: ir.Ref, elem: Program.Element } 
 }
 
 fn binaryValue(s: *Sema, i: Inst.Index, tag: Inst.Tag, lhs: Local, rhs: Local) anyerror!Local {
+    if (lhs == .empty_vector and rhs == .empty_vector) {
+        const peer = try Program.AggregatePeer.resolve(&.{ (try s.aggregatePeer(lhs)).?, (try s.aggregatePeer(rhs)).? }, s.evaluation.scratch);
+        const lane = peer.vector.elem;
+        switch (tag) {
+            .add, .sub, .mul => if (lane != .integer and lane != .float) return error.TypeMismatch,
+            .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat => if (lane != .integer) return error.TypeMismatch,
+            else => return error.UnsupportedVectorValue,
+        }
+        return .{ .empty_vector = (try vectorTypeValue(0, lane)).vector };
+    }
     if (lhs.integerVector() and (rhs == .indirect_vector or rhs == .vector_arg)) {
         const ty = if (rhs == .indirect_vector) rhs.indirect_vector.ty else rhs.vector_arg.ty;
         if (ty.lane != .layout_int) return error.TypeMismatch;
@@ -18983,6 +18998,7 @@ fn runtimeWidePayload(s: *Sema, child: Program.TypeValue, value: Local) anyerror
 
 // Only the tag distinguishes absence. Every payload bit pattern is live.
 fn widePresence(s: *Sema, value: Local) !ir.Ref {
+    if (value == .optional_wide) if (value.optional_wide.present) |tag| return tag;
     const present = if (value == .optional_wide) value.optional_wide.payload != null else value != .null_value;
     const tag = try s.coerce(.{ .literal = @intFromBool(present) }, byte);
     return if (value == .optional_wide and value.optional_wide.runtime) s.runtimeValue(tag) else tag;
@@ -20955,6 +20971,38 @@ fn emitLiteral(s: *Sema, source: Files.Decl, record: *const Program.Record, lite
     return value;
 }
 
+fn runtimeOptionalVector(s: *Sema, ty: Program.Vector, ptr: ir.Ref, present: ir.Ref) !Local {
+    var value = try s.wrapWide(.{ .vector = ty }, try s.loadLanes(ptr, try vectorScalar(ty), ty.len, false));
+    value.optional_wide.runtime = true;
+    value.optional_wide.present = present;
+    return value;
+}
+
+const OptionalVectorSlot = struct {
+    ty: Program.Vector,
+    payload: Sequence,
+    tag: ir.Ref,
+
+    fn init(s: *Sema, value: Local) !OptionalVectorSlot {
+        const ty = value.optional_wide.child.vector;
+        const seq = try s.arrayStorage(.{ .scalar = try vectorScalar(ty) }, ty.len, null);
+        if (value.optional_wide.payload) |v| try s.storeVector(seq, v.*);
+        const tag = try s.stackInteger(.{ .ty = byte, .ref = try s.widePresence(value) }, true);
+        return .{ .ty = ty, .payload = seq, .tag = tag.ptr };
+    }
+
+    fn load(slot: OptionalVectorSlot, s: *Sema) !Local {
+        const present = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = slot.tag, .offset = 0 } } });
+        return s.runtimeOptionalVector(slot.ty, slot.payload.ptr, present);
+    }
+
+    fn store(slot: OptionalVectorSlot, s: *Sema, rhs: Inst.Ref) !void {
+        const value = try s.optionalWideCast(.{ .vector = slot.ty }, rhs, 0);
+        if (value.optional_wide.payload) |v| try s.storeVector(slot.payload, v.*);
+        _ = try s.add(.{ .width = .byte, .kind = .{ .store = .{ .ptr = slot.tag, .offset = 0, .value = try s.widePresence(value) } } });
+    }
+};
+
 const OptionalArray = struct { ty: Inst.Ref, payload: Sequence, present: ir.Ref };
 
 // A value load freezes both parts. Only a checked lvalue can write through
@@ -21113,6 +21161,16 @@ fn typedAggregate(s: *Sema, ty: Inst.Ref, rhs: Inst.Ref, stores: *aggregate.Stor
             return value;
         }
         if (try s.optionalAggregateType(child)) |binding| return s.optionalAggregateValue(binding, rhs, stores);
+        if (try s.literalVector(child)) |v| {
+            const dest: Program.TypeValue = .{ .vector = v };
+            const result = if (rhs == .null_value)
+                try s.wrapWide(dest, null)
+            else if (try s.typedAggregate(child, rhs, stores)) |value|
+                try s.wrapWide(dest, try s.coerceVector(value, v))
+            else
+                try s.optionalWideCast(dest, rhs, 0);
+            return result;
+        }
         if (child.toIndex()) |idx| if (isTupleDecl(p, idx)) {
             const fields = try s.tupleType(child) orelse return error.UnsupportedSignature;
             for (fields) |field| if ((try field.layout()).size != 0) return error.UnsupportedSignature;
@@ -21477,6 +21535,10 @@ fn arrayLiteral(s: *Sema, i: Inst.Index, depth: u32, declared: ?Inst.Ref, refere
         };
     }
     if (try s.tupleType(literal.ty)) |fields| return s.typedTuple(fields, .{ .positional = .{ .owner = i, .items = literal.operands } }, declared, depth);
+    if (s.locals.get(try p.typeOperand(literal.ty))) |binding| if (binding == .type_value and binding.type_value == .optional_wide and binding.type_value.optional_wide == .vector) {
+        const child = binding.type_value.optional_wide.child();
+        return s.wrapWide(child, try s.vectorLiteral(child.vector, literal.operands, depth));
+    };
     if (try s.literalVector(literal.ty)) |v| {
         const value = try s.vectorLiteral(v, literal.operands, depth);
         const dest = declared orelse return value;
@@ -25792,6 +25854,10 @@ fn assignAggregate(s: *Sema, inst: Inst.Index, stores: *aggregate.Stores) !void 
     }
     const dst = if (s.locals.get(dest)) |local| switch (local) {
         .vector_storage => |seq| seq,
+        .optional_vector_slot => |slot| blk: {
+            try s.storeScalar(slot.tag, 0, .{ .integer = byte }, .one, 0);
+            break :blk slot.payload;
+        },
         .optional_array_slot => |slot| blk: {
             try slot.setPresent(s, try s.coerce(.{ .literal = 1 }, byte));
             break :blk slot.payload;
@@ -27734,6 +27800,7 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         return s.storeOptionalSingle(slot.ptr, value);
     };
     if (s.locals.get(store.lhs)) |dest| if (dest == .optional_array_slot) return dest.optional_array_slot.store(s, store.rhs);
+    if (s.locals.get(store.lhs)) |dest| if (dest == .optional_vector_slot) return dest.optional_vector_slot.store(s, store.rhs);
     if (s.locals.get(store.lhs)) |dest| if (dest == .optional_tuple_slot and store.rhs == .null_value) return s.storeScalar(dest.optional_tuple_slot.tag, 0, .{ .integer = byte }, .zero, 0);
     if (s.locals.get(store.lhs)) |dest| if (dest == .optional_record_slot) {
         const slot = dest.optional_record_slot;
@@ -34066,6 +34133,7 @@ fn optionalBinding(s: *const Sema, ref: Inst.Ref) ?Program.Payload {
 // Resolve length and sentinel in the owning frame. Only the type crosses
 // into the query, never a pointer or a lane from mutable storage.
 fn aggregateLoadType(s: *Sema, local: Local) !?Program.TypeValue {
+    if (local == .optional_vector_slot) return .{ .optional_wide = .{ .vector = local.optional_vector_slot.ty } };
     if (local == .indirect_vector_slot) return .{ .vector = local.indirect_vector_slot.ty };
     if (local == .sequence and local.sequence.array) {
         const array = try local.sequence.arrayInfo(s);
@@ -34159,7 +34227,17 @@ const RecordArrayType = struct {
     }
 };
 
+fn optionalVector(local: Local) ?Program.Vector {
+    return switch (local) {
+        .optional_vector_slot => |slot| slot.ty,
+        .optional_wide => |o| if (o.child == .vector) o.child.vector else null,
+        .undef => |ty| if (ty == .optional_wide and ty.optional_wide == .vector) ty.optional_wide.vector else null,
+        else => null,
+    };
+}
+
 fn aggregatePeer(s: *Sema, local: Local) !?Program.AggregatePeer {
+    if (optionalVector(local)) |v| return .{ .vector = .{ .len = v.len, .elem = try v.lane.child().scalar() } };
     if (local == .empty_vector) return .{ .vector = .{ .len = 0, .elem = try local.empty_vector.lane.child().scalar() } };
     if (local == .undef) switch (local.undef) {
         .array => |array| return .{ .array = array },
@@ -34716,11 +34794,15 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             var pair: [2]Program.AggregatePeer = undefined;
             const operands = if (args.len == 2) &pair else try s.arena.alloc(Program.AggregatePeer, args.len);
             operands[0] = lhs;
+            var nullable = optionalVector(local) != null;
             for (args[1..], operands[1..]) |other, *operand| {
-                operand.* = try s.aggregatePeer(try s.queryOperand(other)) orelse return error.TypeMismatch;
+                const next = try s.queryOperand(other);
+                nullable = nullable or optionalVector(next) != null;
+                operand.* = try s.aggregatePeer(next) orelse return error.TypeMismatch;
             }
             const result = try Program.AggregatePeer.resolve(operands, s.evaluation.scratch);
             try s.queries.appendSlice(s.arena, s.bindings.items[bindings..]);
+            if (nullable) return .{ .type_value = (try optionalScalarType(try vectorTypeValue(result.vector.len, result.vector.elem))).? };
             return switch (result) {
                 .array => |array| .{ .type_value = .{ .array = array } },
                 .vector => |v| .{ .type_value = try vectorTypeValue(v.len, v.elem) },
@@ -36126,6 +36208,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
             continue;
         };
         element.* = try s.inferArgument(null, operand, depth + 1);
+        if (element.hasLanes()) continue;
         if (element.* == .sequence) {
             const seq = element.sequence;
             if (seq.array_ptr and seq.elem.same(.{ .scalar = .{ .integer = byte } })) continue;
@@ -38709,8 +38792,12 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             } else if (sig.isVoid(param.ty)) blk: {
                 if (try s.infer(arg, depth + 1, null) != .void_value) return error.TypeMismatch;
                 break :blk .void_value;
-            } else if (param.is_comptime and param.ty == .parameter and instance[param.ty.parameter] == .type_arg and instance[param.ty.parameter].type_arg == .optional_wide) blk: {
+            } else if (param.ty == .parameter and instance[param.ty.parameter] == .type_arg and instance[param.ty.parameter].type_arg == .optional_wide) blk: {
                 const child = instance[param.ty.parameter].type_arg.optional_wide.child();
+                if (!param.is_comptime) {
+                    if (child != .vector or param.optional or op.value != null) return error.UnsupportedSignature;
+                    break :blk try named.inlineLocal(index, try s.optionalWideCast(child, arg, depth + 1));
+                }
                 const start = s.values.items.len;
                 const previous = s.comptime_argument;
                 defer s.comptime_argument = previous;
@@ -38824,6 +38911,9 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 if (value == .null_value) break :blk .{ .singleton = .null };
                 if (value == .undefined_value) break :blk .{ .singleton = .undefined };
                 if (value == .type_value) break :blk .{ .type_arg = value.type_value };
+                if (!param.is_comptime and value == .optional_wide and value.optional_wide.child == .vector) {
+                    break :blk try named.inlineLocal(index, value);
+                }
                 if (value == .empty_vector) {
                     inline_only = true;
                     break :blk .{ .inline_vector = .{ .empty = value.empty_vector } };
@@ -39005,6 +39095,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     for (value.tuple.values, shape, 0..) |element, *field, n| {
                         const field_ty: ?Program.TypeValue = if (value.tuple.fields) |types|
                             types[n].ty
+                        else if (element.hasLanes())
+                            try vectorTypeValue(vectorLen(element), s.vectorElement(element).scalar)
                         else if (multiwordType(element)) |ty|
                             .{ .layout_int = ty }
                         else
@@ -45061,6 +45153,13 @@ const AggregateJoin = struct {
         };
     }
 
+    fn optionalArm(j: AggregateJoin, s: *Sema, value: Local) ![2]ir.Ref {
+        if (optionalVector(value)) |v| if (!std.meta.eql(v, (try vectorTypeValue(j.shape.len, j.shape.elem)).vector)) return error.TypeMismatch;
+        const payload = if (value == .optional_wide) value.optional_wide.payload else &value;
+        const ptr = if (payload) |v| try j.arm(s, v.*) else (try s.arrayStorage(.{ .scalar = j.shape.elem }, j.shape.len, null)).ptr;
+        return .{ ptr, try s.widePresence(value) };
+    }
+
     fn arm(j: AggregateJoin, s: *Sema, value: Local) !ir.Ref {
         const elem = j.shape.elem;
         // A load already snapshots a mutable array in its own arm.
@@ -45433,6 +45532,7 @@ fn armOperand(s: *Sema, ref: Inst.Ref) Inst.Ref {
 
 fn optionalPeer(s: *const Sema, ref: Inst.Ref) bool {
     if (s.optionalBinding(ref) != null) return true;
+    if (s.vectorSource(ref)) |local| if (optionalVector(local) != null) return true;
     const i = ref.toIndex() orelse return false;
     const p = &s.file.program;
     if (p.tag(i) != .as_node) return false;
@@ -45894,6 +45994,15 @@ fn joinValues(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: Inst.Ref, else
         var plan = try assignment_join.plan(incoming, incoming, right);
         try s.mergeDefinitions(split, yes, no, &plan, &.{.{ left.ref, code }});
         return .{ .captured_error = .{ .names = codes, .ref = try s.merge(split, yes, no, .byte) } };
+    }
+    if (optionalVector(arm_value) != null) {
+        const j = try AggregateJoin.resolve(s, &.{ (try s.aggregatePeer(arm_value)).?, try s.boundPeer(s.armOperand(else_ref)) });
+        const a = try j.optionalArm(s, arm_value);
+        const yes = try s.endArm(a[0]);
+        try s.beginElse(split);
+        const b = try j.optionalArm(s, try s.conditionalOperand(else_ref, depth + 1, null, null));
+        const pair = try s.mergePair(split, yes, try s.endArm(b[0]), a, b);
+        return s.runtimeOptionalVector((try vectorTypeValue(j.shape.len, j.shape.elem)).vector, pair[0], pair[1]);
     }
     if (arm_value.arrayValue() or arm_value.hasLanes() or arm_value == .tuple) {
         const j = try AggregateJoin.resolve(s, &.{ (try s.aggregatePeer(arm_value)).?, try s.boundPeer(s.armOperand(else_ref)) });
