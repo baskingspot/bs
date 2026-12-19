@@ -6254,6 +6254,12 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     try s.collectSelected(&components, body[0..index], init_node, depth);
                     break :blk try components.take(alloc.toRef());
                 };
+                if (!mutable and aligned == null and store == null) {
+                    if (try s.optionalSuccess(.{ .dest_type = try p.typeOperand(ty), .operand = rhs }, &components, .result_ptr)) |payload| {
+                        try s.locals.put(s.arena, ref, .{ .union_success = payload });
+                        continue;
+                    }
+                }
                 if (aligned == null and store == null) if (try s.unionTarget(try p.typeOperand(ty))) |target| {
                     if (target.ty != .error_record and target.ty != .error_vector) return error.TypeMismatch;
                     try s.bindErrorLocal(target, .{ .lhs = ref, .rhs = rhs }, &components);
@@ -6465,7 +6471,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
         if (try s.registerNamespaces(inst)) continue;
         if (ref.toIndex()) |i| if (p.tag(i) == .as_node and !s.locals.contains(ref)) {
             const cast = p.zir.extraData(Inst.As, p.data(i).pl_node.payload_index).data;
-            if (try s.optionalSuccess(cast, &components)) |payload| {
+            if (try s.optionalSuccess(cast, &components, .value)) |payload| {
                 try s.locals.put(s.arena, ref, .{ .union_success = payload });
                 continue;
             }
@@ -37994,7 +38000,7 @@ fn checkPropagation(s: *Sema, dest: Program.Result, call: Emitted, node: Ast.Nod
 
 // An immutable coercion to E!?T has a known success status, even when
 // the optional itself is null. Keep the snapshot without a second ABI tag.
-fn optionalSuccess(s: *Sema, cast: Inst.As, stores: *aggregate.Stores) !?*const Local {
+fn optionalSuccess(s: *Sema, cast: Inst.As, stores: *aggregate.Stores, form: enum { value, result_ptr }) !?*const Local {
     const p = &s.file.program;
     const i = cast.dest_type.toIndex() orelse return null;
     if (p.tag(i) != .error_union_type) return null;
@@ -38002,6 +38008,17 @@ fn optionalSuccess(s: *Sema, cast: Inst.As, stores: *aggregate.Stores) !?*const 
     const rhs = bin.rhs.toIndex() orelse return null;
     if (p.tag(rhs) != .optional_type) return null;
     if (try s.typeBinding(bin.lhs) != .error_set) return error.TypeMismatch;
+    const child = try s.localTypeOperand(p.data(rhs).un_node.operand);
+    if (namespace.structIndex(&p.zir, child)) |owner| if (comptimeField(p, owner.toRef())) {
+        const payload = try s.arena.create(Local);
+        payload.* = if (cast.operand == .null_value)
+            .null_value
+        else
+            try s.presentValue(try s.typedAggregate(child, cast.operand, stores) orelse return error.TypeMismatch);
+        return payload;
+    };
+    // A runtime result pointer still needs bindErrorLocal's addressable slot.
+    if (form == .result_ptr) return null;
     const ty = try s.typeBinding(bin.rhs);
     if (ty == .optional_enum_type) return null;
     if (ty == .optional_record_type) if (cast.operand.toIndex()) |source| {

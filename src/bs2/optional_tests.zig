@@ -80,6 +80,20 @@ test "optional field defaults to a generic function in its namespace" {
     , "start", 20);
 }
 
+test "optional field of a successful error union retains comptime integers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read() anyerror!u8 {
+        \\    const C = struct { x: comptime_int };
+        \\    const c: anyerror!?C = .{ .x = 37 };
+        \\    const x = (try c).?.x;
+        \\    return x;
+        \\}
+        \\export fn start() u8 { return read() catch 0; }
+    , "start", 37);
+}
+
 test "optional indirect record arguments preserve depth, identity and null" {
     var s = Session.init(gpa);
     defer s.deinit();
