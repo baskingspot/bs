@@ -6270,17 +6270,16 @@ const LayoutQuery = struct {
     pub fn globalRecord(q: LayoutQuery, container: Inst.Index, name: ?[]const u8) !*const Program.Record {
         const p = &q.file.program;
         if (p.zir.getStructDecl(container).field_align_body_lens != null) return error.UnsupportedSignature;
-        if (name != null or try needsFieldLookup(p, container, .global)) {
-            const s = q.sema;
-            const ns: Files.Namespace = .init(s.files.by_path.getIndex(q.file.path).?, container, name);
-            const layout = try PointerLayout.resolve(s, ns, 0);
-            try q.scalar.?.walk.reached.appendSlice(s.arena, layout.reached);
-            return layout.materialize(s, ns, .global);
+        const s = q.sema;
+        const reached = &q.scalar.?.walk.reached;
+        if (name == null and !try needsFieldLookup(p, container, .global)) {
+            var params: NamedParams = .{ .sema = s, .file = q.file, .enclosing = null, .call = reached, .global_fields = true };
+            if (try p.makeRecord(s.evaluation.symbols, "", container, null, &params)) |record| return record;
         }
-        var params: NamedParams = .{ .sema = q.sema, .file = q.file, .enclosing = null, .call = &q.scalar.?.walk.reached, .global_fields = true };
-        // A frozen address outlives the evaluator. Keep its layout in the
-        // revision, with children owned by their defining files.
-        return try p.makeRecord(q.sema.evaluation.symbols, "", container, null, &params) orelse error.UnsupportedSignature;
+        const ns: Files.Namespace = .init(s.files.by_path.getIndex(q.file.path).?, container, name);
+        const layout = try PointerLayout.resolve(s, ns, 0);
+        try reached.appendSlice(s.arena, layout.reached);
+        return layout.materialize(s, ns, .global);
     }
 
     fn memberQuery(q: LayoutQuery, i: Inst.Index, depth: u32) anyerror!FieldResult {
