@@ -2062,6 +2062,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
         }
         if ((enum_field or in_value or block_value != null) and value == .type_value) break :blk .{ .type_value = value.type_value };
         if (value == .null_value) break :blk .null_value;
+        if (value == .undefined_value) break :blk .undefined_value;
         if (value == .float_literal) break :blk .{ .float_literal = value.float_literal };
         if (value == .extended_float) break :blk .{ .extended_float = value.extended_float };
         if (literalNumber(value)) |n| break :blk .{ .literal = n };
@@ -2111,6 +2112,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
     if (call != .emitted) {
         result.* = .{ .direct = switch (call) {
             .null_value => .null_value,
+            .undefined_value => .undefined_value,
             .literal => |x| .{ .literal = try x.clone(parent.arena) },
             .float_literal => |x| .{ .float_literal = x },
             .extended_float => |x| .{ .extended_float = x },
@@ -7036,7 +7038,7 @@ fn evaluatedScalar(evaluated: Comptime.Value) !ScalarValue {
             .void_value, .optional, .optional_context => return error.UnsupportedExpression,
         },
         .type_value => |ty| .{ .type_value = ty },
-        .words, .extended_float, .null_value, .optional_literal, .optional_int, .optional_bytes, .field_names, .aggregate, .array, .extern_union, .vector, .record, .enumeration, .packed_decl => return error.UnsupportedExpression,
+        .words, .extended_float, .null_value, .undefined_value, .optional_literal, .optional_int, .optional_bytes, .field_names, .aggregate, .array, .extern_union, .vector, .record, .enumeration, .packed_decl => return error.UnsupportedExpression,
     };
 }
 
@@ -8802,6 +8804,7 @@ fn comptimeResult(s: *Sema, i: Inst.Index) !CallResult {
         return .{ .literal = value.result.optional_literal orelse return s.unwrapNull(unwrap) };
     }
     if (value.result == .null_value) return .null_value;
+    if (value.result == .undefined_value) return .undefined_value;
     if (value.result == .extern_union) {
         const u = value.result.extern_union;
         const ty = try s.localUnionDecl(u.owner);
@@ -9016,6 +9019,7 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
         break :blk try s.comptimeResult(i);
     };
     if (value == .null_value) return .null_value;
+    if (value == .undefined_value) return .undefined_value;
     if (value == .aggregate) {
         const shape = value.aggregate;
         const values = try s.arena.alloc(Local, shape.fields.len);
@@ -34169,6 +34173,7 @@ fn contextualCall(s: *Sema, i: Inst.Index, depth: u32, context: CallContext) any
     const result = try s.callResult(i, depth, context);
     if (result == .packed_value) return .{ .packed_value = result.packed_value };
     if (result == .null_value) return .null_value;
+    if (result == .undefined_value) return .undefined_value;
     if (result == .union_value) return .{ .union_value = result.union_value };
     if (result == .field_names) return .{ .field_names = result.field_names };
     if (result == .widened_bytes) return .{ .widened_bytes = result.widened_bytes };
@@ -35018,6 +35023,7 @@ const CallResult = union(enum) {
     enum_value: EnumValue,
     optional_enum: EnumValue,
     null_value,
+    undefined_value,
     literal: Number,
     float_literal: f128,
     extended_float: Program.ExtendedFloat,
@@ -36836,6 +36842,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     s.next_order += 1;
     const callee = &decl.file.program;
     var expansion = callee.inlineBody(decl.decl);
+    const declared_inline = expansion != null;
     var params: [Program.max_parameters]Program.generic.Parameter = undefined;
     var site: Program.generic.Site = .declaration;
     const context = decl.context(s.symbols);
@@ -37675,6 +37682,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         if (g.wrapper == .optional and g.result == .type_call) break :result if (slots == 0 and !inline_only) .optional_int else .emitted;
         if (g.wrapper == .optional and sig.comptimeInt(g.result)) break :result .optional_literal;
         if (g.wrapper != .plain) break :result .emitted;
+        if (sig.singleton(g.result)) |singleton| break :result if (singleton == .null) .null_value else .undefined_value;
         if (sig.constantFloatType(callee, g.result)) |ty| {
             if (ty == .comptime_float_type) break :result .float_literal;
             if (!ordinary and slots == 0) break :result .extended_float;
@@ -37819,8 +37827,11 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         try s.evaluations.append(s.arena, .{ .order = order, .reached = reached.items });
         return .{ .factory = e };
     }
+    // An inline body runs in the caller. Only its result must be known.
+    const inline_result = declared_inline and (kind == .type_value or kind == .null_value or kind == .undefined_value or kind == .literal or kind == .float_literal);
     if (kind != .emitted) {
-        if (kind != .widened_bytes and kind != .inline_vector and kind != .inline_tuple) {
+        if (inline_result) sig.result = .plain_void;
+        if (!inline_result and kind != .widened_bytes and kind != .inline_vector and kind != .inline_tuple) {
             if (slots != 0 and kind != .optional_literal and !(kind == .vector and s.evaluation.depth != 0)) return error.RuntimeArgument;
             for (frame.words()) |input| if (s.values.items[input].kind != .constant) return error.RuntimeArgument;
             for (s.values.items[argument_start..]) |v| if (v.kind != .constant) return error.RuntimeArgument;
@@ -37889,7 +37900,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 try s.chargeBranch(i);
         }
         if (forward_error) sig.result = .bare_status;
-        var expanded = try s.expand(decl, expansion.?, &sig, &named, frame.words(), kind, &tuples, codes, payload);
+        var expanded = try s.expand(decl, expansion.?, &sig, &named, frame.words(), kind, &tuples, codes, payload, inline_result);
         // An inferred caller also propagates declared errors that the expanded
         // body never emits. Explicit anyerror cannot be exhausted by name.
         if (codes) |set| if (!expansion.?.inferred_error_set) {
@@ -37912,7 +37923,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         } else if (runtime_call and expanded == .inline_vector and expanded.inline_vector.integerVector()) {
             const result = try s.inlineVector(expanded.inline_vector, true);
             expanded.inline_vector = .{ .int_vector = result.inline_vector.small };
-        } else if (expanded != .widened_bytes and expanded != .inline_vector and expanded != .inline_tuple and expanded != .inline_optional and expanded != .union_value) s.values.shrinkRetainingCapacity(argument_start);
+        } else if (!inline_result and expanded != .widened_bytes and expanded != .inline_vector and expanded != .inline_tuple and expanded != .inline_optional and expanded != .union_value) s.values.shrinkRetainingCapacity(argument_start);
         return expanded;
     }
     sig.discarded = frame.placeholders;
@@ -38074,7 +38085,7 @@ fn checkFactoryArgs(instance: []const Program.Argument) !void {
     };
 }
 
-fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.Signature, named: *const NamedParams, inputs: []const ir.Ref, kind: std.meta.Tag(CallResult), tuples: []const TupleValue, codes: ?*ErrorNames, payload: ?*const Program.generic.Signature) !CallResult {
+fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.Signature, named: *const NamedParams, inputs: []const ir.Ref, kind: std.meta.Tag(CallResult), tuples: []const TupleValue, codes: ?*ErrorNames, payload: ?*const Program.generic.Signature, inline_result: bool) !CallResult {
     var child = init(s.arena, s.symbols, s.files, decl, s.evaluation);
     child.error_names = codes;
     child.inline_depth = s.inline_depth + 1;
@@ -38243,7 +38254,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
         child.field_names_result = kind == .field_names;
         if (kind == .extended_float or kind == .float_literal) child.extended_result = sig.constantFloatType(p, payload.?.result) orelse sig.result.extended;
         const depth = child.evaluation.depth;
-        if (kind != .widened_bytes and kind != .inline_vector and kind != .inline_tuple and kind != .inline_optional and kind != .packed_value) child.evaluation.depth = @max(1, depth);
+        if (!inline_result and kind != .widened_bytes and kind != .inline_vector and kind != .inline_tuple and kind != .inline_optional and kind != .packed_value) child.evaluation.depth = @max(1, depth);
         defer child.evaluation.depth = depth;
         child.type_result = kind == .type_value;
         // Resolve the payload in the callee's scope before selecting a return arm.
@@ -38293,13 +38304,18 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             };
         };
         if (kind == .widened_bytes) return .{ .widened_bytes = (try child.widenBytes(operand, 0)).widened_bytes };
-        if (kind == .inline_optional or kind == .inline_tuple or kind == .comptime_record) {
+        if (kind == .inline_optional or kind == .inline_tuple or kind == .comptime_record or kind == .null_value or kind == .undefined_value) {
             if (operand.toIndex()) |idx| if (p.tag(idx) == .as_node) {
                 const cast = p.zir.extraData(Inst.As, p.data(idx).pl_node.payload_index).data;
                 if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) == .ret_type) {
                     operand = cast.operand;
                 };
             };
+            if (kind == .null_value or kind == .undefined_value) {
+                try checkSingleton(if (kind == .null_value) .null else .undefined, try child.bindingValue(operand, 0));
+                if (!inline_result) try child.finishFold(s, body_start);
+                return if (kind == .null_value) .null_value else .undefined_value;
+            }
             if (kind != .inline_optional) {
                 const ret = try p.result(info.ret_ty_body);
                 const value = if (try child.tupleType(ret)) |fields| blk: {
@@ -38407,7 +38423,7 @@ fn expand(s: *Sema, decl: Files.Decl, info: frontend.Zir.FnInfo, sig: *Program.S
             }
             _ = try result.type_value.scalar();
         }
-        try child.finishFold(s, body_start);
+        if (!inline_result) try child.finishFold(s, body_start);
         return result;
     }
     if (sig.result.indirectLayout() != null) child.return_ptr = inputs[try layout.hiddenReturn()];
@@ -41441,6 +41457,7 @@ fn integerOperand(s: *Sema, ref: Inst.Ref, local: Local) !Operand {
 fn expression(s: *Sema, ref: Inst.Ref, depth: u32, arg_type: ?Int) anyerror!Operand {
     if (depth >= 64) return error.ExpressionTooDeep;
     if (try s.findLocal(ref)) |local| {
+        if (local == .undefined_value and arg_type == Program.zero_bit) return .{ .literal = 0 };
         if (arg_type != null and (local == .wide or local == .wide_int or local == .spill or s.knownFloat(local) != null)) return s.coerceIntegerOperand(local);
         return if (local == .integer) local.integer else error.UnsupportedExpression;
     }

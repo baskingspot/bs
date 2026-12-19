@@ -98,6 +98,61 @@ test "constant exits in member initializers respect both paths" {
     , "start", 42);
 }
 
+test "implicit comptime integer arguments specialize a runtime result" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn sub(x: comptime_int, y: comptime_int) u8 { return x - y; }
+        \\export fn start() u8 { return comptime sub(51, 9); }
+    , "start", 42);
+    try testing.expectError(error.RuntimeArgument, s.begin(
+        \\fn idInt(x: comptime_int) u8 { return x; }
+        \\export fn start() u8 { var x: u8 = 42; _ = &x; return idInt(x); }
+    , "start"));
+}
+
+test "inline type result preserves runtime writes" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn set(x: *u8, y: *const u8) type { x.* = y.*; return f32; }
+        \\export fn start() u8 {
+        \\    var a: u8 = 1;
+        \\    const b: u8 = 42;
+        \\    const T = set(&a, &b);
+        \\    return if (T == f32) a else 0;
+        \\}
+    , "start", 42);
+    try testing.expectError(error.RuntimeArgument, s.begin(
+        \\fn select(x: u8) type { return if (x == 1) u8 else i8; }
+        \\export fn start() u8 { var x: u8 = 1; _ = &x; const T = select(x); return @sizeOf(T); }
+    , "start"));
+    try testing.expectError(error.RuntimeArgument, s.begin(
+        \\inline fn select(x: u8) type { return if (x == 1) u8 else i8; }
+        \\export fn start() u8 { var x: u8 = 1; _ = &x; const T = select(x); return @sizeOf(T); }
+    , "start"));
+}
+
+test "singleton results keep their declared types" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn nil(x: @TypeOf(null)) @TypeOf(null) { return x; }
+        \\fn undef(comptime x: @TypeOf(undefined)) @TypeOf(undefined) { return x; }
+        \\fn zero(x: u0) u8 { return @as(u8, 42) + x; }
+        \\export fn start() u8 {
+        \\    if (@TypeOf(nil(null)) != @TypeOf(null)) return 1;
+        \\    const v = comptime undef(undefined);
+        \\    if (@TypeOf(v) != @TypeOf(undefined)) return 2;
+        \\    return zero(v);
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn bad(comptime x: @TypeOf(null)) @TypeOf(undefined) { return x; }
+        \\export fn start() u8 { _ = bad(null); return 0; }
+    , "start"));
+}
+
 test "comptime-only record receiver reads a constant snapshot" {
     var s = Session.init(gpa);
     defer s.deinit();

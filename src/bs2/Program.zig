@@ -4000,10 +4000,12 @@ pub fn genericSignature(p: *const Program, decl: Decl, buf: []generic.Parameter,
     if (!generic.isRegular(p.zir, func) and !generic.isInline(p.zir, func)) return null;
     const info = p.zir.getFnInfo(func);
     // A comptime-only return forces expansion even without generic parameters.
-    const folded = info.ret_ty_ref == .type_type or (info.ret_ty_body.len >= 2 and p.comptimeRecord(try p.result(info.ret_ty_body)));
+    const result_ref = if (info.ret_ty_body.len == 0) info.ret_ty_ref else try p.result(info.ret_ty_body);
+    const comptime_result = generic.comptimeOnly(p.zir, result_ref);
+    const folded = comptime_result or (info.ret_ty_body.len >= 2 and p.comptimeRecord(result_ref));
     if (folded or (info.ret_ty_body.len == 2 and p.optionalComptimeInt(info.ret_ty_body[0].toRef()))) {
         const signature = try generic.decodeAt(p.zir, func, buf, site);
-        if (folded) for (buf[0..info.total_params_len], info.param_body[0..info.total_params_len]) |*param, inst| {
+        if (folded and !(comptime_result and generic.isInline(p.zir, func))) for (buf[0..info.total_params_len], info.param_body[0..info.total_params_len]) |*param, inst| {
             if (p.tag(inst) == .param) param.is_comptime = true;
         };
         return signature;
@@ -4015,7 +4017,7 @@ pub fn genericSignature(p: *const Program, decl: Decl, buf: []generic.Parameter,
             const ty = p.zir.extraData(Inst.Param, p.data(param).pl_tok.payload_index);
             if (!ty.data.type.is_generic) {
                 const ref = p.result(p.zir.bodySlice(ty.end, ty.data.type.body_len)) catch continue;
-                if (ref != .type_type and !p.cpuType(ref)) {
+                if (!generic.comptimeOnly(p.zir, ref) and !p.cpuType(ref)) {
                     const block = ref.toIndex() orelse continue;
                     if (p.tag(block) != .block_inline) continue;
                     const proto = (p.result(p.blockBody(block)) catch continue).toIndex() orelse continue;

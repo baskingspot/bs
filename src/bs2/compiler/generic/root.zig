@@ -278,7 +278,7 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
             .is_comptime = inst.tag == .param_comptime or inst.tag == .param_anytype_comptime,
             .ty = ty,
         };
-        if (buf[i].isTypeArgument()) buf[i].is_comptime = true;
+        if (ty == .ref and comptimeOnly(zir, ty.ref)) buf[i].is_comptime = true;
     }
     errdefer site.* = .result;
     const body = info.ret_ty_body;
@@ -469,6 +469,25 @@ pub fn typeFunction(zir: Zir, func: Inst.Index, buf: []Parameter) Error!Type {
     return .{ .type_call = try directCall(zir, body[1 .. body.len - 3], result, params) };
 }
 
+pub fn comptimeOnly(zir: Zir, ref: Inst.Ref) bool {
+    return switch (ref) {
+        .type_type, .comptime_int_type, .comptime_float_type, .null_type, .undefined_type => true,
+        else => singletonType(zir, ref.toIndex() orelse return false) != null,
+    };
+}
+
+fn singletonType(zir: Zir, query: Inst.Index) ?Inst.Ref {
+    const inst = zir.instructions.get(@backingInt(query));
+    if (inst.tag != .typeof_builtin) return null;
+    const block = zir.extraData(Inst.Block, inst.data.pl_node.payload_index);
+    if (block.data.body_len != 1) return null;
+    return switch (operand(zir, query, zir.bodySlice(block.end, 1)[0]) catch return null) {
+        .null_value => .null_type,
+        .undef => .undefined_type,
+        else => null,
+    };
+}
+
 fn direct(ref: Inst.Ref, params: []const Inst.Index) Error!Type {
     if (ref == .slice_const_u8_type) return .{ .slice = .{ .parameter = null, .elem = .u8_type, .writable = false } };
     const index = ref.toIndex() orelse return .{ .ref = ref };
@@ -648,6 +667,7 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
                     return .{ .callback = .{ .ptr = last, .outer = params } };
                 if (child.tag == .typeof_builtin) {
                     const ty = try typeExpr(zir, body[0..1], elem, params);
+                    if (ty != .type_of) return error.UnsupportedSignature;
                     return .{ .pointer = .{ .child = .{ .type_of = ty.type_of }, .writable = ptr.flags.is_mutable } };
                 }
                 if (captureSlot(zir, body[0])) |slot|
@@ -666,8 +686,8 @@ fn typeExpr(zir: Zir, body: []const Inst.Index, result: Inst.Ref, params: []cons
             return .{ .slice = .{ .parameter = parameter, .elem = elem, .writable = ptr.flags.is_mutable } };
         },
         .typeof_builtin => {
-            // @TypeOf evaluates a separate block. Only a bare parameter
-            // exits it without any computation before the break.
+            // A bare parameter or singleton literal needs no computation.
+            if (singletonType(zir, last)) |ty| return .{ .ref = ty };
             const block = zir.extraData(Inst.Block, inst.data.pl_node.payload_index);
             if (block.data.body_len != 1) return error.UnsupportedSignature;
             const ref = try operand(zir, body[0], zir.bodySlice(block.end, 1)[0]);

@@ -39,6 +39,7 @@ pub const Result = union(enum) {
     float_literal: f128,
     extended_float: Program.ExtendedFloat,
     null_value,
+    undefined_value,
     optional_literal: ?Number,
     optional_int: OptionalInt,
     optional_bytes: ?[]const u8,
