@@ -1127,6 +1127,25 @@ test "a pointer word retains every address bit and uses zero for absence" {
     , "start"));
 }
 
+test "a C pointer initialized from a slice sees its bytes and sentinel" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\export fn start() u8 {
+        \\    const s: [:0]const u8 = "qux";
+        \\    var p: [*c]
+    ;
+    const tail =
+        \\u8 = @ptrCast(s);
+        \\    _ = &p;
+        \\    if (p[3] != 0) return 0;
+        \\    return p[1];
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "const " ++ tail, "start", 'u');
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ tail, "start"));
+}
+
 test "C pointer views distinguish tagged absence from a nullable address word" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

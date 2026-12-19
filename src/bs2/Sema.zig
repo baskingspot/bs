@@ -22793,7 +22793,7 @@ const PointerCast = struct {
     fn contextual(cast: PointerCast, s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u32) !Local {
         switch (s.file.program.tag(cast.dest.toIndex() orelse return error.UnsupportedExpression)) {
             .ret_type, .call, .field_call => {},
-            .elem_type => if (s.evaluation.depth == 0) return error.UnsupportedExpression,
+            .elem_type => if (s.evaluation.depth == 0 and !target.passing.isC()) return error.UnsupportedExpression,
             else => return error.UnsupportedExpression,
         }
         return s.pointerCast(arg, target, try cast.operand(s, depth), cast.flags);
