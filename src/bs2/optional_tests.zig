@@ -142,6 +142,87 @@ test "optional array parameters forward a nullable address with its record type 
     , "start"));
 }
 
+test "guarded field breaks preserve zero, full-width payloads and null" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Options = struct { addr: ?usize, context: ?*u8 };
+        \\fn read(o: Options) u8 {
+        \\    const n = o.addr orelse return 7;
+        \\    return if (n == 0) 11 else if (n == 0x8000000000000001) 13 else 17;
+        \\}
+        \\fn pick(o: Options) u8 {
+        \\    return read(.{
+        \\        .addr = a: {
+        \\            if (o.addr) |a| break :a a;
+        \\            if (o.context != null) break :a null;
+        \\            break :a @returnAddress();
+        \\        },
+        \\        .context = o.context,
+        \\    });
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u8 = 0;
+        \\    if (pick(.{ .addr = 0, .context = &n }) != 11) return 1;
+        \\    if (pick(.{ .addr = 0x8000000000000001, .context = null }) != 13) return 2;
+        \\    return pick(.{ .addr = null, .context = &n });
+        \\}
+    , "start", 7);
+}
+
+test "folded guards skip dead operands and leave null to join with the capture" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn dead() u8 { @compileError("unselected break"); }
+        \\fn pick(x: ?u8) u8 {
+        \\    const result = b: {
+        \\        if (x) |v| break :b v;
+        \\        if (false) break :b dead();
+        \\        if (true) break :b null;
+        \\        break :b dead();
+        \\    };
+        \\    return result orelse 5;
+        \\}
+        \\export fn start() u8 { return pick(37) + pick(null); }
+    , "start", 42);
+}
+
+test "guarded breaks poll once and unwind only the block before resuming" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn mark(p: *u32, digit: u32) void { p.* = p.* * 10 + digit; }
+        \\fn poll(p: *u32, x: ?u8) ?u8 { mark(p, 1); return x; }
+        \\fn testNext(p: *u32, stop: bool) bool { mark(p, 2); return stop; }
+        \\fn fallback(p: *u32) u8 { mark(p, 3); return 19; }
+        \\fn pick(p: *u32, x: ?u8, stop: bool) u8 {
+        \\    defer mark(p, 7);
+        \\    const got = b: {
+        \\        defer mark(p, 5);
+        \\        defer mark(p, 4);
+        \\        if (poll(p, x)) |v| break :b v;
+        \\        if (testNext(p, stop)) break :b null;
+        \\        break :b fallback(p);
+        \\    };
+        \\    mark(p, 6);
+        \\    return got orelse 23;
+        \\}
+        \\export fn start() u8 {
+        \\    var n: u32 = 0;
+        \\    if (pick(&n, 0, true) != 0) return 1;
+        \\    if (n != 14567) return 2;
+        \\    n = 0;
+        \\    if (pick(&n, null, true) != 23) return 3;
+        \\    if (n != 124567) return 4;
+        \\    n = 0;
+        \\    if (pick(&n, null, false) != 19) return 5;
+        \\    if (n != 1234567) return 6;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
 test "generic calls preserve optional scalar tags and full word payloads" {
     var s = Session.init(gpa);
     defer s.deinit();

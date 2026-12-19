@@ -2291,7 +2291,7 @@ fn initializerOperand(s: *Sema, ref: Inst.Ref) !Local {
     const node = p.data(i).pl_node.src_node.toAbsolute(s.baseline);
     var buf: [2]Ast.Node.Index = undefined;
     const statements = p.tree.blockStatements(&buf, node) orelse return s.infer(ref, 0, null);
-    if (guardedPair(p.tree, statements)) return s.conditionalValue(i, 0, null, null);
+    if (breakGuards(p.tree, statements) != null) return s.conditionalValue(i, 0, null, null);
     const body = p.blockBody(i);
     if (statements.len == 0 or p.tree.nodeTag(statements[statements.len - 1]) != .@"break" or
         body.len == 0 or try p.breakTarget(body[body.len - 1]) != i) return error.UnsupportedBody;
@@ -5071,7 +5071,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                 {
                     if (store != null) return unsupported;
                     // Let the binding join the break operands in its result type.
-                    if ((nested.len == 1 and p.tree.fullSwitch(nested[0]) != null) or guardedPair(p.tree, nested)) continue;
+                    if ((nested.len == 1 and p.tree.fullSwitch(nested[0]) != null) or breakGuards(p.tree, nested) != null) continue;
                     if (try s.valueBlock(inst, nested, result, depth) == null) return true;
                     continue;
                 }
@@ -46347,8 +46347,45 @@ fn valueExit(s: *Sema, block: Inst.Index, node: Ast.Node.Index, edge: Edge, body
     try s.afterGuard(edge.runtime);
 }
 
-fn guardedPair(tree: Ast, stmts: []const Ast.Node.Index) bool {
-    return stmts.len == 2 and tree.nodeTag(stmts[1]) == .@"break" and iteration.guardedExit(tree, stmts[0]) and tree.ifSimple(stmts[0]).payload_token == null;
+fn breakGuards(tree: Ast, stmts: []const Ast.Node.Index) ?[]const Ast.Node.Index {
+    if (stmts.len < 2 or tree.nodeTag(stmts[stmts.len - 1]) != .@"break") return null;
+    var guards = stmts[0 .. stmts.len - 1];
+    while (guards.len != 0 and tree.nodeTag(guards[0]) == .@"defer") guards = guards[1..];
+    if (guards.len == 0) return null;
+    for (guards) |stmt| if (!iteration.guardedExit(tree, stmt)) return null;
+    return guards;
+}
+
+// Each false edge owns the remaining guards. Lower it first so a later
+// typed break can supply the payload type for an earlier null.
+fn guardedBreaks(s: *Sema, target: Inst.Index, guards: []const Ast.Node.Index, body: []const Inst.Index, depth: u32, scalar: ?Program.Scalar, slice: ?Program.Result.Slice) anyerror!Local {
+    if (depth >= 64) return error.ExpressionTooDeep;
+    const p = &s.file.program;
+    for (body, 0..) |inst, pos| {
+        if (p.tag(inst) != .ensure_result_used) continue;
+        const block = p.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedExpression;
+        const guard = try p.ifBlock(block);
+        if (p.data(block).pl_node.src_node.toAbsolute(s.baseline) != guards[0] or try p.breakTarget(guard.action) != target) return error.UnsupportedExpression;
+        const selected = s.armOperand(p.data(guard.action).@"break".operand);
+        const edge = try s.conditionBranch(block, guard.condition, depth);
+        if (edge == .known and edge.known) return s.conditionalOperand(selected, depth + 1, scalar, slice);
+        if (guards.len == 1) {
+            const fallback = s.armOperand(try p.result(body));
+            if (edge == .known) return s.conditionalOperand(fallback, depth + 1, scalar, slice);
+            return s.joinValues(target, edge.runtime, selected, fallback, depth, scalar, slice);
+        }
+        if (edge == .known) return s.guardedBreaks(target, guards[1..], body[pos + 1 ..], depth + 1, scalar, slice);
+        s.invertBranch(edge.runtime);
+        s.runtime_depth += 1;
+        defer s.runtime_depth -= 1;
+        const tail = try s.guardedBreaks(target, guards[1..], body[pos + 1 ..], depth + 1, scalar, slice);
+        // A folded tail may leave just null. Only an empty arm can still
+        // swap places with its typed peer without moving effects.
+        if (tail == .null_value and s.blocks.items.len == edge.runtime + 1 and s.values.items.len == s.blocks.items[edge.runtime].end)
+            return s.joinValues(target, edge.runtime, .null_value, selected, depth, scalar, slice);
+        return s.joinPeer(target, edge.runtime, tail, selected, depth, scalar, slice);
+    }
+    return error.UnsupportedExpression;
 }
 
 fn breakSwitch(s: *Sema, inst: Inst.Index, mode: switch_cases.Mode, depth: u32, arg_type: ?Program.Scalar, slice: ?Program.Result.Slice) anyerror!Local {
@@ -46390,17 +46427,15 @@ fn conditionalValue(s: *Sema, i: Inst.Index, depth: u32, arg_type: ?Program.Scal
                 return s.breakSwitch(inst, .{ .break_operand = i }, depth, arg_type, slice);
         };
         if (stmts.len == 1) return s.conditionalOperand(fallback, depth + 1, arg_type, slice);
-        // A guarded break and a final break supply the same two peers as an if expression.
-        if (guardedPair(p.tree, stmts)) {
-            for (body) |inst| if (p.tag(inst) == .ensure_result_used) {
-                const guard = try p.ifStatement(inst);
-                if (try p.breakTarget(guard.action) != i) return error.UnsupportedExpression;
-                const selected = p.data(guard.action).@"break".operand;
-                const block = p.data(inst).un_node.operand.toIndex() orelse return error.UnsupportedExpression;
-                const edge = try s.conditionBranch(block, guard.condition, depth);
-                if (edge == .known) return s.conditionalOperand(if (edge.known) selected else fallback, depth + 1, arg_type, slice);
-                return s.joinValues(i, edge.runtime, selected, fallback, depth, arg_type, slice);
-            };
+        if (breakGuards(p.tree, stmts)) |guards| {
+            // Leading defers are common to every exit. Run them once after
+            // saving the selected operand, without unwinding the caller.
+            const base = s.deferred.items.len;
+            defer s.deferred.shrinkRetainingCapacity(base);
+            try s.deferred.appendSlice(s.arena, stmts[0 .. stmts.len - guards.len - 1]);
+            const selected = try s.guardedBreaks(i, guards, body, depth, arg_type, slice);
+            try s.runActions(base, cleanups.firstRun(p.zir, body), false);
+            return selected;
         }
         if (arg_type != null and arg_type.? == .boolean) {
             const locals = s.locals;
@@ -46497,7 +46532,6 @@ fn joinValues(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: Inst.Ref, else
     const p = &s.file.program;
     s.runtime_depth += 1;
     defer s.runtime_depth -= 1;
-    var buf: [2]Ast.Node.Index = undefined;
     var then_ref = then_value;
     var else_ref = else_value;
     // A result-location cast on undefined supplies no value to read. Keep
@@ -46520,7 +46554,14 @@ fn joinValues(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: Inst.Ref, else
         s.invertBranch(split);
         std.mem.swap(Inst.Ref, &then_ref, &else_ref);
     }
-    var arm_value = try s.conditionalOperand(then_ref, depth + 1, arg_type, slice);
+    const first = try s.conditionalOperand(then_ref, depth + 1, arg_type, slice);
+    return s.joinPeer(i, split, first, else_ref, depth, arg_type, slice);
+}
+
+fn joinPeer(s: *Sema, i: Inst.Index, split: ir.Ref, peer_value: Local, else_ref: Inst.Ref, depth: u32, arg_type: ?Program.Scalar, slice: ?Program.Result.Slice) anyerror!Local {
+    const p = &s.file.program;
+    var buf: [2]Ast.Node.Index = undefined;
+    var arm_value = peer_value;
     if (arm_value == .union_value or arm_value == .union_slot) {
         const ty = if (arm_value == .union_value) arm_value.union_value.ty else arm_value.union_slot.ty;
         if (ty.kind != .tagged) return error.UnsupportedExpression;
@@ -46757,7 +46798,7 @@ fn joinValues(s: *Sema, i: Inst.Index, split: ir.Ref, then_value: Inst.Ref, else
         const ty, const ref = try s.localWord(arm_value);
         const payload = try Program.Payload.fromScalar(ty);
         arm_value = if (ty.storage() == .qword)
-            .{ .optional = try s.splitOptionalOperand(payload, arm_value) }
+            .{ .optional = .{ .ty = payload, .ref = ref, .status = try s.coerce(.{ .literal = 0 }, byte) } }
         else
             .typed(.{ .optional = payload }, try s.packPayload(ref));
     }
