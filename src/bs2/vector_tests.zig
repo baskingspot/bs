@@ -11,6 +11,25 @@ const mapLeaf = @import("numeric_tests.zig").mapLeaf;
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "try on a vector array element forwards the selected error" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const V = @Vector(8, i32);
+        \\    const S = struct {
+        \\        const values: [3]anyerror!V = .{ error.Z, @splat(42), error.A };
+        \\        fn check(i: usize) !u8 {
+        \\            const v = try values[i];
+        \\            return @intCast(v[7]);
+        \\        }
+        \\    };
+        \\    if ((S.check(0) catch 1) != 1) return 0;
+        \\    return S.check(1) catch 0;
+        \\}
+    , "start", 42);
+}
+
 test "local container splat uses the captured vector type" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

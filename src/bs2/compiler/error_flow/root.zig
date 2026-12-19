@@ -527,6 +527,7 @@ pub fn tryOperand(tree: Ast, zir: Zir, node: Ast.Node.Index, i: Inst.Index) erro
     const source: @FieldType(TryCall, "source") = switch (tree.nodeTag(lhs)) {
         .identifier => .stored,
         .deref => .deref,
+        .array_access => if (tags[@backingInt(call)] == .elem_ptr_load) .expression else return error.UnsupportedBody,
         .@"if", .if_simple => if (tags[@backingInt(call)] == .block) .expression else return error.UnsupportedBody,
         .unwrap_optional => if (tags[@backingInt(call)] == .optional_payload_safe) .expression else return error.UnsupportedBody,
         .builtin_call_two, .builtin_call_two_comma => switch (tags[@backingInt(call)]) {

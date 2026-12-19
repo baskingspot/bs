@@ -1976,6 +1976,7 @@ pub const Element = union(enum) {
     record_row: struct { record: *const Record, len: u32 },
     vector: Vector,
     optional_vector: Vector,
+    error_vector: *const ErrorVector,
     record: *const Record,
     record_address: *const Record,
     optional_record_address: *const Record,
@@ -1991,6 +1992,7 @@ pub const Element = union(enum) {
     type_value,
 
     pub const ConstIndirect = struct { record: *const Record, depth: u8 };
+    pub const ErrorVector = struct { payload: Vector, storage: Layout.ErrorUnion, errors: ErrorSet };
 
     pub const Address = struct {
         child: ?Int, // null is anyopaque, never a named incomplete type
@@ -2092,6 +2094,11 @@ pub const Element = union(enum) {
         if (a == .callback and b == .callback) return a.callback.eql(b.callback);
         if (a == .record and b == .record) return a.record.same(b.record);
         if (a == .optional_record_address and b == .optional_record_address) return a.optional_record_address.sameType(b.optional_record_address);
+        if (a == .error_vector and b == .error_vector) {
+            const x = a.error_vector;
+            const y = b.error_vector;
+            return std.meta.eql(x.payload, y.payload) and x.errors.members.len == y.errors.members.len and x.errors.missing(y.errors) == null;
+        }
         if (a == .record_row and b == .record_row) return a.record_row.len == b.record_row.len and a.record_row.record.sameType(b.record_row.record);
         if (a == .union_storage and b == .union_storage) {
             const x = a.union_storage.tagged orelse return false;
@@ -2121,6 +2128,7 @@ pub const Element = union(enum) {
         if (e == .extended) return .{ .size = 16, .alignment = 16 };
         if (e == .wide_integer) return e.wide_integer.layout;
         if (e == .vector) return e.vector.layout() catch unreachable;
+        if (e == .error_vector) return e.error_vector.storage.layout;
         if (e == .optional_vector) {
             const payload = e.optional_vector.layout() catch unreachable;
             return .{ .size = payload.size + payload.alignment, .alignment = payload.alignment };

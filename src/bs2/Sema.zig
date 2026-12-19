@@ -5192,7 +5192,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         else if (ty.passing.isSlice() or ty.passing.isArray())
             .sequenceParameter(ty, param, try s.parameter(slot, .qword), if (span.len == 2) try s.parameter(slot + 1, .qword) else undefined, info.signature.sharedTable(index))
         else switch (ty.elem) {
-            .type_value, .slice, .incomplete, .row, .record_row, .vector_row, .vector, .optional_vector, .callback, .address, .record_address, .optional_record_address, .const_indirect, .extended, .union_storage, .enumeration, .packed_record, .wide_integer => return error.UnsupportedSignature,
+            .type_value, .slice, .incomplete, .row, .record_row, .vector_row, .vector, .optional_vector, .error_vector, .callback, .address, .record_address, .optional_record_address, .const_indirect, .extended, .union_storage, .enumeration, .packed_record, .wide_integer => return error.UnsupportedSignature,
             .scalar => |scalar| if (scalar.wideOptional()) .{ .optional = .{
                 .ty = scalar.optional,
                 .ref = try s.parameter(slot, .qword),
@@ -7079,6 +7079,27 @@ const LayoutQuery = struct {
                 if (q.file == q.sema.file and q.sema.caller.enclosing != null and scope.owner == q.sema.caller.enclosing.?.owner) {
                     if (p.isTupleDecl(i)) return .{ .record = try p.tupleRecord(i, scope.owner) };
                     if (namespace.structIndex(&p.zir, ref) != null) return q.sema.recordElement(ref);
+                    if (p.tag(i) == .error_union_type and owner.decl.kind == .@"const") {
+                        const bin = p.storeOperands(i);
+                        if (bin.lhs != .anyerror_type) return error.UnsupportedSignature;
+                        const slot = Program.generic.captureSlot(p.zir, bin.rhs.toIndex() orelse return error.UnsupportedSignature) orelse return error.UnsupportedSignature;
+                        const ty = try p.capturedVectorField(scope.owner, slot) orelse return error.UnsupportedSignature;
+                        // Immutable rows have a closed set of reachable errors even
+                        // when their declared type accepts anyerror.
+                        const literal = try p.constantArray(owner.decl) orelse return error.UnsupportedSignature;
+                        var codes: ErrorNames = .empty;
+                        for (literal.init.operands) |item| {
+                            const value = item.toIndex() orelse return error.UnsupportedExpression;
+                            if (p.tag(value) == .error_value) _ = try codes.code(q.sema.symbols, p.data(value).str_tok.get(p.zir));
+                        }
+                        const info = try q.sema.symbols.create(Program.Element.ErrorVector);
+                        info.* = .{
+                            .payload = ty.vector,
+                            .storage = try Layout.errorUnion(try ty.vector.layout(), Program.ErrorSet.layout),
+                            .errors = .{ .members = codes.names.keys(), .owners = &.{} },
+                        };
+                        return .{ .error_vector = info };
+                    }
                     if (p.tag(i) == .optional_type) if (p.data(i).un_node.operand.toIndex()) |payload| {
                         if (Program.generic.captureSlot(p.zir, payload)) |slot| {
                             if (try p.capturedVectorField(scope.owner, slot)) |ty| return .{ .optional_vector = ty.vector };
@@ -27563,7 +27584,7 @@ fn initArray(s: *Sema, array: Program.Array, stores: ?*aggregate.Stores, depth: 
         switch (elem) {
             .incomplete => unreachable,
             .union_storage => |u| _ = try s.initVariant(ptr, offset, u.tagged orelse return error.UnsupportedBody, operand, stores, depth + 1, null),
-            .record_address, .optional_record_address, .const_indirect, .packed_record, .optional_vector => return error.UnsupportedBody,
+            .record_address, .optional_record_address, .const_indirect, .packed_record, .optional_vector, .error_vector => return error.UnsupportedBody,
             .enumeration => |ty| try s.storeTag(ptr, offset, ty, operand, depth),
             .row, .record_row, .vector_row => {
                 const row = elem.rowInfo().?;
@@ -29127,6 +29148,11 @@ fn elementValue(s: *Sema, seq: Sequence, index: ir.Ref, owner: Inst.Ref) !Local 
             const present = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = ptr, .offset = (try v.layout()).size } } });
             break :blk s.runtimeOptionalVector(v, ptr, present);
         },
+        .error_vector => |v| .{ .fallible = .{
+            .ty = .{ .error_vector = .{ .payload = v.payload, .errors = v.errors } },
+            .value = try s.add(.{ .width = .byte, .kind = .{ .load = .{ .ptr = ptr, .offset = v.storage.error_offset } } }),
+            .result_ptr = try s.fieldPtr(ptr, v.storage.payload_offset),
+        } },
         .address => |ty| s.loadCursor(owner, &.element(ptr, ty, seq.local_storage)),
         .optional_record_address => |ty| s.loadOptionalSingle(.{
             .ty = .recordPointer(ty, true),
