@@ -120,7 +120,7 @@ pub fn aligned(zir: *const Zir, ty: @FieldType(Inst.Data, "ptr_type")) !Aligned 
 
 /// A local result location can evaluate the sentinel expression. The
 /// signature decoder below only admits integer zero and optional null.
-pub const Terminated = struct { elem: Inst.Ref, sentinel: Inst.Ref, passing: Passing };
+pub const Terminated = struct { elem: Inst.Ref, sentinel: Inst.Ref, alignment: ?Inst.Ref, passing: Passing };
 
 pub fn terminated(zir: *const Zir, ref: Inst.Ref) !?Terminated {
     const i = @backingInt(ref.toIndexAllowNone() orelse return null);
@@ -130,14 +130,19 @@ pub fn terminated(zir: *const Zir, ref: Inst.Ref) !?Terminated {
     var flags = ptr.flags;
     flags.is_mutable = false;
     flags.has_sentinel = false;
+    if (ptr.size == .many) {
+        flags.is_allowzero = false;
+        flags.has_align = false;
+    }
     if (@as(u8, @bitCast(flags)) != 0) return error.UnsupportedSignature;
     const info = zir.extraData(Inst.PtrType, ptr.payload_index);
     return .{
         .elem = info.data.elem_type,
         .sentinel = @fromBackingInt(zir.extra[info.end]),
+        .alignment = if (ptr.flags.has_align) @fromBackingInt(zir.extra[info.end + 1]) else null,
         .passing = switch (ptr.size) {
             .slice => .forSlice(!ptr.flags.is_mutable, true),
-            .many => .forMany(!ptr.flags.is_mutable, true),
+            .many => try Passing.forMany(!ptr.flags.is_mutable, true).qualified(ptr.flags.is_allowzero),
             else => return error.UnsupportedSignature,
         },
     };

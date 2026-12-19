@@ -31,10 +31,12 @@ pub const Passing = enum {
     zero_mutable_many,
     zero_slice,
     zero_mutable_slice,
+    zero_many_z,
+    zero_mutable_many_z,
 
     pub fn allowZero(self: Passing) bool {
         return switch (self) {
-            .zero_read_only, .zero_writable, .zero_many, .zero_mutable_many, .zero_slice, .zero_mutable_slice => true,
+            .zero_read_only, .zero_writable, .zero_many, .zero_mutable_many, .zero_many_z, .zero_mutable_many_z, .zero_slice, .zero_mutable_slice => true,
             else => false,
         };
     }
@@ -66,6 +68,8 @@ pub const Passing = enum {
             .writable => .zero_writable,
             .many => .zero_many,
             .mutable_many => .zero_mutable_many,
+            .many_z => .zero_many_z,
+            .mutable_many_z => .zero_mutable_many_z,
             .slice => .zero_slice,
             .mutable_slice => .zero_mutable_slice,
             else => error.UnsupportedSignature,
@@ -110,15 +114,15 @@ pub const Passing = enum {
     }
 
     pub fn terminated(self: Passing) bool {
-        return self == .slice_z or self == .mutable_slice_z or self == .many_z or self == .mutable_many_z;
+        return self == .slice_z or self == .mutable_slice_z or self == .many_z or self == .mutable_many_z or self == .zero_many_z or self == .zero_mutable_many_z;
     }
 
     pub fn isMany(self: Passing) bool {
-        return self == .many or self == .zero_many or self == .many_z or self == .c or self.isMutableMany();
+        return self == .many or self == .zero_many or self == .many_z or self == .zero_many_z or self == .c or self.isMutableMany();
     }
 
     pub fn isMutableMany(self: Passing) bool {
-        return self == .mutable_many or self == .zero_mutable_many or self == .mutable_many_z or self == .mutable_c;
+        return self == .mutable_many or self == .zero_mutable_many or self == .mutable_many_z or self == .zero_mutable_many_z or self == .mutable_c;
     }
 
     pub fn isC(self: Passing) bool {
@@ -161,7 +165,7 @@ pub const Info = struct {
 
     pub fn init(child: Int, size: Size, attrs: Attributes, sentinel: ?u64) !Info {
         if (size == .one or attrs.is_volatile) return error.UnsupportedSignature;
-        if (sentinel != null and (size == .c or attrs.allow_zero)) return error.UnsupportedSignature;
+        if (sentinel != null and (size == .c or (size == .slice and attrs.allow_zero))) return error.UnsupportedSignature;
         if (child.bits() != 8 and child.bits() != 16 and child.bits() != 32 and child.bits() != 64) return error.UnsupportedSignature;
         var resolved = attrs;
         resolved.allow_zero = attrs.allow_zero or size == .c;
@@ -301,16 +305,17 @@ test "integer pointer passing preserves Zig type information and word count" {
     const MutableC = @Pointer(.c, .{}, u32, null);
     const ConstC = @Pointer(.c, .{ .@"const" = true }, u32, null);
     inline for (.{
-        .{ []u32, .mutable_slice },     .{ []const u32, .slice },
-        .{ [:0]u32, .mutable_slice_z }, .{ [:0]const u32, .slice_z },
-        .{ [*]u32, .mutable_many },     .{ [*]const u32, .many },
-        .{ MutableC, .mutable_c },      .{ ConstC, .c },
-        .{ [*:0]u32, .mutable_many_z }, .{ [*:0]const u32, .many_z },
+        .{ []u32, .mutable_slice },                    .{ []const u32, .slice },
+        .{ [:0]u32, .mutable_slice_z },                .{ [:0]const u32, .slice_z },
+        .{ [*]u32, .mutable_many },                    .{ [*]const u32, .many },
+        .{ MutableC, .mutable_c },                     .{ ConstC, .c },
+        .{ [*:0]u32, .mutable_many_z },                .{ [*:0]const u32, .many_z },
+        .{ [*:0]allowzero u32, .zero_mutable_many_z }, .{ [*:0]allowzero const u32, .zero_many_z },
     }) |case| {
         const T, const expected = case;
         const base = @typeInfo(T).pointer;
         inline for (.{ null, 1, 4, 16 }) |explicit| {
-            const P = @Pointer(base.size, .{ .@"const" = base.attrs.@"const", .@"align" = explicit }, base.child, base.sentinel());
+            const P = @Pointer(base.size, .{ .@"const" = base.attrs.@"const", .@"align" = explicit, .@"allowzero" = base.attrs.@"allowzero" }, base.child, base.sentinel());
             const ptr = @typeInfo(P).pointer;
             const child = try Int.init(.unsigned, 32);
             const align_attr: ?std.mem.Alignment = if (ptr.attrs.@"align") |a| .fromByteUnits(a) else null;

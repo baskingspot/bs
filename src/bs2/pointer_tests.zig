@@ -1759,6 +1759,35 @@ test "typed pointer slots retain const, sentinel and storage lifetime" {
     , "start"));
 }
 
+test "allowzero many pointer slots check sentinel and alignment on reassignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\export fn start() u8 {
+        \\    var a: [2:7]u8 align(8) = .{11, 17};
+        \\    var b:
+    ;
+    const suffix =
+        \\ = .{13, 23};
+        \\    var p: [*:7]allowzero align(4) u8 = &a;
+        \\    comptime if (@TypeOf(p) != [*:7]allowzero align(4) u8) unreachable;
+        \\    const old = p;
+        \\    p = &b;
+        \\    p[1] = 31;
+        \\    var q = @as([*:7]allowzero align(2) const u8, p);
+        \\    if (q[2] != 7 or b[1] != 31 or old[1] != 17) return 0;
+        \\    q = @ptrFromInt(0);
+        \\    if (@intFromPtr(q) != 0) return 1;
+        \\    q = old;
+        \\    return q[0] + p[1];
+        \\}
+    ;
+    try tests.checkSource(&s, prefix ++ "[2:7]u8 align(4)" ++ suffix, "start", 42);
+    inline for (.{ "[2:8]u8 align(4)", "[2]u8 align(4)", "[2:7]u8 align(2)" }) |ty| {
+        try testing.expectError(error.TypeMismatch, s.begin(prefix ++ ty ++ suffix, "start"));
+    }
+}
+
 test "single-item pointers borrow one array element without copying or changing permissions" {
     const head =
         \\fn increment(p: *[1]u16) void { p[0] += 11; }

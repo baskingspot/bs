@@ -6742,6 +6742,7 @@ const LayoutQuery = struct {
         return .{
             .elem = try q.element(ty.elem),
             .passing = ty.passing,
+            .alignment = if (ty.alignment) |a| try q.sema.explicitAlignment(a) else null,
             .sentinel_bits = try q.sentinelBits(ty.elem, ty.sentinel, depth),
         };
     }
@@ -16709,19 +16710,17 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                         return .{ .qualified_address = .{ .ptr = value.sequence.ptr, .peer = peer } };
                     }
                 }
-                if (ty.size == .many and (ty.flags.is_volatile or (ty.flags.has_sentinel and (ty.flags.has_align or ty.flags.is_allowzero)))) {
+                if (ty.size == .many and ty.flags.is_volatile) {
                     const info = try s.pointerReflection(ty);
                     const value = try s.manyArgument(cast.operand, .{
                         .elem = .{ .scalar = .{ .integer = try info.child.integer() } },
-                        .passing = try pointer.Passing.forMany(info.attrs.is_const, info.sentinel != null).qualified(info.attrs.allow_zero and info.sentinel == null),
+                        .passing = try pointer.Passing.forMany(info.attrs.is_const, info.sentinel != null).qualified(info.attrs.allow_zero),
                         .alignment = info.attrs.alignment,
                         .sentinel_bits = info.sentinel,
                     }, depth + 1);
-                    if (!info.attrs.allow_zero and !info.attrs.is_volatile) return value;
                     if (value.slice_ptr.extent != null) return error.UnsupportedExpression;
                     var peer = try PointerPeer.from(s, value);
-                    peer.is_volatile = info.attrs.is_volatile;
-                    peer.allow_zero = info.attrs.allow_zero;
+                    peer.is_volatile = true;
                     return .{ .qualified_address = .{ .ptr = value.slice_ptr.ptr, .peer = peer } };
                 }
                 if (ty.size == .slice and ty.flags.has_align and !ty.flags.has_sentinel) {
@@ -19830,8 +19829,10 @@ fn inferVariable(s: *Sema, dest: Inst.Ref, rhs: Inst.Ref) !?Variable {
         try s.storeExtended(try s.bindExtended(dest, ty), ty, value);
         return null;
     }
-    if (value.isC() or (s.evaluation.depth != 0 and value == .slice_ptr)) {
+    if (value == .slice_ptr) {
         const ptr = value.slice_ptr;
+        // A cursor snapshots an address, not a direct cast's bounds or backing record.
+        if (!ptr.is_c and s.evaluation.depth == 0 and (ptr.extent != null or ptr.record_array != null)) return error.UnsupportedBody;
         if (ptr.is_c and ptr.alignment != null) return error.UnsupportedSignature;
         const passing: pointer.Passing = if (ptr.is_c)
             (if (ptr.writable) .mutable_c else .c)
@@ -20389,6 +20390,7 @@ fn bindTypedLocal(s: *Sema, target: Inst.Ref, store: Inst.Bin) !?Program.TypeVal
         const query: LayoutQuery = .{ .sema = s, .file = s.file };
         const dst = try query.terminated(ty, 0);
         const slot = try s.newCursor(dst.elem, dst.passing, false);
+        slot.field_alignment = dst.alignment;
         slot.sentinel_bits = dst.sentinel_bits;
         try s.storePointer(slot, store.rhs, 0);
         try s.locals.put(s.arena, store.lhs, .{ .cursor = slot });
@@ -38404,7 +38406,7 @@ const PointerPeer = struct {
             result.ptr = ptr;
             return .{ .pointer = result };
         }
-        if (peer.is_volatile or (peer.allow_zero and peer.sentinel != null)) {
+        if (peer.is_volatile) {
             var resolved = peer;
             resolved.sizes = .initOne(peer.size());
             return .{ .qualified_address = .{ .ptr = ptr, .peer = resolved } };
