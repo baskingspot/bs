@@ -2199,15 +2199,21 @@ pub fn failedDeclaration(s: *const Sema) Failure {
 fn expressionFailure(s: *Sema, file: *const Files.File, baseline: Ast.Node.Index, ref: Inst.Ref) void {
     if (s.diagnostic != null or s.failed_expr != null or s.failed_decl != null) return;
     const node = expression_site.instruction(file.program.zir, baseline, ref) orelse return;
-    s.failed_expr = .{ .file = file, .node = node };
+    // AstGen gives the implicit load in a compound assignment the whole
+    // assignment's node. Only the left operand is read by that load.
+    const tree = file.program.tree;
+    const lhs = file.program.tag(ref.toIndex().?) == .load and iteration.assignment(tree, node) and tree.nodeTag(node) != .assign;
+    s.failed_expr = .{ .file = file, .node = if (lhs) tree.nodeData(node).node_and_node[0] else node };
 }
 
 pub fn failureDiagnostic(s: *const Sema, err: anyerror) ?Diagnostic {
     if (s.diagnostic) |d| return d;
     if (err == error.OutOfMemory) return null;
     if (s.failed_expr) |expr| {
+        const tree = expr.file.program.tree;
         const reason: Reason = if (err == error.Uninitialized) .{ .lowering = "use of undefined value here causes illegal behavior" } else .{ .expression_failure = err };
-        return sourceDiagnostic(expr.file, expr.file.program.tree.nodeToSpan(expr.node), s.reason orelse reason);
+        const node = if (err == error.Uninitialized and tree.nodeTag(expr.node) == .negation) tree.nodeData(expr.node).node else expr.node;
+        return sourceDiagnostic(expr.file, tree.nodeToSpan(node), s.reason orelse reason);
     }
     const stmt = s.failed_stmt orelse return null;
     return sourceDiagnostic(stmt.file, stmt.file.program.tree.nodeToSpan(stmt.node), .{ .statement_failure = err });
@@ -13194,6 +13200,9 @@ fn integerLiteralAddress(s: *Sema, ty: Int, bits: u64) !ir.Ref {
 fn evaluate(s: *Sema, owner: Files.Decl, root: Inst.Index, node: Ast.Node.Index) !Comptime.Value {
     const file = owner.file;
     return s.evaluation.evaluate(s, owner, root, null) catch |err| {
+        // Lowering can identify the read inside the comptime graph. Keep
+        // that site for failureDiagnostic instead of blaming the wrapper.
+        if (err == error.Uninitialized and s.failed_expr != null) return err;
         if (s.diagnostic == null and s.reason == null) switch (err) {
             error.BranchQuotaExceeded => s.report(file, file.program.tree.nodeToSpan(node), .{ .branch_quota = s.evaluation.quota }),
             error.UnexpectedRemainder => s.report(file, file.program.tree.nodeToSpan(node), .unexpected_remainder),

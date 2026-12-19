@@ -11,6 +11,25 @@ const Sema = @import("Sema.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "comptime reports the undefined operand at its use, not its storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "comptime {\n    var x: u8 = undefined;\n    _ = &x;\n    ";
+    const tail = ";\n}\nexport fn start() u8 { return 7; }";
+    inline for (.{ "x += 1", "_ = 9 + x", "_ = @shlExact(x, 2)" }, .{ 5, 13, 19 }) |expr, column| {
+        try testing.expectError(error.Uninitialized, s.begin(head ++ expr ++ tail, "start"));
+        const d = s.diagnostic.?;
+        try testing.expectEqual(4, d.location.line);
+        try testing.expectEqual(column, d.location.column);
+        try testing.expectEqualStrings("use of undefined value here causes illegal behavior", d.reason.lowering);
+    }
+    const negate = "comptime { const x: i8 = undefined; _ = -x" ++ tail;
+    try testing.expectError(error.Uninitialized, s.begin(negate, "start"));
+    const span = s.diagnostic.?.span;
+    try testing.expectEqualStrings("x", negate[span.start..span.end]);
+    try tests.checkSource(&s, head ++ "x = 2; x += 1" ++ tail, "start", 7);
+}
+
 test "a comptime result loop reads each new typed local value" {
     var s = Session.init(gpa);
     defer s.deinit();
