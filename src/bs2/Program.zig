@@ -2204,7 +2204,9 @@ pub const Record = struct {
         if (a.reified) |r| return r.sameType(b.reified orelse return false);
         if (a.kind == .tuple) return a.same(b);
         if (a.inst != b.inst) return false;
-        if (a.fileOwned() and b.fileOwned()) return a.same(b);
+        // A value view can leave defaults opaque that a global view resolves.
+        // The file and ZIR declaration identify both in this snapshot.
+        if (a.fileOwned() and b.fileOwned()) return std.mem.eql(u8, a.file, b.file) and std.meta.eql(a.layout, b.layout);
         const left_factory = a.factory orelse return false;
         const right_factory = b.factory orelse return false;
         const x = left_factory.parent orelse left_factory;

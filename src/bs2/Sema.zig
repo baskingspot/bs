@@ -42330,7 +42330,10 @@ fn assignMemory(s: *Sema, store: Inst.Bin) !void {
         };
         const src = try s.recordOperand(store.rhs, ty.record, 0);
         if (src.borrows_local) return error.UnsupportedBody;
-        try s.copyRecordFields(ptr, src);
+        if (src.ty != ty.record) {
+            // The value and global views need not expose the same fields.
+            try s.snapshotStorage(ptr, src.ptr, ty.record.layout);
+        } else try s.copyRecordFields(ptr, src);
         if (optional) try s.storePresence(ptr, ty.record.layout, .{ .known = true });
         return;
     }

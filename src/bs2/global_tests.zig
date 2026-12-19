@@ -2847,6 +2847,26 @@ test "global edits relink initial bytes and recompile only users of a changed ty
     try testing.expectEqual(3, s.committed.?.reused);
 }
 
+test "a constructor result assigned to a global copies fields with opaque defaults" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Inner = struct { n: u8 };
+        \\const State = struct {
+        \\    x: u8,
+        \\    inner: Inner = undefined,
+        \\    fn init() State { return seed; }
+        \\};
+        \\var seed: State = .{ .x = 35, .inner = .{ .n = 7 } };
+        \\var state: State = undefined;
+        \\export fn start() u8 {
+        \\    state = .init();
+        \\    seed.x = 0;
+        \\    return state.x + state.inner.n;
+        \\}
+    , "start", 42);
+}
+
 test "record globals keep one address per declaration and relink defaults across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
