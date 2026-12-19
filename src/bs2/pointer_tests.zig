@@ -9529,6 +9529,90 @@ test "an incoming handle writes loop-local bytes until its callback retains them
     try testing.expectEqual(4, s.committed.?.reused);
 }
 
+test "a writable local record beside a handle may receive a copy but not escape" {
+    const head =
+        \\const Handle = struct { ctx: *anyopaque };
+        \\const Entry = struct { bytes: [16]u8 };
+        \\const List = struct { entries: [3]Entry, len: usize };
+        \\export fn start() u8 {
+        \\    var saved: usize = 0;
+        \\    return invoke(&saved);
+        \\}
+        \\fn invoke(p: *anyopaque) u8 { return run(.{ .ctx = p }); }
+        \\fn run(h: Handle) u8 {
+        \\    var list = List{ .entries = undefined, .len = 1 };
+        \\    add(&list, h, "*");
+        \\    return list.entries[list.len - 1].bytes[0];
+        \\}
+        \\fn add(list: *List, h: Handle, text: []const u8) void {
+        \\    const saved: *usize = @ptrCast(@alignCast(h.ctx));
+        \\    var entry = Entry{ .bytes = @splat(0) };
+        \\    entry.bytes[0] = text[0];
+        \\    list.entries[list.len] = entry;
+        \\    list.len += 1;
+        \\    saved.* =
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "list.len; }", "start", 42);
+    const edit = head ++ "@intFromPtr(list); }";
+    try testing.expectError(error.UnsupportedBody, s.begin(edit, "start"));
+    try testing.expectEqual(11, s.diagnostic.?.location.line);
+    var fresh = Session.init(testing.allocator);
+    defer fresh.deinit();
+    try testing.expectError(error.UnsupportedBody, fresh.begin(edit, "start"));
+    try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+}
+
+test "an expanded reader lends bytes to a copied dispatch receiver only until publication" {
+    const head =
+        \\const Ops = struct { read: *const fn (?*anyopaque, *const Name) Error!Result };
+        \\const Handle = struct { ctx: ?*anyopaque, ops: *const Ops };
+        \\const Error = error{ Bad, Other };
+        \\const Result = struct { value: u32 };
+        \\const Reader = struct { bytes: []u8 };
+        \\const Name = struct {
+        \\    bytes: [2]u8,
+        \\    fn read(n: *const Name, h: Handle) Error!Result { return h.ops.read(h.ctx, n); }
+        \\};
+        \\fn make(p: *anyopaque) Handle { return .{ .ctx = p, .ops = &.{ .read = read } }; }
+        \\export fn start() u32 { var saved: usize = 0; return invoke(&saved); }
+        \\fn invoke(p: *anyopaque) u32 { return run(make(p)); }
+        \\fn run(h: Handle) u32 {
+        \\    var bytes = [_]u8{ 7, 42 };
+        \\    var reader = Reader{ .bytes = &bytes };
+        \\    return parse(h, &reader);
+        \\}
+        \\inline fn parse(h: Handle, r: *Reader) u32 { return relay(h, r.bytes); }
+        \\var leaked: usize = 0;
+        \\fn relay(h: Handle, bytes: []const u8) u32 {
+    ;
+    const body =
+        \\
+        \\    const n = Name{ .bytes = .{ bytes[0], bytes[1] } };
+        \\    const result = n.read(h) catch return 0;
+        \\    return result.value;
+        \\}
+        \\fn read(ctx: ?*anyopaque, n: *const Name) Error!Result {
+    ;
+    const tail = "return .{ .value = n.bytes[1] }; }";
+    const read = body ++ "_ = ctx; " ++ tail;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ read, "start", 42);
+    inline for (.{
+        head ++ "leaked = @intFromPtr(bytes.ptr);" ++ read,
+        head ++ body ++ "const saved: *usize = @ptrCast(@alignCast(ctx.?)); saved.* = @intFromPtr(n); " ++ tail,
+    }, .{ 16, 22 }) |edit, line| {
+        try testing.expectError(error.UnsupportedBody, s.begin(edit, "start"));
+        try testing.expectEqual(line, s.diagnostic.?.location.line);
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        try testing.expectError(error.UnsupportedBody, fresh.begin(edit, "start"));
+        try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    }
+}
+
 test "an incoming dispatch handle lends both receiver and value storage only until the callback returns" {
     const head =
         \\const Ops = struct { read: *const fn (?*anyopaque, *const Name, Options) Error!Result };

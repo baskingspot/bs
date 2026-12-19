@@ -1706,6 +1706,7 @@ pub const Retention = struct {
     handles: call_borrow.Handles,
     handle_table: ?u32 = null,
     receiver_dispatch: ?u32,
+    ignores_context: bool,
     receiver_table: ?u32,
     receiver_edges: ?[]const call_borrow.Receiver.Edge,
     loans: call_borrow.Loans,
@@ -1730,6 +1731,7 @@ pub const Retention = struct {
         .record_inputs = .empty,
         .handles = .empty,
         .receiver_dispatch = null,
+        .ignores_context = false,
         .receiver_table = null,
         .receiver_edges = null,
         .loans = .empty,
@@ -1781,6 +1783,7 @@ pub const Dependency = struct {
     record_arguments: enum { other, local, stack_slots },
     expanded_borrow: ?Location = null,
     dispatch_loan: bool,
+    copied_receiver: bool,
     factory_slot: ?u8 = null,
     factory_binding: ?u32 = null,
     check_expanded: ?Location = null,
@@ -5175,6 +5178,7 @@ fn dataBinding(s: *Sema, target: names.Path, scope: CallScope, order: u32, bound
             .check_retention = null,
             .record_arguments = .other,
             .dispatch_loan = false,
+            .copied_receiver = false,
             .require_view = false,
             .require_unused = .empty,
             .require_control = false,
@@ -5734,7 +5738,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
             }
         }
         if (ty.passing.isSlice() and ty.elem.same(.byte)) check_bytes = true;
-        if (ty.passing == .slice or (ty.elem == .record and ty.passing.isSingle())) loans.set(slot);
+        if (ty.passing == .slice or (s.typed_record_inputs.isSet(slot) and ty.passing.isSingle())) loans.set(slot);
         const local: Local = if (info.signature.error_params.isSet(index))
             .{ .error_identity = try s.parameter(slot, .qword) }
         else if (info.signature.va_lists.isSet(index))
@@ -5937,6 +5941,10 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
         s.retention.returns_view = returnsReceiverView(input);
     }
     if (check_unused and known == null and !info.signature.variadic) s.retention.unused_inputs = call_borrow.unusedInputs(input);
+    // The dispatch proof checks the receiver separately. Neither the
+    // erased context nor the hidden result may expose another address.
+    s.retention.ignores_context = context_receiver and result == .error_record and s.return_ptr == 2 and info.signature.count == 2 and
+        s.retention.unused_inputs.isSet(0) and info.signature.passing[1] == .read_only and call_borrow.readAddresses(input).isSet(2);
     if (check_bytes and known == null and !info.signature.variadic and !info.signature.c_abi) s.retention.byte_uses = call_borrow.byteUses(input);
     if (info.signature.c_abi or layout.vectors.count() != 0) {
         input.floats = info.signature.floats;
@@ -23156,6 +23164,7 @@ fn inlineData(s: *const Sema, kind: Dependency.Kind) Binding {
         .check_retention = null,
         .record_arguments = .other,
         .dispatch_loan = false,
+        .copied_receiver = false,
         .require_view = false,
         .require_unused = .empty,
         .require_control = false,
@@ -23896,6 +23905,7 @@ fn bindFunctionAddress(s: *Sema, target: names.Path, scope: CallScope, use: Func
             .check_retention = null,
             .record_arguments = .other,
             .dispatch_loan = false,
+            .copied_receiver = false,
             .require_view = false,
             .require_unused = .empty,
             .require_control = false,
@@ -56782,24 +56792,32 @@ const CallArguments = struct {
         return @intCast(a.local_bytes.findFirstSet().?);
     }
 
-    // A nonlocal receiver and a by-value context can both receive a
-    // descriptor. Instead of requiring the context to be unused, prove
-    // that the only local address never reaches either destination.
-    fn sliceLoan(a: *CallArguments, s: *const Sema, destinations: call_borrow.Inputs, result: ?ir.Ref) ?u8 {
-        if (s.in_loop or !a.local.data or a.local.table or a.local_scalar or a.receiver_address_only) return null;
+    // Prove the only local address cannot reach the by-value context.
+    // It can be the writable record itself or a slice beside a nonlocal
+    // receiver. A static byte literal needs no loan.
+    fn addressLoan(a: *CallArguments, s: *const Sema, destinations: call_borrow.Inputs, result: ?ir.Ref) ?u8 {
+        if (s.in_loop or a.local.table or a.local_scalar or a.receiver_address_only) return null;
         if (destinations.count() != 1 or a.records.items.len != 2) return null;
-        const slots = a.read_only_bytes.intersectWith(a.local_bytes).unionWith(a.union_literals);
-        if (slots.count() != 1) return null;
-        const slot = slots.findFirstSet().?;
         const dest: u8 = @intCast(destinations.findFirstSet().?);
         const receiver = a.records.items[0];
         const handle = a.records.items[1];
-        if (receiver.local or receiver.local_address or handle.local or handle.writable or handle.value_slot != dest) return null;
+        if (receiver.local or handle.local or handle.writable or handle.value_slot != dest) return null;
+        const slot = if (receiver.local_address) blk: {
+            if (result != null or !receiver.owned or !receiver.writable or (receiver.ty orelse return null).publishesBorrow()) return null;
+            if (s.values.items[a.inputs[dest]].kind != .parameter) return null;
+            break :blk receiver.address_slot orelse return null;
+        } else blk: {
+            if (!a.local.data) return null;
+            const slots = a.read_only_bytes.intersectWith(a.local_bytes).unionWith(a.union_literals);
+            if (slots.count() != 1) return null;
+            break :blk slots.findFirstSet().?;
+        };
         if (s.values.items[a.inputs[slot]].kind != .alloc) return null;
         for (a.words(), 0..) |word, i| {
             if (i == slot or i == dest or word == result) continue;
             switch (s.values.items[word].kind) {
                 .constant, .parameter => {},
+                .data => if (!a.read_only_bytes.isSet(i)) return null,
                 else => return null,
             }
         }
@@ -59669,7 +59687,7 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
     }
     const direct = result_borrow.check != null and spec == null and !sig.variadic and !sig.c_abi;
     var destinations = result_borrow.require_unused;
-    const loan = if (direct) frame.sliceLoan(s, destinations, output.result_ptr) else null;
+    const loan = if (direct) frame.addressLoan(s, destinations, output.result_ptr) else null;
     var sources: call_borrow.Sources = .empty;
     if (direct) {
         if (s.in_loop or destinations.count() != 0) {
@@ -59754,6 +59772,11 @@ fn prepareCall(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext, a
             .require_control = false,
             .factory_slot = frame.factorySlot(s),
             .dispatch_loan = direct and destinations.count() == 1 and destinations.isSet(1) and output.result_ptr != null and call_context.payload == null and frame.receiverLoan(s, &sig, receiver, namespace_receiver),
+            .copied_receiver = if (receiver) |r| copied: {
+                if (sig.count != 2) break :copied false;
+                for (r.ty.fields) |field| if (field.ty != .array or !field.ty.array.elem.same(.byte)) break :copied false;
+                break :copied true;
+            } else false,
             .table_loan = table_loan,
             .require_reads = if (slice_sources != null or prove_reads or reads != null) .{
                 .site = .{ .line = s.debugLine().?, .column = s.location.column },

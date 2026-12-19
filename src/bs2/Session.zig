@@ -987,10 +987,11 @@ const Snapshot = struct {
         return writer;
     }
 
-    fn consumesDispatch(s: *const Snapshot, scratch: Allocator, caller: *const Unit, dep: *const Sema.Dependency, target: usize) !bool {
+    fn consumesDispatch(s: *const Snapshot, scratch: Allocator, caller: *const Unit, dep: *const Sema.Dependency, target: usize, copies_only: *bool) !bool {
         if (!dep.dispatch_loan or dep.require_view or dep.require_control or dep.require_unused.count() != 1) return false;
         const units = s.units.values();
         const offset = units[target].retention.receiver_dispatch orelse return false;
+        copies_only.* = dep.copied_receiver;
         var origins: LoanWork = .empty;
         var reads: LoanWork = .empty;
         // Walk back from the handle to every constructor, then forward
@@ -1019,6 +1020,7 @@ const Snapshot = struct {
                     if (d.factory_slot == current.slot) {
                         const method = s.handleMethod(u, d.factory_binding orelse return false, offset) orelse return false;
                         const callback = s.units.getIndex(method) orelse return false;
+                        if (!units[callback].retention.ignores_context) copies_only.* = false;
                         // The context predates this frame. Check the receiver
                         // and every by-value address, excluding the result.
                         for (1..dep.kind.call.count) |slot| try reads.put(scratch, .{ .unit = callback, .slot = @intCast(slot) }, {});
@@ -1193,7 +1195,7 @@ const Snapshot = struct {
         var expanded_calls = false;
         var outputs = false;
         var live: ?Symbols = null;
-        var receivers: std.AutoHashMapUnmanaged(*const Sema.Dependency, void) = .empty;
+        var receivers: std.AutoHashMapUnmanaged(*const Sema.Dependency, bool) = .empty;
         for (units, s.units.keys()) |*u, name| {
             if (u.retention.require_wait) |proof| if (!s.blockingWait(u, proof.wait, proof.decoder)) {
                 try session.saveDiagnostic(.at(u.file, .{ .line = u.line + proof.site.line, .column = proof.site.column }, .{ .lowering = "use of undefined value here causes illegal behavior" }));
@@ -1237,8 +1239,9 @@ const Snapshot = struct {
                 if (!dep.require_view and !dep.require_control and dep.require_unused.count() == 0) continue;
                 if (r.kind == .call) if (s.units.getIndex(r.target)) |target| {
                     const callee = &units[target];
-                    if (try s.consumesDispatch(scratch, u, dep, target)) {
-                        try receivers.put(scratch, dep, {});
+                    var copies_only: bool = undefined;
+                    if (try s.consumesDispatch(scratch, u, dep, target, &copies_only)) {
+                        try receivers.put(scratch, dep, copies_only);
                         continue;
                     }
                     if (s.consumesTable(u, dep, callee)) continue;
@@ -1278,6 +1281,9 @@ const Snapshot = struct {
                     continue;
                 };
                 if (caller == indirect) callback_bytes.setIntersection(units[callee].retention.byte_uses.consumed());
+                // Only this checked edge sees a private copy and an unused
+                // context. Other callers still reach the indirect node.
+                if (dep.dispatch_loan and (receivers.get(dep) orelse false)) continue;
                 // A helper linking only this frame's records cannot publish
                 // them. Recheck its writes even when the caller was reused.
                 if (dep.record_arguments != .other and u.retention.writes == .frame and units[callee].retention.writes == .inputs) continue;

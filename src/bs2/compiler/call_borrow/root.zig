@@ -1355,7 +1355,9 @@ fn scanInputs(f: anytype, comptime purpose: Scan, bytes: ?*ByteUses) Inputs {
         },
         .copy_bytes => |c| {
             if (mode != .address) scan.use(c.src);
-            scan.use(c.dst);
+            // Address loans permit writing through the destination. The
+            // copy also yields that address; charge it at its uses below.
+            if (purpose != .address_loan) scan.use(c.dst);
         },
         .binary => |b| {
             // checkCopy compares (dst -| src) | (src -| dst) only to trap.
@@ -1369,15 +1371,15 @@ fn scanInputs(f: anytype, comptime purpose: Scan, bytes: ?*ByteUses) Inputs {
         // The bound can trap but only the index flows to the result.
         .bounds => |b| scan.use(b.index),
         .shift => |shift| {
-            if (mode != .forward and mode != .handle and mode != .address and mode != .factory and mode != .receiver) return .empty;
+            if (mode != .forward and mode != .handle and mode != .address and mode != .factory and mode != .receiver and mode != .unused) return .empty;
             scan.use(shift.operand);
             scan.use(shift.count);
         },
         .unary => |u| if (mode == .address or mode == .factory or mode == .receiver or mode == .handle) scan.use(u.operand) else return .empty,
         .narrow => |n| scan.use(n.operand),
         .nonnegative => |ref| if (!expanded and mode == .address) scan.use(ref) else return .empty,
-        .trace_push, .trace_restore => |ref| if (expanded or mode == .scalar or mode == .address or mode == .handle or mode == .table) scan.use(ref) else return .empty,
-        .trace_save => if (!expanded and mode != .scalar and mode != .address and mode != .handle and mode != .table) return .empty,
+        .trace_push, .trace_restore => |ref| if (expanded or mode == .scalar or mode == .address or mode == .handle or mode == .table or mode == .unused) scan.use(ref) else return .empty,
+        .trace_save => if (!expanded and mode != .scalar and mode != .address and mode != .handle and mode != .table and mode != .unused) return .empty,
         .copy, .widen, .widen_signed, .check_exact => |ref| scan.use(ref),
         else => return .empty,
     };
@@ -1469,6 +1471,13 @@ const InputScan = struct {
 
     fn charge(s: *InputScan, ref: ir.Ref, depth: u8) void {
         const v = s.values[ref];
+        if (s.mode == .address and v.kind == .copy_bytes) {
+            if (depth == 0) {
+                s.unused = .empty;
+                return;
+            }
+            return s.charge(v.kind.copy_bytes.dst, depth - 1);
+        }
         if (s.mode == .address and v.kind == .binary) {
             const b = v.kind.binary;
             if (b.op == .sub_sat or b.op == .bit_or) {
@@ -1486,6 +1495,27 @@ const InputScan = struct {
         if (s.derivedInput(v)) |slot| s.unused.unset(slot);
     }
 };
+
+test "writing through a loan does not publish it unless the copy result escapes" {
+    const values = [_]ir.Value{
+        .{ .width = .qword, .kind = .{ .parameter = 0 } },
+        .{ .width = .qword, .kind = .{ .parameter = 1 } },
+        .{ .width = .qword, .kind = .{ .constant = 0 } },
+        .{ .width = .qword, .kind = .{ .copy_bytes = .{ .dst = 0, .src = 1, .bytes = 16 } } },
+    };
+    for ([_]ir.Ref{ 2, 3 }) |result| {
+        const f: ir.Function = .{
+            .values = &values,
+            .arguments = &.{},
+            .blocks = &.{.{ .end = 4, .exit = .{ .ret = result } }},
+            .result = .qword,
+        };
+        const safe = scanInputs(f, .address_loan, null);
+        try testing.expectEqual(result == 2, safe.isSet(0));
+        try testing.expect(safe.isSet(1));
+        try testing.expect(!scanInputs(f, .exact_loan, null).isSet(0));
+    }
+}
 
 test "a copy overlap trap consumes neither address but returning the distance consumes both" {
     const values = [_]ir.Value{
