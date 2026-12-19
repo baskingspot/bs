@@ -34062,6 +34062,8 @@ fn initRecord(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Record,
             .sentinel_slice => {
                 const seq = if (optionalSentinelBytes(field.ty))
                     try s.optionalSliceValue(.{ .elem = .byte, .passing = .slice_z }, init_field.operand, depth + 1)
+                else if (field.ty.sentinel_slice.end == .zero_byte)
+                    try s.sequenceAs(init_field.operand, .{ .elem = .byte, .passing = .slice_z }, depth + 1)
                 else if (nullableStrings(field.ty))
                     try s.sequenceAs(init_field.operand, .{
                         .elem = .{ .address = .{ .child = byte, .passing = .many_z, .optional = true } },
@@ -41521,12 +41523,15 @@ const PointerField = struct {
     fn loadSlice(f: PointerField, s: *Sema, ptr: @FieldType(Local, "incomplete_pointer"), ref: Inst.Ref) !?Local {
         const strings = nullableStrings(f.value);
         const ty = try f.sliceType(s);
-        if (!strings and ty != .slice and f.aligned_bytes == null) return null;
+        const terminated = ty == .sentinel_slice and !ty.sentinel_slice.optional and ty.sentinel_slice.end == .zero_byte;
+        if (!strings and !terminated and ty != .slice and f.aligned_bytes == null) return null;
         const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset } } });
         const len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset + 8, .numeric_field = true } } });
         if (strings) return Local.strings(addr, len, true);
         const slice: Program.Result.Slice = if (f.aligned_bytes) |bytes|
             .{ .elem = .byte, .passing = bytes.passing, .alignment = bytes.alignment }
+        else if (terminated)
+            .{ .elem = .byte, .passing = .slice_z }
         else
             .{ .elem = ty.slice.elem, .passing = .forSlice(!ty.slice.writable, false), .alignment = ty.slice.alignment };
         var seq: Sequence = .sliceValue(slice, ref, addr, len);

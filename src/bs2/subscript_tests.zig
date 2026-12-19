@@ -10,6 +10,21 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a sentinel slice through a record pointer includes the endpoint" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const View = struct { bytes: [:0]const u8, index: usize };
+        \\fn read(v: *View) u8 {
+        \\    return v.bytes[v.index] + v.bytes[v.bytes.len];
+        \\}
+        \\export fn start() u8 {
+        \\    var view = View{ .bytes = "a*", .index = 1 };
+        \\    return read(&view);
+        \\}
+    , "start", 42);
+}
+
 test "a runtime prefix of an imported array literal follows edits" {
     var s = Session.init(gpa);
     defer s.deinit();
