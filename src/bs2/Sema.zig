@@ -47190,7 +47190,10 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
     if (obj == .record_attrs) {
         const attr = obj.record_attrs.field();
         if (std.mem.eql(u8, name, "comptime")) return .{ .boolean = try s.coerce(.{ .literal = @intFromBool(attr.is_comptime) }, byte) };
-        if (std.mem.eql(u8, name, "align") and attr.align_body == null) return .{ .pointer_alignment = null };
+        if (std.mem.eql(u8, name, "align")) {
+            const owner = obj.record_attrs.owner;
+            return .{ .pointer_alignment = if (attr.align_body) |body| try owner.file.program.fieldAlignment(owner.inst, body, null) else null };
+        }
         return error.UnsupportedExpression;
     }
     if (obj == .function_attrs and std.mem.eql(u8, name, "callconv")) return .{ .convention = obj.function_attrs.convention };

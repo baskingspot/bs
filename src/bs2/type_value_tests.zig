@@ -993,6 +993,23 @@ test "record reflection follows public source order without evaluating members a
     try tests.checkSource(&s, prefix ++ a ++ hidden ++ z ++ suffix, "start", 'a');
 }
 
+test "record reflection preserves declared alignment independently of field pointers" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const probe =
+        \\export fn start() usize {
+        \\    const info = @typeInfo(R).@"struct";
+        \\    var r: R align(1) = .{ .a = 3, .b = 513 };
+        \\    if (@TypeOf(&r.b) != *align(1) u16 or r.b != 513) return 0;
+        \\    if (info.field_attrs[0].@"align" != null) return 0;
+        \\    return info.field_attrs[1].@"align".?;
+        \\}
+    ;
+    try tests.checkSource(&s, "const R = extern struct { a: u8, b: u16 align(1) };\n" ++ probe, "start", 1);
+    try tests.checkSource(&s, "const R = extern struct { a: u8, b: u16 align(@alignOf(u64)) };\n" ++ probe, "start", 8);
+    try tests.checkSource(&s, "const R = struct { a: u8, b: u16 align(2) };\n" ++ probe, "start", 2);
+}
+
 test "record reflection reads typed defaults in field order across edits" {
     var s = Session.init(gpa);
     defer s.deinit();
