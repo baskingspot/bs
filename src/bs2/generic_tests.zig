@@ -8,6 +8,23 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a file factory alias sizes an empty literal across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\fn Table(comptime bits: u4) type {
+        \\    return struct { data: [1 << bits]u8 = undefined };
+        \\}
+        \\export fn start() u8 {
+        \\    var t: Small = .{};
+        \\    t.data[3] = 34;
+        \\    return @intCast(t.data[3] + t.data.len);
+        \\}
+    ;
+    try tests.checkSource(&s, "const Small = Table(3);\n" ++ body, "start", 42);
+    try tests.checkSource(&s, "const Small = Table(2);\n" ++ body, "start", 38);
+}
+
 test "an imported factory alias binds integer arguments in the declaring file" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

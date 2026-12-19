@@ -8,6 +8,8 @@ const testing = std.testing;
 
 const ir = @import("ir");
 
+pub const PrivateCopy = @import("PrivateCopy.zig");
+
 pub const Descriptor = enum { constant, input, unknown };
 
 // A slot accessor either projects its pointer argument directly or loads
@@ -366,6 +368,42 @@ pub fn addressBase(values: []const ir.Value, ref: ir.Ref) ir.Ref {
     return ref;
 }
 
+// The high lane contains every bit above the tag, without a gap. The
+// caller and the method can perform the two shifts in different frames.
+pub fn highLane(values: []const ir.Value, ref: ir.Ref) ?struct { word: ir.Ref, shift: u8 } {
+    const lane = values[ref].kind;
+    if (lane != .narrow or lane.narrow.bits >= 64) return null;
+    const right = values[lane.narrow.operand];
+    if (right.width != .qword or right.kind != .shift or right.kind.shift.op != .right) return null;
+    const count = values[right.kind.shift.count].kind;
+    const shift = 64 - lane.narrow.bits;
+    if (count != .constant or count.constant != shift) return null;
+    return .{ .word = right.kind.shift.operand, .shift = shift };
+}
+
+// A packed projection can reload the previous atomic value from a
+// private scalar spill. No intervening operation may alter or alias it.
+pub fn atomicReceiver(values: []const ir.Value, ref: ir.Ref) ?u8 {
+    const lane = highLane(values, ref) orelse return null;
+    const word = values[lane.word];
+    if (word.width != .qword or word.kind != .load or word.kind.load.offset != 0) return null;
+    const ptr = word.kind.load.ptr;
+    const slot = values[ptr].kind;
+    if (slot != .alloc or !slot.alloc.scalar or slot.alloc.size != 8 or ptr + 1 >= lane.word) return null;
+    const init = values[ptr + 1];
+    if (init.width != .qword or init.kind != .store or init.kind.store.ptr != ptr or init.kind.store.offset != 0) return null;
+    for (values[ptr + 2 .. lane.word]) |v| switch (v.kind) {
+        .constant, .narrow => {},
+        else => return null,
+    };
+    const old = values[init.kind.store.value];
+    if (old.width != .qword or old.kind != .atomic_rmw or old.kind.atomic_rmw.op != .Or) return null;
+    var base = values[old.kind.atomic_rmw.ptr].kind;
+    if (base == .binary and base.binary.op == .add and values[base.binary.rhs].kind == .constant)
+        base = values[base.binary.lhs].kind;
+    return if (base == .parameter) lane.shift else null;
+}
+
 pub fn bindingIndex(bindings: anytype, ref: ir.Ref) ?u32 {
     for (bindings, 0..) |*b, i| if (b.call_ref == ref) return @intCast(i);
     return null;
@@ -636,6 +674,34 @@ pub fn unusedInputs(f: ir.Function) Inputs {
     return scanInputs(f, .unused, null);
 }
 
+// A constructor may copy a handle into its borrowed result without using
+// it as a destination. Only the hidden result receives stores. Nested
+// calls may build other fields, but never see the result or a handle word.
+// The retention graph still checks those calls for descriptor publication.
+pub fn constructorHandles(f: ir.Function, output: ir.Ref, handles: Inputs) Inputs {
+    if (f.values[output].kind != .parameter or f.blocks.len != 1 or
+        f.blocks[0].exit != .ret or f.blocks[0].exit.ret != output) return .empty;
+    for (f.values) |v| switch (v.kind) {
+        .parameter, .constant, .alloc, .load => {},
+        .binary => |b| if (b.op != .add or f.values[b.rhs].kind != .constant) return .empty,
+        .store => |st| {
+            var ptr = st.ptr;
+            while (f.values[ptr].kind == .binary) ptr = f.values[ptr].kind.binary.lhs;
+            if (ptr != output) return .empty;
+        },
+        .call => |c| {
+            if (c.target != null or c.variadic or c.abi.extended_result != null) return .empty;
+            for (f.arguments[c.start..][0..c.len]) |arg| switch (f.values[arg].kind) {
+                .alloc, .constant => {},
+                .parameter => |slot| if (arg == output or handles.isSet(slot)) return .empty,
+                else => return .empty,
+            };
+        },
+        else => return .empty,
+    };
+    return handles;
+}
+
 // A by-value scalar record can supply a word across a back edge only
 // when its address never leaves direct loads, including after the call.
 pub fn scalarInputs(f: ir.Function) Inputs {
@@ -652,6 +718,7 @@ pub const Handles = struct {
     pub const Edge = struct { from: ?u8, to: ?u8, target: union(enum) { direct: u32, callback: u32 } };
     safe: Inputs,
     context: bool,
+    private_copy: ?PrivateCopy = null,
     edges: []const Edge,
 
     pub const empty: Handles = .{ .safe = .empty, .context = false, .edges = &.{} };
@@ -912,7 +979,92 @@ pub const Expansion = struct {
     }
 };
 
-const Scan = enum { unused, bytes, scalar, record, handle, context, address, forward, factory };
+// Keep the forwarding edge, not the result of checking the scratch writer.
+// It can be recompiled without either of its callers changing.
+pub const Gather = struct {
+    binding: u32,
+    from: u8,
+    to: u8,
+
+    pub fn analyze(f: ir.Function, bindings: anytype, slot: u8) ?Gather {
+        if (!scanInputs(f, .table, null).isSet(slot)) return null;
+        var edge: ?Gather = null;
+        for (f.values, 0..) |v, i| {
+            if (v.kind != .call) continue;
+            const c = v.kind.call;
+            for (f.arguments[c.start..][0..c.len], 0..) |arg, j| {
+                if (arg != slot) continue;
+                if (edge != null or c.target != null or c.variadic) return null;
+                const binding = bindingIndex(bindings, @intCast(i)) orelse return null;
+                const scratch = bindings[binding].dependency.scratch_input orelse return null;
+                if (scratch == j) return null;
+                edge = .{ .binding = binding, .from = slot, .to = @intCast(j) };
+            }
+        }
+        return edge;
+    }
+};
+
+// A synchronous callback can receive the original table in a by-value
+// message. Before dispatch, only private copies may be written. Afterwards
+// only the callback's scalar result can be copied out, never the message.
+pub fn dispatchesTable(f: ir.Function, slot: ir.Ref, handle: ir.Ref, output: ir.Ref, message: ir.Ref) bool {
+    var result: ?ir.Ref = null;
+    var table: ?ir.Ref = null;
+    var length_store: ?usize = null;
+    var copied = false;
+    for (f.values, 0..) |v, i| switch (v.kind) {
+        .parameter, .alloc, .constant, .load, .merge, .narrow, .trace_push => {},
+        .binary => |b| if (b.op != .add or f.values[b.rhs].kind != .constant) return false,
+        .store => |st| {
+            const source = f.values[st.value].kind;
+            if (result) |payload| {
+                if (st.ptr != output or st.offset != 0 or source != .load or source.load.ptr != payload) return false;
+                copied = true;
+                continue;
+            }
+            if (i == length_store) continue;
+            const dst = (ir.baseAddress(f.values, st.ptr) catch return false) orelse return false;
+            if (f.values[dst.base].kind != .alloc) return false;
+            if (dst.base == table and dst.offset < 16 and st.offset < 16 - dst.offset) return false;
+            if (source == .constant) continue;
+            if (source != .parameter and source != .load) return false;
+            // Follow both words of the slice through private record copies.
+            if (st.value == slot or (source == .load and source.load.ptr == table and source.load.offset == 0)) {
+                if (i + 1 >= message or st.offset != 0 or v.width != .qword or f.values[st.ptr].kind != .alloc) return false;
+                const next = f.values[i + 1];
+                if (next.kind != .store or next.width != .qword) return false;
+                const len = next.kind.store;
+                if (len.ptr != st.ptr or len.offset != 8) return false;
+                if (table) |prev| {
+                    const n = f.values[len.value].kind;
+                    if (source != .load or n != .load or n.load.ptr != prev or n.load.offset != 8) return false;
+                } else if (len.value != slot + 1) return false;
+                table = st.ptr;
+                length_store = i + 1;
+            }
+        },
+        .call => |c| {
+            if (i != message or c.len != 3 or c.variadic or c.abi.extended_result != null or i >= f.blocks[0].end) return false;
+            const args = f.arguments[c.start..][0..3];
+            const target = f.values[c.target orelse return false].kind;
+            if (target != .load) return false;
+            const ops = f.values[target.load.ptr].kind;
+            const context = f.values[args[0]].kind;
+            if (ops != .load or ops.load.ptr != handle or context != .load or context.load.ptr != handle) return false;
+            if (args[1] != table or args[1] == args[2] or f.values[args[2]].kind != .alloc) return false;
+            result = args[2];
+        },
+        .copy_bytes => |copy| {
+            if (copy.src != result or copy.dst != output or copy.bytes > 8) return false;
+            copied = true;
+        },
+        else => return false,
+    };
+    return copied;
+}
+
+const Scan = enum { unused, bytes, scalar, record, handle, context, address, forward, factory, table };
 
 fn scanInputs(f: anytype, comptime mode: Scan, bytes: ?*ByteUses) Inputs {
     const expanded = @TypeOf(f) == Expansion;
@@ -926,7 +1078,8 @@ fn scanInputs(f: anytype, comptime mode: Scan, bytes: ?*ByteUses) Inputs {
         .constant, .alloc, .data, .merge, .loop_param => {},
         .return_address => if (mode != .handle and mode != .context) return .empty,
         .poison => |p| {
-            if (mode != .handle and mode != .context) return .empty;
+            if (mode != .handle and mode != .context and (expanded or mode != .address)) return .empty;
+            // Poison yields its destination, so charge it even for a write.
             scan.use(p.dst);
             scan.use(p.bytes);
         },
@@ -963,7 +1116,7 @@ fn scanInputs(f: anytype, comptime mode: Scan, bytes: ?*ByteUses) Inputs {
             };
             if (c.target) |target| scan.use(target);
             for (f.arguments[c.start..][0..c.len], 0..) |arg, slot| {
-                if (mode == .handle and c.target == null and f.values[arg].kind == .parameter) continue;
+                if ((mode == .handle or mode == .table) and c.target == null and f.values[arg].kind == .parameter) continue;
                 if (mode == .handle and slot == 0 and Handles.dispatch(f, @intCast(index)) != null) continue;
                 if (mode == .context and slot == 0 and c.target == null and Handles.contextArg(f.values, arg)) continue;
                 scan.use(arg);
@@ -1011,8 +1164,9 @@ fn scanInputs(f: anytype, comptime mode: Scan, bytes: ?*ByteUses) Inputs {
         },
         .unary => |u| if (mode == .address or mode == .factory) scan.use(u.operand) else return .empty,
         .narrow => |n| scan.use(n.operand),
-        .trace_push, .trace_restore => |ref| if (expanded or mode == .scalar or mode == .address or mode == .handle) scan.use(ref) else return .empty,
-        .trace_save => if (!expanded and mode != .scalar and mode != .address and mode != .handle) return .empty,
+        .nonnegative => |ref| if (!expanded and mode == .address) scan.use(ref) else return .empty,
+        .trace_push, .trace_restore => |ref| if (expanded or mode == .scalar or mode == .address or mode == .handle or mode == .table) scan.use(ref) else return .empty,
+        .trace_save => if (!expanded and mode != .scalar and mode != .address and mode != .handle and mode != .table) return .empty,
         .copy, .widen, .widen_signed, .check_exact => |ref| scan.use(ref),
         else => return .empty,
     };
@@ -1078,7 +1232,7 @@ const InputScan = struct {
     // Delay charging a mask (alignment check) or an offset (byte load)
     // until its result is used. The index itself is always charged.
     fn derivedInput(s: InputScan, v: ir.Value) ?u8 {
-        if (s.mode == .scalar) return null;
+        if (s.mode == .scalar or s.mode == .table) return null;
         if (s.mode == .record or s.mode == .handle) {
             if (v.kind == .binary and (v.kind.binary.op == .add or (s.mode == .handle and v.kind.binary.op == .bit_and))) return s.fieldInput(s.values[v.kind.binary.lhs]);
             return s.fieldInput(v);
@@ -1088,11 +1242,13 @@ const InputScan = struct {
         if (s.mode == .context and b.op == .add and Handles.contextArg(s.values, b.lhs) and s.values[b.rhs].kind == .constant) return 0;
         if (b.op != (if (s.mode == .bytes or s.mode == .address) ir.Op.add else ir.Op.bit_and)) return null;
         if (s.values[b.rhs].kind != .constant and !((s.mode == .bytes or s.mode == .address) and b.pointer_check == .offset)) return null;
-        // A field offset can precede or follow an index. Bound the
-        // walk: a third projection charges the first two at its definition.
+        // An inline array can have a field offset, slice start and index.
+        // A fourth addition charges the first three at its definition.
         var lhs = s.values[b.lhs].kind;
-        if (s.mode == .address and lhs == .binary and lhs.binary.op == .add)
+        if (s.mode == .address) for (0..2) |_| {
+            if (lhs != .binary or lhs.binary.op != .add) break;
             lhs = s.values[lhs.binary.lhs].kind;
+        };
         return if (lhs == .parameter) lhs.parameter else null;
     }
 
@@ -1237,11 +1393,12 @@ test "storing through an indexed field keeps its address private unless the stor
         .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 0, .rhs = 1, .pointer_check = .offset } } },
         .{ .width = .qword, .kind = .{ .constant = 8 } },
         .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 2, .rhs = 3 } } },
+        .{ .width = .qword, .kind = .{ .binary = .{ .op = .add, .lhs = 4, .rhs = 1, .pointer_check = .offset } } },
         undefined,
     };
-    for ([_]ir.Ref{ 0, 2, 3, 4 }) |word| {
-        values[5] = .{ .width = .qword, .kind = .{ .store = .{ .ptr = 4, .offset = 0, .value = word } } };
-        const reads = readAddresses(.{ .values = &values, .arguments = &.{}, .blocks = &.{.{ .end = values.len, .exit = .{ .ret = 5 } }}, .result = .qword });
+    for ([_]ir.Ref{ 0, 2, 3, 4, 5 }) |word| {
+        values[6] = .{ .width = .qword, .kind = .{ .store = .{ .ptr = 5, .offset = 0, .value = word } } };
+        const reads = readAddresses(.{ .values = &values, .arguments = &.{}, .blocks = &.{.{ .end = values.len, .exit = .{ .ret = 6 } }}, .result = .qword });
         try testing.expectEqual(word == 3, reads.isSet(0));
         try testing.expect(!reads.isSet(1));
     }
@@ -1325,7 +1482,8 @@ pub fn plan(records: anytype, local: LocalArguments, result: anytype) !Plan {
             if (ty.hasBorrow(.writable_context) and (other or ty.hasBorrow(.slice))) {
                 // A borrowed receiver cannot absorb a local lifetime. Mark
                 // its binding to require a non-retaining call graph. Erased
-                // arguments and snapshots still need an unused input.
+                // arguments and snapshots must be unused as destinations,
+                // even when a constructor copies them into its result.
                 if (arg.value_slot) |slot| {
                     p.require_unused.set(slot);
                 } else if (arg.local_sequence or (arg.base != null and arg.owned and arg.local)) {

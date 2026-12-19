@@ -724,6 +724,7 @@ const Snapshot = struct {
             if (reuse) {
                 const handles = &unit.retention.handles;
                 handles.edges = try a.dupe(call_borrow.Handles.Edge, handles.edges);
+                if (handles.private_copy) |*copy| copy.edges = try a.dupe(call_borrow.PrivateCopy.Edge, copy.edges);
                 unit.state = .{ .done = try a.dupe(u8, old.?.state.done) };
             } else switch (emission) {
                 .scheduled => {
@@ -802,7 +803,10 @@ const Snapshot = struct {
         const call = caller.relocations[factory];
         if (call.kind != .call) return null;
         const maker = s.units.getPtr(call.target) orelse return null;
-        const table = maker.relocations[maker.retention.handle_table orelse return null];
+        return s.tableMethod(maker.relocations[maker.retention.handle_table orelse return null], offset);
+    }
+
+    fn tableMethod(s: *const Snapshot, table: TextReloc, offset: u32) ?[]const u8 {
         if (table.kind != .data or table.target_offset != 0) return null;
         const data = s.data.getPtr(table.target) orelse return null;
         if (data.kind != .rodata) return null;
@@ -812,13 +816,55 @@ const Snapshot = struct {
         return null;
     }
 
+    const HandleWork = std.array_hash_map.Auto(struct { unit: *const Unit, slot: ?u8 }, void);
+
+    // A constructor may copy the handle into its output only for this
+    // particular private destination. Resolve both method tables again on
+    // replay, even if only a callback or a receiver's helper changed.
+    fn consumesCopy(s: *const Snapshot, scratch: Allocator, work: *HandleWork, caller: *const Unit, factory: u32, user: *const Unit, binding: u32, maker: *const Unit) !bool {
+        const use = user.retention.handles.private_copy orelse return false;
+        const output = maker.retention.handles.private_copy orelse return false;
+        if (use.role != .caller or use.role.caller != binding or output.role != .constructor) return false;
+        const table = maker.relocations[output.role.constructor];
+        var local: std.array_hash_map.Auto(*const Unit, void) = .empty;
+        try local.put(scratch, user, {});
+        try local.put(scratch, maker, {});
+        var i: usize = 0;
+        while (i < local.count()) : (i += 1) {
+            const unit = local.keys()[i];
+            for (unit.retention.handles.private_copy.?.edges) |edge| {
+                const target = switch (edge) {
+                    .owner, .child => |index| blk: {
+                        const r = unit.relocations[index];
+                        if (r.kind != .call) return false;
+                        break :blk r.target;
+                    },
+                    .method => |offset| s.tableMethod(table, offset) orelse return false,
+                    .callback => |offset| s.handleMethod(caller, factory, offset) orelse return false,
+                };
+                const callee = s.units.getPtr(target) orelse return false;
+                if (edge == .callback) {
+                    if (!callee.retention.handles.context) return false;
+                    try work.put(scratch, .{ .unit = callee, .slot = null }, {});
+                    continue;
+                }
+                const body = callee.retention.handles.private_copy orelse return false;
+                if (edge == .owner) {
+                    if (body.role != .owner) return false;
+                } else if (body.role != .child) return false;
+                try local.put(scratch, callee, {});
+            }
+        }
+        return true;
+    }
+
     // Follow the handle, not every call reachable from the unit. A cycle
     // is safe only if every use of each participating slot is safe.
     fn consumesHandles(s: *const Snapshot, scratch: Allocator, first: *const Unit, caller: *const Unit, proof: Sema.Dependency.Reads) !bool {
         const inputs = proof.handles;
         if (!inputs.subsetOf(first.retention.handles.safe)) return false;
         if (inputs.count() == 0 or first.retention.handles.edges.len == 0) return true;
-        var work: std.array_hash_map.Auto(struct { unit: *const Unit, slot: ?u8 }, void) = .empty;
+        var work: HandleWork = .empty;
         var slots = inputs.iterator(.{});
         while (slots.next()) |slot| try work.put(scratch, .{ .unit = first, .slot = @intCast(slot) }, {});
         var i: usize = 0;
@@ -837,12 +883,35 @@ const Snapshot = struct {
                 const callee = s.units.getPtr(target) orelse return false;
                 const handles = callee.retention.handles;
                 if (edge.to) |slot| {
-                    if (!handles.safe.isSet(slot)) return false;
+                    if (!handles.safe.isSet(slot)) {
+                        if (current.slot != 0 or slot != 0 or edge.target != .direct) return false;
+                        if (!try s.consumesCopy(scratch, &work, caller, proof.factory orelse return false, current.unit, edge.target.direct, callee)) return false;
+                        continue;
+                    }
                 } else if (!handles.context) return false;
                 try work.put(scratch, .{ .unit = callee, .slot = edge.to }, {});
             }
         }
         return true;
+    }
+
+    fn scratchWriter(s: *const Snapshot, caller: *const Unit, binding: u32) ?*const Unit {
+        const r = caller.relocations[binding];
+        if (r.kind != .call) return null;
+        const writer = s.units.getPtr(r.target) orelse return null;
+        const output = writer.retention.scratch_output orelse return null;
+        if (caller.bindings()[binding].scratch_input != output.slot) return null;
+        return writer;
+    }
+
+    fn consumesTable(s: *const Snapshot, caller: *const Unit, dep: *const Sema.Dependency, callee: *const Unit) bool {
+        const loan = dep.table_loan orelse return false;
+        if (dep.require_view or dep.require_control or dep.require_unused.count() != 1) return false;
+        if (loan.writer) |binding| return callee.retention.dispatch_table == loan.slot and s.scratchWriter(caller, binding) != null;
+        const edge = callee.retention.gather orelse return false;
+        if (edge.from != loan.slot) return false;
+        const writer = s.scratchWriter(callee, edge.binding) orelse return false;
+        return writer.retention.read_addresses.isSet(edge.to);
     }
 
     fn externalResult(s: *const Snapshot, first: TextReloc, args: call_borrow.Words) bool {
@@ -878,7 +947,9 @@ const Snapshot = struct {
             for (u.bindings(), u.relocations) |*dep, r| {
                 if (!r.targetsCode()) continue;
                 const callee = s.units.getPtr(r.target) orelse continue;
-                if (callee.retention.packed_link != null and (r.kind != .call or !dep.borrowed_packed_receiver)) return rejectOutput(session, callee);
+                if (callee.retention.packed_link) |link| {
+                    if (r.kind != .call or dep.packed_receiver_shift != link.shift) return rejectOutput(session, callee);
+                }
                 const output = callee.retention.scratch_output orelse continue;
                 if (r.kind != .call or dep.scratch_input != output.slot) return rejectOutput(session, callee);
             }
@@ -1026,9 +1097,11 @@ const Snapshot = struct {
                 guarded = true;
                 if (!dep.require_view and !dep.require_control and dep.require_unused.count() == 0) continue;
                 if (r.kind == .call) if (s.units.getPtr(r.target)) |callee| {
+                    if (s.consumesTable(u, dep, callee)) continue;
+                    const non_destinations = callee.retention.unused_inputs.unionWith(callee.retention.constructor_handles);
                     if ((!dep.require_view or callee.retention.returns_view) and
                         (!dep.require_control or callee.retention.unused_inputs.isSet(1) or s.receivesMessage(callee)) and
-                        dep.require_unused.subsetOf(callee.retention.unused_inputs)) continue;
+                        dep.require_unused.subsetOf(non_destinations)) continue;
                 };
                 if (live == null) live = try s.runtimeSymbols(scratch, queue);
                 if (live.?.contains(name)) return s.rejectRetention(session, name, site);
@@ -1090,6 +1163,7 @@ const Snapshot = struct {
                     const private = dep.record_arguments != .other and u.retention.writes == .frame and units[target].retention.writes == .inputs;
                     if (dep.check_expanded) |site| if (r.kind != .call or (!private and graph.retains(target))) break :blk site;
                     const site = dep.check_retention orelse continue;
+                    if (r.kind == .call and s.consumesTable(u, dep, &units[target])) continue;
                     // An opaque write need not be a typed descriptor store.
                     // Check even graphs without publishers on every replay.
                     const proof = dep.sources;

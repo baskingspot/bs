@@ -66,26 +66,29 @@ test "local handle and external slice backing have distinct lifetimes" {
     try testing.expectEqual(10, s.diagnostic.?.location.line);
 }
 
+const local_handle =
+    \\const Handle = struct { ptr: *anyopaque, ops: *const Ops };
+    \\const Ops = struct { read: *const fn (*anyopaque) u8 };
+    \\const Owner = struct {
+    \\    child: Handle,
+    \\    ready: u8,
+    \\    fn handle(self: *Owner) Handle { return .{ .ptr = self, .ops = &.{ .read = read } }; }
+    \\};
+    \\const Section = struct { bytes: []const u8 };
+    \\fn load(child: Handle, bytes: []const u8) Section {
+    \\    var owner = Owner{ .child = child, .ready = 1 };
+    \\    const s = inner(owner.handle(), bytes) catch unreachable;
+    \\    return .{ .bytes = s.bytes };
+    \\}
+    \\export fn start() u8 {
+    \\    var n: u8 = 23;
+    \\    return load(.{ .ptr = &n, .ops = &.{ .read = read } }, "*").bytes[0];
+    \\}
+    \\fn inner(h: Handle, bytes: []const u8) error{Bad}!Section {
+;
+
 test "a forwarded handle rechecks the callback before lending its local context" {
-    const source =
-        \\const Handle = struct { ptr: *anyopaque, ops: *const Ops };
-        \\const Ops = struct { read: *const fn (*anyopaque) u8 };
-        \\const Owner = struct {
-        \\    child: Handle,
-        \\    ready: u8,
-        \\    fn handle(self: *Owner) Handle { return .{ .ptr = self, .ops = &.{ .read = read } }; }
-        \\};
-        \\const Section = struct { bytes: []const u8 };
-        \\fn load(child: Handle, bytes: []const u8) Section {
-        \\    var owner = Owner{ .child = child, .ready = 1 };
-        \\    const s = inner(owner.handle(), bytes) catch unreachable;
-        \\    return .{ .bytes = s.bytes };
-        \\}
-        \\export fn start() u8 {
-        \\    var n: u8 = 23;
-        \\    return load(.{ .ptr = &n, .ops = &.{ .read = read } }, "*").bytes[0];
-        \\}
-        \\fn inner(h: Handle, bytes: []const u8) error{Bad}!Section {
+    const source = local_handle ++
         \\    if (dispatch(1, h) == 0) return error.Bad;
         \\    return .{ .bytes = bytes };
         \\}
@@ -114,6 +117,65 @@ test "a forwarded handle rechecks the callback before lending its local context"
     try testing.expectError(error.UnsupportedBody, fresh.begin(publisher, "start"));
     try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
     try tests.checkSource(&s, reader, "start", 42);
+}
+
+test "a private copy checks the constructor and helpers reached through its embedded receiver" {
+    const head = local_handle ++
+        \\    return .{ .bytes = try use(h, bytes) };
+        \\}
+        \\fn read(p: *anyopaque) u8 {
+        \\    const owner: *Owner = @ptrCast(@alignCast(p));
+        \\    return owner.ready;
+        \\}
+        \\const Methods = struct { drain: *const fn (*Child) u8 };
+        \\const Child = struct { methods: *const Methods, n: usize };
+        \\const Buffer = struct { h: Handle, child: Child };
+        \\fn create(h: Handle, n: usize) error{Bad}!Buffer {
+    ;
+    const setup =
+        \\    return .{ .h = h, .child = .{ .methods = &.{ .drain = drain }, .n = n } };
+        \\}
+        \\fn use(h: Handle, bytes: []const u8) error{Bad}![]const u8 {
+        \\    var buf = try create(h, 1);
+    ;
+    const run =
+        \\    if (relay(&buf.child) == 0) return error.Bad;
+        \\    return bytes;
+        \\}
+        \\fn relay(c: *Child) u8 { return c.methods.drain(c); }
+        \\fn drain(c: *Child) u8 {
+        \\    const buf: *Buffer = @fieldParentPtr("child", c);
+        \\    return consume(buf);
+        \\}
+        \\var saved: []const u8 = "";
+        \\fn consume(buf: *Buffer) u8 {
+    ;
+    const body = setup ++ run;
+    const tail = "return buf.h.ops.read(buf.h.ptr); }";
+    const reader = head ++ body ++ tail;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, reader, "start", 42);
+    inline for (.{
+        head ++ "const p: [*]const u8 = @ptrCast(h.ptr); saved = p[0..1];" ++ body ++ tail,
+        head ++ body ++ "const p: [*]const u8 = @ptrCast(buf.h.ptr); saved = p[0..1];" ++ tail,
+        head ++ setup ++ "buf.child.methods = &.{ .drain = escape };" ++ run ++ tail ++
+            \\fn escape(c: *Child) u8 {
+            \\    const buf: *Buffer = @fieldParentPtr("child", c);
+            \\    const p: [*]const u8 = @ptrCast(buf.h.ptr);
+            \\    saved = p[0..1];
+            \\    return 1;
+            \\}
+        ,
+    }) |edit| {
+        try testing.expectError(error.UnsupportedBody, s.begin(edit, "start"));
+        try testing.expectEqual(11, s.diagnostic.?.location.line);
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        try testing.expectError(error.UnsupportedBody, fresh.begin(edit, "start"));
+        try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+        try tests.checkSource(&s, reader, "start", 42);
+    }
 }
 
 test "local handle and external section bytes beside an inline array" {
@@ -3565,10 +3627,10 @@ test "a loop lends a record with inline bytes until the callee exposes its addre
     defer s.deinit();
     const head =
         \\const Owner = struct { ptr: *anyopaque };
-        \\const Entry = struct { data: [2]u8 };
+        \\const Entry = struct { len: i8, data: [2]u8 };
         \\fn loop(o: Owner) error{Bad}!usize {
         \\    for (0..2) |_| {
-        \\        const entry = Entry{ .data = .{ 4, 42 } };
+        \\        const entry = Entry{ .len = 2, .data = .{ 4, 38 } };
         \\        return read(o, &entry);
         \\    }
         \\    return error.Bad;
@@ -3579,10 +3641,16 @@ test "a loop lends a record with inline bytes until the callee exposes its addre
         \\}
         \\fn read(o: Owner, entry: *const Entry) error{Bad}!usize {
         \\    const dst: *u8 = @ptrCast(o.ptr);
-        \\    dst.* = entry.data[1];
+        \\    @memset(dst[0..1], undefined);
+        \\    var sum: usize = 0;
+        \\    for (entry.data[0..@as(usize, @intCast(entry.len))]) |byte| sum += byte;
+        \\    dst.* = @intCast(sum);
     ;
-    try tests.checkSource(&s, head ++ "return dst.*; }", "run", 42);
+    const reader = head ++ "return dst.*; }";
+    try tests.checkSource(&s, reader, "run", 42);
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ "return @intFromPtr(entry); }", "run"));
+    try testing.expectEqual(6, s.diagnostic.?.location.line);
+    try tests.checkSource(&s, reader, "run", 42);
     try tests.checkSource(&s, head ++ "return entry.data[0]; }", "run", 4);
 }
 
@@ -8742,6 +8810,53 @@ test "a loop lends a union receiver only while the callee ignores the erased han
     try testing.expectEqual(2, s.committed.?.units.count());
 }
 
+test "a record constructor may pair a copied handle with a local slice only for this frame" {
+    const types =
+        \\const Handle = struct { ptr: *anyopaque, tag: usize };
+        \\const View = struct { pos: usize, bytes: []u8 };
+        \\const Wrapper = struct { handle: Handle, view: View };
+        \\fn view(bytes: []u8) View { return .{ .pos = 1, .bytes = bytes }; }
+    ;
+    const local = types ++ "\n" ++
+        \\export fn start() u8 {
+        \\    var dst: View = undefined;
+        \\    var bytes = [_]u8{ 7, 42 };
+        \\    const w = wrap(&bytes, .{ .ptr = &dst, .tag = 1 });
+        \\    return w.view.bytes[w.handle.tag];
+        \\}
+    ;
+    const head = "\nfn wrap(bytes: []u8, h: Handle) Wrapper { ";
+    const tail = "return .{ .handle = h, .view = view(bytes) }; }";
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, local ++ head ++ tail, "start", 42);
+    const store = "const dst: *View = @ptrCast(@alignCast(h.ptr)); dst.bytes = bytes; ";
+    inline for (.{ store ++ tail, "save(h.ptr, bytes); " ++ tail ++
+        "fn save(p: *anyopaque, bytes: []u8) void { const dst: *View = @ptrCast(@alignCast(p)); dst.bytes = bytes; }" }) |body|
+    {
+        try testing.expectError(error.UnsupportedBody, s.begin(local ++ head ++ body, "start"));
+        try testing.expectEqual(8, s.diagnostic.?.location.line);
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        try testing.expectError(error.UnsupportedBody, fresh.begin(local ++ head ++ body, "start"));
+        try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    }
+    try tests.checkSource(&s, local ++ head ++ "return .{ .handle = .{ .ptr = h.ptr, .tag = 0 }, .view = view(bytes) }; }", "start", 7);
+    try testing.expectEqual(2, s.committed.?.reused);
+    try testing.expectError(error.UnsupportedBody, s.begin(types ++ head ++ tail ++
+        \\fn escape(h: Handle) Wrapper {
+        \\    var bytes = [_]u8{ 7, 42 };
+        \\    const w = wrap(&bytes, h);
+        \\    return w;
+        \\}
+        \\export fn start() u8 {
+        \\    var dst: View = undefined;
+        \\    const w = escape(.{ .ptr = &dst, .tag = 1 });
+        \\    return w.view.bytes[w.handle.tag];
+        \\}
+    , "start"));
+}
+
 test "a local slice beside an erased handle requires the same unused input on replay" {
     const head =
         \\const Handle = struct { ptr: ?*anyopaque };
@@ -9467,6 +9582,109 @@ test "a direct setter may save a different slice than the one it reads" {
         \\}
     ;
     try testing.expectError(error.UnsupportedBody, s.begin(head ++ indirect ++ tail, "start"));
+}
+
+fn checkTableEdits(good: [:0]const u8, edits: []const [:0]const u8) !void {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, good, "start", 42);
+    for (edits) |edit| {
+        var fresh = Session.init(testing.allocator);
+        defer fresh.deinit();
+        try testing.expectError(error.UnsupportedBody, fresh.begin(edit, "start"));
+        _ = try s.request("root.zig", "start");
+        try testing.expectError(error.UnsupportedBody, s.supplyAndGenerate(edit));
+        try testing.expectEqualDeep(fresh.diagnostic.?, s.diagnostic.?);
+    }
+    try tests.checkSource(&s, good, "start", 42);
+}
+
+test "a caller table with external children can feed a private scratch writer" {
+    const head =
+        \\const R = struct { saved: []const []u8, n: u8 };
+        \\fn gather(out: [][]u8, parts: []const []u8) void {
+        \\    for (parts, 0..) |buf, i| out[i] = buf;
+        \\}
+        \\fn read(ctx: *anyopaque, data: [][]u8) error{Bad}!usize {
+        \\    const r: *R = @ptrCast(@alignCast(ctx));
+        \\    var scratch: [2][]u8 = undefined;
+        \\    gather(&scratch, data);
+    ;
+    const body =
+        \\    r.n = scratch[0][1];
+        \\    return r.n;
+        \\}
+        \\fn stream(ctx: *anyopaque, bytes: []u8) error{Bad}!usize {
+    ;
+    const table = "var data: [1][]u8 = .{bytes};";
+    const tail =
+        \\    const n = try read(ctx, &data);
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    var r = R{ .saved = &.{}, .n = 0 };
+        \\    var bytes = [_]u8{ 7, 42 };
+        \\    return @intCast(stream(&r, &bytes) catch 0);
+        \\}
+    ;
+    try checkTableEdits(head ++ body ++ table ++ tail, &.{
+        head ++ "r.saved = data;" ++ body ++ table ++ tail,
+        head ++ body ++ "var buf = [_]u8{bytes[0], bytes[1]}; var data: [1][]u8 = .{&buf};" ++ tail,
+    });
+}
+
+test "only the original scratch prefix can reach a by-value callback message" {
+    const types =
+        \\const File = struct { n: u32 };
+        \\const Job = struct { file: File, data: []const []u8 };
+        \\const Message = union(enum) { read: Job, stop };
+        \\const Result = union(enum) { count: usize, stop };
+        \\const Ops = struct { run: *const fn (?*anyopaque, Message) error{Bad}!Result };
+        \\const Handle = struct { ptr: ?*anyopaque, ops: *const Ops };
+        \\const R = struct { h: Handle, file: File, saved: []const []u8 };
+        \\fn run(ctx: ?*anyopaque, msg: Message) error{Bad}!Result {
+    ;
+    const consume =
+        \\    return .{ .count = msg.read.data[0][1] + msg.read.file.n };
+        \\}
+        \\fn send(file: File, h: Handle, data: []const []u8) error{Bad}!usize {
+    ;
+    const callback =
+        \\    return (try h.ops.run(h.ptr, .{ .read = .{ .file = file, .data = data } })).count;
+        \\}
+        \\fn gather(out: [][]u8, parts: []const []u8) void {
+    ;
+    const write = "for (parts, 0..) |buf, i| out[i] = buf;";
+    const body =
+        \\}
+        \\fn read(r: *R, data: [][]u8) error{Bad}!usize {
+        \\    const h = r.h;
+        \\    var scratch: [2][]u8 = undefined;
+        \\    gather(&scratch, data);
+    ;
+    const prefix = "const dest = scratch[0..data.len];";
+    const call = "const n = try send(r.file, h, dest);";
+    const tail =
+        \\    return n;
+        \\}
+        \\export fn start() u8 {
+        \\    const ops = Ops{ .run = run };
+        \\    var r = R{ .h = .{ .ptr = null, .ops = &ops }, .file = .{ .n = 2 }, .saved = &.{} };
+        \\    var bytes = [_]u8{ 7, 40 };
+        \\    var parts = [_][]u8{ &bytes };
+        \\    return @intCast(read(&r, &parts) catch 0);
+        \\}
+    ;
+    const save = "const r: *R = @ptrCast(@alignCast(h.ptr.?)); r.saved = data[0..data.len];";
+    const head = types ++ "_ = ctx;" ++ consume;
+    const source = head ++ callback ++ write ++ body;
+    try checkTableEdits(source ++ prefix ++ call ++ tail, &.{
+        types ++ "const r: *R = @ptrCast(@alignCast(ctx.?)); r.saved = msg.read.data;" ++ consume ++ callback ++ write ++ body ++ prefix ++ call ++ tail,
+        head ++ save ++ callback ++ write ++ body ++ prefix ++ call ++ tail,
+        head ++ callback ++ "_ = parts; _ = out;" ++ body ++ prefix ++ call ++ tail,
+        source ++ "const dest = scratch[1..data.len];" ++ call ++ tail,
+        source ++ prefix ++ call ++ "const alias = dest; r.saved = alias;" ++ tail,
+    });
 }
 
 test "a reused callback may save local bytes without modifying the original array" {

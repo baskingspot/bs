@@ -3807,7 +3807,16 @@ pub const Result = union(enum) {
     error_tagged: struct { payload: *const Record.Tagged, errors: ?ErrorSet, optional: bool = false },
 
     const Wrapper = enum { plain, optional, optional_union };
-    const ErrorScalar = struct { payload: Scalar, errors: ?ErrorSet };
+    const ErrorScalar = struct {
+        payload: Scalar,
+        errors: ?ErrorSet,
+        // The carrier alone cannot distinguish two packed declarations.
+        packed_decl: ?StructFields.Declaration = null,
+
+        pub fn samePayload(a: ErrorScalar, b: ErrorScalar) bool {
+            return std.meta.eql(a.payload, b.payload) and std.meta.eql(a.packed_decl, b.packed_decl);
+        }
+    };
 
     pub const Single = struct {
         child: Element,
@@ -4033,8 +4042,8 @@ pub const Result = union(enum) {
             if (a.hasOptionalSlice() != b.hasOptionalSlice()) return false;
             if (x.passing != y.passing or x.alignment != y.alignment or x.sentinel() != y.sentinel() or !x.elem.same(y.elem)) return false;
         }
-        if (a == .error_scalar and !std.meta.eql(a.error_scalar.payload, b.error_scalar.payload)) return false;
-        if (a == .optional_union and !std.meta.eql(a.optional_union.payload, b.optional_union.payload)) return false;
+        if (a == .error_scalar and !a.error_scalar.samePayload(b.error_scalar)) return false;
+        if (a == .optional_union and !a.optional_union.samePayload(b.optional_union)) return false;
         if (a.taggedPayload()) |t| if (!Record.FieldType.same(.{ .tagged = t }, .{ .tagged = b.taggedPayload().? })) return false;
         const x = a.errors() orelse return b.errors() == null;
         const y = b.errors() orelse return false;
@@ -8307,6 +8316,7 @@ fn namedErrorResult(p: *const Program, ref: Inst.Ref, set: ?ErrorSet, resolver: 
     return switch (payload) {
         .array => |array| .{ .error_array = .{ .payload = array, .errors = set, .wrapper = .plain } },
         .record => |record| .{ .error_record = .{ .payload = record, .errors = set } },
+        .error_scalar => |v| .{ .error_scalar = .{ .payload = v.payload, .packed_decl = v.packed_decl, .errors = set } },
         .error_vector => |v| .{ .error_vector = .{ .payload = v.payload, .errors = set } },
         .scalar => |scalar| try Result.errorScalar(scalar, set),
         .wide => |int| if (int.isWordPair()) .{ .error_wide = .{ .payload = int, .errors = set } } else error.UnsupportedSignature,

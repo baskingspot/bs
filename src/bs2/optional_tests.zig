@@ -900,6 +900,43 @@ test "only a borrowed packed receiver can return a link after stripping low tag 
     try testing.expectError(error.UnsupportedBody, s.compile(head ++ " 3" ++ body ++ tail, "start"));
 }
 
+test "an enum receiver recovers the high bits of a borrowed atomic word across edits" {
+    const head =
+        \\const Cell = struct {
+        \\    value: usize,
+        \\    const Index = enum(u62) {
+        \\        empty = 0, _,
+        \\        fn get(self: Index) ?*Cell {
+        \\            return @ptrFromInt(@as(usize, @intFromEnum(self)) <<
+    ;
+    const body =
+        \\        ); }
+        \\    };
+        \\};
+        \\const Slot = packed struct(usize) { flags: u2, index: Cell.Index };
+        \\fn read(ptr: *Slot) usize {
+    ;
+    const take = " prev = @atomicRmw(Slot, ptr, .Or, .{ .flags = 2, .index = .empty }, .acq_rel);";
+    const tail =
+        \\    const cell = prev.index.get() orelse return 0;
+        \\    return cell.value;
+        \\}
+        \\export fn start() usize {
+        \\    var cell = Cell{ .value = 42 };
+        \\    var slot: Slot = @bitCast(@intFromPtr(&cell) | 1);
+        \\    var empty: Slot = .{ .flags = 1, .index = .empty };
+        \\    return read(&slot) + read(&empty);
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const valid = head ++ " 2" ++ body ++ "const" ++ take ++ tail;
+    try tests.checkSource(&s, valid, "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ " 3" ++ body ++ "const" ++ take ++ tail, "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ " 2" ++ body ++ "var" ++ take ++ "prev.index = .empty;" ++ tail, "start"));
+    try tests.checkSource(&s, valid, "start", 42);
+}
+
 test "orelse with a fallible optional fallback keeps errors separate from null" {
     var s = Session.init(gpa);
     defer s.deinit();

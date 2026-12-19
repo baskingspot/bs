@@ -47,6 +47,72 @@ test "extern packed fields require an explicit ABI backing integer" {
     try testing.expectError(error.UnsupportedSignature, s.begin(head ++ "(u24) { x: u24 }" ++ tail, "start"));
 }
 
+test "fallible packed results preserve identity through forwarding and edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const api = @import("api.zig");
+        \\fn forward(n: u8) error{Other,Missing}!api.Item { return api.get(n); }
+        \\fn read(n: u8) !u8 {
+        \\    const it = try forward(n);
+        \\    return @intCast(it.value + it.bits);
+        \\}
+        \\export fn start() u8 {
+        \\    const n = read(33) catch return 1;
+        \\    _ = read(0) catch |err| return if (err == error.Missing) n else 2;
+        \\    return 3;
+        \\}
+    ;
+    const head =
+        \\pub const Item = packed struct(u16) { value: u12, bits: u4 };
+        \\pub const Other = packed struct(u16) { value: u12, bits: u4 };
+        \\pub fn get(n: u8) error{Missing}!
+    ;
+    const tail = " { if (n == 0) return error.Missing; return .{ .value = n, .bits = 9 }; }";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "api.zig", .bytes = head ++ "Item" ++ tail },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = head ++ "Other" ++ tail;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+    files[1].bytes =
+        \\pub const Item = packed struct(u64) { bits: u4, value: u60 };
+        \\pub fn get(n: u8) error{Missing}!Item {
+        \\    if (n == 0) return error.Missing;
+        \\    return .{ .value = n, .bits = 7 };
+        \\}
+    ;
+    try tests.checkFiles(&s, &files, "start", 40);
+    files[1].bytes = head ++ "Item" ++ tail;
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
+test "an inline packed error return joins a folded trap without losing either exit" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const Item = packed struct(u16) { value: u12, bits: u4 };
+        \\fn Table(comptime a: u4, comptime b: u4) type {
+        \\    return struct {
+        \\        inline fn lookup(n: u8) !Item {
+        \\            if (n == 0) return error.Invalid;
+        \\            if (a == b) unreachable;
+        \\            return .{ .value = n, .bits = a };
+        \\        }
+        \\    };
+        \\}
+        \\fn read(n: u8) u8 {
+        \\    const it = Table(7, 7).lookup(n) catch |err| return if (err == error.Invalid) 42 else 1;
+        \\    return @intCast(it.value);
+        \\}
+        \\export fn start() u8 { return read(0); }
+        \\export fn trap() u8 { return read(1); }
+    ;
+    try tests.checkSource(&s, source, "start", 42);
+    try tests.checkSource(&s, source, "trap", error.ReachedUnreachable);
+}
+
 test "packed array rows preserve the element type and row stride" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
