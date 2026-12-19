@@ -53,6 +53,20 @@ test "nullable extern pointers share a symbol but not the declared record identi
     ));
 }
 
+test "recursive callback parameter accepts null and present self" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head = "const S = struct { const Self = @This(); f: *const fn (?Self) u8 };\n";
+    try tests.checkSource(&s, head ++
+        \\fn read(x: ?S) u8 { return if (x == null) 13 else 29; }
+        \\export fn start() u8 { var x: S = undefined; x.f = read; return x.f(null) + x.f(x); }
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++
+        \\fn read(_: S) u8 { return 0; }
+        \\export fn start() u8 { var x: S = undefined; x.f = read; return x.f(null); }
+    , "start"));
+}
+
 test "switch null peers distinguish present false in either order" {
     var s = Session.init(gpa);
     defer s.deinit();

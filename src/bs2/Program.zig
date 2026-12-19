@@ -7881,11 +7881,20 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
             continue;
         }
         const ref = param.ref;
-        if (names.isThis(&p.zir, ref) or namespace.structIndex(&p.zir, ref) != null) {
-            const child = namespace.structIndex(&p.zir, ref) orelse owner orelse return error.UnsupportedSignature;
+        const optional = if (ref.toIndex()) |idx| p.tag(idx) == .optional_type else false;
+        const base = if (optional) try p.typeOperand(p.data(ref.toIndex().?).un_node.operand) else ref;
+        const self = names.isThis(&p.zir, base) or blk: {
+            const container = owner orelse break :blk false;
+            if (p.tag(base.toIndex() orelse break :blk false) != .decl_val) break :blk false;
+            const member = try names.findMember(&p.zir, .local, p.zir.typeDecls(container), try p.declName(base)) orelse break :blk false;
+            break :blk try p.isThisAlias(member);
+        };
+        if (self or namespace.structIndex(&p.zir, base) != null) {
+            const child = namespace.structIndex(&p.zir, base) orelse owner orelse return error.UnsupportedSignature;
             if (namespace.structIndex(&p.zir, child.toRef()) == null) return error.UnsupportedSignature;
             // Comparing a prototype needs its nominal parameter, not the
             // record's layout. Only callbackParams places it for a call.
+            if (optional) sig.optional_records.set(i);
             sig.passing[i] = .value;
             sig.named_params.set(i);
             sig.aggregate_info[i] = .{ .named = try Signature.Named.create(arena, .{
