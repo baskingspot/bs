@@ -1,5 +1,7 @@
 //! Compile each behavior file as a separate test root. Only --execute runs code.
 //! zig build coverage-bs2 -- [--individual|--execute [--jsonl]] [directory [subtree]]
+//! --execute --jsonl --file <path under upstream/test> [exact file-local name]
+//! tools/conformance/bs2.py compares the sweep and supplemental roots with Zig.
 //! With a subtree, directory is the module directory. Otherwise each file stands alone.
 //! --jsonl replaces the summary with one JSON object per inventoried test.
 //! Compare (path relative to the sweep, runner name). If ZIR discovery fails,
@@ -156,6 +158,7 @@ const Root = struct {
     dependencies: *DependencySyntax,
     outcomes: ?*Outcomes = null,
     jsonl: ?*Io.Writer = null,
+    target: ?[]const u8 = null,
 
     const Site = struct {
         path: []const u8,
@@ -235,13 +238,20 @@ const Root = struct {
             .none => if (tests.len != 0) return error.DiscoveryMismatch,
             .root_decl => |decl| if (tests.len != 1 or !tests[0].isRoot() or tests[0].decl != decl) return error.DiscoveryMismatch,
             .filters => {
-                var roots: usize = 0;
-                for (tests) |t| roots += @intFromBool(t.isRoot());
-                if (roots != count) return error.DiscoveryMismatch;
+                if (root.target) |target| {
+                    // Session filters are substrings and include unnamed tests.
+                    if (tests.len != 1 or tests[0].file_index != 0 or
+                        !std.mem.eql(u8, tests[0].name[path.len - basename.len ..], target))
+                        return error.DiscoveryMismatch;
+                } else {
+                    var roots: usize = 0;
+                    for (tests) |t| roots += @intFromBool(t.isRoot());
+                    if (roots != count) return error.DiscoveryMismatch;
+                }
             },
         }
         if (root.outcomes) |outcomes| {
-            if (tests.len == 1 and tests[0].isRoot()) {
+            if (tests.len == 1 and (root.target != null or tests[0].isRoot())) {
                 const outcome = try execute(root.io, image);
                 outcomes.getPtr(outcome).* += 1;
                 // Runner names dot each directory separator. Keep the same
@@ -376,6 +386,7 @@ const Mode = enum { files, individual, execute };
 const Report = struct {
     dependencies: DependencySyntax = .{},
     prefix: []const u8 = "",
+    target: ?[]const u8 = null,
     mode: Mode = .files,
     jsonl: ?*Io.Writer = null,
     individual: Individual = .{},
@@ -408,7 +419,7 @@ const Report = struct {
         var tree = if (cached) |p| p.tree else try frontend.Ast.parse(gpa, bytes, .{ .language = .newest });
         defer if (cached == null) tree.deinit(gpa);
         const count = inventory(tree);
-        if (count == 0) {
+        if (count == 0 and r.target == null) {
             r.empty += 1;
             return;
         }
@@ -433,7 +444,18 @@ const Report = struct {
             .dependencies = &r.dependencies,
             .outcomes = if (r.mode == .execute) &r.outcomes else null,
             .jsonl = r.jsonl,
+            .target = r.target,
         };
+        if (r.target) |target| {
+            switch (try root.link(null, .{ .filters = &.{target} })) {
+                .linked => {},
+                .blocked => |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    try root.record(target, "blocked", err);
+                },
+            }
+            return;
+        }
         // A single root test can import an entire suite. JSONL never runs
         // the batch image, so select the root before compiling its imports.
         if (r.jsonl != null and n != 0 and !zir.hasCompileErrors()) {
@@ -570,6 +592,25 @@ pub fn main(init: std.process.Init) !void {
     if (jsonl) {
         if (mode != .execute) return error.ExpectedExecute;
         rest = rest[1..];
+    }
+    if (jsonl and rest.len != 0 and std.mem.eql(u8, rest[0], "--file")) {
+        if (rest.len < 2 or rest.len > 3) return error.ExpectedBehaviorFile;
+        const full = rest[1];
+        if (!import_path.isMain(full) or !import_path.canonical(full) or !std.mem.endsWith(u8, full, ".zig"))
+            return error.ExpectedBehaviorFile;
+        const dir = try Dir.cwd().openDir(init.io, "upstream/test", .{});
+        defer dir.close(init.io);
+        var buf: [4096]u8 = undefined;
+        var stdout = Io.File.stdout().writerStreaming(init.io, &buf);
+        var report: Report = .{
+            .mode = .execute,
+            .jsonl = &stdout.interface,
+            .prefix = if (std.mem.startsWith(u8, full, "behavior/")) "behavior/" else "",
+            .target = if (rest.len == 3) rest[2] else null,
+        };
+        defer report.dependencies.deinit(init.gpa);
+        try report.measure(arena, init.gpa, init.io, dir, full);
+        return stdout.interface.flush();
     }
     const input: []const []const u8 = if (rest.len == 0) &.{ "upstream/test", "behavior" } else rest;
     if (input.len > 2) return error.ExpectedBehaviorDirectory;
@@ -821,6 +862,29 @@ test "JSONL never builds the imported batch for a single root test" {
     try report.measure(arena.allocator(), testing.allocator, testing.io, tmp.dir, "root.zig");
     try testing.expectEqual(0, report.compiled);
     try testing.expectEqual(1, report.outcomes.get(.pass));
+}
+
+test "namespace selection requires one exact test, not a substring match" {
+    if (!native) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "model.zig", .data =
+        \\const Inner = struct { test "same" {} };
+        \\comptime { _ = Inner; }
+        \\test "same" { unreachable; }
+    });
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var rows = Io.Writer.Allocating.init(arena.allocator());
+    var report: Report = .{ .mode = .execute, .jsonl = &rows.writer, .target = "model.Inner.test.sam" };
+    defer report.dependencies.deinit(testing.allocator);
+    try testing.expectError(error.DiscoveryMismatch, report.measure(arena.allocator(), testing.allocator, testing.io, tmp.dir, "model.zig"));
+    report.target = "model.Inner.test.same";
+    try report.measure(arena.allocator(), testing.allocator, testing.io, tmp.dir, "model.zig");
+    try testing.expectEqualStrings(
+        \\{"path":"model.zig","name":"model.Inner.test.same","result":"pass","blocker":null}
+        \\
+    , rows.written());
 }
 
 test "execute isolates linked siblings across traps and retries blocked files" {
