@@ -4295,6 +4295,29 @@ test "only empty array pointers can strengthen alignment through a tuple" {
     try tests.checkSource(&s, prefix ++ "\"\"}); }", "start", 0);
 }
 
+test "generic pointer arguments retain explicit alignment and enum identity" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const read =
+        \\fn read(comptime T: type, p: *align(@alignOf(u32)) const T) T { return p.*; }
+        \\export fn start() u8 { var b: u8 align(
+    ;
+    const call = ") = 42; return read(u8, &b); }";
+    try tests.checkSource(&s, read ++ "4" ++ call, "start", 42);
+    try tests.checkSource(&s, read ++ "8" ++ call, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(read ++ "1" ++ call, "start"));
+
+    const enums =
+        \\const E = enum(u8) { ok = 42 };
+        \\const F = enum(u8) { ok = 42 };
+        \\fn read(comptime T: type, p: *align(4) const T) u8 { return @intFromEnum(p.*); }
+        \\export fn start() u8 { var b: E align(
+    ;
+    try tests.checkSource(&s, enums ++ "4) = .ok; return read(E, &b); }", "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(enums ++ "1) = .ok; return read(E, &b); }", "start"));
+    try testing.expectError(error.TypeMismatch, s.compile(enums ++ "4) = .ok; return read(F, &b); }", "start"));
+}
+
 test "factory parameters retain slice alignment and sentinel requirements" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

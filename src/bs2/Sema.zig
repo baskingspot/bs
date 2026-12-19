@@ -1290,14 +1290,15 @@ const Local = union(enum) {
     }
 
     fn enumParameter(e: *const Enum, ty: Program.Parameter, ref: ir.Ref) Local {
-        if (ty.passing != .value) return .{ .enum_slot = .{ .ty = e, .ptr = ref, .writable = ty.passing == .writable } };
+        if (ty.passing != .value) return .{ .enum_slot = .{ .ty = e, .ptr = ref, .writable = ty.passing == .writable, .alignment = ty.alignment } };
         if (ty.elem.scalar == .optional) return .{ .optional_enum = .{ .ty = e, .ref = ref } };
         if (e.large_values != null) return .{ .indexed_enum = .{ .ty = e, .ref = ref } };
         return .{ .enum_value = .{ .ty = e, .ref = ref } };
     }
 
-    fn enumAddress(obj: Local, expected: *const Enum, writable: bool) !ir.Ref {
+    fn enumAddress(obj: Local, expected: *const Enum, writable: bool, ty: Program.Parameter) !ir.Ref {
         if (obj != .enum_slot or obj.enum_slot.ty != expected or (writable and !obj.enum_slot.writable)) return error.TypeMismatch;
+        try checkAlignment(ty.elem, obj.enum_slot.alignment, ty.alignment);
         return obj.enum_slot.ptr;
     }
 
@@ -14492,6 +14493,14 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 var member = ty.fields[index];
                 if (member.fixed) return error.UnsupportedBody;
                 if (s.evaluation.depth != 0 and obj.record.opaqueView()) return .{ .symbolic_field = .{ .base = obj.record.ptr, .ty = ty, .index = index } };
+                if (try s.nominalCell(obj.record, member, field.lhs)) |cell| {
+                    return .{ .enum_slot = .{
+                        .ty = cell.enumeration orelse return error.TypeMismatch,
+                        .ptr = cell.ptr.ptr,
+                        .writable = cell.ptr.writable,
+                        .alignment = cell.ptr.field_alignment,
+                    } };
+                }
                 if (member.ty == .layout_only and ty.factory == null) resolve: {
                     // Taking an embedded address needs its identity, not its default.
                     const storage = try PointerLayout.recordMember(s, ty, index);
@@ -25197,26 +25206,28 @@ const AtomicCell = struct {
     }
 };
 
+fn nominalCell(s: *Sema, r: RecordValue, field: Program.Record.Field, base: Inst.Ref) !?AtomicCell {
+    if (field.fixed or field.ty != .layout_only) return null;
+    const factory = r.ty.factory orelse return null;
+    const ty = try s.factoryNominal(factory.nominal orelse return null);
+    const tag = if (ty == .enum_type) try ty.enum_type.runtimeTag() else ty.packed_type.carrier;
+    const layout = (Program.Scalar{ .integer = tag }).layout();
+    return .{
+        .enumeration = if (ty == .enum_type) ty.enum_type else null,
+        .packed_type = if (ty == .packed_type) ty.packed_type else null,
+        .ptr = .{
+            .ptr = try s.fieldPtr(r.ptr, field.offset),
+            .ty = tag,
+            .writable = r.writable(base),
+            .field_alignment = r.ty.layout.fieldPointer(r.ty.kind, r.field_alignment, field.offset, layout.alignment, field.alignment),
+            .local_storage = r.borrow == .none or r.local_projection,
+        },
+    };
+}
+
 fn atomicCell(s: *Sema, ref: Inst.Ref, depth: u32) !AtomicCell {
-    if (s.localProjection(ref)) |proj| if (proj.obj == .record and s.file.program.tag(ref.toIndex().?) == .field_ptr) {
-        const r = proj.obj.record;
-        const field = r.ty.fields[try r.ty.fieldIndex(proj.name)];
-        if (!field.fixed and field.ty == .layout_only) if (r.ty.factory) |f| if (f.nominal) |n| {
-            const ty = try s.factoryNominal(n);
-            const tag = if (ty == .enum_type) try ty.enum_type.runtimeTag() else ty.packed_type.carrier;
-            const layout = (Program.Scalar{ .integer = tag }).layout();
-            return .{
-                .enumeration = if (ty == .enum_type) ty.enum_type else null,
-                .packed_type = if (ty == .packed_type) ty.packed_type else null,
-                .ptr = .{
-                    .ptr = try s.fieldPtr(r.ptr, field.offset),
-                    .ty = tag,
-                    .writable = r.writable(proj.base),
-                    .field_alignment = r.ty.layout.fieldPointer(r.ty.kind, r.field_alignment, field.offset, layout.alignment, field.alignment),
-                    .local_storage = r.borrow == .none or r.local_projection,
-                },
-            };
-        };
+    if (ref.toIndex()) |i| if (s.file.program.tag(i) == .field_ptr) if (try s.recordProjection(ref)) |proj| {
+        if (try s.nominalCell(proj.record, proj.field, proj.base)) |cell| return cell;
     };
     if (s.pointerLocal(ref)) |local| if (local == .enum_slot) {
         const slot = local.enum_slot;
@@ -38098,8 +38109,8 @@ const CallArguments = struct {
                         return null;
                     }
                     if (op.enum_type) |expected| {
-                        const obj = s.pointerLocal(arg) orelse return error.TypeMismatch;
-                        a.inputs[slot] = try obj.enumAddress(expected, writable);
+                        const obj = s.pointerLocal(arg) orelse try s.infer(arg, depth + 1, null);
+                        a.inputs[slot] = try obj.enumAddress(expected, writable, ty);
                         return null;
                     }
                     if (child == .void_value) {
@@ -38754,7 +38765,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 const word = (try s.enumValue(i, expected, value)).enum_value.ref;
                 frame.putWord(span, word, expected.tag.signedness() == .signed);
             } else if (obj == .enum_slot) {
-                frame.inputs[span.start] = try obj.enumAddress(expected, passing == .writable);
+                frame.inputs[span.start] = try obj.enumAddress(expected, passing == .writable, sig.parameter(0));
             } else {
                 if (passing != .read_only) return error.TypeMismatch;
                 const word = (try s.enumValue(i, expected, obj)).enum_value.ref;

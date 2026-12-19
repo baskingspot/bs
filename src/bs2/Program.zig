@@ -5736,6 +5736,13 @@ pub const Signature = struct {
             const ptr = param.ty.pointer;
             if (param.is_comptime or arg != .fixed) return error.UnsupportedSignature;
             sig.passing[index] = if (ptr.writable) .writable else .read_only;
+            if (ptr.alignment) |a| sig.alignments[index] = blk: {
+                if (a.toIndex()) |i| if (p.tag(i) == .align_of) {
+                    const elem = try p.element(p.data(i).un_node.operand);
+                    break :blk try pointer.byteAlignment(elem.layout().alignment);
+                };
+                break :blk try pointer.byteAlignment(try p.integer(a));
+            };
             if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.enumPointer(index, ptr.child)) |elem| return sig.setElement(index, elem);
             if (ptr.child == .capture) {
                 if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
@@ -5760,6 +5767,12 @@ pub const Signature = struct {
             }
             const child = if (ptr.child == .ref) ptr.child.ref else blk: {
                 const arg_type = sig.instance[ptr.child.parameter];
+                if (arg_type == .inline_enum and ptr.many_sentinel == null) {
+                    if (@TypeOf(resolver) == @TypeOf(null)) return error.UnsupportedSignature;
+                    resolver.enums[index] = arg_type.inline_enum;
+                    sig.scalars[index] = .{ .integer = try arg_type.inline_enum.runtimeTag() };
+                    return;
+                }
                 if (arg_type == .record_type and ptr.many_sentinel == null) return sig.setElement(index, .{ .record = arg_type.record_type.record });
                 if (arg_type != .type_arg) return error.UnsupportedSignature;
                 if (arg_type.type_arg.is(.void_type) and ptr.many_sentinel == null) {
