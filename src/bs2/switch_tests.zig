@@ -501,6 +501,41 @@ test "loop switch initializes nested return fields only on success" {
     , "probe", 42);
 }
 
+test "loop initializes a nested field through a writable parameter" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const types =
+        \\const Child = struct { inner: struct { n: u8 } };
+        \\const R = struct { child: ?Child, guard: u8 };
+    ;
+    const body =
+        \\    var i: u8 = 0;
+        \\    while (i < count) : (i += 1) {
+        \\        if (i == 0) {
+        \\            p.guard += 1;
+        \\        } else {
+        \\            p.child = .{ .inner = .{ .n = i } };
+        \\        }
+        \\    }
+    ;
+    try tests.checkSource(&s, types ++ "fn fill(p: *R, count: u8) void {" ++ body ++
+        \\}
+        \\export fn probe() u8 {
+        \\    var r = R{ .child = null, .guard = 39 };
+        \\    fill(&r, 3);
+        \\    return r.child.?.inner.n + r.guard;
+        \\}
+    , "probe", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(types ++
+        \\fn fill(count: u8) u8 {
+        \\    var p = R{ .child = null, .guard = 39 };
+    ++ body ++
+        \\    return p.child.?.inner.n + p.guard;
+        \\}
+        \\export fn probe() u8 { return fill(3); }
+    , "probe"));
+}
+
 test "loop analysis rejects an untracked record replacement" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

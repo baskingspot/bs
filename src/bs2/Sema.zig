@@ -31124,6 +31124,15 @@ pub fn loopReceiver(s: *Sema, inst: Inst.Index) void {
     }
 }
 
+pub fn loopBorrowedField(s: *Sema, ref: Inst.Ref) bool {
+    const field = s.localProjection(ref) orelse return false;
+    return switch (field.obj) {
+        .record => |r| r.borrow == .writable,
+        .incomplete_pointer => |ptr| ptr.writable and !ptr.optional,
+        else => false,
+    };
+}
+
 pub fn loopStore(s: *const Sema, snapshot: Inst.Ref, store: Inst.Bin) !LoopWrites.Target {
     const p = &s.file.program;
     const tag = p.tag(store.lhs.toIndex() orelse return error.UnsupportedBody);

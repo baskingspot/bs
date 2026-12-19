@@ -112,12 +112,14 @@ fn summarize(input: Input, updates: Body, bindings: anytype) !LoopWrites {
     return writes;
 }
 
-// A return slot never carries state to another iteration. Nested literals
-// validate inside out, so prove the root before ignoring any field write.
-fn returnSlot(p: *const Program, dest: Inst.Ref) bool {
+// Nested literals validate inside out. A return slot carries no state to
+// the next iteration; a borrowed field carries its state in memory.
+fn memorySlot(input: *const Input, dest: Inst.Ref, bindings: anytype) bool {
+    const p = input.program;
     var ref = dest;
     while (ref.toIndex()) |i| {
         if (p.tag(i) == .ret_ptr) return true;
+        if (p.tag(i) == .field_ptr) return input.snapshot == .none and bindings.loopBorrowedField(ref);
         if (p.tag(i) != .struct_init_field_ptr) return false;
         const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
         const base = field.lhs.toIndex() orelse return false;
@@ -163,7 +165,7 @@ fn walk(w: *LoopWrites, input: *const Input, updates: Body, bindings: anytype, d
         },
         .validate_ptr_struct_init => {
             const dest = aggregate.Stores.destination(&p.zir, inst);
-            if (returnSlot(p, dest)) continue;
+            if (memorySlot(input, dest, bindings)) continue;
             if (input.snapshot == .none and p.tag(dest.toIndex() orelse return error.UnsupportedBody) == .ref_deref) continue;
             const target = bindings.elementTarget(dest) orelse return error.UnsupportedBody;
             if (target.lhs == input.snapshot) return error.UnsupportedBody;
