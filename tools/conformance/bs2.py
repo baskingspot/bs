@@ -1,11 +1,19 @@
-"""Gate isolated bs2 execution against the live Zig 0.17.1 Linux Debug runner.
+"""Gate bs2 execution against the live Zig 0.17.1 Linux Debug runner.
+
+    zig build bs2
+    python3 tools/conformance/bs2.py --native zig-out/bin/bs2 > comparison.jsonl
+
+Native mode compiles the same behavior.zig once and runs its tests by
+protocol index. Compare by full name, never by discovery order. Any extra
+test fails the gate, even in a file Zig did not select.
+
+For the separate recursive top-level series:
 
     zig build coverage-bs2 -- --execute --jsonl > isolated.jsonl
     python3 tools/conformance/bs2.py isolated.jsonl > comparison.jsonl
 
-The input remains the recursive top-level series. Run the suite root and
-namespace tests separately. Emit the union, including unselected files, and
-exit 1 unless every selected identity agrees, including skips.
+Only this series supplements the suite root and namespace tests separately
+and includes unselected files. Both modes require exact skips.
 """
 
 import argparse
@@ -13,11 +21,15 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
 from collections import Counter
 from pathlib import Path
 
+from run import query_test_names, run_server
+
 ROOT = Path("upstream/test/behavior.zig")
 TREE = ROOT.with_suffix("")
+TEST = ["test", ROOT, "-target", "x86_64-linux-musl", "-O", "Debug"]
 
 
 def runner(output):
@@ -102,6 +114,31 @@ def unselected_tests(files):
             yield path, Path(path).stem + "." + tail
 
 
+def native_rows(args, files):
+    with tempfile.TemporaryDirectory() as workdir:
+        binary = Path(workdir).resolve() / "behavior"
+        subprocess.run([args.native, *TEST, "--test-no-exec", f"-femit-bin={binary}"], check=True)
+        names, err = query_test_names(binary, args, workdir)
+        if names is None:
+            raise ValueError(f"bs2 test metadata unavailable: {err}")
+        indices = {name: i for i, name in enumerate(names)}
+        if len(indices) != len(names):
+            raise ValueError("duplicate bs2 test identity")
+        tests = inventory(indices, files)
+        results = {}
+        status, log = run_server(binary, names, 0, set(), results, args, workdir)
+        if status != "ok":
+            raise ValueError(log)
+    rows = {}
+    for (path, name), (full, i, _) in tests.items():
+        result, detail = results[i]
+        row = {"path": path, "name": name, "runner": full, "result": result}
+        if detail:
+            row["detail"] = detail
+        rows[path, name] = row, "native"
+    return rows
+
+
 def compare(expected, rows, files):
     unselected = set(unselected_tests(files - {path for path, _ in expected}))
     for key in sorted(expected.keys() | rows.keys() | unselected):
@@ -116,28 +153,34 @@ def compare(expected, rows, files):
             status = "mismatch"
         else:
             status = want
-        yield dict(row, runner=full, expected=want, source=source, status=status)
+        yield dict(row, runner=full or row.get("runner"), expected=want, source=source, status=status)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("isolated", type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("isolated", type=Path, nargs="?")
+    mode.add_argument("--native", type=Path, metavar="BS2")
+    parser.add_argument("--run-timeout", type=float, default=5, help="seconds per native test")
     args = parser.parse_args()
     if subprocess.check_output(["zig", "version"], text=True).strip() != "0.17.1":
         raise ValueError("expected Zig 0.17.1")
     files = {str(p.relative_to(TREE)) for p in TREE.rglob("*.zig")}
-    cmd = ["zig", "test", ROOT, "-target", "x86_64-linux-musl", "-O", "Debug"]
-    run = subprocess.run(cmd, check=False, stderr=subprocess.PIPE, text=True)
+    run = subprocess.run(["zig", *TEST], check=False, stderr=subprocess.PIPE, text=True)
     if run.returncode:
         sys.exit(run.stderr)
     expected = inventory(runner(run.stderr), files)
-    rows = {}
-    with args.isolated.open() as stream:
-        read_rows(rows, stream, "isolated")
-    supplement(rows, ROOT.name)
-    for (path, name), (_, _, nested) in expected.items():
-        if nested and (path, name) not in rows:
-            supplement(rows, f"behavior/{path}", name)
+    if args.native:
+        rows = native_rows(args, files)
+        files = set()  # No unselected-file exemptions for a real suite build.
+    else:
+        rows = {}
+        with args.isolated.open() as stream:
+            read_rows(rows, stream, "isolated")
+        supplement(rows, ROOT.name)
+        for (path, name), (_, _, nested) in expected.items():
+            if nested and (path, name) not in rows:
+                supplement(rows, f"behavior/{path}", name)
     counts = Counter()
     for row in compare(expected, rows, files):
         print(json.dumps(row, ensure_ascii=False))
@@ -151,5 +194,5 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (ValueError, KeyError) as err:
+    except (ValueError, KeyError, subprocess.CalledProcessError) as err:
         sys.exit(str(err))
