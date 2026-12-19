@@ -952,6 +952,64 @@ test "a factory check demands the nested record in its specialization" {
     try tests.checkSource(&s, prefix ++ "u32)); }", "start", 0);
 }
 
+test "factory pointers read the nested record in each specialization across layout edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        data: *const Data,
+        \\        const Data = struct {
+    ;
+    const suffix =
+        \\            item: T,
+        \\        };
+        \\        fn read(x: T) T {
+        \\            const box: @This() = .{ .data = &.{ .item = x } };
+        \\            return box.data.item;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    if (@sizeOf(Box(u8)) != @sizeOf(usize)) return 1;
+        \\    if (Box(u16).read(513) != 513) return 2;
+        \\    return Box(u8).read(42);
+        \\}
+    ;
+    const plain = prefix ++ suffix;
+    const padded = prefix ++ "pad: u64 = 0," ++ suffix;
+    const shifted = "const unrelated = 123;" ++ padded;
+    for ([_][:0]const u8{ plain, padded, shifted, plain }, 0..) |source, i| {
+        try tests.checkSource(&s, source, "start", 42);
+        if (i == 2) try testing.expect(s.committed.?.reused >= 2);
+    }
+}
+
+test "a nested record pointer requires the same factory arguments even at equal width" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        data: *const Data,
+        \\        const Data = struct { item: T };
+        \\        fn make() Data { return .{ .item = 42 }; }
+        \\        fn read() T {
+        \\            const data = Box(
+    ;
+    const suffix =
+        \\            ).make();
+        \\            const box: @This() = .{ .data = &data };
+        \\            return box.data.item;
+        \\        }
+        \\    };
+        \\}
+        \\export fn start() u8 { return @intCast(Box(u16).read()); }
+    ;
+    try tests.checkSource(&s, prefix ++ "u16" ++ suffix, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "i16" ++ suffix, "start"));
+}
+
 test "bare nested records specialize by namespace and captures across layout edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

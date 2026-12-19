@@ -4571,6 +4571,13 @@ pub const Factory = struct {
             if (field.default_body) |default| if (default.len != 1 or try p.result(default) != .null_value) return error.UnsupportedSignature;
             return .optional_many;
         }
+        if (body.len == 3 and p.tag(body[0]) == .decl_val) {
+            const ptr = try pointer.decode(&p.zir, field.ty) orelse return error.UnsupportedSignature;
+            if ((ptr.passing != .read_only and ptr.passing != .writable) or ptr.elem != body[0].toRef()) return error.UnsupportedSignature;
+            const name = try p.declName(ptr.elem);
+            _ = try f.memberStruct(p, name) orelse return error.UnsupportedSignature;
+            return .{ .record_pointer = .{ .target = .decl(name), .writable = ptr.passing == .writable } };
+        }
         if (body.len == 3) return f.sliceField(p, body[0], field.ty);
         if (f.origin != .local or body.len != 2 or p.tag(body[0]) != .typeof_builtin) return error.UnsupportedSignature;
         return switch (try f.capturedParameter(p, body) orelse return error.UnsupportedSignature) {

@@ -21255,6 +21255,11 @@ fn pointee(s: *Sema, record: *const Program.Record, field: @FieldType(Program.Re
         return .{ .record = try s.bodyRecord(child) orelse return error.UnsupportedSignature };
     }
     const path = field.target orelse return .{ .record = record };
+    // The nested declaration's captures belong to this specialization.
+    if (!field.optional) if (record.factory) |factory| {
+        const file = s.files.by_path.get(record.file).?;
+        return .{ .record = try factory.memberRecord(s.symbols, &file.program, path.start.decl) orelse return error.UnsupportedSignature };
+    };
     return s.fieldRecord(record, path, use);
 }
 
@@ -24572,12 +24577,15 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
             local = true;
             break :blk obj.optional_record_slot.ptr;
         }
-        if (!field.optional) if (field.local_child) |child| {
-            if (!std.mem.eql(u8, record.file, s.file.program.file_path)) return error.UnsupportedSignature;
-            const elem: Program.Element = if (s.file.program.data(child).extended.opcode == .union_decl)
-                .{ .incomplete = (try s.localUnionDecl(child)).identity() }
-            else
-                try s.pointee(record, field, .value);
+        if (!field.optional and (field.local_child != null or (record.factory != null and field.target != null))) {
+            const elem: Program.Element = child_type: {
+                if (field.local_child) |child| {
+                    if (!std.mem.eql(u8, record.file, s.file.program.file_path)) return error.UnsupportedSignature;
+                    if (s.file.program.data(child).extended.opcode == .union_decl)
+                        break :child_type .{ .incomplete = (try s.localUnionDecl(child)).identity() };
+                }
+                break :child_type try s.pointee(record, field, .value);
+            };
             if (elem.isOpaque()) {
                 const v = try s.opaqueValue(.{ .child = elem, .passing = .forSingle(field.writable, false), .nested = false }, operand, depth);
                 local = v.incomplete_pointer.local;
@@ -24586,7 +24594,7 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
             const addr = try s.recordAddress(operand, elem, field.writable, false, field.alignment, depth);
             local = addr.local;
             break :blk addr.ptr;
-        };
+        }
         // Only the return slot transfers the borrow to the caller. A store
         // through an unrelated destination could outlive the input owner.
         const p = &s.file.program;
@@ -39230,7 +39238,7 @@ fn recordAddress(s: *Sema, arg: Inst.Ref, elem: Program.Element, writable: bool,
         return .{ .ptr = r.ptr };
     }
     if (elem == .record) {
-        if (r.ty != elem.record) return error.TypeMismatch;
+        if (!r.ty.sameType(elem.record)) return error.TypeMismatch;
     } else if (elem.incomplete) |identity| {
         if (!s.identifiesRecord(identity, r.ty)) return error.TypeMismatch;
     }
