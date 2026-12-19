@@ -290,7 +290,8 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
     for (operands, 0..) |operand, i| {
         const row = bytes[i * stride.size ..][0..stride.size];
         switch (elem) {
-            .type_value, .slice, .incomplete, .row, .vector_row, .vector, .callback, .address, .record_address, .extended, .enumeration => return error.UnsupportedSignature,
+            .type_value, .slice, .incomplete, .vector_row, .vector, .callback, .address, .record_address, .extended, .enumeration => return error.UnsupportedSignature,
+            .row => |ty| try writeRow(p, row, ty, operand),
             .scalar => |ty| try write(p, row, ty, operand),
             .union_storage => |u| try writeTagged(p, row, u.tagged orelse return error.UnsupportedSignature, operand, null),
             .record => |record| {
@@ -301,6 +302,32 @@ pub fn encode(arena: Allocator, scratch: Allocator, p: *const Program, symbol: [
     }
     if (array.sentinel) |bits| writeBits(bytes[layout.size - stride.size ..], bits);
     return .initialized(symbol, kind, bytes, layout.alignment, &.{});
+}
+
+fn writeRow(p: *const Program, dest: []u8, ty: Program.Element.Row, operand: Ref) !void {
+    if (operand == .undef) return @memset(dest, 0xaa);
+    const i = operand.toIndex() orelse return error.TypeMismatch;
+    if (p.tag(i) == .array_init_ref) return error.TypeMismatch;
+    const init = try p.arrayInit(i);
+    if (init.operands.len != ty.len()) return error.ArrayLengthMismatch;
+    if (p.tag(init.ty.toIndex() orelse return error.TypeMismatch) != .array_init_elem_type) {
+        var expected: Program.Element = .{ .row = ty };
+        var actual = init.ty;
+        while (expected == .row) {
+            const explicit = try p.arrayType(actual);
+            if (explicit.sentinel != .none or try p.integer(explicit.len) != expected.row.len()) return error.TypeMismatch;
+            expected = expected.row.element();
+            actual = explicit.elem_type;
+        }
+        if (!expected.same(try p.element(actual))) return error.TypeMismatch;
+    }
+    const elem = ty.element();
+    const stride = elem.layout().size;
+    if (elem == .scalar and stride > @sizeOf(u64)) return error.UnsupportedSignature;
+    for (init.operands, 0..) |item, index| {
+        const cell = dest[index * stride ..][0..stride];
+        if (elem == .row) try writeRow(p, cell, elem.row, item) else try write(p, cell, elem.scalar, item);
+    }
 }
 
 const GlobalWriter = struct {

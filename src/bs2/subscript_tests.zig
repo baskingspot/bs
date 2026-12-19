@@ -896,6 +896,32 @@ test "nested slice arrays in constant storage relocate strings after edits" {
     , "main", 100);
 }
 
+test "static rows preserve full-width cells and each axis across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn get(i: usize) [2]u64 { return data[i]; }
+        \\export fn main() u8 {
+        \\    const x = get(1);
+        \\    if (x[0] != 0xffffffffffffffff or x[1] != 0x8102030405060708) return 0;
+        \\    return @intCast(get(0)[1] * 10 + get(2)[0]);
+        \\}
+        \\const data: [3][2]u64 = .{ [2]u64{ 1, 2 }, .{ 0xffffffffffffffff, 0x8102030405060708 },
+    ;
+    try tests.checkSource(&s, source ++ ".{ 9, 10 } };", "main", 29);
+    try tests.checkSource(&s, source ++ ".{ 4, 10 } };", "main", 24);
+    try testing.expectError(error.ArrayLengthMismatch, s.begin(source ++ ".{ 4 } };", "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(source ++ "[2]u32{ 4, 10 } };", "main"));
+    try tests.checkSource(&s,
+        \\const cube: [2][3][2]i16 = .{
+        \\    .{ .{ 1, 2 }, .{ 3, 4 }, .{ 5, 6 } },
+        \\    [3][2]i16{ .{ 7, 8 }, .{ -32768, 10 }, .{ 11, 12 } },
+        \\};
+        \\fn read(i: usize, j: usize) i16 { return cube[i][j][0]; }
+        \\export fn main() i16 { return if (read(1, 1) == -32768) read(0, 2) else 0; }
+    , "main", 5);
+}
+
 test "local records take nested array rows by value" {
     var s = Session.init(gpa);
     defer s.deinit();
