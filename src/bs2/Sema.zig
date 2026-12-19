@@ -22795,7 +22795,10 @@ fn storeRecordPointer(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program
             local = true;
             break :blk r.ptr;
         };
-        if (field.alignment != null) {
+        // Runtime parameters borrow the caller's storage. Comptime can prove
+        // a parameter names a global when it freezes the result.
+        const runtime_param = s.evaluation.depth == 0 and s.file.program.tag(operand.toIndex() orelse return error.TypeMismatch) == .param;
+        if (field.alignment != null or runtime_param) {
             const obj = try s.infer(operand, depth + 1, null);
             if (obj != .record or obj.record.borrow == .none or !obj.record.ty.sameType(child)) return error.TypeMismatch;
             if (field.writable and obj.record.borrow != .writable) return error.TypeMismatch;

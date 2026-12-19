@@ -2204,6 +2204,27 @@ test "a result slot lends the pointee with the field's current permissions" {
     try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
 }
 
+test "a record initializer borrows a record pointer parameter" {
+    const head =
+        \\const State = struct { n: u32 };
+        \\const View = struct { ptr: *State };
+        \\export fn start() u32 {
+        \\    var state = State{ .n = 11 };
+        \\    edit(&state);
+        \\    return state.n;
+        \\}
+    ;
+    const body =
+        \\    const v: View = .{ .ptr = p };
+        \\    v.ptr.n = 42;
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s, head ++ "fn edit(p: *State) void {" ++ body, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ "fn edit(p: *const State) void {" ++ body, "start"));
+}
+
 test "a record initializer borrows an imported incomplete pointee by identity" {
     const source = struct {
         fn edit(comptime ty: []const u8) [:0]const u8 {
