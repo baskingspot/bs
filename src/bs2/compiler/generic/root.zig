@@ -18,6 +18,7 @@ pub const Type = union(enum) {
     enum_decl: Inst.Index,
     any_type,
     parameter: usize,
+    anyerror_payload: usize,
     vector_child: usize,
     slice: Slice,
     array: Array,
@@ -219,6 +220,14 @@ pub fn decodeAt(zir: Zir, func: Inst.Index, buf: []Parameter, site: *Site) Error
             .param, .param_comptime => blk: {
                 const p = zir.extraData(Inst.Param, inst.data.pl_tok.payload_index);
                 const body = zir.bodySlice(p.end, p.data.type.body_len);
+                if (inst.tag == .param and body.len == 2 and tags[@backingInt(body[0])] == .error_union_type and
+                    try operand(zir, param, body[1]) == body[0].toRef())
+                {
+                    const bin = zir.extraData(Inst.Bin, zir.instructions.items(.data)[@backingInt(body[0])].pl_node.payload_index).data;
+                    const payload = try direct(bin.rhs, params[0..i]);
+                    if (bin.lhs != .anyerror_type or payload != .parameter) return error.UnsupportedSignature;
+                    break :blk .{ .anyerror_payload = payload.parameter };
+                }
                 if (body.len == 2 and (captureSlot(zir, body[0]) != null or
                     (inst.tag == .param and tags[@backingInt(body[0])] == .optional_type)) and
                     try operand(zir, param, body[1]) == body[0].toRef()) break :blk .{ .ref = body[0].toRef() };

@@ -34131,6 +34131,7 @@ fn unionSource(s: *Sema, ref: Inst.Ref, dest: *ErrorLocal) !?Emitted {
 fn savedWithErrorNames(s: *Sema, i: Inst.Index) !struct { Emitted, *ErrorNames } {
     var call = try s.savedUnion(i);
     const set = call.ty.errors() orelse {
+        if (call.argument_codes) |codes| return .{ call, codes };
         if (s.locals.get(i.toRef())) |local| if (local == .open_void) return .{ call, local.open_void.names };
         const variable = s.unionVariable(i) orelse return error.UnsupportedExpression;
         return .{ call, &variable.error_type.?.codes };
@@ -37643,14 +37644,17 @@ fn forwardLocal(s: *Sema, call: Emitted, source: Inst.Index, result: Program.Res
         // An immutable call already uses the open return convention. Only
         // mutable slots and captures assign private ranks to error names.
         if (call.identity_in_slot and s.returnsErrorIdentity()) return call;
-        if (call.binding != null and names_out == null and result.errors() == null) return call;
+        if (call.argument_codes == null and call.binding != null and names_out == null and result.errors() == null) return call;
         // Only outside loops have all reaching stores assigned their private
         // ranks. Remap the low byte without losing a packed success or null.
-        const variable = s.unionVariable(source) orelse return error.UnsupportedExpression;
-        if (s.in_loop) return error.UnsupportedBody;
+        const source_codes = call.argument_codes orelse blk: {
+            const variable = s.unionVariable(source) orelse return error.UnsupportedExpression;
+            if (s.in_loop) return error.UnsupportedBody;
+            break :blk &variable.error_type.?.codes;
+        };
         if (result.errors() != null) return error.TypeMismatch;
         const status = try s.errorStatus(call);
-        for (variable.error_type.?.codes.names.keys(), 1..) |name, src| {
+        for (source_codes.names.keys(), 1..) |name, src| {
             const dst = if (names_out) |codes| try codes.code(s.evaluation.scratch, name) else try s.returnStatus(name, result);
             if (src != dst) out.value = try s.replaceStatus(status, out.value, src, dst);
         }
@@ -40210,6 +40214,33 @@ fn aggregateLoadType(s: *Sema, local: Local) !?Program.TypeValue {
         return ty;
     }
     return null;
+}
+
+// Expansion borrows the caller's payload storage and private error ranks.
+fn errorUnionArgument(s: *Sema, arg: Inst.Ref, ty: Program.Scalar, depth: u32, ordinary: bool) !Local {
+    var codes: ErrorNames = .empty;
+    var value = try s.inferredCall(arg, depth, &codes) orelse try s.infer(arg, depth, ty);
+    if (value == .fallible) {
+        try checkStoredPayload(try .errorScalar(ty, null), null, value.fallible);
+        if (codes.open) {
+            const saved = try s.arena.create(ErrorNames);
+            saved.* = codes;
+            value.fallible.argument_codes = saved;
+        }
+        return value;
+    }
+    if (value == .error_literal) {
+        const set = closedSet(try value.error_literal.typeOf(s.arena)) orelse return error.UnsupportedExpression;
+        const result = try Program.Result.errorScalar(ty, set);
+        return .{ .fallible = .{
+            .ty = result,
+            .value = try s.coerce(.{ .literal = try set.status(value.error_literal.name) }, result.storage().integer()),
+        } };
+    }
+    const word = try s.payloadBits(try .fromScalar(ty), value);
+    const payload = try s.arena.create(Local);
+    payload.* = .typed(ty, if (ordinary) try s.runtimeValue(word) else word);
+    return .{ .union_success = payload };
 }
 
 // Inference needs the call's exits. Restore spelling ranks before the
@@ -43061,6 +43092,7 @@ fn inferArgument(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, depth: u32) anyerro
 const Emitted = struct {
     ty: Program.Result,
     value: ir.Ref,
+    argument_codes: ?*ErrorNames = null,
     identity_in_slot: bool = false,
     undefined_scalar: bool = false,
     array_writer: ?Inst.Ref = null,
@@ -45560,7 +45592,12 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 }
             }
             const undef_type = if (op.value == null) sig.nonScalarComptime(callee, param) else null;
-            instance[index] = if (sig.singleton(param.ty)) |kind| blk: {
+            instance[index] = if (param.ty == .anyerror_payload) blk: {
+                const source = instance[param.ty.anyerror_payload];
+                if (source != .type_arg or op.value != null) return error.UnsupportedSignature;
+                const value = try s.errorUnionArgument(arg, try source.type_arg.scalar(), depth + 1, ordinary);
+                break :blk try named.inlineLocal(index, value);
+            } else if (sig.singleton(param.ty)) |kind| blk: {
                 try checkSingleton(kind, if (op.value) |v| v.* else try s.bindingValue(arg, depth + 1));
                 break :blk .{ .singleton = kind };
             } else if (sig.boundArray(param)) |array| .{ .inferred_array = array } else if (sig.boundTuple(param)) |tuple_fields| blk: {

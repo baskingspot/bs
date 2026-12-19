@@ -5412,7 +5412,7 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
             };
             break :blk try peers.result() orelse error.UnsupportedSignature;
         },
-        .any_type, .slice, .array, .pointer, .prototype, .callback, .struct_decl, .enum_decl, .type_call, .choice => error.UnsupportedSignature,
+        .any_type, .anyerror_payload, .slice, .array, .pointer, .prototype, .callback, .struct_decl, .enum_decl, .type_call, .choice => error.UnsupportedSignature,
     };
 }
 
@@ -5655,7 +5655,7 @@ pub const Signature = struct {
                 while (it.next()) |i| if (!sig.instance[i].isLiteral()) break :blk false;
                 break :blk true;
             },
-            .any_type, .slice, .array, .pointer, .prototype, .callback, .struct_decl, .enum_decl, .type_call, .choice, .reify_int, .vector_child => false,
+            .any_type, .anyerror_payload, .slice, .array, .pointer, .prototype, .callback, .struct_decl, .enum_decl, .type_call, .choice, .reify_int, .vector_child => false,
         };
     }
 

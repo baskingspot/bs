@@ -355,6 +355,29 @@ test "local function computes parameter and result types from a captured vector 
     , "start", 42);
 }
 
+test "dependent anyerror parameters accept payloads and propagate failures" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn check(comptime T: type, input: anyerror!T, comptime scale: T, expected: T) !void {
+        \\    if (expected == 0) return error.Zero;
+        \\    const x = try input;
+        \\    if (x * scale != expected) return error.Wrong;
+        \\}
+        \\fn read(ok: bool) anyerror!i64 {
+        \\    if (!ok) return error.Bad;
+        \\    return -9;
+        \\}
+        \\export fn start() u8 {
+        \\    check(i8, -7, -3, 21) catch return 1;
+        \\    check(i64, 4294967296, -2, -8589934592) catch return 2;
+        \\    check(i64, read(true), -3, 27) catch return 3;
+        \\    check(i64, read(false), -3, 27) catch |err| return if (err == error.Bad) 42 else 4;
+        \\    return 5;
+        \\}
+    , "start", 42);
+}
+
 test "an anytype borrow divides the caller's wide integer in place" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
