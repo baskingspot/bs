@@ -2191,6 +2191,42 @@ test "aligned slice pointee alignment does not change the following field offset
     try testing.expectError(error.PrivateFunction, s.beginFiles(&files, "start"));
 }
 
+test "a null-terminated string table field iterates its nullable entries by length" {
+    const source =
+        \\const Block = struct { pad: usize, entries: [:null]const ?[*:0]const u8 };
+        \\fn scan(p: *const Block) usize {
+        \\    var sum: usize = 0;
+        \\    for (p.entries) |item| sum += item.?[0];
+        \\    return sum;
+        \\}
+        \\export fn start() u8 {
+        \\    const Ops = struct { f: *const fn (*const Block) usize };
+        \\    const v: *const Ops = &.{ .f = scan };
+        \\    _ = v;
+        \\    return 0;
+        \\}
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(source, "start");
+    var cells: [128]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "root.zig:scan", &mem);
+    const Block = struct { pad: usize, entries: [:null]const ?[*:0]const u8 };
+    const ptr = try mem.alloc(@sizeOf(Block), @alignOf(Block));
+    const table = try mem.alloc(24, 8);
+    try mem.store(ptr + @offsetOf(Block, "entries"), 8, table);
+    try mem.store(ptr + @offsetOf(Block, "entries") + 8, 8, 2);
+    try mem.store(table, 8, try mem.input("A\x00", 1));
+    try mem.store(table + 8, 8, try mem.input("z\x00", 1));
+    try mem.store(table + 16, 8, 0);
+    var frames: [4]ir.Frame = undefined;
+    var scratch: [128]u64 = undefined;
+    try testing.expectEqual(187, try graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 32 }, &mem));
+    try mem.store(table + 8, 8, 0);
+    try testing.expectError(error.ReachedUnreachable, graph.execute(&.{ptr}, &frames, &scratch, .{ .blocks = 32 }, &mem));
+}
+
 test "an aligned slice loaded through a const record pointer retains its element access" {
     const root =
         \\const R = @import("state.zig");

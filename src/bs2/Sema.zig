@@ -1290,9 +1290,9 @@ const Local = union(enum) {
         return .{ .pointer = .{ .ty = ty.elem.scalar.integer, .ptr = ptr, .writable = ty.passing.writableSingle(), .is_volatile = ty.passing.isVolatile(), .allow_zero = ty.passing.allowZero(), .field_alignment = ty.alignment, .local_storage = true } };
     }
 
-    fn strings(ptr: ir.Ref, len: ir.Ref) Local {
+    fn strings(ptr: ir.Ref, len: ir.Ref, nullable: bool) Local {
         return .{ .process = .{
-            .field = .vector,
+            .field = if (nullable) .slice else .vector,
             .ptr = ptr,
             .len = len,
             .env_ptr = undefined,
@@ -1341,7 +1341,7 @@ const Local = union(enum) {
     }
 
     fn sequenceParameter(ty: Program.Parameter, param: Inst.Index, ptr: ir.Ref, len: ir.Ref, shared: bool) Local {
-        if (ty.passing == .slice_string) return .strings(ptr, len);
+        if (ty.passing == .slice_string) return .strings(ptr, len, false);
         return .{ .sequence = .{
             .elem = ty.elem,
             .ptr = ptr,
@@ -17818,8 +17818,7 @@ fn localAt(s: *Sema, ref: Inst.Ref, depth: u32) anyerror!?Local {
                 if (f.value == .record_pointer) return try s.loadOptionalRecordPointer(f.owner, f.value.record_pointer, ptr.ptr, f.offset, ptr.local);
                 if (f.value == .packed_record) return try s.loadPackedField(ptr.ptr, f.offset, f.value.packed_record);
                 if (f.enumeration) |e| return try s.loadTag(ptr.ptr, f.offset, e);
-                if (f.value == .slice and !f.value.slice.optional) return try f.loadSlice(s, ptr, base);
-                if (try f.alignedSlice(s, ptr, base)) |slice| return slice;
+                if (try f.loadSlice(s, ptr, base)) |slice| return slice;
                 if (try s.loadRecordPointer(f.owner, f.ty, ptr.ptr, f.offset, ptr.local, base)) |value| return value;
                 return f.embedded(s, ptr);
             }
@@ -26956,7 +26955,7 @@ const PointerLayout = struct {
                 break :blk ptr.passing();
             };
             const ptr = try pointer.decode(&p.zir, child) orelse break :blk null;
-            if (field != null and child != ref and ptr.passing == .slice_z and ptr.elem == .u8_type)
+            if (field != null and ptr.passing == .slice_z)
                 field.?.value = try globalSlice(p, field.?.raw.*);
             if (child != ref) if (optionalPointer(ptr, field)) |layout| return layout;
             break :blk ptr.passing;
@@ -27600,28 +27599,23 @@ const PointerField = struct {
     enumeration: ?*const Enum,
     field: *const PointerLayout.Field,
 
-    fn loadSlice(f: PointerField, s: *Sema, ptr: @FieldType(Local, "incomplete_pointer"), owner: Inst.Ref) !Local {
-        const slice = f.value.slice;
-        return .{ .sequence = .{
-            .elem = slice.elem,
-            .array = false,
-            .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset } } }),
-            .len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset + 8 } } }),
-            .writer = if (slice.writable) owner else .none,
-            .local_storage = ptr.local,
-        } };
-    }
-
     fn embedded(f: PointerField, s: *Sema, ptr: @FieldType(Local, "incomplete_pointer")) !?Local {
         const elem = try f.field.embeddedElement(s, f.file) orelse return null;
         return recordBorrow(elem, try s.fieldPtr(ptr.ptr, f.offset), ptr.writable, ptr.local);
     }
 
-    fn alignedSlice(f: PointerField, s: *Sema, ptr: @FieldType(Local, "incomplete_pointer"), ref: Inst.Ref) !?Local {
-        const bytes = f.aligned_bytes orelse return null;
+    fn loadSlice(f: PointerField, s: *Sema, ptr: @FieldType(Local, "incomplete_pointer"), ref: Inst.Ref) !?Local {
+        const strings = f.value == .sentinel_slice and !f.value.sentinel_slice.optional and f.value.sentinel_slice.end == .null_pointer;
+        const plain = f.value == .slice and !f.value.slice.optional;
+        if (!strings and !plain and f.aligned_bytes == null) return null;
         const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset } } });
         const len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset + 8 } } });
-        var seq: Sequence = .sliceValue(.{ .elem = .byte, .passing = bytes.passing, .alignment = bytes.alignment }, ref, addr, len);
+        if (strings) return Local.strings(addr, len, true);
+        const slice: Program.Result.Slice = if (f.aligned_bytes) |bytes|
+            .{ .elem = .byte, .passing = bytes.passing, .alignment = bytes.alignment }
+        else
+            .{ .elem = f.value.slice.elem, .passing = .forSlice(!f.value.slice.writable, false) };
+        var seq: Sequence = .sliceValue(slice, ref, addr, len);
         seq.local_storage = ptr.local;
         return .{ .sequence = seq };
     }
@@ -42686,8 +42680,7 @@ fn fieldLocal(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
         if (f.value == .record_pointer) return s.loadOptionalRecordPointer(f.owner, f.value.record_pointer, ptr.ptr, f.offset, ptr.local);
         if (f.value == .record) return s.recordCopy(.{ .ty = f.value.record, .ptr = try s.fieldPtr(ptr.ptr, f.offset) });
         if (f.value == .array) return s.copyArrayField(ptr.ptr, f.offset, f.value.array);
-        if (f.value == .slice and !f.value.slice.optional) return f.loadSlice(s, ptr, i.toRef());
-        if (try f.alignedSlice(s, ptr, i.toRef())) |slice| return slice;
+        if (try f.loadSlice(s, ptr, i.toRef())) |slice| return slice;
         if (f.value == .sentinel_slice and f.value.sentinel_slice.optional and f.value.sentinel_slice.end == .zero_byte) {
             // Null slices have no initialized length word.
             const addr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr.ptr, .offset = f.offset } } });
@@ -43075,7 +43068,7 @@ fn recordField(s: *Sema, record: RecordValue, declared: Program.Record.Field, ba
         .slice_string, .slice => blk: {
             const ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset } } });
             const len = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = record.ptr, .offset = f.offset + 8 } } });
-            if (f.ty == .slice_string) break :blk .strings(ptr, len);
+            if (f.ty == .slice_string) break :blk .strings(ptr, len, false);
             const slice = f.ty.slice;
             const seq: Sequence = .{
                 .elem = slice.elem,
