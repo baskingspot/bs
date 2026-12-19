@@ -9,6 +9,24 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a default failure stores the field's error code without reading a record payload" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const Payload = struct { n: u64 };
+        \\const State = struct { item: error{Other,Missing}!Payload = error.
+    ;
+    const tail =
+        \\ };
+        \\export fn start() u8 {
+        \\    const state: State = .{};
+        \\    if (state.item) |_| return 1 else |err| return if (err == error.Missing) 42 else 2;
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "Missing" ++ tail, "start", 42);
+    try tests.checkSource(&s, head ++ "Other" ++ tail, "start", 2);
+}
+
 test "an inferred const keeps the status and indirect usize payload of a fallible call" {
     var s = Session.init(gpa);
     defer s.deinit();

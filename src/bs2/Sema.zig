@@ -34156,9 +34156,21 @@ fn recordDefaults(s: *Sema, ptr: ir.Ref, offset: u32, record: *const Program.Rec
         if (field.ty == .layout_only) {
             const info = try PointerLayout.recordMember(s, record, index);
             if (overridden and info.value == .slice) continue;
-            const child = info.factory orelse return error.UnsupportedBody;
             const owner = &s.files.by_path.get(record.file).?.program;
-            const body = field.default_body.?;
+            const body = field.default_body orelse return error.UnsupportedBody;
+            if (info.value == .error_union and !info.underaligned) {
+                if (body.len != 2 or owner.tag(body[0]) != .error_value or try owner.result(body) != body[0].toRef()) return error.UnsupportedBody;
+                const eu = info.value.error_union;
+                const code = eu.codes.lookup(owner.data(body[0]).str_tok.get(owner.zir)) orelse return error.TypeMismatch;
+                if (overridden) continue;
+                // The failure has no live payload. Its dense code belongs to the field's set.
+                try s.visit(&.{});
+                const dest: ErrorDestination = .{ .ptr = ptr, .base = offset + field.offset, .ty = eu };
+                try dest.storeStatus(s, try s.coerce(.{ .literal = code }, byte));
+                initialized += 1;
+                continue;
+            }
+            const child = info.factory orelse return error.UnsupportedBody;
             if (body.len == 2 and owner.tag(body[0]) == .struct_init_empty_result and try owner.result(body) == body[0].toRef()) {
                 if (overridden) continue;
                 if (try s.initRecord(ptr, offset + field.offset, child, &.{}, null, depth + 1)) borrows_local = true;
