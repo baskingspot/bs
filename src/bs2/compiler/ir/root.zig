@@ -2,6 +2,7 @@
 //! immutable through lowering and owns the separate bindings in call order.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
 const binary16 = @import("half");
@@ -556,16 +557,16 @@ pub const Op = enum {
     }
 };
 pub const Ref = u32;
-/// Scalar slots after lowering (a private slice consumes two).
-pub const max_arguments = 21;
+/// One machine word per slot mask. Even if every argument takes two
+/// aligned stack slots, the SysV cursor still fits in a byte.
+pub const max_arguments = 64;
 
 /// Save XMM0 (binary128) or ST(0) (binary80) here and yield the low word.
 pub const ExtendedResult = struct { ptr: Ref, quad: bool };
 
 /// Width alone cannot distinguish a C float from its integer bit carrier.
 /// Private scalar floats use integer carriers; vectors use the SSE bank.
-/// Pack the three 21-slot masks and result bit so Value stays 64 bytes.
-pub const FloatAbi = packed struct {
+pub const FloatAbi = struct {
     args: std.bit_set.Static(max_arguments),
     /// One qword reference to an immutable 16-byte snapshot in the IR.
     /// Native calls transfer the contents by value, never the reference.
@@ -577,9 +578,14 @@ pub const FloatAbi = packed struct {
     pub const empty: FloatAbi = .{ .args = .empty, .vectors = .empty, .x87 = .empty, .result = false };
 
     pub fn setScalar(abi: *FloatAbi, slot: usize) void {
-        var args = abi.args;
-        args.set(slot);
-        abi.args = args;
+        abi.args.set(slot);
+    }
+
+    pub fn save(abi: FloatAbi, arena: Allocator) !*const FloatAbi {
+        if (std.meta.eql(abi, empty)) return &empty;
+        const saved = try arena.create(FloatAbi);
+        saved.* = abi;
+        return saved;
     }
 
     pub fn snapshots(abi: FloatAbi) std.bit_set.Static(max_arguments) {
@@ -636,13 +642,15 @@ pub const Value = struct {
         call: struct {
             /// Qword callee address, or null for a direct binding by site.
             target: ?Ref = null,
-            extended_result: ?ExtendedResult = null,
+            extended_result: ?*const ExtendedResult = null,
             variadic: bool = false,
             start: Ref,
             len: u8,
             // Signedness belongs to the argument slot, not its source bits.
             signed: std.bit_set.Static(max_arguments) = .empty,
-            floats: FloatAbi = .empty,
+            // Borrow from the function arena. Keep the masks out of every
+            // Value, and share the default for integer-only calls.
+            floats: *const FloatAbi = &FloatAbi.empty,
         },
         /// Volatile Linux syscall: RAX in/out, then RDI, RSI, RDX, R10, R8, R9 in order.
         /// Clobbers RCX, R11 and memory. No symbol binding or relocation.
@@ -1742,7 +1750,7 @@ fn validateCall(caller: Function, site: Ref, callee: Function) !void {
     const call = v.kind.call;
     try callee.checkArity(call.len);
     const floats = callee.floats orelse FloatAbi.empty;
-    if (!std.meta.eql(call.floats, floats)) return error.CallMismatch;
+    if (!std.meta.eql(call.floats.*, floats)) return error.CallMismatch;
     if (callee.result != v.width) return error.WidthMismatch;
     for (caller.arguments[call.start..][0..call.len], 0..) |ref, slot| {
         if (caller.values[ref].width != callee.values[slot].width) return error.WidthMismatch;
@@ -2614,7 +2622,8 @@ test "vector and x87 calls require a full snapshot and a distinct in-range slot"
         .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = 1 } } },
     };
     const f: Function = .{ .values = &values, .arguments = &.{0}, .blocks = &.{returns(2, 1)}, .result = .qword };
-    const abi = &values[1].kind.call.floats;
+    var abi: FloatAbi = .empty;
+    values[1].kind.call.floats = &abi;
     abi.vectors.mask = 1;
     try f.validate();
     values[1].kind.call.signed.set(20);

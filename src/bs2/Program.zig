@@ -4084,16 +4084,18 @@ fn isPrototype(p: *const Program, ref: Inst.Ref) bool {
     return (p.tag(proto) == .func or p.tag(proto) == .func_fancy) and p.zir.getFnInfo(proto).body.len == 0;
 }
 
-pub fn genericSignature(p: *const Program, decl: Decl, buf: []generic.Parameter, resolver: anytype, context: ?Context, site: *generic.Site) !?generic.Signature {
+pub fn genericSignature(p: *const Program, decl: Decl, scratch: Allocator, resolver: anytype, context: ?Context, site: *generic.Site) !?generic.Signature {
     if (decl.linkage != .normal or p.tree.nodeTag(decl.src_node) != .fn_decl) return null;
     const func = (try p.result(decl.value_body.?)).toIndex() orelse return error.ExpectedFunction;
     if (!generic.isRegular(p.zir, func) and !generic.isInline(p.zir, func)) return null;
     const info = p.zir.getFnInfo(func);
+    if (info.total_params_len > max_parameters) return error.UnsupportedSignature;
     // A comptime-only return forces expansion even without generic parameters.
     const result_ref = if (info.ret_ty_body.len == 0) info.ret_ty_ref else try p.result(info.ret_ty_body);
     const comptime_result = generic.comptimeOnly(p.zir, result_ref);
     const folded = comptime_result or p.isPrototype(result_ref) or (info.ret_ty_body.len >= 2 and p.comptimeRecord(result_ref));
     if (folded or (info.ret_ty_body.len == 2 and p.optionalComptimeInt(info.ret_ty_body[0].toRef()))) {
+        const buf = try scratch.alloc(generic.Parameter, info.total_params_len);
         const signature = try generic.decodeAt(p.zir, func, buf, site);
         if (folded and !(comptime_result and generic.isInline(p.zir, func))) for (buf[0..info.total_params_len], info.param_body[0..info.total_params_len]) |*param, inst| {
             if (p.tag(inst) == .param) param.is_comptime = true;
@@ -4110,6 +4112,7 @@ pub fn genericSignature(p: *const Program, decl: Decl, buf: []generic.Parameter,
                 if (!generic.comptimeOnly(p.zir, ref) and !p.cpuType(ref) and !p.isPrototype(ref)) continue;
             }
         }
+        const buf = try scratch.alloc(generic.Parameter, info.total_params_len);
         var signature = try generic.decodeAt(p.zir, func, buf, site);
         // Keep nominal captures for the named resolver. Their integer carrier
         // alone cannot distinguish enums with the same backing type.
@@ -4137,19 +4140,23 @@ pub fn genericSignature(p: *const Program, decl: Decl, buf: []generic.Parameter,
         return signature;
     }
     // Literal vectors and @Tuple results expand even with fixed parameters.
+    // A result peer query also needs the placed parameters to resolve.
     const body = info.ret_ty_body;
     if (body.len >= 2) {
         const last = body[body.len - 2];
-        if ((!info.inferred_error_set and p.tag(last) == .vector_type) or (p.tag(last) == .extended and p.data(last).extended.opcode == .reify_tuple)) {
-            const signature = try generic.decodeAt(p.zir, func, buf, site);
-            return signature;
-        }
-    }
-    // A result peer query depends on parameters even when all their
-    // types are fixed. Resolve it after placing the parameters too.
-    if (info.ret_ty_is_generic and info.ret_ty_body.len == 2) {
-        const i = info.ret_ty_body[0];
-        if (p.tag(i) == .typeof_builtin or (p.tag(i) == .extended and p.data(i).extended.opcode == .typeof_peer)) {
+        const peer = info.ret_ty_is_generic and body.len == 2;
+        const expand = switch (p.tag(last)) {
+            .vector_type => !info.inferred_error_set,
+            .typeof_builtin => peer,
+            .extended => switch (p.data(last).extended.opcode) {
+                .reify_tuple => true,
+                .typeof_peer => peer,
+                else => false,
+            },
+            else => false,
+        };
+        if (expand) {
+            const buf = try scratch.alloc(generic.Parameter, info.total_params_len);
             const signature = try generic.decodeAt(p.zir, func, buf, site);
             return signature;
         }
@@ -4685,9 +4692,8 @@ fn factoryOptions(p: *const Program, arena: Allocator, schema: generic.Call, arg
     const index = p.decls.getIndex(schema.name) orelse return error.UnknownFunction;
     const decl = p.decls.values()[index];
     try p.checkDecl(decl);
-    var buf: [1]generic.Parameter = undefined;
     var site: generic.Site = .declaration;
-    const spec = try p.genericSignature(decl, &buf, null, null, &site) orelse return error.UnsupportedSignature;
+    const spec = try p.genericSignature(decl, arena, null, null, &site) orelse return error.UnsupportedSignature;
     if (spec.params.len != 1 or !spec.params[0].isTypeArgument()) return error.UnsupportedSignature;
     var config = try p.returnedStruct(index, args[source.parameter..][0..1]) orelse return error.UnsupportedSignature;
     const record = try config.layout(arena, p);
@@ -4749,9 +4755,8 @@ fn alignedPointer(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) !?
 pub fn factory(callee: *const Program, index: usize, file: *const Files.File, arena: Allocator, call: generic.Call, files: *Files, reached: *std.ArrayList(Files.Namespace)) !?Factory {
     const p = &file.program;
     const decl = callee.decls.values()[index];
-    var buf: [max_parameters]generic.Parameter = undefined;
     var site: generic.Site = .declaration;
-    const spec = try callee.genericSignature(decl, &buf, null, null, &site) orelse return null;
+    const spec = try callee.genericSignature(decl, arena, null, null, &site) orelse return null;
     const args = try arena.alloc(Argument, spec.params.len);
     const result_factory = try callee.returnedStruct(index, args) orelse return null;
     if (call.count != spec.params.len) return error.ArgumentCount;
@@ -5039,7 +5044,8 @@ pub const Signature = struct {
             return saved;
         }
     };
-    aggregate_info: [max_parameters]extern union { record: ?*const Record, incomplete: ?*const Inst.Data, array_len: u32, nested_array: *const NestedArray, sentinel: u64, callback: *const Signature, named: *const Named, error_type: ?*const Result },
+    const AggregateInfo = extern union { record: ?*const Record, incomplete: ?*const Inst.Data, array_len: u32, nested_array: *const NestedArray, sentinel: u64, callback: *const Signature, named: *const Named, error_type: ?*const Result };
+    aggregate_info: []AggregateInfo,
     nested_arrays: std.bit_set.Static(max_parameters),
     sentinel_slices: std.bit_set.Static(max_parameters),
     incomplete: std.bit_set.Static(max_parameters),
@@ -5047,9 +5053,9 @@ pub const Signature = struct {
     named_params: std.bit_set.Static(max_parameters),
     named_result: ?*const Named = null,
     callbacks: std.bit_set.Static(max_parameters),
-    scalars: [max_parameters]Scalar,
-    passing: [max_parameters]pointer.Passing,
-    alignments: [max_parameters]?std.mem.Alignment,
+    scalars: []Scalar,
+    passing: []pointer.Passing,
+    alignments: []?std.mem.Alignment,
     void_params: std.bit_set.Static(max_parameters),
     error_params: std.bit_set.Static(max_parameters),
     va_lists: std.bit_set.Static(max_parameters),
@@ -5063,13 +5069,13 @@ pub const Signature = struct {
     writable_children: std.bit_set.Static(max_parameters),
     floats: ir.FloatAbi,
     // Two integer slots carry the bits, never an integer source type.
-    extended: [max_parameters]Inst.Ref,
+    extended: []Inst.Ref,
     // Source positions, before erasure and multi-word expansion. scalars holds the lane.
-    vector_lens: [max_parameters]u16,
+    vector_lens: []u16,
     // Immutable addresses occupy one slot. Retain the integer type in
     // scalars and the vector's source type argument here for replay.
     indirect_ints: std.bit_set.Static(max_parameters),
-    indirect_vectors: [max_parameters]?u8,
+    indirect_vectors: []?u8,
     count: u8,
     variadic: bool,
     c_abi: bool,
@@ -5122,18 +5128,21 @@ pub const Signature = struct {
         sig.floats.result = sig.result == .scalar and sig.result.scalar == .float;
     }
 
-    pub fn init(count: usize, result_type: Result, instance: []const Argument) Signature {
-        return .{
-            .aggregate_info = undefined,
+    // Parameter columns live with the signature's symbols (or the file for
+    // cached prototypes). Copies share them after resolution.
+    pub fn init(arena: Allocator, count: usize, result_type: Result, instance: []const Argument) !Signature {
+        if (count > max_parameters) return error.UnsupportedSignature;
+        const sig: Signature = .{
+            .aggregate_info = try arena.alloc(AggregateInfo, count),
             .nested_arrays = .empty,
             .sentinel_slices = .empty,
             .incomplete = .empty,
             .address_params = .empty,
             .named_params = .empty,
             .callbacks = .empty,
-            .scalars = undefined,
-            .passing = undefined,
-            .alignments = @splat(null),
+            .scalars = try arena.alloc(Scalar, count),
+            .passing = try arena.alloc(pointer.Passing, count),
+            .alignments = try arena.alloc(?std.mem.Alignment, count),
             .void_params = .empty,
             .error_params = .empty,
             .va_lists = .empty,
@@ -5146,10 +5155,10 @@ pub const Signature = struct {
             .slice_tables = .empty,
             .writable_children = .empty,
             .floats = .empty,
-            .extended = @splat(.none),
-            .vector_lens = @splat(0),
+            .extended = try arena.alloc(Inst.Ref, count),
+            .vector_lens = try arena.alloc(u16, count),
             .indirect_ints = .empty,
-            .indirect_vectors = @splat(null),
+            .indirect_vectors = try arena.alloc(?u8, count),
             .count = @intCast(count),
             .variadic = false,
             .c_abi = false,
@@ -5158,6 +5167,20 @@ pub const Signature = struct {
             .result = result_type,
             .instance = instance,
         };
+        @memset(sig.alignments, null);
+        @memset(sig.extended, .none);
+        @memset(sig.vector_lens, 0);
+        @memset(sig.indirect_vectors, null);
+        return sig;
+    }
+
+    pub fn mutableCopy(sig: *const Signature, arena: Allocator) !Signature {
+        var copy = sig.*;
+        inline for (.{ "aggregate_info", "scalars", "passing", "alignments", "extended", "vector_lens", "indirect_vectors" }) |name| {
+            const column = @field(sig, name);
+            @field(copy, name) = try arena.dupe(std.meta.Elem(@TypeOf(column)), column);
+        }
+        return copy;
     }
 
     pub fn comptimeInt(sig: *const Signature, ty: generic.Type) bool {
@@ -6256,10 +6279,10 @@ pub const Signature = struct {
         if (!a.optional_records.eql(b.optional_records)) return false;
         if (!a.callbacks.eql(b.callbacks)) return false;
         if (!a.discarded.eql(b.discarded)) return false;
-        if (!std.mem.eql(u16, &a.vector_lens, &b.vector_lens)) return false;
-        if (!std.mem.eql(Inst.Ref, &a.extended, &b.extended)) return false;
+        if (!std.mem.eql(u16, a.vector_lens, b.vector_lens)) return false;
+        if (!std.mem.eql(Inst.Ref, a.extended, b.extended)) return false;
         if (!a.indirect_ints.eql(b.indirect_ints)) return false;
-        if (!std.mem.eql(?u8, &a.indirect_vectors, &b.indirect_vectors)) return false;
+        if (!std.mem.eql(?u8, a.indirect_vectors, b.indirect_vectors)) return false;
         if (a.floats.result != b.floats.result or !a.floats.args.eql(b.floats.args)) return false;
         for (0..a.count) |index| {
             if (a.void_params.isSet(index)) continue;
@@ -6440,13 +6463,12 @@ pub fn resolveFunction(p: *const Program, decl: Decl, instance: []const Argument
         break :blk info;
     };
     if (info.total_params_len > max_parameters) return error.UnsupportedSignature;
-    if (decl.linkage != .normal and info.total_params_len > ir.max_arguments) return error.UnsupportedSignature;
     const params = info.param_body[0..info.total_params_len];
     if (instance.len != 0) {
-        var buf: [max_parameters]generic.Parameter = undefined;
-        const spec = try p.genericSignature(decl, &buf, resolver, context, site) orelse return error.UnsupportedSignature;
+        const scratch = if (@TypeOf(resolver) == @TypeOf(null)) p.local_records.arena else resolver.sema.arena;
+        const spec = try p.genericSignature(decl, scratch, resolver, context, site) orelse return error.UnsupportedSignature;
         if (params.len != instance.len) return error.UnsupportedSignature;
-        var sig: Signature = .init(params.len, undefined, instance);
+        var sig: Signature = try .init(if (@TypeOf(resolver) == @TypeOf(null)) p.local_records.arena else resolver.sema.symbols, params.len, undefined, instance);
         sig.code_alignment = try p.declAlignment(decl);
         var layout: CallLayout = .empty;
         for (spec.params, instance, 0..) |param, arg, index| {
@@ -7072,7 +7094,7 @@ fn finishCallback(p: *const Program, proto: generic.Callback, resolver: anytype,
     if (depth >= 64 or proto.noalias_bits != 0) return error.UnsupportedSignature;
     var named_result: ?Signature.Named = null;
     const result_type = try p.callbackResult(proto.result, resolver, owner, proto.outer, if (proto.c_convention) null else &named_result);
-    var sig: Signature = .init(proto.params.len, result_type, &.{});
+    var sig: Signature = try .init(arena, proto.params.len, result_type, &.{});
     if (named_result) |named| sig.named_result = try Signature.Named.create(arena, named);
     if (proto.c_convention) sig.useCConvention();
     if (proto.alignment) |ref| sig.code_alignment = try p.codeAlignment(proto.alignment_body, ref);
@@ -7210,7 +7232,7 @@ fn parameters(p: *const Program, decl: Decl, info: Zir.FnInfo, bits: u32, variad
         site.* = .result;
         return err;
     };
-    var sig: Signature = .init(info.total_params_len, result_type, &.{});
+    var sig: Signature = try .init(if (@TypeOf(resolver) == @TypeOf(null)) p.local_records.arena else resolver.sema.symbols, info.total_params_len, result_type, &.{});
     sig.code_alignment = try p.declAlignment(decl);
     if (variadic) {
         errdefer site.* = .result;

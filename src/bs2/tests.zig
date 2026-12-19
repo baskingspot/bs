@@ -17,6 +17,10 @@ const x86 = @import("x86.zig");
 
 pub const native = builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;
 
+pub inline fn repeat(comptime text: []const u8, comptime n: usize) []const u8 {
+    return comptime if (n == 0) "" else if (n % 2 == 0) repeat(text ++ text, n / 2) else text ++ repeat(text, n - 1);
+}
+
 test {
     _ = @import("asm_tests.zig");
     _ = @import("atomic_tests.zig");
@@ -1190,7 +1194,7 @@ test "extern declarations enforce the supported C signature before linking" {
     var s = Session.init(gpa);
     defer s.deinit();
     const caller = "export fn main() u8 { return f(); }";
-    inline for (.{ "(u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8) u8", "(...) u8", "() i128", "(*bool) u8", "([]const u8) u8", "() callconv(.naked) u8" }) |sig| {
+    inline for (.{ "(" ++ repeat("u8,", 64) ++ "u8) u8", "(...) u8", "() i128", "(*bool) u8", "([]const u8) u8", "() callconv(.naked) u8" }) |sig| {
         try testing.expectError(error.UnsupportedSignature, s.begin("extern fn f" ++ sig ++ ";" ++ caller, "main"));
     }
     try testing.expectError(error.ArgumentCount, s.begin("extern fn f(u32) u8;" ++ caller, "main"));

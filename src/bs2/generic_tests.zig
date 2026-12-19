@@ -1692,7 +1692,7 @@ test "source parameters and runtime words have independent limits" {
     const end = " 4, 32); }";
     try tests.checkSource(&s, prefix ++ "comptime d: T," ++ body ++ end, "start", 42);
     try tests.checkSource(&s, prefix ++ "d: T," ++ body ++ end, "start", 42);
-    try testing.expectError(error.UnsupportedSignature, s.compile(prefix ++ "comptime _: T, comptime d: T," ++ body ++ " 0," ++ end, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.compile(prefix ++ tests.repeat("comptime _: T, ", 44) ++ "comptime d: T," ++ body ++ tests.repeat(" 0,", 44) ++ end, "start"));
     const records =
         \\fn last(_: anytype, _: anytype, _: anytype, _: anytype,
         \\        _: anytype, _: anytype, _: anytype, _: anytype,
@@ -2929,18 +2929,23 @@ test "inline tuples reject pointers projected from local records" {
 test "inline tuple record pointers count against the call borrow budget" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
-    try testing.expectError(error.BudgetExceeded, s.begin(
+    const head =
         \\const State = struct { n: u8 };
         \\fn read(args: anytype) u8 { return args[0][0].n; }
         \\fn run(t: *const State) u8 {
-        \\    const row = .{ t, t, t, t, t };
-        \\    return read(.{ row, row, row, row, row });
+        \\    const row = .{ t, t, t, t, t, t, t, t };
+        \\    return read(.{ row, row, row, row, row, row, row, row
+    ;
+    const tail =
+        \\    });
         \\}
         \\export fn start() u8 {
         \\    const state: State = .{ .n = 42 };
         \\    return run(&state);
         \\}
-    , "start"));
+    ;
+    try tests.checkSource(&s, head ++ tail, "start", 42);
+    try testing.expectError(error.BudgetExceeded, s.begin(head ++ ", t" ++ tail, "start"));
 }
 
 test "anytype forwards tuple strings and named pointers to fixed parameters" {
@@ -4413,8 +4418,8 @@ test "tuple slices count both words and preserve caller borrows through forwardi
     const suffix = " }); } export fn start() usize { return run(\"xx\", \"cat\"); }";
     try tests.checkSource(&s, prefix ++ "b" ++ suffix, "start", 106);
     try tests.checkSource(&s, prefix ++ "b }); } export fn start() usize { return run(\"xx\", \"\"); }", "start", error.OutOfBounds);
-    try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ "b, true" ++ suffix, "start"));
-    try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ "true, b" ++ suffix, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ "b" ++ tests.repeat(", a", 22) ++ suffix, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ "b" ++ tests.repeat(", a", 21) ++ ", true, b" ++ suffix, "start"));
 
     const get =
         \\fn read(xs: anytype) []const u8 { return xs[0]; }
@@ -4473,8 +4478,8 @@ test "private tuple slots include adjacent parameters and evaluate unused fields
         try testing.expectEqualStrings(expected, call.target);
     }
     if (tests.native) try tests.execute(image, .{ .exited = 45 });
-    try testing.expectError(error.UnsupportedSignature, session.compile(prefix ++ "x" ++ suffix, "start"));
-    try testing.expectError(error.UnsupportedSignature, session.compile(prefix ++ "x, x" ++ suffix, "start"));
+    try testing.expectError(error.UnsupportedSignature, session.compile(prefix ++ tests.repeat("x, ", 44) ++ suffix, "start"));
+    try testing.expectError(error.UnsupportedSignature, session.compile(prefix ++ tests.repeat("x, ", 45) ++ suffix, "start"));
 }
 
 test "tuple reflection keeps two independent arities across edits" {
@@ -5888,9 +5893,8 @@ test "generic slices require matching elements and runtime storage" {
 }
 
 test "generic slices count two runtime slots and type arguments count none" {
-    const pair = "_: []const T, _: []const T, ";
-    const params = "fn last(comptime T: type, _: u8, " ++ pair ++ pair ++ pair ++ pair ++ "_: []const T, xs: []const T";
-    const body = ") usize { return xs.len; } export fn start() usize { return last(u8, 1, \"\", \"\", \"\", \"\", \"\", \"\", \"\", \"\", \"\", \"end\"";
+    const params = "fn last(comptime T: type, " ++ tests.repeat("_: []const T, ", 31) ++ "xs: []const T";
+    const body = ") usize { return xs.len; } export fn start() usize { return last(u8, " ++ tests.repeat("\"\", ", 31) ++ "\"end\"";
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
     const gpa = heap.allocator();

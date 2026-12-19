@@ -4431,7 +4431,7 @@ test "fallible writer callbacks preserve receiver, descriptor, trailing count an
     , "start"));
 }
 
-test "wide callback payload takes the last word after expanded slices" {
+test "wide callback payload follows expanded slices" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
     const prefix =
@@ -4456,7 +4456,7 @@ test "wide callback payload takes the last word after expanded slices" {
     const image = try s.compile(input, "start");
     defer testing.allocator.free(image);
     if (tests.native) try tests.execute(image, .{ .exited = 42 });
-    try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ ", usize) E!usize) u8 { _ = cb; return 0; }", "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ tests.repeat(", usize", 44) ++ ") E!usize) u8 { _ = cb; return 0; }", "start"));
 }
 
 test "callbacks mutate the same receiver, integer and slice as direct calls" {
@@ -4764,10 +4764,10 @@ test "callback binding checks array lengths, elements and both words of u128" {
     inline for (.{ "[3]u8, [0]u16, u128", "[4]u8, [0]u8, u128", "[4]u8, [0]u16, u64" }) |params| {
         try testing.expectError(error.TypeMismatch, s.begin(prefix ++ params ++ suffix, "start"));
     }
-    const nine = "[]u8, []u8, []u8, []u8, []u8, []u8, []u8, []u8, []u8, ";
-    // The empty array fits in 21 words, so binding reaches the type check.
-    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ nine ++ "u8, [0]u8, u128" ++ suffix, "start"));
-    try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ nine ++ "u8, [1]u8, u128" ++ suffix, "start"));
+    const slices = tests.repeat("[]u8, ", 31);
+    // Only the empty array leaves both words available for u128.
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ slices ++ "[0]u8, u128" ++ suffix, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ slices ++ "[1]u8, u128" ++ suffix, "start"));
 }
 
 test "callbacks check parameter identity, argument mutability and expanded slot limits" {
@@ -4783,7 +4783,7 @@ test "callbacks check parameter identity, argument mutability and expanded slot 
     inline for (.{ "*V, []u8", "*const W, []u8", "*W, []const u8", "*W, []i8", "*W, *u8" }) |params| {
         try testing.expectError(error.TypeMismatch, s.begin(prefix ++ params ++ ") void) u8 { _ = cb; return 1; }", "start"));
     }
-    inline for (.{ "*W, [*]u8", "*W, [:0]const u8", "*W, [][][]u8", "*W, []u8, []u8, []u8, []u8, []u8, []u8, []u8, []u8, []u8, []u8, []u8" }) |params| {
+    inline for (.{ "*W, [*]u8", "*W, [:0]const u8", "*W, [][][]u8", "*W" ++ tests.repeat(", []u8", 32) }) |params| {
         try testing.expectError(error.UnsupportedSignature, s.begin(prefix ++ params ++ ") void) u8 { _ = cb; return 1; }", "start"));
     }
     const apply = prefix ++ "*W, []u8) void) u8 { var w = W{ .n = 1 };";
@@ -5041,9 +5041,9 @@ test "callback results require matching payloads and closed error sets" {
     inline for (.{ "usize", "error{WriteFailed}!i64", "error{WriteFailed}!u32", "error{WriteFailed}!void", "error{Closed}!usize", "error{WriteFailed,Closed}!usize", "anyerror!usize" }) |ty| {
         try testing.expectError(error.TypeMismatch, s.begin("fn write(_: u8) " ++ ty ++ " { unreachable; }\n" ++ caller, "start"));
     }
-    // Twenty-one scalar inputs leave no slot for the wide success result.
+    // A full set of scalar inputs leaves no slot for the wide success result.
     try testing.expectError(error.UnsupportedSignature, s.begin(
-        "fn apply(cb: *const fn (u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8) error{WriteFailed}!usize) void { _ = cb; }" ++
+        "fn apply(cb: *const fn (" ++ tests.repeat("u8,", 64) ++ ") error{WriteFailed}!usize) void { _ = cb; }" ++
             "export fn start() u8 { apply(undefined); return 0; }",
         "start",
     ));

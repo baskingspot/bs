@@ -971,9 +971,18 @@ fn rollback(s: *Session) void {
 }
 
 fn copyInput(arena: Allocator, input: ir.Function) !ir.Function {
+    const values = try arena.dupe(ir.Value, input.values);
+    for (values) |*v| if (v.kind == .call) {
+        v.kind.call.floats = try v.kind.call.floats.save(arena);
+        if (v.kind.call.extended_result) |result| {
+            const copy = try arena.create(ir.ExtendedResult);
+            copy.* = result.*;
+            v.kind.call.extended_result = copy;
+        }
+    };
     return .{
         .trace = input.trace,
-        .values = try arena.dupe(ir.Value, input.values),
+        .values = values,
         .arguments = try arena.dupe(ir.Ref, input.arguments),
         .blocks = try arena.dupe(ir.Block, input.blocks),
         .result = input.result,

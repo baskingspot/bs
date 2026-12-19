@@ -12,7 +12,7 @@ pub const CallLayout = struct {
     vectors: std.bit_set.Static(ir.max_arguments),
     x87: std.bit_set.Static(ir.max_arguments),
 
-    pub const max_parameters = 21;
+    pub const max_parameters = ir.max_arguments;
     pub const Span = struct { start: u8, len: u8 };
     pub const Field = enum { void_value, literal, runtime, indirect, slice, array_ptr };
     pub const Shape = union(enum) {

@@ -94,8 +94,8 @@ test "Minimal in the last four words" {
         inline for (.{ false, true, false }) |overflow| {
             const source = "const Context = @import(\"std\").process.Init.Minimal; fn read(" ++
                 (if (generic) "comptime _: usize, " else "") ++ (if (overflow) "_: u8, " else "") ++
-                "_: u8, _: Context, _: Context, _: Context, _: Context, ctx: Context) u8 { return if (ctx.args.vector.len == 0) 3 else 42; } pub fn main(ctx: Context) u8 { return read(" ++
-                (if (generic) "9, " else "") ++ (if (overflow) "1, " else "") ++ "2, ctx, ctx, ctx, ctx, ctx); }";
+                tests.repeat("_: Context, ", 15) ++ "ctx: Context) u8 { return if (ctx.args.vector.len == 0) 3 else 42; } pub fn main(ctx: Context) u8 { return read(" ++
+                (if (generic) "9, " else "") ++ (if (overflow) "1, " else "") ++ tests.repeat("ctx, ", 15) ++ "ctx); }";
             if (overflow) {
                 try testing.expectError(error.UnsupportedSignature, supplyMain(&s, source, platform));
             } else {

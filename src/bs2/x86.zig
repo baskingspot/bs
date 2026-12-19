@@ -21,7 +21,7 @@ fn isMultiply(op: ir.Op) bool {
     return op == .mul or op == .mul_high or op == .mul_signed or op == .mul_wrap or op == .mul_sat or op == .mul_sat_signed;
 }
 
-fn argument(cursor: *sysv.Arguments, abi: ir.FloatAbi, index: usize) sysv.Location {
+fn argument(cursor: *sysv.Arguments, abi: *const ir.FloatAbi, index: usize) sysv.Location {
     if (abi.x87.isSet(index)) return cursor.stack16();
     if (abi.vectors.isSet(index)) return cursor.vector();
     return cursor.next(abi.args.isSet(index));
@@ -118,7 +118,7 @@ const Frame = struct {
                     },
                     .parameter => |index| {
                         // Stack arguments already have stable homes above saved RBP and RIP.
-                        const loc = argument(&incoming, floats_in, index);
+                        const loc = argument(&incoming, &floats_in, index);
                         f.incoming[index] = loc;
                         if (floats_in.snapshots().isSet(index)) {
                             // The IR reads a pointer. Only register values need a local copy.
@@ -2304,7 +2304,7 @@ fn testShuffle(abi: ir.FloatAbi, order: []const ir.Ref, callee: usize) ![]align(
     const len: u8 = @intCast(order.len);
     var values: [ir.max_arguments + 1]ir.Value = undefined;
     for (values[0..len], 0..) |*v, i| v.* = .{ .width = .qword, .kind = .{ .parameter = @intCast(i) } };
-    values[len] = .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = len, .floats = abi } } };
+    values[len] = .{ .width = .qword, .kind = .{ .call = .{ .start = 0, .len = len, .floats = &abi } } };
     const input: ir.Function = .{
         .values = values[0 .. len + 1],
         .arguments = order,
@@ -2314,6 +2314,67 @@ fn testShuffle(abi: ir.FloatAbi, order: []const ir.Ref, callee: usize) ![]align(
     };
     try input.validate();
     return testWrapper(try emit(arena.allocator(), input), callee);
+}
+
+test "Debug Zig exchanges late stack arguments with GP registers before a high SSE slot" {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    const Callee = struct {
+        fn check(
+            first: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            sixth: u64,
+            seventh: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            last: u64,
+            x: f64,
+        ) callconv(.c) u64 {
+            return @intFromBool(first == 40 and sixth == 35 and seventh == 34 and last == 1 and x == 41.5);
+        }
+    };
+    var abi: ir.FloatAbi = .empty;
+    abi.setScalar(40);
+    var order: [41]ir.Ref = undefined;
+    for (order[0..40], 0..) |*ref, i| ref.* = @intCast(39 - i);
+    order[40] = 40;
+    const page = try testShuffle(abi, &order, @intFromPtr(&Callee.check));
+    defer std.posix.munmap(page);
+    const run: *const @TypeOf(Callee.check) = @ptrCast(page.ptr);
+    const testing = std.testing;
+    try testing.expectEqual(1, run(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41.5));
 }
 
 test "Debug Zig passes binary80 across a stack alignment hole without consuming XMM0" {

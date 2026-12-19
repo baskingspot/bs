@@ -4,10 +4,7 @@ const testing = std.testing;
 
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
-
-fn repeat(comptime text: []const u8, comptime n: usize) []const u8 {
-    return if (n == 0) "" else text ++ repeat(text, n - 1);
-}
+const repeat = tests.repeat;
 
 test "C slots preserve a sibling packed carrier and a sentinel pointer result" {
     var s = Session.init(testing.allocator);
@@ -180,6 +177,30 @@ test "direct and indirect calls snapshot arrays and evaluate erased arguments in
     }
 }
 
+test "weighted sum observes every register and stack argument in order" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    // The count includes the zeroth operand in behavior/call.zig.
+    const source = comptime blk: {
+        @setEvalBranchQuota(20000);
+        var params: []const u8 = "";
+        var args: []const u8 = "";
+        var sum: []const u8 = "0";
+        for (1..42) |i| {
+            const n = std.fmt.comptimePrint("{d}", .{i});
+            params = params ++ "a" ++ n ++ ": i32, ";
+            args = args ++ n ++ ", ";
+            sum = sum ++ " + a" ++ n ++ " * " ++ n;
+        }
+        break :blk "fn sum(" ++ params ++ ") i32 { return " ++ sum ++ "; }" ++
+            "export fn start() u8 { return if (sum(" ++ args ++ ") == 23821) 42 else 1; }";
+    };
+    const image = try s.compile(source, "start");
+    defer s.gpa.free(image);
+    try tests.checkImage(&.{.{ .path = "root.zig", .bytes = source }}, "start", 42, image);
+    if (tests.native) try tests.execute(image, .{ .exited = 42 });
+}
+
 test "late stack words survive comptime erasure and the first long displacement" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);
@@ -187,7 +208,7 @@ test "late stack words survive comptime erasure and the first long displacement"
     defer s.deinit();
 
     // Source parameters, runtime words. The 21st integer lives at rbp + 128.
-    inline for (.{ .{ 16, 16 }, .{ 17, 17 }, .{ 19, 17 }, .{ 21, 18 }, .{ 21, 21 } }) |case| {
+    inline for (.{ .{ 6, 6 }, .{ 7, 7 }, .{ 16, 16 }, .{ 17, 17 }, .{ 19, 17 }, .{ 21, 18 }, .{ 21, 21 }, .{ 64, 64 } }) |case| {
         const params, const words = case;
         const source = comptime "noinline fn pick(a: u64, " ++ repeat("_: u64, ", words - 3) ++
             "b: u64, " ++ repeat("comptime _: type, ", params - words) ++
@@ -361,12 +382,12 @@ test "private argument slots include the final status pointer and recover after 
     var s = Session.init(heap.allocator());
     defer s.deinit();
 
-    // Eight pointer/length pairs, scalar padding, then two live words.
+    // Pointer/length pairs, scalar padding, then two live words.
     // Neither the void argument nor the trailing comptime value travels.
-    const slices = 8;
+    const slices = 30;
     inline for (.{ false, true }) |generic| {
         inline for (.{ false, true }) |indirect| {
-            const fit = if (indirect) 2 else 3;
+            const fit = if (indirect) 1 else 2;
             inline for (.{ 0, fit, fit + 1, fit + 2, fit }) |padding| {
                 const words = slices * 2 + padding + 2 + @as(usize, @intFromBool(indirect));
                 const source = comptime "fn pick(" ++ repeat("_: []const u8, ", slices) ++ "_: void, " ++ repeat("_: u8, ", padding) ++
@@ -375,9 +396,9 @@ test "private argument slots include the final status pointer and recover after 
                     (if (generic) "xs.len + n" else "x orelse 9") ++ "; } export fn start() usize { return pick(" ++
                     repeat("\"\", ", slices) ++ "{}, " ++ repeat("7, ", padding) ++ (if (generic) "\"abc\", 39" else "42") ++
                     (if (indirect) ") orelse 8; }" else "); }");
-                if (words > 21) {
+                if (words > 64) {
                     try testing.expectError(error.UnsupportedSignature, s.begin(source, "start"));
-                    if (indirect and words == 22) {
+                    if (indirect and words == 65) {
                         const span = s.diagnostic.?.span;
                         try testing.expectEqualStrings("?usize", source[span.start..span.end]);
                     }
@@ -385,7 +406,7 @@ test "private argument slots include the final status pointer and recover after 
                     const image = try s.compile(source, "start");
                     defer s.gpa.free(image);
                     try tests.checkImage(&.{.{ .path = "root.zig", .bytes = source }}, "start", 42, image);
-                    if (words == 21 and tests.native) try tests.execute(image, .{ .exited = 42 });
+                    if (words == 64 and tests.native) try tests.execute(image, .{ .exited = 42 });
                 }
             }
         }

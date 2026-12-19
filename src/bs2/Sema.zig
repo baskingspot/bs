@@ -1954,7 +1954,7 @@ pub fn wrapComptime(s: *Sema, parent: *Sema, root: Inst.Index, outputs: *Comptim
         // Dependent result types run in the callee's scope, without any runtime arguments.
         s.beginFunction();
         const info = p.zir.getFnInfo((try p.result(s.caller.decl.value_body.?)).toIndex().?);
-        const sig: Program.Signature = .init(s.caller.instance.len, undefined, s.caller.instance);
+        const sig: Program.Signature = try .init(s.arena, s.caller.instance.len, undefined, s.caller.instance);
         for (s.caller.instance) |arg| if (arg == .tuple or arg == .inline_tuple or arg == .inline_error or arg == .inline_mask or arg == .inline_vector) return error.UnsupportedSignature;
         try s.bindInstance(info.param_body[0..info.total_params_len], &sig);
         const extra = p.zir.extraData(Inst.PtrType, p.data(root).ptr_type.payload_index);
@@ -4103,9 +4103,8 @@ pub fn replay(s: *Sema, bindings: []const Dependency, queries: []const Dependenc
             const slot = local.signature_slot orelse return false;
             const args = s.caller.instance;
             if (args.len == 0 or slot > args.len or !std.mem.eql(u8, local.source, file.program.tree.getNodeSource(s.caller.decl.src_node))) return false;
-            var buf: [Program.max_parameters]Program.generic.Parameter = undefined;
             var site: Program.generic.Site = .declaration;
-            const spec = try file.program.genericSignature(s.caller.decl, &buf, null, s.caller.context(s.symbols), &site) orelse return false;
+            const spec = try file.program.genericSignature(s.caller.decl, s.arena, null, s.caller.context(s.symbols), &site) orelse return false;
             if (spec.params.len != args.len) return false;
             const ty = if (slot == args.len) spec.result else spec.params[slot].ty;
             if (ty != .struct_decl) return false;
@@ -4394,7 +4393,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     s.return_enum = named.result;
     if (!info.signature.c_abi and s.evaluation.depth == 0) s.trace = .inherited;
     s.beginFunction();
-    var tuples: [Program.max_parameters][]Local = undefined;
+    const tuples = try s.arena.alloc([]Local, s.caller.instance.len);
     var pending_slots: [Program.max_parameters]ir.Ref = undefined;
     var erased: std.bit_set.Static(Program.max_parameters) = .empty;
     var layout: Program.CallLayout = .empty;
@@ -10188,7 +10187,7 @@ const NamedParams = struct {
     widened: std.bit_set.Static(Program.max_parameters) = .empty,
     splats: std.bit_set.Static(Program.max_parameters) = .empty,
     enums: [Program.max_parameters]?*const Enum = @splat(null),
-    records: [Program.max_parameters]?PackedParam = @splat(null),
+    records: [Program.max_parameters]?*const PackedParam = @splat(null),
     unions: [Program.max_parameters]?*UnionArg = @splat(null),
     inline_locals: [Program.max_parameters]*const Local = undefined,
     result: ?*const Enum = null,
@@ -10293,7 +10292,7 @@ const NamedParams = struct {
         return set;
     }
 
-    fn packedOf(params: *NamedParams, ty: Program.generic.Type, instance: []const Program.Argument) !?PackedParam {
+    fn packedOf(params: *NamedParams, ty: Program.generic.Type, instance: []const Program.Argument) !?*const PackedParam {
         if (ty == .ref) {
             const i = ty.ref.toIndex() orelse return null;
             const scope = params.enclosing orelse return null;
@@ -10301,7 +10300,7 @@ const NamedParams = struct {
             const n = factory.nominal orelse return null;
             if (Program.generic.captureSlot(params.file.program.zir, i) == null) return null;
             const capture = try params.sema.factoryNominal(n);
-            return if (capture == .packed_type) .{ .record = capture.packed_type } else null;
+            return if (capture == .packed_type) try PackedParam.save(params.sema, .{ .record = capture.packed_type }) else null;
         }
         if (ty == .parameter) {
             const index = ty.parameter;
@@ -10313,7 +10312,7 @@ const NamedParams = struct {
                 if (fields != .declared or fields.declared.schema().layout != .@"packed") return null;
                 var walk: ScalarWalk = .{};
                 const def: TypeDefinition = .{ .file = fields.declared.file, .ref = fields.declared.inst.toRef() };
-                params.records[index] = .{ .record = try params.sema.packedType(def, &walk) };
+                params.records[index] = try PackedParam.save(params.sema, .{ .record = try params.sema.packedType(def, &walk) });
             }
             return params.records[index];
         }
@@ -10325,7 +10324,7 @@ const NamedParams = struct {
         while (peers.next()) |i| {
             const other = if (instance[i] == .inline_struct) null else params.records[i];
             if ((first == null) != (other == null)) return error.TypeMismatch;
-            if (first) |record| if (!record.same(other.?)) return error.TypeMismatch;
+            if (first) |record| if (!record.same(other.?.*)) return error.TypeMismatch;
         }
         return first;
     }
@@ -11226,7 +11225,7 @@ const NamedParams = struct {
                     if (ty.isWordPair()) break :blk ty;
                     return .{ .scalar = sig.indirectInteger(index, ty) };
                 }
-                params.records[index] = .{ .integer = ty };
+                params.records[index] = try PackedParam.save(params.sema, .{ .integer = ty });
                 break :blk usize_type;
             },
             .slice => |info| blk: {
@@ -11235,7 +11234,7 @@ const NamedParams = struct {
             },
             .packed_type => |ty| blk: {
                 if (sig.c_abi and ty.backing.bits() > 64) return error.UnsupportedSignature;
-                params.records[index] = .{ .record = ty };
+                params.records[index] = try PackedParam.save(params.sema, .{ .record = ty });
                 break :blk params.records[index].?.carrier();
             },
             .union_type => |fields| {
@@ -11257,6 +11256,12 @@ const NamedParams = struct {
 const PackedParam = union(enum) {
     record: PackedType,
     integer: Int,
+
+    fn save(s: *Sema, value: PackedParam) !*const PackedParam {
+        const saved = try s.arena.create(PackedParam);
+        saved.* = value;
+        return saved;
+    }
 
     fn intType(ty: PackedParam) Int {
         return if (ty == .record) ty.record.backing else ty.integer;
@@ -14015,6 +14020,22 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         return local;
     }
     errdefer s.expressionFailure(s.file, s.baseline, ref);
+    // Long arithmetic chains recurse only through this small frame. Keep
+    // the scratch for unrelated expression kinds off the recursive path.
+    const p = &s.file.program;
+    if (ref.toIndex()) |i| switch (p.tag(i)) {
+        .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .bit_and, .bit_or, .xor, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat => |tag| {
+            const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
+            const lhs = if (tag == .bit_and) try s.packedOperand(bin.lhs, depth + 1) else try s.infer(bin.lhs, depth + 1, null);
+            const rhs = if (tag == .bit_and) try s.packedOperand(bin.rhs, depth + 1) else try s.infer(bin.rhs, depth + 1, null);
+            return s.binaryValue(i, tag, lhs, rhs);
+        },
+        else => {},
+    };
+    return s.inferOther(ref, depth, expected);
+}
+
+fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerror!Local {
     if (ref == .void_value) return .void_value;
     if (ref == .null_value) return .null_value;
     if (ref == .empty_tuple) return .{ .tuple = .{ .values = &.{}, .fields = &.{} } };
@@ -14390,12 +14411,6 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             }
             if (value != .float) return error.TypeMismatch;
             return .{ .float = try s.floatSign(value.float, tag == .abs) };
-        },
-        .add, .sub, .mul, .div, .div_exact, .div_ceil, .div_floor, .div_trunc, .mod_rem, .mod, .rem, .bit_and, .bit_or, .xor, .addwrap, .subwrap, .mulwrap, .add_sat, .sub_sat, .mul_sat => |tag| {
-            const bin = p.zir.extraData(Inst.Bin, p.data(i).pl_node.payload_index).data;
-            const lhs = if (tag == .bit_and) try s.packedOperand(bin.lhs, depth + 1) else try s.infer(bin.lhs, depth + 1, null);
-            const rhs = if (tag == .bit_and) try s.packedOperand(bin.rhs, depth + 1) else try s.infer(bin.rhs, depth + 1, null);
-            return s.binaryValue(i, tag, lhs, rhs);
         },
         .type_info => {
             const ty = try s.arena.create(Local);
@@ -16894,7 +16909,7 @@ fn errorIdentity(s: *Sema, value: Local) !ir.Ref {
 // the ABI signature, never in a cached record or a replay dependency.
 const CallbackParams = struct {
     signature: *const Program.Signature,
-    records: [Program.max_parameters]?PackedParam = @splat(null),
+    records: [Program.max_parameters]?*const PackedParam = @splat(null),
     enums: [Program.max_parameters]?*const Enum = @splat(null),
     result_enum: ?*const Enum = null,
     unions: [Program.max_parameters]?*NamedParams.UnionArg = @splat(null),
@@ -16904,7 +16919,7 @@ const CallbackParams = struct {
         for (expected.enums, actual.enums) |a, b| if (a != b) return false;
         for (expected.records, actual.records) |a, b| {
             if (a == null and b == null) continue;
-            if (a == null or b == null or !a.?.same(b.?)) return false;
+            if (a == null or b == null or !a.?.same(b.?.*)) return false;
         }
         for (expected.unions, actual.unions) |a, b| {
             if (a == null and b == null) continue;
@@ -16925,7 +16940,7 @@ const CallbackParams = struct {
             if (!try lhs.matches(s, try s.callbackParams(y), true)) return false;
             if (adjusted == null) {
                 adjusted = try s.arena.create(Program.Signature);
-                adjusted.?.* = b.*;
+                adjusted.?.* = try b.mutableCopy(s.arena);
             }
             adjusted.?.aggregate_info[index].callback = x;
         }
@@ -16948,7 +16963,7 @@ fn fieldSignature(s: *Sema, record: *const Program.Record, cb: Program.Record.Ca
 fn callbackParams(s: *Sema, proto: *const Program.Signature) !CallbackParams {
     if (proto.named_result == null and proto.named_params.count() == 0) return .{ .signature = proto };
     const sig = try s.arena.create(Program.Signature);
-    sig.* = proto.*;
+    sig.* = try proto.mutableCopy(s.arena);
     sig.named_params = .empty;
     var result: CallbackParams = .{ .signature = sig };
     if (proto.named_result) |named| {
@@ -17117,7 +17132,7 @@ fn externAddress(s: *Sema, i: Inst.Index, depth: u32) !Local {
         .{ .extended = result.ref }
     else
         .{ .scalar = try result.scalar() };
-    sig.* = .init(proto.params.len, ret, &.{});
+    sig.* = try .init(s.arena, proto.params.len, ret, &.{});
     sig.useCConvention();
     for (proto.params, 0..) |param, index| {
         if (param.is_comptime or param.is_noalias) return error.UnsupportedSignature;
@@ -27041,10 +27056,9 @@ const PointerLayout = struct {
         var origin: Files.Origin = .empty;
         const target = try s.files.bind(.factory, s.arena, file, path, reached, &origin);
         const callee = &target.file.program;
-        var params: [Program.max_parameters]Program.generic.Parameter = undefined;
         var site: Program.generic.Site = .declaration;
         const decl = callee.decls.values()[target.index];
-        const sig = try callee.genericSignature(decl, &params, null, null, &site) orelse return error.UnsupportedSignature;
+        const sig = try callee.genericSignature(decl, s.arena, null, null, &site) orelse return error.UnsupportedSignature;
         if (sig.params.len != 1 or !sig.params[0].is_comptime or !sig.params[0].isTypeArgument()) return error.UnsupportedSignature;
         const info = callee.zir.getFnInfo((try callee.result(decl.value_body.?)).toIndex().?);
         const owner = callee.returnedOwner(info) orelse return error.UnsupportedSignature;
@@ -36366,7 +36380,7 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *Call
         .record => |r| {
             if (is_comptime) return error.RuntimeArgument;
             if (r.borrow == .none) continue;
-            try frame.rememberRecord(.{ .base = null, .ty = r.ty, .writable = r.borrow == .writable, .local = false });
+            try frame.rememberRecord(s.arena, .{ .base = null, .ty = r.ty, .writable = r.borrow == .writable, .local = false });
             needs_expansion = true;
         },
         inline .captured_error, .enum_value => |e| {
@@ -36768,9 +36782,8 @@ fn callback(s: *Sema, key: *const Program.Argument.Callback) !Files.Decl {
     if (args.len == 0) return decl;
     // Only a single return of an anonymous struct member. Resolve each
     // capture against this revision's parameters, not its capture order.
-    var params: [Program.max_parameters]Program.generic.Parameter = undefined;
     var site: Program.generic.Site = .declaration;
-    const spec = (p.genericSignature(decl.decl, &params, null, null, &site) catch |err| return s.signatureFailure(decl, site, err)) orelse return error.UnsupportedSignature;
+    const spec = (p.genericSignature(decl.decl, s.arena, null, null, &site) catch |err| return s.signatureFailure(decl, site, err)) orelse return error.UnsupportedSignature;
     if (spec.params.len != args.len or spec.wrapper != .plain or spec.result != .prototype) return error.UnsupportedSignature;
     for (spec.params, args) |param, arg| {
         if (!param.is_comptime or param.isTypeArgument() != (arg == .type_arg)) return error.UnsupportedSignature;
@@ -37006,6 +37019,7 @@ fn callValue(s: *Sema, target: ?ir.Ref, sig: *const Program.Signature, frame: *C
     const start = std.math.cast(ir.Ref, s.arguments.items.len) orelse return error.FunctionTooLarge;
     try s.arguments.appendSlice(s.arena, inputs);
     s.traceCall(sig);
+    const floats: ir.FloatAbi = .{ .args = sig.floats.args, .result = sig.floats.result, .vectors = frame.layout.vectors, .x87 = frame.layout.x87 };
     const raw = try s.add(.{ .width = sig.record_result orelse sig.result.storage(), .kind = .{ .call = .{
         .target = target,
         .extended_result = frame.extended_result,
@@ -37013,7 +37027,7 @@ fn callValue(s: *Sema, target: ?ir.Ref, sig: *const Program.Signature, frame: *C
         .start = start,
         .len = @intCast(inputs.len),
         .signed = frame.signed,
-        .floats = .{ .args = sig.floats.args, .result = sig.floats.result, .vectors = frame.layout.vectors, .x87 = frame.layout.x87 },
+        .floats = try floats.save(s.arena),
     } } });
     if (sig.record_result == null) return raw;
     const dest = words[inputs.len];
@@ -37872,17 +37886,15 @@ const CallOperand = struct {
 // has run. A nested call can change the contents of earlier pointer arguments.
 const CallArguments = struct {
     layout: Program.CallLayout = .empty,
-    extended_result: ?ir.ExtendedResult = null,
+    extended_result: ?*const ir.ExtendedResult = null,
     inputs: [ir.max_arguments]ir.Ref = undefined,
     signed: std.bit_set.Static(ir.max_arguments) = .empty,
     placeholders: std.bit_set.Static(Program.max_parameters) = .empty,
     local: LocalArguments = .empty,
     local_scalar: bool = false,
-    records: [ir.max_arguments]RecordPointer = undefined,
-    record_count: usize = 0,
+    records: std.ArrayList(RecordPointer) = .empty,
     descriptor_table: ?Table = null,
-    writable_tables: [ir.max_arguments]?Table = undefined,
-    table_count: usize = 0,
+    writable_tables: std.ArrayList(?Table) = .empty,
 
     fn words(a: *CallArguments) []ir.Ref {
         return a.inputs[0..a.layout.count];
@@ -37896,10 +37908,9 @@ const CallArguments = struct {
         if (signed) a.signed.set(span.start);
     }
 
-    fn rememberRecord(a: *CallArguments, record: RecordPointer) !void {
-        if (a.record_count == a.records.len) return error.BudgetExceeded;
-        a.records[a.record_count] = record;
-        a.record_count += 1;
+    fn rememberRecord(a: *CallArguments, arena: Allocator, record: RecordPointer) !void {
+        if (a.records.items.len == ir.max_arguments) return error.BudgetExceeded;
+        try a.records.append(arena, record);
     }
 
     // Runtime parameters receive Debug's undefined bytes. A snapshot must
@@ -38102,7 +38113,7 @@ const CallArguments = struct {
                         const ptr = value.incomplete_pointer;
                         break :blk .{ .ptr = ptr.ptr, .base = ptr.base, .local = ptr.local };
                     } else try s.recordAddress(arg, ty.elem, writable, false, ty.alignment, depth);
-                    try a.rememberRecord(.{ .base = address.base, .writable = writable, .local = address.local, .local_address = address.local });
+                    try a.rememberRecord(s.arena, .{ .base = address.base, .writable = writable, .local = address.local, .local_address = address.local });
                     a.inputs[slot] = address.ptr;
                 },
                 else => return error.UnsupportedSignature,
@@ -38130,8 +38141,7 @@ const CallArguments = struct {
                 try s.sequenceAs(arg, target, depth + 1);
             if (ty.passing == .array_value and ty.sentinel_bits != null and seq.exactSentinel(s) != ty.sentinel_bits) return error.TypeMismatch;
             if (seq.elem == .slice and seq.writer != .none) {
-                a.writable_tables[a.table_count] = seq.descriptorTable();
-                a.table_count += 1;
+                try a.writable_tables.append(s.arena, seq.descriptorTable());
             }
             s.includeSequence(&a.local, arg, seq);
             if (span.len != 0) a.inputs[slot] = seq.ptr;
@@ -38142,7 +38152,7 @@ const CallArguments = struct {
         } else if (ty.elem == .record) {
             const record = if (op.inferred != .none) op.inferred.record else try s.recordInput(op.call, arg, ty.elem, depth + 1);
             if (span.len != 0) {
-                try a.rememberRecord(.snapshot(record));
+                try a.rememberRecord(s.arena, .snapshot(record));
                 a.inputs[slot] = try s.recordArgument(record);
             }
         } else if (op.enum_type) |e| {
@@ -38176,13 +38186,13 @@ const CallArguments = struct {
         var owns_table = false;
         // An escaped alias may receive unrelated descriptors after a copy
         // back. Only a unique local table proves record ownership.
-        if (exposes_table or (result != null and result.? == .descriptor_ptr)) for (a.writable_tables[0..a.table_count]) |entry| {
+        if (exposes_table or (result != null and result.? == .descriptor_ptr)) for (a.writable_tables.items) |entry| {
             const table = entry orelse continue;
             const scratch = s.scratch_tables.getPtr(table) orelse continue;
             try scratch.write(null);
-            owns_table = exposes_table and a.table_count == 1 and a.record_count == 0 and a.descriptor_table == null;
+            owns_table = exposes_table and a.writable_tables.items.len == 1 and a.records.items.len == 0 and a.descriptor_table == null;
         };
-        const records = a.records[0..a.record_count];
+        const records = a.records.items;
         // Generic signatures have no result type until all arguments are bound.
         if (a.local_scalar and result != null and result.?.borrowsScalar()) a.local.data = true;
         var borrow = try s.finishBorrows(records, a.local, record);
@@ -38239,7 +38249,7 @@ fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *Call
         var op = args.operand(call, index, 0);
         if (params.records[index]) |record| {
             if (op.value != null) return error.UnsupportedSignature;
-            frame.putWord(span, try s.packedArgument(call, op.ref, record, depth + 1), false);
+            frame.putWord(span, try s.packedArgument(call, op.ref, record.*, depth + 1), false);
             continue;
         }
         if (params.unions[index]) |u| {
@@ -38251,10 +38261,12 @@ fn indirectCall(s: *Sema, callee: FunctionPointer, call: Inst.Index, args: *Call
         _ = try frame.lower(s, sig, &op, span, depth);
     }
     if (sig.c_abi and sig.result == .extended) {
-        frame.extended_result = .{
+        const result = try s.arena.create(ir.ExtendedResult);
+        result.* = .{
             .ptr = try s.stackSpace(.{ .size = 16, .alignment = 16 }),
             .quad = sig.result.extended == .f128_type,
         };
+        frame.extended_result = result;
     }
     var output = try frame.finish(s, if (frame.extended_result == null) sig.result else null, ctx.payload);
     if (frame.extended_result) |result| output.result_ptr = try s.fieldPtr(result.ptr, 8);
@@ -38611,15 +38623,14 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     const callee = &decl.file.program;
     var expansion = callee.inlineBody(decl.decl);
     const declared_inline = expansion != null;
-    var params: [Program.max_parameters]Program.generic.Parameter = undefined;
     var site: Program.generic.Site = .declaration;
     const context = decl.context(s.symbols);
-    const spec = callee.genericSignature(decl.decl, &params, null, context, &site) catch |err| return s.signatureFailure(decl, site, err);
+    const spec = callee.genericSignature(decl.decl, s.arena, null, context, &site) catch |err| return s.signatureFailure(decl, site, err);
     const instance = try s.symbols.alloc(Program.Argument, if (spec) |g| g.params.len else 0);
     var named: NamedParams = .{ .sema = s, .file = decl.file, .enclosing = decl.enclosing, .call = &reached };
     if (scope == .local and expansion != null and spec == null) named.inline_namespace = scope.local;
     var sig: Program.Signature = if (spec != null)
-        .init(instance.len, undefined, instance)
+        try .init(s.symbols, instance.len, undefined, instance)
     else
         (callee.resolveFunction(decl.decl, &.{}, expansion, &named, context, &site) catch |err| return s.signatureFailure(decl, site, err)).signature;
     // Inferred sets normally collect names during expansion. A noinline
@@ -38665,7 +38676,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     // relocation, even when their result determines the instance.
     const argument_start = s.values.items.len;
     var frame: CallArguments = .{};
-    var tuples: [Program.max_parameters]TupleValue = undefined;
+    const tuples = try s.arena.alloc(TupleValue, instance.len);
     var first_table: ?struct { index: usize, table: Table } = null;
     var inline_only = named.union_result != null;
     if (namespace_receiver) |obj| {
@@ -38684,7 +38695,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
             if (spec != null) return error.TypeMismatch;
             const expected = named.records[0] orelse return error.TypeMismatch;
             const span = try sig.place(&frame.layout, 0);
-            frame.inputs[span.start] = try obj.packed_ptr.argument(s, expected, sig.passing[0]);
+            frame.inputs[span.start] = try obj.packed_ptr.argument(s, expected.*, sig.passing[0]);
             frame.local.data = true;
         } else if (obj == .incomplete_pointer) {
             if (spec != null or !sig.runtime(0) or sig.callbacks.isSet(0)) return error.UnsupportedSignature;
@@ -38760,7 +38771,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         if (first.passing == .writable and !receiver_writable) return error.TypeMismatch;
         const span = try sig.place(&frame.layout, 0);
         if (span.len != 0) {
-            try frame.rememberRecord(if (first.passing == .value) .snapshot(obj) else .{
+            try frame.rememberRecord(s.arena, if (first.passing == .value) .snapshot(obj) else .{
                 .base = obj.writer,
                 .ty = obj.ty,
                 .writable = first.passing == .writable,
@@ -39102,7 +39113,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                 if (PackedType.of(value)) |ty| {
                     // The carrier alone cannot identify the declaration on replay.
                     inline_only = true;
-                    named.records[index] = .{ .record = ty };
+                    named.records[index] = try PackedParam.save(s, .{ .record = ty });
                     op.inferred = .{ .word = if (value == .packed_value) value.packed_value.ref else value.packed_words.ptr };
                     break :blk .fixed;
                 }
@@ -39442,12 +39453,12 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         } else if (named.records[index]) |record| {
             if (sig.passing[index].isSingle()) {
                 const ptr = try s.packedTarget(arg, depth) orelse return error.TypeMismatch;
-                frame.inputs[span.start] = try ptr.argument(s, record, sig.passing[index]);
+                frame.inputs[span.start] = try ptr.argument(s, record.*, sig.passing[index]);
                 frame.local.data = true;
                 continue;
             }
             if (sig.passing[index] != .value) return error.UnsupportedSignature;
-            const input = if (op.inferred == .word) op.inferred.word else try s.packedArgument(i, arg, record, depth + 1);
+            const input = if (op.inferred == .word) op.inferred.word else try s.packedArgument(i, arg, record.*, depth + 1);
             frame.putWord(span, input, false);
         } else if (instance.len != 0 and instance[index] == .inferred_packed_pointer) {
             frame.inputs[span.start] = op.inferred.word;
@@ -39562,7 +39573,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
     // A computed result can be a vector even when its syntax is just a call.
     // Resolve it once, before choosing between folded lanes and a runtime ABI.
     if (kind == .emitted and computed == null) if (spec) |g| {
-        named.packed_result = try named.packedOf(g.result, instance);
+        if (try named.packedOf(g.result, instance)) |result| named.packed_result = result.*;
         if (named.packed_result) |ty| {
             if (g.wrapper != .plain) return error.UnsupportedSignature;
             sig.result = .{ .scalar = .{ .integer = ty.carrier() } };
@@ -39731,7 +39742,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         }
         if (forward_error) sig.result = .bare_status;
         const saved = if (runtime_result) try s.callTrace(i, &args, sig.result) else null;
-        var expanded = try s.expand(decl, expansion.?, &sig, &named, frame.words(), kind, &tuples, codes, payload, inline_result);
+        var expanded = try s.expand(decl, expansion.?, &sig, &named, frame.words(), kind, tuples, codes, payload, inline_result);
         if (saved) |trace| if (expanded == .emitted) try trace.finish(s, expanded.emitted.value);
         // An inferred caller also propagates declared errors that the expanded
         // body never emits. Explicit anyerror cannot be exhausted by name.

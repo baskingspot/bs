@@ -280,10 +280,12 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
             } else try caller.target(call.site);
             const decl = graph.decls.values()[target];
             if (decl.decl.linkage == .@"extern") return error.ComptimeExtern;
-            var key: Graph.Key = .{ .target = target, .words = @splat(0) };
-            @memcpy(key.words[0..call.arguments.len], call.arguments);
-            const slot = try graph.instances.getOrPut(a, key);
-            if (!slot.found_existing) slot.value_ptr.* = try graph.lower(parent, decl, .{ .arguments = call.arguments });
+            const slot = try graph.instances.getOrPut(a, .{ .target = target, .words = call.arguments });
+            if (!slot.found_existing) {
+                // The machine reuses its argument staging area on resume.
+                slot.key_ptr.words = try a.dupe(u64, call.arguments);
+                slot.value_ptr.* = try graph.lower(parent, decl, .{ .arguments = call.arguments });
+            }
             const def = slot.value_ptr.*;
             // Keep room for the next suspension's staged arguments. No
             // frame holds a pointer into either workspace across a call.
@@ -386,7 +388,16 @@ pub fn evaluate(ctx: *Comptime, parent: *Sema, owner: Files.Decl, root: Inst.Ind
 const Graph = struct {
     // Each interned signature fixes the number and widths of the words.
     // Cache only IR. The machine executes every call with fresh locals.
-    const Key = struct { target: ir.Ref, words: [ir.max_arguments]u64 };
+    pub const Key = struct { target: ir.Ref, words: []const u64 };
+    const Context = struct {
+        pub fn hash(_: Context, key: Key) u32 {
+            return @truncate(std.hash.Wyhash.hash(key.target, std.mem.sliceAsBytes(key.words)));
+        }
+
+        pub fn eql(_: Context, a: Key, b: Key, _: usize) bool {
+            return a.target == b.target and std.mem.eql(u64, a.words, b.words);
+        }
+    };
     const Input = union(enum) {
         wrapper: struct { root: Inst.Index, initializer: ?Initializer },
         arguments: []const u64,
@@ -396,7 +407,7 @@ const Graph = struct {
     file_initializer: ?struct { path: []const u8, root: Inst.Index },
     outputs: Outputs = .{},
     decls: std.array_hash_map.String(Files.Decl) = .empty,
-    instances: std.array_hash_map.Auto(Key, ir.Program.Definition) = .empty,
+    instances: std.array_hash_map.Custom(Key, ir.Program.Definition, Context, true) = .empty,
     failures: std.AutoHashMapUnmanaged(*const ir.Block, Sema.DeferredError) = .empty,
     mem: memory.Memory = .init(&.{}),
     error_strings: ?u64 = null,
