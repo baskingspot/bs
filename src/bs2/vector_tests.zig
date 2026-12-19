@@ -948,6 +948,31 @@ test "an inferred mutable float vector copies even a single half lane" {
     , "main", 0);
 }
 
+test "pointer and string arrays keep logical lane order at runtime and comptime" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\const a: u16 = 17;
+        \\const b: u16 = 29;
+        \\const c: u16 = 43;
+        \\fn check() u8 {
+        \\    var ptrs: [3]*const u16 = .{ &c, &a, &b };
+        \\    const v: @Vector(3, *const u16) = ptrs;
+        \\    ptrs[1] = &b;
+        \\    if (v[0] != &c or &a != v[1] or v[2] != &b) return 1;
+        \\    const bytes: @Vector(5, u8) = "Z\x00q!7".*;
+        \\    if (bytes[0] != 90 or bytes[1] != 0 or bytes[2] != 113 or bytes[3] != 33 or bytes[4] != 55) return 2;
+        \\    const name: @Vector(3, u8) = @typeName(u16).*;
+        \\    const delta: @Vector(3, u8) = "AcB".*;
+        \\    const sum = name + delta;
+        \\    if (sum[0] != 182 or sum[1] != 148 or sum[2] != 120) return 3;
+        \\    return 42;
+        \\}
+    ;
+    try tests.checkSource(&s, source ++ "\nexport fn start() u8 { return check(); }", "start", 42);
+    try tests.checkSource(&s, source ++ "\nexport fn start() u8 { return comptime check(); }", "start", 42);
+}
+
 test "extended float vectors snapshot mutable arrays at runtime and comptime" {
     inline for (.{ "f80", "f128" }) |ty| {
         var s = Session.init(testing.allocator);

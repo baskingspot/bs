@@ -14112,6 +14112,7 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
             if (value == .indirect_vector) {
                 const v = value.indirect_vector;
                 if (!v.ty.lane.isPointer()) return error.TypeMismatch;
+                if (s.evaluation.depth != 0 and v.address_lanes) return error.RuntimeArgument;
                 return s.loadLanes(v.ptr, .{ .integer = usize_type }, v.ty.len, false);
             }
             return .{ .integer = try s.pointerInteger(value) };
@@ -15172,7 +15173,8 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
                 };
                 if (cast.operand.toIndex()) |load| if (p.tag(load) == .deref) {
                     if (elem != .integer or elem.integer != byte) return error.UnsupportedVectorValue;
-                    return s.vectorBytes(load, try maskWidth(target.vector.len), depth + 1);
+                    const ptr = try s.localAt(p.data(load).un_node.operand, depth + 1) orelse return error.UnsupportedVectorValue;
+                    return s.coerceLanes(.{ .sequence = try borrowArray(ptr) }, target.vector.len, elem);
                 };
                 const value = try s.infer(cast.operand, depth + 1, null);
                 if (value == .bool_vector and elem == .boolean and s.values.items[value.bool_vector].width == try maskWidth(target.vector.len)) return value;
@@ -15520,11 +15522,14 @@ fn vectorCast(s: *Sema, tag: Inst.Tag, dest: Program.Vector, value: Local) !Loca
 
 fn coerceVector(s: *Sema, value: Local, dest: Program.Vector) !Local {
     if (value == .empty_vector and std.meta.eql(value.empty_vector, dest)) return value;
-    if (value.arrayValue() and (value.sequence.elem == .extended or dest.lane.child().extendedFloat())) {
+    if (value.arrayValue() and (dest.lane == .single_pointer or dest.lane.child().extendedFloat())) {
         const seq = value.sequence;
-        if (try seq.fixedLen(s) != dest.len or seq.elem != .extended or !dest.lane.child().is(seq.elem.extended)) return error.TypeMismatch;
-        // Extended array elements and indirect lanes both use two words.
-        const view: IndirectVector = .{ .ty = dest, .ptr = seq.ptr };
+        const elem: Program.Element = if (dest.lane == .single_pointer)
+            .{ .address = try dest.lane.single_pointer.address() }
+        else
+            .{ .extended = dest.lane.ref };
+        if (try seq.fixedLen(s) != dest.len or !seq.elem.same(elem)) return error.TypeMismatch;
+        const view: IndirectVector = .{ .ty = dest, .ptr = seq.ptr, .address_lanes = elem == .address };
         return .{ .indirect_vector = try view.snapshot(s) };
     }
     if (value == .pair_array) {
@@ -16010,16 +16015,6 @@ fn maskWidth(len: u32) !ir.Width {
 
 fn matchesVector(value: Local, width: ir.Width, lane: Int) bool {
     return value.integerVector() and vectorLen(value) == @backingInt(width) and vectorInt(value) == lane;
-}
-
-fn vectorBytes(s: *Sema, load: Inst.Index, width: ir.Width, depth: u32) !Local {
-    const p = &s.file.program;
-    const ptr = try s.localAt(p.data(load).un_node.operand, depth) orelse return error.UnsupportedVectorValue;
-    if (ptr != .sequence or !ptr.sequence.array_ptr) return error.TypeMismatch;
-    const view = ptr.sequence;
-    const len = @backingInt(width);
-    if (!view.elem.same(.{ .scalar = .{ .integer = byte } }) or s.knownInt(.typed(usize_type, view.len)) != len) return error.TypeMismatch;
-    return s.snapshotVector(view.ptr, width);
 }
 
 fn isWordVector(ty: Program.TypeValue) bool {
@@ -37164,6 +37159,8 @@ const indirectStride = Program.TypeValue.indirectStride;
 const IndirectVector = struct {
     ty: Program.Vector,
     ptr: ir.Ref,
+    // Pointer arrays carry interpreter addresses, unlike @ptrFromInt lanes.
+    address_lanes: bool = false,
 
     fn init(s: *Sema, ty: Program.Vector) !IndirectVector {
         if (ty.len == 0 or ty.len > max_vector_lanes) return error.UnsupportedVectorValue;
@@ -37174,7 +37171,7 @@ const IndirectVector = struct {
         const ty = v.ty.lane.child();
         if (v.ty.lane.isPointer()) {
             const address = try s.wordAt(v.ptr, j);
-            if (s.evaluation.depth != 0) return .{ .target_address = address };
+            if (s.evaluation.depth != 0 and !v.address_lanes) return .{ .target_address = address };
             const word: PointerWord = .{
                 .value = .{ .ty = try pointerLane(v.ty.lane), .ptr = address, .local_storage = s.mayBorrowLocal(address) },
                 .optional = ty == .single_pointer and ty.single_pointer.optional,
@@ -37200,7 +37197,8 @@ const IndirectVector = struct {
     }
 
     fn snapshot(v: IndirectVector, s: *Sema) !IndirectVector {
-        const copy = try IndirectVector.init(s, v.ty);
+        var copy = try IndirectVector.init(s, v.ty);
+        copy.address_lanes = v.address_lanes;
         try s.copyToFreshArray(copy.ptr, v.ptr, try sizeOf(v.ty));
         return copy;
     }
