@@ -10,6 +10,22 @@ const numeric = @import("numeric_tests.zig");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "cast context rounds at the inner block type before widening" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const x: f32 = @as(f16, blk: {
+        \\        if (false) {
+        \\            break :blk .{undefined};
+        \\        }
+        \\        break :blk 1.23;
+        \\    });
+        \\    return if (x == 1.23046875) 42 else 1;
+        \\}
+    , "start", 42);
+}
+
 test "comptime vector results retain scalar calls until the interpreter runs" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

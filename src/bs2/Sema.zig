@@ -5547,6 +5547,19 @@ fn branchHint(s: *Sema, payload: u32, entry: ?Ast.Node.Index) !void {
     _ = std.meta.stringToEnum(std.lang.BranchHint, try literalName(p, hint.operand)) orelse return error.MissingMember;
 }
 
+// These calls have a single value operand. The enclosing ZIR still owns
+// each conversion, including the precision of an inner @as.
+fn castOperandNode(tree: Ast, initializer: Ast.Node.Index) Ast.Node.Index {
+    var node = ungroup(tree, initializer);
+    var buf: [2]Ast.Node.Index = undefined;
+    while (tree.builtinCallParams(&buf, node)) |args| {
+        const name = tree.tokenSlice(tree.nodeMainToken(node));
+        if (!std.mem.eql(u8, name, "@as")) break;
+        node = ungroup(tree, args[1]);
+    }
+    return node;
+}
+
 // Pair each source statement with its ZIR result. A comptime-true guard
 // terminates the body; a runtime guard leaves the false arm open.
 fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []const Inst.Index, result: Program.Result, depth: u32, label: ?*BreakScope) anyerror!bool {
@@ -5808,7 +5821,7 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
                     }
                 }
                 if (count < statements.len and p.tree.nodeTag(statements[count]) == .simple_var_decl and
-                    ungroup(p.tree, p.tree.simpleVarDecl(statements[count]).ast.init_node.unwrap().?) == node and
+                    castOperandNode(p.tree, p.tree.simpleVarDecl(statements[count]).ast.init_node.unwrap().?) == node and
                     p.tree.isTokenPrecededByTags(p.tree.nodeMainToken(node), &.{ .identifier, .colon }))
                 {
                     if (store != null) return unsupported;
