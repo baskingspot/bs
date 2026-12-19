@@ -48483,14 +48483,15 @@ fn statementBranches(s: *Sema, block: Inst.Index, branch_ast: Ast.full.If, cond:
                 s.invertBranch(edge.runtime);
                 return s.guardedStatements(block, edge.runtime, .{ .node = fallback }, other, ty, depth);
             }
-            // A nested else-if may still fall through. Prefer a definite
-            // loop exit on the then edge over that possible exit.
+            // A nested else-if can terminate after comptime selection even
+            // when AstGen appends a void break. Emit it before a live then
+            // arm, but prefer a definite loop exit on the then edge.
             const label_exit = s.catch_label != null and p.tag(last) == .@"break" and try p.breakTarget(last) == s.catch_label.?.target;
-            const loop_exit = (s.loop_continue != null or label_exit) and p.tag(then_last) == .@"break" and
-                try p.breakTarget(then_last) == block and
-                (p.tree.fullIf(fallback) != null or (p.tag(last) == .@"break" and try p.breakTarget(last) != block));
+            const loop_exit = (s.loop_continue != null or label_exit) and p.tag(last) == .@"break" and try p.breakTarget(last) != block;
+            const possible_exit = p.tag(then_last) == .@"break" and try p.breakTarget(then_last) == block and
+                (p.tree.fullIf(fallback) != null or loop_exit);
             const inline_exit = s.inline_loop != null and p.tag(last) == .break_inline and p.tag(then_last) == .@"break" and try p.breakTarget(then_last) == block;
-            if (invert or loop_exit or inline_exit) {
+            if (invert or possible_exit or inline_exit) {
                 s.invertBranch(edge.runtime);
                 second = first;
                 first = fallback;

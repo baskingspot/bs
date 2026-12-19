@@ -27,6 +27,23 @@ test "a named tagged union result distinguishes a record payload from absence" {
     , "start", 39);
 }
 
+test "a nested else-if can leave only the payload arm live" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read(x: ?u8) u8 {
+        \\    var n: u8 = 1;
+        \\    if (x) |v| {
+        \\        n += v;
+        \\    } else if (false) {
+        \\        n = 9;
+        \\    } else unreachable;
+        \\    return n + 2;
+        \\}
+        \\export fn start() u8 { return read(39); }
+    , "start", 42);
+}
+
 test "pointer capture advances an optional slice field in place" {
     var s = Session.init(gpa);
     defer s.deinit();
