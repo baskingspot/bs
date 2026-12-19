@@ -370,6 +370,42 @@ test "ZON pointer vectors preserve literal identity and nullable lanes across ed
     try testing.expectEqual(2, s.committed.?.reused);
 }
 
+test "ZON unions distinguish void tags from payloads and recheck only the importer" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root: Session.Source = .{ .path = "root.zig", .bytes =
+        \\fn number() u8 {
+        \\    const U = union(enum) { x: f32, y: bool, z: void };
+        \\    const v: U = comptime @import("x.zon");
+        \\    return @intFromFloat(v.x * 2);
+        \\}
+        \\fn flag() u8 {
+        \\    const U = union { x: f32, y: bool, z: void };
+        \\    const v: U = @import("y.zon");
+        \\    const empty: U = @import("z.zon");
+        \\    const z: void = empty.z;
+        \\    _ = z;
+        \\    return @intFromBool(v.y);
+        \\}
+        \\export fn main() u8 { return number() + flag(); }
+    };
+    const y: Session.Source = .{ .path = "y.zon", .bytes = ".{ .y = true }" };
+    const z: Session.Source = .{ .path = "z.zon", .bytes = ".z" };
+    const x: Session.Source = .{ .path = "x.zon", .bytes = ".{ .x = 1.5 }" };
+    try helpers.checkFiles(&s, &.{ root, x, y, z }, "main", 4);
+    try helpers.checkFiles(&s, &.{ root, .{ .path = "x.zon", .bytes = ".{ .x = 0x1.4p1 }" }, y, z }, "main", 6);
+    try testing.expectEqual(2, s.committed.?.reused);
+    for ([_]struct { [:0]const u8, anyerror }{
+        .{ ".{}", error.TypeMismatch },
+        .{ ".x", error.TypeMismatch },
+        .{ ".{ .z = .{} }", error.TypeMismatch },
+        .{ ".{ .x = true }", error.TypeMismatch },
+        .{ ".{ .x = 1, .y = true }", error.TypeMismatch },
+        .{ ".missing", error.MissingMember },
+    }) |bad| try testing.expectError(bad[1], s.compileFiles(&.{ root, .{ .path = "x.zon", .bytes = bad[0] }, y, z }, "main"));
+    try helpers.checkFiles(&s, &.{ root, x, y, z }, "main", 4);
+}
+
 test "ZON packed fields use declaration offsets, defaults and union overlays" {
     var s = Session.init(gpa);
     defer s.deinit();

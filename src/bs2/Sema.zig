@@ -8072,6 +8072,7 @@ fn zonValue(s: *Sema, i: Inst.Index, ty: Inst.Ref) !?Local {
         const addr = try s.zonAddress(root, child.integer, false);
         return .{ .pointer = .{ .ptr = addr, .ty = child.integer, .writable = false, .local_storage = false } };
     }
+    if (ty != .none) if (try s.localUnion(ty)) |owner| return try s.zonUnion(z, root, owner);
     if (root == .enum_literal) {
         const value: Local = .{ .enum_literal = root.enum_literal.get(z) };
         if (ty == .none or ty == .enum_literal_type) return value;
@@ -8152,6 +8153,26 @@ fn zonValue(s: *Sema, i: Inst.Index, ty: Inst.Ref) !?Local {
     const ptr = try s.stackSpace(elem.layout());
     try s.zonRecord(z, root, ptr, 0, elem.record);
     return .{ .record = .{ .ptr = ptr, .ty = elem.record } };
+}
+
+fn zonUnion(s: *Sema, z: *const Zoir, node: Zoir.Node, owner: *const UnionType) !Local {
+    const name = switch (node) {
+        .enum_literal => |tag| tag.get(z),
+        .struct_literal => |fields| if (fields.names.len == 1) fields.names[0].get(z) else return error.TypeMismatch,
+        else => return error.TypeMismatch,
+    };
+    const active = owner.fields.getIndex(name) orelse return error.MissingMember;
+    const field = owner.fields.values()[active];
+    // Only void uses the bare tag, even for an untagged union.
+    if ((field == .void_type) != (node == .enum_literal)) return error.TypeMismatch;
+    const payload = try s.arena.create(Local);
+    if (field == .void_type) {
+        payload.* = .void_value;
+    } else {
+        const scalar = try unionScalar(&owner.file.program, field);
+        payload.* = .typed(scalar, try s.zonBits(node.struct_literal.vals.at(0).get(z), scalar));
+    }
+    return .{ .union_value = .{ .ty = owner, .active = active, .payload = payload } };
 }
 
 fn zonInferred(s: *Sema, z: *const Zoir, node: Zoir.Node, depth: u32) anyerror!Local {
@@ -9583,6 +9604,10 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
         const last = body[body.len - 1];
         if (block.data.reason == .comptime_keyword and p.tag(last) == .break_inline and try p.exitTarget(last, .break_inline) == i) {
             const result = p.data(last).@"break".operand;
+            if (body.len == 2 and body[0].toRef() == result and p.tag(body[0]) == .import) {
+                const imp = p.zir.extraData(Inst.Import, p.data(body[0]).pl_tok.payload_index).data;
+                if (try s.zonValue(body[0], imp.res_ty)) |value| return value;
+            }
             // Keep the backing allocation of a literal slice in this frame.
             if (result.toIndex()) |root| if (p.tag(root) == .as_node) literal: {
                 const cast = p.zir.extraData(Inst.As, p.data(root).pl_node.payload_index).data;
