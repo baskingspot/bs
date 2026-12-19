@@ -163,6 +163,27 @@ test "loop switch pointer captures update the payload and carry writes across ed
     try testing.expectError(error.TypeMismatch, s.compile(head ++ " read(p)," ++ tail, "start"));
 }
 
+test "integer switch arms and fallback select an imported enum" {
+    const root =
+        \\const File = @import("File.zig");
+        \\fn classify(code: u8) u8 {
+        \\    const kind: File.Kind = switch (code) {
+        \\        4 => .directory,
+        \\        8 => .file,
+        \\        else => .unknown,
+        \\    };
+        \\    return @backingInt(kind);
+        \\}
+        \\export fn start() u8 { return classify(4) + 3 * classify(8) + 9 * classify(255); }
+    ;
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &.{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "File.zig", .bytes = "pub const Kind = enum { file, directory, unknown };" },
+    }, "start", 19);
+}
+
 test "switch prongs initialize the return slot before leaving the arm" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
