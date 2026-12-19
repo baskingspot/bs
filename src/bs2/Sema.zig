@@ -3175,15 +3175,36 @@ fn bindExtern(file: *const Files.File, decl: Program.Decl) !Files.Decl {
     return .init(file, decl, name);
 }
 
-fn bindMethod(s: *Sema, file: *const Files.File, e: Files.Decl.Enclosing, index: Inst.Index) !Files.Decl {
+fn bindMethod(s: *Sema, file: *const Files.File, e: Files.Decl.Enclosing, first: Inst.Index) !Files.Decl {
     const p = &file.program;
-    const method = namespace.method(&p.zir, index) orelse {
-        const decl = p.zir.getDeclaration(index);
-        if (decl.linkage != .@"extern") return error.ExpectedFunction;
-        var bound = try bindExtern(file, decl);
-        bound.enclosing = e;
-        return bound;
-    };
+    // An alias borrows the function's symbol and lexical scope. Once it
+    // reaches a file declaration, its initializer cannot see siblings.
+    var binding: names.Binding = .{ .sibling = first };
+    const method = for (0..Program.alias_limit) |_| {
+        const decl = switch (binding) {
+            .sibling => |index| if (namespace.method(&p.zir, index)) |m| break m else p.zir.getDeclaration(index),
+            .file => |index| blk: {
+                const root = p.decls.values()[index];
+                if (p.tree.nodeTag(root.src_node) == .fn_decl) {
+                    try p.checkDecl(root);
+                    return file.declaration(index);
+                }
+                break :blk root;
+            },
+            .missing => return error.UnknownFunction,
+        };
+        if (decl.linkage == .@"extern") {
+            var bound = try bindExtern(file, decl);
+            if (binding == .sibling) bound.enclosing = e;
+            return bound;
+        }
+        if (decl.kind != .@"const" or decl.type_body != null or decl.linkage != .normal) return error.ExpectedFunction;
+        try p.checkDecl(decl);
+        const body = decl.value_body orelse return error.ExpectedFunction;
+        if (body.len != 2 or p.tag(body[0]) != .decl_val or try p.result(body) != body[0].toRef()) return error.ExpectedFunction;
+        const scope = if (binding == .sibling) e.container() else null;
+        binding = try names.lookup(&p.zir, &p.decls, scope, try p.declName(body[0].toRef()));
+    } else return error.NameTooDeep;
     try p.checkDecl(method.decl);
     return .{
         .file = file,

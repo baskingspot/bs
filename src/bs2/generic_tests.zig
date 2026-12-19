@@ -75,6 +75,26 @@ test "comptime unions preserve the declared type, active field and payload" {
     , "start"));
 }
 
+test "method calls and function addresses follow sibling and file aliases across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn plus(n: u8) u8 { return n + 10; }
+        \\const alias = plus;
+        \\fn use(f: *const fn(u8) u8, n: u8) u8 { return f(n); }
+        \\fn run(comptime tables: anytype, n: u8) u8 { return tables.indirect(n); }
+        \\export fn start() u8 { return use(&A.direct, 1) + use(&A.indirect, 2) + run(&A, 3); }
+        \\const A = struct {
+        \\    fn direct(n: u8) u8 { return n + 3; }
+        \\    const indirect = selected;
+        \\    const selected =
+    ;
+    try tests.checkSource(&s, source ++ " alias; };", "start", 29);
+    try tests.checkSource(&s, source ++ " direct; };", "start", 15);
+    try testing.expectError(error.NameTooDeep, s.begin(source ++ " indirect; };", "start"));
+    try tests.checkSource(&s, source ++ " alias; };", "start", 29);
+}
+
 test "comptime type addresses specialize by declaration across edits" {
     const source =
         \\const A = struct {
