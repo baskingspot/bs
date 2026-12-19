@@ -3437,7 +3437,8 @@ fn resolve(s: *Sema, target: names.Path, scope: CallScope, reached: *std.ArrayLi
             if (!is_default and file != s.file and !p.zir.getDeclaration(method).is_pub) return error.PrivateFunction;
             try reached.append(s.arena, ns);
             const prefix = try s.symbols.print("{s}:{s}", .{ file.path, ns.name.? });
-            return s.bindMethod(file, .{ .source = null, .prefix = prefix, .owner = ns.container, .factory = null }, method);
+            const parent = if (ns.parent == .main_struct_inst) null else ns.parent;
+            return s.bindMethod(file, .{ .source = null, .prefix = prefix, .owner = ns.container, .parent = parent, .factory = null }, method);
         }
         const index = file.program.decls.getIndex(target.start.decl) orelse return error.UnknownFunction;
         const method = file.declaration(index);
@@ -23470,6 +23471,34 @@ fn enumScope(s: *Sema, ty: *const Enum) !CallScope {
     return s.localMethodScope(ty.key.index);
 }
 
+// Layout can reach a nested record before its declaring name. Its instruction
+// belongs to the defining file, even when a union capture crosses an import.
+fn recordMethodScope(s: *Sema, record: *const Program.Record) !CallScope {
+    if (record.fileOwned()) return .{ .file_record = try s.observeRecord(record) };
+    const index = s.files.by_path.getIndex(record.file) orelse return error.UnknownNamespace;
+    const file = s.files.by_path.values()[index];
+    if (file == s.file) {
+        if (s.localMethodScope(record.inst)) |scope| return scope else |err| if (err != error.UnknownNamespace) return err;
+    }
+    const p = &file.program;
+    var stack: [64]Inst.Index = undefined;
+    const chain = PointerLayout.ancestry(p, .main_struct_inst, record.inst, &stack) orelse return error.UnknownNamespace;
+    var parts: [stack.len][]const u8 = undefined;
+    var parent: Inst.Index = .main_struct_inst;
+    for (chain, 0..) |child, i| {
+        const name = namespace.declaringName(&p.zir, p.zir.typeDecls(parent), child) orelse return error.UnknownNamespace;
+        parts[i] = p.zir.nullTerminatedString(name);
+        if (std.mem.findScalar(u8, parts[i], ':') != null) return error.UnsupportedName;
+        parent = child;
+    }
+    return .{ .file_namespace = .{
+        .file = index,
+        .container = record.inst,
+        .parent = if (chain.len > 1) chain[chain.len - 2] else .main_struct_inst,
+        .name = try std.mem.join(s.arena, ":", parts[0..chain.len]),
+    } };
+}
+
 fn localMethodScope(s: *Sema, owner: Inst.Index) !CallScope {
     const zir = &s.file.program.zir;
     // A nested type has no binding ordinal of its own. Use its declaring
@@ -42370,11 +42399,8 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     scope = .{ .factory = e };
                 }
                 target = .decl(member);
-            } else if (obj.record.ty.fileOwned()) {
-                scope = .{ .file_record = try s.observeRecord(obj.record.ty) };
-                target = .decl(member);
             } else {
-                scope = try s.localMethodScope(obj.record.ty.inst);
+                scope = try s.recordMethodScope(obj.record.ty);
                 target = .decl(member);
             }
         } else {

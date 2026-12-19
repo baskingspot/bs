@@ -498,6 +498,36 @@ test "inferred and qualified factories use the selected imported record and its 
     }
 }
 
+test "union capture selects the nested record method in the defining file" {
+    const head = "pub const Outer = struct { pub const Item = struct { n: u32, ";
+    const method = "fn read(d: Outer.Item) u32 { return d.n + ";
+    const tail = "; } }; };";
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes =
+        \\const Outer = @import("alias.zig").Outer;
+        \\const U = union(enum) { none, data: Outer.Item };
+        \\fn read(u: U) u32 {
+        \\    return switch (u) { .none => 0, .data => |d| d.read() };
+        \\}
+        \\const Table = struct { call: *const fn (U) u32 };
+        \\export fn start() u32 {
+        \\    const t = Table{ .call = read };
+        \\    return t.call(.{ .data = .{ .n = 39 } });
+        \\}
+        },
+        .{ .path = "alias.zig", .bytes = "pub const Outer = @import(\"a.zig\").Outer;" },
+        .{ .path = "a.zig", .bytes = head ++ "pub " ++ method ++ "3" ++ tail },
+        .{ .path = "b.zig", .bytes = head ++ "pub " ++ method ++ "8" ++ tail },
+    };
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[1].bytes = "pub const Outer = @import(\"b.zig\").Outer;";
+    try tests.checkFiles(&s, &files, "start", 47);
+    files[3].bytes = head ++ method ++ "8" ++ tail;
+    try testing.expectError(error.PrivateFunction, s.compileFiles(&files, "start"));
+}
+
 test "nested constructors and mutable methods follow the selected record across edits" {
     const lib =
         \\pub fn open(n: u8) !Box { return .create(n); }
