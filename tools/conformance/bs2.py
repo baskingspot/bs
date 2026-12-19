@@ -2,8 +2,9 @@
 
     zig build bs2
     python3 tools/conformance/bs2.py --native zig-out/bin/bs2 > comparison.jsonl
+    python3 tools/conformance/bs2.py --std --native zig-out/bin/bs2 > std.jsonl
 
-Native mode compiles the same behavior.zig once and runs its tests by
+Native mode compiles the same behavior.zig or std.zig once and runs its tests by
 protocol index. Compare by full name, never by discovery order. Any extra
 test fails the gate, even in a file Zig did not select.
 
@@ -11,9 +12,12 @@ For the separate recursive top-level series:
 
     zig build coverage-bs2 -- --execute --jsonl > isolated.jsonl
     python3 tools/conformance/bs2.py isolated.jsonl > comparison.jsonl
+    zig build coverage-bs2 -- --execute --jsonl --std > isolated-std.jsonl
+    python3 tools/conformance/bs2.py --std isolated-std.jsonl > std.jsonl
 
-Only this series supplements the suite root and namespace tests separately
-and includes unselected files. Both modes require exact skips.
+Only isolated behavior supplements the suite root and namespace tests.
+Isolated std reports missing tests (including nested tests) as failures
+and counts rows outside Zig's selection separately. Both require exact skips.
 """
 
 import argparse
@@ -27,13 +31,14 @@ from pathlib import Path
 
 from run import query_test_names, run_server
 
-ROOT = Path("upstream/test/behavior.zig")
-TREE = ROOT.with_suffix("")
-TEST = ["test", ROOT, "-target", "x86_64-linux-musl", "-O", "Debug"]
+BEHAVIOR = Path("upstream/test/behavior.zig")
+STD = Path("upstream/lib/std/std.zig")
 
 
 def runner(output):
     lines = output.splitlines()
+    if lines and re.fullmatch(r"\d+ fuzz tests found\.", lines[-1]):
+        lines.pop()
     if len(lines) < 2:
         raise ValueError("empty Zig inventory")
     summary = lines.pop()
@@ -55,19 +60,26 @@ def runner(output):
     return tests
 
 
-def inventory(tests, files):
+def inventory(tests, files, std):
     # Resolve the deepest source prefix before interpreting namespace names.
     # A test description may itself contain dots, slashes and 'test.'.
-    sources = {"behavior": ROOT.name}
+    sources = {} if std else {"behavior": BEHAVIOR.name}
     for path in files:
-        prefix = "behavior." + path.removesuffix(".zig").replace("/", ".")
+        prefix = path.removesuffix(".zig").replace("/", ".")
+        if not std:
+            prefix = "behavior." + prefix
         if prefix in sources:
             raise ValueError(f"ambiguous source prefix: {prefix}")
         sources[prefix] = path
     result = {}
     for full, outcome in tests.items():
         prefix = full.rpartition(".")[0]
-        while prefix and prefix not in sources:
+        # tar.test.header parse size belongs to tar.zig, but tar.test.test.*
+        # belongs to tar/test.zig. A source must leave a test marker, possibly
+        # after a namespace (Random.test.Dilbert.test.Dilbert fill).
+        while prefix and (
+            prefix not in sources or not re.search(r"\.(?:test\.|decltest\.|test_\d+$)", full[len(prefix) :])
+        ):
             prefix = prefix.rpartition(".")[0]
         if not prefix:
             raise ValueError(f"unknown Zig source: {full}")
@@ -101,7 +113,7 @@ def unselected_tests(files):
     # declarations. Reject unfamiliar spellings rather than exempting a file.
     for path in files:
         unnamed = 0
-        for line in (TREE / path).read_text().splitlines():
+        for line in (BEHAVIOR.with_suffix("") / path).read_text().splitlines():
             if not line.startswith("test "):
                 continue
             if line == "test {":
@@ -114,17 +126,17 @@ def unselected_tests(files):
             yield path, Path(path).stem + "." + tail
 
 
-def native_rows(args, files):
+def native_rows(args, files, test):
     with tempfile.TemporaryDirectory() as workdir:
-        binary = Path(workdir).resolve() / "behavior"
-        subprocess.run([args.native, *TEST, "--test-no-exec", f"-femit-bin={binary}"], check=True)
+        binary = Path(workdir).resolve() / "suite"
+        subprocess.run([args.native, *test, "--test-no-exec", f"-femit-bin={binary}"], check=True)
         names, err = query_test_names(binary, args, workdir)
         if names is None:
             raise ValueError(f"bs2 test metadata unavailable: {err}")
         indices = {name: i for i, name in enumerate(names)}
         if len(indices) != len(names):
             raise ValueError("duplicate bs2 test identity")
-        tests = inventory(indices, files)
+        tests = inventory(indices, files, args.std)
         results = {}
         status, log = run_server(binary, names, 0, set(), results, args, workdir)
         if status != "ok":
@@ -139,8 +151,7 @@ def native_rows(args, files):
     return rows
 
 
-def compare(expected, rows, files):
-    unselected = set(unselected_tests(files - {path for path, _ in expected}))
+def compare(expected, rows, unselected):
     for key in sorted(expected.keys() | rows.keys() | unselected):
         path, name = key
         full, want, _ = expected.get(key, (None, None, False))
@@ -161,28 +172,38 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("isolated", type=Path, nargs="?")
     mode.add_argument("--native", type=Path, metavar="BS2")
+    parser.add_argument("--std", action="store_true", help="compare std.zig instead of behavior.zig")
     parser.add_argument("--run-timeout", type=float, default=5, help="seconds per native test")
     args = parser.parse_args()
     if subprocess.check_output(["zig", "version"], text=True).strip() != "0.17.1":
         raise ValueError("expected Zig 0.17.1")
-    files = {str(p.relative_to(TREE)) for p in TREE.rglob("*.zig")}
-    run = subprocess.run(["zig", *TEST], check=False, stderr=subprocess.PIPE, text=True)
+    root = STD if args.std else BEHAVIOR
+    tree = root.parent if args.std else root.with_suffix("")
+    files = {str(p.relative_to(tree)) for p in tree.rglob("*.zig")}
+    test = ["test", root, "-target", "x86_64-linux-musl", "-O", "Debug"]
+    if args.std:
+        test.extend(["--zig-lib-dir", tree.parent])
+    run = subprocess.run(["zig", *test], check=False, stderr=subprocess.PIPE, text=True)
     if run.returncode:
         sys.exit(run.stderr)
-    expected = inventory(runner(run.stderr), files)
+    expected = inventory(runner(run.stderr), files, args.std)
+    unselected = set()
     if args.native:
-        rows = native_rows(args, files)
-        files = set()  # No unselected-file exemptions for a real suite build.
+        rows = native_rows(args, files, test)
     else:
         rows = {}
         with args.isolated.open() as stream:
             read_rows(rows, stream, "isolated")
-        supplement(rows, ROOT.name)
-        for (path, name), (_, _, nested) in expected.items():
-            if nested and (path, name) not in rows:
-                supplement(rows, f"behavior/{path}", name)
+        if args.std:
+            unselected = rows.keys() - expected.keys()
+        else:
+            supplement(rows, BEHAVIOR.name)
+            for (path, name), (_, _, nested) in expected.items():
+                if nested and (path, name) not in rows:
+                    supplement(rows, f"behavior/{path}", name)
+            unselected = set(unselected_tests(files - {path for path, _ in expected}))
     counts = Counter()
-    for row in compare(expected, rows, files):
+    for row in compare(expected, rows, unselected):
         print(json.dumps(row, ensure_ascii=False))
         counts[row["status"]] += 1
     wanted = Counter(outcome for _, outcome, _ in expected.values())
