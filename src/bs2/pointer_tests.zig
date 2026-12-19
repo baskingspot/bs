@@ -63,6 +63,20 @@ test "tagged union field layout follows nested records with declarations across 
     try tests.checkFiles(&s, &files, "start", 37);
     files[1].bytes = api ++ "offset: u64," ++ tail;
     try tests.checkFiles(&s, &files, "start", 42);
+
+    const selected =
+        \\const builtin = @import("builtin");
+        \\pub const State = struct { op: Op, marker: u8 };
+        \\const Op = union(enum) {
+        \\    idle, read: Read,
+        \\    const Read = switch (builtin.os.tag) {
+        \\        .windows => noreturn,
+    ;
+    const fallback = "else => struct { data: []const u8, pub const Result = i32; }," ++ tail;
+    files[1].bytes = selected ++ fallback;
+    try tests.checkFiles(&s, &files, "start", 37);
+    files[1].bytes = selected ++ ".linux => struct { data: []const u8, offset: u64 }," ++ fallback;
+    try tests.checkFiles(&s, &files, "start", 42);
 }
 
 test "an incomplete pointer stores a selected tagged union field" {

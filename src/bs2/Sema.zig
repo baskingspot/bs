@@ -26256,6 +26256,9 @@ const PointerLayout = struct {
                 if (alias.kind != .@"const" or alias.type_body != null or alias.linkage != .normal) return error.UnsupportedSignature;
                 // A record's declarations do not participate in its storage.
                 ref = if (namespace.container(&p.zir, alias)) |inst| inst.toRef() else blk: {
+                    const initializer = try p.result(alias.value_body orelse return error.UnsupportedSignature);
+                    if (initializer.toIndex()) |idx| if (p.tag(idx) == .switch_block)
+                        break :blk try s.unionPayloadType(file, owner, ref);
                     var alias_depth: u32 = 0;
                     break :blk try s.selectedInitializer(.{ .file = file, .decl = alias, .index = null, .owner = owner }, &walk, &alias_depth);
                 };
