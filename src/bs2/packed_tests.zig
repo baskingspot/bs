@@ -820,6 +820,31 @@ test "comptime packed images retain the declared fields and signed bits" {
     , "probe", 1 | (26 << 1) | (0x3e00 << 6) | (2 << 22));
 }
 
+test "unnamed packed receivers keep distinct methods and bit offsets across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\export fn probe() u8 {
+        \\    var x: u5 = 17;
+        \\    _ = &x;
+        \\    const a = packed struct {
+    ;
+    const tail =
+        \\        fn read(self: @This()) u8 { return self.hi + @bitOffsetOf(@This(), "hi"); }
+        \\    }{ .lo = 5, .hi = x };
+        \\    const b = packed struct {
+        \\        lo: u3, hi: u5,
+        \\        fn read(self: @This()) u8 { return self.lo; }
+        \\    }{ .lo = 5, .hi = x };
+        \\    if (@TypeOf(a) == @TypeOf(b)) return 0;
+        \\    if (@bitOffsetOf(@TypeOf(b), "hi") != 3) return 1;
+        \\    return a.read() + b.read();
+        \\}
+    ;
+    try tests.checkSource(&s, head ++ "lo: u3, hi: u5," ++ tail, "probe", 25);
+    try tests.checkSource(&s, head ++ "hi: u5, lo: u3," ++ tail, "probe", 22);
+}
+
 test "generic packed construction and by-value methods use logical bit order" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

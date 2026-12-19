@@ -7,6 +7,35 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "pointer switch compares whole addresses without loading the pointee" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try s.begin(
+        \\export fn start() u32 {
+        \\    const S = struct {
+        \\        const X = struct { field: u32 };
+        \\        const a = @as(*X, @ptrFromInt(0x1340));
+        \\        const b = @as(*X, @ptrFromInt(0x28c));
+        \\        const other = @as(*X, @ptrFromInt(0x1_0000_1340));
+        \\        fn pick(p: *X) u32 {
+        \\            switch (p) {
+        \\                a => return 7,
+        \\                b => |v| return @intCast(@intFromPtr(v) - 0x289),
+        \\                else => return 9,
+        \\            }
+        \\        }
+        \\    };
+        \\    if ((comptime S.pick(S.b)) != 3) return 0;
+        \\    return S.pick(S.b) * 100 + S.pick(S.other) * 10 + S.pick(S.a);
+        \\}
+    , "start");
+    var frames: [2]ir.Frame = undefined;
+    var scratch: [64]u64 = undefined;
+    var mem = memory.Memory.init(&.{});
+    const graph = try tests.prepareGraph(&s, "start", &mem);
+    try testing.expectEqual(397, try graph.execute(&.{}, &frames, &scratch, .{ .blocks = 32 }, &mem));
+}
+
 test "runtime union statement switch reads the selected payload by value or pointer" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

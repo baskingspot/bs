@@ -320,7 +320,7 @@ pub fn directExit(zir: Zir, body: []const Inst.Index, tag: Inst.Tag) ?Inst.Index
     return last;
 }
 
-pub const Mode = union(enum) { expression, return_expression, returns, error_statement, statement, known_statement, loop_statement, dispatch, inline_loop, catch_return, break_value: Inst.Index, break_operand: Inst.Index };
+pub const Mode = union(enum) { expression, inferred, return_expression, returns, error_statement, statement, known_statement, loop_statement, dispatch, inline_loop, catch_return, break_value: Inst.Index, break_operand: Inst.Index };
 
 /// A switch continue replaces the operand. A break (including AstGen's
 /// implicit prong break) supplies the result instead. Neither may consume
@@ -352,11 +352,12 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
     } else null;
     const scalar = !named and @TypeOf(labels) != @TypeOf(null);
     const boolean = scalar and labels.boolean;
+    const address = scalar and labels.address != null;
     const record = scalar and labels.record != null;
     var captured = false;
     const count = block.totalItemsLen();
     if (count > max_items) return error.ExpressionTooDeep;
-    if ((named or boolean or record) and block.anyRanges()) return error.UnsupportedExpression;
+    if ((named or boolean or address or record) and block.anyRanges()) return error.UnsupportedExpression;
     var reader: Reader = .{ .zir = zir, .target = i, .offset = block.end, .mode = mode };
     const catching = tag == .switch_block_err_union or mode == .error_statement;
     const closed_tags: ?[]const i130 = if (named and !catching) labels.closedTags() else null;
@@ -374,7 +375,7 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
         if (fallback.has_tag_capture) return error.UnsupportedExpression;
         captured = fallback.capture == .by_val;
         if (residual) break :blk try reader.arm(fallback.body, .@"else", true);
-        if (!named and mode == .expression) if (errorFallback(zir, block)) |ret| break :blk .init(fallback.body, ret.toRef(), .@"else");
+        if (!named and (mode == .expression or mode == .inferred)) if (errorFallback(zir, block)) |ret| break :blk .init(fallback.body, ret.toRef(), .@"else");
         if (mode == .loop_statement) if (directExit(zir, fallback.body, .@"break")) |exit| {
             const br = zir.instructions.items(.data)[@backingInt(exit)].@"break";
             if (zir.extraData(Inst.Break, br.payload_index).data.block_inst != i)
@@ -434,8 +435,9 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
                 },
             } else if (record) blk: {
                 break :blk try labels.packedLabel(try reader.packedRef(item));
-            } else if (boolean) blk: {
+            } else if (boolean or address) blk: {
                 const ref = try reader.itemRef(reader.take(item.bodyLen() orelse return error.UnsupportedExpression), .name);
+                if (address) break :blk try labels.qualified(ref);
                 break :blk switch (ref) {
                     .bool_true => @as(i128, 1),
                     .bool_false => @as(i128, 0),
@@ -777,6 +779,12 @@ const Reader = struct {
         // AstGen saves the error trace at entry to each catch switch prong.
         var body = if (first.tag == .save_err_ret_index) raw[1..] else raw[skip..];
         var reader = r;
+        if (r.mode == .inferred) {
+            // Sema visits the entire void arm, including independent statements.
+            if (r.zir.instructions.items(.tag)[@backingInt(raw[raw.len - 1])] == .@"break" and try r.result(raw, .@"break") == .void_value)
+                return .init(raw[skip..], .void_value, index);
+            reader.mode = .expression;
+        }
         // In `return switch`, a break supplies the enclosing return's value.
         // An explicit return owns its statements and cleanups instead.
         if (r.mode == .return_expression) {
@@ -800,6 +808,10 @@ const Reader = struct {
             const nested = r.zir.bodySlice(block.end, block.data.body_len);
             if (nested.len == 0 or r.zir.instructions.items(.tag)[@backingInt(nested[nested.len - 1])] != .@"break") break;
             for (body[0 .. body.len - 2]) |prefix| if (r.zir.instructions.items(.tag)[@backingInt(prefix)] != .dbg_stmt) return error.UnsupportedExpression;
+            // Keep the scope that owns a binding rather than skipping its initializer.
+            if (r.mode == .inferred) for (nested) |child| {
+                if (r.zir.instructions.items(.tag)[@backingInt(child)] == .dbg_var_val) return .init(body, i.toRef(), index);
+            };
             reader.target = i;
             body = nested;
         }
@@ -1092,6 +1104,7 @@ test "inline else specializes the complement of every pair of disjoint i3 ranges
         const Self = @This();
         const named = false;
         boolean: bool = false,
+        address: ?void = null,
         record: ?void = null,
 
         fn packedLabel(_: Self, _: Inst.Ref) !i128 {

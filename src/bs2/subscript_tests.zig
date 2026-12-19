@@ -2049,6 +2049,56 @@ test "integer concatenation widens each side and owns the converted sentinel" {
     , "main"));
 }
 
+test "union array literals preserve padded payloads and nominal element types" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const source =
+        \\fn read() u8 {
+        \\    const U = extern union { word: u32, bytes: [5]u8 };
+        \\    var a = [2]U{ .{ .bytes = @splat(17) }, U{ .word = 53 } };
+        \\    _ = &a;
+        \\    if (a[1].word != 53) return 0;
+        \\    return a[0].bytes[4];
+        \\}
+        \\export fn main() u8 { return read() + comptime read(); }
+    ;
+    try tests.checkSource(&s, source, "main", 34);
+    try testing.expectError(error.Uninitialized, s.begin(
+        \\fn read() u8 {
+        \\    const U = extern union { word: u32, bytes: [5]u8 };
+        \\    var a = [_]U{ .{ .word = 53 }, .{ .bytes = @splat(17) } };
+        \\    _ = &a;
+        \\    return a[0].bytes[4];
+        \\}
+        \\export fn main() u8 { return comptime read() + 1; }
+    , "main"));
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn main() u8 {
+        \\    const U = extern union { word: u32 };
+        \\    const V = extern union { word: u32 };
+        \\    var a = [_]U{V{ .word = 53 }};
+        \\    _ = &a;
+        \\    return 0;
+        \\}
+    , "main"));
+}
+
+test "nested union reads snapshot the active payload before array replacement" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn read() u8 {
+        \\    const B = union(enum) { big: u16, small: u8 };
+        \\    const A = union(enum) { other: u8, inner: B };
+        \\    var a = [_]A{ .{ .other = 11 }, A{ .inner = B{ .small = 29 } } };
+        \\    const b = a[1].inner;
+        \\    a[1] = A{ .other = 4 };
+        \\    return b.small + a[0].other + a[1].other;
+        \\}
+        \\export fn main() u8 { return read() + comptime read(); }
+    , "main", 88);
+}
+
 test "array peers snapshot union tuple payloads in order" {
     var s = Session.init(gpa);
     defer s.deinit();

@@ -57,6 +57,57 @@ test "comptime can discard a runtime subscript but cannot use its value" {
     try testing.expectError(error.IndexOutOfBounds, s.begin(head ++ "_ = a[2]; } return 7; }", "start"));
 }
 
+test "comptime type slices share writes and report a failing try in a loop arm" {
+    const head =
+        \\fn expect(ok: bool) !void { if (!ok) return error.Bad; }
+        \\test {
+        \\    comptime {
+        \\        var a = [_]type{ i32, f64, type };
+        \\        const tail = a[1..];
+        \\        tail[0] = u16;
+        \\        try expect(a[1] == u16);
+        \\        for (a[0..], 0..) |T, i| switch (i) {
+        \\            0 => try expect(T == i32),
+        \\            1 => try expect(T ==
+    ;
+    const end =
+        \\),
+        \\            2 => try expect(T == type),
+        \\            else => unreachable,
+        \\        };
+        \\    }
+        \\}
+    ;
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectError(error.ComptimeError, s.supply(head ++ " f64" ++ end));
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectEqual(null, try s.supply(head ++ " u16" ++ end));
+}
+
+test "comptime reslicing keeps the allocation captured before pointer reassignment" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    _ = try s.requestTests("root.zig", &.{});
+    try testing.expectEqual(null, try s.supply(
+        \\fn expect(ok: bool) !void { if (!ok) return error.Bad; }
+        \\test {
+        \\    comptime {
+        \\        var a: [5]u8 = undefined;
+        \\        var b: [5]u8 = undefined;
+        \\        var p = @as([*]u8, @ptrCast(&a));
+        \\        const tail = p[1..4];
+        \\        p = @ptrCast(&b);
+        \\        p[2..3][0] = 7;
+        \\        tail[1] = 42;
+        \\        try expect(a[0..][0..][2] == 42);
+        \\        try expect(b[2] == 7);
+        \\    }
+        \\}
+    ));
+}
+
 test "comptime array arguments retain distinct contents across calls" {
     var s = Session.init(gpa);
     defer s.deinit();

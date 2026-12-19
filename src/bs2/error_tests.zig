@@ -133,6 +133,54 @@ test "an inline failure starts a trace in a C entry at the error return" {
     ), "start", 1);
 }
 
+test "void switch peers keep arm effects, error names and trace frames on their own paths" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try s.beginFiles(&traceFiles(
+        \\fn fail(p: *u8) error{Z} {
+        \\    p.* += 5;
+        \\    return error.Z;
+        \\}
+        \\fn pick(x: u8, p: *u8) error{A,Z}!void {
+        \\    const result = switch (x) {
+        \\        0 => {
+        \\            const ok: anyerror!i32 = blk: { break :blk 1; };
+        \\            _ = &ok;
+        \\            p.* += 3;
+        \\        },
+        \\        else => blk: {
+        \\            const inner = switch (x) {
+        \\                1 => fail(p),
+        \\                2 => error.A,
+        \\                else => {},
+        \\            };
+        \\            break :blk inner;
+        \\        },
+        \\    };
+        \\    try result;
+        \\}
+        \\export fn probe(x: u8) u8 {
+        \\    var n: u8 = 0;
+        \\    pick(x, &n) catch |err| switch (err) {
+        \\        error.A => return n + 10 + 30 * @as(u8, @intCast(@errorReturnTrace().?.index)),
+        \\        error.Z => return n + 20 + 30 * @as(u8, @intCast(@errorReturnTrace().?.index)),
+        \\    };
+        \\    return n;
+        \\}
+        \\export fn start() u8 { return probe(0); }
+    ), "start");
+    var frames: [3]ir.Frame = undefined;
+    var scratch: [256]u64 = undefined;
+    var cells: [1024]memory.Cell = undefined;
+    var mem = memory.Memory.init(&cells);
+    const graph = try tests.prepareGraph(&s, "probe", &mem);
+    // Z arrives first but ranks after A. Only Z traverses both fail and pick.
+    for ([_]u64{ 3, 5 + 20 + 2 * 30, 10 + 30, 0 }, 0..) |expected, x| {
+        mem.reset();
+        try testing.expectEqual(expected, try graph.execute(&.{x}, &frames, &scratch, .{ .blocks = 64 }, &mem));
+    }
+}
+
 test "zero-bit error payload keeps calls and failures" {
     var s = Session.init(gpa);
     defer s.deinit();

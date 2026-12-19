@@ -422,12 +422,13 @@ fn pointedRecord(p: *const Program, ref: Inst.Ref) !*const Record {
 
 // Prove the pointee is a struct without asking for its layout.
 // A null peer lifts the other operand's pointer type to the same optional.
-pub fn optionalRecordPointer(p: *const Program, f: aggregate.Field, container: Inst.Index) !?Record.FieldType {
+pub fn optionalRecordPointer(p: *const Program, f: aggregate.Field, container: Inst.Index, resolver: anytype) !?Record.FieldType {
     const i = f.ty.toIndex() orelse return null;
     const body = f.type_body;
-    const child = if (p.tag(i) == .optional_type and body.len == 4 and body[2] == i) blk: {
-        if (p.data(i).un_node.operand != body[1].toRef()) return error.UnsupportedSignature;
-        break :blk body[1].toRef();
+    const child = if (p.tag(i) == .optional_type and body.len >= 4 and body[body.len - 2] == i) blk: {
+        const ref = body[body.len - 3].toRef();
+        if (p.data(i).un_node.operand != ref) return error.UnsupportedSignature;
+        break :blk ref;
     } else if (body.len == 2 and body[0] == i and p.tag(i) == .extended and p.data(i).extended.opcode == .typeof_peer) blk: {
         const ext = p.data(i).extended;
         const peer = p.zir.extraData(Inst.TypeOfPeer, ext.operand);
@@ -443,15 +444,28 @@ pub fn optionalRecordPointer(p: *const Program, f: aggregate.Field, container: I
     } else return null;
     const ptr = try pointer.decode(&p.zir, child) orelse return null;
     if (ptr.passing != .read_only and ptr.passing != .writable) return null;
-    const elem = try generic.castTarget(p.zir, ptr.elem);
+    var elem = try generic.castTarget(p.zir, ptr.elem);
+    // Keep the extent for coercion and indexing. The field stores only an
+    // address, so computing its layout never needs the array's stride.
+    var len: ?u32 = null;
+    if (elem.toIndex()) |idx| if (p.tag(idx) == .array_type) {
+        const array = p.storeOperands(idx);
+        len = try p.fieldDimension(container, array.lhs, resolver) orelse return error.UnsupportedSignature;
+        elem = array.rhs;
+    };
+    var local_child: ?Inst.Index = null;
     const target: ?names.Path = if (names.isThis(&p.zir, elem)) null else blk: {
+        if (@TypeOf(resolver) != @TypeOf(null)) if (try resolver.siblingStruct(container, elem)) |owner| {
+            local_child = owner;
+            break :blk null;
+        };
         const name = try p.declName(elem);
         if (container != .main_struct_inst and try names.findMember(&p.zir, .local, p.zir.typeDecls(container), name) != null) return error.UnsupportedSignature;
         const owner = try p.recordDecl(p.decls.get(name) orelse return error.UnsupportedSignature);
         break :blk if (owner == container) null else .decl(name);
     };
     if (f.default_body) |init| if (init.len != 1 or try p.result(init) != .null_value) return error.UnsupportedSignature;
-    return .{ .record_pointer = .{ .target = target, .writable = ptr.passing == .writable, .optional = true } };
+    return .{ .record_pointer = .{ .target = target, .local_child = local_child, .array_len = len, .writable = ptr.passing == .writable, .optional = true } };
 }
 
 fn vectorField(p: *const Program, ref: Inst.Ref) !?Record.FieldType {
@@ -494,7 +508,7 @@ fn packedRecordField(p: *const Program, f: aggregate.Field, inst: Inst.Index) !?
 
 fn autoField(p: *const Program, arena: Allocator, f: aggregate.Field, container: Inst.Index, prefix: []const u8, resolver: anytype) !Record.FieldType {
     const parent = if (@TypeOf(resolver) == @TypeOf(null)) null else resolver.enclosing;
-    if (try p.optionalRecordPointer(f, container)) |ty| return ty;
+    if (try p.optionalRecordPointer(f, container, resolver)) |ty| return ty;
     const callback = if (f.fixed and f.type_body.len == 2 and f.ty == f.type_body[0].toRef() and p.tag(f.type_body[0]) == .block_inline) blk: {
         var params: [max_parameters]generic.Callback.Parameter = undefined;
         const proto = try generic.Callback.decodeFunction(p.zir, f.type_body[0], &params, &.{}) orelse return error.UnsupportedSignature;
@@ -1033,7 +1047,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
     const parent = if (@TypeOf(resolver) != @TypeOf(null) and context == null) resolver.enclosing else null;
     const local_types = for (container.captures) |capture| {
         const item = capture.unwrap();
-        if (item == .decl_val and parent != null and container.name_strategy == .parent) continue;
+        if (item == .decl_val and @TypeOf(resolver) != @TypeOf(null) and container.name_strategy == .parent) continue;
         // An inline union payload can refer to the outer declaration in a
         // default. Resolve that capture when evaluating the default, not here.
         if (item == .nested and (parent != null or (container.name_strategy == .anon and container.layout == .auto and container.field_default_body_lens != null))) continue;
@@ -1170,7 +1184,7 @@ pub fn makeRecord(p: *const Program, arena: Allocator, name: []const u8, value: 
             if (container.layout != .@"extern") return null;
             switch (ty) {
                 .void_value, .many, .layout_only => {},
-                .record_pointer => |ptr| if (ptr.local_child == null) return null,
+                .record_pointer => |ptr| if (!ptr.optional and ptr.local_child == null) return null,
                 .record => |r| if (r.kind != .@"extern") return null,
                 .tagged => |t| if (!std.mem.eql(u8, t.file, p.file_path) or p.zir.getUnionDecl(t.inst).kind != .@"extern") return null,
                 else => return null,
@@ -1523,6 +1537,7 @@ pub const Record = struct {
             // *?T points at the optional slot, unlike ?*T.
             optional_child: ?Inst.Index = null,
             local_child: ?Inst.Index = null,
+            array_len: ?u32 = null,
         },
         context: bool, // writable *anyopaque
         optional_context: bool, // nullable pointer, copied without unwrapping
@@ -1610,6 +1625,7 @@ pub const Record = struct {
                 if (a.record_pointer.alignment != b.record_pointer.alignment) return false;
                 if (a.record_pointer.optional_child != b.record_pointer.optional_child) return false;
                 if (a.record_pointer.local_child != b.record_pointer.local_child) return false;
+                if (a.record_pointer.array_len != b.record_pointer.array_len) return false;
                 const x = a.record_pointer.target orelse return b.record_pointer.target == null;
                 const y = b.record_pointer.target orelse return false;
                 if (x.fields.len != y.fields.len) return false;
@@ -1660,7 +1676,7 @@ pub const Record = struct {
             .tagged => |t| if ((access == .any or access == .slice) and t.has_slice) return true,
             .record => |child| if (child.hasBorrow(access)) return true,
             .optional_single => |ptr| if (access == .any or access == .scalar_pointer or (access == .writable and ptr.writable())) return true,
-            .record_pointer => |ptr| if (!ptr.optional and (ptr.target == null or ptr.writable) and
+            .record_pointer => |ptr| if ((ptr.array_len != null or (!ptr.optional and (ptr.target == null or ptr.writable))) and
                 (access == .any or access == .record_address or (access == .writable and ptr.writable))) return true,
             .array => |a| {
                 if (a.elem == .record and a.elem.record.hasBorrow(access)) return true;
@@ -3911,6 +3927,7 @@ pub const Argument = union(enum) {
     type_arg: TypeValue,
     record_type: RecordType,
     value_arg: ScalarArgument,
+    union_arg: UnionArg,
     undef_arg: TypeValue,
     extended_float: ExtendedFloat,
     vector_arg: VectorArg,
@@ -3974,6 +3991,9 @@ pub const Argument = union(enum) {
             return str.base[str.start..][0..str.len];
         }
     };
+    // The named parameter fixes the nominal type. Keep the field name, not
+    // its ordinal or storage bytes: even an extern union has an active field.
+    pub const UnionArg = struct { member: []const u8, payload: ?ScalarArgument };
 
     // Keep the declared type and mathematical value without an IR carrier.
     pub const WideInt = struct { ty: Int, number: Int.Literal };
@@ -4022,6 +4042,7 @@ pub const Argument = union(enum) {
                 std.mem.eql(u8, x.module, b.source_location.module) and std.mem.eql(u8, x.file, b.source_location.file) and std.mem.eql(u8, x.fn_name, b.source_location.fn_name),
             .vector_array_arg => |x| b == .vector_array_arg and std.meta.eql(x.ty, b.vector_array_arg.ty) and std.mem.eql(u8, x.bytes, b.vector_array_arg.bytes),
             .enum_arg => b == .enum_arg and std.mem.eql(u8, a.enum_arg, b.enum_arg),
+            .union_arg => |u| b == .union_arg and std.mem.eql(u8, u.member, b.union_arg.member) and std.meta.eql(u.payload, b.union_arg.payload),
             .options => a.sameOptions(b),
             .function => a.sameFunction(b),
             .record_type => a.sameRecordType(b),
@@ -4080,6 +4101,7 @@ pub const Argument = union(enum) {
             if (arg.* == .record_slice) return error.UnsupportedSignature;
             if (arg.* == .vector_array_arg) arg.vector_array_arg.bytes = try arena.dupe(u8, arg.vector_array_arg.bytes);
             if (arg.* == .enum_arg) arg.enum_arg = try arena.dupe(u8, arg.enum_arg);
+            if (arg.* == .union_arg) arg.union_arg.member = try arena.dupe(u8, arg.union_arg.member);
             if (arg.* == .options) {
                 arg.options.schema = try arena.dupe(u8, arg.options.schema);
                 const fields = try arena.dupe(Option, arg.options.fields);
@@ -4984,7 +5006,7 @@ fn resolveValueType(p: *const Program, ty: generic.Type, sig: *const Signature) 
             else => error.UnsupportedSignature,
         },
         .type_of => |i| switch (args[i]) {
-            .source_location, .target_cpu, .type_arg, .record_type, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .undef_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .singleton, .function, .inferred_record => error.UnsupportedSignature,
+            .source_location, .target_cpu, .type_arg, .record_type, .literal, .float_literal, .extended_float, .wide_int, .spill, .vector_arg, .undef_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function, .inferred_record => error.UnsupportedSignature,
             else => sig.scalarParameter(i),
         },
         .peers => |query| blk: {
@@ -5157,7 +5179,7 @@ pub const Signature = struct {
         }
         if (sig.record_result != null) return;
         switch (sig.result) {
-            .plain_void => {},
+            .plain_void, .never => {},
             .scalar => |ty| try checkCSlot(ty),
             .slice => |ty| if (!ty.passing.isMany()) return error.UnsupportedSignature,
             else => return error.UnsupportedSignature,
@@ -5315,7 +5337,7 @@ pub const Signature = struct {
             return;
         };
         const ret = try proto.result(zir);
-        const expected: Result = if (sig.isVoid(ret)) .plain_void else .{ .scalar = try p.resolveType(ret, sig) };
+        const expected: Result = if (ret == .ref and ret.ref == .noreturn_type) .never else if (sig.isVoid(ret)) .plain_void else .{ .scalar = try p.resolveType(ret, sig) };
         if (!std.meta.eql(expected, actual.result)) return error.TypeMismatch;
     }
 
@@ -5584,6 +5606,10 @@ pub const Signature = struct {
         }
         if (arg == .null_enum) {
             if (!param.optional) return error.UnsupportedSignature;
+            return;
+        }
+        if (arg == .union_arg) {
+            if (param.optional or !namedComptime(p, param)) return error.UnsupportedSignature;
             return;
         }
         if (arg == .enum_arg) {
@@ -6129,7 +6155,7 @@ pub const Signature = struct {
         return sig.instance.len == 0 or switch (sig.instance[index]) {
             .vector_array_arg, .record_slice => false,
             .fixed, .shared_table, .inferred, .inferred_extended, .inferred_vector, .inferred_pointer, .inferred_single, .inferred_packed_pointer, .inferred_array, .inferred_record => true,
-            .source_location, .target_cpu, .type_arg, .record_type, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
+            .source_location, .target_cpu, .type_arg, .record_type, .literal, .float_literal, .value_arg, .undef_arg, .extended_float, .wide_int, .spill, .vector_arg, .string, .options, .inline_tuple, .inline_local, .inline_struct, .inline_enum, .inline_union, .inline_callback_type, .inline_error, .inline_mask, .inline_optional, .inline_vector, .enum_arg, .union_arg, .null_enum, .tuple, .void_value, .singleton, .function => false,
         };
     }
 

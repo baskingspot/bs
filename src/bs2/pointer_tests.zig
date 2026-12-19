@@ -1066,6 +1066,59 @@ test "recursive addresses retain their slot and nominal child" {
     , "start"));
 }
 
+test "optional links retain the sibling identity across a generic field default" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Init = struct {
+        \\    fn make(comptime T: type) T {
+        \\        return .{ .prev = null, .next = null, .code = 37 };
+        \\    }
+        \\};
+        \\export fn start() u8 {
+        \\    const Types = struct {
+        \\        const Head = extern struct { links: Links = Init.make(Links) };
+        \\        const Links = extern struct { prev: ?*const Head, next: ?*Cell, code: u8 };
+        \\        const Cell = extern struct { x: u32, head: Head };
+        \\    };
+        \\    var h: Types.Head = .{};
+        \\    _ = &h;
+        \\    if (h.links.next != null or h.links.prev != null) return 0;
+        \\    return h.links.code;
+        \\}
+    , "start", 37);
+}
+
+test "optional array links use one address and retain the element type and extent" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const Tree = struct { value: u32, children: ?*const [2]@This() = null };
+        \\    var root: Tree = .{ .value = 40, .children = &.{ .{ .value = 7 }, .{ .value = 9 } } };
+        \\    _ = &root;
+        \\    if (root.children.?[1].value != 9 or root.children.?[0].children != null) return 0;
+        \\    return @sizeOf(Tree);
+        \\}
+    , "start", 16);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn start() u8 {
+        \\    const Node = struct { next: ?*const [2]@This() };
+        \\    const Other = struct { next: ?*const [2]@This() };
+        \\    const a = [2]Other{ .{ .next = null }, .{ .next = null } };
+        \\    const n = Node{ .next = &a };
+        \\    return @intFromBool(n.next == null);
+        \\}
+    , "start"));
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn start() u8 {
+        \\    const Node = struct { next: ?*const [2]@This() };
+        \\    const n = Node{ .next = &.{.{ .next = null }} };
+        \\    return @intFromBool(n.next == null);
+        \\}
+    , "start"));
+}
+
 test "cast field reads use the borrowed bytes at the time of access" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

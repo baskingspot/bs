@@ -47,6 +47,34 @@ test "comptime parameter address selects both argument and result types" {
     , "start", 300);
 }
 
+test "comptime unions preserve the declared type, active field and payload" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const union_decl = "const U = union(enum) { x: u8, y: u8 };\n";
+    try tests.checkSource(&s, union_decl ++
+        \\fn Key(comptime u: U) type {
+        \\    return struct { fn get() u8 { return u.x; } };
+        \\}
+        \\export fn start() u8 {
+        \\    const A = Key(U{ .x = 17 });
+        \\    if (A != Key(.{ .x = 17 })) return 1;
+        \\    if (A == Key(.{ .y = 17 })) return 2;
+        \\    if (A == Key(.{ .x = 18 })) return 3;
+        \\    const S = struct {
+        \\        const E = extern union { x: u8, y: u8 };
+        \\        fn read(comptime e: E) u8 { return e.x; }
+        \\    };
+        \\    const e = S.E{ .x = 25 };
+        \\    return A.get() + S.read(e);
+        \\}
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.compile(union_decl ++
+        \\const V = union(enum) { x: u8, y: u8 };
+        \\fn read(comptime u: U) u8 { return u.x; }
+        \\export fn start() u8 { return read(V{ .x = 17 }); }
+    , "start"));
+}
+
 test "qualified array parameter bounds follow edits in the declaring namespace" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
@@ -3795,6 +3823,28 @@ test "callback parameter and result types are checked even when unused" {
         "fn f(_: void, _: i8) bool { return false; }",
         "fn f(_: void, _: u8) u8 { return 1; }",
     }) |bad| try testing.expectError(error.TypeMismatch, s.compile(bad ++ "\n" ++ body, "start"));
+}
+
+test "a noreturn callback adopts the expected result only after its parameters match" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\fn apply(comptime f: fn (u8) void) u8 { return if (@TypeOf(f) == fn (u8) void) 42 else 0; }
+        \\export fn start() u8 { return apply(stop); }
+    ;
+    try tests.checkSource(&s, "fn stop(_: u8) noreturn { unreachable; }\n" ++ body, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin("fn stop(_: u16) noreturn { unreachable; }\n" ++ body, "start"));
+    const c_stop = "fn stop(_: u8) callconv(.c) noreturn { unreachable; }\n";
+    try testing.expectError(error.TypeMismatch, s.begin(c_stop ++ body, "start"));
+    try tests.checkSource(&s, c_stop ++
+        \\fn apply(comptime _: fn (u8) callconv(.c) u32) u8 { return 42; }
+        \\export fn start() u8 { return apply(stop); }
+    , "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\fn done() void {}
+        \\fn apply(comptime _: fn () noreturn) u8 { return 42; }
+        \\export fn start() u8 { return apply(done); }
+    , "start"));
 }
 
 test "generic writes recheck callback and error set edits across a void context" {
