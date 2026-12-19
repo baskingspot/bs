@@ -776,6 +776,30 @@ test "anytype forwards a record pointer selected by field name" {
     , "start", 42);
 }
 
+test "reflection distinguishes tuples reified from type arrays from named structs" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn make(comptime n: usize) type {
+        \\    var fields: [n]type = undefined;
+        \\    inline for (0..n) |i| fields[i] = f16;
+        \\    return @Tuple(&fields);
+        \\}
+        \\fn check(comptime T: type) u8 {
+        \\    const info = @typeInfo(T).@"struct";
+        \\    if (!info.is_tuple) return 0;
+        \\    if (info.field_names.len == 0) return 2;
+        \\    if (info.field_types[0] != f16) return 1;
+        \\    if (T != @Tuple(&.{f16})) return 3;
+        \\    if (@Tuple(&.{u16}) == T) return 4;
+        \\    return 40;
+        \\}
+        \\export fn start() u8 {
+        \\    return check(make(0)) + check(make(1)) + check(struct { x: f16 });
+        \\}
+    , "start", 42);
+}
+
 test "a factory freezes tuples built from function parameters across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

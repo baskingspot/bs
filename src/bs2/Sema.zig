@@ -51451,10 +51451,13 @@ fn scalarComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, lef
             if (left.record.borrow == .none or right.record.borrow == .none or !left.record.ty.sameType(right.record.ty)) return error.TypeMismatch;
             return s.compare(op, left.record.ptr, right.record.ptr, usize_type);
         }
-        if (left == .struct_type and right == .struct_type and left.struct_type == .tuple and right.struct_type == .tuple) {
-            const a = left.struct_type.tuple.fields orelse return error.UnsupportedExpression;
-            const b = right.struct_type.tuple.fields orelse return error.UnsupportedExpression;
-            return .{ .known = TupleField.same(a, b) == (op == .eq) };
+        if (left == .struct_type and right == .struct_type and (left.struct_type == .tuple or right.struct_type == .tuple)) {
+            const a = try s.structSchema(left.struct_type);
+            const b = try s.structSchema(right.struct_type);
+            if (a != .tuple or b != .tuple) return .{ .known = op == .neq };
+            const lhs = a.tuple.fields orelse return error.UnsupportedExpression;
+            const rhs = b.tuple.fields orelse return error.UnsupportedExpression;
+            return .{ .known = TupleField.same(lhs, rhs) == (op == .eq) };
         }
         if (left == .struct_type and right == .struct_type and left.struct_type == .anonymous and right.struct_type == .anonymous) {
             const equal = try left.struct_type.anonymous.sameType(right.struct_type.anonymous);
@@ -54520,7 +54523,8 @@ fn reifiedTuple(s: *Sema, i: Inst.Index, a: InlineArray) !Local {
             },
             .operand => |item| blk: {
                 if (item.scope != null or item.ref.toIndex() != null) return error.UnsupportedSignature;
-                const scalar = try Program.Scalar.fromRef(item.ref);
+                const value: Program.TypeValue = .{ .ref = item.ref };
+                const scalar: Program.Scalar = if (item.ref == .void_type) .void_value else try value.scalar();
                 try name.writer.print("{s};", .{@tagName(item.ref)});
                 layout.* = scalar.layout();
                 break :blk .{ .scalar = scalar };
@@ -64033,6 +64037,14 @@ fn typeInfoField(s: *Sema, field: Inst.Field) !?Local {
     return payload;
 }
 
+// A resolved @Tuple has record storage but no struct declaration. Reflection
+// and structural comparisons use the same fields as a tuple parameter.
+fn structSchema(s: *Sema, fields: Program.StructFields) !Program.StructFields {
+    if (fields != .record or fields.record.ty.kind != .tuple) return fields;
+    const tuple = try s.parameterFields(fields.record.ty);
+    return .{ .tuple = .{ .count = tuple.len, .fields = tuple } };
+}
+
 fn infoPayload(s: *Sema, binding: Local) !Local {
     if (binding == .inferred_set) return .{ .error_set_info = try Program.ErrorSet.inferredNames(&binding.inferred_set.file.program, binding.inferred_set.func, s.arena) };
     if (binding == .pair_array_type or binding == .inline_array_type) return binding;
@@ -64046,7 +64058,7 @@ fn infoPayload(s: *Sema, binding: Local) !Local {
     if (binding == .nominal_type and binding.nominal_type.pointer_mutable != null) return binding;
     if (binding == .pointer_info or binding == .function_pointer_type or binding == .record_pointer_type or binding == .indirect_type) return binding;
     if (binding == .reflected_pointer) return .{ .pointer_info = binding.reflected_pointer };
-    if (binding == .struct_type) return .{ .struct_info = binding.struct_type };
+    if (binding == .struct_type) return .{ .struct_info = try s.structSchema(binding.struct_type) };
     if (binding != .type_value) return error.UnsupportedExpression;
     return switch (binding.type_value) {
         .vector => |v| .{ .vector_info = v },

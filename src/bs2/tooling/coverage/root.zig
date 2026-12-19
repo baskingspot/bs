@@ -454,6 +454,15 @@ const Report = struct {
             .target = r.target,
         };
         if (r.target) |target| {
+            // Select a file root by declaration, just as in a sweep. A
+            // substring filter would also compile every unnamed sibling.
+            if (!zir.hasCompileErrors()) {
+                const tests = try runner.discoverFile(arena, &zir, 0, Dir.path.basename(path), &.{});
+                for (tests) |t| if (std.mem.eql(u8, t.name, target)) {
+                    _ = try root.exact(t);
+                    return;
+                };
+            }
             switch (try root.link(null, .{ .filters = &.{target} })) {
                 .linked => {},
                 .blocked => |err| {
@@ -971,6 +980,27 @@ test "JSONL never builds the imported batch for a single root test" {
     try report.measure(arena.allocator(), testing.allocator, testing.io, tmp.dir, "root.zig");
     try testing.expectEqual(0, report.compiled);
     try testing.expectEqual(1, report.outcomes.get(.pass));
+}
+
+test "exact root selection excludes unnamed siblings" {
+    if (!native) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "model.zig", .data =
+        \\test { unreachable; }
+        \\test "selected" {}
+    });
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var rows = Io.Writer.Allocating.init(arena.allocator());
+    var dependencies: DependencySyntax = .{};
+    var report: Report = .{ .dependencies = &dependencies, .mode = .execute, .jsonl = &rows.writer, .target = "model.test.selected" };
+    defer report.dependencies.deinit(testing.allocator);
+    try report.measure(arena.allocator(), testing.allocator, testing.io, tmp.dir, "model.zig");
+    try testing.expectEqualStrings(
+        \\{"path":"model.zig","name":"model.test.selected","result":"pass","blocker":null}
+        \\
+    , rows.written());
 }
 
 test "namespace selection requires one exact test, not a substring match" {
