@@ -2038,6 +2038,68 @@ test "slice reflection checks the active payload and computed optional type" {
     try testing.expectError(error.TypeMismatch, session.beginFiles(&reflectionFiles(prefix ++ "const z: ?u8 = end([:0]u16); return z.?; }"), "start"));
 }
 
+test "reified integer aliases in signatures observe their defining width" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const root =
+        \\const ErrInt = @Int(.unsigned, @sizeOf(anyerror) * 8);
+        \\const Word = @Int(.signed, @import("width.zig").bits);
+        \\fn read() !ErrInt { return 513; }
+        \\fn negate(x: Word) Word { return -x; }
+        \\export fn start() u32 {
+        \\    const n = read() catch return 1;
+        \\    if (n != 513 or @sizeOf(ErrInt) != 2 or @bitSizeOf(ErrInt) != 16) return 2;
+        \\    if (negate(3) != -3) return 3;
+        \\    return @bitSizeOf(Word) + @sizeOf(Word) * 100;
+        \\}
+    ;
+    const widths = [_][:0]const u8{
+        "pub const bits = 13;",
+        "pub const bits = 14;",
+        "pub const bits = 24;",
+        "pub const bits = 64;",
+        "pub const bits = 32 * 2;",
+    };
+    // Only read survives a width change, even within one storage size.
+    for (widths, [_]u32{ 213, 214, 424, 864, 864 }, [_]usize{ 0, 1, 1, 1, 3 }) |width, expected, reused| {
+        try tests.checkFiles(&s, &.{ .{ .path = "root.zig", .bytes = root }, .{ .path = "width.zig", .bytes = width } }, "start", expected);
+        try testing.expectEqual(reused, s.committed.?.reused);
+    }
+}
+
+test "reified integer aliases preserve zero and wide layouts" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Zero = @Int(.unsigned, 0);
+        \\const Wide = @Int(.unsigned, 73);
+        \\const Long = @Int(.unsigned, 129);
+        \\const Huge = @Int(.signed, 65535);
+        \\fn echo(x: Wide) !Wide { return x; }
+        \\fn copy(x: Long) Long { return x; }
+        \\fn zero() Zero { return 0; }
+        \\export fn start() u32 {
+        \\    if (zero() != 0 or @sizeOf(Zero) != 0) return 1;
+        \\    if (@bitSizeOf(Huge) != 65535 or @sizeOf(Huge) != 8192) return 2;
+        \\    const x = echo(0x10000000000000002) catch return 3;
+        \\    if (x != 0x10000000000000002 or @sizeOf(Wide) != 16) return 4;
+        \\    if (copy(1 << 128) != 1 << 128 or @sizeOf(Long) != 32) return 5;
+        \\    return 42;
+        \\}
+    , "start", 42);
+}
+
+test "reified integer aliases reject invalid signatures" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const tail = "); fn read() T { return 0; } export fn start() u8 { return read(); }";
+    try testing.expectError(error.OutOfRange, s.begin("const T = @Int(.unsigned, -1" ++ tail, "start"));
+    try testing.expectError(error.OutOfRange, s.begin("const T = @Int(.unsigned, 65536" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("const T = @Int(.unsigned, true" ++ tail, "start"));
+    try testing.expectError(error.TypeMismatch, s.begin("const T = @Int(.wrong, 8" ++ tail, "start"));
+    try testing.expectError(error.UnsupportedSignature, s.begin("const T = @Int(.signed, 0" ++ tail, "start"));
+}
+
 test "a type argument selected by a switch preserves signedness and width" {
     var heap = tests.simulationHeap();
     defer assert(heap.deinit() == 0);

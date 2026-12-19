@@ -5991,7 +5991,7 @@ pub const Signature = struct {
         return sig.instance.len != 0 and sig.instance[index] == .shared_table;
     }
 
-    fn indirectInteger(sig: *Signature, index: usize, int: Int) Scalar {
+    pub fn indirectInteger(sig: *Signature, index: usize, int: Int) Scalar {
         sig.indirect_ints.set(index);
         return .{ .integer = int };
     }
@@ -6451,6 +6451,7 @@ fn namedErrorResult(p: *const Program, ref: Inst.Ref, set: ?ErrorSet, resolver: 
     return switch (payload) {
         .record => |record| .{ .error_record = .{ .payload = record, .errors = set } },
         .scalar => |scalar| try Result.errorScalar(scalar, set),
+        .wide => |int| if (int.isWordPair()) .{ .error_wide = .{ .payload = int, .errors = set } } else error.UnsupportedSignature,
         else => error.UnsupportedSignature,
     };
 }

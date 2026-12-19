@@ -10507,7 +10507,10 @@ const NamedParams = struct {
             params.result = value.enum_type;
             break :blk tag;
         };
-        if (int.bits() > 64) return error.UnsupportedSignature;
+        if (int.bits() > 64) {
+            if (optional) return error.UnsupportedSignature;
+            return .{ .wide = int };
+        }
         return .{ .scalar = if (optional) .{ .optional = .{ .integer = int } } else .{ .integer = int } };
     }
 
@@ -10798,6 +10801,11 @@ const NamedParams = struct {
                 return .{ .scalar = ty };
             },
             .integer => |ty| if (ty.bits() <= 64) ty else blk: {
+                if (params.file.program.backingQuery(ref.toIndex().?) == null) {
+                    if (passing.* != .value or sig.c_abi) return error.UnsupportedSignature;
+                    if (ty.isWordPair()) break :blk ty;
+                    return .{ .scalar = sig.indirectInteger(index, ty) };
+                }
                 params.records[index] = .{ .integer = ty };
                 break :blk usize_type;
             },
@@ -11039,7 +11047,9 @@ fn resolvedType(s: *Sema, owner: *const Files.File, target: names.Path, call: ?*
         return .{ .enum_type = try s.fileEnum(def.file, i, def.enum_name) };
     }
     const p = &def.file.program;
-    const ty: NamedType = if (def.ref.toIndex() != null and p.tag(def.ref.toIndex().?) == .vector_type)
+    const ty: NamedType = if (def.reified_int) |int|
+        .{ .integer = int }
+    else if (def.ref.toIndex() != null and p.tag(def.ref.toIndex().?) == .vector_type)
         .{ .vector = try p.literalVector(def.ref.toIndex().?) }
     else if (try sliceAlias(p, def.ref)) |info|
         .{ .slice = info }
@@ -11058,6 +11068,7 @@ fn resolvedType(s: *Sema, owner: *const Files.File, target: names.Path, call: ?*
             .read = .{ .target = try target.clone(s.arena), .source = .constant, .order = s.next_order, .value = .{ .type_value = switch (ty) {
                 .vector => |v| .{ .vector = v },
                 .slice => |info| .{ .pointer = info },
+                .integer => |int| (try integerTypeValue(int)).type_value,
                 else => .{ .ref = def.ref },
             } } },
             .reached = reached.items,
@@ -11070,6 +11081,7 @@ fn resolvedType(s: *Sema, owner: *const Files.File, target: names.Path, call: ?*
 const TypeDefinition = struct {
     file: *const Files.File,
     ref: Inst.Ref,
+    reified_int: ?Int = null,
     is_info: bool = false,
     is_source_location: bool = false,
     baseline: Ast.Node.Index = .root,
@@ -11149,12 +11161,16 @@ fn typeDefinition(s: *Sema, owner: *const Files.File, target: names.Path, reache
         };
         const ref = try file.program.result(body);
         if (ref.toIndex() == null and body.len == 1) return .{ .file = file, .ref = ref };
-        if (ref.toIndex()) |i| if (file.program.tag(i) == .field_type_ref) {
+        if (ref.toIndex()) |i| if (file.program.tag(i) == .field_type_ref or file.program.tag(i) == .reify_int) {
             var walk: ScalarWalk = .{ .reached = reached.* };
             const value = try s.resolveScalar(bound, &walk, 0);
             reached.* = walk.reached;
-            if (value != .type_value or value.type_value != .ref) return error.UnsupportedSignature;
-            return .{ .file = file, .ref = value.type_value.ref };
+            if (value != .type_value) return error.UnsupportedSignature;
+            return switch (value.type_value) {
+                .ref => |ty| .{ .file = file, .ref = ty },
+                .small, .layout_int => |int| .{ .file = file, .ref = ref, .reified_int = int },
+                else => error.UnsupportedSignature,
+            };
         };
         if (body.len == 2 and body[0].toRef() == ref and file.program.tag(body[0]) == .block) {
             const initializer = if (parent) |ns| blk: {
