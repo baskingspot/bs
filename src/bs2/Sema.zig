@@ -28262,7 +28262,7 @@ fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.
         const known_success = codes.count() == 0 or s.knownInt(.typed(byte, status)) == 0;
         if (use == .discard and known_success) return false;
         const labels: SwitchLabels = .{ .sema = s, .owner = block, .ty = .{ .errors = codes } };
-        const binding = use == .binding and call.ty == .error_scalar;
+        const binding = use == .binding and (call.ty == .error_scalar or (call.ty == .error_slice and !call.ty.error_slice.optional));
         if (use == .binding and !binding and success.body.len != 1) return error.UnsupportedBody;
         const address = success.operand_is_ref and (body.len == 1 or p.tag(body[0]) == .ref_deref);
         if (binding and known_success) {
@@ -44162,6 +44162,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
     var peer: Operand = .{ .literal = 0 };
     var word: ?Program.Scalar = null;
     var enumeration: ?*const Enum = null;
+    var plain_enum: ?*const Enum = null;
     var has_null = false;
     var aggregate_join: ?AggregateJoin = null;
     var sequences: ?[]Sequence = null;
@@ -44238,6 +44239,11 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
             aggregate_join = try AggregateJoin.resolve(s, peers);
         }
         const ref = if (aggregate_join) |j| try j.arm(s, value) else switch (value) {
+            .enum_value => |e| blk: {
+                if (plain_enum) |prev| if (prev != e.ty) return error.TypeMismatch;
+                plain_enum = e.ty;
+                break :blk e.ref;
+            },
             .optional_enum => |e| blk: {
                 if (enumeration) |prev| if (prev != e.ty) return error.TypeMismatch;
                 enumeration = e.ty;
@@ -44261,7 +44267,8 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
         try s.beginElse(split);
     }
     arms.len = live;
-    if (enumeration != null and word != null) return error.TypeMismatch;
+    if (enumeration != null and (word != null or plain_enum != null)) return error.TypeMismatch;
+    if (plain_enum != null and word != null) return error.TypeMismatch;
     try s.bindSwitchCapture(key, sw, sw.fallback);
     if (live == 0) return context.value(s, sw.fallback.result, depth + 1);
     if (sequences) |items| {
@@ -44311,6 +44318,8 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
         if (sw.fallback.result == .undef) {
             const ty: Program.Scalar = if (enumeration) |e|
                 .{ .optional = .{ .integer = e.tag } }
+            else if (plain_enum) |e|
+                .{ .integer = e.tag }
             else if (word) |t|
                 t
             else if (peer == .value)
@@ -44327,6 +44336,12 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
             const width = Program.floatWidth(target).?;
             break :fallback .{ Program.Scalar{ .float = width }, try s.coerceFloat(other, width) };
         }
+        if (other == .enum_value) {
+            if (word != null or enumeration != null or (plain_enum != null and plain_enum.? != other.enum_value.ty)) return error.TypeMismatch;
+            plain_enum = other.enum_value.ty;
+            break :fallback .{ Program.Scalar{ .integer = plain_enum.?.tag }, other.enum_value.ref };
+        }
+        if (plain_enum != null) return error.TypeMismatch;
         if (other == .optional_enum) {
             if (word != null or (enumeration != null and enumeration.? != other.optional_enum.ty)) return error.TypeMismatch;
             enumeration = other.optional_enum.ty;
@@ -44346,7 +44361,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
         if (arm.undef) {
             s.values.items[jump.value] = undefinedWord(result);
         } else if (arm.integer) |value| {
-            if (result != .integer) return error.TypeMismatch;
+            if (result != .integer or plain_enum != null) return error.TypeMismatch;
             switch (value) {
                 .literal => |n| s.values.items[jump.value] = try s.constant(n, result.integer),
                 .value => |v| jump.sign_extend = Program.storageWidth(v.ty) != result.storage() and v.ty.signedness() == .signed,
@@ -44354,6 +44369,7 @@ fn switchArms(s: *Sema, key: Operand, original: switch_cases.Switch, depth: u32,
         }
         ref = try s.merge(arm.split, arm.yes, try s.endArm(ref), result.storage());
     }
+    if (plain_enum) |ty| return .{ .enum_value = .{ .ty = ty, .ref = ref } };
     if (enumeration) |ty| return .{ .optional_enum = .{ .ty = ty, .ref = ref } };
     return .typed(result, ref);
 }

@@ -7,6 +7,44 @@ const memory = @import("memory");
 const Session = @import("Session.zig");
 const tests = @import("tests.zig");
 
+test "a switch joins values of a distinct result enum at its tag width" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Input = enum { a, b, c, d };
+        \\const Output = enum(u16) { a = 513, b = 257 };
+        \\fn pick(input: Input) u16 {
+        \\    const out: Output = switch (input) {
+        \\        .a => .a,
+        \\        .b => .b,
+        \\        .c, .d => unreachable,
+        \\    };
+        \\    return @backingInt(out);
+        \\}
+        \\export fn start() u16 { return pick(.a) + 2 * pick(.b); }
+    , "start", 1027);
+}
+
+test "a catch switch joins a returned slice with a recovery string" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const Mode = enum { first, second };
+        \\fn read(ok: bool) error{Short}![]const u8 {
+        \\    if (!ok) return error.Short;
+        \\    return "good";
+        \\}
+        \\fn render(mode: Mode) error{Short}![]const u8 {
+        \\    return switch (mode) { .first => read(true), .second => read(false) };
+        \\}
+        \\fn size(mode: Mode) usize {
+        \\    const text = render(mode) catch |err| switch (err) { error.Short => "bad" };
+        \\    return text.len + text[0];
+        \\}
+        \\export fn start() usize { return 2 * size(.first) + size(.second); }
+    , "start", 315);
+}
+
 test "loop switch pointer captures update the payload and carry writes across edits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
