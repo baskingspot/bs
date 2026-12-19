@@ -5901,6 +5901,12 @@ fn statementsBeforeReturn(s: *Sema, statements: []const Ast.Node.Index, body: []
         };
         if (ref.toIndex()) |block| if (p.tag(block) == .block and try s.errorLoopBinding(block, init_node, depth)) continue;
         if (isCapture(p.tree, init_node)) {
+            if (s.value_block) |target| if (count == statements.len and valueTarget(p, body) == @backingInt(target) and
+                p.tag(ref.toIndex() orelse return unsupported) == .switch_block_err_union)
+            {
+                if (try s.capturedCatch(init_node, ref, result, depth, .{ .value_tail = body[index + 1 ..] })) return true;
+                continue;
+            };
             const tail: ?LabelTail = if (label) |scope| .{ .scope = scope, .statements = statements[count..], .body = body[index + 1 ..] } else null;
             if (try s.capturedCatch(init_node, ref, result, depth, .{ .binding = tail })) return true;
             if (label != null and label.?.ends_break) return false;
@@ -30976,7 +30982,11 @@ fn callWithErrorNames(s: *Sema, i: Inst.Index, depth: u32) !struct { Emitted, *E
 }
 
 fn yieldsValue(p: *const Program, arm: switch_cases.Arm) bool {
-    return p.tag(arm.body[arm.body.len - 1]) == .@"break";
+    return !arm.terminal_statements and p.tag(arm.body[arm.body.len - 1]) == .@"break";
+}
+
+fn breaksLabel(p: *const Program, arm: switch_cases.Arm) bool {
+    return arm.terminal_statements and p.tag(arm.body[arm.body.len - 1]) == .@"break";
 }
 
 fn catchDefault(s: *Sema, key: Typed, cases: []const switch_cases.Case) !ir.Ref {
@@ -31040,6 +31050,10 @@ fn catchBinding(s: *Sema, block: Inst.Index, call: *const Emitted, status: ir.Re
     }
     // A terminal prong's narrower capture is not live on the recovery edges.
     try s.locals.put(s.arena, capture, original);
+    if (count == 0) {
+        try s.bindConst(ref, try context.value(s, payload, depth + 1));
+        return false;
+    }
     sw.cases = values[0..count];
     // Keep an inline return outside the value join. Evaluate its condition
     // only on the matching error, then leave the else operand in that prong.
@@ -31200,7 +31214,7 @@ fn resumeTrace(s: *Sema, saved: ?ir.Ref, terminated: bool) !bool {
     return terminated;
 }
 
-const CatchUse = union(enum) { discard, statement, binding: ?LabelTail, returned, inplace };
+const CatchUse = union(enum) { discard, statement, binding: ?LabelTail, value_tail: []const Inst.Index, returned, inplace };
 
 fn capturedCatch(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.Result, depth: u32, use: CatchUse) !bool {
     const p = &s.file.program;
@@ -31218,6 +31232,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
     const p = &s.file.program;
     const block = ref.toIndex() orelse return error.UnsupportedBody;
     if (p.tag(block) == .switch_block_err_union) {
+        const binds = use == .binding or use == .value_tail;
         const sw = p.zir.getSwitchBlock(block);
         const success = sw.non_err_case.?;
         if (sw.catch_or_if_src_node_offset.unwrap().?.toAbsolute(s.baseline) != node or success.capture == .none or
@@ -31238,7 +31253,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
             if (use == .inplace) {
                 const dest = cast.dest_type.toIndex() orelse return error.UnsupportedBody;
                 if (p.tag(dest) != .extended or p.data(dest).extended.opcode != .inplace_arith_result_ty) return error.UnsupportedBody;
-            } else if (use != .binding) {
+            } else if (!binds) {
                 if (use != .returned) return error.UnsupportedBody;
                 if (cast.dest_type.toIndex()) |dest| if (p.tag(dest) != .ret_type) return error.UnsupportedBody;
             }
@@ -31247,7 +31262,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         }
         // A value binding evaluates the whole success expression in its
         // arm. The other paths below forward just the original payload.
-        if (use != .binding or success.operand_is_ref) {
+        if (!binds or success.operand_is_ref) {
             if (success.operand_is_ref and body.len == 2 and (p.tag(body[0]) == .deref or p.tag(body[0]) == .ref_deref) and payload == body[0].toRef()) {
                 payload = p.data(body[0]).un_node.operand;
             } else if (body.len != 1) return error.UnsupportedBody;
@@ -31266,8 +31281,9 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         const known_success = codes.count() == 0 or s.knownInt(.typed(byte, status)) == 0;
         if (use == .discard and known_success) return false;
         const labels: SwitchLabels = .{ .sema = s, .owner = block, .ty = .{ .errors = codes } };
-        const binding = use == .binding and (call.ty == .error_scalar or (call.ty == .error_slice and !call.ty.error_slice.optional));
-        if (use == .binding and !binding and success.body.len != 1) return error.UnsupportedBody;
+        const value_binding = binds and (call.ty == .error_scalar or (call.ty == .error_slice and !call.ty.error_slice.optional));
+        if (binds and !value_binding and success.body.len != 1) return error.UnsupportedBody;
+        const binding = value_binding or use == .value_tail;
         const address = success.operand_is_ref and (body.len == 1 or p.tag(body[0]) == .ref_deref);
         if (binding and known_success) {
             const context: ArmContext = .{ .capture = .{ .call = &call, .block = ref, .success = try p.result(success.body) } };
@@ -31282,6 +31298,7 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         const mode: switch_cases.Mode = switch (use) {
             .statement => .error_statement,
             .returned => .catch_return,
+            .value_tail => .{ .catch_label = s.value_block.? },
             else => if (binding) .catch_return else .returns,
         };
         const cases = try decodeLabels(labels, depth, mode);
@@ -31324,9 +31341,37 @@ fn capturedArms(s: *Sema, node: Ast.Node.Index, ref: Inst.Ref, result: Program.R
         }
         if (cases.fallback.result == .void_value) return error.UnsupportedBody;
         var recovers = yieldsValue(p, cases.fallback);
+        var escapes = breaksLabel(p, cases.fallback);
         for (cases.cases) |case| {
             if (case.arm.result == .void_value) return error.UnsupportedBody;
             recovers = recovers or yieldsValue(p, case.arm);
+            escapes = escapes or breaksLabel(p, case.arm);
+        }
+        if (binding and !value_binding and recovers) return error.UnsupportedBody;
+        if (escapes) {
+            // The catch's success binding and tail run only on paths that
+            // didn't break to the label. Close those edges at its final break.
+            var value: LoopValue = .{ .depth = depth, .arg_type = null };
+            var dest: InlineLoop = .{ .parent = s.inline_loop, .target = s.value_block.?, .step = null, .base = s.value_base, .value = &value, .runtime_depth = s.runtime_depth };
+            s.inline_loop = &dest;
+            defer s.inline_loop = dest.parent;
+            const pending = s.early_returns.items.len;
+            if (try s.catchBinding(block, &call, status, cases, result, handler, depth)) {
+                const exit = s.inline_transfer orelse return true;
+                if (exit.loop != &dest) return error.UnsupportedBody;
+                s.inline_transfer = null;
+                s.variables = exit.vars;
+                value.ref = exit.ref.?;
+            } else {
+                if (pending != s.early_returns.items.len) return error.UnsupportedBody;
+                const tail = use.value_tail;
+                if (try s.statementsBeforeReturn(&.{}, tail, result, depth, null)) return error.UnsupportedBody;
+                value.ref = try value.arm(s, try p.result(tail));
+                try s.leaveScope(dest.base);
+            }
+            try dest.finish(s);
+            try s.bindConst(dest.target.toRef(), value.result());
+            return true;
         }
         if (binding and (recovers or (!address and success.body.len != 1))) return s.catchBinding(block, &call, status, cases, result, handler, depth);
         const edge = try s.compare(.neq, status, try s.coerce(.{ .literal = 0 }, byte), byte);

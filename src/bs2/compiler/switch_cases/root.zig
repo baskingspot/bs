@@ -320,7 +320,7 @@ pub fn directExit(zir: Zir, body: []const Inst.Index, tag: Inst.Tag) ?Inst.Index
     return last;
 }
 
-pub const Mode = union(enum) { expression, inferred, return_expression, returns, error_statement, statement, known_statement, loop_statement, dispatch, inline_loop, catch_return, break_value: Inst.Index, break_operand: Inst.Index };
+pub const Mode = union(enum) { expression, inferred, return_expression, returns, error_statement, statement, known_statement, loop_statement, dispatch, inline_loop, catch_return, catch_label: Inst.Index, break_value: Inst.Index, break_operand: Inst.Index };
 
 /// A switch continue replaces the operand. A break (including AstGen's
 /// implicit prong break) supplies the result instead. Neither may consume
@@ -365,7 +365,7 @@ pub fn decodeCases(arena: Allocator, zir: Zir, i: Inst.Index, max_items: u32, la
     const by_value = mode == .dispatch or (value_operand and mode != .inline_loop);
     const specialize = (scalar or closed_tags != null) and mode != .dispatch;
     const inline_else = (specialize or (open_tags != null and mode != .dispatch)) and block.else_case != null and block.else_case.?.is_inline;
-    const recovery = tag == .switch_block_err_union and mode == .catch_return;
+    const recovery = tag == .switch_block_err_union and (mode == .catch_return or mode == .catch_label);
     const residual = if (block.else_case) |fallback| catching and fallback.capture == .by_val and
         !(recovery and zir.instructions.items(.tag)[@backingInt(fallback.body[fallback.body.len - 1])] == .@"break") else false;
     const other: ?Arm = if (block.else_case) |fallback| blk: {
@@ -791,7 +791,8 @@ const Reader = struct {
             const last = r.zir.instructions.items(.tag)[@backingInt(raw[raw.len - 1])];
             reader.mode = if (last == .@"break") .expression else .returns;
         }
-        const exits = reader.mode == .returns or reader.mode == .catch_return or reader.mode == .error_statement;
+        const recovery = r.mode == .catch_return or r.mode == .catch_label;
+        const exits = reader.mode == .returns or recovery or reader.mode == .error_statement;
         const catching = r.zir.instructions.items(.tag)[@backingInt(r.target)] == .switch_block_err_union or r.mode == .error_statement;
         if (forwarding and (!exits or body.len == 0)) return error.UnsupportedExpression;
         if (forwarding and r.forward(body, capture)) return .init(body, capture, index);
@@ -832,10 +833,12 @@ const Reader = struct {
             // AstGen splits a return with errdefer into two cleanup paths.
             // Sema validates both paths and lowers their shared operand once.
             const cleanup = end.tag == .condbr and body.len >= 2 and r.zir.instructions.items(.tag)[@backingInt(body[body.len - 2])] == .ret_is_non_err;
-            if (end.tag == .ret_node or end.tag == .ret_load or end.tag == .ret_err_value or end.tag == .@"unreachable" or end.tag == .panic or cleanup or (catching and end.tag == .condbr))
+            const leaves_label = end.tag == .@"break" and r.mode == .catch_label and
+                r.zir.extraData(Inst.Break, end.data.@"break".payload_index).data.block_inst == r.mode.catch_label;
+            if (leaves_label or end.tag == .ret_node or end.tag == .ret_load or end.tag == .ret_err_value or end.tag == .@"unreachable" or end.tag == .panic or cleanup or (catching and end.tag == .condbr))
                 return .{ .body = body, .result = body[body.len - 1].toRef(), .index = index, .terminal_statements = true, .forwarded_error = null };
             if (forwarding) return error.UnsupportedExpression;
-            if (end.tag == .@"break" and r.mode == .catch_return) break :blk try r.result(body, .@"break");
+            if (end.tag == .@"break" and recovery) break :blk try r.result(body, .@"break");
             if (end.tag == .@"break") return r.statementArm(body, index);
             return error.UnsupportedBody;
         } else try reader.result(body, .@"break");

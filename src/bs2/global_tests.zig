@@ -1557,6 +1557,44 @@ test "a labeled value unwinds only the scopes crossed by each exit" {
     }
 }
 
+test "a captured catch can skip a record binding and break to its enclosing label" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\var events: u32 = 0;
+        \\fn mark(id: u32) void { events = events * 10 + id; }
+        \\const Info = struct { kind: u8, size: usize };
+        \\fn read(path: u8) error{Missing,Bad,Done}!Info {
+        \\    mark(5);
+        \\    if (path == 1) return error.Missing;
+        \\    if (path == 2) return error.Bad;
+        \\    if (path == 3) return error.Done;
+        \\    return .{ .kind = 7, .size = 42 };
+        \\}
+        \\fn check(kind: u8) bool { mark(6); return kind == 7; }
+        \\fn work(path: u8) error{Bad}!u8 {
+        \\    defer mark(1);
+        \\    errdefer mark(2);
+        \\    const found = out: {
+        \\        defer mark(3);
+        \\        errdefer mark(4);
+        \\        const info = read(path) catch |err| switch (err) {
+        \\            error.Missing => { mark(7); break :out false; },
+        \\            error.Done => return 3,
+        \\            else => |e| return e,
+        \\        };
+        \\        break :out check(info.kind);
+        \\    };
+        \\    mark(8);
+        \\    return if (found) 1 else 2;
+        \\}
+        \\export fn start() u8 { const n = work(
+    ;
+    inline for (.{ "0", "1", "2", "3" }, .{ "56381", "57381", "54321", "531" }, .{ 1, 2, 9, 3 }) |path, trace, expected| {
+        try tests.checkSource(&s, source ++ path ++ ") catch 9; if (events != " ++ trace ++ ") return 0; return n; }", "start", expected);
+    }
+}
+
 test "void error exits run only the actions registered before each guard" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
