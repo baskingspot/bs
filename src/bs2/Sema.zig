@@ -24621,7 +24621,7 @@ const PackedPointer = struct {
     fn coerce(self: PackedPointer, q: LayoutQuery, ty: @FieldType(Inst.Data, "ptr_type"), depth: u32) !PackedPointer {
         const flags = ty.flags;
         if (flags.is_mutable and !self.writable) return error.TypeMismatch;
-        if (!flags.is_mutable or flags.is_allowzero or flags.is_volatile or flags.has_addrspace or flags.has_sentinel) return error.UnsupportedSignature;
+        if (flags.is_allowzero or flags.is_volatile or flags.has_addrspace or flags.has_sentinel) return error.UnsupportedSignature;
         const zir = &q.file.program.zir;
         const extra = zir.extraData(Inst.PtrType, ty.payload_index);
         const child = extra.data.elem_type;
@@ -24634,11 +24634,12 @@ const PackedPointer = struct {
         if (self.slot.ty == .integer) {
             if (self.slot.ty.integer != try (try q.sema.boundType(child)).integer()) return error.TypeMismatch;
         } else {
-            if (self.slot.ty != .record or self.carrier != self.slot.ty.record.carrier) return error.TypeMismatch;
+            if (self.slot.ty != .record) return error.TypeMismatch;
             const record = try q.sema.localPackedType(child) orelse return error.TypeMismatch;
             if (!std.meta.eql(record.def, self.slot.ty.record.def)) return error.TypeMismatch;
         }
         var result = self;
+        result.writable = flags.is_mutable;
         result.alignment = if (flags.has_align) try q.sema.explicitAlignment(zir.refSlice(extra.end, 1)[0]) else null;
         const natural: std.mem.Alignment = .fromByteUnits(host.alignment);
         if ((result.alignment orelse natural).compare(.gt, self.alignment orelse natural)) return error.TypeMismatch;

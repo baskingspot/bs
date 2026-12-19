@@ -649,6 +649,27 @@ test "typed packed pointers retain the declaration of their pointee" {
     , "probe"));
 }
 
+test "typed nested record pointers retain the padded host and weaken alignment" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const prefix =
+        \\const Pair = packed struct { a: u7, b: u8 };
+        \\const Word = packed struct { lo: u5, pair: Pair, hi: u4 };
+        \\export fn probe() u32 {
+        \\    var word: Word = @bitCast(@as(u24, 0xaffff3));
+        \\    const pair: *align(2:5:4) Pair = &word.pair;
+        \\    pair.* = .{ .a = 9, .b = 0x52 };
+        \\    pair.b += 1;
+        \\    const read: *align(1:5:4) const Pair = pair;
+    ;
+    try tests.checkSource(&s, prefix ++
+        \\    if (@TypeOf(&read.b) != *align(1:12:4) const u8 or read.b != 0x53) return 0;
+        \\    return @as(u24, @bitCast(word));
+        \\}
+    , "probe", 0xa53133);
+    try testing.expectError(error.TypeMismatch, s.begin(prefix ++ "read.b = 8; return 0; }", "probe"));
+}
+
 test "a fully undefined packed literal has a type but no backing bits" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
