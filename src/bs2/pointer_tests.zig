@@ -957,6 +957,43 @@ test "wrapped scalar pointer casts preserve the backing storage" {
     try tests.checkSource(&s, prefix ++ "@alignCast(p)" ++ suffix, "start", error.ReachedUnreachable);
 }
 
+test "named tuple pointers coerce saved fields to the destination slice element" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const body =
+        \\fn read(n: u8, text: []const u8) u16 {
+        \\    var current = n;
+        \\    const a = &.{ current, 301, 7 };
+        \\    current = 0;
+        \\    const nums: []const u16 = a;
+        \\    const wide: []const u32 = a;
+        \\    if (wide[0] != n or wide[1] != 301 or wide[2] != 7) return 2;
+        \\    const b = &.{ text, "!", "three" };
+        \\    const words: []const []const u8 = b;
+        \\    if (nums.len != 3 or words.len != 3) return 0;
+        \\    if (words[0].len != text.len or words[1].len != 1 or words[2].len != 5) return 1;
+        \\    return nums[0] + nums[1] + nums[2] + words[0][1] + words[1][0] + words[2][4];
+        \\}
+    ;
+    try tests.checkSource(&s, body ++ "export fn start() u16 { return read(13, \"az\"); }", "start", 577);
+    try tests.checkSource(&s, body ++ "export fn start() u16 { return read(29, \"abc\"); }", "start", 569);
+    try tests.checkSource(&s, body ++ "export fn start() u16 { return comptime read(29, \"abc\"); }", "start", 569);
+    try testing.expectError(error.TypeMismatch, s.begin(
+        \\export fn start() u8 {
+        \\    const p = &.{ "a", "bc" };
+        \\    const words: []const []u8 = p;
+        \\    return words[0][0];
+        \\}
+    , "start"));
+    try testing.expectError(error.UnsupportedBody, s.begin(
+        \\fn leak(x: u8) []const u8 {
+        \\    const p = &.{ x, 17 };
+        \\    return p;
+        \\}
+        \\export fn start() u8 { return leak(1)[0]; }
+    , "start"));
+}
+
 test "tuple pointer peers drop slice sentinels in either order and keep optional absence" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

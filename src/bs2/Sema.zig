@@ -40273,12 +40273,13 @@ fn vectorNumbers(s: *Sema, array: aggregate.ArrayInit, depth: u32, ty: Program.V
 // order once, rather than borrowing tuple layout or replaying initializers.
 fn tuplePointer(s: *Sema, fields: []const Local) !Local {
     if (fields.len == 0) return s.emptyTuplePointer();
-    const ty, _ = s.localWord(fields[0]) catch return error.TypeMismatch;
+    // Mixed fields need the destination element type before they have a stride.
+    const ty, _ = s.localWord(fields[0]) catch return .{ .tuple_ref = fields };
     if (ty == .optional) return error.UnsupportedSignature;
     var all_constant = true;
     for (fields) |field| {
-        const t, const word = s.localWord(field) catch return error.TypeMismatch;
-        if (!std.meta.eql(ty, t)) return error.TypeMismatch;
+        const t, const word = s.localWord(field) catch return .{ .tuple_ref = fields };
+        if (!std.meta.eql(ty, t)) return .{ .tuple_ref = fields };
         all_constant = all_constant and s.values.items[word].kind == .constant;
     }
     const elem: Program.Element = .{ .scalar = ty };
@@ -40299,6 +40300,28 @@ fn tuplePointer(s: *Sema, fields: []const Local) !Local {
         _ = try s.add(.{ .width = ty.storage(), .kind = .{ .store = .{ .ptr = seq.ptr, .offset = @intCast(index * stride), .value = word } } });
     };
     return .{ .tuple_pointer = arrayAddress(seq).sequence };
+}
+
+fn tupleSlice(s: *Sema, arg: Inst.Ref, fields: []const Local, elem: Program.Element) !Local {
+    if (elem != .scalar and elem != .slice) return error.TypeMismatch;
+    const array = try s.arrayStorage(elem, fields.len, null);
+    const stride = elem.layout().size;
+    for (fields, 0..) |field, index| {
+        const offset: u32 = @intCast(index * stride);
+        if (elem == .scalar) {
+            try s.initArrayScalar(array.ptr, offset, elem.scalar, field);
+            continue;
+        }
+        if (field != .sequence or field.sequence.array) return error.TypeMismatch;
+        const child = elem.slice;
+        const seq = try s.coerceSequence(arg, field.sequence, .{
+            .elem = child.element(),
+            .passing = .forSlice(!child.writable, child.sentinel != null),
+            .sentinel_bits = child.sentinel,
+        });
+        try s.storePair(array.ptr, offset, seq.ptr, seq.len);
+    }
+    return arrayAddress(array);
 }
 
 fn emptyTuplePointer(s: *Sema) !Local {
@@ -44546,6 +44569,7 @@ fn borrowSource(s: *Sema, arg: Inst.Ref, target: Program.Result.Slice, depth: u3
     const address = isAddress(p, i);
     // A named address already holds the pointer, even when AstGen reuses the initializer.
     if (s.locals.get(arg)) |local| {
+        if (local == .tuple_ref and target.passing.isSlice()) return s.tupleSlice(arg, local.tuple_ref, target.elem);
         if (address and local == .sequence and local.sequence.array_ptr) return local;
         if (local == .undef and local.undef == .array_pointer and target.passing.isSlice()) {
             const a = local.undef.array_pointer;
