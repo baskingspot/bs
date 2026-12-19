@@ -2046,7 +2046,7 @@ pub const ImportRead = struct {
     const EnumConstant = struct { file: []const u8, parent: []const u8, definition: []const u8, member: []const u8 };
     const LayoutScope = union(enum) { value, field: u32 };
     const LayoutRead = struct { index: u32, scope: LayoutScope };
-    const Query = union(enum) { bind, zon: []const u8, type_name: []const u8, equal: names.Path, layout: LayoutRead, enum_constant: EnumConstant, error_set: struct { set: error_flow.Set, argument: ?names.Path, ordered: bool = false } };
+    const Query = union(enum) { bind, zon: []const u8, type_name: []const u8, equal: names.Path, equal_file, layout: LayoutRead, enum_constant: EnumConstant, error_set: struct { set: error_flow.Set, argument: ?names.Path, ordered: bool = false } };
 };
 const ImportObservation = struct { read: ImportRead, reached: Target };
 
@@ -12562,9 +12562,10 @@ fn observeImport(s: *Sema, target: names.Path, order: u32, query: ImportRead.Que
                 break :blk true;
             },
         },
-        .equal => |other| blk: {
+        .equal, .equal_file => blk: {
             const lhs = if (alias == .ns) alias.ns else return error.ExpectedNamespace;
-            const rhs = try s.files.bind(.alias, s.arena, s.file, other, &reached, origin) orelse return error.ExpectedNamespace;
+            if (query == .equal_file) break :blk lhs.container == .main_struct_inst and s.files.by_path.values()[lhs.file] == s.file;
+            const rhs = try s.files.bind(.alias, s.arena, s.file, query.equal, &reached, origin) orelse return error.ExpectedNamespace;
             break :blk lhs.file == rhs.file and lhs.container == rhs.container;
         },
     };
@@ -12587,16 +12588,25 @@ fn importPath(s: *Sema, ref: Inst.Ref) !?names.Path {
     return target;
 }
 
-fn tryImport(s: *Sema, ref: Inst.Ref, other: ?Inst.Ref) !?bool {
-    const target = try s.importPath(ref) orelse return null;
-    return s.tryImportPath(target, other);
+fn equalImports(s: *Sema, lhs: Inst.Ref, rhs: Inst.Ref) !?bool {
+    // Keep the lexical path in the read. File indices are revision-local,
+    // and @This() inside a container does not name the file.
+    if (s.caller.enclosing == null) {
+        const zir = &s.file.program.zir;
+        if (names.isThis(zir, lhs)) {
+            if (names.isThis(zir, rhs)) return true;
+            return s.tryImportPath(try s.importPath(rhs) orelse return null, .equal_file);
+        }
+        if (names.isThis(zir, rhs)) return s.tryImportPath(try s.importPath(lhs) orelse return null, .equal_file);
+    }
+    const target = try s.importPath(lhs) orelse return null;
+    return s.tryImportPath(target, .{ .equal = try s.importPath(rhs) orelse return null });
 }
 
-fn tryImportPath(s: *Sema, target: names.Path, other: ?Inst.Ref) !?bool {
+fn tryImportPath(s: *Sema, target: names.Path, query: ImportRead.Query) !?bool {
     // AstGen keeps the import ref at each use. The builtin namespace has
     // no source file to visit; its fields are resolved at the use site.
-    if (other == null and target.fields.len == 0 and target.start == .import and s.file.program.builtinNamespace(target.start)) return false;
-    const query: ImportRead.Query = if (other) |rhs| .{ .equal = try s.importPath(rhs) orelse return null } else .bind;
+    if (query == .bind and target.fields.len == 0 and target.start == .import and s.file.program.builtinNamespace(target.start)) return false;
     var origin: Files.Origin = .empty;
     const result = s.observeImport(target, s.next_order, query, &origin) catch |err| switch (err) {
         error.OutOfMemory, error.MissingFile, error.UnsupportedCallConv => return err,
@@ -12864,7 +12874,7 @@ fn bindLocalUse(s: *Sema, ref: Inst.Ref, use: enum { binding, discard }) !void {
         if (addr != .variable) try s.locals.put(s.arena, ref, .{ .comptime_address = addr });
         return;
     }
-    if (try s.importPath(ref)) |path| if (try s.tryImportPath(path, null)) |function| {
+    if (try s.importPath(ref)) |path| if (try s.tryImportPath(path, .bind)) |function| {
         // Calls rebind aliases by name. A discard has no later consumer to
         // check the prototype, and must not demand the function body.
         if (function and use == .discard) {
@@ -20501,7 +20511,7 @@ fn inferAddress(s: *Sema, i: Inst.Index, depth: u32) anyerror!Local {
                     try s.visit(reached);
                     return s.constantTypeAddress(.{ .declaration = .{ .ty = .{ .file = s.file, .index = owner }, .ref = ref } });
                 }
-                if (try s.tryImportPath(.decl(name), null) == false) return .{ .namespace_ref = ref };
+                if (try s.tryImportPath(.decl(name), .bind) == false) return .{ .namespace_ref = ref };
             }
             if (p.tag(i) == .ref) {
                 const operand = p.data(i).un_tok.operand;
@@ -50731,7 +50741,7 @@ fn lowerComparison(s: *Sema, cmp: Inst.Index, op: std.math.CompareOperator, dept
                 return .{ .scalar = .{ .known = op == .neq } };
             }
         }
-        if (try s.tryImport(bin.lhs, bin.rhs)) |equal| return .{ .scalar = .{ .known = equal == (op == .eq) } };
+        if (try s.equalImports(bin.lhs, bin.rhs)) |equal| return .{ .scalar = .{ .known = equal == (op == .eq) } };
     }
     const left = try s.comparisonOperand(bin.lhs, bin.rhs, depth + 1);
     if (left == .function_pointer and (op == .eq or op == .neq)) {
@@ -68471,7 +68481,8 @@ fn joinSwitchArms(s: *Sema, pending: []const PendingArm, final: Variables, exits
 
 // Keep the selected lexical path so member and call replay follow alias edits.
 fn selectedImport(s: *Sema, ref: Inst.Ref) !?Local {
-    const function = try s.tryImport(ref, null) orelse return null;
+    const path = try s.importPath(ref) orelse return null;
+    const function = try s.tryImportPath(path, .bind) orelse return null;
     return if (function) .{ .function_ref = ref } else .{ .namespace_ref = ref };
 }
 

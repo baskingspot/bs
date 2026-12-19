@@ -670,7 +670,7 @@ const Snapshot = struct {
                 read.* = imp.read;
                 read.target = try imp.read.target.clone(a);
                 read.query = switch (imp.read.query) {
-                    .bind, .layout, .enum_constant, .zon => imp.read.query,
+                    .bind, .equal_file, .layout, .enum_constant, .zon => imp.read.query,
                     .type_name => |name| .{ .type_name = try a.dupe(u8, name) },
                     .error_set => |q| .{ .error_set = .{ .set = q.set, .ordered = q.ordered, .argument = if (q.argument) |arg| try arg.clone(a) else null } },
                     .equal => |other| .{ .equal = try other.clone(a) },

@@ -1092,6 +1092,30 @@ test "import equality follows the resolved file across alias edits" {
     }
 }
 
+test "file @This compares by namespace identity through rebindings" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const caller =
+        \\const chosen = @import("router.zig").target;
+        \\pub const Inner = struct {};
+        \\comptime { if (@import("root") != @This()) @compileError("not the root"); }
+        \\export fn answer() u8 {
+        \\    if (@This() == Inner) return 0;
+        \\    return if (@This() == chosen) 19 else 3;
+        \\}
+    ;
+    const here = "pub const target = @import(\"root\");";
+    const there = "pub const target = @This();";
+    for ([_][:0]const u8{ here, there, here, here }, [_]u8{ 19, 3, 19, 19 }, [_]usize{ 0, 0, 0, 1 }) |router, expected, reused| {
+        const files = [_]Session.Source{
+            .{ .path = "root.zig", .bytes = caller },
+            .{ .path = "router.zig", .bytes = router },
+        };
+        try tests.checkFiles(&s, &files, "answer", expected);
+        try testing.expectEqual(reused, s.committed.?.reused);
+    }
+}
+
 test "@hasDecl on a direct import reaches only the selected namespace" {
     const files = [_]Session.Source{
         .{ .path = "root.zig", .bytes =
