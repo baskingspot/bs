@@ -125,6 +125,8 @@ pub fn scalarExpression(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.I
     const root = body[body.len - 2];
     const tags = zir.instructions.items(.tag);
     if (!mask) switch (tags[@backingInt(root)]) {
+        // A comptime variable's initializer has no explicit keyword wrapper.
+        .call, .field_call => if (tree.nodeTag(node) == .@"comptime") return null,
         .block => conditional: {
             // A comptime variable points at its initializer, without an
             // explicit keyword node. Never skip statements inside an arm.

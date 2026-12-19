@@ -4210,6 +4210,7 @@ pub const Factory = struct {
                 const decl = try p.nestedAlias(f.scope, decls, p.zir.getDeclaration(idx), resolver.sema.files.abi);
                 const expr = decl.value_body.?;
                 if (expr.len == 1) return .{ .scalar = try Scalar.fromRef(try p.result(expr)) };
+                if (try resolver.memberInteger(f, field.ty)) |ty| return .{ .scalar = .{ .integer = ty } };
                 const key = p.zir.nullTerminatedString(decl.name);
                 if (f.members.get(key)) |r| return .{ .record = r };
                 const call = try generic.directCall(p.zir, expr[0 .. expr.len - 1], try p.result(expr), &.{});
@@ -7359,7 +7360,7 @@ pub fn scalarResult(p: *const Program, body: []const Inst.Index, ref: Inst.Ref) 
             .struct_decl => if (p.zir.getStructDecl(i).decls.len != 0) return error.UnsupportedExpression,
             else => return error.UnsupportedExpression,
         },
-        .reify_int => {},
+        .reify_int, .type_info => {},
         .from_backing_int_arg_ty, .from_backing_int => {},
         .float, .float128, .bitcast, .int_cast, .float_cast, .float_from_int, .int_from_float, .abs => {},
         .int, .int_big, .negate, .bool_not, .decl_val, .decl_ref, .import, .ref, .field_ptr, .field_ptr_load => {},

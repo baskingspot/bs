@@ -6859,6 +6859,7 @@ fn scalarBindingValue(s: *Sema, bound: Files.ScalarDecl, walk: *ScalarWalk, dept
                 (s.files.platformComparison(p, root, null) != null or try p.fileCpuQuery(root, walk.container) != null);
             const local = walk.local != null and walk.local == bound.owner and bound.file == s.file;
             if ((local and p.lengthCall(init_value.operand, root, &bound.decl) != null) or
+                (p.tag(root) == .reify_int and walk.factory(bound.file) != null) or
                 (error_flow.isCall(p.tag(root)) and !target_query) or
                 (p.tag(root) == .block and p.tree.blockStatements(&buf, p.data(root).pl_node.src_node.toAbsolute(bound.decl.src_node)) != null) or
                 (p.tag(root) == .switch_block and p.zir.getSwitchBlock(root).prong_infos.len == 0))
@@ -8912,6 +8913,10 @@ fn comptimeValue(s: *Sema, i: Inst.Index) !Local {
     return Local.typed(value.emitted.ty.scalar, value.emitted.value);
 }
 
+fn numberAbs(s: *Sema, n: Number) !Number {
+    return if (n.order(.{ .small = 0 }) == .lt) n.negate(s.arena) else n;
+}
+
 fn integerAbs(s: *Sema, operand: Operand) !Operand {
     if (operand == .literal) return .{ .literal = std.math.cast(Literal, @abs(operand.literal)) orelse return error.Overflow };
     const from = operand.value.ty;
@@ -9364,19 +9369,7 @@ fn normalizeInteger(s: *Sema, value: Local, ty: Int) !NormalizedInteger {
     const len = size / 8;
     var ptr = value.packed_words.ptr;
     var sign = zero;
-    if (signed) {
-        const last = try s.signedTop(ty, try s.wordAt(ptr, len - 1));
-        sign = try s.shiftWord(last, .right_signed, .{ .literal = 63 });
-        const dest = try s.stackSpace(.{ .size = size, .alignment = 8 });
-        var carry = try s.wordOp(.sub_wrap, zero, sign);
-        for (0..len) |i| {
-            const limb = if (i == len - 1) last else try s.wordAt(ptr, i);
-            const word, const next = try s.wordWithFlag(.add_wrap, .unsigned, try s.wordOp(.xor, limb, sign), carry);
-            try s.storeWord(dest, padded, i, word);
-            carry = next;
-        }
-        ptr = dest;
-    }
+    if (signed) ptr, sign = try s.multiwordMagnitude(ty, ptr);
     const leading = try s.multiwordCount(.clz, padded, indirectLocal(.{ .layout_int = padded }, ptr));
     const max: Operand = .{ .literal = padded.bits() - 1 };
     const power = try s.binary(.sub_sat, usize_type, max, leading);
@@ -10011,6 +10004,9 @@ const NamedParams = struct {
         };
         if (ref.toIndex()) |i| if (try s.backingQuery(params.file, i)) |int| return .{ .integer = int };
         if (params.enclosing) |scope| if (ref.toIndex()) |i| {
+            if (scope.factory) |f| if (p.tag(i) == .decl_val) {
+                if (try params.memberInteger(f, ref)) |ty| return .{ .integer = ty };
+            };
             if (scope.source != null and scope.factory == null and p.tag(i) == .decl_val) {
                 if (try params.siblingResult(ref)) |ty| return ty;
             }
@@ -12471,13 +12467,32 @@ fn booleanUnary(s: *Sema, tag: Inst.Tag, value: Local) !Local {
 }
 
 // Folded arguments own numbers, whereas runtime parameters point at padded
-// slots. Only counts change the lane type, and always fit in one word.
+// slots. Counts always fit in one word.
 fn largeVectorUnary(s: *Sema, tag: Inst.Tag, value: Local) !Local {
     if (tag == .bit_not and value == .vector_arg) return s.vectorBitwise(tag, value.vector_arg, null);
     const v = if (value == .vector_arg) value.vector_arg.ty else value.indirect_vector.ty;
     if (v.lane != .layout_int) return error.TypeMismatch;
     if (v.len == 0 or v.len > max_vector_lanes) return error.UnsupportedVectorValue;
     const ty = v.lane.layout_int;
+    if (tag == .abs) {
+        if (ty.signedness() == .unsigned) return value;
+        const dest: Program.Vector = .{ .len = v.len, .lane = .{ .layout_int = ty.magnitude() } };
+        if (value == .vector_arg) {
+            const lanes = try s.arena.alloc(Number, v.len);
+            for (lanes, value.vector_arg.lanes) |*lane, x| lane.* = try s.numberAbs(x);
+            return .{ .vector_arg = .{ .ty = dest, .lanes = lanes } };
+        }
+        const out = try IndirectVector.init(s, dest);
+        for (0..v.len) |j| {
+            const x = try value.indirect_vector.read(s, j);
+            if (x == .wide) {
+                try out.write(s, j, .{ .wide = try s.wideAbs(x.wide) });
+            } else {
+                _ = try s.multiwordMagnitudeInto(ty, x.packed_words.ptr, try out.lanePtr(s, j));
+            }
+        }
+        return .{ .indirect_vector = out };
+    }
     if (tag == .clz or tag == .ctz or tag == .pop_count) {
         const refs = try s.arena.alloc(ir.Ref, v.len);
         for (refs, 0..) |*ref, j| {
@@ -12769,6 +12784,36 @@ fn wideMagnitude(s: *Sema, x: Wide) !struct { Wide, ir.Ref } {
     return .{ try s.applySign(x, sign), sign };
 }
 
+fn wideAbs(s: *Sema, x: Wide) !Wide {
+    if (x.ty.signedness() == .unsigned) return x;
+    var magnitude, _ = try s.wideMagnitude(x);
+    magnitude.ty = x.ty.magnitude();
+    return magnitude;
+}
+
+fn multiwordMagnitude(s: *Sema, ty: Int, ptr: ir.Ref) !struct { ir.Ref, ir.Ref } {
+    const size: u32 = @intCast(indirectStride(.{ .layout_int = ty }));
+    const dest = try s.stackSpace(.{ .size = size, .alignment = 8 });
+    return .{ dest, try s.multiwordMagnitudeInto(ty, ptr, dest) };
+}
+
+// Sign-extend before complementing so the magnitude has zero padding,
+// even when the only set bit is the logical sign bit.
+fn multiwordMagnitudeInto(s: *Sema, ty: Int, ptr: ir.Ref, dest: ir.Ref) !ir.Ref {
+    const size: u32 = @intCast(indirectStride(.{ .layout_int = ty }));
+    const len = size / 8;
+    const last = try s.signedTop(ty, try s.wordAt(ptr, len - 1));
+    const sign = try s.shiftWord(last, .right_signed, .{ .literal = 63 });
+    var carry = try s.shiftWord(last, .right, .{ .literal = 63 });
+    for (0..len) |i| {
+        const limb = if (i == len - 1) last else try s.wordAt(ptr, i);
+        const word, const next = try s.wordWithFlag(.add_wrap, .unsigned, try s.wordOp(.xor, limb, sign), carry);
+        try s.storeWord(dest, ty, i, word);
+        carry = next;
+    }
+    return sign;
+}
+
 fn multiwordMath(s: *Sema, tag: Inst.Tag, ty: ?Int, lhs: Local, rhs: Local) !Local {
     const op: ir.word_math.Op = switch (tag) {
         .mul => .mul,
@@ -12998,11 +13043,11 @@ fn wideShiftLeft(s: *Sema, lhs: Wide, count: ir.Ref) !Wide {
 }
 
 // Any nonzero upper word puts the count past every supported width.
-fn saturatingCount(s: *Sema, rhs: Local, bits: u16) !ir.Ref {
+fn saturatingCount(s: *Sema, rhs: Local, bits: u64) !ir.Ref {
     const ty = s.runtimeInteger(rhs) orelse {
         const n = try s.comptimeInteger(rhs);
         if (n.order(.{ .small = 0 }) == .lt) return error.OutOfRange;
-        const count = if (n == .small) @min(n.small, bits) else n.spill.value.toInt(u16) catch bits;
+        const count = if (n == .small) @min(n.small, bits) else bits;
         return s.add(try s.constant(count, usize_type));
     };
     if (ty.signedness() == .signed) return error.TypeMismatch;
@@ -13510,20 +13555,35 @@ fn infer(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) anyerro
         },
         .negate, .negate_wrap, .abs => |tag| {
             const value = try s.unaryInput(p.data(i).un_node.operand, depth + 1);
+            if (tag == .abs) {
+                if (value.integerVector()) return s.vectorAbs(value);
+                if ((value == .vector_arg or value == .indirect_vector) and value.extendedVector() == null) return s.largeVectorUnary(tag, value);
+                if (value == .wide_vector) {
+                    const v = value.wide_vector;
+                    if (v.lanes[0].ty.signedness() == .unsigned) return value;
+                    const lanes = try s.arena.alloc(Wide, v.lanes.len);
+                    for (lanes, v.lanes) |*lane, x| lane.* = try s.wideAbs(x);
+                    return .{ .wide_vector = .{ .len = v.len, .lanes = lanes } };
+                }
+                if (literalNumber(value)) |n| return numberLocal(try s.numberAbs(n));
+                if (multiwordType(value)) |ty| {
+                    if (ty.signedness() == .unsigned) return value;
+                    const target: Program.TypeValue = .{ .layout_int = ty.magnitude() };
+                    if (value == .packed_words) {
+                        const ptr, _ = try s.multiwordMagnitude(ty, value.packed_words.ptr);
+                        return indirectLocal(target, ptr);
+                    }
+                    return s.integerResult(target, null, try s.numberAbs(try s.comptimeInteger(value)));
+                }
+            }
             if (value == .wide) {
                 const x = value.wide;
-                if (tag == .abs) {
-                    if (x.ty.signedness() == .unsigned) return value;
-                    var magnitude = try s.applySign(x, try s.shiftWord(x.hi, .right_signed, .{ .literal = 63 }));
-                    magnitude.ty = x.ty.magnitude();
-                    return .{ .wide = magnitude };
-                }
+                if (tag == .abs) return .{ .wide = try s.wideAbs(x) };
                 if (tag == .negate and x.ty.signedness() == .unsigned) return error.UnsupportedExpression;
                 const zero = try s.wideOperand(.{ .integer = .{ .literal = 0 } }, x.ty);
                 return .{ .wide = try s.wideArithmetic(if (tag == .negate_wrap) .subwrap else .sub, zero, x, null) };
             }
             if (tag == .negate) if (literalNumber(value)) |n| return numberLocal(try n.negate(s.arena));
-            if (tag == .abs and (value == .int_vector or value == .byte_vector)) return s.vectorAbs(value);
             if (value == .int_vector) {
                 const v = value.int_vector;
                 if (tag == .negate and v.lane.signedness() == .unsigned) return error.TypeMismatch;
@@ -15027,20 +15087,22 @@ fn vectorSplat(s: *Sema, v: Program.Vector, rhs: Inst.Ref, depth: u32) !Local {
 }
 
 fn vectorAbs(s: *Sema, value: Local) !Local {
-    if (value == .byte_vector) {
+    const lane = vectorInt(value);
+    if (lane.signedness() == .unsigned) return value;
+    if (value == .byte_vector and value.byte_vector.operand.kind == .splat) {
         var v = value.byte_vector;
-        if (v.lane.signedness() == .unsigned) return value;
         // A broadcast needs only one magnitude, before the broadcast.
-        if (v.operand.kind != .splat) return error.UnsupportedVectorValue;
         v.operand.ref = (try s.integerAbs(.typed(v.lane, v.operand.ref))).value.ref;
         v.lane = v.lane.magnitude();
         return .{ .byte_vector = v };
     }
-    const v = value.int_vector;
-    if (v.lane.signedness() == .unsigned) return value;
-    const width = Program.storageWidth(v.lane);
-    if (v.lane.bits() != @backingInt(width)) return error.UnsupportedVectorValue;
-    return s.vectorChunks(v, null);
+    // Signed lanes already fill their storage width with sign bits.
+    if (value == .int_vector) {
+        for (value.int_vector.refs) |ref| if (s.values.items[ref].kind != .constant) return s.vectorChunks(value.int_vector, null);
+    }
+    const refs = try s.arena.alloc(ir.Ref, vectorLen(value));
+    for (refs, 0..) |*r, j| r.* = (try s.integerAbs(.typed(lane, try s.vectorLane(value, @intCast(j))))).value.ref;
+    return .{ .int_vector = .{ .lane = lane.magnitude(), .refs = refs } };
 }
 
 fn foldVectorArithmetic(s: *Sema, tag: Inst.Tag, a: Program.Argument.VectorArg, b: Program.Argument.VectorArg) !Local {
@@ -32687,6 +32749,7 @@ fn typeQuery(s: *Sema, i: Inst.Index, formals: []const Program.generic.Parameter
             .float => |ref| try peers.add(.{ .float = s.values.items[ref].width }, false),
             .float_literal => peers.float_literal = true,
             .integer => |n| try peers.add(if (n == .literal) null else .{ .integer = n.value.ty }, s.knownInt(n) != null),
+            .packed_words => try peers.add(.{ .integer = multiwordType(local) orelse return error.UnsupportedSignature }, false),
             .wide_int => |v| try peers.add(.{ .integer = v.ty }, true),
             .spill => |v| try peers.add(if (v.ty) |ty| .{ .integer = ty } else null, true),
             else => return error.UnsupportedSignature,
@@ -33868,6 +33931,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
         switch (element.*) {
             .union_value => |v| element.* = try v.snapshot(s),
             .union_slot, .captured_error => {},
+            .packed_words => if (multiwordType(element.*) == null) return error.UnsupportedExpression,
             .integer, .wide, .wide_int, .spill, .boolean, .float, .float_literal, .type_value, .nominal_type, .enum_value, .tuple, .void_value, .anonymous, .null_value, .enum_literal, .optional_slice => {},
             .record => |r| if (r.borrow != .none or r.ty.hasBorrow(.any)) return error.UnsupportedExpression,
             else => return error.UnsupportedExpression,
@@ -36597,7 +36661,14 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
                     }
                     const shape = try s.symbols.alloc(Program.Argument.Field, value.tuple.values.len);
                     for (value.tuple.values, shape, 0..) |element, *field, n| {
-                        const field_ty: ?Program.TypeValue = if (element == .wide) .{ .layout_int = element.wide.ty } else if (value.tuple.fields) |types| types[n].ty else null;
+                        const field_ty: ?Program.TypeValue = if (element == .wide)
+                            .{ .layout_int = element.wide.ty }
+                        else if (value.tuple.fields) |types|
+                            types[n].ty
+                        else if (multiwordType(element)) |ty|
+                            .{ .layout_int = ty }
+                        else
+                            null;
                         if (field_ty) |ty| {
                             if (ty == .vector or ty == .layout_int) {
                                 const slot = (try frame.layout.field(.indirect)).start;
@@ -38727,6 +38798,7 @@ fn infoUnion(s: *Sema) !*const UnionType {
 fn reflectionBinding(s: *Sema, target: Inst.Ref) !Local {
     const p = &s.file.program;
     const ref = try Program.generic.castTarget(p.zir, target);
+    if (ref.toIndex()) |i| if (error_flow.isCall(p.tag(i))) try s.bindLocal(ref);
     // Reflection needs the source schema, not a constructible runtime record.
     if (ref.toIndex()) |i| if (p.tag(i) == .field_ptr_load) qualified: {
         const path = try s.importPath(ref) orelse break :qualified;
@@ -40021,7 +40093,7 @@ fn minMax(s: *Sema, op: Extrema, depth: u32) !Local {
         const value = try s.bindingValue(ref, depth + 1);
         const arg = &args[used];
         arg.* = switch (value) {
-            .int_vector, .byte_vector, .float_vector => return if (index == 0) s.vectorMinMax(op, value, args, depth) else error.TypeMismatch,
+            .int_vector, .byte_vector, .float_vector => return if (index == 0) s.vectorMinMax(op, &.{value}, args, depth) else error.TypeMismatch,
             .extended_pair, .extended_float => {
                 if (index != 0) return error.TypeMismatch;
                 const target = value.extendedType().?;
@@ -40044,6 +40116,12 @@ fn minMax(s: *Sema, op: Extrema, depth: u32) !Local {
                 const better: std.math.Order = if (op.minimum) .lt else .gt;
                 for (op.refs[1..]) |next| {
                     const other = try s.bindingValue(next, depth + 1);
+                    if (op.minimum and op.refs.len == 2 and v.ty.lane.layout_int.signedness() == .unsigned and other.integerVector()) {
+                        // No value above the largest word can beat a word-sized peer.
+                        const refs = try s.arena.alloc(ir.Ref, lanes.len);
+                        for (refs, lanes) |*r, n| r.* = try s.saturatingCount(numberLocal(n), std.math.maxInt(u64));
+                        return s.vectorMinMax(op, &.{ .{ .int_vector = .{ .lane = usize_type, .refs = refs } }, other }, args, depth);
+                    }
                     if (other != .vector_arg or !std.meta.eql(other.vector_arg.ty, v.ty)) return error.TypeMismatch;
                     for (lanes, other.vector_arg.lanes) |*best, n| {
                         if (n.order(best.*) == better) best.* = n;
@@ -40056,6 +40134,13 @@ fn minMax(s: *Sema, op: Extrema, depth: u32) !Local {
                 var best = words.ptr;
                 for (op.refs[1..]) |next| {
                     const peer = try s.bindingValue(next, depth + 1);
+                    if (op.minimum and op.refs.len == 2 and words.ty.integer.signedness() == .unsigned and peer == .integer and peer.integer == .value) {
+                        const projected: Operand = .typed(usize_type, try s.saturatingCount(value, std.math.maxInt(u64)));
+                        const ranges = s.extrema(projected).combine(s.extrema(peer.integer), true);
+                        const to = (try ranges.resultType()).?;
+                        const refs = [_]Peer{ .{ .integer = projected }, .{ .integer = peer.integer } };
+                        return .{ .integer = .typed(to, try s.integerMinMax(&refs, try ranges.carrier(), to, true)) };
+                    }
                     if (peer != .packed_words or !words.ty.same(peer.packed_words.ty)) return error.TypeMismatch;
                     const other = peer.packed_words.ptr;
                     const edge = try s.compareWords(if (op.minimum) .lt else .gt, best, other, words.ty.integer);
@@ -40171,14 +40256,14 @@ fn floatMinMax(s: *Sema, args: []const Peer, fold: ConstantExtrema, minimum: boo
     return best.?;
 }
 
-fn vectorMinMax(s: *Sema, op: Extrema, first: Local, args: []Peer, depth: u32) !Local {
-    const len = vectorLen(first);
+fn vectorMinMax(s: *Sema, op: Extrema, inputs: []const Local, args: []Peer, depth: u32) !Local {
+    const len = vectorLen(inputs[0]);
     const Vector = struct { refs: []const ir.Ref, int: ?Int, known: bool };
     const vectors = try s.arena.alloc(Vector, op.refs.len);
     var width: ?ir.Width = null;
     var dynamic = false;
     for (vectors, op.refs, 0..) |*v, ref, index| {
-        const value = if (index == 0) first else try s.bindingValue(ref, depth + 1);
+        const value = if (index < inputs.len) inputs[index] else try s.bindingValue(ref, depth + 1);
         if (!value.numericVector() or vectorLen(value) != len) return error.TypeMismatch;
         const lanes = switch (value) {
             .float_vector => |refs| blk: {
@@ -40889,28 +40974,30 @@ fn inferShift(s: *Sema, i: Inst.Index, depth: u32) !Local {
     const lhs = try s.unaryInput(bin.lhs, depth + 1);
     const left = tag != .shr and tag != .shr_exact;
     const exact = tag == .shl_exact or tag == .shr_exact;
-    if (tag != .shl_sat and (lhs == .vector_arg or lhs == .indirect_vector)) {
-        const v = if (lhs == .vector_arg) lhs.vector_arg.ty else lhs.indirect_vector.ty;
+    if (lhs == .vector_arg or lhs == .indirect_vector or lhs == .wide_vector) {
+        const v: Program.Vector = switch (lhs) {
+            .vector_arg => |a| a.ty,
+            .wide_vector => |a| .{ .len = a.len, .lane = .{ .layout_int = a.lanes[0].ty } },
+            else => lhs.indirect_vector.ty,
+        };
+        if (v.lane != .layout_int) return error.TypeMismatch;
         const rhs = try s.unaryInput(shiftOperand(p, bin.rhs), depth + 1);
-        if (v.lane != .layout_int or !rhs.integerVector() or vectorLen(rhs) != v.len) return error.TypeMismatch;
         const ty = v.lane.layout_int;
+        const count_ty = if (tag == .shl_sat) usize_type else ty.shiftCount();
         const counts = try s.arena.alloc(ir.Ref, v.len);
-        var known = lhs == .vector_arg;
-        for (counts, 0..) |*count, j| {
-            count.* = try s.checkedShiftCount(ty, .typed(vectorInt(rhs), try s.vectorLane(rhs, @intCast(j))));
-            known = known and s.knownInt(.typed(ty.shiftCount(), count.*)) != null;
-        }
-        if (known) {
+        try s.vectorShiftCounts(tag, ty, rhs, counts);
+        if (lhs == .vector_arg) fold: {
+            for (counts) |count| if (s.knownInt(.typed(count_ty, count)) == null) break :fold;
             const lanes = try s.arena.alloc(Number, v.len);
-            for (lanes, lhs.vector_arg.lanes, counts) |*lane, x, count| lane.* = try s.foldShift(tag, x, ty, s.knownInt(.typed(ty.shiftCount(), count)).?);
+            for (lanes, lhs.vector_arg.lanes, counts) |*lane, x, count| lane.* = try s.foldShift(tag, x, ty, s.knownInt(.typed(count_ty, count)).?);
             return .{ .vector_arg = .{ .ty = v, .lanes = lanes } };
         }
         const src = try s.runtimeVector(lhs);
         const out = try IndirectVector.init(s, v);
         for (counts, 0..) |count, j| {
             const x = try src.read(s, j);
-            const amount: Operand = .typed(ty.shiftCount(), count);
-            const shifted: Local = if (x == .wide) .{ .wide = try s.shiftPair(tag, x.wide, count) } else if (exact)
+            const amount: Operand = .typed(count_ty, count);
+            const shifted: Local = if (tag == .shl_sat) try s.saturatingWideShift(ty, x, count) else if (x == .wide) .{ .wide = try s.shiftPair(tag, x.wide, count) } else if (exact)
                 try s.checkedShiftWords(ty, x.packed_words.ptr, amount, left, null)
             else
                 try s.shiftWords(ty, x.packed_words.ptr, amount, left);
@@ -40920,51 +41007,31 @@ fn inferShift(s: *Sema, i: Inst.Index, depth: u32) !Local {
     }
     if (lhs.integerVector()) {
         const rhs = try s.unaryInput(shiftOperand(p, bin.rhs), depth + 1);
-        if (!rhs.integerVector() or vectorLen(lhs) != vectorLen(rhs)) return error.TypeMismatch;
         const lane = vectorInt(lhs);
         const refs = try s.arena.alloc(ir.Ref, vectorLen(lhs));
+        try s.vectorShiftCounts(tag, lane, rhs, refs);
         for (refs, 0..) |*out, n| {
             const value = try s.vectorLane(lhs, @intCast(n));
-            const amount: Operand = .typed(vectorInt(rhs), try s.vectorLane(rhs, @intCast(n)));
-            const count = if (tag == .shl_sat) try s.saturatingCount(.{ .integer = amount }, lane.bits()) else try s.checkedShiftCount(lane, amount);
-            out.* = (try s.shiftRefs(tag, .{ .ty = lane, .ref = value }, count)).value.ref;
+            out.* = (try s.shiftRefs(tag, .{ .ty = lane, .ref = value }, out.*)).value.ref;
         }
         return .{ .int_vector = .{ .lane = lane, .refs = refs } };
     }
+    if (tag == .shl_sat) {
+        const large = if (lhs == .wide) lhs.wide.ty else multiwordType(lhs);
+        if (large) |ty| return s.saturatingWideShift(ty, lhs, try s.saturatingCount(try s.infer(bin.rhs, depth + 1, null), ty.bits()));
+    }
     if (multiwordType(lhs)) |ty| {
-        const sat = tag == .shl_sat;
-        const count: Operand = if (sat) blk: {
-            const raw = try s.saturatingCount(try s.infer(bin.rhs, depth + 1, null), ty.bits());
-            const width = try s.add(try s.constant(ty.bits(), usize_type));
-            break :blk .typed(usize_type, try s.chooseInt(.lt, raw, width, usize_type));
-        } else .typed(ty.shiftCount(), try s.shiftCount(ty, bin.rhs, depth + 1));
+        const count: Operand = .typed(ty.shiftCount(), try s.shiftCount(ty, bin.rhs, depth + 1));
         if (lhs != .packed_words) if (s.knownInt(count)) |n| {
             const x = try s.comptimeInteger(lhs);
             const result = try s.foldShift(tag, x, ty, n);
             return s.integerResult(.{ .layout_int = ty }, null, result);
         };
         const src = try s.wordPointer(.{ .integer = ty }, lhs);
-        if (sat) {
-            var flag: ir.Ref = undefined;
-            const result = try s.checkedShiftWords(ty, src, count, true, &flag);
-            const dst = result.packed_words.ptr;
-            const mask = try s.nonzeroMask(try s.coerce(.typed(byte, flag), usize_type));
-            const last = (ty.bits() - 1) / 64;
-            const low, const high = try s.saturationLimits(ty, try s.wordAt(src, last), false);
-            for (0..last + 1) |index| {
-                const word = try s.selectWord(mask, if (index == last) high else low, try s.wordAt(dst, index));
-                try s.storeWord(dst, ty, index, word);
-            }
-            return result;
-        }
         if (exact) return s.checkedShiftWords(ty, src, count, left, null);
         return s.shiftWords(ty, src, count, left);
     }
     if (lhs == .wide) {
-        if (tag == .shl_sat) {
-            const count = try s.saturatingCount(try s.infer(bin.rhs, depth + 1, null), 128);
-            return .{ .wide = try s.checkedShiftLeft(lhs.wide, count, null) };
-        }
         const count = try s.shiftCount(lhs.wide.ty, bin.rhs, depth + 1);
         return .{ .wide = try s.shiftPair(tag, lhs.wide, count) };
     }
@@ -40978,6 +41045,49 @@ fn inferShift(s: *Sema, i: Inst.Index, depth: u32) !Local {
     }
     if (lhs != .integer) return error.UnsupportedExpression;
     return .{ .integer = try s.typedShift(tag, lhs.integer.value, bin.rhs, depth) };
+}
+
+fn vectorShiftCounts(s: *Sema, tag: Inst.Tag, ty: Int, rhs: Local, counts: []ir.Ref) !void {
+    if (rhs.integerVector()) {
+        if (vectorLen(rhs) != counts.len) return error.TypeMismatch;
+        for (counts, 0..) |*count, j| {
+            const n: Operand = .typed(vectorInt(rhs), try s.vectorLane(rhs, @intCast(j)));
+            count.* = if (tag == .shl_sat) try s.saturatingCount(.{ .integer = n }, ty.bits()) else try s.checkedShiftCount(ty, n);
+        }
+        return;
+    }
+    if (tag != .shl_sat) return error.TypeMismatch;
+    if (rhs == .vector_arg) {
+        const v = rhs.vector_arg;
+        if (v.ty.len != counts.len or v.ty.lane != .layout_int) return error.TypeMismatch;
+        for (counts, v.lanes) |*count, n| count.* = try s.saturatingCount(numberLocal(n), ty.bits());
+        return;
+    }
+    const v = try s.runtimeVector(rhs);
+    if (v.ty.len != counts.len or v.ty.lane != .layout_int) return error.TypeMismatch;
+    for (counts, 0..) |*count, j| count.* = try s.saturatingCount(try v.read(s, j), ty.bits());
+}
+
+fn saturatingWideShift(s: *Sema, ty: Int, lhs: Local, raw: ir.Ref) !Local {
+    if (lhs == .wide) return .{ .wide = try s.checkedShiftLeft(lhs.wide, raw, null) };
+    if (lhs != .packed_words) if (s.knownInt(.typed(usize_type, raw))) |n| {
+        const result = try s.foldShift(.shl_sat, try s.comptimeInteger(lhs), ty, n);
+        return s.integerResult(.{ .layout_int = ty }, null, result);
+    };
+    const width = try s.add(try s.constant(ty.bits(), usize_type));
+    const count: Operand = .typed(usize_type, try s.chooseInt(.lt, raw, width, usize_type));
+    const src = try s.wordPointer(.{ .integer = ty }, lhs);
+    var flag: ir.Ref = undefined;
+    const result = try s.checkedShiftWords(ty, src, count, true, &flag);
+    const dst = result.packed_words.ptr;
+    const mask = try s.nonzeroMask(try s.coerce(.typed(byte, flag), usize_type));
+    const last = (ty.bits() - 1) / 64;
+    const low, const high = try s.saturationLimits(ty, try s.wordAt(src, last), false);
+    for (0..last + 1) |index| {
+        const word = try s.selectWord(mask, if (index == last) high else low, try s.wordAt(dst, index));
+        try s.storeWord(dst, ty, index, word);
+    }
+    return result;
 }
 
 fn typedShift(s: *Sema, tag: Inst.Tag, lhs: Typed, count_ref: Inst.Ref, depth: u32) !Operand {

@@ -1350,6 +1350,40 @@ test "unsigned dword carry, borrow and full product differ from signed overflow"
     try tests.checkSource(&s, prefix ++ "a *% b" ++ suffix, "main", 4294967294);
 }
 
+test "vector abs agrees with exact negation for folded and runtime boundary lanes" {
+    var heap = tests.simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    inline for (.{ i1, i7, i9, i17, i33, i63, i65, i127, i128, i129, u129, i191 }) |T| {
+        const source = comptime blk: {
+            const U = @Int(.unsigned, @bitSizeOf(T));
+            const high = 1 << (@bitSizeOf(T) - 1);
+            var inputs: []const u8 = "";
+            var checks: []const u8 = "";
+            for ([_]U{ high, high - 1, high | (high >> 1) }, 0..) |raw, i| {
+                const x: comptime_int = @as(T, @bitCast(raw));
+                inputs = inputs ++ std.fmt.comptimePrint("{d},", .{x});
+                checks = checks ++ std.fmt.comptimePrint("    if (y[{d}] != {d}) return {d};\n", .{ i, if (x < 0) -x else x, i + 1 });
+            }
+            break :blk std.fmt.comptimePrint(
+                \\fn probe(comptime V: type, x: V) u8 {{
+                \\    const y = @abs(x);
+                \\    if (@TypeOf(y) != @Vector(3, {s})) return 4;
+                \\{s}    return 0;
+                \\}}
+                \\fn check(comptime V: type, comptime x: V) u8 {{
+                \\    if (comptime probe(V, x) != 0) return 5;
+                \\    return probe(V, x);
+                \\}}
+                \\export fn main() u8 {{ return check(@Vector(3, {s}), .{{{s}}}); }}
+            , .{ @typeName(U), checks, @typeName(T), inputs });
+        };
+        errdefer print("{s}\n", .{source});
+        try tests.checkSource(&s, source, "main", 0);
+    }
+}
+
 test "packed integer abs preserves lane order, minima and partial chunks" {
     inline for (.{ i8, i16, i32, i64 }) |T| try checkAbs(T);
 }

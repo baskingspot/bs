@@ -58,6 +58,37 @@ test "multiword counts agree with scanning individual bits in constants and para
     }
 }
 
+test "multiword abs agrees with exact negation for constants and parameters" {
+    var heap = simulationHeap();
+    defer assert(heap.deinit() == 0);
+    var s = Session.init(heap.allocator());
+    defer s.deinit();
+    inline for (.{ i129, u129, i191, i192, u192, i193, i257 }) |T| {
+        const source = comptime blk: {
+            const U = @Int(.unsigned, @bitSizeOf(T));
+            const high = 1 << (@bitSizeOf(T) - 1);
+            var text: []const u8 = std.fmt.comptimePrint(
+                \\fn check(x: {0s}, expected: {1s}) bool {{
+                \\    const y = @abs(x);
+                \\    return @TypeOf(y) == {1s} and y == expected;
+                \\}}
+                \\export fn start() u8 {{
+            , .{ @typeName(T), @typeName(U) });
+            for ([_]U{ 0, 1, high - 1, high, high + 1, high | (1 << 64) | 7, 0 -% @as(U, 1 << 128), ~@as(U, 0) }, 1..) |raw, i| {
+                const x: comptime_int = @as(T, @bitCast(raw));
+                const expected = if (x < 0) -x else x;
+                text = text ++ std.fmt.comptimePrint(
+                    \\
+                    \\    if (@abs({1d}) != {2d} or @abs(@as({0s}, {1d})) != {2d} or !check({1d}, {2d})) return {3d};
+                , .{ @typeName(T), x, expected, i });
+            }
+            break :blk text ++ "\n    return 0;\n}";
+        };
+        errdefer print("{s}\n", .{source});
+        try checkSource(&s, source, "start", 0);
+    }
+}
+
 test "two-word unary operations respect logical sign, carry and zero limbs" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

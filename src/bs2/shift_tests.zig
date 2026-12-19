@@ -56,6 +56,26 @@ test "wide signed lanes shift across words with independently truncated counts" 
     if (native) try execute(image, .{ .exited = 42 });
 }
 
+test "saturating vector shifts preserve high count words and the original sign per lane" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const image = try s.compile(
+        \\fn probe(comptime T: type, x: T, n: T) u8 {
+        \\    const v = x <<| @abs(n);
+        \\    if (v[0] != -3 << 64 or v[1] != (1 << 136) - 1) return 1;
+        \\    if (v[2] != -1 << 136 or v[3] != 0) return 2;
+        \\    return 42;
+        \\}
+        \\fn known(comptime T: type, comptime x: T, comptime n: T) u8 {
+        \\    if (comptime probe(T, x, n) != 42) return 3;
+        \\    return probe(T, x, n);
+        \\}
+        \\export fn start() u8 { return known(@Vector(4, i137), .{ -3, 1, -1, 0 }, .{ -64, 136, -1 << 128, -1 << 136 }); }
+    , "start");
+    defer s.gpa.free(image);
+    if (native) try execute(image, .{ .exited = 42 });
+}
+
 test "indirect saturating products and shifts clamp exact results at the declared width" {
     inline for (.{ u129, i129, u140, i140, u192, i192, u200, i200, u256, i256 }) |T| {
         var s = Session.init(testing.allocator);
