@@ -2960,6 +2960,23 @@ test "an address returned through anytype keeps its local namespace identity" {
     , "start", 19);
 }
 
+test "generic tuple arguments preserve enum and error literal names" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\fn size(args: anytype) u8 {
+        \\    return @intCast(@tagName(args[0]).len * 10 + @tagName(args[1]).len);
+        \\}
+        \\export fn start() u8 { return size(.{ .red, .blue }); }
+    , "start", 34);
+    try tests.checkSource(&s,
+        \\fn size(args: anytype) u8 {
+        \\    return @intCast(@errorName(args[0]).len * 10 + @errorName(args[1]).len);
+        \\}
+        \\export fn start() u8 { return size(.{ error.Blue, error.Red }); }
+    , "start", 43);
+}
+
 test "inline tuple dispatch propagates the selected namespace's error" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -53826,7 +53826,7 @@ fn tupleInit(s: *Sema, operands: []const Inst.Ref, depth: u32) !Local {
         switch (element.*) {
             .undefined_value, .undef => {},
             .union_value => |v| element.* = try v.snapshot(s),
-            .union_slot, .captured_error, .type_info => {},
+            .union_slot, .captured_error, .error_literal, .type_info => {},
             .literal_view => |view| if (!view.pointer) return error.UnsupportedExpression,
             .packed_words => if (multiwordType(element.*) == null) return error.UnsupportedExpression,
             .pointer => |ptr| if (ptr.record_writer != null) return error.UnsupportedExpression,
@@ -53941,7 +53941,7 @@ fn checkTuple(s: *Sema, elements: []const Local, is_comptime: bool, frame: *Call
             if (dep.kind != .string) return error.RuntimeArgument;
             dep.observed = .string_bytes;
         },
-        .type_value, .source_location, .null_value => needs_expansion = true,
+        .type_value, .source_location, .null_value, .error_literal, .enum_literal => needs_expansion = true,
         .wide, .extended_pair, .wide_int, .extended_float => {
             if (try s.tupleConstant(element) != null) needs_expansion = true else if (is_comptime) return error.RuntimeArgument;
         },
@@ -54253,7 +54253,13 @@ fn inferArgument(s: *Sema, call: ?Inst.Index, arg: Inst.Ref, depth: u32) anyerro
     if (s.query_depth != 0) if (literalAddressIndex(p, arg)) |initializer| return s.literalAddress(initializer, null, depth);
     if (arg.toIndex()) |i| literal: {
         const array: aggregate.ArrayInit = switch (p.tag(i)) {
-            .decl_literal => if (call) |c| return s.enumArgument(c, arg, depth, null) else break :literal,
+            .decl_literal => {
+                if (call) |c| return s.enumArgument(c, arg, depth, null);
+                const field = p.zir.extraData(Inst.Field, p.data(i).pl_node.payload_index).data;
+                const target = field.lhs.toIndex() orelse break :literal;
+                if (p.tag(target) != .array_init_elem_type) break :literal;
+                return .{ .enum_literal = p.zir.nullTerminatedString(field.field_name_start) };
+            },
             .struct_init => {
                 if (call) |c| if (try s.argumentFields(c, arg)) |fields| return s.anonymousFields(i, fields, depth);
                 break :literal;
