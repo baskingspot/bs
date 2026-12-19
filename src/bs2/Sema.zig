@@ -3496,6 +3496,57 @@ fn packedStaticType(s: *Sema, owner: Inst.Index, decl: Program.Decl) !?Inst.Ref 
     return if (isPacked(p, ref)) ref else null;
 }
 
+fn siblingAddress(p: *const Program, decl: Program.Decl) ?[]const u8 {
+    if (decl.kind != .@"var" or decl.type_body == null) return null;
+    const body = decl.value_body orelse return null;
+    const ref = p.result(body) catch return null;
+    if (p.tag(ref.toIndex() orelse return null) != .decl_ref) return null;
+    for (body) |i| switch (p.tag(i)) {
+        .decl_ref, .validate_ref_ty, .break_inline => {},
+        else => return null,
+    };
+    return p.declName(ref) catch null;
+}
+
+fn packedAlias(s: *Sema, name: []const u8, order: u32) !?struct { binding: Binding, ty: PackedType } {
+    const owner = s.localOwner() orelse return null;
+    const p = &s.file.program;
+    const decls = p.zir.typeDecls(owner);
+    const decl = p.zir.getDeclaration(try names.findMember(&p.zir, .checked, decls, name) orelse return null);
+    const base = siblingAddress(p, decl) orelse return null;
+    const storage = p.zir.getDeclaration(try names.findMember(&p.zir, .checked, decls, base) orelse return null);
+    const expected = try s.packedStaticType(owner, storage) orelse return null;
+    const i = (try p.result(decl.type_body.?)).toIndex() orelse return null;
+    if (p.tag(i) != .ptr_type) return null;
+    const ptr = p.data(i).ptr_type;
+    if (ptr.size != .one or ptr.flags.is_allowzero) return error.UnsupportedSignature;
+    if (try s.packedMemberType(p, decls, try pointer.plainChild(&p.zir, ptr)) != expected) return error.TypeMismatch;
+    try p.checkDecl(decl);
+    try p.checkDecl(storage);
+    if (storage.is_threadlocal or decl.is_threadlocal) return error.UnsupportedSignature;
+    var walk: ScalarWalk = .{ .local = owner };
+    const cell = (try s.packedSingleton(owner, storage, &walk)).?;
+    if (cell.ty.carrier.bits() > 64) return error.UnsupportedSignature;
+    const prefix = s.caller.enclosing.?.prefix;
+    const address = try s.symbols.create(Program.Global.ElementAddress);
+    address.* = .{ .symbol = try s.symbols.print("{s}:{s}", .{ prefix, base }), .writable = true, .array = cell.image, .offset = 0 };
+    var binding = s.inlineData(.{ .global = .{
+        .ty = cell.image.elem,
+        .storage = .{ .pointer = .{ .passing = .forSingle(ptr.flags.is_mutable, ptr.flags.is_volatile) } },
+        .operand = try p.result(decl.value_body.?),
+        .owner = owner,
+        .alignment = try p.declAlignment(decl),
+        .read_only = false,
+        .tags = &.{},
+        .element_address = address,
+    } });
+    binding.decl = .init(s.file, decl, try s.symbols.print("{s}:{s}", .{ prefix, name }));
+    binding.reached = walk.reached.items;
+    binding.dependency.target = .decl(name);
+    binding.dependency.order = order;
+    return .{ .binding = binding, .ty = cell.ty };
+}
+
 fn packedSingleton(s: *Sema, owner: Inst.Index, decl: Program.Decl, walk: *ScalarWalk) !?struct { image: Program.Array, ty: PackedType } {
     const p = &s.file.program;
     const ref = try s.packedStaticType(owner, decl) orelse return null;
@@ -3537,7 +3588,7 @@ fn bindLocalStorage(s: *Sema, ordinal: usize, decl: Program.Decl, order: u32) !s
     const symbol = try s.symbols.print("{s}:{s}", .{ scope.prefix, name });
     const owner = s.namespaces.items[ordinal].owner;
     const bound: Files.Decl = .init(s.file, decl, symbol);
-    var walk: ScalarWalk = .{};
+    var walk: ScalarWalk = .{ .local = owner };
     if (try s.packedSingleton(owner, decl, &walk)) |cell| {
         var binding = s.inlineData(.{ .data = cell.image });
         binding.decl = bound;
@@ -3843,7 +3894,18 @@ fn localMemberValue(s: *Sema, i: Inst.Index, field: Inst.Field) !?Local {
     if (storage.packed_type) |record| {
         if (slice != null) return error.TypeMismatch;
         var target: PackedPointer = .{ .ptr = try s.dataAddress(binding), .carrier = record.carrier, .slot = .{ .ty = .{ .record = record }, .offset = 0 } };
-        if (try p.scalarBody(decl.value_body.?) == .undef) {
+        if (try p.scalarBody(decl.value_body.?) == .undef) track: {
+            // After a call into this namespace a sibling pointer may have
+            // initialized bits that the caller's own stores do not cover.
+            for (s.bindings.items) |prior| {
+                const dep = prior.dependency;
+                if (dep.kind != .call or dep.scope != .local or dep.scope.local != ordinal) continue;
+                for (s.namespaces.items[ordinal].decls) |member| {
+                    const base = siblingAddress(p, p.zir.getDeclaration(member)) orelse continue;
+                    if (std.mem.eql(u8, base, p.zir.nullTerminatedString(decl.name))) break :track;
+                }
+                break;
+            }
             const entry = try s.packed_statics.getOrPut(s.arena, binding.decl.symbol);
             // A static exists at entry, even if first mentioned in a branch.
             if (!entry.found_existing) entry.value_ptr.* = try PackedInitialization.create(s.arena, record.carrier, 0);
@@ -3913,6 +3975,22 @@ fn localArraySource(s: *Sema, query: LayoutQuery, ordinal: usize, decl: Program.
     const target = ty.toIndex() orelse return null;
     if (p.tag(target) != .array_type and p.tag(target) != .array_type_sentinel) return null;
     const ref = try p.result(decl.value_body orelse return null);
+    if (ref.toIndex()) |splat| if (p.tag(splat) == .splat) {
+        if (s.evaluation.depth != 0) return error.RuntimeArgument;
+        for (decl.value_body.?) |step| switch (p.tag(step)) {
+            .splat_op_result_ty, .int, .as_node, .splat, .break_inline => {},
+            else => return error.UnsupportedExpression,
+        };
+        const spec = try query.arraySpec(ty);
+        if (spec.sentinel != null or spec.elem != .scalar or spec.elem.scalar != .integer) return error.UnsupportedSignature;
+        const int = spec.elem.scalar.integer;
+        const value = try p.integer(s.splatOperand(p.storeOperands(splat).rhs));
+        if (!int.fits(value)) return error.OutOfRange;
+        const layout = spec.elem.layout();
+        const bytes = try s.symbols.alloc(u8, (try layout.array(spec.len)).size);
+        for (0..spec.len) |index| constant_data.writeBits(bytes[index * layout.size ..][0..layout.size], @intCast(value & Program.storageWidth(int).mask()));
+        return .{ .elem = spec.elem, .storage = .{ .evaluated = bytes }, .sentinel = null };
+    };
     if (p.tag(ref.toIndex() orelse return null) != .decl_val) return null;
     const source = try s.localMember(ordinal, try p.declName(ref));
     if (source.kind != .@"const") return error.RuntimeArgument;
@@ -3961,7 +4039,7 @@ fn elementPointerGlobal(query: LayoutQuery, decl: Program.Decl) anyerror!?Progra
     const n = try query.length(bin.rhs, 0);
     if (n >= array.len()) return error.OutOfBounds;
     const address = try s.symbols.create(Program.Global.ElementAddress);
-    address.* = .{ .index = index, .array = array, .offset = (try array.elem.layout().array(n)).size };
+    address.* = .{ .symbol = base.symbol, .writable = base.decl.kind == .@"var", .array = array, .offset = (try array.elem.layout().array(n)).size };
     return .{
         .ty = array.elem,
         .storage = .{ .pointer = .{ .passing = .forSingle(base.decl.kind == .@"var", false) } },
@@ -4475,6 +4553,7 @@ pub fn analyze(s: *Sema, known: ?[]const u64) !ir.Function {
     var site: Program.generic.Site = .declaration;
     const info = p.resolveFunction(decl, s.caller.instance, inline_body, &named, s.caller.context(s.symbols), &site) catch |err| return s.signatureFailure(s.caller, site, err);
     s.return_enum = named.result;
+    if (named.packed_result) |*ty| s.return_packed = ty;
     if (!info.signature.c_abi and s.evaluation.depth == 0) s.trace = .inherited;
     s.beginFunction();
     const tuples = try s.arena.alloc([]Local, s.caller.instance.len);
@@ -11375,6 +11454,10 @@ const NamedParams = struct {
         };
         if (value == .slice and !optional) return .fromSlice(value.slice);
         if (value == .array and !optional) return .{ .array = value.array };
+        if (value == .packed_type and wrapper == .plain and value.packed_type.carrier.bits() <= 64) {
+            params.packed_result = .{ .record = value.packed_type };
+            return .{ .scalar = .{ .integer = value.packed_type.carrier } };
+        }
         if (value == .vector and wrapper == .fallible) return Program.Result.errorVector(value.vector, null);
         if (value == .union_type and !optional) {
             const u = value.union_type;
@@ -12319,8 +12402,12 @@ fn fileEnum(s: *Sema, file: *const Files.File, i: Inst.Index, name: ?[]const u8)
 }
 
 fn capturedContainer(s: *Sema, name: []const u8) !Inst.Index {
+    return s.capturedContainerIn(s.localOwner() orelse return error.UnsupportedUnionCapture, name);
+}
+
+fn capturedContainerIn(s: *Sema, owner: Inst.Index, name: []const u8) !Inst.Index {
     const p = &s.file.program;
-    const decls = p.zir.typeDecls(s.localOwner() orelse return error.UnsupportedUnionCapture);
+    const decls = p.zir.typeDecls(owner);
     const member = try names.findMember(&p.zir, .checked, decls, name) orelse return error.UnsupportedUnionCapture;
     const decl = try p.nestedAlias(.checked, decls, p.zir.getDeclaration(member), s.files.abi);
     const child = namespace.container(&p.zir, decl) orelse return error.UnsupportedUnionCapture;
@@ -18029,6 +18116,9 @@ fn staticPointerBinding(s: *Sema, target: names.Path, order: u32, bound: Files.S
 }
 
 fn bindGlobal(s: *Sema, target: names.Path, order: u32, pointer_access: ?Program.StaticPointer.Access) !?Binding {
+    if (s.replaying and pointer_access == null and target.start == .decl and target.fields.len == 0) {
+        if (try s.packedAlias(target.start.decl, order)) |alias| return alias.binding;
+    }
     var walk: ScalarWalk = .lexical(s);
     const bound = try s.bindConstant(s.file, target, &walk, null);
     if (pointer_access) |access| {
@@ -23149,6 +23239,7 @@ const PackedPointer = struct {
     ptr: ir.Ref,
     writable: bool = true,
     borrowed: bool = false,
+    is_volatile: bool = false,
     alignment: ?std.mem.Alignment = null,
     carrier: Int,
     slot: PackedInit.Slot,
@@ -23268,7 +23359,7 @@ const PackedPointer = struct {
     fn load(self: PackedPointer, s: *Sema) !Local {
         try self.checkInitialized();
         if (self.carrier.bits() > 64) return s.packedWordProjection(self.ptr, self.slot);
-        const word = try s.loadScalar(self.ptr, .{ .integer = self.carrier });
+        const word = try s.loadScalarAt(self.ptr, 0, .{ .integer = self.carrier }, self.is_volatile);
         return s.packedProjection(self.carrier, word.integer.value.ref, self.slot);
     }
 
@@ -23313,14 +23404,14 @@ const PackedPointer = struct {
         } else if (self.carrier.bits() > 64) {
             try self.storeWords(s, rhs, stores, 0);
         } else {
-            const value = try s.updatePacked(self.carrier, self.slot, rhs, .{ .ptr = self.ptr }, stores);
+            const value = try s.updatePacked(self.carrier, self.slot, rhs, .{ .ptr = self }, stores);
             try self.storeCarrier(s, value);
         }
         self.markInitialized(s, holes.items);
     }
 
     fn storeCarrier(self: PackedPointer, s: *Sema, value: ir.Ref) !void {
-        if (self.carrier.bits() != 0) _ = try s.add(.{ .width = Program.storageWidth(self.carrier), .kind = .{ .store = .{ .ptr = self.ptr, .offset = 0, .value = value } } });
+        if (self.carrier.bits() != 0) _ = try s.add(.{ .width = Program.storageWidth(self.carrier), .kind = .{ .store = .{ .ptr = self.ptr, .offset = 0, .value = value, .is_volatile = self.is_volatile } } });
     }
 
     fn markInitialized(self: PackedPointer, s: *Sema, holes: []const PackedInit.Slot) void {
@@ -23335,6 +23426,18 @@ fn packedTarget(s: *Sema, ref: Inst.Ref, depth: u32) !?PackedPointer {
     if (s.pointerLocal(ref)) |local| return if (local == .packed_ptr) local.packed_ptr else null;
     const p = &s.file.program;
     const i = ref.toIndex() orelse return null;
+    if (depth != 0 and p.tag(i) == .decl_ref) {
+        const alias = try s.packedAlias(try p.declName(ref), s.next_order) orelse return null;
+        const passing = alias.binding.dependency.kind.global.storage.pointer.passing;
+        const ptr = try s.dataAddress(alias.binding);
+        return .{
+            .ptr = try s.add(.{ .width = .qword, .kind = .{ .load = .{ .ptr = ptr, .offset = 0 } } }),
+            .writable = passing.writableSingle(),
+            .is_volatile = passing.isVolatile(),
+            .carrier = alias.ty.carrier,
+            .slot = .{ .ty = .{ .record = alias.ty }, .offset = 0 },
+        };
+    }
     if (p.tag(i) == .field_ptr_named) {
         if (depth >= 64) return error.ExpressionTooDeep;
         const field = try p.namedField(i);
@@ -23412,7 +23515,7 @@ fn packedVariable(s: *Sema, ref: Inst.Ref) !?PackedVariable {
     return .{ .root = root, .carrier = record.carrier, .slot = slot };
 }
 
-const PackedStorage = union(enum) { value: ?ir.Ref, ptr: ir.Ref };
+const PackedStorage = union(enum) { value: ?ir.Ref, ptr: PackedPointer };
 
 fn updatePacked(s: *Sema, carrier: Int, slot: PackedInit.Slot, rhs: Inst.Ref, storage: PackedStorage, stores: ?*aggregate.Stores) !ir.Ref {
     const width = Program.storageWidth(carrier);
@@ -23421,7 +23524,7 @@ fn updatePacked(s: *Sema, carrier: Int, slot: PackedInit.Slot, rhs: Inst.Ref, st
     if (bits == carrier.bits()) return s.coerce(part, width.integer());
     // Evaluate the RHS first: a call may have changed adjacent fields.
     const old = switch (storage) {
-        .ptr => |address| (try s.loadScalar(address, .{ .integer = carrier })).integer.value.ref,
+        .ptr => |address| (try s.loadScalarAt(address.ptr, 0, .{ .integer = carrier }, address.is_volatile)).integer.value.ref,
         .value => |previous| previous orelse return error.Uninitialized,
     };
     if (bits == 0) return old;
@@ -23470,6 +23573,10 @@ fn packedSlot(s: *Sema, ptr: Inst.Ref) !?PackedInit.Slot {
 
 fn localPackedType(s: *Sema, ty: Inst.Ref) !?PackedType {
     const p = &s.file.program;
+    if (ty.toIndex()) |dest| if (p.tag(dest) == .ret_type) {
+        const result = s.return_packed orelse return null;
+        return if (result.* == .record) result.record else null;
+    };
     var target = ty;
     if (ty.toIndex()) |dest| if (p.tag(dest) == .elem_type) {
         const ptr = try s.resultLocationPtr(dest);
@@ -23732,7 +23839,7 @@ fn packedFields(s: *Sema, def: TypeDefinition, decl: anytype, walk: *ScalarWalk,
             const capture = decl.captures[p.data(idx).extended.small].unwrap();
             ref = switch (capture) {
                 .instruction => |i| i.toRef(),
-                .decl_val => |name| if (def.file == s.file) (try s.capturedContainer(p.zir.nullTerminatedString(name))).toRef() else return error.UnsupportedCapture,
+                .decl_val => |name| if (def.file == s.file) (try s.capturedContainerIn(walk.local orelse s.localOwner() orelse return error.UnsupportedCapture, p.zir.nullTerminatedString(name))).toRef() else return error.UnsupportedCapture,
                 else => return error.UnsupportedCapture,
             };
         };
@@ -27080,6 +27187,10 @@ fn assignIndirect(s: *Sema, store: Inst.Bin) !bool {
     };
     if (s.pointerAt(store.lhs) != null) return false;
     const target = try s.localAt(store.lhs, 0) orelse return false;
+    if (target == .packed_ptr) {
+        try target.packed_ptr.store(s, store.rhs, null);
+        return true;
+    }
     if (target == .record_slot_ptr) {
         const dest = target.record_slot_ptr;
         if (!dest.writable) return error.TypeMismatch;
@@ -33995,8 +34106,9 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
         return s.endReturn(try s.coerce(.{ .literal = 0 }, result.storage().integer()));
     }
     if (s.return_packed) |ty| {
-        const value = try s.infer(ref, depth + 1, null);
+        if (ty.* != .record) return error.TypeMismatch;
         if (result.scalar == .optional) {
+            const value = try s.infer(ref, depth + 1, null);
             if (value == .null_value) return s.endReturn(try s.coerce(.{ .literal = 1 }, usize_type));
             if (value == .optional_packed) {
                 if (!ty.same(.{ .record = value.optional_packed.ty })) return error.TypeMismatch;
@@ -34005,9 +34117,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
             if (value != .packed_value or !ty.same(.{ .record = value.packed_value.ty })) return error.TypeMismatch;
             return s.endReturn(try s.packPayload(value.packed_value.ref));
         }
-        const actual = PackedType.of(value) orelse return error.TypeMismatch;
-        if (!ty.same(.{ .record = actual })) return error.TypeMismatch;
-        return s.endReturn(if (value == .packed_value) value.packed_value.ref else value.packed_words.ptr);
+        return s.endReturn(try s.packedInput(ty.record, ref, null, depth + 1, null));
     }
     if (s.return_enum) |ty| {
         const payload = if (result == .error_scalar) result.error_scalar.payload else result.scalar;
@@ -41311,6 +41421,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         sig.result.error_void = try s.frameErrors(decl);
     }
     const value = if (codes != null) try s.translateErrors(sig.result, raw, sig.result.storage(), call_context) else raw;
+    if (named.packed_result) |ty| return .{ .inline_packed = ty.local(value) };
     if (named.result) |ty| if (!sig.result.fallible()) return .enumResult(ty, sig.result, value);
     return .{ .emitted = .{ .ty = sig.result, .value = value, .payload_enum = named.result, .result_ptr = output.result_ptr, .borrows_local = result_borrow.local, .owns_table = output.owns_table, .context_owner = result_borrow.context_owner, .binding = s.bindings.items.len - 1 } };
 }

@@ -140,16 +140,15 @@ pub fn globals(arena: Allocator, scratch: Allocator, files: *Files, atoms: *std.
         addresses.clearRetainingCapacity();
         const kind: Data.Kind = if (current.decl.decl.kind == .@"const") .rodata else .data;
         if (current.global.element_address) |address| {
-            const base = current.decl.file.declaration(address.index);
             const pointers = try arena.alloc(Pointer, 1);
-            pointers[0] = .{ .offset = 0, .target = base.symbol, .target_offset = address.offset, .encoding = .abs64 };
+            pointers[0] = .{ .offset = 0, .target = address.symbol, .target_offset = address.offset, .encoding = .abs64 };
             slot.value_ptr.* = .initialized(symbol, kind, &@as([8]u8, @splat(0)), 8, pointers);
             slot.value_ptr.is_tls = current.decl.decl.is_threadlocal;
             try slot.value_ptr.validate();
-            const target = try atoms.getOrPut(arena, base.symbol);
+            const target = try atoms.getOrPut(arena, address.symbol);
             if (!target.found_existing) {
-                const section: Data.Kind = if (base.decl.kind == .@"var") .data else .rodata;
-                target.value_ptr.* = try encode(arena, scratch, &base.file.program, base.symbol, section, address.array);
+                const section: Data.Kind = if (address.writable) .data else .rodata;
+                target.value_ptr.* = try encode(arena, scratch, &current.decl.file.program, address.symbol, section, address.array);
             }
             continue;
         }

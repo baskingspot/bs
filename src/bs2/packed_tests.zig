@@ -47,6 +47,60 @@ test "a generic byte view initializes a packed union only on a full fill" {
     try tests.checkSource(&s, prefix ++ tail, "start", 0xb7b7b42a);
 }
 
+test "cast field stores preserve neighboring bits and array elements" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn probe() u16 {
+        \\    const P = packed struct {
+        \\        low: u3, middle: packed struct { head: u2, value: u5, tail: u1 }, high: u5,
+        \\        var words: [3]u16 = @splat(0xa5d3);
+        \\    };
+        \\    @as(*P, @ptrCast(&P.words[1])).middle.value = 9;
+        \\    if (P.words[0] != 0xa5d3 or P.words[2] != 0xa5d3) return 0;
+        \\    return P.words[1];
+        \\}
+    , "probe", 0xa533);
+}
+
+test "a comptime method receives the packed bits returned by another method" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn probe() u8 {
+        \\    comptime {
+        \\        const P = packed struct {
+        \\            low: u3, high: u5,
+        \\            fn decode(n: u8) @This() { return @bitCast(n); }
+        \\            fn read(self: @This()) u5 { return self.high; }
+        \\        };
+        \\        if (P.decode(0x9d).read() != 19) unreachable;
+        \\    }
+        \\    return 41;
+        \\}
+    , "probe", 41);
+}
+
+test "a volatile sibling pointer replaces only the nested record" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn probe() u16 {
+        \\    const S = struct {
+        \\        const Pair = packed struct { a: u3, b: u6 };
+        \\        const Word = packed struct { low: u3, pair: Pair, high: u4 };
+        \\        var word: Word = undefined;
+        \\        var ptr: *volatile Word = &word;
+        \\        fn set(value: Pair) void { ptr.pair = value; }
+        \\    };
+        \\    S.word.low = 5;
+        \\    S.word.high = 11;
+        \\    S.set(S.Pair{ .a = 6, .b = 37 });
+        \\    return @bitCast(S.word);
+        \\}
+    , "probe", 0xb975);
+}
+
 test "returned records store packed fields at their padded width" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -265,7 +265,15 @@ fn checkedBody(tree: Ast, zir: Zir, node: Ast.Node.Index, block: Inst.Index, lab
         // A value wrapper has no such status channel.
         .keyword_try => if (label != null) return error.UnsupportedBody,
         .keyword_continue => continues += 1,
-        .keyword_return, .keyword_defer, .keyword_errdefer => return error.UnsupportedBody,
+        .keyword_return, .keyword_defer, .keyword_errdefer => {
+            // A local method has its own control flow, outside the wrapper.
+            for (tree.nodes.items(.tag), 0..) |tag, index| {
+                if (tag != .fn_decl) continue;
+                const method = tree.nodeData(@fromBackingInt(@intCast(index))).node_and_node[1];
+                const first = tree.firstToken(method);
+                if (first > tree.firstToken(node) and first < token and token < tree.lastToken(method)) break;
+            } else return error.UnsupportedBody;
+        },
         else => {},
     };
     // AstGen reserves the wrapper before its contents. Only redispatches

@@ -2083,7 +2083,7 @@ pub const Global = struct {
     // A relocation changes the data image, not the pointer's load shape.
     element_address: ?*const ElementAddress = null,
 
-    pub const ElementAddress = struct { index: usize, array: Array, offset: u32 };
+    pub const ElementAddress = struct { symbol: []const u8, writable: bool, array: Array, offset: u32 };
     const Initializer = union(enum) { file: usize, member: Inst.Index };
 
     pub fn scalar(g: Global) !Scalar {
