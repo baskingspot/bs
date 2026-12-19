@@ -600,6 +600,22 @@ test "comptime float vector calls preserve lanes across distinct input and resul
     , "start", 42);
 }
 
+test "floatCast moves runtime lanes between scalar and extended vectors" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\inline fn cast(comptime R: type, comptime T: type, x: T) R { return @floatCast(x); }
+        \\fn run(x: f16) u8 {
+        \\    const a = cast(@Vector(2, f80), @Vector(2, f16), .{x, -0.0});
+        \\    const b = cast(@Vector(2, f128), @Vector(2, f80), a);
+        \\    const c = cast(@Vector(2, f32), @Vector(2, f128), b);
+        \\    if (@as(u32, @bitCast(c[1])) != 0x80000000) return 1;
+        \\    return @intFromFloat(c[0]);
+        \\}
+        \\export fn start() u8 { return run(42.5); }
+    , "start", 42);
+}
+
 test "runtime floatCast preserves extended precision and rounds directly to the destination" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

@@ -11566,6 +11566,21 @@ fn loadExtended(s: *Sema, ptr: ir.Ref, target: Inst.Ref) !Local {
     return .{ .extended_pair = .{ .ty = target, .bits = (try s.loadWide(ptr, extendedCarrier(target))).wide } };
 }
 
+fn castToExtended(s: *Sema, target: Inst.Ref, input: Local) !Local {
+    if (input == .extended_pair) {
+        const bits = input.extended_pair.bits;
+        const ty = extendedCarrier(target);
+        if (bits.ty == ty) return s.coerceExtended(target, input);
+        const op: ir.ExtendedCast = .{ .args = .{ bits.lo, bits.hi }, .quad = target == .f128_type };
+        try s.bindMath(op.libcall());
+        const lo = try s.add(.{ .width = .qword, .kind = .{ .extended_cast = op } });
+        return pairLocal(target, ty, lo, try s.add(.{ .width = .qword, .kind = .pair_high }));
+    }
+    if (input == .float and s.values.items[input.float].kind != .constant)
+        return .{ .extended_pair = .{ .ty = target, .bits = try s.extendedOperand(target, input) } };
+    return .{ .extended_float = try s.extendedCast(target, input, true) };
+}
+
 fn extendedCast(s: *Sema, target: Inst.Ref, value: Local, explicit: bool) !Program.ExtendedFloat {
     if (value == .extended_float and value.extended_float.ref() == target) return value.extended_float;
     if (target == .f128_type) return .{ .binary128 = try s.constantFloat(value, f128, explicit) };
@@ -16442,18 +16457,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 const input: Local = if (tag == .float_from_int) .{ .float_literal = try (try s.comptimeInteger(operand)).toFloat(f128, true) } else operand;
                 if (target.is(.comptime_float_type)) return .{ .float_literal = try s.constantFloat(input, f128, true) };
                 if (tag == .bitcast) return s.extendedBits(target.ref, input);
-                if (input == .extended_pair) {
-                    const bits = input.extended_pair.bits;
-                    const ty = extendedCarrier(target.ref);
-                    if (bits.ty == ty) return s.coerceExtended(target.ref, input);
-                    const op: ir.ExtendedCast = .{ .args = .{ bits.lo, bits.hi }, .quad = target.ref == .f128_type };
-                    try s.bindMath(op.libcall());
-                    const lo = try s.add(.{ .width = .qword, .kind = .{ .extended_cast = op } });
-                    return pairLocal(target.ref, ty, lo, try s.add(.{ .width = .qword, .kind = .pair_high }));
-                }
-                if (input == .float and s.values.items[input.float].kind != .constant)
-                    return .{ .extended_pair = .{ .ty = target.ref, .bits = try s.extendedOperand(target.ref, input) } };
-                return .{ .extended_float = try s.extendedCast(target.ref, input, true) };
+                return s.castToExtended(target.ref, input);
             }
             const width = try s.floatType(target.ref, expected) orelse break :blk false;
             const value = try s.infer(cast.rhs, depth + 1, null);
@@ -18173,7 +18177,24 @@ fn packedCast(s: *Sema, value: Local, to: Program.Scalar, refs: []ir.Ref) !?Loca
 
 fn vectorCast(s: *Sema, tag: Inst.Tag, dest: Program.Vector, value: Local) !Local {
     if (tag == .float_from_int) return s.floatFromIntVector(dest, value);
+    if (tag == .float_cast and dest.lane.child().extendedFloat()) {
+        const src = value.extendedVector();
+        const len = if (src) |v| v.len else if (value == .float_vector) value.float_vector.len else return error.TypeMismatch;
+        if (len != dest.len) return error.TypeMismatch;
+        const out = try IndirectVector.init(s, dest);
+        for (0..len) |j| {
+            const lane: Local = if (src) |v| try s.extendedLane(value, v, j) else .{ .float = value.float_vector[j] };
+            try out.write(s, j, try s.castToExtended(dest.lane.ref, lane));
+        }
+        return .{ .indirect_vector = out };
+    }
     const elem = try vectorScalar(dest);
+    if (tag == .float_cast) if (value.extendedVector()) |src| {
+        if (elem != .float or src.len != dest.len) return error.TypeMismatch;
+        const refs = try s.arena.alloc(ir.Ref, dest.len);
+        for (refs, 0..) |*r, j| r.* = try s.castFloat(try s.extendedLane(value, src, j), elem.float, true);
+        return .lanes(elem, refs);
+    };
     if (tag == .truncate and elem == .integer and (value == .vector_arg or value == .indirect_vector)) {
         const src = if (value == .vector_arg) value.vector_arg.ty else value.indirect_vector.ty;
         if (src.len != dest.len or src.lane != .layout_int) return error.TypeMismatch;
