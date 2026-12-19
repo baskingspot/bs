@@ -115,6 +115,64 @@ test "indexed union slice field uses the descriptor length and the whole union s
     try tests.checkFiles(&s, &files, "start", error.OutOfBounds);
 }
 
+test "saved union element pointers retain bounds and access across edits" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const api =
+        \\const Group = struct {
+        \\    const Slot = extern union { wide: u64, entry: extern struct { code: u32 } };
+        \\};
+        \\pub const View = struct { items: []
+    ;
+    const source =
+        \\const Raw = struct { items: []u64 };
+        \\const View = @import("view.zig").View;
+        \\fn run(raw: *const anyopaque, i: usize) u32 {
+        \\    const v: *const View = @ptrCast(@alignCast(raw));
+        \\    const slot = &v.items[i];
+        \\    const entry = &slot.entry;
+    ;
+    const tail =
+        \\    return entry.code;
+        \\}
+        \\export fn start() u32 {
+        \\    var data = [_]u64{ 10, 39 };
+        \\    const raw = Raw{ .items = &data };
+        \\    return run(&raw,
+    ;
+    const edit = source ++ " entry.code += 3;" ++ tail;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = edit ++ "1); }" },
+        .{ .path = "view.zig", .bytes = api ++ "Group.Slot };" },
+    };
+    try tests.checkFiles(&s, &files, "start", 42);
+    files[0].bytes = edit ++ "2); }";
+    try tests.checkFiles(&s, &files, "start", error.OutOfBounds);
+    files[1].bytes = api ++ "const Group.Slot };";
+    files[0].bytes = source ++ tail ++ "1); }";
+    try tests.checkFiles(&s, &files, "start", 39);
+    files[0].bytes = edit ++ "1); }";
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
+test "a saved union element cannot return a borrow of local storage" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    const head =
+        \\const U = union(enum) { small: u32, wide: u64 };
+        \\fn pick(i: usize)
+    ;
+    const body =
+        \\    var items: [2]U = undefined;
+        \\    items[i] = U{ .small = 39 };
+        \\    const slot = &items[i];
+        \\    const p = &slot.small;
+        \\    p.* += 3;
+    ;
+    try tests.checkSource(&s, head ++ " u32 {" ++ body ++ "return p.*; } export fn start() u32 { return pick(1); }", "start", 42);
+    try testing.expectError(error.UnsupportedBody, s.begin(head ++ " *u32 {" ++ body ++ "return p; } export fn start() u32 { return pick(1).*; }", "start"));
+}
+
 test "nested union slice field follows enclosing payload declarations across edits" {
     var s = Session.init(gpa);
     defer s.deinit();

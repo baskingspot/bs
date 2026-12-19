@@ -964,7 +964,17 @@ const Local = union(enum) {
     function_pointer: FunctionPointer,
     optional_callback: FunctionPointer,
     function_slot: FunctionPointer,
-    incomplete_pointer: struct { ptr: ir.Ref, identity: ?*const Inst.Data, writable: bool, alignment: ?std.mem.Alignment = null, optional: bool = false, local: bool = false, base: ?Inst.Ref = null, captured: ?*const CapturedRecord = null },
+    incomplete_pointer: struct {
+        ptr: ir.Ref,
+        identity: ?*const Inst.Data,
+        writable: bool,
+        alignment: ?std.mem.Alignment = null,
+        optional: bool = false,
+        local: bool = false,
+        base: ?Inst.Ref = null,
+        captured: ?*const CapturedRecord = null,
+        union_element: ?*const UnionSlot = null,
+    },
     wide: Wide,
     type_value: Program.TypeValue,
     nominal_type: NominalType,
@@ -13347,6 +13357,14 @@ fn unionScalar(p: *const Program, ty: Inst.Ref) !Program.Scalar {
 }
 
 fn pointedUnion(s: *Sema, ptr: @FieldType(Local, "incomplete_pointer")) !?UnionSlot {
+    if (ptr.union_element) |element| {
+        if (ptr.optional) return error.TypeMismatch;
+        var slot = element.*;
+        slot.ptr = ptr.ptr;
+        slot.writable = ptr.writable;
+        slot.alignment = ptr.alignment;
+        return slot;
+    }
     const ns = s.incomplete_types.get(ptr.identity orelse return null) orelse return null;
     const file = s.files.by_path.values()[ns.file];
     if (file.program.data(ns.container).extended.opcode != .union_decl) return null;
@@ -15470,6 +15488,7 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
                 if (obj == .incomplete_pointer) {
                     const ptr = obj.incomplete_pointer;
                     if (ptr.optional) return error.TypeMismatch;
+                    if (try s.pointedUnion(ptr)) |slot| return slot.field(s, p.zir.nullTerminatedString(field.field_name_start), ref);
                     const f = try s.pointerField(ptr.identity, p.zir.nullTerminatedString(field.field_name_start));
                     if (f.value == .scalar and !f.field.underaligned)
                         return recordBorrow(.{ .scalar = f.value.scalar }, try s.fieldPtr(ptr.ptr, f.offset), ptr.writable, ptr.local);
@@ -15605,7 +15624,15 @@ fn inferOther(s: *Sema, ref: Inst.Ref, depth: u32, expected: ?Program.Scalar) an
             .field => |address| address.value(),
             .scalar => |ptr| .{ .scalar_ptr = ptr },
             .lane => |ptr| .{ .lane_ptr = ptr },
-            .record, .tuple_slice, .vector, .address, .union_slot, .type_id => error.TypeMismatch,
+            .union_slot => |slot| blk: {
+                const element = try s.arena.create(UnionSlot);
+                element.* = slot;
+                var ptr = slot.parent();
+                ptr.incomplete_pointer.alignment = slot.alignment;
+                ptr.incomplete_pointer.union_element = element;
+                break :blk ptr;
+            },
+            .record, .tuple_slice, .vector, .address, .type_id => error.TypeMismatch,
         },
         .deref => blk: {
             const operand = p.data(i).un_node.operand;
@@ -20557,7 +20584,7 @@ fn checkedElement(s: *Sema, target: Inst.Bin, depth: u32, use: ElementUse) !Elem
         return .{ .literal_view = try base.literal_view.element(s, target.rhs, depth) };
     }
     if (base == .union_array) {
-        if (use != .store or !base.union_array.first.writable) return error.UnsupportedBody;
+        if (use == .store and !base.union_array.first.writable) return error.UnsupportedBody;
         return .{ .union_slot = try s.unionElement(base.union_array, target.rhs, depth) };
     }
     if (base == .function_array) {
