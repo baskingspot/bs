@@ -24,6 +24,17 @@ test "tagName reads the active type info field" {
     , "start", 53);
 }
 
+test "a namespace constant retains its declared type when undefined" {
+    var s = Session.init(gpa);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\export fn start() u8 {
+        \\    const S = struct { const T: type = undefined; };
+        \\    return if (@TypeOf(S.T) == type and @TypeOf(undefined) != type) 42 else 0;
+        \\}
+    , "start", 42);
+}
+
 test "a borrowed builtin target selects the architecture in the callee" {
     var s = Session.init(gpa);
     defer s.deinit();

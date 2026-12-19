@@ -4038,6 +4038,9 @@ fn localConstant(s: *Sema, ordinal: usize, decl: Program.Decl, depth: u32) anyer
     const body = decl.value_body orelse return error.UnsupportedDeclaration;
     try s.checkConstantError(s.file, decl);
     var ref = try p.result(body);
+    if (ref == .undef and body.len == 1) if (decl.type_body) |ty| {
+        if (ty.len == 1 and try p.result(ty) == .type_type) return .{ .undef = .{ .ref = .type_type } };
+    };
     if (decl.type_body == null) if (builtinExtern(p, ref)) |idx| return s.externAddress(idx, depth);
     var lane: ?Program.TypeValue = null;
     var instructions = body[0 .. body.len - 1];
