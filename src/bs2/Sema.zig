@@ -964,7 +964,7 @@ const Local = union(enum) {
     function_pointer: FunctionPointer,
     optional_callback: FunctionPointer,
     function_slot: FunctionPointer,
-    incomplete_pointer: struct { ptr: ir.Ref, identity: ?*const Inst.Data, writable: bool, alignment: ?std.mem.Alignment = null, optional: bool = false, local: bool = false, base: ?Inst.Ref = null },
+    incomplete_pointer: struct { ptr: ir.Ref, identity: ?*const Inst.Data, writable: bool, alignment: ?std.mem.Alignment = null, optional: bool = false, local: bool = false, base: ?Inst.Ref = null, captured: ?*const CapturedRecord = null },
     wide: Wide,
     type_value: Program.TypeValue,
     nominal_type: NominalType,
@@ -6948,13 +6948,13 @@ const LayoutQuery = struct {
         return false;
     }
 
-    fn capturedTupleLayout(q: LayoutQuery, inst: Inst.Index) !Layout {
+    fn capturedTupleLayout(q: LayoutQuery, inst: Inst.Index) !FieldLayout {
         const s = q.sema;
         const p = &q.file.program;
         if (p.tag(inst) != .typeof_builtin) return error.UnsupportedCapture;
         const ty = s.locals.get(inst.toRef()) orelse return error.UnsupportedCapture;
         if (ty != .struct_type or ty.struct_type != .tuple) return error.UnsupportedCapture;
-        if (ty.struct_type.tuple.fields) |fields| return (try s.fieldLayout(fields, .tuple)).layout;
+        if (ty.struct_type.tuple.fields) |fields| return s.fieldLayout(fields, .tuple);
         // Inline borrowed records have no storable tuple field type. Only
         // their pointer occupies space; never materialize the pointee here.
         const arg = s.locals.get(try p.result(p.blockBody(inst))) orelse return error.UnsupportedCapture;
@@ -6969,7 +6969,8 @@ const LayoutQuery = struct {
             const field = try s.inferredTupleFields(values[index..][0..1]) orelse return error.UnsupportedCapture;
             slot.* = try field[0].layout();
         }
-        return Layout.structure(.tuple, slots, try s.arena.alloc(u32, slots.len));
+        const offsets = try s.arena.alloc(u32, slots.len);
+        return .{ .layout = try Layout.structure(.tuple, slots, offsets), .offsets = offsets };
     }
 
     // A layout query doesn't need a runtime representation for every field.
@@ -7003,7 +7004,7 @@ const LayoutQuery = struct {
             if (ty.toIndex()) |i| if (Program.generic.captureSlot(p.zir, i)) |slot| {
                 const capture = decl.captures[slot].unwrap();
                 if (parent == null and capture == .instruction) {
-                    layouts[field.idx] = try q.capturedTupleLayout(capture.instruction);
+                    layouts[field.idx] = (try q.capturedTupleLayout(capture.instruction)).layout;
                     continue;
                 }
                 if (capture != .decl_val) return error.UnsupportedCapture;
@@ -20736,20 +20737,23 @@ const PointerCast = struct {
             const ptr = source.pointer;
             if (ptr.ty != byte or ptr.is_volatile or ptr.allow_zero) return error.UnsupportedExpression;
             if (one.writable and !ptr.writable) return error.TypeMismatch;
-            const elem: Program.Element = if (q.capturesTuple(inst)) blk: {
+            if (q.capturesTuple(inst)) {
                 // A captured tuple can have a layout without a storable value.
                 // Keep its declaration identity, but compute alignment in this expansion.
                 var shapes: LayoutQuery.Shapes = .empty;
                 const info = try q.autoLayout(inst, null, 0, &shapes);
                 try s.requireAlignment(ptr.ptr, info.layout.alignment);
-                break :blk .{ .incomplete = &p.zir.instructions.items(.data)[@backingInt(inst)] };
-            } else blk: {
-                const ty = try s.bodyRecord(inst) orelse return error.UnsupportedSignature;
-                try s.observeElement(.{ .record = ty });
-                try s.requireAlignment(ptr.ptr, ty.layout.alignment);
-                break :blk .{ .record = ty };
-            };
-            return recordBorrow(elem, ptr.ptr, one.writable, ptr.local_storage);
+                const captured = try s.arena.create(CapturedRecord);
+                captured.* = .{ .inst = inst, .offsets = info.offsets };
+                const identity = &p.zir.instructions.items(.data)[@backingInt(inst)];
+                var result = recordBorrow(.{ .incomplete = identity }, ptr.ptr, one.writable, ptr.local_storage);
+                result.incomplete_pointer.captured = captured;
+                return result;
+            }
+            const ty = try s.bodyRecord(inst) orelse return error.UnsupportedSignature;
+            try s.observeElement(.{ .record = ty });
+            try s.requireAlignment(ptr.ptr, ty.layout.alignment);
+            return recordBorrow(.{ .record = ty }, ptr.ptr, one.writable, ptr.local_storage);
         }
         if (kind == .auto and (is_union or (source != .slice_ptr and source != .record))) return null;
         var view: CastRecord = undefined;
@@ -28032,6 +28036,7 @@ const PointerLayout = struct {
         pointer_alias: ?pointer.Type = null,
         aligned_bytes: ?AlignedBytes = null,
         nested: ?Files.Namespace = null,
+        factory_alias: ?*const Program.Record = null,
         factory: ?*const Program.Record = null,
         underaligned: bool = false,
         enumeration: ?*const Enum = null,
@@ -28501,7 +28506,7 @@ const PointerLayout = struct {
             return Program.ErrorSet.layout;
         }
         // A file alias can name the same extern factory as a direct field.
-        // Only the layout is available through the alias, not its operations.
+        // Preserve the specialization for checking the field's own default.
         if (sibling == null and path.start == .decl and path.fields.len == 0) alias: {
             const decl = p.decls.get(path.start.decl) orelse break :alias;
             if (decl.kind != .@"const" or decl.linkage != .normal or decl.type_body != null) break :alias;
@@ -28510,7 +28515,9 @@ const PointerLayout = struct {
             if (p.tag(call) != .field_call) break :alias;
             try p.checkDecl(decl);
             if ((try names.setPrefix(&p.zir, body, call.toRef())).len != 1) return error.UnsupportedSignature;
-            return (try factoryCallRecord(s, s.arena, file, null, call, reached)).layout;
+            const record = try factoryCallRecord(s, s.arena, file, null, call, reached);
+            if (field) |f| f.factory_alias = record;
+            return record.layout;
         }
         const def = s.typeDefinition(file, path, reached) catch |err| {
             if (err != error.UnsupportedSignature or path.fields.len == 0) return err;
@@ -29519,9 +29526,141 @@ fn assignmentCatch(s: *Sema, block: Inst.Index, tail: LabelTail, result: Program
     return true;
 }
 
+// Local declarations share ZIR across expansions, but not their field offsets.
+const CapturedRecord = struct {
+    inst: Inst.Index,
+    offsets: []const u32,
+
+    fn assign(c: CapturedRecord, s: *Sema, dest: @FieldType(Local, "incomplete_pointer"), initializer: Inst.Index, components: *aggregate.Stores) !void {
+        const p = &s.file.program;
+        if (!dest.writable or dest.optional or dest.identity != &p.zir.instructions.items(.data)[@backingInt(c.inst)]) return error.TypeMismatch;
+        const decl = p.zir.getStructDecl(c.inst);
+        const raw = try aggregate.structFields(&p.zir, c.inst, try s.arena.alloc(aggregate.Field, decl.field_names.len), true);
+        const fields = try s.arena.alloc(PointerLayout.Field, raw.len);
+        var reached: std.ArrayList(Files.Namespace) = .empty;
+        for (raw, fields) |*f, *field| {
+            field.* = .{ .raw = f };
+            if (Program.generic.captureSlot(p.zir, f.type_body[0]) != null) continue;
+            const scope: names.Container = .{ .owner = c.inst, .scope = .local };
+            const enclosing = if (p.tag(f.type_body[0]) == .decl_val and try PointerLayout.siblingDecl(p, scope, .decl(try p.declName(f.ty))) == null) ScalarWalk.lexical(s).container else scope;
+            _ = try PointerLayout.storage(s, s.file, enclosing, f.ty, field, 0, &reached);
+        }
+        try s.visit(reached.items);
+        try c.write(s, dest.ptr, fields, initializer, components);
+    }
+
+    fn write(c: CapturedRecord, s: *Sema, ptr: ir.Ref, fields: []const PointerLayout.Field, initializer: Inst.Index, components: *aggregate.Stores) anyerror!void {
+        const p = &s.file.program;
+        if (p.tag(initializer) != .validate_ptr_struct_init) return error.TypeMismatch;
+        const items = try components.record(&p.zir, initializer, try s.arena.alloc(aggregate.InitField, fields.len));
+        const seen = try s.arena.alloc(bool, fields.len);
+        @memset(seen, false);
+        for (items) |item| {
+            const index = for (fields, 0..) |field, j| {
+                if (std.mem.eql(u8, field.raw.name, item.name)) break j;
+            } else return error.MissingMember;
+            if (seen[index]) return error.DuplicateName;
+            seen[index] = true;
+            const field = fields[index];
+            if (field.underaligned or field.raw.fixed) return error.UnsupportedBody;
+            const offset = c.offsets[index];
+            if (Program.generic.captureSlot(p.zir, field.raw.type_body[0])) |slot| {
+                const capture = p.zir.getStructDecl(c.inst).captures[slot].unwrap();
+                if (capture != .instruction) return error.UnsupportedCapture;
+                try storeTuple(s, try s.fieldPtr(ptr, offset), capture.instruction, item.operand);
+            } else if (field.aligned_bytes) |bytes| {
+                const seq = try s.sequenceAs(item.operand, .{ .elem = .byte, .passing = bytes.passing, .alignment = bytes.alignment }, 0);
+                if (seq.local_storage) return error.UnsupportedBody;
+                try s.storePair(ptr, offset, seq.ptr, seq.len);
+            } else if (field.nested) |ns| {
+                if (s.files.by_path.values()[ns.file] != s.file) return error.UnsupportedBody;
+                const layout = try PointerLayout.resolve(s, ns, 0);
+                try s.visit(layout.reached);
+                const nested: CapturedRecord = .{ .inst = ns.container, .offsets = layout.offsets };
+                try nested.write(s, try s.fieldPtr(ptr, offset), layout.fields, item.operand.toIndex() orelse return error.TypeMismatch, components);
+            } else switch (field.value) {
+                .scalar => |ty| try s.storeScalar(ptr, offset, ty, item.operand, 0),
+                .record => |ty| {
+                    const child = item.operand.toIndex() orelse return error.TypeMismatch;
+                    if (p.tag(child) != .validate_ptr_struct_init) return error.TypeMismatch;
+                    try s.initRecordAt(.{ .ptr = try s.fieldPtr(ptr, offset), .ty = ty }, child, components);
+                },
+                else => return error.UnsupportedBody,
+            }
+        }
+        for (fields, seen, 0..) |field, supplied, j| {
+            if (supplied) continue;
+            const body = field.raw.default_body orelse return error.MissingMember;
+            if (field.underaligned or field.raw.fixed) return error.UnsupportedBody;
+            if (field.value == .scalar and body.len == 1 and try p.result(body) == .undef) {
+                try s.storeScalar(ptr, c.offsets[j], field.value.scalar, .undef, 0);
+                continue;
+            }
+            try c.storeDefault(s, ptr, c.offsets[j], field, body);
+        }
+    }
+
+    fn storeTuple(s: *Sema, ptr: ir.Ref, capture: Inst.Index, operand: Inst.Ref) !void {
+        const p = &s.file.program;
+        const q: LayoutQuery = .{ .sema = s, .file = s.file };
+        const shape = try q.capturedTupleLayout(capture);
+        // Require the very operand whose type was captured. A different tuple
+        // of pointers can have identical storage and unrelated pointees.
+        if (try p.result(p.blockBody(capture)) != operand) return error.TypeMismatch;
+        const arg = s.locals.get(operand) orelse return error.UnsupportedCapture;
+        if (arg != .tuple or arg.tuple.values.len != shape.offsets.len) return error.TypeMismatch;
+        for (arg.tuple.values, shape.offsets) |value, offset| {
+            if (value == .record and value.record.borrow != .none) {
+                const r = value.record;
+                if (r.local_projection or r.borrows_local or r.writer != null) return error.UnsupportedBody;
+                _ = try s.add(.{ .width = .qword, .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = r.ptr } } });
+            } else {
+                const scalar, const ref = try s.localWord(value);
+                if (!scalar.zeroBit()) _ = try s.add(.{ .width = scalar.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = ref } } });
+            }
+        }
+    }
+
+    fn storeDefault(c: CapturedRecord, s: *Sema, ptr: ir.Ref, offset: u32, field: PointerLayout.Field, body: []const Inst.Index) !void {
+        const p = &s.file.program;
+        const record = field.factory_alias orelse field.factory orelse return error.UnsupportedBody;
+        const scalar = try record.factory.?.args[0].type_arg.scalar();
+        if (scalar != .integer or scalar.integer.bits() == 0 or scalar.integer.bits() > 64) return error.UnsupportedBody;
+        if (record.fields.len != 1 or record.fields[0].offset != 0 or record.layout.size != scalar.layout().size) return error.UnsupportedBody;
+        const call = (try p.result(body)).toIndex() orelse return error.TypeMismatch;
+        const method = try names.setCall(&p.zir, call);
+        const receiver = method.callee.toIndex() orelse return error.TypeMismatch;
+        if (body.len < 4 or body[body.len - 2] != call or p.tag(body[body.len - 3]) != .dbg_stmt or body[body.len - 4] != receiver) return error.UnsupportedBody;
+        if (field.factory_alias != null) {
+            if (body.len != 4 or !std.mem.eql(u8, try p.declName(method.callee), try p.declName(field.raw.ty))) return error.TypeMismatch;
+        } else {
+            if (p.tag(receiver) != .ref) return error.TypeMismatch;
+            const target = p.data(receiver).un_tok.operand;
+            if ((try names.setPrefix(&p.zir, body, target)).len != 4) return error.UnsupportedBody;
+            var reached: std.ArrayList(Files.Namespace) = .empty;
+            const actual = try PointerLayout.factoryCallRecord(s, s.arena, s.file, .{ .owner = c.inst, .scope = .file }, target.toIndex().?, &reached);
+            try s.visit(reached.items);
+            if (!record.sameType(actual) or !std.meta.eql(record.factory.?.nominal, actual.factory.?.nominal)) return error.TypeMismatch;
+        }
+        const argument = method.argument;
+        if (argument.len == 2 and p.tag(argument[0]) != .decl_literal and p.tag(argument[0]) != .int) return error.UnsupportedBody;
+        if (argument.len > 2) return error.UnsupportedBody;
+        const arg = try Program.generic.operand(p.zir, call, argument[argument.len - 1]);
+        const bits = try constant_data.factoryDefault(s, record, method.field orelse return error.TypeMismatch, arg);
+        const value = try s.coerce(.{ .literal = bits }, scalar.integer.magnitude());
+        _ = try s.add(.{ .width = scalar.storage(), .kind = .{ .store = .{ .ptr = ptr, .offset = offset, .value = value } } });
+    }
+};
+
 fn assignRecordElement(s: *Sema, inst: Inst.Index, components: *aggregate.Stores) !void {
     const p = &s.file.program;
     const base = aggregate.Stores.destination(&p.zir, inst);
+    if (base.toIndex()) |i| if (p.tag(i) == .ref_deref) {
+        if (s.locals.get(p.data(i).un_node.operand)) |obj| if (obj == .incomplete_pointer) {
+            const dest = obj.incomplete_pointer;
+            if (dest.captured) |c| return c.assign(s, dest, inst, components);
+        };
+    };
     if (try s.fieldTarget(base, false)) |field| if (field.ty == .optional_record) {
         const child = field.ty.optional_record;
         const ptr = try s.fieldPtr(field.ptr, field.offset);
@@ -38041,7 +38180,9 @@ fn anonymousType(s: *Sema, ty: Inst.Ref) !?Program.Anonymous {
     return a;
 }
 
-fn fieldLayout(s: *Sema, fields: []const TupleField, order: Layout.Order) !struct { layout: Layout, offsets: []const u32 } {
+const FieldLayout = struct { layout: Layout, offsets: []const u32 };
+
+fn fieldLayout(s: *Sema, fields: []const TupleField, order: Layout.Order) !FieldLayout {
     const slots = try s.arena.alloc(Layout, fields.len);
     var count: u32 = 0;
     for (fields) |field| {

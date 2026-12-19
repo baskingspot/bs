@@ -330,6 +330,25 @@ fn writeRow(p: *const Program, dest: []u8, ty: Program.Element.Row, operand: Ref
     }
 }
 
+// A runtime field default may use the same constant constructor as a global.
+// Only return one scalar: no relocations or padding belong in the store.
+pub fn factoryDefault(s: *Sema, child: *const Program.Record, name: []const u8, arg: Ref) !u64 {
+    const owner = s.files.by_path.get(child.file).?;
+    const p = &owner.program;
+    const member = try names.findMember(&p.zir, .file, p.zir.typeDecls(child.inst), name) orelse return error.MissingMember;
+    const decl = p.zir.getDeclaration(member);
+    if (owner != s.file and !decl.is_pub) return error.PrivateFunction;
+    try p.checkDecl(decl);
+    if (decl.kind != .@"const" or decl.linkage != .normal) return error.TypeMismatch;
+    var addresses: std.ArrayList(Address) = .empty;
+    var tables: std.ArrayList(GlobalTable) = .empty;
+    const writer: GlobalWriter = .{ .files = s.files, .decl = s.caller, .sema = s, .addresses = &addresses, .tables = &tables, .tags = .{ .nested = null } };
+    var bytes: [8]u8 = @splat(0);
+    try writer.construct(s.arena, bytes[0..child.layout.size], child, owner, decl, .{ .operand = arg });
+    if (writer.addresses.items.len != 0 or writer.tables.items.len != 0) return error.UnsupportedExpression;
+    return std.mem.readInt(u64, &bytes, .little);
+}
+
 const GlobalWriter = struct {
     files: *Files,
     decl: Files.Decl,

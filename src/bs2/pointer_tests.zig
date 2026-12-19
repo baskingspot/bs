@@ -6092,6 +6092,84 @@ test "aligned casts use the captured tuple layout of each expansion" {
     try tests.checkSource(&s, head ++ "4, 1, 2); }", "start", error.ReachedUnreachable);
 }
 
+test "captured tuple assignment writes only declared fields and checks the operand" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const head =
+        \\inline fn put(args: anytype, bytes: []u8) void {
+        \\    const Args = @TypeOf(args);
+        \\    const Instance = struct { args: Args, n: u32 };
+        \\    const p: *Instance = @ptrCast(@alignCast(&bytes[0]));
+        \\    p.* =
+    ;
+    const tail =
+        \\;}
+        \\fn run(a: u16) u8 {
+        \\    var bytes: [8]u8 align(8) = @splat(7);
+        \\    put(.{a}, &bytes);
+        \\    return bytes[0] + bytes[4] + bytes[6] + bytes[7];
+        \\}
+        \\export fn start() u8 { return run(11); }
+    ;
+    try tests.checkSource(&s, head ++ ".{ .n = 17, .args = args }" ++ tail, "start", 42);
+    try testing.expectError(error.TypeMismatch, s.begin(head ++ ".{ .n = 17, .args = .{false} }" ++ tail, "start"));
+    try testing.expectError(error.MissingMember, s.begin(head ++ ".{ .args = args }" ++ tail, "start"));
+}
+
+test "captured record stores a borrowed pointer and typed nested defaults" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const root =
+        \\const box = @import("box.zig");
+        \\const Mark = box.Value(enum(u32) { idle, ready });
+        \\const State = struct { n: u8 };
+        \\const Word = extern struct { address: usize };
+        \\const Pool = struct {
+        \\    const Header = struct {
+        \\        mark: Mark = Mark.init(.ready),
+        \\        count: box.Value(i32) = box.Value(i32).init(9),
+        \\        id: i32 = undefined,
+        \\        mapped: []align(8) u8,
+        \\    };
+        \\    inline fn put(args: anytype, bytes: anytype) void {
+        \\        const Args = @TypeOf(args);
+        \\        const Instance = struct { args: Args, header: Header };
+        \\        const p: *Instance = @ptrCast(@alignCast(&bytes[0]));
+        \\        p.* = .{ .args = args, .header = .{ .mapped = bytes } };
+        \\    }
+        \\};
+        \\fn run(t: *State, bytes: []align(8) u8) u8 {
+        \\    Pool.put(.{t}, bytes);
+        \\    const ptr: *const Word = @ptrCast(@alignCast(&bytes[0]));
+        \\    if (ptr.address != @intFromPtr(t)) return 1;
+        \\    return bytes[16] + bytes[24] + bytes[28];
+        \\}
+        \\export fn start() u8 {
+        \\    var state: State = .{ .n = 3 };
+        \\    var bytes: [48]u8 align(8) = undefined;
+        \\    return run(&state, &bytes);
+        \\}
+    ;
+    const box =
+        \\pub fn Value(comptime T: type) type {
+        \\    return extern struct {
+        \\        raw: T,
+        \\        const Self = @This();
+        \\        pub fn init(value: T) Self { return .{ .raw = value }; }
+        \\    };
+        \\}
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = root },
+        .{ .path = "box.zig", .bytes = box },
+    };
+    try tests.checkFiles(&s, &files, "start", 58);
+    var wrong: [root.len:0]u8 = undefined;
+    try testing.expectEqual(1, std.mem.replace(u8, root, "Value(i32).init", "Value(u32).init", &wrong));
+    files[0].bytes = &wrong;
+    try testing.expectError(error.TypeMismatch, s.beginFiles(&files, "start"));
+}
+
 test "aligned byte addresses borrow records without changing mutability or lifetime" {
     var s = Session.init(testing.allocator);
     defer s.deinit();
