@@ -213,14 +213,22 @@ fn storage(arena: Allocator, scratch: Allocator, files: *Files, cell: Cell, kind
     const bytes = try arena.alloc(u8, layout.size);
     @memset(bytes, 0);
     const record = global.ty.record;
-    const init = global.evaluated orelse try p.recordFields(global.ty, global.operand, try scratch.alloc(aggregate.InitField, record.fields.len), global.owner);
     const defaults = files.by_path.get(record.file).?;
     var decl = cell.decl;
     if (global.initializer) |source| switch (source) {
         .file => |index| decl = cell.decl.file.declaration(index),
         .member => |index| decl.decl = p.zir.getDeclaration(index),
     };
-    try writeRecord(scratch, p, &defaults.program, bytes, record, init, .{ .files = files, .decl = decl, .addresses = addresses, .tables = tables, .tags = .{ .root = global.tags }, .sema = cell.sema });
+    const writer: GlobalWriter = .{ .files = files, .decl = decl, .addresses = addresses, .tables = tables, .tags = .{ .root = global.tags }, .sema = cell.sema };
+    if (record.factory != null) {
+        const i = global.operand.toIndex() orelse return error.UnsupportedDeclaration;
+        const call = try names.setCall(&p.zir, i);
+        const method = try writer.member(defaults, record, call.field orelse return error.UnsupportedDeclaration);
+        try writer.construct(scratch, bytes, record, defaults, method, try argumentValue(p, i, call.argument));
+    } else {
+        const init = global.evaluated orelse try p.recordFields(global.ty, global.operand, try scratch.alloc(aggregate.InitField, record.fields.len), global.owner);
+        try writeRecord(scratch, p, &defaults.program, bytes, record, init, writer);
+    }
     return .initialized(symbol, kind, bytes, layout.alignment, &.{});
 }
 
@@ -369,19 +377,10 @@ const GlobalWriter = struct {
                 else => try w.checkType(scratch, file, null, literal.lhs, child),
             }
             const name = source.zir.nullTerminatedString(literal.field_name_start);
-            const member = try names.findMember(&defaults.zir, .file, defaults.zir.typeDecls(child.inst), name) orelse return error.MissingMember;
-            const decl = defaults.zir.getDeclaration(member);
-            if (owner != file and !decl.is_pub) return error.PrivateFunction;
-            try defaults.checkDecl(decl);
-            if (decl.kind != .@"const" or decl.linkage != .normal) return error.TypeMismatch;
+            const decl = try w.member(owner, child, name);
             if (call) |c| {
                 const argument = c.argument orelse return next.construct(scratch, bytes, child, owner, decl, .none);
-                for (argument[0 .. argument.len - 1]) |step| switch (source.tag(step)) {
-                    .int, .negate, .decl_val, .decl_ref, .field_ptr, .field_ptr_load, .decl_literal, .validate_struct_init_result_ty, .struct_init_field_type, .struct_init => {},
-                    else => return error.UnsupportedExpression,
-                };
-                const arg = try Program.generic.operand(source.zir, i, argument[argument.len - 1]);
-                return w.construct(scratch, bytes, child, owner, decl, .{ .operand = arg });
+                return w.construct(scratch, bytes, child, owner, decl, try argumentValue(source, i, argument));
             }
             const ty = decl.type_body orelse return error.UnsupportedDeclaration;
             try w.checkType(scratch, owner, .{ .owner = child.inst, .scope = .file }, try defaults.scalarBody(ty), child);
@@ -407,6 +406,16 @@ const GlobalWriter = struct {
             item.operand = try sema.globalDefaultOperand(next.decl.file, scope, item.operand);
         };
         try writeRecord(scratch, p, defaults, bytes, child, items, next);
+    }
+
+    fn member(w: GlobalWriter, owner: *const Files.File, child: *const Program.Record, name: []const u8) !Program.Decl {
+        const p = &owner.program;
+        const index = try names.findMember(&p.zir, .file, p.zir.typeDecls(child.inst), name) orelse return error.MissingMember;
+        const decl = p.zir.getDeclaration(index);
+        if (owner != w.decl.file and !decl.is_pub) return error.PrivateFunction;
+        try p.checkDecl(decl);
+        if (decl.kind != .@"const" or decl.linkage != .normal) return error.TypeMismatch;
+        return decl;
     }
 
     const Argument = union(enum) { operand: Ref, empty_slice, none };
@@ -511,6 +520,14 @@ const GlobalWriter = struct {
         if (!used) return error.UnsupportedExpression;
     }
 };
+
+fn argumentValue(p: *const Program, i: Inst.Index, argument: []const Inst.Index) !GlobalWriter.Argument {
+    for (argument[0 .. argument.len - 1]) |step| switch (p.tag(step)) {
+        .int, .negate, .decl_val, .decl_ref, .field_ptr, .field_ptr_load, .decl_literal, .validate_struct_init_result_ty, .struct_init_field_type, .struct_init => {},
+        else => return error.UnsupportedExpression,
+    };
+    return .{ .operand = try Program.generic.operand(p.zir, i, argument[argument.len - 1]) };
+}
 
 fn constructorFields(scratch: Allocator, p: *const Program, body: []const Inst.Index, count: usize, abi: ?std.Target.Abi, stores: *aggregate.Stores) ![]const aggregate.InitField {
     if (body.len < 10 or p.tag(body[0]) != .ret_type or p.tag(body[1]) != .dbg_stmt or

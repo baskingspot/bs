@@ -97,6 +97,54 @@ test "constant record constructors preserve inline float arrays" {
     , "start", 1);
 }
 
+test "inferred globals use the factory constructor and rebind its argument across edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const factory =
+        \\pub fn Box(comptime T: type) type {
+        \\    return struct {
+        \\        prefix: u8,
+        \\        number: T,
+        \\        const Self = @This();
+        \\        pub fn make(n: T) Self { return .{ .number = n, .prefix = 3 }; }
+        \\    };
+        \\}
+    ;
+    const source =
+        \\const lib = @import("lib.zig");
+        \\export fn start() u16 { box.number += 2; return box.number + box.prefix; }
+        \\var box = lib.Box(u16).make(
+    ;
+    var files = [_]Session.Source{
+        .{ .path = "root.zig", .bytes = source ++ "513);" },
+        .{ .path = "lib.zig", .bytes = factory },
+    };
+    try tests.checkFiles(&s, &files, "start", 518);
+    files[0].bytes = source ++ "65536);";
+    try testing.expectError(error.OutOfRange, s.compileFiles(&files, "start"));
+    files[0].bytes = source ++ "37);";
+    try tests.checkFiles(&s, &files, "start", 42);
+}
+
+test "an inferred factory global keeps its writable receiver across initializer edits" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    const source =
+        \\fn Counter(comptime T: type) type {
+        \\    return extern struct {
+        \\        raw: T,
+        \\        const Self = @This();
+        \\        pub fn init(value: T) Self { return .{ .raw = value }; }
+        \\        pub inline fn add(self: *Self, n: T) T { return @atomicRmw(T, &self.raw, .Add, n, .seq_cst); }
+        \\    };
+        \\}
+        \\export fn start() u8 { const old = counter.add(8); return old + counter.raw; }
+        \\var counter = Counter(u8).init(
+    ;
+    try tests.checkSource(&s, source ++ "0);", "start", 8);
+    try tests.checkSource(&s, source ++ "17);", "start", 42);
+}
+
 test "declared storage identity keeps a record initializer separate from its mutable copy" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

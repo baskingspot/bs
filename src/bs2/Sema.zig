@@ -5963,6 +5963,13 @@ const LayoutQuery = struct {
         return .{ .union_storage = u };
     }
 
+    pub fn globalFactory(q: LayoutQuery, i: Inst.Index) !*const Program.Record {
+        const record = try PointerLayout.factoryCallRecord(q.sema, q.sema.evaluation.symbols, q.file, null, i, &q.scalar.?.walk.reached);
+        if (record.layout.size == 0) return error.UnsupportedSignature;
+        for (record.fields) |field| if (field.ty != .scalar) return error.UnsupportedSignature;
+        return record;
+    }
+
     pub fn globalFields(q: LayoutQuery, record: *const Program.Record, value: Inst.Ref) ![]aggregate.InitField {
         const fields = try q.sema.evaluation.symbols.alloc(aggregate.InitField, record.fields.len);
         const items = try q.file.program.recordFields(.{ .record = record }, value, fields, null);
@@ -27150,6 +27157,13 @@ const PointerLayout = struct {
         const i = field.ty.toIndex().?;
         if ((try names.setPrefix(&p.zir, field.type_body, field.ty)).len != 1) return error.UnsupportedSignature;
         const scope: ?names.Container = if (owner == .main_struct_inst) null else .{ .owner = owner, .scope = .file };
+        const record = try factoryCallRecord(s, arena, file, scope, i, reached);
+        if (record.kind != .@"extern") return error.UnsupportedSignature;
+        for (record.fields) |f| if (f.ty != .scalar and f.ty != .layout_only) return error.UnsupportedSignature;
+        return record;
+    }
+
+    fn factoryCallRecord(s: *Sema, arena: Allocator, file: *const Files.File, scope: ?names.Container, i: Inst.Index, reached: *std.ArrayList(Files.Namespace)) !*const Program.Record {
         const target = try bindFactory(s, file, scope, i, reached);
         const callee = &target.file.program;
         var nominal: ?Program.Factory.Nominal = null;
@@ -27158,11 +27172,7 @@ const PointerLayout = struct {
         const factory = try arena.create(Program.Factory);
         factory.* = .init(.{ .file = target.index }, target.owner, target.params, args);
         factory.nominal = nominal;
-        const decl = callee.zir.getStructDecl(factory.owner);
-        if (decl.layout != .@"extern") return error.UnsupportedSignature;
-        const record = try factory.layout(arena, callee);
-        for (record.fields) |f| if (f.ty != .scalar and f.ty != .layout_only) return error.UnsupportedSignature;
-        return record;
+        return factory.layout(arena, callee);
     }
 
     fn factoryArgument(s: *Sema, file: *const Files.File, scope: ?names.Container, i: Inst.Index, body: []const Inst.Index, reached: *std.ArrayList(Files.Namespace), nominal: *?Program.Factory.Nominal) !Program.TypeValue {

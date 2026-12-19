@@ -2409,6 +2409,20 @@ pub fn global(p: *const Program, decl: Decl, owner: ?Inst.Index, resolver: anyty
             if (cast.dest_type.toIndex() != null and p.countType(cast.dest_type) == null) return error.UnsupportedDeclaration;
             return p.scalarGlobal(decl, body[0 .. body.len - 2], cast.dest_type, cast.operand);
         };
+        if (@TypeOf(resolver) != @TypeOf(null) and owner == null and decl.kind == .@"var") {
+            if (operand.toIndex()) |i| if (p.tag(i) == .field_call) {
+                // Factory(T).method(value): AstGen takes the address of the
+                // factory result. Consume the whole prefix before using it.
+                const call = try names.setCall(&p.zir, i);
+                const addr = call.callee.toIndex() orelse return error.UnsupportedDeclaration;
+                if (p.tag(addr) != .ref) return error.UnsupportedDeclaration;
+                const factory_call = p.data(addr).un_tok.operand.toIndex() orelse return error.UnsupportedDeclaration;
+                const tail = try names.setPrefix(&p.zir, body, factory_call.toRef());
+                if (tail.len != 4 or tail[0] != addr or p.tag(tail[1]) != .dbg_stmt or tail[2] != i) return error.UnsupportedDeclaration;
+                const record = try resolver.globalFactory(factory_call);
+                return .{ .ty = .{ .record = record }, .storage = .direct, .operand = operand, .owner = null, .alignment = try p.declAlignment(decl), .read_only = false, .tags = &.{} };
+            };
+        }
         // T{ ... } starts with the type name. recordFields checks the
         // initializer's actual container against this type when encoding.
         if (p.tag(body[0]) != .decl_val and !p.selfInitializer(decl)) return error.UnsupportedDeclaration;
