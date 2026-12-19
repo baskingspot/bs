@@ -31284,7 +31284,7 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 // each prong, joining only the packed results when inlined.
                 const operand = try s.infer(p.zir.getSwitchBlock(i).main_operand, depth + 1, null);
                 if (operand == .tagged_field) return s.returnTaggedSwitch(i, operand, result, node, depth);
-                const key, const sw = try s.typedSwitch(i, depth, .expression, operand);
+                const key, const sw = try s.typedSwitch(i, depth, .return_expression, operand);
                 return s.returnSwitch(i, key, sw, result, node, depth, null);
             }
             if (isTry(p.tree, node)) {
@@ -31346,6 +31346,13 @@ fn returnExpr(s: *Sema, ref: Inst.Ref, result: Program.Result, expr: Ast.Node.In
                 }
                 if (result == .error_record) {
                     if (call.ty != .record) return error.TypeMismatch;
+                    // A plain constructor can fill the success slot directly.
+                    // Do not read back undefined fields just to copy them to themselves.
+                    if (call.result_ptr != null and call.result_ptr == s.return_ptr) {
+                        if (!result.error_record.payload.sameType(call.ty.record)) return error.TypeMismatch;
+                        if (call.recordValue().borrows_local) return error.UnsupportedBody;
+                        return s.endAggregateReturn(result);
+                    }
                     try s.bindConst(ref, .{ .record = call.recordValue() });
                 } else if (result == .error_single or result == .error_optional_single) {
                     if (call.ty != .single and !(result == .error_optional_single and call.ty == .optional_single)) return error.TypeMismatch;
@@ -38175,7 +38182,7 @@ fn callResult(s: *Sema, i: Inst.Index, depth: u32, call_context: CallContext) an
         };
     }
     const runtime_result = kind == .emitted and computed == null;
-    const forward = runtime_result and (sig.result.fallible() or (sig.result == .record and s.body_result != null and s.body_result.? == .record));
+    const forward = runtime_result and (sig.result.fallible() or (sig.result == .record and call_context.record != null));
     const output = frame.finish(s, if (runtime_result) sig.result else null, if (forward) call_context.payload else null) catch |err| {
         if (err == error.UnsupportedSignature) return s.signatureFailure(decl, .result, err);
         return err;
@@ -42876,7 +42883,7 @@ fn typedSwitch(s: *Sema, i: Inst.Index, depth: u32, mode: switch_cases.Mode, inp
         else => return error.UnsupportedExpression,
     };
     const known_statement = (mode == .returns or mode == .statement) and s.knownInt(key) != null;
-    if (key != .value and mode != .expression and mode != .break_operand and mode != .inline_loop and !known_statement) return error.UnsupportedExpression;
+    if (key != .value and mode != .expression and mode != .return_expression and mode != .break_operand and mode != .inline_loop and !known_statement) return error.UnsupportedExpression;
     const arm_mode = if (known_statement) switch_cases.Mode.known_statement else mode;
     const sw = if (operand == .enum_value) blk: {
         const e = operand.enum_value.ty;

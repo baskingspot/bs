@@ -1569,6 +1569,37 @@ test "returned switches forward record slots and fallible status from the select
     , "start", 52);
 }
 
+test "returned switch mixes a record value with explicit errors and a runtime enum capture" {
+    var s = Session.init(testing.allocator);
+    defer s.deinit();
+    try tests.checkSource(&s,
+        \\const E = enum(u8) { ok, invalid, a = 19, b = 47 };
+        \\const R = struct {
+        \\    n: u8,
+        \\    fn make() R { return .{ .n = 7 }; }
+        \\};
+        \\fn unexpected(e: E, seen: *u8) error{Unexpected} {
+        \\    seen.* += @backingInt(e);
+        \\    return error.Unexpected;
+        \\}
+        \\fn pick(e: E, seen: *u8) error{Invalid, Unexpected}!R {
+        \\    return switch (e) {
+        \\        .ok => .make(),
+        \\        .invalid => return error.Invalid,
+        \\        else => |err| return unexpected(err, seen),
+        \\    };
+        \\}
+        \\export fn start() u8 {
+        \\    var seen: u8 = 0;
+        \\    const r = pick(.ok, &seen) catch return 1;
+        \\    if (pick(.invalid, &seen)) |_| return 2 else |err| if (err != error.Invalid) return 3;
+        \\    if (pick(.a, &seen)) |_| return 4 else |err| if (err != error.Unexpected) return 5;
+        \\    if (pick(.b, &seen)) |_| return 6 else |err| if (err != error.Unexpected) return 7;
+        \\    return r.n + seen;
+        \\}
+    , "start", 73);
+}
+
 test "comptime returned switch demands only the selected prong" {
     var s = Session.init(testing.allocator);
     defer s.deinit();

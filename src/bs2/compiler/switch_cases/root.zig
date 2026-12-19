@@ -313,7 +313,7 @@ pub fn directExit(zir: Zir, body: []const Inst.Index, tag: Inst.Tag) ?Inst.Index
     return last;
 }
 
-pub const Mode = union(enum) { expression, returns, error_statement, statement, known_statement, loop_statement, dispatch, inline_loop, catch_return, break_value: Inst.Index, break_operand: Inst.Index };
+pub const Mode = union(enum) { expression, return_expression, returns, error_statement, statement, known_statement, loop_statement, dispatch, inline_loop, catch_return, break_value: Inst.Index, break_operand: Inst.Index };
 
 /// A switch continue replaces the operand. A break (including AstGen's
 /// implicit prong break) supplies the result instead. Neither may consume
@@ -769,17 +769,23 @@ const Reader = struct {
         if (r.mode == .known_statement or r.mode == .dispatch) return .init(raw[skip..], .void_value, index);
         // AstGen saves the error trace at entry to each catch switch prong.
         var body = if (first.tag == .save_err_ret_index) raw[1..] else raw[skip..];
-        const exits = r.mode == .returns or r.mode == .catch_return or r.mode == .error_statement;
+        var reader = r;
+        // In `return switch`, a break supplies the enclosing return's value.
+        // An explicit return owns its statements and cleanups instead.
+        if (r.mode == .return_expression) {
+            const last = r.zir.instructions.items(.tag)[@backingInt(raw[raw.len - 1])];
+            reader.mode = if (last == .@"break") .expression else .returns;
+        }
+        const exits = reader.mode == .returns or reader.mode == .catch_return or reader.mode == .error_statement;
         const catching = r.zir.instructions.items(.tag)[@backingInt(r.target)] == .switch_block_err_union or r.mode == .error_statement;
         if (forwarding and (!exits or body.len == 0)) return error.UnsupportedExpression;
         if (forwarding and r.forward(body, capture)) return .init(body, capture, index);
-        var reader = r;
         // Only prong exits target the enclosing label. Label expressions
         // still break_inline to the switch itself.
         if (r.mode == .break_value) reader.target = r.mode.break_value;
         // A labeled expression breaks to its own block, then to the switch.
         // Peel only that wrapper. Validate the entire inner body below.
-        while ((r.mode == .expression or r.mode == .break_operand) and body.len >= 2) {
+        while ((reader.mode == .expression or reader.mode == .break_operand) and body.len >= 2) {
             const i = body[body.len - 2];
             const inst = r.zir.instructions.get(@backingInt(i));
             if (inst.tag != .block or try reader.result(body, .@"break") != i.toRef()) break;
@@ -840,7 +846,7 @@ const Reader = struct {
                 if (!r.suppliesResult(i, body[next], value)) return error.UnsupportedExpression;
             },
             .dbg_stmt, .str, .array_cat, .int, .float, .float128, .int_type, .decl_val, .decl_ref, .load, .as_node, .as_shift_operand, .int_cast, .truncate, .bitcast, .error_value => {},
-            .typeof_log2_int_type, .field_ptr, .field_ptr_load, .ref, .int_from_bool, .enum_literal, .decl_literal, .backing_int, .int_from_enum => {},
+            .typeof_log2_int_type, .field_ptr, .field_ptr_load, .ref, .int_from_bool, .enum_literal, .decl_literal, .decl_literal_no_coerce, .backing_int, .int_from_enum => {},
             .dbg_var_val, .size_of, .bit_size_of, .align_of, .elem_ptr_load => {},
             .block, .@"try" => |tag| {
                 // A conditional or try must be on the result walk. Otherwise
